@@ -927,36 +927,45 @@ Commands (no Administrator required):
         bool coReadOk = initialCo.All(x => x.offset.HasValue);
         AddCheck("co_read_all_cores", coReadOk, initialCo);
 
-        // 6. Optional non-destructive CO write/readback/restore roundtrip on a non-zero core (Core 1 if present)
-        // Testing Core 1 proves bitmask shifting routes to the exact target core without touching neighbors!
+        // 6. Optional non-destructive CO write/readback/restore roundtrip across EVERY active core
+        // Proves bitmask routing works accurately across fused-slot gaps (e.g. slots 0,1,3,4,5,6 on 8400F)!
         if (safeWrite && coReadOk && cores.Count > 0)
         {
-            int probeIdx = cores.Count > 1 ? 1 : 0;
-            var target = cores[probeIdx];
-            int orig = initialCo[probeIdx].offset!.Value;
-            int probe = orig > -49 ? orig - 1 : orig + 1;
+            var perCoreRoundtrips = new List<object>();
+            bool allRoundtripsOk = true;
 
-            bool w1 = WriteCoreCo(cpu, target, probe);
-            Thread.Sleep(15);
-            var afterWrite = cores.Select(c => ReadCoreCo(cpu, c)).ToArray();
-            bool isolated = afterWrite[probeIdx] == probe &&
-                Enumerable.Range(0, cores.Count).Where(i => i != probeIdx).All(i => afterWrite[i] == initialCo[i].offset);
-
-            bool w2 = WriteCoreCo(cpu, target, orig);
-            Thread.Sleep(15);
-            int? restored = ReadCoreCo(cpu, target);
-            bool restoreOk = w2 && restored == orig;
-
-            AddCheck("co_safe_write_roundtrip", w1 && isolated && restoreOk, new
+            for (int probeIdx = 0; probeIdx < cores.Count; probeIdx++)
             {
-                logicalCore = probeIdx,
-                physicalSlot = target.PhysicalSlot,
-                original = orig,
-                probeWritten = probe,
-                readAfterWrite = afterWrite,
-                restoredTo = restored,
-                isolatedToTargetOnly = isolated
-            });
+                var target = cores[probeIdx];
+                int orig = initialCo[probeIdx].offset!.Value;
+                int probe = orig > -49 ? orig - 1 : orig + 1;
+
+                bool w1 = WriteCoreCo(cpu, target, probe);
+                Thread.Sleep(15);
+                var afterWrite = cores.Select(c => ReadCoreCo(cpu, c)).ToArray();
+                bool isolated = afterWrite[probeIdx] == probe &&
+                    Enumerable.Range(0, cores.Count).Where(i => i != probeIdx).All(i => afterWrite[i] == initialCo[i].offset);
+
+                bool w2 = WriteCoreCo(cpu, target, orig);
+                Thread.Sleep(15);
+                int? restored = ReadCoreCo(cpu, target);
+                bool restoreOk = w2 && restored == orig;
+
+                bool stepOk = w1 && isolated && restoreOk;
+                if (!stepOk) allRoundtripsOk = false;
+
+                perCoreRoundtrips.Add(new
+                {
+                    logicalCore = probeIdx,
+                    physicalSlot = target.PhysicalSlot,
+                    writeOk = w1,
+                    isolatedToTargetOnly = isolated,
+                    restoreOk,
+                    readAfterWrite = afterWrite
+                });
+            }
+
+            AddCheck("co_safe_write_all_cores_roundtrip", allRoundtripsOk, perCoreRoundtrips);
         }
 
         EmitJson(new
