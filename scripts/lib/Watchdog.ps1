@@ -1,0 +1,324 @@
+#Requires -Version 7.0
+Set-StrictMode -Version Latest
+
+function Get-SystemBootTimeUtc {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    return $os.LastBootUpTime.ToUniversalTime()
+}
+
+function Convert-ApicIdToLogicalCore {
+    param(
+        [int]$ApicId,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6
+    )
+    if ($ApicId -lt 0) { return -1 }
+    # On single-CCD AM5 Ryzen (e.g. 8400F 6C/12T), APIC IDs are 0..11 (2 threads/core)
+    $core = [int][Math]::Floor($ApicId / [Math]::Max(1, $ThreadsPerCore))
+    if ($core -ge 0 -and $core -lt $PhysicalCores) {
+        return $core
+    }
+    return -1
+}
+
+function Get-WheaEventsSince {
+    param(
+        [Parameter(Mandatory)][DateTime]$SinceUtc,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6
+    )
+    $results = [System.Collections.Generic.List[object]]::new()
+    try {
+        $filter = @{
+            LogName      = 'System'
+            ProviderName = 'Microsoft-Windows-WHEA-Logger'
+            StartTime    = $SinceUtc.ToLocalTime()
+        }
+        $events = Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue
+        foreach ($ev in $events) {
+            if ($ev.Id -notin @(18, 19, 20, 46, 47)) { continue }
+            $apicId = -1
+            $errorType = ''
+            $errorSource = ''
+            try {
+                [xml]$xml = $ev.ToXml()
+                foreach ($d in $xml.Event.EventData.Data) {
+                    switch ($d.Name) {
+                        'ApicId'      { if ($d.'#text' -match '^\d+$') { $apicId = [int]$d.'#text' } }
+                        'ErrorType'   { $errorType = $d.'#text' }
+                        'ErrorSource' { $errorSource = $d.'#text' }
+                    }
+                }
+            }
+            catch {
+                if ($ev.Message -match 'Processor APIC ID:\s*(\d+)') {
+                    $apicId = [int]$Matches[1]
+                }
+            }
+            $coreIdx = Convert-ApicIdToLogicalCore -ApicId $apicId -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores
+            $results.Add([PSCustomObject]@{
+                TimeUtc     = $ev.TimeCreated.ToUniversalTime().ToString('O')
+                EventId     = $ev.Id
+                ApicId      = $apicId
+                LogicalCore = $coreIdx
+                ErrorType   = $errorType
+                ErrorSource = $errorSource
+                Message     = ($ev.Message -replace '\r?\n', ' ').Trim()
+            })
+        }
+    }
+    catch {
+        # No matching WHEA events throws an exception in Get-WinEvent on some builds; safe to ignore
+    }
+    return $results.ToArray()
+}
+
+function Get-CrashForensicsSince {
+    param(
+        [Parameter(Mandatory)][DateTime]$SinceUtc,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6
+    )
+    $whea = @(Get-WheaEventsSince -SinceUtc $SinceUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+    $bugchecks = [System.Collections.Generic.List[object]]::new()
+    $unexpectedShutdowns = [System.Collections.Generic.List[object]]::new()
+
+    try {
+        $sysEvents = Get-WinEvent -FilterHashtable @{
+            LogName   = 'System'
+            Id        = @(41, 6008, 1001)
+            StartTime = $SinceUtc.ToLocalTime()
+        } -ErrorAction SilentlyContinue
+
+        foreach ($ev in $sysEvents) {
+            $summary = [PSCustomObject]@{
+                TimeUtc  = $ev.TimeCreated.ToUniversalTime().ToString('O')
+                EventId  = $ev.Id
+                Provider = $ev.ProviderName
+                Message  = ($ev.Message -replace '\r?\n', ' ').Trim()
+            }
+            if ($ev.Id -eq 1001 -and $ev.ProviderName -match 'BugCheck|WER') {
+                $bugchecks.Add($summary)
+            }
+            elseif ($ev.Id -in @(41, 6008)) {
+                $unexpectedShutdowns.Add($summary)
+            }
+        }
+    }
+    catch { /* no events */ }
+
+    $attributedCore = -1
+    $wheaWithCore = $whea | Where-Object { $_.LogicalCore -ge 0 } | Select-Object -First 1
+    if ($null -ne $wheaWithCore) {
+        $attributedCore = $wheaWithCore.LogicalCore
+    }
+
+    return [PSCustomObject]@{
+        WheaEvents          = @($whea)
+        BugChecks           = $bugchecks.ToArray()
+        UnexpectedShutdowns = $unexpectedShutdowns.ToArray()
+        AttributedCore      = $attributedCore
+        HasWhea             = (@($whea).Count -gt 0)
+        HasCrashEvidence    = (@($whea).Count -gt 0 -or $bugchecks.Count -gt 0 -or $unexpectedShutdowns.Count -gt 0)
+    }
+}
+
+function Stop-ProcessTreeSafe {
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill($true)
+            $Process.WaitForExit(5000) | Out-Null
+        }
+    }
+    catch {
+        try { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
+
+function Wait-StressProcessWithWatchdog {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)][int]$DurationSec,
+        [Parameter(Mandatory)][DateTime]$StartUtc,
+        [string]$Phase = '',
+        [string]$TestName = '',
+        [int[]]$TargetCores = @(),
+        [string]$CoMapStr = '',
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6,
+        [scriptblock]$LiveErrorCheck = $null,
+        [switch]$ExpectNaturalExit
+    )
+    $pollSec = [Math]::Max(2, [int]$Config.Safety.watchdogPollIntervalSec)
+    $maxTempC = [double]$Config.Safety.maxTempC
+    $maxHotPolls = [int]$Config.Safety.maxTempConsecutivePolls
+    $hotPolls = 0
+
+    $peakTemp = 0.0
+    $tempSum = 0.0
+    $tempSamples = 0
+    $reportedSum = 0.0
+    $effectiveSum = 0.0
+    $stretchMin = 1.0
+    $clockSamples = 0
+    $vcoreSum = 0.0
+    $vcoreSamples = 0
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = 'PASS'
+    $reason = ''
+    $wheaHit = @()
+    $offendingCore = if ($TargetCores.Count -eq 1) { $TargetCores[0] } else { -1 }
+
+    while ($true) {
+        if ($Process.HasExited) {
+            if ($LiveErrorCheck) {
+                $errMsg = & $LiveErrorCheck
+                if ($errMsg) {
+                    $status = 'CALC_ERROR'
+                    $reason = $errMsg
+                    break
+                }
+            }
+            if ($ExpectNaturalExit) {
+                if ($Process.ExitCode -ne 0) {
+                    $status = 'CALC_ERROR'
+                    $reason = "Stress process exited prematurely with code $($Process.ExitCode)."
+                }
+                break
+            }
+            else {
+                # Process wasn't supposed to exit before DurationSec
+                if ($sw.Elapsed.TotalSeconds -lt ($DurationSec - 5) -or $Process.ExitCode -ne 0) {
+                    $status = 'CALC_ERROR'
+                    $reason = "Stress process exited unexpectedly at $([Math]::Round($sw.Elapsed.TotalSeconds,1))s with code $($Process.ExitCode)."
+                }
+                break
+            }
+        }
+
+        if ($sw.Elapsed.TotalSeconds -ge $DurationSec) {
+            break
+        }
+
+        # 1. Check live calculation error callback (Prime95 results.txt / y-cruncher log)
+        if ($LiveErrorCheck) {
+            $errMsg = & $LiveErrorCheck
+            if ($errMsg) {
+                $status = 'CALC_ERROR'
+                $reason = $errMsg
+                Stop-ProcessTreeSafe -Process $Process
+                break
+            }
+        }
+
+        # 2. Check WHEA-Logger events (Event ID 18/19/20/46/47)
+        $whea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+        if ($whea.Count -gt 0) {
+            $status = 'WHEA_ERROR'
+            $wheaHit = $whea
+            if ($whea[0].LogicalCore -ge 0) { $offendingCore = $whea[0].LogicalCore }
+            $reason = "WHEA Event ID $($whea[0].EventId) (APIC=$($whea[0].ApicId), Core=$offendingCore): $($whea[0].Message)"
+            Stop-ProcessTreeSafe -Process $Process
+            break
+        }
+
+        # 3. Poll SMU telemetry for thermal guardrail + effective clock / clock stretch tracking
+        try {
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 250
+            if ($null -ne $tel -and $tel.ok -and $null -ne $tel.latest) {
+                $lat = $tel.latest
+                if ($null -ne $lat.tctlC) {
+                    $t = [double]$lat.tctlC
+                    $tempSum += $t
+                    $tempSamples++
+                    if ($t -gt $peakTemp) { $peakTemp = $t }
+
+                    if ($t -ge $maxTempC) {
+                        $hotPolls++
+                        if ($hotPolls -ge $maxHotPolls) {
+                            $status = 'THERMAL_LIMIT'
+                            $reason = "Tctl reached $([Math]::Round($t,1))C (>= ${maxTempC}C) for $hotPolls consecutive polls."
+                            Stop-ProcessTreeSafe -Process $Process
+                            break
+                        }
+                    }
+                    else {
+                        $hotPolls = 0
+                    }
+                }
+
+                if ($null -ne $lat.vcoreVidApproxV) {
+                    $vcoreSum += [double]$lat.vcoreVidApproxV
+                    $vcoreSamples++
+                }
+
+                # Average active clocks over target cores (or all cores if multi-core)
+                $selectedCores = if ($TargetCores.Count -gt 0) {
+                    $lat.cores | Where-Object { $TargetCores -contains [int]$_.logicalCore }
+                } else {
+                    $lat.cores
+                }
+                if ($selectedCores) {
+                    $rep = ($selectedCores | Measure-Object -Property reportedClockMhz -Average).Average
+                    $effValues = $selectedCores | Where-Object { $null -ne $_.activeClockMhz }
+                    $eff = if ($effValues) { ($effValues | Measure-Object -Property activeClockMhz -Average).Average } else { $rep }
+                    $srValues = $selectedCores | Where-Object { $null -ne $_.stretchRatio }
+                    $sr = if ($srValues) { ($srValues | Measure-Object -Property stretchRatio -Minimum).Minimum } else { 1.0 }
+
+                    $reportedSum += $rep
+                    $effectiveSum += $eff
+                    $clockSamples++
+                    if ($sr -lt $stretchMin) { $stretchMin = $sr }
+
+                    Write-TelemetryRow -Config $Config -Phase $Phase -TestName $TestName `
+                        -TargetCore ($TargetCores -join ';') -CoMapStr $CoMapStr `
+                        -TctlC ($lat.tctlC ?? 0.0) -ReportedMhz $rep -EffectiveMhz $eff `
+                        -StretchRatio $sr -VcoreV ($lat.vcoreVidApproxV ?? 0.0)
+                }
+            }
+        }
+        catch {
+            # Telemetry read failures must never crash the stress watchdog loop
+        }
+
+        $remainingMs = [int](($DurationSec - $sw.Elapsed.TotalSeconds) * 1000)
+        $sleepMs = [Math]::Min($pollSec * 1000, [Math]::Max(200, $remainingMs))
+        Start-Sleep -Milliseconds $sleepMs
+    }
+
+    # Ensure process is stopped when duration completes
+    if (-not $Process.HasExited) {
+        Stop-ProcessTreeSafe -Process $Process
+    }
+    $sw.Stop()
+
+    # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
+    if ($status -eq 'PASS') {
+        $finalWhea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+        if ($finalWhea.Count -gt 0) {
+            $status = 'WHEA_ERROR'
+            $wheaHit = $finalWhea
+            if ($finalWhea[0].LogicalCore -ge 0) { $offendingCore = $finalWhea[0].LogicalCore }
+            $reason = "Post-run WHEA Event ID $($finalWhea[0].EventId) (APIC=$($finalWhea[0].ApicId), Core=$offendingCore)"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status          = $status
+        Passed          = ($status -eq 'PASS')
+        Reason          = $reason
+        ElapsedSec      = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        OffendingCore   = $offendingCore
+        WheaEvents      = $wheaHit
+        PeakTempC       = [Math]::Round($peakTemp, 2)
+        AvgTempC        = if ($tempSamples -gt 0) { [Math]::Round($tempSum / $tempSamples, 2) } else { 0.0 }
+        AvgReportedMhz  = if ($clockSamples -gt 0) { [Math]::Round($reportedSum / $clockSamples, 1) } else { 0.0 }
+        AvgEffectiveMhz = if ($clockSamples -gt 0) { [Math]::Round($effectiveSum / $clockSamples, 1) } else { 0.0 }
+        MinStretchRatio = [Math]::Round($stretchMin, 4)
+        AvgVcoreV       = if ($vcoreSamples -gt 0) { [Math]::Round($vcoreSum / $vcoreSamples, 4) } else { 0.0 }
+    }
+}

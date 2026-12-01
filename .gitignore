@@ -1,0 +1,25 @@
+# Build outputs & compiled binaries
+bin/
+obj/
+src/**/bin/
+src/**/obj/
+
+# Downloaded / staged third-party binaries & drivers
+vendor/
+
+# Runtime state, logs, working scratch files, and generated reports
+state/
+logs/
+work/
+reports/
+
+# Temp / OS artifacts
+*.tmp
+*.tmp.*
+*.bak
+*.bak.*
+*.log
+Pi - *.txt
+Thumbs.db
+.DS_Store
+.vs/

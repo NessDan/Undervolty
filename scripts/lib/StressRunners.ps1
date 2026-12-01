@@ -1,0 +1,671 @@
+#Requires -Version 7.0
+Set-StrictMode -Version Latest
+
+function Get-AffinityMaskForCores {
+    param(
+        [Parameter(Mandatory)][int[]]$Cores,
+        [int]$ThreadsPerCore = 2,
+        [bool]$UseSmt = $true
+    )
+    [uint64]$mask = 0
+    foreach ($c in $Cores) {
+        if ($UseSmt -and $ThreadsPerCore -ge 2) {
+            for ($t = 0; $t -lt $ThreadsPerCore; $t++) {
+                $mask = $mask -bor ([uint64]1 -shl ($c * $ThreadsPerCore + $t))
+            }
+        }
+        else {
+            $mask = $mask -bor ([uint64]1 -shl ($c * $ThreadsPerCore))
+        }
+    }
+    return $mask
+}
+
+function Get-LogicalThreadsForCores {
+    param(
+        [Parameter(Mandatory)][int[]]$Cores,
+        [int]$ThreadsPerCore = 2,
+        [bool]$UseSmt = $true
+    )
+    $threads = [System.Collections.Generic.List[int]]::new()
+    foreach ($c in $Cores) {
+        if ($UseSmt -and $ThreadsPerCore -ge 2) {
+            for ($t = 0; $t -lt $ThreadsPerCore; $t++) { $threads.Add($c * $ThreadsPerCore + $t) }
+        }
+        else {
+            $threads.Add($c * $ThreadsPerCore)
+        }
+    }
+    return $threads.ToArray()
+}
+
+function Invoke-SimulatedStressOutcome {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [string]$TestName,
+        [int[]]$TargetCores,
+        [bool]$IsCombined = $false,
+        [int]$SensitivityBias = 0
+    )
+    $s = Get-SmuSimulationState
+    $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+    $peakTemp = [double]$tel.latest.tctlC
+
+    if ($peakTemp -ge [double]$Config.Safety.maxTempC) {
+        return [PSCustomObject]@{
+            Status          = 'THERMAL_LIMIT'
+            Passed          = $false
+            Reason          = "[SIM] Thermal limit exceeded (${peakTemp}C >= $($Config.Safety.maxTempC)C)"
+            ElapsedSec      = 1.0
+            OffendingCore   = -1
+            WheaEvents      = @()
+            PeakTempC       = $peakTemp
+            AvgTempC        = $peakTemp
+            AvgReportedMhz  = 4750.0
+            AvgEffectiveMhz = 4720.0
+            MinStretchRatio = 0.99
+            AvgVcoreV       = $tel.latest.vcoreVidApproxV
+        }
+    }
+
+    foreach ($c in $TargetCores) {
+        $co = [int]$s.CurrentOffsets["$c"]
+        $limit = $s.TrueCrashLimits[$c] + $SensitivityBias
+        if ($IsCombined) {
+            $limit += $s.CombinedPenalty[$c]
+        }
+        if ($co -lt $limit) {
+            # Simulate a realistic hard-crash reboot or WHEA/calc error
+            $isHard = ($c -eq $s.SimulateHardCrashCore -and $co -le $s.SimulateHardCrashAtOrBelow)
+            if ($isHard) {
+                $s.HardCrashCount++
+                return [PSCustomObject]@{
+                    Status          = 'HARD_CRASH'
+                    Passed          = $false
+                    Reason          = "[SIM] Sudden reboot / WHEA 18 on core $c at CO $co (true limit $limit)"
+                    ElapsedSec      = 0.5
+                    OffendingCore   = $c
+                    WheaEvents      = @([PSCustomObject]@{ EventId = 18; ApicId = ($c * 2); LogicalCore = $c })
+                    PeakTempC       = $peakTemp
+                    AvgTempC        = $peakTemp
+                    AvgReportedMhz  = 4900.0
+                    AvgEffectiveMhz = 4870.0
+                    MinStretchRatio = 0.99
+                    AvgVcoreV       = $tel.latest.vcoreVidApproxV
+                }
+            }
+            $st = if (($c % 2) -eq 0) { 'CALC_ERROR' } else { 'WHEA_ERROR' }
+            return [PSCustomObject]@{
+                Status          = $st
+                Passed          = $false
+                Reason          = "[SIM] $st on core $c at CO $co (true limit $limit) during $TestName"
+                ElapsedSec      = 0.5
+                OffendingCore   = $c
+                WheaEvents      = if ($st -eq 'WHEA_ERROR') { @([PSCustomObject]@{ EventId = 19; ApicId = ($c * 2); LogicalCore = $c }) } else { @() }
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4900.0
+                AvgEffectiveMhz = 4870.0
+                MinStretchRatio = 0.99
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
+    }
+
+    $sel = $tel.latest.cores | Where-Object { $TargetCores -contains [int]$_.logicalCore }
+    $rep = if ($sel) { ($sel | Measure-Object -Property reportedClockMhz -Average).Average } else { 4850.0 }
+    $eff = if ($sel) { ($sel | Measure-Object -Property activeClockMhz -Average).Average } else { 4830.0 }
+    $sr  = if ($sel) { ($sel | Measure-Object -Property stretchRatio -Minimum).Minimum } else { 0.995 }
+
+    return [PSCustomObject]@{
+        Status          = 'PASS'
+        Passed          = $true
+        Reason          = ''
+        ElapsedSec      = 0.5
+        OffendingCore   = -1
+        WheaEvents      = @()
+        PeakTempC       = $peakTemp
+        AvgTempC        = $peakTemp
+        AvgReportedMhz  = [Math]::Round($rep, 1)
+        AvgEffectiveMhz = [Math]::Round($eff, 1)
+        MinStretchRatio = [Math]::Round($sr, 4)
+        AvgVcoreV       = $tel.latest.vcoreVidApproxV
+    }
+}
+
+function Invoke-YCruncherStress {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][int[]]$TargetCores,
+        [Parameter(Mandatory)][int]$DurationSec,
+        [ValidateSet('Kagari', 'Kizuna', 'Auto')]
+        [string]$BinaryProfile = 'Kizuna',
+        [string[]]$Tests = @('BKT', 'BBP', 'VT3'),
+        [int]$MemoryMB = 512,
+        [bool]$UseSmt = $true,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6,
+        [string]$Phase = '',
+        [string]$CoMapStr = '',
+        [bool]$IsCombined = $false
+    )
+    if (Test-SmuSimulationActive) {
+        $bias = if ($BinaryProfile -eq 'Kagari') { 0 } else { 1 }
+        return Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
+            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias
+    }
+
+    $exePath = switch ($BinaryProfile) {
+        'Kagari' { Join-Path $Config.Paths.YCruncherBin '19-ZN2 ~ Kagari.exe' }
+        'Kizuna' { Join-Path $Config.Paths.YCruncherBin '22-ZN4 ~ Kizuna.exe' }
+        default  { $Config.Paths.YCruncherExe }
+    }
+    if (-not (Test-Path $exePath)) {
+        $exePath = $Config.Paths.YCruncherExe
+    }
+    if (-not (Test-Path $exePath)) {
+        throw "y-cruncher executable not found at '$exePath'. Run Setup-Environment.ps1 first."
+    }
+
+    $workDir = Join-Path $Config.Paths.WorkDir 'ycruncher'
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+    $cfgPath = Join-Path $workDir 'stress_run.cfg'
+    $stdoutLog = Join-Path $workDir 'stdout.log'
+    $stderrLog = Join-Path $workDir 'stderr.log'
+    Remove-Item $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
+
+    $logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
+    $perTestSec = [Math]::Max(20, [int][Math]::Floor($DurationSec / [Math]::Max(1, $Tests.Count)))
+    $totalMemBytes = [int64]$MemoryMB * 1024L * 1024L
+    $testsBlock = ($Tests | ForEach-Object { "            `"$_`"" }) -join "`n"
+    $coresBlock = ($logicalThreads -join ' ')
+
+    $cfgContent = @"
+{
+    Action : "StressTest"
+    StressTest : {
+        AllocateLocally : "true"
+        LogicalCores : [$coresBlock]
+        TotalMemory : $totalMemBytes
+        SecondsPerTest : $perTestSec
+        SecondsTotal : $DurationSec
+        StopOnError : "true"
+        Tests : [
+$testsBlock
+        ]
+    }
+}
+"@
+    Set-Content -Path $cfgPath -Value $cfgContent -Encoding ascii
+
+    $startUtc = [DateTime]::UtcNow
+    $argList = @('pause:-2', 'skip-warnings', 'priority:0', 'config', "`"$cfgPath`"")
+    $proc = Start-Process -FilePath $exePath -ArgumentList $argList `
+        -WorkingDirectory (Split-Path -Path $exePath -Parent) `
+        -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
+        -NoNewWindow -PassThru
+
+    $readSharedText = {
+        param([string]$p)
+        if (-not (Test-Path $p)) { return '' }
+        try {
+            $fs = [System.IO.FileStream]::new($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $sr = [System.IO.StreamReader]::new($fs)
+                return $sr.ReadToEnd()
+            }
+            finally { $fs.Dispose() }
+        }
+        catch { return '' }
+    }
+
+    $errorPatterns = 'Coefficient is too large|Hardware Error|Logical Error|Computation failed|Exception|Mismatch|CORRUPTION|Error\(s\) Detected'
+    $liveCheck = {
+        $txt = (& $readSharedText $stdoutLog) + "`n" + (& $readSharedText $stderrLog)
+        if ($txt -match $errorPatterns) {
+            $m = ($txt -split "`r?`n" | Where-Object { $_ -match $errorPatterns } | Select-Object -First 1)
+            return "y-cruncher reported error: $m"
+        }
+        return $null
+    }
+
+    try {
+        $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
+            -DurationSec ($DurationSec + 15) -StartUtc $startUtc `
+            -Phase $Phase -TestName "yCruncher-$BinaryProfile($($Tests -join '+'))" `
+            -TargetCores $TargetCores -CoMapStr $CoMapStr `
+            -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -LiveErrorCheck $liveCheck -ExpectNaturalExit
+    }
+    finally {
+        Stop-ProcessTreeSafe -Process $proc
+        $proc.Dispose()
+    }
+
+    return $result
+}
+
+function Invoke-Prime95Stress {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][int[]]$TargetCores,
+        [Parameter(Mandatory)][int]$DurationSec,
+        [ValidateSet('SSE_Huge', 'SSE_Large', 'AVX2_Small', 'AVX2_720K', 'Blend_AllCore')]
+        [string]$Preset = 'SSE_Huge',
+        [bool]$UseSmt = $true,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6,
+        [string]$Phase = '',
+        [string]$CoMapStr = '',
+        [bool]$IsCombined = $false
+    )
+    if (Test-SmuSimulationActive) {
+        $bias = if ($Preset -like 'SSE*') { 0 } else { 1 }
+        return Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
+            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias
+    }
+
+    $srcExe = $Config.Paths.Prime95Exe
+    if (-not (Test-Path $srcExe)) {
+        throw "prime95.exe not found at '$srcExe'. Run Setup-Environment.ps1 first."
+    }
+
+    # Copy Prime95 into an isolated working dir so we NEVER overwrite user's Downloads copy
+    $workDir = Join-Path $Config.Paths.WorkDir 'prime95'
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+    $workExe = Join-Path $workDir 'prime95.exe'
+    if (-not (Test-Path $workExe)) {
+        Copy-Item -Path (Join-Path (Split-Path $srcExe -Parent) '*') -Destination $workDir -Force
+    }
+
+    $resultsFile = Join-Path $workDir 'results.txt'
+    Remove-Item $resultsFile -Force -ErrorAction SilentlyContinue
+
+    $logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
+    $threadCount = $logicalThreads.Count
+    $mask = Get-AffinityMaskForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
+    $maskHex = '0x{0:X}' -f $mask
+
+    $p = switch ($Preset) {
+        'SSE_Huge'      { @{ Avx = 0; Avx2 = 0; Fma3 = 0; Avx512 = 0; MinFft = 4096; MaxFft = 32768; Mem = 1024 } }
+        'SSE_Large'     { @{ Avx = 0; Avx2 = 0; Fma3 = 0; Avx512 = 0; MinFft = 128;  MaxFft = 4096;  Mem = 512  } }
+        'AVX2_Small'    { @{ Avx = 1; Avx2 = 1; Fma3 = 1; Avx512 = 0; MinFft = 36;   MaxFft = 248;   Mem = 0    } }
+        'AVX2_720K'     { @{ Avx = 1; Avx2 = 1; Fma3 = 1; Avx512 = 0; MinFft = 720;  MaxFft = 720;   Mem = 0    } }
+        'Blend_AllCore' { @{ Avx = 1; Avx2 = 1; Fma3 = 1; Avx512 = 0; MinFft = 8;    MaxFft = 8192;  Mem = 4096 } }
+    }
+
+    $localTxt = @"
+V24OptionsConverted=1
+WGUID_version=2
+StressTester=1
+UsePrimenet=0
+MinTortureFFT=$($p.MinFft)
+MaxTortureFFT=$($p.MaxFft)
+TortureMem=$($p.Mem)
+TortureTime=3
+TortureWeak=0
+TortureThreads=$threadCount
+TortureHyperthreading=$(if ($UseSmt) { 1 } else { 0 })
+CpuSupportsAVX=$($p.Avx)
+CpuSupportsAVX2=$($p.Avx2)
+CpuSupportsFMA3=$($p.Fma3)
+CpuSupportsAVX512F=$($p.Avx512)
+"@
+    $primeTxt = @"
+V24OptionsConverted=1
+StressTester=1
+UsePrimenet=0
+AskBeforeEnding=0
+MergeWindows=12
+NumCPUs=$threadCount
+"@
+    Set-Content -Path (Join-Path $workDir 'local.txt') -Value $localTxt -Encoding ascii
+    Set-Content -Path (Join-Path $workDir 'prime.txt') -Value $primeTxt -Encoding ascii
+
+    $startUtc = [DateTime]::UtcNow
+    # Launch Prime95 through SmuCtl run-pinned so affinity is inherited from instruction 0
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Config.Paths.SmuCtlExe
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    foreach ($a in @('run-pinned', '--mask', $maskHex, '--cwd', $workDir, '--exe', $workExe, '--pass', '-t')) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+
+    $liveCheck = {
+        if (Test-Path $resultsFile) {
+            $txt = Get-Content -Path $resultsFile -Raw -ErrorAction SilentlyContinue
+            if ($txt -and $txt -match 'FATAL ERROR|Rounding was|HARDWARE FAILURE|ILLEGAL SUMOUT|Possible hardware failure') {
+                $line = ($txt -split "`r?`n" | Where-Object { $_ -match 'FATAL ERROR|Rounding|HARDWARE FAILURE|ILLEGAL SUMOUT' } | Select-Object -First 1)
+                return "Prime95 error in results.txt: $line"
+            }
+        }
+        return $null
+    }
+
+    try {
+        $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
+            -DurationSec $DurationSec -StartUtc $startUtc `
+            -Phase $Phase -TestName "Prime95-$Preset" `
+            -TargetCores $TargetCores -CoMapStr $CoMapStr `
+            -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -LiveErrorCheck $liveCheck
+    }
+    finally {
+        # Ensure prime95.exe child is definitely killed cleanly
+        Get-Process -Name 'prime95' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $workExe } | Stop-Process -Force -ErrorAction SilentlyContinue
+        $proc.Dispose()
+    }
+
+    return $result
+}
+
+function Invoke-PulseStress {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][int]$TargetCore, # -1 = rotate across all cores
+        [Parameter(Mandatory)][int]$DurationSec,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6,
+        [string]$Phase = '',
+        [string]$CoMapStr = '',
+        [bool]$IsCombined = $false
+    )
+    $coresList = if ($TargetCore -lt 0) { @(0..($PhysicalCores - 1)) } else { @($TargetCore) }
+    if (Test-SmuSimulationActive) {
+        return Invoke-SimulatedStressOutcome -Config $Config -TestName 'TransientPulse' `
+            -TargetCores $coresList -IsCombined $IsCombined -SensitivityBias 0
+    }
+
+    $startUtc = [DateTime]::UtcNow
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Config.Paths.SmuCtlExe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in @('pulse', '--core', "$TargetCore", '--duration-sec', "$DurationSec", '--threads', '2')) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+    try {
+        $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
+            -DurationSec ($DurationSec + 20) -StartUtc $startUtc `
+            -Phase $Phase -TestName "Pulse(core=$TargetCore)" `
+            -TargetCores $coresList -CoMapStr $CoMapStr `
+            -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -ExpectNaturalExit
+    }
+    finally {
+        $stdout = if ($stdoutTask.Wait(2000)) { $stdoutTask.Result } else { '' }
+        $proc.Dispose()
+    }
+
+    if ($result.Status -eq 'PASS' -and $stdout) {
+        try {
+            $j = $stdout | ConvertFrom-Json
+            if (-not $j.ok) {
+                $result.Status = 'CALC_ERROR'
+                $result.Passed = $false
+                $result.Reason = "Pulse checksum mismatch: $($j.firstError)"
+            }
+        }
+        catch { /* ignore non-json tail */ }
+    }
+
+    return $result
+}
+
+function Invoke-PerCoreMicroBench {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][int]$Core,
+        [int]$DurationSec = 6
+    )
+    if (Test-SmuSimulationActive) {
+        $s = Get-SmuSimulationState
+        $co = [int]$s.CurrentOffsets["$Core"]
+        $knee = $s.ClockStretchKnees[$Core]
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
+        # Simulate throughput rising gently with negative CO until knee, then dropping due to clock stretching!
+        $gain = [Math]::Min(-$co, -$knee) * 18.0
+        $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 95.0 } else { 0.0 }
+        $score = [Math]::Round(4300.0 + $gain - $stretchPenalty + ($Core * 12.0), 2)
+        return [PSCustomObject]@{
+            Ok              = $true
+            Core            = $Core
+            CoOffset        = $co
+            ScoreOpsPerSec  = $score
+            ReportedMhz     = $cTel.reportedClockMhz
+            EffectiveMhz    = $cTel.activeClockMhz
+            StretchRatio    = $cTel.stretchRatio
+            TctlC           = $tel.latest.tctlC
+        }
+    }
+
+    # Start bench asynchronously so we can sample live SMU telemetry mid-load for true clock-stretch ratio!
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Config.Paths.SmuCtlExe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$DurationSec")) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+
+    # Wait 1.5s for boost steady-state, then take mid-load telemetry samples
+    Start-Sleep -Milliseconds 1500
+    $repVals = [System.Collections.Generic.List[double]]::new()
+    $effVals = [System.Collections.Generic.List[double]]::new()
+    $srVals = [System.Collections.Generic.List[double]]::new()
+    $tempVals = [System.Collections.Generic.List[double]]::new()
+
+    while (-not $proc.HasExited) {
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
+        if ($null -ne $tel -and $tel.ok -and $null -ne $tel.latest) {
+            if ($null -ne $tel.latest.tctlC) { $tempVals.Add([double]$tel.latest.tctlC) }
+            $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
+            if ($null -ne $cTel) {
+                $repVals.Add([double]$cTel.reportedClockMhz)
+                if ($null -ne $cTel.activeClockMhz) { $effVals.Add([double]$cTel.activeClockMhz) }
+                if ($null -ne $cTel.stretchRatio) { $srVals.Add([double]$cTel.stretchRatio) }
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    $outText = if ($outTask.Wait(3000)) { $outTask.Result } else { '' }
+    $exitCode = $proc.ExitCode
+    $proc.Dispose()
+
+    $j = $null
+    try { $j = $outText | ConvertFrom-Json } catch {}
+    $ok = ($exitCode -eq 0 -and $null -ne $j -and $j.ok)
+
+    return [PSCustomObject]@{
+        Ok             = $ok
+        Core           = $Core
+        ScoreOpsPerSec = if ($j) { [double]$j.scoreOpsPerSec } else { 0.0 }
+        ReportedMhz    = if ($repVals.Count -gt 0) { [Math]::Round(($repVals | Measure-Object -Average).Average, 1) } else { 0.0 }
+        EffectiveMhz   = if ($effVals.Count -gt 0) { [Math]::Round(($effVals | Measure-Object -Average).Average, 1) } else { 0.0 }
+        StretchRatio   = if ($srVals.Count -gt 0) { [Math]::Round(($srVals | Measure-Object -Average).Average, 4) } else { 1.0 }
+        TctlC          = if ($tempVals.Count -gt 0) { [Math]::Round(($tempVals | Measure-Object -Maximum).Maximum, 2) } else { 0.0 }
+    }
+}
+
+function Invoke-YCruncherBench {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [ValidateSet('25m', '50m', '250m')]
+        [string]$Digits = '50m',
+        [switch]$SingleCore,
+        [int]$Core = 0
+    )
+    if (Test-SmuSimulationActive) {
+        $s = Get-SmuSimulationState
+        $avgCo = 0.0
+        for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
+        $avgCo /= $s.CoreCount
+        $pptBonus = [Math]::Min(1.0, ($s.CurrentPptW - 75) / 50.0) * 0.14
+        $fmaxBonus = ($s.CurrentFmaxMhz - 4750) / 200.0 * 0.04
+        $coBonus = (-$avgCo / 30.0) * 0.07
+        $baseSec = if ($SingleCore) { 4.8 } else { 2.2 }
+        $timeSec = [Math]::Round($baseSec / (1.0 + $pptBonus + $fmaxBonus + $coBonus), 3)
+        return [PSCustomObject]@{
+            Ok              = $true
+            Digits          = $Digits
+            SingleCore      = [bool]$SingleCore
+            ComputeTimeSec  = $timeSec
+            WallTimeSec     = [Math]::Round($timeSec + 0.08, 3)
+            PeakTempC       = (Get-SmuTelemetry -Config $Config -IntervalMs 50).latest.tctlC
+        }
+    }
+
+    $exe = $Config.Paths.YCruncherExe
+    if (-not (Test-Path $exe)) {
+        return [PSCustomObject]@{ Ok = $false; Reason = 'y-cruncher.exe not found' }
+    }
+    $workDir = Join-Path $Config.Paths.WorkDir 'yc_bench'
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+    $ycArgs = @('pause:-2', 'skip-warnings', 'bench', $Digits, '-od:0')
+    if ($SingleCore) { $ycArgs += @('-TD:1', '-PF:none') }
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    if ($SingleCore) {
+        $maskHex = '0x{0:X}' -f (Get-AffinityMaskForCores -Cores @($Core) -ThreadsPerCore 2 -UseSmt $false)
+        $psi.FileName = $Config.Paths.SmuCtlExe
+        foreach ($a in @('run-pinned', '--mask', $maskHex, '--cwd', $workDir, '--exe', $exe, '--pass') + $ycArgs) {
+            $psi.ArgumentList.Add($a)
+        }
+    }
+    else {
+        $psi.FileName = $exe
+        foreach ($a in $ycArgs) { $psi.ArgumentList.Add($a) }
+    }
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $peakTemp = 0.0
+    while (-not $proc.HasExited) {
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
+        if ($tel -and $tel.ok -and $tel.latest.tctlC -and [double]$tel.latest.tctlC -gt $peakTemp) {
+            $peakTemp = [double]$tel.latest.tctlC
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+    $code = $proc.ExitCode
+    $proc.Dispose()
+    Remove-Item (Join-Path $workDir 'Pi - *.txt') -Force -ErrorAction SilentlyContinue
+
+    $compSec = 0.0
+    $wallSec = 0.0
+    if ($out -match 'Total Computation Time:\s+([\d\.]+)\s+seconds') { $compSec = [double]$Matches[1] }
+    if ($out -match 'Start-to-End Wall Time:\s+([\d\.]+)\s+seconds') { $wallSec = [double]$Matches[1] }
+
+    return [PSCustomObject]@{
+        Ok             = ($code -eq 0 -and $compSec -gt 0)
+        Digits         = $Digits
+        SingleCore     = [bool]$SingleCore
+        ComputeTimeSec = $compSec
+        WallTimeSec    = $wallSec
+        PeakTempC      = [Math]::Round($peakTemp, 2)
+    }
+}
+
+function Invoke-Cinebench2024 {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [ValidateSet('Multi', 'Single')]
+        [string]$Mode = 'Multi'
+    )
+    if (Test-SmuSimulationActive) {
+        $s = Get-SmuSimulationState
+        $avgCo = 0.0
+        for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
+        $avgCo /= $s.CoreCount
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        if ($Mode -eq 'Multi') {
+            $pptGain = [Math]::Min(120, [Math]::Max(0, ($s.CurrentPptW - 88) * 1.8))
+            $coGain = (-$avgCo) * 2.2
+            $fmaxGain = ($s.CurrentFmaxMhz - 4750) * 0.15
+            $score = [Math]::Round(760 + $pptGain + $coGain + $fmaxGain, 1)
+        }
+        else {
+            $bestCo = ($s.CurrentOffsets.Values | Measure-Object -Minimum).Minimum
+            $score = [Math]::Round(104 + (($s.CurrentFmaxMhz - 4750) * 0.025) + ((-$bestCo) * 0.09), 1)
+        }
+        return [PSCustomObject]@{
+            Ok        = $true
+            Mode      = $Mode
+            Score     = $score
+            PeakTempC = $tel.latest.tctlC
+        }
+    }
+
+    $cbExe = $Config.Paths.CinebenchExe
+    if (-not (Test-Path $cbExe)) {
+        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; Reason = "Cinebench 2024 not found at $cbExe" }
+    }
+
+    $flag = if ($Mode -eq 'Multi') { 'g_CinebenchCpuXTest=true' } else { 'g_CinebenchCpu1Test=true' }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $cbExe
+    $psi.WorkingDirectory = (Split-Path $cbExe -Parent)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in @($flag, 'g_CinebenchMinimumTestDuration=1', 'g_acceptDisclaimer=true')) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $peakTemp = 0.0
+    $maxWait = [DateTime]::UtcNow.AddMinutes(15)
+    while (-not $proc.HasExited -and [DateTime]::UtcNow -lt $maxWait) {
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
+        if ($tel -and $tel.ok -and $tel.latest.tctlC -and [double]$tel.latest.tctlC -gt $peakTemp) {
+            $peakTemp = [double]$tel.latest.tctlC
+        }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $proc.HasExited) {
+        Stop-ProcessTreeSafe -Process $proc
+        $proc.Dispose()
+        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; Reason = 'Cinebench timed out' }
+    }
+
+    $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+    $proc.Dispose()
+
+    $score = 0.0
+    if ($out -match 'CB\s+([\d\.]+)') {
+        $score = [double]$Matches[1]
+    }
+    return [PSCustomObject]@{
+        Ok        = ($score -gt 0)
+        Mode      = $Mode
+        Score     = $score
+        PeakTempC = [Math]::Round($peakTemp, 2)
+    }
+}
