@@ -28,7 +28,8 @@ param(
     [switch]$SkipBootGrace,
     [switch]$Simulate,
     [string]$SimInjectRebootPhase = '',
-    [string]$StatePathOverride = ''
+    [string]$StatePathOverride = '',
+    [string]$RuntimeRootOverride = ''
 )
 
 Set-StrictMode -Version Latest
@@ -44,6 +45,15 @@ $cfg = if ($ConfigPath) {
     Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
 } else {
     Get-UndervoltConfig -ProfileName $Profile
+}
+if ($RuntimeRootOverride) {
+    $cfg.Paths.StateDir     = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile    = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.LogsDir      = Join-Path $RuntimeRootOverride 'logs'
+    $cfg.Paths.EventsLog    = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+    $cfg.Paths.TelemetryCsv = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+    $cfg.Paths.WorkDir      = Join-Path $RuntimeRootOverride 'work'
+    $cfg.Paths.ReportsDir   = Join-Path $RuntimeRootOverride 'reports'
 }
 if ($StatePathOverride) {
     $cfg.Paths.StateFile = $StatePathOverride
@@ -66,6 +76,124 @@ else {
 }
 
 # --- Helpers ---
+
+function Enable-UnattendedSleepGuard {
+    if ($Simulate) { return }
+    try {
+        if (-not ('UndervoltFinder.NativePower' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+namespace UndervoltFinder {
+    public static class NativePower {
+        [DllImport("kernel32.dll")]
+        public static extern uint SetThreadExecutionState(uint esFlags);
+    }
+}
+"@ -ErrorAction Stop
+        }
+        # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_AWAYMODE_REQUIRED (0x00000040)
+        [void][UndervoltFinder.NativePower]::SetThreadExecutionState([uint32]0x80000041)
+    } catch {}
+    try {
+        & powercfg /change standby-timeout-ac 0 2>&1 | Out-Null
+        & powercfg /change hibernate-timeout-ac 0 2>&1 | Out-Null
+    } catch {}
+}
+
+function Disable-UnattendedSleepGuard {
+    if ($Simulate) { return }
+    try {
+        if ('UndervoltFinder.NativePower' -as [type]) {
+            [void][UndervoltFinder.NativePower]::SetThreadExecutionState([uint32]0x80000000)
+        }
+    } catch {}
+}
+
+function Get-SmuInfoWithRetry {
+    param([int]$MaxAttempts = 5, [int]$DelaySec = 3)
+    if ($Simulate) { return (Get-SmuInfo -Config $cfg) }
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            return (Get-SmuInfo -Config $cfg)
+        }
+        catch {
+            $lastErr = $_
+            if ($attempt -lt $MaxAttempts) {
+                Write-Host "[WARN] SmuCtl info attempt $attempt/$MaxAttempts failed ($($_.Exception.Message)); waiting ${DelaySec}s for PawnIO..." -ForegroundColor Yellow
+                Start-Sleep -Seconds $DelaySec
+            }
+        }
+    }
+    throw $lastErr
+}
+
+function Ensure-ResumeScheduledTask {
+    if ($Simulate) { return }
+    try {
+        $pwshPath = (Get-Command pwsh).Source
+        $scriptFull = (Resolve-Path $PSCommandPath).Path
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
+            -Argument "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$scriptFull`" -Profile $Profile" `
+            -WorkingDirectory $cfg.RepoRoot
+        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
+        $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
+
+        Register-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Action $taskAction `
+            -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+
+        Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_VERIFIED' -Level 'INFO' `
+            -Message "Crash-resume Scheduled Task 'UndervoltFinder-Resume' armed for $currentUser ($scriptFull, Profile=$Profile)."
+    }
+    catch {
+        Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_WARN' -Level 'WARN' `
+            -Message "Could not auto-register UndervoltFinder-Resume Scheduled Task: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-LivePreFlightChecks {
+    param([Parameter(Mandatory)][hashtable]$State)
+    if ($Simulate) { return }
+
+    # 1. Check AutoLogon status so unattended crash recovery isn't silently unarmed
+    try {
+        $wl = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+        $auto = [string](Get-Prop $wl 'AutoAdminLogon' '')
+        $defUser = [string](Get-Prop $wl 'DefaultUserName' '')
+        if ($auto -ne '1' -or [string]::IsNullOrWhiteSpace($defUser)) {
+            Write-Host ""
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Yellow
+            Write-Host "  WARNING: Windows AutoLogon is DISABLED (AutoAdminLogon='$auto')" -ForegroundColor Yellow
+            Write-Host "  If a hard crash occurs, Windows will pause at the login screen" -ForegroundColor Yellow
+            Write-Host "  until you sign in. Run Option 2 in Run-UndervoltFinder.bat!" -ForegroundColor Yellow
+            Write-Host "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" -ForegroundColor Yellow
+            Write-RunEvent -Config $cfg -EventType 'AUTOLOGON_DISABLED' -Level 'WARN' `
+                -Message "Windows AutoLogon is currently disabled (AutoAdminLogon='$auto'); crash recovery requires Option 2."
+        }
+        elseif (($defUser -ne $env:USERNAME) -and ($defUser -notlike "*\$($env:USERNAME)")) {
+            Write-RunEvent -Config $cfg -EventType 'AUTOLOGON_USER_MISMATCH' -Level 'WARN' `
+                -Message "AutoLogon DefaultUserName is '$defUser' while active user is '$env:USERNAME'; verify target account."
+        }
+    } catch {}
+
+    # 2. Check live BIOS FMax vs saved state FMax (detects Clear CMOS or BIOS profile reset on resume)
+    try {
+        $liveHw = Get-SmuInfoWithRetry
+        $liveFmax = [int](Get-Prop $liveHw.pbo 'fmaxMhz' 0)
+        $savedFmax = [int](Get-Prop $State.hardware 'initialFmaxMhz' 0)
+        if ($liveFmax -gt 0 -and $savedFmax -gt 0 -and [Math]::Abs($liveFmax - $savedFmax) -ge 50) {
+            Write-RunEvent -Config $cfg -EventType 'BIOS_DRIFT_WARNING' -Level 'WARN' `
+                -Message "Live BIOS FMax ($liveFmax MHz) differs from saved state ($savedFmax MHz) — likely Clear CMOS or BIOS reset! Re-apply BIOS PBO settings or restart with -Fresh."
+        }
+    }
+    catch {
+        Write-RunEvent -Config $cfg -EventType 'PREFLIGHT_HW_WARN' -Level 'WARN' `
+            -Message "Live hardware pre-flight check warning: $($_.Exception.Message)"
+    }
+}
 
 function Format-CoMapString {
     param([hashtable]$Map)
@@ -436,12 +564,16 @@ function Wait-BootGraceCountdown {
 
     Write-Host "Press [Q] or [Ctrl+C] within ${grace}s to PAUSE/ABORT before resuming tests..." -ForegroundColor Yellow
     for ($s = $grace; $s -gt 0; $s--) {
-        if ([Console]::KeyAvailable) {
-            $key = [Console]::ReadKey($true)
-            if ($key.Key -eq 'Q' -or $key.Key -eq 'Escape') {
-                Write-Host "Paused by user request. Run scripts/Start-OverclockFinder.ps1 when ready to resume." -ForegroundColor Yellow
-                exit 0
-            }
+        if (-not [Console]::IsInputRedirected) {
+            try {
+                if ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    if ($key.Key -eq 'Q' -or $key.Key -eq 'Escape') {
+                        Write-Host "Paused by user request. Run scripts/Start-OverclockFinder.ps1 when ready to resume." -ForegroundColor Yellow
+                        exit 0
+                    }
+                }
+            } catch {}
         }
         Write-Host -NoNewline "`rResuming in ${s}s...  " -ForegroundColor Yellow
         Start-Sleep -Seconds 1
@@ -469,11 +601,20 @@ function Invoke-BenchmarkSuite {
     $mcPeak = 0.0
     for ($r = 1; $r -le $CbRepeats; $r++) {
         $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+        if (-not $cb.Ok) {
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                -Message "$Label Cinebench 2024 Multi $r/$CbRepeats failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
+            $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+        }
         if ($cb.Ok) {
             $mcScores.Add([double]$cb.Score)
             if ($cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
             Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
                 -Message "$Label Cinebench 2024 Multi $r/$CbRepeats = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
+        }
+        else {
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                -Message "$Label Cinebench 2024 Multi $r/$CbRepeats retry failed ($(Get-Prop $cb 'Reason' 'no score')); skipping pass."
         }
     }
     $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
@@ -483,18 +624,27 @@ function Invoke-BenchmarkSuite {
     $scPeak = 0.0
     for ($r = 1; $r -le $CbRepeats; $r++) {
         $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+        if (-not $cb1.Ok) {
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                -Message "$Label Cinebench 2024 Single $r/$CbRepeats failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+            $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+        }
         if ($cb1.Ok) {
             $scScores.Add([double]$cb1.Score)
             if ($cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
             Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
                 -Message "$Label Cinebench 2024 Single $r/$CbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
         }
+        else {
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                -Message "$Label Cinebench 2024 Single $r/$CbRepeats retry failed ($(Get-Prop $cb1 'Reason' 'no score')); skipping pass."
+        }
     }
     $scAvg = if ($scScores.Count -gt 0) { [Math]::Round(($scScores | Measure-Object -Average).Average, 1) } else { 0.0 }
 
-    # 3. y-cruncher Multi & Single
-    $ycMc = Invoke-YCruncherBench -Config $cfg -Digits 50m
-    $ycSc = Invoke-YCruncherBench -Config $cfg -Digits 25m -SingleCore -Core 0
+    # 3. y-cruncher Multi (250m sustained ~7s) & Single (50m ~5s)
+    $ycMc = Invoke-YCruncherBench -Config $cfg -Digits 250m
+    $ycSc = Invoke-YCruncherBench -Config $cfg -Digits 50m -SingleCore -Core 0
 
     # 4. Per-Core MicroBench + Effective Clock / Stretch telemetry
     $perCore = [ordered]@{}
@@ -510,7 +660,7 @@ function Invoke-BenchmarkSuite {
     }
 
     Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_DONE' -Level 'SUCCESS' `
-        -Message "$Label results: CB24 Multi=$mcAvg pts, Single=$scAvg pts | yC-50m=$($ycMc.ComputeTimeSec)s, yC-25m-1T=$($ycSc.ComputeTimeSec)s"
+        -Message "$Label results: CB24 Multi=$mcAvg pts, Single=$scAvg pts | yC-250m=$($ycMc.ComputeTimeSec)s, yC-50m-1T=$($ycSc.ComputeTimeSec)s"
 
     return [ordered]@{
         timestampUtc    = [DateTime]::UtcNow.ToString('O')
@@ -566,11 +716,11 @@ function Invoke-Phase1PboEnvelope {
             Set-SmuPbo -Config $cfg -Ppt $cand.ppt -Tdc $cand.tdc -Edc $cand.edc -Tctl ([int]$hardTemp) -Scalar $scalar | Out-Null
         }
 
-        # Short thermal soak + deterministic y-cruncher 50m Multi benchmark
+        # Short thermal soak + sustained y-cruncher 250m Multi benchmark (~7s)
         $allCores = @(0..([int]$State.hardware.physicalCores - 1))
         $soak = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $sweepSec `
             -BinaryProfile Kizuna -Tests @('BKT', 'VT3') -MemoryMB 512 -Phase 'Phase1_PboEnvelope' -CoMapStr 'all:0'
-        $bench = if ($soak.Passed) { Invoke-YCruncherBench -Config $cfg -Digits 50m } else { [PSCustomObject]@{ Ok = $false; ComputeTimeSec = 999.0; PeakTempC = $soak.PeakTempC } }
+        $bench = if ($soak.Passed) { Invoke-YCruncherBench -Config $cfg -Digits 250m } else { [PSCustomObject]@{ Ok = $false; ComputeTimeSec = 999.0; PeakTempC = $soak.PeakTempC } }
         End-GuardedTest -State $State
 
         $peakT = [Math]::Max([double]$soak.PeakTempC, [double]($bench.PeakTempC ?? 0))
@@ -592,7 +742,7 @@ function Invoke-Phase1PboEnvelope {
         Save-State -State $State
 
         Write-RunEvent -Config $cfg -Phase 'Phase1_PboEnvelope' -EventType 'PBO_RESULT' `
-            -Message "Candidate '$($cand.name)': ok=$($entry.ok), yC-50m=$($entry.computeTimeSec)s, peakTemp=$($entry.peakTempC)C"
+            -Message "Candidate '$($cand.name)': ok=$($entry.ok), yC-250m=$($entry.computeTimeSec)s, peakTemp=$($entry.peakTempC)C"
     }
 
     # Pick fastest passing candidate within targetTemp (fallback to fastest passing under hardTemp)
@@ -617,7 +767,7 @@ function Invoke-Phase1PboEnvelope {
             foreach ($drop in @($cfg.PboSweep.testFmaxStepsDownMhz | Where-Object { $_ -gt 0 })) {
                 $tryFmax = $baseFmax - [int]$drop
                 Set-SmuPbo -Config $cfg -Ppt $winner.ppt -Tdc $winner.tdc -Edc $winner.edc -Fmax $tryFmax -Scalar $scalar | Out-Null
-                $b = Invoke-YCruncherBench -Config $cfg -Digits 50m
+                $b = Invoke-YCruncherBench -Config $cfg -Digits 250m
                 if ($b.Ok -and $b.PeakTempC -le $targetTemp) {
                     $bestFmax = $tryFmax
                     break
@@ -683,22 +833,30 @@ function Invoke-Phase2BinarySearch {
     $physCores = [int]$State.hardware.physicalCores
     $gran = [Math]::Max(1, [int]$cfg.Profile.binarySearchStepGranularity)
     $coMin = [int]$State.hardware.coMin
+    $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -15)
+    $maxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchMaxStep' 10))
 
     for ($k = 0; $k -lt $physCores; $k++) {
         $cs = $State.cores["$k"]
         if ($cs.bsDone) { continue }
 
         Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
-            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound))..."
+            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), coMin=$coMin, maxStep=$maxStep)..."
 
         while (([int]$cs.bsPassBound - [int]$cs.bsFailBound) -gt $gran) {
-            # Smart first probe at -20 (typical Zen 4 starting point)
+            # Conservative first probe (-15) and capped downward jumps (<= maxStep) until first failure brackets the cliff
             if (-not $cs.bsInitialized) {
-                $probe = [Math]::Max($coMin, -20)
+                $probe = [Math]::Max($coMin, $initProbe)
                 $cs['bsInitialized'] = $true
             }
             else {
-                $probe = [int][Math]::Floor(([int]$cs.bsFailBound + [int]$cs.bsPassBound) / 2.0)
+                $mid = [int][Math]::Floor(([int]$cs.bsFailBound + [int]$cs.bsPassBound) / 2.0)
+                if ([int]$cs.bsFailBound -lt $coMin -and $mid -lt ([int]$cs.bsPassBound - $maxStep)) {
+                    $probe = [Math]::Max($coMin, [int]$cs.bsPassBound - $maxStep)
+                }
+                else {
+                    $probe = $mid
+                }
             }
             # Avoid re-testing boundary
             if ($probe -le [int]$cs.bsFailBound) { $probe = [int]$cs.bsFailBound + 1 }
@@ -715,7 +873,12 @@ function Invoke-Phase2BinarySearch {
             Reset-SmuCo -Config $cfg | Out-Null
             End-GuardedTest -State $State
 
-            if ($res.Passed) {
+            if ($res.Passed -and $res.MinStretchRatio -gt 0 -and $res.MinStretchRatio -lt 0.92) {
+                Record-FailureAndBackoff -State $State -Phase 'Phase2_BinarySearch' `
+                    -Reason "Severe clock stretching detected in Phase 2 (ratio=$($res.MinStretchRatio) < 0.92)" `
+                    -ErrorType 'CLOCK_STRETCH' -TargetCore $k -CandidateOffset $probe -AttributedCore $k
+            }
+            elseif ($res.Passed) {
                 $cs['bsPassBound'] = $probe
                 $cs['consecutiveCrashes'] = 0
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PROBE_PASS' -Level 'SUCCESS' `
@@ -1211,46 +1374,64 @@ function Invoke-Phase7FinalReport {
 
 Wait-BootGraceCountdown
 
-$stateFile = $cfg.Paths.StateFile
-if ($Fresh -and (Test-Path $stateFile)) {
-    $archive = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
-    Move-Item -Path $stateFile -Destination $archive -Force
-    Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Message "Archived previous state to $archive"
-}
+try {
+    Enable-UnattendedSleepGuard
 
-[hashtable]$state = if (Test-Path $stateFile) {
-    Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile"
-    (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
-} else {
-    $hwInfo = Get-SmuInfo -Config $cfg
-    $init = New-InitialState -HwInfo $hwInfo
-    Save-State -State $init
-    Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
-        -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName))"
-    $init
-}
-
-if ($state.status -eq 'COMPLETED') {
-    Write-RunEvent -Config $cfg -EventType 'ALREADY_COMPLETED' -Level 'SUCCESS' `
-        -Message "This run is already COMPLETED. Pass -Fresh to start a new run, or open reports/FINAL_REPORT.md."
-    Export-FinalArtifacts -Config $cfg -State $state | Out-Null
-    exit 0
-}
-
-# Check for & recover from any crash/reboot that interrupted the previous test!
-Resolve-InterruptedTest -State $state
-
-# Run phase state machine until COMPLETED
-while ($state.status -ne 'COMPLETED') {
-    switch ($state.currentPhase) {
-        'Phase0_Baseline'                { Invoke-Phase0Baseline -State $state }
-        'Phase1_PboEnvelope'             { Invoke-Phase1PboEnvelope -State $state }
-        'Phase2_BinarySearch'            { Invoke-Phase2BinarySearch -State $state }
-        'Phase3_ClockStretchMap'         { Invoke-Phase3ClockStretchMap -State $state }
-        'Phase4_DeepIsolated'            { Invoke-Phase4DeepIsolated -State $state }
-        'Phase5_CombinedValidation'      { Invoke-Phase5CombinedValidation -State $state }
-        'Phase6_LongSoak'                { Invoke-Phase6LongSoak -State $state }
-        'Phase7_FinalBenchmarkAndReport' { Invoke-Phase7FinalReport -State $state }
-        default { throw "Unknown phase in state.json: $($state.currentPhase)" }
+    $stateFile = $cfg.Paths.StateFile
+    if ($Fresh -and (Test-Path $stateFile)) {
+        $archive = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+        Move-Item -Path $stateFile -Destination $archive -Force
+        Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Message "Archived previous state to $archive"
     }
+
+    $loadedExisting = Test-Path $stateFile
+    [hashtable]$state = if ($loadedExisting) {
+        Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile"
+        (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
+    } else {
+        $hwInfo = Get-SmuInfoWithRetry
+        $init = New-InitialState -HwInfo $hwInfo
+        Save-State -State $init
+        Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
+            -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName))"
+        $init
+    }
+
+    if ($state.status -eq 'COMPLETED') {
+        Write-RunEvent -Config $cfg -EventType 'ALREADY_COMPLETED' -Level 'SUCCESS' `
+            -Message "This run is already COMPLETED. Pass -Fresh to start a new run, or open reports/FINAL_REPORT.md."
+        Export-FinalArtifacts -Config $cfg -State $state | Out-Null
+        exit 0
+    }
+
+    # Ensure crash-resume Scheduled Task is armed for current user & folder, and verify AutoLogon + BIOS state
+    Ensure-ResumeScheduledTask
+    Invoke-LivePreFlightChecks -State $state
+
+    # Check for & recover from any crash/reboot that interrupted the previous test!
+    Resolve-InterruptedTest -State $state
+
+    # Run phase state machine until COMPLETED
+    while ($state.status -ne 'COMPLETED') {
+        Enable-UnattendedSleepGuard
+        switch ($state.currentPhase) {
+            'Phase0_Baseline'                { Invoke-Phase0Baseline -State $state }
+            'Phase1_PboEnvelope'             { Invoke-Phase1PboEnvelope -State $state }
+            'Phase2_BinarySearch'            { Invoke-Phase2BinarySearch -State $state }
+            'Phase3_ClockStretchMap'         { Invoke-Phase3ClockStretchMap -State $state }
+            'Phase4_DeepIsolated'            { Invoke-Phase4DeepIsolated -State $state }
+            'Phase5_CombinedValidation'      { Invoke-Phase5CombinedValidation -State $state }
+            'Phase6_LongSoak'                { Invoke-Phase6LongSoak -State $state }
+            'Phase7_FinalBenchmarkAndReport' { Invoke-Phase7FinalReport -State $state }
+            default { throw "Unknown phase in state.json: $($state.currentPhase)" }
+        }
+    }
+}
+catch {
+    Write-RunEvent -Config $cfg -EventType 'FATAL_ERROR' -Level 'ERROR' `
+        -Message "Unhandled exception in Start-OverclockFinder.ps1: $($_.Exception.Message)"
+    throw
+}
+finally {
+    Disable-UnattendedSleepGuard
 }

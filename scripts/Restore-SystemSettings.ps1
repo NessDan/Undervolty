@@ -10,7 +10,8 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$KeepSmuProfile
+    [switch]$KeepSmuProfile,
+    [switch]$RestoreSleepTimeout
 )
 
 Set-StrictMode -Version Latest
@@ -54,7 +55,15 @@ if (Test-Path $origPath) {
     if ($orig.powerSchemeGuid) {
         & powercfg /setactive $orig.powerSchemeGuid
     }
-    & powercfg /change standby-timeout-ac 30
+    if ($RestoreSleepTimeout) {
+        & powercfg /change standby-timeout-ac 30
+        Write-Host "[OK] Restored AC Sleep timeout to 30 minutes (-RestoreSleepTimeout)." -ForegroundColor Yellow
+    }
+    else {
+        & powercfg /change standby-timeout-ac 0
+        & powercfg /change hibernate-timeout-ac 0
+        Write-Host "[OK] Kept AC Sleep timeout = Never (0) to prevent AM5/X870E S3 sleep Q-Code 00 lockups (pass -RestoreSleepTimeout to re-enable 30m sleep)." -ForegroundColor Green
+    }
     try {
         $osRec = Get-CimInstance -ClassName Win32_OSRecoveryConfiguration
         Set-CimInstance -InputObject $osRec -Property @{

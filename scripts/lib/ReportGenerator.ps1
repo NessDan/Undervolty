@@ -146,8 +146,8 @@ function Export-FinalArtifacts {
 
     [void]$md.AppendLine("| Cinebench 2024 Multi-Core (pts) | $cbMcBase | $cbMcFin | **$(Format-PctDelta -Base $cbMcBase -Final $cbMcFin)** | ${cbMcBaseT}°C | ${cbMcFinT}°C |")
     [void]$md.AppendLine("| Cinebench 2024 Single-Core (pts) | $cbScBase | $cbScFin | **$(Format-PctDelta -Base $cbScBase -Final $cbScFin)** | ${cbScBaseT}°C | ${cbScFinT}°C |")
-    [void]$md.AppendLine("| y-cruncher 50m Multi-Core (sec, lower=better) | ${ycMcBase}s | ${ycMcFin}s | **$(Format-PctDelta -Base $ycMcBase -Final $ycMcFin -LowerIsBetter)** | ${ycMcBaseT}°C | ${ycMcFinT}°C |")
-    [void]$md.AppendLine("| y-cruncher 25m Single-Core (sec, lower=better) | ${ycScBase}s | ${ycScFin}s | **$(Format-PctDelta -Base $ycScBase -Final $ycScFin -LowerIsBetter)** | ${ycScBaseT}°C | ${ycScFinT}°C |")
+    [void]$md.AppendLine("| y-cruncher 250m Multi-Core (sec, lower=better) | ${ycMcBase}s | ${ycMcFin}s | **$(Format-PctDelta -Base $ycMcBase -Final $ycMcFin -LowerIsBetter)** | ${ycMcBaseT}°C | ${ycMcFinT}°C |")
+    [void]$md.AppendLine("| y-cruncher 50m Single-Core (sec, lower=better) | ${ycScBase}s | ${ycScFin}s | **$(Format-PctDelta -Base $ycScBase -Final $ycScFin -LowerIsBetter)** | ${ycScBaseT}°C | ${ycScFinT}°C |")
 
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## 4. Permanent BIOS Entry Instructions (ASUS ROG STRIX X870E-E GAMING WIFI)")
@@ -472,8 +472,8 @@ document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => `
 const bRows = [
   ['Cinebench 2024 Multi-Core (pts)', STATE.baseline?.cinebenchMulti?.avgScore, STATE.finalBench?.cinebenchMulti?.avgScore, false],
   ['Cinebench 2024 Single-Core (pts)', STATE.baseline?.cinebenchSingle?.avgScore, STATE.finalBench?.cinebenchSingle?.avgScore, false],
-  ['y-cruncher 50m Multi (s)', STATE.baseline?.ycruncherMulti?.computeTimeSec, STATE.finalBench?.ycruncherMulti?.computeTimeSec, true],
-  ['y-cruncher 25m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec, STATE.finalBench?.ycruncherSingle?.computeTimeSec, true]
+  ['y-cruncher 250m Multi (s)', STATE.baseline?.ycruncherMulti?.computeTimeSec, STATE.finalBench?.ycruncherMulti?.computeTimeSec, true],
+  ['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec, STATE.finalBench?.ycruncherSingle?.computeTimeSec, true]
 ];
 document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low]) =>
   `<tr><td>${name}</td><td class="num mono">${b ? b.toFixed(2) : '—'}</td><td class="num mono">${f ? f.toFixed(2) : '—'}</td><td class="num" style="color:var(--green);font-weight:600">${pct(b, f, low)}</td></tr>`

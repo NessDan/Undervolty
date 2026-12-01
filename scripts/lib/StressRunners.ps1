@@ -219,7 +219,7 @@ $testsBlock
         catch { return '' }
     }
 
-    $errorPatterns = 'Coefficient is too large|Hardware Error|Logical Error|Computation failed|Exception|Mismatch|CORRUPTION|Error\(s\) Detected'
+    $errorPatterns = 'Coefficient is too large|Hardware Error|Logical Error|Computation failed|AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|Exception|Mismatch|CORRUPTION|Error\(s\) Detected|Error\(s\) encountered|Stopping test'
     $liveCheck = {
         $txt = (& $readSharedText $stdoutLog) + "`n" + (& $readSharedText $stderrLog)
         if ($txt -match $errorPatterns) {
@@ -516,8 +516,8 @@ function Invoke-PerCoreMicroBench {
 function Invoke-YCruncherBench {
     param(
         [Parameter(Mandatory)]$Config,
-        [ValidateSet('25m', '50m', '250m')]
-        [string]$Digits = '50m',
+        [ValidateSet('25m', '50m', '100m', '250m', '500m')]
+        [string]$Digits = '250m',
         [switch]$SingleCore,
         [int]$Core = 0
     )
@@ -652,9 +652,10 @@ function Invoke-Cinebench2024 {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
-    $maxWait = [DateTime]::UtcNow.AddMinutes(25)
-    while (-not $proc.HasExited -and [DateTime]::UtcNow -lt $maxWait) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $proc.HasExited -and $sw.Elapsed.TotalMinutes -lt 25) {
         try {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
             $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
@@ -665,23 +666,34 @@ function Invoke-Cinebench2024 {
         } catch {}
         Start-Sleep -Seconds 2
     }
+    $sw.Stop()
     if (-not $proc.HasExited) {
         Stop-ProcessTreeSafe -Process $proc
         $proc.Dispose()
-        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; Reason = 'Cinebench timed out' }
+        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; PeakTempC = [Math]::Round($peakTemp, 2); Reason = 'Cinebench timed out after 25m' }
     }
 
     $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+    $err = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+    $exitCode = $proc.ExitCode
     $proc.Dispose()
 
     $score = 0.0
     if ($out -match 'CB\s+([\d\.]+)') {
         $score = [double]$Matches[1]
     }
+    $reason = ''
+    if ($score -le 0) {
+        $tailRaw = ("$out`n$err" -replace '\r?\n', ' ').Trim()
+        if ($tailRaw.Length -gt 200) { $tailRaw = $tailRaw.Substring($tailRaw.Length - 200) }
+        $reason = "Cinebench exited with code $exitCode without a score"
+        if ($tailRaw) { $reason += " (tail: $tailRaw)" }
+    }
     return [PSCustomObject]@{
         Ok        = ($score -gt 0)
         Mode      = $Mode
         Score     = $score
         PeakTempC = [Math]::Round($peakTemp, 2)
+        Reason    = $reason
     }
 }

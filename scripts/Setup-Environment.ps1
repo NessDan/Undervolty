@@ -185,7 +185,7 @@ if (-not $SkipStartupTask) {
     $pwshPath = (Get-Command pwsh).Source
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'
     $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$orchScript`" -Profile $Profile" `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$orchScript`" -Profile $Profile" `
         -WorkingDirectory $root
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser

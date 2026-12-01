@@ -12,7 +12,7 @@ Default settings are tuned for **Enthusiast / Max Performance (`+1` CO safety bu
 
 | Phase | Goal | Key Techniques |
 |---|---|---|
-| **Phase 0: Baseline** | Establish stock (`CO = 0`) ground truth | Cinebench 2024 Multi & Single, y-cruncher 50m/25m, per-core deterministic throughput & effective clocks |
+| **Phase 0: Baseline** | Establish stock (`CO = 0`) ground truth | Cinebench 2024 Multi & Single, y-cruncher 250m/50m, per-core deterministic throughput & effective clocks |
 | **Phase 1: PBO Envelope** | Find optimal PPT / TDC / EDC & FMax | Sweeps Stock (`88W`) through Uncapped (`160W`) + FMax steps; picks fastest throughput within thermal target (`90°C`, hard cap `92°C`) |
 | **Phase 2: Binary Search** | Bracket each core's rough crash frontier quickly | **Isolated testing** (`targetCore = CO`, all other cores `= 0`), fast battery: y-cruncher `Kizuna (BKT+BBP+VT3)` + Prime95 `SSE Huge` + `SmuCtl pulse` |
 | **Phase 3: Clock-Stretch Map** | Prevent silent **clock stretching** | Sweeps `0 → roughLimit` per core, sampling deterministic throughput + MSR `APERF/MPERF` effective-to-reported ratio; caps each core at its peak-performance knee |
@@ -76,7 +76,7 @@ undervolt-finder/
 6. **When You Return (7 Days Later):**
    - Open `reports\FINAL_REPORT.md` and `reports\dashboard.html`.
    - Enter the verified per-core Curve Optimizer values permanently in BIOS.
-   - Clean up AutoLogon, the startup task, power settings, and Windows Update pause in one command:
+   - Clean up AutoLogon, the startup task, power settings, and Windows Update pause in one command (Option **`9`** in `Run-UndervoltFinder.bat`; use Option **`6`** if you only want to pause AutoLogon temporarily to switch accounts):
      ```powershell
      pwsh -File .\scripts\Restore-SystemSettings.ps1
      ```

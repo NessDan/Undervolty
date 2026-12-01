@@ -91,10 +91,18 @@ function Get-AutoLogonStatus {
 
 if ($Status -or (-not $Enable -and -not $Disable)) {
     $st = Get-AutoLogonStatus
+    $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
     Write-Host "AutoAdminLogon                 : $(if ($st.Enabled) { 'ENABLED' } else { 'DISABLED' })" -ForegroundColor $(if ($st.Enabled) { 'Green' } else { 'Yellow' })
     Write-Host "DefaultUserName                : $($st.DefaultUserName)" -ForegroundColor Gray
     Write-Host "DefaultDomainName              : $($st.DefaultDomainName)" -ForegroundColor Gray
     Write-Host "DevicePasswordLessBuildVersion : $($st.PasswordLessVersion) $(if ($st.PasswordLessVersion -eq 2) { '(Windows Hello-only ON — blocks AutoLogon!)' } else { '(Allows password AutoLogon)' })" -ForegroundColor $(if ($st.PasswordLessVersion -eq 2) { 'Red' } else { 'Gray' })
+    if ($resumeTask) {
+        $taskUser = if ($resumeTask.Principal) { $resumeTask.Principal.UserId } else { 'unknown' }
+        Write-Host "Resume Scheduled Task          : REGISTERED (State=$($resumeTask.State), User=$taskUser)" -ForegroundColor $(if ($resumeTask.State -eq 'Ready' -or $resumeTask.State -eq 'Running') { 'Green' } else { 'Yellow' })
+    }
+    else {
+        Write-Host "Resume Scheduled Task          : NOT REGISTERED (will auto-register when Option 3/4 starts)" -ForegroundColor Yellow
+    }
     exit 0
 }
 
@@ -144,28 +152,40 @@ if ($Enable) {
     Ensure-AutologonExe
     Write-Host "Configuring encrypted LSA AutoLogon for '$Username'..." -ForegroundColor Cyan
     Write-Host "NOTE: Password is encrypted in Windows LSA Secrets by Sysinternals Autologon (never saved to disk or git)." -ForegroundColor Gray
-    $promptLabel = if ($isMsa) { "Enter your MICROSOFT ACCOUNT password (NOT PIN) for $Username" } else { "Enter Windows password for $Domain\$Username" }
+    $promptLabel = if ($isMsa) { "Enter your MICROSOFT ACCOUNT password (NOT PIN) for $Username" } else { "Enter Windows password for $Domain\$Username (leave blank and press Enter if account has no password)" }
     $sec = Read-Host -Prompt $promptLabel -AsSecureString
     $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
     try {
         $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
 
-        # Try standard CLI invocation first
-        $domArg = if ($isMsa) { $env:COMPUTERNAME } else { $Domain }
-        & $exe /accepteula $Username $domArg $plain | Out-Null
-        Start-Sleep -Milliseconds 300
-
-        $st = Get-AutoLogonStatus
-        # For Microsoft Accounts, if computername domain didn't validate, try empty domain & MicrosoftAccount prefix
-        if (-not $st.Enabled -and $isMsa) {
-            & $exe /accepteula $Username '' $plain | Out-Null
-            Start-Sleep -Milliseconds 300
-            $st = Get-AutoLogonStatus
+        if (-not $isMsa -and [string]::IsNullOrEmpty($plain)) {
+            # Local account with blank password (e.g. dedicated 'undervolt' local admin):
+            # Sysinternals CLI rejects empty passwords, so configure Winlogon directly with blank DefaultPassword.
+            Write-Host "Configuring passwordless local AutoLogon directly in Winlogon for '$Domain\$Username'..." -ForegroundColor Cyan
+            Set-ItemProperty -Path $winlogonKey -Name 'AutoAdminLogon' -Value '1'
+            Set-ItemProperty -Path $winlogonKey -Name 'DefaultUserName' -Value $Username
+            Set-ItemProperty -Path $winlogonKey -Name 'DefaultDomainName' -Value $Domain
+            Set-ItemProperty -Path $winlogonKey -Name 'DefaultPassword' -Value ''
+            Set-ItemProperty -Path $winlogonKey -Name 'ForceAutoLogon' -Value '1'
         }
-        if (-not $st.Enabled -and $isMsa -and ($Username -notlike 'MicrosoftAccount\*')) {
-            & $exe /accepteula "MicrosoftAccount\$Username" '' $plain | Out-Null
+        else {
+            # Try standard CLI invocation first
+            $domArg = if ($isMsa) { $env:COMPUTERNAME } else { $Domain }
+            & $exe /accepteula $Username $domArg $plain | Out-Null
             Start-Sleep -Milliseconds 300
+
             $st = Get-AutoLogonStatus
+            # For Microsoft Accounts, if computername domain didn't validate, try empty domain & MicrosoftAccount prefix
+            if (-not $st.Enabled -and $isMsa) {
+                & $exe /accepteula $Username '' $plain | Out-Null
+                Start-Sleep -Milliseconds 300
+                $st = Get-AutoLogonStatus
+            }
+            if (-not $st.Enabled -and $isMsa -and ($Username -notlike 'MicrosoftAccount\*')) {
+                & $exe /accepteula "MicrosoftAccount\$Username" '' $plain | Out-Null
+                Start-Sleep -Milliseconds 300
+                $st = Get-AutoLogonStatus
+            }
         }
     }
     finally {
@@ -192,7 +212,7 @@ if ($Enable) {
     Write-Host "     DefaultUserName = $($st.DefaultUserName)" -ForegroundColor Gray
     Write-Host "     DefaultDomain   = $($st.DefaultDomainName)" -ForegroundColor Gray
     Write-Host "     PasswordLess    = $($st.PasswordLessVersion)" -ForegroundColor Gray
-    Write-Host "Remember to run Option 6 (Restore-SystemSettings.ps1) when your 7-day run finishes!" -ForegroundColor Yellow
+    Write-Host "Tip: Use Option 6 to temporarily pause AutoLogon (switch users), or Option 9 (Restore-SystemSettings.ps1) when your run finishes!" -ForegroundColor Yellow
 }
 
 if ($Disable) {

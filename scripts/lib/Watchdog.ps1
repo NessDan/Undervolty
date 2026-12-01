@@ -175,6 +175,7 @@ function Wait-StressProcessWithWatchdog {
 
     while ($true) {
         if ($Process.HasExited) {
+            Start-Sleep -Milliseconds 250
             if ($LiveErrorCheck) {
                 $errMsg = & $LiveErrorCheck
                 if ($errMsg) {

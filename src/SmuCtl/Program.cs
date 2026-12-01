@@ -351,7 +351,7 @@ Commands (no Administrator required):
             osThreads = c.OsThreads,
             cppcPerfRank = c.CppcPerfRank,
             coOffset = ReadCoreCo(cpu, c),
-            reportedClockMhz = Math.Round(cpu.GetCoreMulti(c.OsThreads[0]) * bclk, 1)
+            reportedClockMhz = Math.Round(cpu.GetCoreMulti(c.LogicalCore) * bclk, 1)
         }).ToList();
 
         var payload = new
@@ -798,7 +798,7 @@ Commands (no Administrator required):
             var coreMetrics = new List<object>();
             foreach (var c in cores)
             {
-                double reportedMhz = Math.Round(cpu.GetCoreMulti(c.OsThreads[0]) * bclk, 1);
+                double reportedMhz = Math.Round(cpu.GetCoreMulti(c.LogicalCore) * bclk, 1);
                 double? effectiveMhz = null;
                 double? activeClockMhz = null;
                 double? c0Pct = null;
