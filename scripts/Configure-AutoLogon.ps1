@@ -1,19 +1,22 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Securely enables or disables Windows AutoLogon using official Microsoft Sysinternals Autologon64.exe.
 .DESCRIPTION
-    Sysinternals Autologon encrypts the user password in Windows LSA Secrets (never plaintext in the Registry).
-    Required during a 7-day unattended run so hard crashes automatically return to the interactive desktop and resume testing.
-    Always run `-Disable` (or `Restore-SystemSettings.ps1`) once your 7-day run completes!
+    Handles BOTH Local Accounts and Microsoft Accounts (MSA):
+    - Detects MicrosoftAccount users and resolves their MSA email (required instead of short username).
+    - Temporarily sets DevicePasswordLessBuildVersion = 0 when Windows Hello-only sign-in (2) is active,
+      saving the original value so `-Disable` / `Restore-SystemSettings.ps1` restores it cleanly.
+    - Encrypts the password in Windows LSA Secrets via Sysinternals Autologon64.exe (never plaintext in Registry).
+    - Verifies AutoAdminLogon == '1' in HKLM Winlogon before reporting success.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Status')]
 param(
     [Parameter(ParameterSetName = 'Enable', Mandatory)][switch]$Enable,
     [Parameter(ParameterSetName = 'Disable', Mandatory)][switch]$Disable,
     [Parameter(ParameterSetName = 'Status')][switch]$Status,
-    [string]$Username = $env:USERNAME,
-    [string]$Domain = $env:USERDOMAIN
+    [string]$Username = '',
+    [string]$Domain = ''
 )
 
 Set-StrictMode -Version Latest
@@ -29,6 +32,11 @@ if (-not $isAdmin -and ($Enable -or $Disable)) {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $sysDir = Join-Path $repoRoot 'vendor\sysinternals'
 $exe = Join-Path $sysDir 'Autologon64.exe'
+$stateDir = Join-Path $repoRoot 'state'
+$origPath = Join-Path $stateDir 'original_system_settings.json'
+
+$winlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$pwlessKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
 
 function Ensure-AutologonExe {
     if (-not (Test-Path $exe)) {
@@ -38,18 +46,60 @@ function Ensure-AutologonExe {
     }
 }
 
-$winlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+function Get-DetectedMsaEmail {
+    try {
+        $keys = Get-ChildItem 'HKCU:\Software\Microsoft\IdentityCRL\UserExtendedProperties' -ErrorAction SilentlyContinue
+        foreach ($k in $keys) {
+            if ($k.PSChildName -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+                return $k.PSChildName
+            }
+        }
+    } catch {}
+    return ''
+}
+
+function Save-OriginalPasswordLessSetting {
+    param([int]$Val)
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    $data = if (Test-Path $origPath) {
+        Get-Content -Path $origPath -Raw | ConvertFrom-Json -AsHashtable
+    } else {
+        [ordered]@{}
+    }
+    if (-not $data.Contains('devicePasswordLessBuildVersion')) {
+        $data['devicePasswordLessBuildVersion'] = $Val
+        $json = $data | ConvertTo-Json -Depth 6
+        Set-Content -Path $origPath -Value $json -Encoding utf8NoBOM
+    }
+}
+
+function Get-AutoLogonStatus {
+    $wl = Get-ItemProperty -Path $winlogonKey -ErrorAction SilentlyContinue
+    $pl = Get-ItemProperty -Path $pwlessKey -Name 'DevicePasswordLessBuildVersion' -ErrorAction SilentlyContinue
+    $auto = if ($wl -and $wl.PSObject.Properties['AutoAdminLogon']) { [string]$wl.AutoAdminLogon } else { '' }
+    $defUser = if ($wl -and $wl.PSObject.Properties['DefaultUserName']) { [string]$wl.DefaultUserName } else { '' }
+    $defDom = if ($wl -and $wl.PSObject.Properties['DefaultDomainName']) { [string]$wl.DefaultDomainName } else { '' }
+    $plVal = if ($pl -and $pl.PSObject.Properties['DevicePasswordLessBuildVersion']) { [int]$pl.DevicePasswordLessBuildVersion } else { 0 }
+    return [PSCustomObject]@{
+        Enabled             = ($auto -eq '1' -and -not [string]::IsNullOrWhiteSpace($defUser))
+        AutoAdminLogon      = $auto
+        DefaultUserName     = $defUser
+        DefaultDomainName   = $defDom
+        PasswordLessVersion = $plVal
+    }
+}
 
 if ($Status -or (-not $Enable -and -not $Disable)) {
-    $auto = (Get-ItemProperty -Path $winlogonKey -Name 'AutoAdminLogon' -ErrorAction SilentlyContinue).AutoAdminLogon
-    $defUser = (Get-ItemProperty -Path $winlogonKey -Name 'DefaultUserName' -ErrorAction SilentlyContinue).DefaultUserName
-    Write-Host "AutoAdminLogon  : $(if ($auto -eq '1') { 'ENABLED' } else { 'DISABLED' })" -ForegroundColor $(if ($auto -eq '1') { 'Yellow' } else { 'Green' })
-    Write-Host "DefaultUserName : $defUser" -ForegroundColor Gray
+    $st = Get-AutoLogonStatus
+    Write-Host "AutoAdminLogon                 : $(if ($st.Enabled) { 'ENABLED' } else { 'DISABLED' })" -ForegroundColor $(if ($st.Enabled) { 'Green' } else { 'Yellow' })
+    Write-Host "DefaultUserName                : $($st.DefaultUserName)" -ForegroundColor Gray
+    Write-Host "DefaultDomainName              : $($st.DefaultDomainName)" -ForegroundColor Gray
+    Write-Host "DevicePasswordLessBuildVersion : $($st.PasswordLessVersion) $(if ($st.PasswordLessVersion -eq 2) { '(Windows Hello-only ON — blocks AutoLogon!)' } else { '(Allows password AutoLogon)' })" -ForegroundColor $(if ($st.PasswordLessVersion -eq 2) { 'Red' } else { 'Gray' })
     exit 0
 }
 
 if ($Enable) {
-    # Check BitLocker so user isn't surprised by a pre-boot PIN screen
+    # 1. Check BitLocker pre-boot PIN
     try {
         $bde = & manage-bde -status $env:SystemDrive 2>&1 | Out-String
         if ($bde -match 'Protection On' -and $bde -match 'PIN|Startup Key') {
@@ -57,23 +107,92 @@ if ($Enable) {
         }
     } catch {}
 
+    # 2. Check Windows Hello-only enforcement (DevicePasswordLessBuildVersion == 2 blocks AutoLogon!)
+    $plProp = Get-ItemProperty -Path $pwlessKey -Name 'DevicePasswordLessBuildVersion' -ErrorAction SilentlyContinue
+    if ($plProp -and [int]$plProp.DevicePasswordLessBuildVersion -ne 0) {
+        $origPl = [int]$plProp.DevicePasswordLessBuildVersion
+        Save-OriginalPasswordLessSetting -Val $origPl
+        Set-ItemProperty -Path $pwlessKey -Name 'DevicePasswordLessBuildVersion' -Value 0 -Type DWord
+        Write-Host "[OK] Temporarily set DevicePasswordLessBuildVersion = 0 (was $origPl; will be restored by Restore-SystemSettings.ps1)." -ForegroundColor Yellow
+    }
+
+    # 3. Detect Local vs Microsoft Account
+    $localUser = Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue
+    $isMsa = ($null -ne $localUser -and [string]$localUser.PrincipalSource -eq 'MicrosoftAccount')
+
+    if ([string]::IsNullOrWhiteSpace($Username)) {
+        if ($isMsa) {
+            $detectedEmail = Get-DetectedMsaEmail
+            Write-Host ""
+            Write-Host "Detected a MICROSOFT ACCOUNT ('$env:USERNAME')." -ForegroundColor Cyan
+            Write-Host "Windows AutoLogon for a Microsoft Account requires your Microsoft Account EMAIL and ACCOUNT PASSWORD (NOT your Windows Hello PIN!)." -ForegroundColor Yellow
+            if ($detectedEmail) {
+                $inp = Read-Host -Prompt "Microsoft Account email [Press Enter for '$detectedEmail']"
+                $Username = if ([string]::IsNullOrWhiteSpace($inp)) { $detectedEmail } else { $inp.Trim() }
+            }
+            else {
+                $Username = (Read-Host -Prompt "Enter your Microsoft Account email address").Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = '' }
+        }
+        else {
+            $Username = $env:USERNAME
+            if ([string]::IsNullOrWhiteSpace($Domain)) { $Domain = $env:USERDOMAIN }
+        }
+    }
+
     Ensure-AutologonExe
-    Write-Host "Configuring encrypted LSA AutoLogon for '$Domain\$Username'..." -ForegroundColor Cyan
-    Write-Host "NOTE: Your password is encrypted in Windows LSA Secrets by Sysinternals Autologon (never saved to disk or git)." -ForegroundColor Gray
-    $sec = Read-Host -Prompt "Enter Windows password for $Domain\$Username" -AsSecureString
+    Write-Host "Configuring encrypted LSA AutoLogon for '$Username'..." -ForegroundColor Cyan
+    Write-Host "NOTE: Password is encrypted in Windows LSA Secrets by Sysinternals Autologon (never saved to disk or git)." -ForegroundColor Gray
+    $promptLabel = if ($isMsa) { "Enter your MICROSOFT ACCOUNT password (NOT PIN) for $Username" } else { "Enter Windows password for $Domain\$Username" }
+    $sec = Read-Host -Prompt $promptLabel -AsSecureString
     $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
     try {
         $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-        & $exe /accepteula $Username $Domain $plain
-        if ($LASTEXITCODE -ne 0) { throw "Autologon64.exe exited with code $LASTEXITCODE." }
+
+        # Try standard CLI invocation first
+        $domArg = if ($isMsa) { $env:COMPUTERNAME } else { $Domain }
+        & $exe /accepteula $Username $domArg $plain | Out-Null
+        Start-Sleep -Milliseconds 300
+
+        $st = Get-AutoLogonStatus
+        # For Microsoft Accounts, if computername domain didn't validate, try empty domain & MicrosoftAccount prefix
+        if (-not $st.Enabled -and $isMsa) {
+            & $exe /accepteula $Username '' $plain | Out-Null
+            Start-Sleep -Milliseconds 300
+            $st = Get-AutoLogonStatus
+        }
+        if (-not $st.Enabled -and $isMsa -and ($Username -notlike 'MicrosoftAccount\*')) {
+            & $exe /accepteula "MicrosoftAccount\$Username" '' $plain | Out-Null
+            Start-Sleep -Milliseconds 300
+            $st = Get-AutoLogonStatus
+        }
     }
     finally {
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
 
-    # Disable lock-on-wake and screen saver lock during unattended week
+    $st = Get-AutoLogonStatus
+    if (-not $st.Enabled) {
+        Write-Warning "Sysinternals Autologon CLI did not verify those credentials (AutoAdminLogon is still NOT set)."
+        Write-Host "Opening the official Sysinternals Autologon64 GUI so you can verify Username / Domain / Password interactively..." -ForegroundColor Yellow
+        Write-Host "  Tip for Microsoft Account: Username = $Username, Domain = (leave blank or $env:COMPUTERNAME), Password = Microsoft Account password (not PIN)." -ForegroundColor Gray
+        Start-Process -FilePath $exe -ArgumentList '/accepteula' -Wait
+        $st = Get-AutoLogonStatus
+    }
+
+    if (-not $st.Enabled) {
+        throw "AutoLogon verification FAILED: HKLM Winlogon AutoAdminLogon is still '$($st.AutoAdminLogon)' (DefaultUserName='$($st.DefaultUserName)'). Check your Microsoft Account password (not PIN) or consider switching to a local Windows password temporarily for the week."
+    }
+
     Set-ItemProperty -Path $winlogonKey -Name 'ForceAutoLogon' -Value '1' -ErrorAction SilentlyContinue
-    Write-Host "[OK] AutoLogon ENABLED for $Domain\$Username. Remember to run `-Disable` after the 7-day run!" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "[OK] AutoLogon VERIFIED ENABLED in Registry!" -ForegroundColor Green
+    Write-Host "     AutoAdminLogon  = $($st.AutoAdminLogon)" -ForegroundColor Gray
+    Write-Host "     DefaultUserName = $($st.DefaultUserName)" -ForegroundColor Gray
+    Write-Host "     DefaultDomain   = $($st.DefaultDomainName)" -ForegroundColor Gray
+    Write-Host "     PasswordLess    = $($st.PasswordLessVersion)" -ForegroundColor Gray
+    Write-Host "Remember to run Option 6 (Restore-SystemSettings.ps1) when your 7-day run finishes!" -ForegroundColor Yellow
 }
 
 if ($Disable) {
@@ -83,5 +202,17 @@ if ($Disable) {
     Set-ItemProperty -Path $winlogonKey -Name 'AutoAdminLogon' -Value '0' -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $winlogonKey -Name 'ForceAutoLogon' -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $winlogonKey -Name 'DefaultPassword' -ErrorAction SilentlyContinue
+
+    # Restore original DevicePasswordLessBuildVersion if we modified it
+    if (Test-Path $origPath) {
+        try {
+            $orig = Get-Content -Path $origPath -Raw | ConvertFrom-Json -AsHashtable
+            if ($orig.Contains('devicePasswordLessBuildVersion') -and (Test-Path $pwlessKey)) {
+                Set-ItemProperty -Path $pwlessKey -Name 'DevicePasswordLessBuildVersion' -Value ([int]$orig['devicePasswordLessBuildVersion']) -Type DWord -ErrorAction SilentlyContinue
+                Write-Host "[OK] Restored DevicePasswordLessBuildVersion = $($orig['devicePasswordLessBuildVersion'])." -ForegroundColor Green
+            }
+        } catch {}
+    }
+
     Write-Host "[OK] AutoLogon DISABLED and LSA/Registry entries cleaned." -ForegroundColor Green
 }

@@ -9,12 +9,13 @@ echo   AMD Ryzen Per-Core Overclock ^& Undervolt Finder (7-Day Suite)
 echo ===================================================================
 echo.
 echo   1) One-Time Setup ^& Hardware Self-Test (Installs PawnIO, builds SmuCtl)
-echo   2) Enable AutoLogon for Unattended Crash Recovery
+echo   2) Enable AutoLogon for Unattended Crash Recovery (Microsoft/Local Acct)
 echo   3) Start / Resume FULL 7-DAY Overclock Run (FullWeek profile)
 echo   4) Start / Resume QUICK Verification Run (~2-4 hours, Quick profile)
 echo   5) Show Live Progress ^& Open HTML Dashboard
 echo   6) Disable AutoLogon ^& Restore Original Windows Settings
 echo   7) Run Offline Simulated Dry-Run (No Hardware Changes)
+echo   8) Verify AutoLogon Status ^& Trigger Test Reboot
 echo   Q) Quit
 echo.
 set /p choice="Select an option: "
@@ -47,6 +48,18 @@ if /i "%choice%"=="6" (
 )
 if /i "%choice%"=="7" (
     pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Start-OverclockFinder.ps1" -Profile Quick -Fresh -Simulate
+    pause
+    goto MENU
+)
+if /i "%choice%"=="8" (
+    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Configure-AutoLogon.ps1" -Status
+    echo.
+    set /p confirm="Reboot now to verify AutoLogon + Startup Resume Task? (Y/N): "
+    if /i "%confirm%"=="Y" (
+        echo Rebooting in 5 seconds...
+        shutdown /r /t 5 /c "Undervolt-Finder AutoLogon verification reboot"
+        exit /b 0
+    )
     pause
     goto MENU
 )
