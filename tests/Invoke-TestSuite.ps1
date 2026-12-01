@@ -55,6 +55,11 @@ Assert-True ((Get-AffinityMaskForCores -Cores @(2) -ThreadsPerCore 2 -UseSmt $fa
 Assert-True ((Convert-ApicIdToLogicalCore -ApicId 0 -ThreadsPerCore 2 -PhysicalCores 6) -eq 0) "APIC 0 -> Core 0"
 Assert-True ((Convert-ApicIdToLogicalCore -ApicId 11 -ThreadsPerCore 2 -PhysicalCores 6) -eq 5) "APIC 11 -> Core 5"
 
+# StrictMode regression check: Get-Prop safely handles missing/null JSON properties (e.g. omitted stretchRatio)
+$sparseObj = ('{"logicalCore":0,"reportedClockMhz":4200}' | ConvertFrom-Json)
+Assert-True ((Get-Prop $sparseObj 'stretchRatio' 1.0) -eq 1.0) "Get-Prop handles omitted stretchRatio safely under StrictMode"
+Assert-True ((Get-Prop $sparseObj 'reportedClockMhz' 0.0) -eq 4200) "Get-Prop reads present JSON property accurately"
+
 $tmpAtomic = Join-Path $cfg.Paths.WorkDir 'test_atomic.json'
 Save-JsonAtomic -Path $tmpAtomic -Data @{ hello = 'world'; n = 42 }
 $loadedAtomic = Get-Content -Path $tmpAtomic -Raw | ConvertFrom-Json

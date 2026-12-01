@@ -5,6 +5,22 @@ function Get-RepoRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 }
 
+function Get-Prop {
+    param(
+        $Obj,
+        [Parameter(Mandatory)][string]$Name,
+        $Default = $null
+    )
+    if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Name) -and $null -ne $Obj[$Name]) { return $Obj[$Name] }
+        return $Default
+    }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($null -ne $p -and $null -ne $p.Value) { return $p.Value }
+    return $Default
+}
+
 function Get-UndervoltConfig {
     param(
         [string]$ConfigPath = (Join-Path (Get-RepoRoot) 'config\config.json'),

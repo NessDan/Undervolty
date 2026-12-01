@@ -411,10 +411,10 @@ function Invoke-PulseStress {
     if ($result.Status -eq 'PASS' -and $stdout) {
         try {
             $j = $stdout | ConvertFrom-Json
-            if (-not $j.ok) {
+            if (-not (Get-Prop $j 'ok' $false)) {
                 $result.Status = 'CALC_ERROR'
                 $result.Passed = $false
-                $result.Reason = "Pulse checksum mismatch: $($j.firstError)"
+                $result.Reason = "Pulse checksum mismatch: $(Get-Prop $j 'firstError' 'unknown')"
             }
         }
         catch { /* ignore non-json tail */ }
@@ -473,16 +473,24 @@ function Invoke-PerCoreMicroBench {
     $tempVals = [System.Collections.Generic.List[double]]::new()
 
     while (-not $proc.HasExited) {
-        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
-        if ($null -ne $tel -and $tel.ok -and $null -ne $tel.latest) {
-            if ($null -ne $tel.latest.tctlC) { $tempVals.Add([double]$tel.latest.tctlC) }
-            $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
-            if ($null -ne $cTel) {
-                $repVals.Add([double]$cTel.reportedClockMhz)
-                if ($null -ne $cTel.activeClockMhz) { $effVals.Add([double]$cTel.activeClockMhz) }
-                if ($null -ne $cTel.stretchRatio) { $srVals.Add([double]$cTel.stretchRatio) }
+        try {
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
+            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+            if ($null -ne $lat) {
+                $tVal = Get-Prop $lat 'tctlC'
+                if ($null -ne $tVal) { $tempVals.Add([double]$tVal) }
+                $cTel = @(Get-Prop $lat 'cores' @()) | Where-Object { [int](Get-Prop $_ 'logicalCore' -1) -eq $Core } | Select-Object -First 1
+                if ($null -ne $cTel) {
+                    $repVal = Get-Prop $cTel 'reportedClockMhz'
+                    $effVal = Get-Prop $cTel 'activeClockMhz'
+                    $srVal  = Get-Prop $cTel 'stretchRatio'
+                    if ($null -ne $repVal) { $repVals.Add([double]$repVal) }
+                    if ($null -ne $effVal) { $effVals.Add([double]$effVal) }
+                    if ($null -ne $srVal)  { $srVals.Add([double]$srVal) }
+                }
             }
         }
+        catch { /* best-effort telemetry during microbench */ }
         Start-Sleep -Milliseconds 250
     }
 
@@ -535,7 +543,7 @@ function Invoke-YCruncherBench {
 
     $exe = $Config.Paths.YCruncherExe
     if (-not (Test-Path $exe)) {
-        return [PSCustomObject]@{ Ok = $false; Reason = 'y-cruncher.exe not found' }
+        return [PSCustomObject]@{ Ok = $false; Digits = $Digits; SingleCore = [bool]$SingleCore; ComputeTimeSec = 0.0; WallTimeSec = 0.0; PeakTempC = 0.0; Reason = 'y-cruncher.exe not found' }
     }
     $workDir = Join-Path $Config.Paths.WorkDir 'yc_bench'
     New-Item -ItemType Directory -Force -Path $workDir | Out-Null
@@ -565,10 +573,14 @@ function Invoke-YCruncherBench {
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $peakTemp = 0.0
     while (-not $proc.HasExited) {
-        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
-        if ($tel -and $tel.ok -and $tel.latest.tctlC -and [double]$tel.latest.tctlC -gt $peakTemp) {
-            $peakTemp = [double]$tel.latest.tctlC
-        }
+        try {
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
+            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+            $tVal = Get-Prop $lat 'tctlC'
+            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                $peakTemp = [double]$tVal
+            }
+        } catch {}
         Start-Sleep -Milliseconds 300
     }
     $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
@@ -641,12 +653,16 @@ function Invoke-Cinebench2024 {
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $peakTemp = 0.0
-    $maxWait = [DateTime]::UtcNow.AddMinutes(15)
+    $maxWait = [DateTime]::UtcNow.AddMinutes(25)
     while (-not $proc.HasExited -and [DateTime]::UtcNow -lt $maxWait) {
-        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
-        if ($tel -and $tel.ok -and $tel.latest.tctlC -and [double]$tel.latest.tctlC -gt $peakTemp) {
-            $peakTemp = [double]$tel.latest.tctlC
-        }
+        try {
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
+            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+            $tVal = Get-Prop $lat 'tctlC'
+            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                $peakTemp = [double]$tVal
+            }
+        } catch {}
         Start-Sleep -Seconds 2
     }
     if (-not $proc.HasExited) {

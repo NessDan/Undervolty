@@ -229,10 +229,11 @@ function Wait-StressProcessWithWatchdog {
         # 3. Poll SMU telemetry for thermal guardrail + effective clock / clock stretch tracking
         try {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 250
-            if ($null -ne $tel -and $tel.ok -and $null -ne $tel.latest) {
-                $lat = $tel.latest
-                if ($null -ne $lat.tctlC) {
-                    $t = [double]$lat.tctlC
+            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+            if ($null -ne $lat) {
+                $tVal = Get-Prop $lat 'tctlC'
+                if ($null -ne $tVal) {
+                    $t = [double]$tVal
                     $tempSum += $t
                     $tempSamples++
                     if ($t -gt $peakTemp) { $peakTemp = $t }
@@ -251,23 +252,26 @@ function Wait-StressProcessWithWatchdog {
                     }
                 }
 
-                if ($null -ne $lat.vcoreVidApproxV) {
-                    $vcoreSum += [double]$lat.vcoreVidApproxV
+                $vVal = Get-Prop $lat 'vcoreVidApproxV'
+                if ($null -ne $vVal) {
+                    $vcoreSum += [double]$vVal
                     $vcoreSamples++
                 }
 
                 # Average active clocks over target cores (or all cores if multi-core)
+                $allCoreRows = @(Get-Prop $lat 'cores' @())
                 $selectedCores = if ($TargetCores.Count -gt 0) {
-                    $lat.cores | Where-Object { $TargetCores -contains [int]$_.logicalCore }
+                    @($allCoreRows | Where-Object { $TargetCores -contains [int](Get-Prop $_ 'logicalCore' -1) })
                 } else {
-                    $lat.cores
+                    $allCoreRows
                 }
-                if ($selectedCores) {
-                    $rep = ($selectedCores | Measure-Object -Property reportedClockMhz -Average).Average
-                    $effValues = $selectedCores | Where-Object { $null -ne $_.activeClockMhz }
-                    $eff = if ($effValues) { ($effValues | Measure-Object -Property activeClockMhz -Average).Average } else { $rep }
-                    $srValues = $selectedCores | Where-Object { $null -ne $_.stretchRatio }
-                    $sr = if ($srValues) { ($srValues | Measure-Object -Property stretchRatio -Minimum).Minimum } else { 1.0 }
+                if ($selectedCores.Count -gt 0) {
+                    $repVals = @($selectedCores | ForEach-Object { Get-Prop $_ 'reportedClockMhz' } | Where-Object { $null -ne $_ })
+                    $rep = if ($repVals.Count -gt 0) { [double]($repVals | Measure-Object -Average).Average } else { 0.0 }
+                    $effVals = @($selectedCores | ForEach-Object { Get-Prop $_ 'activeClockMhz' } | Where-Object { $null -ne $_ })
+                    $eff = if ($effVals.Count -gt 0) { [double]($effVals | Measure-Object -Average).Average } else { $rep }
+                    $srVals = @($selectedCores | ForEach-Object { Get-Prop $_ 'stretchRatio' } | Where-Object { $null -ne $_ })
+                    $sr = if ($srVals.Count -gt 0) { [double]($srVals | Measure-Object -Minimum).Minimum } else { 1.0 }
 
                     $reportedSum += $rep
                     $effectiveSum += $eff
@@ -276,8 +280,8 @@ function Wait-StressProcessWithWatchdog {
 
                     Write-TelemetryRow -Config $Config -Phase $Phase -TestName $TestName `
                         -TargetCore ($TargetCores -join ';') -CoMapStr $CoMapStr `
-                        -TctlC ($lat.tctlC ?? 0.0) -ReportedMhz $rep -EffectiveMhz $eff `
-                        -StretchRatio $sr -VcoreV ($lat.vcoreVidApproxV ?? 0.0)
+                        -TctlC ([double]($tVal ?? 0.0)) -ReportedMhz $rep -EffectiveMhz $eff `
+                        -StretchRatio $sr -VcoreV ([double]($vVal ?? 0.0))
                 }
             }
         }

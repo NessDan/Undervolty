@@ -472,6 +472,8 @@ function Invoke-BenchmarkSuite {
         if ($cb.Ok) {
             $mcScores.Add([double]$cb.Score)
             if ($cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
+                -Message "$Label Cinebench 2024 Multi $r/$CbRepeats = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
         }
     }
     $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
@@ -484,6 +486,8 @@ function Invoke-BenchmarkSuite {
         if ($cb1.Ok) {
             $scScores.Add([double]$cb1.Score)
             if ($cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
+            Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
+                -Message "$Label Cinebench 2024 Single $r/$CbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
         }
     }
     $scAvg = if ($scScores.Count -gt 0) { [Math]::Round(($scScores | Measure-Object -Average).Average, 1) } else { 0.0 }
