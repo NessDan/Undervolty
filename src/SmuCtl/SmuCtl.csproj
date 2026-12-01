@@ -13,14 +13,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Management" Version="10.0.0" />
-    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Reference Include="ZenStates-Core">
-      <HintPath>..\..\vendor\SMUDebugTool\extracted\ZenStates-Core.dll</HintPath>
-      <Private>true</Private>
-    </Reference>
+    <ProjectReference Include="..\..\vendor\ZenStates-Core-src\ZenStates-Core.csproj" AdditionalProperties="TargetFramework=net8.0-windows" />
   </ItemGroup>
 </Project>

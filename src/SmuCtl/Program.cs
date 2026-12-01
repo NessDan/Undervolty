@@ -5,7 +5,6 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Runtime.Loader;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -48,16 +47,6 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        // Forward .NET Framework 2.0 assembly references from ZenStates-Core.dll to .NET 10 equivalents
-        AssemblyLoadContext.Default.Resolving += (_, name) =>
-        {
-            if (string.Equals(name.Name, "System.ServiceProcess", StringComparison.OrdinalIgnoreCase))
-                return typeof(System.ServiceProcess.ServiceController).Assembly;
-            if (string.Equals(name.Name, "System.Management", StringComparison.OrdinalIgnoreCase))
-                return typeof(System.Management.ManagementObjectSearcher).Assembly;
-            return null;
-        };
-
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
             PrintUsage();
@@ -86,9 +75,7 @@ internal static class Program
         {
             var coreOpts = new CoreOptions
             {
-                IoModule = new CoreOptions.ModuleSettings { Enabled = false },
-                ApobDriver = ApobDriverType.PawnIo,
-                MeasureMemoryBclk = false
+                IoModule = new CoreOptions.ModuleSettings { Enabled = false }
             };
             cpu = new Cpu(coreOpts);
             if (cpu.Status == IODriver.LibStatus.INITIALIZE_ERROR)
@@ -310,7 +297,7 @@ Commands (no Administrator required):
     {
         try
         {
-            double? b = cpu.bclk?.GetBclk() ?? cpu.bclk?.CpuBclk;
+            double? b = cpu.GetBclk();
             if (b.HasValue && b.Value > 80.0 && b.Value < 150.0)
                 return b.Value;
         }

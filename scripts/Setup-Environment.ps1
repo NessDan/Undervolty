@@ -73,17 +73,21 @@ if (-not $SkipPawnIO) {
     }
 }
 
-# 2. Fetch SMUDebugTool v1.44 (ships ZenStates-Core 1.93.770 pure-PawnIO DLL) & build SmuCtl.exe
-$zsDll = Join-Path $root 'vendor\SMUDebugTool\extracted\ZenStates-Core.dll'
-if (-not (Test-Path $zsDll)) {
-    Write-Host "[2/7] Downloading SMUDebugTool v1.44 (ZenStates-Core 1.93.770 pure PawnIO)..." -ForegroundColor Yellow
-    $smuDir = Join-Path $root 'vendor\SMUDebugTool'
-    New-Item -ItemType Directory -Force -Path $smuDir | Out-Null
-    $zip = Join-Path $smuDir 'SMUDebugTool_v1.44.zip'
-    Invoke-WebRequest -Uri 'https://github.com/irusanov/SMUDebugTool/releases/download/v1.44/SMUDebugTool_v1.44.zip' -OutFile $zip
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $smuDir 'extracted') -Force
+# 2. Fetch official ZenStates-Core source pinned to verified commit 869b7e8 (native net8.0-windows pure PawnIO) & build SmuCtl.exe
+$zsSrcDir = Join-Path $root 'vendor\ZenStates-Core-src'
+$zsPinCommit = '869b7e8'
+if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
+    Write-Host "[2/7] Cloning ZenStates-Core source ($zsPinCommit, native net8.0-windows pure PawnIO)..." -ForegroundColor Yellow
+    if (Test-Path $zsSrcDir) { Remove-Item $zsSrcDir -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $zsSrcDir | Out-Null
+    & git -C $zsSrcDir init | Out-Null
+    & git -C $zsSrcDir remote add origin https://github.com/irusanov/ZenStates-Core.git
+    & git -C $zsSrcDir fetch --depth 1 origin $zsPinCommit
+    if ($LASTEXITCODE -ne 0) { throw "Failed to fetch ZenStates-Core commit $zsPinCommit." }
+    & git -C $zsSrcDir checkout FETCH_HEAD | Out-Null
 }
-Write-Host "[2/7] Building SmuCtl.exe (.NET 10 Release)..." -ForegroundColor Yellow
+Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
+Write-Host "[2/7] Building SmuCtl.exe (.NET 10 Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
 & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release -o (Join-Path $root 'bin\SmuCtl') --nologo
 if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
 Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
