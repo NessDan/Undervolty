@@ -19,10 +19,6 @@ namespace UndervoltFinder.SmuCtl;
 
 internal static class Program
 {
-    private const uint MSR_MPERF = 0x000000E7;
-    private const uint MSR_APERF = 0x000000E8;
-    private const uint MSR_TSC = 0x00000010;
-
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -200,26 +196,32 @@ Commands (no Administrator required):
         int threadsPerCore = (int)Math.Max(1, topo.threadsPerCore);
         int coresPerCcx = (int)Math.Max(1, topo.coresPerCcx);
         int ccds = (int)Math.Max(1, topo.ccds);
-        int expectedPhysical = (int)Math.Max(1, topo.physicalCores > 0 ? topo.physicalCores : topo.cores);
+        // topo.cores is the ACTUAL enabled core count (e.g. 6 on Ryzen 5 8400F);
+        // topo.physicalCores can equal die slot count (8) when cores are factory-fused off!
+        int osEnabledCores = Math.Max(1, Environment.ProcessorCount / threadsPerCore);
+        int expectedEnabled = topo.cores > 0 && topo.cores <= osEnabledCores
+            ? (int)topo.cores
+            : osEnabledCores;
         int slotsPerCcd = (int)Math.Max(8, topo.coresPerCcx * Math.Max(1, topo.ccxs / Math.Max(1, topo.ccds)));
 
         var enabledSlots = new List<(int ccd, int ccx, int slot)>();
 
-        // 1. Prefer firmware-authoritative APOB core map (verified on 8400F / Phoenix)
+        // 1. Prefer firmware-authoritative APOB core map (when populated & matches enabled core count)
         var apobCores = cpu.info.apob?.CoreMap?.Cores;
-        if (apobCores != null && apobCores.Count > 0)
+        if (apobCores != null && apobCores.Count == expectedEnabled)
         {
             foreach (var ac in apobCores.OrderBy(x => x.LogicalIndex))
             {
                 enabledSlots.Add((ac.PhysicalCcd, ac.PhysicalCcx, ac.PhysicalCore));
             }
         }
+
         // 2. Fallback to hardware coreDisableMap fuse bitmask
-        else if (topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
+        if (enabledSlots.Count != expectedEnabled && topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
         {
+            enabledSlots.Clear();
             for (int ccd = 0; ccd < topo.coreDisableMap.Length && ccd < Math.Max(ccds, 2); ccd++)
             {
-                // Skip disabled CCD if ccdDisableMap indicates it
                 if (((topo.ccdDisableMap >> ccd) & 1) != 0)
                     continue;
                 uint disableMask = topo.coreDisableMap[ccd];
@@ -235,12 +237,31 @@ Commands (no Administrator required):
             }
         }
 
-        // Fallback if coreDisableMap wasn't populated or mismatched OS core count
-        if (enabledSlots.Count != expectedPhysical)
+        // 3. Hardware SMU probe: GetPsmMarginSingleCore returns non-null ONLY for physically active cores
+        if (enabledSlots.Count != expectedEnabled)
+        {
+            var probed = new List<(int ccd, int ccx, int slot)>();
+            int probeCcds = Math.Max(1, ccds);
+            for (int ccd = 0; ccd < probeCcds; ccd++)
+            {
+                for (int slot = 0; slot < 8; slot++)
+                {
+                    int ccx = coresPerCcx > 0 ? slot / coresPerCcx : 0;
+                    uint? m = cpu.GetPsmMarginSingleCore((uint)slot, (uint)ccd, (uint)ccx);
+                    if (m.HasValue)
+                        probed.Add((ccd, ccx, slot));
+                }
+            }
+            if (probed.Count == expectedEnabled)
+                enabledSlots = probed;
+        }
+
+        // 4. Final deterministic fallback: 0..expectedEnabled-1
+        if (enabledSlots.Count != expectedEnabled)
         {
             enabledSlots.Clear();
-            int perCcd = Math.Max(1, expectedPhysical / ccds);
-            for (int i = 0; i < expectedPhysical; i++)
+            int perCcd = Math.Max(1, expectedEnabled / ccds);
+            for (int i = 0; i < expectedEnabled; i++)
             {
                 int ccd = i / perCcd;
                 int slot = i % perCcd;
@@ -694,20 +715,62 @@ Commands (no Administrator required):
         return allOk ? 0 : 21;
     }
 
-    private sealed record MsrSnapshot(ulong Aperf, ulong Mperf, ulong Tsc);
-
-    private static MsrSnapshot? ReadCorePerfMsrs(Cpu cpu, int osThread)
+    private sealed record KernelPerfSample(double BaseMhz, double PerfPct, double UtilPct)
     {
-        var aff = new GroupAffinity(0, 1UL << osThread);
-        uint aLo = 0, aHi = 0, mLo = 0, mHi = 0, tLo = 0, tHi = 0;
-        if (!cpu.ReadMsrTx(MSR_APERF, ref aLo, ref aHi, aff)) return null;
-        if (!cpu.ReadMsrTx(MSR_MPERF, ref mLo, ref mHi, aff)) return null;
-        if (!cpu.ReadMsrTx(MSR_TSC, ref tLo, ref tHi, aff)) return null;
-        return new MsrSnapshot(
-            ((ulong)aHi << 32) | aLo,
-            ((ulong)mHi << 32) | mLo,
-            ((ulong)tHi << 32) | tLo
-        );
+        public double ActiveClockMhz => BaseMhz * (PerfPct / 100.0);
+        public double EffectiveClockMhz => BaseMhz * (UtilPct / 100.0);
+        public double C0ResidencyPct => PerfPct > 0.1 ? Math.Clamp((UtilPct / PerfPct) * 100.0, 0.0, 100.0) : 0.0;
+    }
+
+    /// <summary>
+    /// Reads Windows kernel-computed hardware APERF/MPERF/TSC performance counters for each active core.
+    /// % Processor Performance = 100 * dAPERF/dMPERF (active clock); % Processor Utility = 100 * dAPERF/dTSC (effective clock).
+    /// Works reliably even when PawnIO restricts direct user-mode RDMSR on 0x10/0xE7/0xE8.
+    /// </summary>
+    private static Dictionary<int, KernelPerfSample> SampleKernelPerfCounters(List<CoreDescriptor> cores, int windowMs)
+    {
+        var result = new Dictionary<int, KernelPerfSample>();
+        var counters = new List<(int logicalCore, PerformanceCounter perf, PerformanceCounter util, PerformanceCounter freq)>();
+        try
+        {
+            foreach (var c in cores)
+            {
+                string inst = $"0,{c.OsThreads[0]}";
+                var p = new PerformanceCounter("Processor Information", "% Processor Performance", inst, readOnly: true);
+                var u = new PerformanceCounter("Processor Information", "% Processor Utility", inst, readOnly: true);
+                var f = new PerformanceCounter("Processor Information", "Processor Frequency", inst, readOnly: true);
+                // Prime baseline counter sample
+                _ = p.NextValue();
+                _ = u.NextValue();
+                _ = f.NextValue();
+                counters.Add((c.LogicalCore, p, u, f));
+            }
+
+            Thread.Sleep(Math.Clamp(windowMs, 100, 10000));
+
+            foreach (var item in counters)
+            {
+                double baseMhz = item.freq.NextValue();
+                if (baseMhz < 500) baseMhz = 4200.0;
+                double perfPct = item.perf.NextValue();
+                double utilPct = item.util.NextValue();
+                result[item.logicalCore] = new KernelPerfSample(baseMhz, perfPct, utilPct);
+            }
+        }
+        catch
+        {
+            // Best-effort fallback if perf counters are disabled
+        }
+        finally
+        {
+            foreach (var item in counters)
+            {
+                item.perf.Dispose();
+                item.util.Dispose();
+                item.freq.Dispose();
+            }
+        }
+        return result;
     }
 
     private static int RunTelemetry(Cpu cpu, Dictionary<string, string> opts)
@@ -718,17 +781,12 @@ Commands (no Administrator required):
 
         var cores = GetActiveCores(cpu);
         var bclk = GetBclkSafe(cpu);
-        // Base nominal reference frequency in MHz (TSC/MPERF reference clock)
-        double baseFreqMhz = EstimateBaseClockMhz(cpu, cores, bclk);
-
         var sampleList = new List<object>();
 
         for (int n = 0; n < samples; n++)
         {
-            var before = cores.ToDictionary(c => c.LogicalCore, c => ReadCorePerfMsrs(cpu, c.OsThreads[0]));
             var sw = Stopwatch.StartNew();
-            Thread.Sleep(intervalMs);
-            var after = cores.ToDictionary(c => c.LogicalCore, c => ReadCorePerfMsrs(cpu, c.OsThreads[0]));
+            var perfSamples = SampleKernelPerfCounters(cores, intervalMs);
             sw.Stop();
 
             try { cpu.RefreshPowerTable(); } catch { /* ignore */ }
@@ -746,26 +804,13 @@ Commands (no Administrator required):
                 double? c0Pct = null;
                 double? stretchRatio = null;
 
-                var b = before[c.LogicalCore];
-                var a = after[c.LogicalCore];
-                if (b != null && a != null && a.Tsc > b.Tsc && a.Mperf > b.Mperf)
+                if (perfSamples.TryGetValue(c.LogicalCore, out var ps) && ps.PerfPct > 0)
                 {
-                    double dAperf = a.Aperf >= b.Aperf ? (double)(a.Aperf - b.Aperf) : 0;
-                    double dMperf = (double)(a.Mperf - b.Mperf);
-                    double dTsc = (double)(a.Tsc - b.Tsc);
-
-                    double tscMhz = dTsc / (sw.Elapsed.TotalSeconds * 1_000_000.0);
-                    double refMhz = tscMhz > 1000 && tscMhz < 7000 ? tscMhz : baseFreqMhz;
-
-                    double c0 = Math.Clamp(dMperf / dTsc, 0.0, 1.0);
-                    double eff = refMhz * (dAperf / dTsc);
-                    double active = refMhz * (dAperf / dMperf);
-
-                    c0Pct = Math.Round(c0 * 100.0, 1);
-                    effectiveMhz = Math.Round(eff, 1);
-                    activeClockMhz = Math.Round(active, 1);
-                    if (reportedMhz > 500 && c0 >= 0.85)
-                        stretchRatio = Math.Round(active / reportedMhz, 4);
+                    c0Pct = Math.Round(ps.C0ResidencyPct, 1);
+                    effectiveMhz = Math.Round(ps.EffectiveClockMhz, 1);
+                    activeClockMhz = Math.Round(ps.ActiveClockMhz, 1);
+                    if (reportedMhz > 500 && ps.C0ResidencyPct >= 80.0)
+                        stretchRatio = Math.Round(ps.ActiveClockMhz / reportedMhz, 4);
                 }
 
                 coreMetrics.Add(new
@@ -835,26 +880,6 @@ Commands (no Administrator required):
         return 0;
     }
 
-    private static double EstimateBaseClockMhz(Cpu cpu, List<CoreDescriptor> cores, double bclk)
-    {
-        // Measure TSC frequency briefly if needed; fallback 4200 MHz
-        try
-        {
-            var b = ReadCorePerfMsrs(cpu, cores[0].OsThreads[0]);
-            var sw = Stopwatch.StartNew();
-            Thread.Sleep(25);
-            var a = ReadCorePerfMsrs(cpu, cores[0].OsThreads[0]);
-            sw.Stop();
-            if (b != null && a != null && a.Tsc > b.Tsc)
-            {
-                double mhz = (a.Tsc - b.Tsc) / (sw.Elapsed.TotalSeconds * 1_000_000.0);
-                if (mhz > 1000 && mhz < 7000) return mhz;
-            }
-        }
-        catch { /* fallback */ }
-        return 42.0 * bclk;
-    }
-
     private static int RunSelfTest(Cpu cpu, Dictionary<string, string> opts)
     {
         bool safeWrite = opts.ContainsKey("safe-write");
@@ -872,11 +897,13 @@ Commands (no Administrator required):
                        SafeCall(() => cpu.SendTestMessage(1, cpu.smu.Mp1Smu));
         AddCheck("smu_mailbox_ping", smuPing, new { smuType = cpu.smu.SMU_TYPE.ToString(), codeName = cpu.info.codeName.ToString() });
 
-        // 2. Topology
+        // 2. Topology (must match actual OS enabled physical cores)
         var cores = GetActiveCores(cpu);
-        AddCheck("core_topology", cores.Count > 0, new
+        int expectedOsCores = Math.Max(1, Environment.ProcessorCount / (int)Math.Max(1, cpu.info.topology.threadsPerCore));
+        AddCheck("core_topology", cores.Count == expectedOsCores, new
         {
             activeCores = cores.Count,
+            expectedOsCores,
             physicalSlots = cores.Select(c => c.PhysicalSlot).ToArray()
         });
 
@@ -884,41 +911,51 @@ Commands (no Administrator required):
         var temp = SafeCall(() => cpu.GetCpuTemperature());
         AddCheck("temperature_read", temp.HasValue && temp.Value > 5 && temp.Value < 115, new { tctlC = temp });
 
-        // 4. MSR APERF/MPERF
-        var msr = cores.Count > 0 ? ReadCorePerfMsrs(cpu, cores[0].OsThreads[0]) : null;
-        AddCheck("msr_aperf_mperf", msr != null && msr.Tsc > 0, msr);
+        // 4. Kernel APERF/MPERF effective clock counter check
+        var perfSamples = cores.Count > 0 ? SampleKernelPerfCounters(new List<CoreDescriptor> { cores[0] }, 250) : new Dictionary<int, KernelPerfSample>();
+        bool perfOk = perfSamples.TryGetValue(0, out var ps0) && ps0.BaseMhz > 500 && ps0.PerfPct > 0;
+        AddCheck("effective_clock_counters", perfOk, ps0 == null ? null : new
+        {
+            baseMhz = Math.Round(ps0.BaseMhz, 1),
+            activeClockMhz = Math.Round(ps0.ActiveClockMhz, 1),
+            effectiveClockMhz = Math.Round(ps0.EffectiveClockMhz, 1),
+            c0ResidencyPct = Math.Round(ps0.C0ResidencyPct, 1)
+        });
 
-        // 5. CO Readback
+        // 5. CO Readback across all active cores
         var initialCo = cores.Select(c => new { c.LogicalCore, c.PhysicalSlot, offset = ReadCoreCo(cpu, c) }).ToList();
         bool coReadOk = initialCo.All(x => x.offset.HasValue);
         AddCheck("co_read_all_cores", coReadOk, initialCo);
 
-        // 6. Optional non-destructive CO write/readback/restore roundtrip on Core 0
+        // 6. Optional non-destructive CO write/readback/restore roundtrip on a non-zero core (Core 1 if present)
+        // Testing Core 1 proves bitmask shifting routes to the exact target core without touching neighbors!
         if (safeWrite && coReadOk && cores.Count > 0)
         {
-            var c0 = cores[0];
-            int orig = initialCo[0].offset!.Value;
+            int probeIdx = cores.Count > 1 ? 1 : 0;
+            var target = cores[probeIdx];
+            int orig = initialCo[probeIdx].offset!.Value;
             int probe = orig > -49 ? orig - 1 : orig + 1;
-            bool w1 = WriteCoreCo(cpu, c0, probe);
-            Thread.Sleep(10);
-            var afterWrite = cores.Select(c => ReadCoreCo(cpu, c)).ToArray();
-            bool isolated = afterWrite[0] == probe &&
-                Enumerable.Range(1, cores.Count - 1).All(i => afterWrite[i] == initialCo[i].offset);
 
-            bool w2 = WriteCoreCo(cpu, c0, orig);
-            Thread.Sleep(10);
-            int? restored = ReadCoreCo(cpu, c0);
+            bool w1 = WriteCoreCo(cpu, target, probe);
+            Thread.Sleep(15);
+            var afterWrite = cores.Select(c => ReadCoreCo(cpu, c)).ToArray();
+            bool isolated = afterWrite[probeIdx] == probe &&
+                Enumerable.Range(0, cores.Count).Where(i => i != probeIdx).All(i => afterWrite[i] == initialCo[i].offset);
+
+            bool w2 = WriteCoreCo(cpu, target, orig);
+            Thread.Sleep(15);
+            int? restored = ReadCoreCo(cpu, target);
             bool restoreOk = w2 && restored == orig;
 
             AddCheck("co_safe_write_roundtrip", w1 && isolated && restoreOk, new
             {
-                logicalCore = 0,
-                physicalSlot = c0.PhysicalSlot,
+                logicalCore = probeIdx,
+                physicalSlot = target.PhysicalSlot,
                 original = orig,
                 probeWritten = probe,
                 readAfterWrite = afterWrite,
                 restoredTo = restored,
-                isolatedToCore0Only = isolated
+                isolatedToTargetOnly = isolated
             });
         }
 
