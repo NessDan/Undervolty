@@ -5,12 +5,15 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using ZenStates.Core;
+using ZenStates.Core.Drivers;
 using ZenStates.Core.Hardware;
+using ZenStates.Core.Hardware.Apob;
 using ZenStates.Core.OHWM;
 
 namespace UndervoltFinder.SmuCtl;
@@ -45,6 +48,16 @@ internal static class Program
 
     public static int Main(string[] args)
     {
+        // Forward .NET Framework 2.0 assembly references from ZenStates-Core.dll to .NET 10 equivalents
+        AssemblyLoadContext.Default.Resolving += (_, name) =>
+        {
+            if (string.Equals(name.Name, "System.ServiceProcess", StringComparison.OrdinalIgnoreCase))
+                return typeof(System.ServiceProcess.ServiceController).Assembly;
+            if (string.Equals(name.Name, "System.Management", StringComparison.OrdinalIgnoreCase))
+                return typeof(System.Management.ManagementObjectSearcher).Assembly;
+            return null;
+        };
+
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
             PrintUsage();
@@ -71,8 +84,14 @@ internal static class Program
         Cpu? cpu = null;
         try
         {
-            cpu = new Cpu();
-            if (!string.Equals(cpu.Status.ToString(), "OK", StringComparison.OrdinalIgnoreCase))
+            var coreOpts = new CoreOptions
+            {
+                IoModule = new CoreOptions.ModuleSettings { Enabled = false },
+                ApobDriver = ApobDriverType.PawnIo,
+                MeasureMemoryBclk = false
+            };
+            cpu = new Cpu(coreOpts);
+            if (cpu.Status == IODriver.LibStatus.INITIALIZE_ERROR)
             {
                 EmitError("SMU_INIT_FAILED", $"ZenStates-Core initialized with status {cpu.Status}. LastError: {cpu.LastError?.Message}");
                 return 11;
@@ -199,7 +218,17 @@ Commands (no Administrator required):
 
         var enabledSlots = new List<(int ccd, int ccx, int slot)>();
 
-        if (topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
+        // 1. Prefer firmware-authoritative APOB core map (verified on 8400F / Phoenix)
+        var apobCores = cpu.info.apob?.CoreMap?.Cores;
+        if (apobCores != null && apobCores.Count > 0)
+        {
+            foreach (var ac in apobCores.OrderBy(x => x.LogicalIndex))
+            {
+                enabledSlots.Add((ac.PhysicalCcd, ac.PhysicalCcx, ac.PhysicalCore));
+            }
+        }
+        // 2. Fallback to hardware coreDisableMap fuse bitmask
+        else if (topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
         {
             for (int ccd = 0; ccd < topo.coreDisableMap.Length && ccd < Math.Max(ccds, 2); ccd++)
             {
@@ -277,11 +306,23 @@ Commands (no Administrator required):
         return cpu.SetPsmMarginSingleCore((uint)c.PhysicalSlot, (uint)c.Ccd, (uint)c.Ccx, offset);
     }
 
+    private static double GetBclkSafe(Cpu cpu)
+    {
+        try
+        {
+            double? b = cpu.bclk?.GetBclk() ?? cpu.bclk?.CpuBclk;
+            if (b.HasValue && b.Value > 80.0 && b.Value < 150.0)
+                return b.Value;
+        }
+        catch { /* fallback */ }
+        return 100.0;
+    }
+
     private static int RunInfo(Cpu cpu)
     {
         var cores = GetActiveCores(cpu);
         var (coMin, coMax) = GetCoRange(cpu);
-        var bclk = cpu.GetBclk() ?? 100.0;
+        var bclk = GetBclkSafe(cpu);
         var fmax = SafeCall(() => cpu.GetFMax());
         var scalar = SafeCall(() => (double)cpu.GetPBOScalar());
         var tctl = SafeCall(() => cpu.GetCpuTemperature());
@@ -689,7 +730,7 @@ Commands (no Administrator required):
         bool includeSensors = opts.ContainsKey("include-sensors");
 
         var cores = GetActiveCores(cpu);
-        var bclk = cpu.GetBclk() ?? 100.0;
+        var bclk = GetBclkSafe(cpu);
         // Base nominal reference frequency in MHz (TSC/MPERF reference clock)
         double baseFreqMhz = EstimateBaseClockMhz(cpu, cores, bclk);
 
@@ -768,7 +809,7 @@ Commands (no Administrator required):
                             {
                                 sensorsOut.Add(new
                                 {
-                                    chip = grp.ChipName,
+                                    chip = grp.Name,
                                     name = sen.Name,
                                     type = sen.SensorType.ToString(),
                                     value = Math.Round(sen.Value.Value, 3)
@@ -899,6 +940,8 @@ Commands (no Administrator required):
             ok = allOk,
             timestampUtc = DateTime.UtcNow.ToString("O"),
             cpuName = cpu.info.cpuName?.Trim(),
+            libStatus = cpu.Status.ToString(),
+            initErrors = cpu.InitErrors?.Select(e => e.ToString()).ToArray(),
             checks
         });
         return allOk ? 0 : 30;

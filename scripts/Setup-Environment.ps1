@@ -73,15 +73,15 @@ if (-not $SkipPawnIO) {
     }
 }
 
-# 2. Fetch ZenStates-Core v1.93.768 & build SmuCtl.exe
-$zsDll = Join-Path $root 'vendor\ZenStates-Core\extracted\net8.0-windows\ZenStates-Core.dll'
+# 2. Fetch SMUDebugTool v1.44 (ships ZenStates-Core 1.93.770 pure-PawnIO DLL) & build SmuCtl.exe
+$zsDll = Join-Path $root 'vendor\SMUDebugTool\extracted\ZenStates-Core.dll'
 if (-not (Test-Path $zsDll)) {
-    Write-Host "[2/7] Downloading ZenStates-Core v1.93.768..." -ForegroundColor Yellow
-    $zsDir = Join-Path $root 'vendor\ZenStates-Core'
-    New-Item -ItemType Directory -Force -Path $zsDir | Out-Null
-    $zip = Join-Path $zsDir 'ZenStates-Core_v1.93.768.zip'
-    Invoke-WebRequest -Uri 'https://github.com/irusanov/ZenStates-Core/releases/download/v1.93.768/ZenStates-Core_v1.93.768.zip' -OutFile $zip
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $zsDir 'extracted') -Force
+    Write-Host "[2/7] Downloading SMUDebugTool v1.44 (ZenStates-Core 1.93.770 pure PawnIO)..." -ForegroundColor Yellow
+    $smuDir = Join-Path $root 'vendor\SMUDebugTool'
+    New-Item -ItemType Directory -Force -Path $smuDir | Out-Null
+    $zip = Join-Path $smuDir 'SMUDebugTool_v1.44.zip'
+    Invoke-WebRequest -Uri 'https://github.com/irusanov/SMUDebugTool/releases/download/v1.44/SMUDebugTool_v1.44.zip' -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $smuDir 'extracted') -Force
 }
 Write-Host "[2/7] Building SmuCtl.exe (.NET 10 Release)..." -ForegroundColor Yellow
 & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release -o (Join-Path $root 'bin\SmuCtl') --nologo
@@ -119,16 +119,21 @@ if (-not (Test-Path (Join-Path $vendorP95 'prime95.exe'))) {
 }
 Write-Host "[OK] Stress binaries staged under vendor\." -ForegroundColor Green
 
-# 4. System Restore Point
+# 4. System Restore Point (invokes Windows PowerShell 5.1 since Checkpoint-Computer is a desktop cmdlet)
 if (-not $SkipRestorePoint) {
     Write-Host "[4/7] Creating Windows System Restore Point 'UndervoltFinder-PreOC'..." -ForegroundColor Yellow
     try {
-        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
-        Checkpoint-Computer -Description 'UndervoltFinder-PreOC' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
-        Write-Host "[OK] Restore point created." -ForegroundColor Green
+        $rpCmd = "Enable-ComputerRestore -Drive '$env:SystemDrive\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'UndervoltFinder-PreOC' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop"
+        $rpOut = & powershell.exe -NoProfile -NonInteractive -Command $rpCmd 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK] Restore point created." -ForegroundColor Green
+        }
+        else {
+            Write-Warning "Could not create Restore Point (Windows limits to 1 per 24h by default): $($rpOut.Trim())"
+        }
     }
     catch {
-        Write-Warning "Could not create Restore Point (Windows limits to 1 per 24h by default): $($_.Exception.Message)"
+        Write-Warning "Could not create Restore Point: $($_.Exception.Message)"
     }
 }
 

@@ -30,7 +30,7 @@ undervolt-finder/
 ├── Run-UndervoltFinder.bat           # Double-click interactive launcher menu
 ├── config/config.json                # Safety guardrails, PBO candidates, Quick/Overnight/FullWeek profiles
 ├── docs/BIOS_PREFLIGHT_CHECKLIST.md  # Tailored ASUS ROG STRIX X870E-E + 8400F BIOS checklist
-├── src/SmuCtl/                       # Native .NET 10 C# CLI wrapping ZenStates-Core v1.93.768 + PawnIO
+├── src/SmuCtl/                       # Native .NET 10 C# CLI wrapping ZenStates-Core v1.93.770 + PawnIO
 │   ├── SmuCtl.csproj                 #   - Phoenix 8400F core-fuse aware per-core CO read/write + readback verify
 │   └── Program.cs                    #   - PBO limits, FMax, APERF/MPERF effective clock telemetry, pulse & bench
 ├── scripts/
