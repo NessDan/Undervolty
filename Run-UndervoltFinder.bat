@@ -8,6 +8,7 @@ echo ===================================================================
 echo   AMD Ryzen Per-Core Overclock ^& Undervolt Finder (7-Day Suite)
 echo ===================================================================
 echo.
+echo   0) Start FRESH FULL 7-DAY Run (Archives old state - use after BIOS/RAM changes!)
 echo   1) One-Time Setup ^& Hardware Self-Test (Installs PawnIO, builds SmuCtl)
 echo   2) Enable AutoLogon for Unattended Crash Recovery (Local or Microsoft Acct)
 echo   3) Start / Resume FULL 7-DAY Overclock Run (FullWeek profile)
@@ -21,6 +22,10 @@ echo   Q) Quit
 echo.
 set /p choice="Select an option: "
 
+if /i "%choice%"=="0" (
+    pwsh -NoProfile -Command "Start-Process pwsh -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -NoExit -File \"%~dp0scripts\Start-OverclockFinder.ps1\" -Profile FullWeek -Fresh -SkipBootGrace'"
+    goto MENU
+)
 if /i "%choice%"=="1" (
     pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Setup-Environment.ps1" -AutoElevate
     pause

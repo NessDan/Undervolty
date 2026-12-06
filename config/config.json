@@ -42,6 +42,8 @@
   "profiles": {
     "Quick": {
       "description": "Fast ~2-4 hour end-to-end verification run",
+      "baselineRamGateYcruncherSec": 30,
+      "baselineRamGatePrime95Sec": 30,
       "baselineCinebenchRepeats": 1,
       "baselineMicroBenchSec": 5,
       "pboSweepBenchSec": 15,
@@ -69,6 +71,8 @@
     },
     "Overnight": {
       "description": "12-16 hour overnight tuning run",
+      "baselineRamGateYcruncherSec": 60,
+      "baselineRamGatePrime95Sec": 60,
       "baselineCinebenchRepeats": 2,
       "baselineMicroBenchSec": 8,
       "pboSweepBenchSec": 30,
@@ -96,6 +100,8 @@
     },
     "FullWeek": {
       "description": "Full ~6.0-6.8 day unattended per-core overclock discovery & validation",
+      "baselineRamGateYcruncherSec": 90,
+      "baselineRamGatePrime95Sec": 90,
       "baselineCinebenchRepeats": 3,
       "baselineMicroBenchSec": 10,
       "pboSweepBenchSec": 60,

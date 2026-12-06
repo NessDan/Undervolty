@@ -28,6 +28,8 @@ param(
     [switch]$SkipBootGrace,
     [switch]$Simulate,
     [string]$SimInjectRebootPhase = '',
+    [switch]$SimInjectBaselineFail,
+    [switch]$SimInjectPhase4CeilingFail,
     [string]$StatePathOverride = '',
     [string]$RuntimeRootOverride = ''
 )
@@ -353,6 +355,52 @@ function Add-FailedOffsetRecord {
     $CoreObj['failedOffsets'] = $list.ToArray()
 }
 
+function Stop-RunForBaselineInstability {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $State['activeTest'] = $null
+    $State['status'] = 'ABORTED_BASELINE_UNSTABLE'
+    $State['abortReason'] = $Reason
+    $State['completedUtc'] = [DateTime]::UtcNow.ToString('O')
+    Save-State -State $State
+    try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
+
+    if (-not $Simulate) {
+        try {
+            $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+            if ($task) {
+                Disable-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue | Out-Null
+            }
+        } catch {}
+    }
+
+    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'BASELINE_UNSTABLE_ABORT' -Level 'ERROR' `
+        -Message "ABORTED — Baseline hardware/RAM unstable (cannot be fixed by Curve Optimizer): $Reason"
+
+    Write-Host ""
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "  ABORTED: BASELINE / RAM / EXPO INSTABILITY DETECTED" -ForegroundColor Red
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "  Cause: $Reason" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  Why Curve Optimizer stopped:" -ForegroundColor White
+    Write-Host "  Errors at stock CO=0 or max positive offset CO=+$($State.hardware.coMax) mean something" -ForegroundColor Gray
+    Write-Host "  OUTSIDE per-core CO is unstable — almost always DDR5 EXPO / RAM / IMC" -ForegroundColor Gray
+    Write-Host "  (e.g. Dual-Rank 2x32GB at 6000 MT/s) or excessive Boost Clock Override." -ForegroundColor Gray
+    Write-Host ""
+    Write-Host "  Recommended BIOS Fixes (Ai Tweaker):" -ForegroundColor Cyan
+    Write-Host "    1. Drop Memory Frequency from DDR5-6000 -> DDR5-5600 (or DDR5-5200)," -ForegroundColor White
+    Write-Host "       OR switch Ai Overclock Tuner from EXPO I -> EXPO II (check VSOC ~1.20-1.25V)." -ForegroundColor White
+    Write-Host "    2. If RAM is already at JEDEC 4800, lower Max CPU Boost Clock Override (+)." -ForegroundColor White
+    Write-Host "    3. Then restart using Option 0 (Start FRESH Full 7-Day Run)." -ForegroundColor White
+    Write-Host "=====================================================================" -ForegroundColor Red
+    exit 2
+}
+
 function Record-FailureAndBackoff {
     param(
         [Parameter(Mandatory)][hashtable]$State,
@@ -421,6 +469,10 @@ function Record-FailureAndBackoff {
 
     # Apply phase-specific state transitions
     switch ($Phase) {
+        'Phase0_Baseline' {
+            Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                -Reason "Failed during Phase 0 Baseline at stock CO=0: $Reason"
+        }
         'Phase1_PboEnvelope' {
             # Mark last candidate failed by recording high penalty in pboSweepRuns
             $runs = [System.Collections.Generic.List[object]]::new()
@@ -432,6 +484,10 @@ function Record-FailureAndBackoff {
             if ($coreIdx -ge 0 -and $null -ne $CandidateOffset) {
                 $cs = $State.cores["$coreIdx"]
                 $off = [int]$CandidateOffset
+                if ($off -ge $coMax) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx failed isolated Phase 2 probe even at maximum positive offset CO=$coMax ($Reason)"
+                }
                 if ($off -gt [int]$cs.bsFailBound) { $cs['bsFailBound'] = $off }
                 # If we crashed at or above our supposed pass bound, push passBound up too
                 if ($off -ge [int]$cs.bsPassBound) {
@@ -451,7 +507,12 @@ function Record-FailureAndBackoff {
         'Phase4_DeepIsolated' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $next = [Math]::Min($coMax, [int]$cs.deepCandidate + $step)
+                $cur = [int]$cs.deepCandidate
+                if ($cur -ge $coMax) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx failed Phase 4 Deep Gauntlet even at maximum positive offset CO=$coMax ($Reason)"
+                }
+                $next = [Math]::Min($coMax, $cur + $step)
                 $cs['deepCandidate'] = $next
                 $cs['deepStageIdx'] = 0
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CORE_BACKOFF' -Level 'WARN' `
@@ -461,15 +522,24 @@ function Record-FailureAndBackoff {
         'Phase5_CombinedValidation' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $next = [Math]::Min($coMax, [int]$cs.combinedCandidate + $step)
+                $cur = [int]$cs.combinedCandidate
+                if ($cur -ge $coMax) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx failed Phase 5 Combined Validation even at maximum positive offset CO=$coMax ($Reason)"
+                }
+                $next = [Math]::Min($coMax, $cur + $step)
                 $cs['combinedCandidate'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF' -Level 'WARN' `
                     -Message "Attributed combined failure to Core $coreIdx -> backed off to $next."
             }
             else {
-                # Unattributed all-core crash/error: back off the 2 most aggressive (most negative) cores
-                $ordered = 0..($physCores - 1) | Sort-Object { [int]$State.cores["$_"].combinedCandidate }
-                $toAdjust = @($ordered | Select-Object -First ([Math]::Min(2, $physCores)))
+                # Unattributed all-core crash/error: back off up to 2 most aggressive cores still below coMax
+                $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                if ($eligible.Count -eq 0) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "All cores reached maximum positive offset CO=$coMax and Phase 5 Combined Validation still failed ($Reason)"
+                }
+                $toAdjust = @($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
                 foreach ($c in $toAdjust) {
                     $cs = $State.cores["$c"]
                     $next = [Math]::Min($coMax, [int]$cs.combinedCandidate + $step)
@@ -485,14 +555,23 @@ function Record-FailureAndBackoff {
         'Phase6_LongSoak' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $next = [Math]::Min($coMax, [int]$cs.finalRecommendedCo + [Math]::Max(1, $step))
+                $cur = [int]$cs.finalRecommendedCo
+                if ($cur -ge $coMax) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx failed Phase 6 Long Soak even at maximum positive offset CO=$coMax ($Reason)"
+                }
+                $next = [Math]::Min($coMax, $cur + [Math]::Max(1, $step))
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF' -Level 'WARN' `
                     -Message "Soak failure on Core $coreIdx -> adjusted finalRecommendedCo to $next."
             }
             else {
-                $ordered = 0..($physCores - 1) | Sort-Object { [int]$State.cores["$_"].finalRecommendedCo }
-                $c = $ordered[0]
+                $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].finalRecommendedCo -lt $coMax } | Sort-Object { [int]$State.cores["$_"].finalRecommendedCo })
+                if ($eligible.Count -eq 0) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "All cores reached maximum positive offset CO=$coMax and Phase 6 Long Soak still failed ($Reason)"
+                }
+                $c = $eligible[0]
                 $cs = $State.cores["$c"]
                 $next = [Math]::Min($coMax, [int]$cs.finalRecommendedCo + [Math]::Max(1, $step))
                 $cs['finalRecommendedCo'] = $next
@@ -675,8 +754,46 @@ function Invoke-BenchmarkSuite {
 function Invoke-Phase0Baseline {
     param([Parameter(Mandatory)][hashtable]$State)
     Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'PHASE_START' `
-        -Message "Phase 0: Resetting CO to 0 and establishing baseline performance & telemetry."
+        -Message "Phase 0: Resetting CO to 0, verifying stock RAM/IMC stability, and establishing baseline performance."
     Reset-SmuCo -Config $cfg | Out-Null
+
+    # Stock CO=0 RAM & IMC Stability Gate (catches unstable DDR5 EXPO / IMC / FMax in ~2-3 min before Cinebench!)
+    $ycGateSec = [int](Get-Prop $cfg.Profile 'baselineRamGateYcruncherSec' 60)
+    $p95GateSec = [int](Get-Prop $cfg.Profile 'baselineRamGatePrime95Sec' 60)
+    $physCores = [int]$State.hardware.physicalCores
+    $tpc = [int]$State.hardware.threadsPerCore
+    $allCores = @(0..($physCores - 1))
+
+    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'PHASE0_RAM_GATE' `
+        -Message "Running stock CO=0 RAM & IMC stability gate (y-cruncher VT3/N63 ${ycGateSec}s + Prime95 4096K+ Huge FFT ${p95GateSec}s)..."
+
+    if ($Simulate -and $SimInjectBaselineFail) {
+        Stop-RunForBaselineInstability -State $State -Phase 'Phase0_Baseline' `
+            -Reason '[SIM] Stock CO=0 RAM/IMC gate failed: ConvolutionFailedException / Prime95 4096K rounding error'
+    }
+
+    Begin-GuardedTest -State $State -Phase 'Phase0_Baseline' -TestName 'Baseline-RamGate-yCruncher-CO0' -CandidateOffset 0
+    $g1 = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $ycGateSec `
+        -BinaryProfile Kizuna -Tests @('BKT', 'N63', 'VT3') -MemoryMB 2048 `
+        -ThreadsPerCore $tpc -PhysicalCores $physCores -Phase 'Phase0_Baseline' -CoMapStr 'all:0' -IsCombined $true
+    End-GuardedTest -State $State
+    if (-not $g1.Passed) {
+        Stop-RunForBaselineInstability -State $State -Phase 'Phase0_Baseline' `
+            -Reason "Stock CO=0 y-cruncher RAM/IMC gate failed ($($g1.Status)): $($g1.Reason)"
+    }
+
+    Begin-GuardedTest -State $State -Phase 'Phase0_Baseline' -TestName 'Baseline-RamGate-Prime95-CO0' -CandidateOffset 0
+    $g2 = Invoke-Prime95Stress -Config $cfg -TargetCores $allCores -DurationSec $p95GateSec `
+        -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
+        -Phase 'Phase0_Baseline' -CoMapStr 'all:0' -IsCombined $true
+    End-GuardedTest -State $State
+    if (-not $g2.Passed) {
+        Stop-RunForBaselineInstability -State $State -Phase 'Phase0_Baseline' `
+            -Reason "Stock CO=0 Prime95 4096K+ Huge FFT RAM/IMC gate failed ($($g2.Status)): $($g2.Reason)"
+    }
+
+    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'PHASE0_RAM_GATE_PASS' -Level 'SUCCESS' `
+        -Message "Stock CO=0 RAM & IMC stability gate PASSED (yC peak=$($g1.PeakTempC)C, P95 peak=$($g2.PeakTempC)C)."
 
     $State['baseline'] = Invoke-BenchmarkSuite -State $State `
         -CbRepeats ([int]$cfg.Profile.baselineCinebenchRepeats) `
@@ -751,6 +868,11 @@ function Invoke-Phase1PboEnvelope {
     $winner = if ($validTemp.Count -gt 0) { $validTemp[0] } elseif ($validAny.Count -gt 0) { $validAny[0] } else { $null }
 
     if ($null -eq $winner) {
+        $nonThermalFails = @($results | Where-Object { (-not $_.ok) -and ([string](Get-Prop $_ 'reason' '') -notmatch 'Thermal|THERMAL_LIMIT|Tctl reached') })
+        if ($nonThermalFails.Count -gt 0) {
+            Stop-RunForBaselineInstability -State $State -Phase 'Phase1_PboEnvelope' `
+                -Reason "Every PBO candidate failed at stock CO=0 (first error: $(Get-Prop $nonThermalFails[0] 'reason' 'unknown'))"
+        }
         $State['pboEnvelope'] = [ordered]@{
             selectedName = 'BIOS_Current'
             ppt          = $null
@@ -1010,6 +1132,10 @@ function Invoke-Phase4DeepIsolated {
     Apply-ActivePboEnvelope -State $State
     $physCores = [int]$State.hardware.physicalCores
     $tpc = [int]$State.hardware.threadsPerCore
+
+    if ($Simulate -and $SimInjectPhase4CeilingFail) {
+        (Get-SmuSimulationState).TrueCrashLimits[0] = ([int]$State.hardware.coMax + 5)
+    }
 
     $stages = @(
         @{ Name = 'yCruncher-Kagari-AVX2';   Kind = 'YC'; Bin = 'Kagari'; Tests = @('BKT', 'BBP', 'N63', 'VT3'); Sec = [int]$cfg.Profile.deepYcruncherKagariSec },
@@ -1386,8 +1512,23 @@ try {
 
     $loadedExisting = Test-Path $stateFile
     [hashtable]$state = if ($loadedExisting) {
-        Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile"
-        (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
+        $tmpState = (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
+        if ($tmpState.status -like 'ABORTED*') {
+            $abortedArchive = "$stateFile.aborted.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+            Move-Item -Path $stateFile -Destination $abortedArchive -Force
+            Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
+                -Message "Archived previous aborted state ($($tmpState.status)) to $abortedArchive; starting fresh run."
+            $hwInfo = Get-SmuInfoWithRetry
+            $init = New-InitialState -HwInfo $hwInfo
+            Save-State -State $init
+            Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
+                -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName))"
+            $init
+        }
+        else {
+            Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile"
+            $tmpState
+        }
     } else {
         $hwInfo = Get-SmuInfoWithRetry
         $init = New-InitialState -HwInfo $hwInfo

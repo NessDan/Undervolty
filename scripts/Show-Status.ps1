@@ -25,7 +25,12 @@ $artifacts = Export-FinalArtifacts -Config $cfg -State $state
 
 Write-Host ""
 Write-Host "================ UNDERVOLT-FINDER STATUS ================" -ForegroundColor Cyan
-Write-Host "Status        : $($state.status)" -ForegroundColor $(if ($state.status -eq 'COMPLETED') { 'Green' } else { 'Yellow' })
+$statusColor = if ($state.status -eq 'COMPLETED') { 'Green' } elseif ($state.status -like 'ABORTED*') { 'Red' } else { 'Yellow' }
+Write-Host "Status        : $($state.status)" -ForegroundColor $statusColor
+$abortReason = [string](Get-Prop $state 'abortReason' '')
+if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
+    Write-Host "Abort Reason  : $abortReason" -ForegroundColor Red
+}
 Write-Host "Current Phase : $($state.currentPhase)" -ForegroundColor White
 Write-Host "Profile       : $($state.profileName)" -ForegroundColor White
 Write-Host "CPU           : $($state.hardware.cpuName)" -ForegroundColor Gray

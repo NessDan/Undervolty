@@ -162,6 +162,35 @@ finally {
     Remove-Item $simRuntimeDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`n=== 4b. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests ===" -ForegroundColor Cyan
+$simAbortDir1 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ram-$PID"
+$simAbortDir2 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ceil-$PID"
+try {
+    # Test 1: Phase 0 Stock CO=0 RAM/IMC stability gate aborts cleanly with exit code 2
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate `
+        -SimInjectBaselineFail -RuntimeRootOverride $simAbortDir1 | Out-Null
+    $a1Exit = $LASTEXITCODE
+    Assert-True ($a1Exit -eq 2) "Phase 0 Stock RAM/IMC gate failure exited with code 2 (actual=$a1Exit)"
+    $a1State = Get-Content -Path (Join-Path $simAbortDir1 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($a1State.status -eq 'ABORTED_BASELINE_UNSTABLE') "Phase 0 RAM gate set status == ABORTED_BASELINE_UNSTABLE"
+    Assert-True ((Get-Content (Join-Path $simAbortDir1 'reports\FINAL_REPORT.md') -Raw) -match 'RUN ABORTED') "FINAL_REPORT.md surfaces baseline instability CAUTION banner"
+    Assert-True ((Get-Content (Join-Path $simAbortDir1 'reports\dashboard.html') -Raw) -match 'abortBanner') "dashboard.html includes baseline instability alert banner"
+
+    # Test 2: Phase 4 coMax (+5) ceiling guard stops immediately on first CO=5 failure instead of looping forever
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate `
+        -SimInjectPhase4CeilingFail -RuntimeRootOverride $simAbortDir2 | Out-Null
+    $a2Exit = $LASTEXITCODE
+    Assert-True ($a2Exit -eq 2) "Phase 4 coMax (+5) ceiling failure exited with code 2 (actual=$a2Exit)"
+    $a2State = Get-Content -Path (Join-Path $simAbortDir2 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($a2State.status -eq 'ABORTED_BASELINE_UNSTABLE') "Phase 4 ceiling guard set status == ABORTED_BASELINE_UNSTABLE"
+    Assert-True ([int]$a2State.cores.'0'.deepCandidate -eq 5) "Core 0 reached coMax (+5) before aborting (actual=$($a2State.cores.'0'.deepCandidate))"
+    $co5Fails = @($a2State.crashHistory | Where-Object { $_.phase -eq 'Phase4_DeepIsolated' -and $_.core -eq 0 -and $_.offset -eq 5 }).Count
+    Assert-True ($co5Fails -eq 1) "Core 0 failed at CO=+5 exactly once with zero infinite loop (count=$co5Fails)"
+}
+finally {
+    Remove-Item $simAbortDir1, $simAbortDir2 -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if (-not $SkipLiveBench) {
     Write-Host "`n=== 5. Live Real-Hardware y-cruncher Single-Core Benchmark Check ===" -ForegroundColor Cyan
     $liveYc = Invoke-YCruncherBench -Config $cfg -Digits 25m -SingleCore -Core 0

@@ -87,6 +87,14 @@ function Export-FinalArtifacts {
     $hardCrashTotal = @($State.crashHistory | Where-Object { $_.type -eq 'HARD_CRASH' }).Count
     $allEventTotal = @($State.crashHistory).Count
     [void]$md.AppendLine("- **Hard Crashes Recovered:** $hardCrashTotal | **Total Stability Events Caught:** $allEventTotal | **Clean Soak Time:** $([Math]::Round(($State.soak.cleanSecondsElapsed ?? 0) / 3600.0, 2)) hours")
+    $abortReason = [string](Get-Prop $State 'abortReason' '')
+    if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("> [!CAUTION]")
+        [void]$md.AppendLine("> **RUN ABORTED — Baseline / RAM / EXPO Instability:** $abortReason")
+        [void]$md.AppendLine(">")
+        [void]$md.AppendLine("> Errors at stock ``CO = 0`` or maximum positive offset ``CO = +$($State.hardware.coMax)`` cannot be fixed by Curve Optimizer. Stabilize DDR5 RAM in BIOS (e.g. drop ``DDR5-6000`` -> ``DDR5-5600``, or switch ``EXPO I`` -> ``EXPO II`` and verify ``VDDCR_SOC``) or reduce Boost Clock Override, then restart with **Option 0 (Start FRESH Full 7-Day Run)**.")
+    }
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## 1. Recommended Per-Core Curve Optimizer Profile")
     [void]$md.AppendLine("")
@@ -220,7 +228,7 @@ startValues = $ccValues
     # --- 4. Self-Contained Interactive HTML Dashboard ---
     $stateJsonEmbedded = ($State | ConvertTo-Json -Depth 12 -Compress)
     $rowsJsonEmbedded = ($coreRows | ConvertTo-Json -Depth 6 -Compress)
-    $statusBadgeClass = if ($State.status -eq 'COMPLETED') { 'ok' } else { 'run' }
+    $statusBadgeClass = if ($State.status -eq 'COMPLETED') { 'ok' } elseif ($State.status -like 'ABORTED*') { 'err' } else { 'run' }
     $updatedIso = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')
 
     $htmlTemplate = @'
@@ -244,6 +252,8 @@ startValues = $ccValues
   .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); margin-right: 8px; }
   .badge.ok { color: var(--green); border-color: rgba(52,211,153,.4); }
   .badge.run { color: var(--accent); border-color: rgba(56,189,248,.4); }
+  .badge.err { color: var(--red); border-color: rgba(248,113,113,.5); }
+  .alert-err { background: rgba(248,113,113,.12); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 14px 18px; margin-bottom: 20px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 22px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
   .kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
@@ -275,6 +285,7 @@ startValues = $ccValues
     <span>__CPU_NAME__ &bull; __MB_NAME__ (BIOS __BIOS_VER__) &bull; Updated __UPDATED_UTC__Z</span>
   </div>
 
+  <div id="abortBanner"></div>
   <div class="grid" id="kpis"></div>
 
   <div class="two-col">
@@ -345,6 +356,13 @@ const pct = (b, f, lower) => {
   const d = lower ? ((b - f) / b) * 100 : ((f - b) / b) * 100;
   return (d >= 0 ? '+' : '') + d.toFixed(2) + '%';
 };
+
+// 0. Abort banner if baseline/RAM instability halted the run
+if (STATE.abortReason) {
+  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  document.getElementById('abortBanner').innerHTML =
+    `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Option 0 (Start FRESH Full 7-Day Run).</span></div>`;
+}
 
 // 1. KPIs
 const avgCo = ROWS.reduce((a, r) => a + r.FinalCo, 0) / Math.max(1, ROWS.length);
