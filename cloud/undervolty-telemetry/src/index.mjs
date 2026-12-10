@@ -1,6 +1,8 @@
 // Undervolty Anonymous Telemetry & Silicon Lottery Percentile Worker (Cloudflare Workers + D1)
 // Zero client IP logging, zero PII storage, strict schema validation & sanitization.
 
+import { renderPublicStatsHtml } from './statsPage.mjs';
+
 const ALLOWED_PROFILES = new Set(['Express', 'Standard', 'Overnight', 'FullWeek', 'Quick']);
 const PROFILE_DEPTH = { Express: 1, Quick: 2, Standard: 2, Overnight: 3, FullWeek: 4 };
 const MAX_PAYLOAD_BYTES = 32768;
@@ -537,7 +539,13 @@ async function handleGetStats(env, url) {
     const spreads = dedup.map((r) => Number(r.co_spread)).filter((n) => Number.isFinite(n));
     const acGains = dedup.map((r) => Number(r.allcore_gain_pct)).filter((n) => Number.isFinite(n));
     const ycGains = dedup.map((r) => Number(r.yc_gain_pct)).filter((n) => Number.isFinite(n));
+    const cbGains = dedup.map((r) => Number(r.cb_gain_pct)).filter((n) => Number.isFinite(n));
     const tempDeltas = dedup.map((r) => Number(r.temp_delta_c)).filter((n) => Number.isFinite(n));
+    const bestCppcs = dedup.map((r) => Number(r.best_cppc_core_co)).filter((n) => Number.isFinite(n));
+    const worstCppcs = dedup.map((r) => Number(r.worst_cppc_core_co)).filter((n) => Number.isFinite(n));
+    const ccd0Cos = dedup.map((r) => Number(r.ccd0_avg_co)).filter((n) => Number.isFinite(n));
+    const ccd1Cos = dedup.map((r) => Number(r.ccd1_avg_co)).filter((n) => Number.isFinite(n));
+    const soaks = dedup.map((r) => Number(r.soak_hours)).filter((n) => Number.isFinite(n));
 
     return {
       cpuName: g.cpuName,
@@ -548,15 +556,75 @@ async function handleGetStats(env, url) {
       totalRuns: g.totalRuns,
       meanAvgCo: avgOf(cos),
       medianAvgCo: cos.length ? Math.round(percentileFromSortedAsc(cos, 50) * 100) / 100 : null,
+      top10AvgCo: cos.length ? Math.round(percentileFromSortedAsc(cos, 10) * 100) / 100 : null,
+      bottom10AvgCo: cos.length ? Math.round(percentileFromSortedAsc(cos, 90) * 100) / 100 : null,
       bestChipAvgCo: cos.length ? Math.round(cos[0] * 100) / 100 : null,
       meanCoSpread: avgOf(spreads),
+      meanBestCppcCoreCo: avgOf(bestCppcs),
+      meanWorstCppcCoreCo: avgOf(worstCppcs),
+      meanCcd0AvgCo: avgOf(ccd0Cos),
+      meanCcd1AvgCo: avgOf(ccd1Cos),
       avgAllCoreGainPct: avgOf(acGains),
       avgYcGainPct: avgOf(ycGains),
+      avgCbGainPct: avgOf(cbGains),
       avgTempDeltaC: avgOf(tempDeltas),
+      avgSoakHours: avgOf(soaks),
       ramGatePassRatePct: g.totalRuns ? Math.round((g.ramPassCount / g.totalRuns) * 1000) / 10 : null,
       stretchKneeRatePct: g.totalRuns ? Math.round((g.stretchAnyCount / g.totalRuns) * 1000) / 10 : null,
     };
   }).sort((a, b) => b.uniqueChips - a.uniqueChips || a.cpuName.localeCompare(b.cpuName));
+
+  // Global summary aggregates across current filter
+  const allCompletedCos = uniqueCompleted.map((r) => Number(r.avg_final_co)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  const allSpreads = uniqueCompleted.map((r) => Number(r.co_spread)).filter((n) => Number.isFinite(n));
+  const allAcGains = uniqueCompleted.map((r) => Number(r.allcore_gain_pct)).filter((n) => Number.isFinite(n));
+  const allYcGains = uniqueCompleted.map((r) => Number(r.yc_gain_pct)).filter((n) => Number.isFinite(n));
+  const allTempDeltas = uniqueCompleted.map((r) => Number(r.temp_delta_c)).filter((n) => Number.isFinite(n));
+  const ramPassAll = rows.filter((r) => Boolean(r.phase0_ram_gate_passed)).length;
+  const stretchAll = rows.filter((r) => Number(r.stretch_knees_capped || 0) > 0).length;
+  const deepenedRuns = rows.filter((r) => Boolean(r.upgraded_from)).length;
+
+  // Curve Optimizer histogram (8 buckets, deduplicated per chip)
+  const bucketDefs = [
+    { label: '>= -5', min: -5, max: 15 },
+    { label: '-6..-10', min: -10, max: -5.001 },
+    { label: '-11..-15', min: -15, max: -10.001 },
+    { label: '-16..-20', min: -20, max: -15.001 },
+    { label: '-21..-25', min: -25, max: -20.001 },
+    { label: '-26..-30', min: -30, max: -25.001 },
+    { label: '-31..-35', min: -35, max: -30.001 },
+    { label: '<= -36', min: -60, max: -35.001 },
+  ];
+  const coHistogram = bucketDefs.map((b) => ({
+    label: b.label,
+    min: b.min,
+    max: b.max,
+    count: allCompletedCos.filter((v) => v >= b.min && v <= b.max).length,
+  }));
+
+  // Profile distribution & DDR5 speed stability
+  const profileDistribution = { Express: 0, Standard: 0, Overnight: 0, FullWeek: 0, Quick: 0, deepenedRuns };
+  const ramAcc = new Map();
+  for (const r of rows) {
+    if (r.profile_name && Object.prototype.hasOwnProperty.call(profileDistribution, r.profile_name)) {
+      profileDistribution[r.profile_name]++;
+    }
+    const mts = Number(r.ram_mts);
+    if (Number.isFinite(mts) && mts >= 2400) {
+      const bucketMts = Math.round(mts / 200) * 200;
+      if (!ramAcc.has(bucketMts)) ramAcc.set(bucketMts, { ramMts: bucketMts, runs: 0, pass: 0 });
+      const entry = ramAcc.get(bucketMts);
+      entry.runs++;
+      if (r.phase0_ram_gate_passed) entry.pass++;
+    }
+  }
+  const ramSpeedDistribution = Array.from(ramAcc.values())
+    .sort((a, b) => a.ramMts - b.ramMts)
+    .map((x) => ({
+      ramMts: x.ramMts,
+      runs: x.runs,
+      passRatePct: x.runs ? Math.round((x.pass / x.runs) * 1000) / 10 : null,
+    }));
 
   // Aggregate stage average temperatures & workload failure counts
   const stageAcc = {};
@@ -596,7 +664,21 @@ async function handleGetStats(env, url) {
       uniqueChips: uniqueChipsAll.size,
       completedChips: uniqueCompleted.length,
       totalRuns: rows.length,
+      deepenedRuns,
+      globalMeanCo: avgOf(allCompletedCos),
+      globalMedianCo: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 50) * 100) / 100 : null,
+      globalTop10Co: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 10) * 100) / 100 : null,
+      globalBestChipCo: allCompletedCos.length ? Math.round(allCompletedCos[0] * 100) / 100 : null,
+      globalMeanCoSpread: avgOf(allSpreads),
+      globalAvgAllCoreGainPct: avgOf(allAcGains),
+      globalAvgYcGainPct: avgOf(allYcGains),
+      globalAvgTempDeltaC: avgOf(allTempDeltas),
+      globalRamGatePassRatePct: rows.length ? Math.round((ramPassAll / rows.length) * 1000) / 10 : null,
+      globalStretchKneeRatePct: rows.length ? Math.round((stretchAll / rows.length) * 1000) / 10 : null,
     },
+    coHistogram,
+    profileDistribution,
+    ramSpeedDistribution,
     cpus,
     stageTemperatures,
     failureTotals,
@@ -614,12 +696,24 @@ export default {
     }
 
     try {
-      if (method === 'GET' && (path === '/health' || path === '/')) {
+      if (method === 'GET' && (path === '/' || path === '/stats')) {
+        return new Response(renderPublicStatsHtml(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+          },
+        });
+      }
+      if (method === 'GET' && path === '/health') {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '2.1.0',
-          endpoints: ['GET /health', 'GET /api/v1/stats', 'POST /api/v1/telemetry'],
+          version: '2.2.0',
+          endpoints: ['GET /', 'GET /stats', 'GET /health', 'GET /api/v1/stats', 'POST /api/v1/telemetry'],
         });
       }
       if (method === 'POST' && path === '/api/v1/telemetry') {

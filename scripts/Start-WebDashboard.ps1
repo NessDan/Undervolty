@@ -132,6 +132,7 @@ function Get-StatusApiPayload {
             telemetryConsent      = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
             siliconLottery        = $null
             canSubmitTelemetry    = $false
+            publicStatsUrl        = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
             timestampUtc          = [DateTime]::UtcNow.ToString('O')
             progress              = [ordered]@{
                 phaseIndex            = 0
@@ -263,6 +264,7 @@ function Get-StatusApiPayload {
         telemetryConsent       = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
         siliconLottery         = Get-Prop $state 'siliconLottery' $null
         canSubmitTelemetry     = $canSubmitTelem
+        publicStatsUrl         = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
         timestampUtc           = [DateTime]::UtcNow.ToString('O')
         progress              = [ordered]@{
             phaseIndex            = $prog.PhaseIndex
@@ -785,6 +787,7 @@ $script:SpaHtml = @'
     <div class="actions" id="slActions">
       <button class="btn primary" id="slSubmitBtn" onclick="submitTelemetry(true)">Opt-In &amp; Check My Silicon Lottery Rank</button>
       <button class="btn" id="slPreviewBtn" onclick="toggleTelemetryPreview()">Preview Exact Anonymous JSON</button>
+      <a class="btn" id="slPublicStatsLink" href="https://undervolty-api.undervolty.workers.dev/stats" target="_blank" rel="noopener noreferrer">Public Community Stats</a>
       <button class="btn" id="slOptOutBtn" onclick="setTelemetryConsent(false)" style="display:none;">Opt-Out / Disable</button>
     </div>
     <div class="toast" id="slToast"></div>
@@ -1134,6 +1137,11 @@ async function loadStatus() {
   }
 
   // Render Silicon Lottery Rank & Opt-In Anonymous Analytics card
+  const pubLink = document.getElementById('slPublicStatsLink');
+  if (pubLink) {
+    const baseStatsUrl = d.publicStatsUrl || 'https://undervolty-api.undervolty.workers.dev/stats';
+    pubLink.href = (d.hardware && d.hardware.cpuName) ? (baseStatsUrl + '?cpu=' + encodeURIComponent(d.hardware.cpuName)) : baseStatsUrl;
+  }
   const tc = d.telemetryConsent || {};
   const sl = d.siliconLottery || null;
   const cb = document.getElementById('telemConsentBadge');

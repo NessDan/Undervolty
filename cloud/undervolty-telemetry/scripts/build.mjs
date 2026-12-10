@@ -25,6 +25,13 @@ const rootConfig = {
   },
 };
 
+const srcDir = path.join(rootDir, 'src');
+const srcFiles = fs.readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
+const modules = {};
+for (const file of srcFiles) {
+  modules[file] = { type: 'esm' };
+}
+
 const workerConfig = {
   name: wranglerJson.name || 'undervolty-api',
   compatibilityDate: wranglerJson.compatibility_date || '2025-12-01',
@@ -39,14 +46,14 @@ const workerConfig = {
   manifest: {
     type: 'complete',
     mainModule: 'index.mjs',
-    modules: {
-      'index.mjs': { type: 'esm' },
-    },
+    modules,
   },
 };
 
 fs.writeFileSync(path.join(outRoot, 'config.json'), JSON.stringify(rootConfig, null, 2));
 fs.writeFileSync(path.join(workerDir, 'worker.config.json'), JSON.stringify(workerConfig, null, 2));
-fs.copyFileSync(path.join(rootDir, 'src', 'index.mjs'), path.join(bundleDir, 'index.mjs'));
+for (const file of srcFiles) {
+  fs.copyFileSync(path.join(srcDir, file), path.join(bundleDir, file));
+}
 
-console.log('Built Undervolty Cloudflare Worker output ->', outRoot);
+console.log('Built Undervolty Cloudflare Worker output (' + srcFiles.join(', ') + ') ->', outRoot);

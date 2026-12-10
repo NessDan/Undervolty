@@ -13,9 +13,11 @@
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Tests-173%20Passing-38BDF8?style=for-the-badge" alt="173 Tests Passing" />
+  <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 
 <p>
+  <a href="https://undervolty-api.undervolty.workers.dev/stats">Live Community Stats</a> •
   <a href="#-verified-real-hardware-results-4233-hour-soak">Real Hardware Proof</a> •
   <a href="#-why-undervolty">Why Not All-Core -20?</a> •
   <a href="#-catching-silent-clock-stretching--x3d-protection">Clock-Stretch &amp; X3D</a> •
@@ -183,7 +185,9 @@ When finished, open **`reports\FINAL_REPORT.md`** or **`reports\dashboard.html`*
 
 ---
 
-## 🏆 Opt-In Silicon Lottery Percentile & Anonymous Community Analytics
+## 🏆 Opt-In Silicon Lottery Percentile & Live Public Community Stats
+
+🔗 **[Explore the Live Public AM5 Community Stats Page → `https://undervolty-api.undervolty.workers.dev/stats`](https://undervolty-api.undervolty.workers.dev/stats)** *(interactive Silicon Lottery percentile calculator, per-CPU leaderboard with deep-linkable `?cpu=` URLs, per-phase temperature charts, workload failure breakdown, DDR5 stability rates, and raw JSON at `/api/v1/stats`)*
 
 Want to know if your chip is a golden sample? When you explicitly **opt in** (via **`Run-Undervolty.bat` → `S`**, the first-run prompt, or the **Silicon Lottery** card in the Live Web Control Center), Undervolty submits a strictly anonymous summary of your completed tune to our open-source **Cloudflare Workers + D1** backend ([`cloud/undervolty-telemetry/`](cloud/undervolty-telemetry/)) and unlocks your live **Silicon Lottery Community Ranking** card right inside `FINAL_REPORT.md`, `dashboard.html`, and the Web Control Center:
 

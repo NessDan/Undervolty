@@ -106,6 +106,7 @@ function Get-UndervoltConfig {
             enabledByDefault = $false
             endpointUrl      = 'https://undervolty-api.undervolty.workers.dev/api/v1/telemetry'
             statsUrl         = 'https://undervolty-api.undervolty.workers.dev/api/v1/stats'
+            publicStatsUrl   = 'https://undervolty-api.undervolty.workers.dev/stats'
             timeoutSec       = 10
         }
     }

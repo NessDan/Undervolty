@@ -13,9 +13,10 @@ This directory contains the 100% open-source **Cloudflare Worker + D1** backend 
 
 | Method | Path | Purpose |
 |---|---|---|
+| `GET` | `/` and `/stats` | Public interactive **AM5 Silicon Lottery & Community Stats** dashboard (supports `?cpu=<CPU Name>` shareable links) |
 | `GET` | `/health` | Service health check |
 | `POST` | `/api/v1/telemetry` | Upserts an anonymous tuning summary (`?dryRun=1` computes preview percentile without writing to D1) and returns your live **Silicon Lottery Percentile** |
-| `GET` | `/api/v1/stats` | Public aggregate AM5 community analytics (filterable with `?cpu=<CPU Name>`) |
+| `GET` | `/api/v1/stats` | Public aggregate AM5 community analytics JSON (filterable with `?cpu=<CPU Name>`) |
 
 ## Deploying Your Own Instance
 

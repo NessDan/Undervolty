@@ -55,6 +55,7 @@ function Read-CurrentStateOrNull {
 function Show-SiliconLotteryBanner {
     param($Sl)
     if ($null -eq $Sl) { return }
+    $pubStats = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
     Write-Host ""
     Write-Host "===========================================================================" -ForegroundColor Cyan
     Write-Host "  SILICON LOTTERY COMMUNITY RANKING" -ForegroundColor Yellow
@@ -65,6 +66,7 @@ function Show-SiliconLotteryBanner {
     Write-Host ("  Cohort Mean CO : {0}  |  Top 10% Threshold: {1}" -f (Get-Prop $Sl 'cohortMeanCo' '?'), (Get-Prop $Sl 'cohortTop10Co' (Get-Prop $Sl 'cohortP10Co' '?'))) -ForegroundColor Gray
     Write-Host ("  Cohort         : {0} (live chips: {1})" -f (Get-Prop $Sl 'cohortLabel' ''), (Get-Prop $Sl 'liveSampleCount' 0)) -ForegroundColor Gray
     Write-Host ("  Summary        : {0}" -f (Get-Prop $Sl 'summary' '')) -ForegroundColor White
+    Write-Host ("  Public Stats   : {0}" -f $pubStats) -ForegroundColor Cyan
     Write-Host "===========================================================================" -ForegroundColor Cyan
 }
 
@@ -161,10 +163,12 @@ while ($true) {
     $stStatus = if ($null -ne $st) { [string](Get-Prop $st 'status' '') } else { 'NONE' }
     $stProf = if ($null -ne $st) { [string](Get-Prop $st 'profileName' '') } else { '' }
 
+    $pubStatsUrl = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
     Write-Host "===========================================================================" -ForegroundColor Cyan
     Write-Host "  Undervolty  --  Silicon Lottery Rank & Opt-In Anonymous Analytics" -ForegroundColor Cyan
     Write-Host "===========================================================================" -ForegroundColor Cyan
     Write-Host "  Privacy : Strictly opt-in. Zero usernames, hostnames, serials, paths, or IPs." -ForegroundColor Gray
+    Write-Host "  Public  : $pubStatsUrl" -ForegroundColor Cyan
     Write-Host "  API     : $($cfg.Telemetry.endpointUrl)" -ForegroundColor DarkGray
     Write-Host "  Status  : " -NoNewline -ForegroundColor White
     if ($consent.OptedIn) {
@@ -185,6 +189,7 @@ while ($true) {
         Write-Host "  2) Opt-In for future completed runs" -ForegroundColor Green
     }
     Write-Host "  3) Opt-Out / Disable analytics completely" -ForegroundColor Yellow
+    Write-Host "  4) Open Public AM5 Community Stats Page in Browser" -ForegroundColor Cyan
     Write-Host "  B) Back to Main Menu" -ForegroundColor Gray
     Write-Host ""
     $pick = Read-Host "Select an option"
@@ -225,6 +230,18 @@ while ($true) {
         '3' {
             Set-TelemetryConsent -Config $cfg -OptedIn $false -Source 'CLI-Menu' | Out-Null
             Write-Host "[OK] Opted out. Undervolty will not transmit any telemetry." -ForegroundColor Yellow
+            Read-Host "Press Enter to continue" | Out-Null
+        }
+        '4' {
+            $openUrl = $pubStatsUrl
+            if ($null -ne $st -and $null -ne (Get-Prop $st 'hardware' $null)) {
+                $cpuQ = [string](Get-Prop $st.hardware 'cpuName' '')
+                if (-not [string]::IsNullOrWhiteSpace($cpuQ)) {
+                    $openUrl = "${pubStatsUrl}?cpu=$([System.Uri]::EscapeDataString($cpuQ))"
+                }
+            }
+            Write-Host "Opening $openUrl ..." -ForegroundColor Cyan
+            try { Start-Process $openUrl } catch { Write-Host "Open in browser: $openUrl" -ForegroundColor Yellow }
             Read-Host "Press Enter to continue" | Out-Null
         }
         'B' { exit 0 }

@@ -378,10 +378,11 @@ function Export-FinalArtifacts {
         $slTop10 = Get-Prop $slInfo 'cohortTop10Co' (Get-Prop $slInfo 'cohortP10Co' '?')
         $slCohort = [string](Get-Prop $slInfo 'cohortLabel' $cpuName)
         $slLive = Get-Prop $slInfo 'liveSampleCount' 0
+        $pubStatsUrl = [string](Get-Prop $Config.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
         [void]$md.AppendLine("")
         [void]$md.AppendLine("> [!TIP]")
         [void]$md.AppendLine("> **Silicon Lottery Community Ranking — $slTier (Top ${slTop}% / ${slPct}th Percentile)**")
-        [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``).")
+        [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``) — [Live Public AM5 Stats Leaderboard]($pubStatsUrl).")
     }
 
     if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
@@ -782,7 +783,7 @@ if (STATE.siliconLottery && STATE.siliconLottery.percentile !== undefined) {
         <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
         <span>Live Community Chips: <strong>${esc(sl.liveSampleCount ?? 0)}</strong></span>
       </div>
-      <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(sl.summary || '')}</div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(sl.summary || '')} &bull; <a href="https://undervolty-api.undervolty.workers.dev/stats" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">View Live Public AM5 Community Stats &rarr;</a></div>
     </div>`;
 }
 
