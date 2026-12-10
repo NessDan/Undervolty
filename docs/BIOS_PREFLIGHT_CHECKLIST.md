@@ -93,9 +93,8 @@ Phase 0 runs an automatic stock (`CO = 0`) **RAM / IMC stability gate** (`y-crun
 ## 6. Save, Reboot & Verify in Windows
 
 1. Press **`F10`** to Save & Exit BIOS.
-2. Double-click **`Run-Undervolty.bat`** → Option **`1`** (One-Time Setup + AM5 Pre-Flight System Doctor), or run Option **`D`** to inspect readiness anytime.
-3. Confirm the Doctor reports **PASS** for PawnIO, `SmuCtl`, tools, conflicting apps, AC Sleep, and BIOS CO (`0` for fresh runs).
-4. Launch the **Live Web Control Center** (Option **`2`** → `http://127.0.0.1:8484` — includes one-click **Stop** to gracefully pause elevated/`SYSTEM` runs anytime) or start **`Express`** (Option **`3`**, ~25–35 min on 6C–8C; scales ~50–70 min on 12C–16C), **`Standard`** (Option **`4`**, ~1.8–2.5 hrs on 6C–8C, recommended), **`Overnight`** (Option **`5`**), or **`FullWeek`** (Option **`6`**).
-5. After completion:
-   - **Standard AM5 Boards:** Follow the vendor-tailored BIOS table in **`reports\FINAL_REPORT.md`** to enter your permanent per-core Curve Optimizer values in BIOS, then run Option **`9`** (`Restore-SystemSettings.ps1`) to clean up.
-   - **A620 / Locked OEM Boards:** Run Option **`8`** (`Install-BootOverclock.ps1 -Install`) to auto-apply your verified per-core CO silently at boot with a 3-minute anti-bootloop guard, then run `Restore-SystemSettings.ps1 -KeepSmuProfile`.
+2. Double-click **`Run-Undervolty.bat`** and pick your tuning speed directly — **`1) Express`** (~25–35 min on 6C–8C; ~50–70 min on 12C–16C), **`2) Standard`** (~1.8–2.5 hrs, recommended), **`3) Overnight`**, or **`4) FullWeek`**. On your first run, Undervolty **automatically installs PawnIO, builds `SmuCtl.exe`, stages stress tools, configures crash recovery, and opens the Live Web Dashboard (`http://localhost:8484` + same-LAN phone link `http://<LAN-IP>:8484`)**.
+3. You can also press **`D`** anytime to run the 11-point AM5 System Health Check, or **`W`** to open the Live Web Dashboard.
+4. After completion:
+   - **Standard AM5 Boards:** Follow the vendor-tailored BIOS table in **`reports\FINAL_REPORT.md`** to enter your permanent per-core Curve Optimizer values in BIOS, then press **`R`** (`Restore-SystemSettings.ps1`) to clean up.
+   - **A620 / Locked OEM Boards:** Press **`B`** (`Install-BootOverclock.ps1 -Install`) to auto-apply your verified per-core CO silently at boot with a 3-minute anti-bootloop guard, then run `Restore-SystemSettings.ps1 -KeepSmuProfile`.

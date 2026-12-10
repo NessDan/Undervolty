@@ -24,6 +24,7 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 8484,
     [switch]$NoBrowser,
+    [switch]$NoLan,
     [switch]$SelfTest,
     [string]$RuntimeRootOverride = ''
 )
@@ -47,6 +48,9 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
 $script:DoctorCache = $null
 $script:DoctorCacheUtc = [DateTime]::MinValue
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
+$script:LanBound = $false
+$script:ListenPort = $Port
+$script:CachedLanIp = Get-LocalLanIPv4
 
 function Read-TextShared {
     param([Parameter(Mandatory)][string]$Path)
@@ -88,6 +92,10 @@ function Get-StatusApiPayload {
         $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
     }
 
+    $lanUrlVal = if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($script:CachedLanIp)) {
+        "http://$($script:CachedLanIp):$($script:ListenPort)"
+    } else { '' }
+
     if (-not (Test-Path -Path $statePath)) {
         return [ordered]@{
             ok                    = $true
@@ -95,6 +103,8 @@ function Get-StatusApiPayload {
             status                = 'IDLE'
             currentPhase          = 'Idle'
             profileName           = ''
+            lanBound              = [bool]$script:LanBound
+            lanUrl                = $lanUrlVal
             activeProcessRunning  = ($activeProcs.Count -gt 0)
             activePids            = @($activeProcs | ForEach-Object { [int]$_.ProcessId })
             staticReportAvailable = (Test-Path -Path $dashPath)
@@ -206,6 +216,8 @@ function Get-StatusApiPayload {
         updatedUtc            = [string](Get-Prop $state 'updatedUtc' '')
         abortReason           = [string](Get-Prop $state 'abortReason' '')
         safetyBufferCo        = $buf
+        lanBound              = [bool]$script:LanBound
+        lanUrl                = $lanUrlVal
         activeProcessRunning  = ($activeProcs.Count -gt 0)
         activePids            = @($activeProcs | ForEach-Object { [int]$_.ProcessId })
         staticReportAvailable = (Test-Path -Path $dashPath)
@@ -314,11 +326,25 @@ function Get-DoctorApiPayload {
     return $parsed
 }
 
-function Test-LoopbackHost {
+function Test-AllowedHost {
     param([Parameter(Mandatory)]$Request)
     $hostHdr = [string]$Request.Headers['Host']
     if ([string]::IsNullOrWhiteSpace($hostHdr)) { return $false }
-    return ($hostHdr -imatch '^(127\.0\.0\.1|localhost)(:\d+)?$')
+    if ($hostHdr -imatch '^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$') { return $true }
+    if ($script:LanBound) {
+        # Strictly allow private RFC1918 IPv4 literals only — arbitrary DNS hostnames still return HTTP 403 (anti-DNS-rebinding)
+        if ($hostHdr -match '^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-IsLoopbackClient {
+    param([Parameter(Mandatory)]$Request)
+    $ep = $Request.RemoteEndPoint
+    if ($null -eq $ep -or $null -eq $ep.Address) { return $true }
+    return [System.Net.IPAddress]::IsLoopback($ep.Address)
 }
 
 function Test-PostCsrfSafe {
@@ -326,7 +352,9 @@ function Test-PostCsrfSafe {
     $origin = [string]$Request.Headers['Origin']
     $hasValidOrigin = $false
     if (-not [string]::IsNullOrWhiteSpace($origin)) {
-        if ($origin -notmatch '^https?://(127\.0\.0\.1|localhost)(:\d+)?$') {
+        $isLoopOrigin = ($origin -imatch '^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$')
+        $isLanOrigin  = ($script:LanBound -and ($origin -match '^https?://(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$'))
+        if (-not $isLoopOrigin -and -not $isLanOrigin) {
             return $false
         }
         $hasValidOrigin = $true
@@ -580,6 +608,7 @@ $script:SpaHtml = @'
       <span class="badge" id="statusBadge"><span class="pulse"></span>Connecting...</span>
       <span class="badge" id="profileBadge">Profile: —</span>
       <span class="badge x3d" id="x3dBadge" style="display:none;">X3D Auto Cap</span>
+      <span class="badge" id="lanBadge" style="display:none;color:var(--accent);border-color:rgba(56,189,248,.4);"></span>
       <a class="btn" id="staticReportBtn" href="/report" target="_blank" style="display:none;">Open Static Report</a>
       <button class="btn" id="pausePollBtn" onclick="togglePolling()">Pause Live Refresh</button>
     </div>
@@ -796,6 +825,21 @@ async function loadStatus() {
   sb.innerHTML = `<span class="pulse" style="background:${st==='COMPLETED'?'var(--green)':st.startsWith('ABORTED')?'var(--red)':st==='PAUSED'?'var(--amber)':st==='IDLE'?'var(--muted)':'var(--accent)'}"></span>${esc(st)}${d.activeProcessRunning ? ' (Live PID)' : ''}`;
 
   document.getElementById('profileBadge').textContent = 'Profile: ' + (d.profileName || 'None');
+  const lanEl = document.getElementById('lanBadge');
+  if (d.lanUrl) {
+    lanEl.style.display = 'inline-flex';
+    lanEl.textContent = 'LAN: ' + d.lanUrl;
+  } else {
+    lanEl.style.display = 'none';
+  }
+  const isLocalHost = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost' || window.location.hostname === '::1');
+  if (!isLocalHost) {
+    const lb = document.getElementById('launchBtn');
+    lb.disabled = true;
+    lb.style.opacity = '0.5';
+    lb.style.cursor = 'not-allowed';
+    lb.textContent = 'LAN Monitor View (Launch on Host PC)';
+  }
   document.getElementById('staticReportBtn').style.display = d.staticReportAvailable ? 'inline-flex' : 'none';
   document.getElementById('runStateHint').textContent = d.activeProcessRunning
     ? 'Active process running (PID ' + (d.activePids||[]).join(', ') + ')'
@@ -961,9 +1005,9 @@ function Invoke-HandleRequest {
     if ([string]::IsNullOrEmpty($path)) { $path = '/' }
 
     try {
-        # Anti-DNS-rebinding guard: strictly require loopback Host header on ALL requests
-        if (-not (Test-LoopbackHost -Request $req)) {
-            Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden Host header (loopback only).' } | ConvertTo-Json -Compress)
+        # Anti-DNS-rebinding guard: strictly allow loopback or private RFC1918 LAN IP Host headers only
+        if (-not (Test-AllowedHost -Request $req)) {
+            Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden Host header (loopback or private LAN IP only).' } | ConvertTo-Json -Compress)
             return
         }
 
@@ -1004,6 +1048,10 @@ function Invoke-HandleRequest {
             return
         }
         if ($method -eq 'POST' -and $path -eq '/api/launch') {
+            if (-not (Test-IsLoopbackClient -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Launching new runs is restricted to local browser sessions on the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
             if (-not (Test-PostCsrfSafe -Request $req)) {
                 Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
                 return
@@ -1113,8 +1161,14 @@ if ($SelfTest) {
             throw "SelfTest GET /api/doctor failed (HTTP $($rDoc.StatusCode), checks=$($docChecks.Count))"
         }
 
-        # Security check 1: DNS rebinding spoofed Host header must be rejected with HTTP 403
+        # Security check 1: DNS rebinding spoofed Host header must be rejected with HTTP 403 (even when LAN mode is active)
+        $script:LanBound = $true
+        $rLanHost = & $invokeTest 'GET' '/api/status' '' @{} "192.168.1.50:$testPort"
+        if ($rLanHost.StatusCode -ne 200) {
+            throw "SelfTest private LAN RFC1918 Host expected HTTP 200 when LanBound=true, got $($rLanHost.StatusCode)"
+        }
         $rBadHost = & $invokeTest 'GET' '/api/status' '' @{} "evil.example.com:$testPort"
+        $script:LanBound = $false
         if ($rBadHost.StatusCode -ne 403) {
             throw "SelfTest spoofed Host expected HTTP 403, got $($rBadHost.StatusCode)"
         }
@@ -1163,26 +1217,69 @@ if ($SelfTest) {
     }
 }
 
-$url = "http://127.0.0.1:$Port/"
-$listener = [System.Net.HttpListener]::new()
-$listener.Prefixes.Add($url)
-try {
-    $listener.Start()
+$localUrl = "http://localhost:$Port/"
+$lanIp = $script:CachedLanIp
+
+# If a dashboard instance is already listening on $Port, simply display URLs and open browser cleanly
+if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250) {
+    Write-Host ""
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    Write-Host "  UNDERVOLTY LIVE WEB DASHBOARD (ALREADY RUNNING)" -ForegroundColor Cyan
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    Write-Host "  This PC  : $localUrl" -ForegroundColor Green
+    if (-not [string]::IsNullOrWhiteSpace($lanIp)) {
+        Write-Host "  Same LAN : http://${lanIp}:$Port/  (Open on phone/laptop on same network)" -ForegroundColor Yellow
+    }
+    Write-Host "=================================================================" -ForegroundColor Cyan
+    if (-not $NoBrowser) {
+        try { Start-Process $localUrl } catch {}
+    }
+    exit 0
 }
-catch {
-    throw "Failed to bind local Web Control Center to $url ($($_.Exception.Message)). Is another instance already running on port $Port? Try -Port 8485."
+
+$listener = $null
+if (-not $NoLan) {
+    try {
+        $lanListener = [System.Net.HttpListener]::new()
+        $lanListener.Prefixes.Add("http://+:$Port/")
+        $lanListener.Start()
+        $listener = $lanListener
+        $script:LanBound = $true
+    }
+    catch {
+        try { $lanListener.Close() } catch {}
+        $script:LanBound = $false
+    }
+}
+
+if ($null -eq $listener) {
+    $loopUrl = "http://127.0.0.1:$Port/"
+    $listener = [System.Net.HttpListener]::new()
+    $listener.Prefixes.Add($loopUrl)
+    try {
+        $listener.Start()
+    }
+    catch {
+        throw "Failed to bind Web Dashboard to $loopUrl ($($_.Exception.Message)). Is another app using port $Port? Try -Port 8485."
+    }
 }
 
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host "  AMD RYZEN AM5 LIVE WEB CONTROL CENTER" -ForegroundColor Cyan
+Write-Host "  UNDERVOLTY LIVE WEB CONTROL CENTER" -ForegroundColor Cyan
 Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host "  URL      : $url (loopback-only — local PC access only)" -ForegroundColor Green
+Write-Host "  This PC  : $localUrl" -ForegroundColor Green
+if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($lanIp)) {
+    Write-Host "  Same LAN : http://${lanIp}:$Port/  (Access from phone/laptop on same network)" -ForegroundColor Yellow
+}
+else {
+    Write-Host "  Same LAN : Local-only right now (LAN access auto-enables on first elevated run)" -ForegroundColor Gray
+}
 Write-Host "  Stop     : Press Ctrl+C in this window to shut down cleanly" -ForegroundColor Gray
 Write-Host "=================================================================" -ForegroundColor Cyan
 
 if (-not $NoBrowser) {
-    try { Start-Process $url } catch {}
+    try { Start-Process $localUrl } catch {}
 }
 
 try {

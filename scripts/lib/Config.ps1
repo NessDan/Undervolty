@@ -243,3 +243,72 @@ function Write-TelemetryRow {
         $TctlC, $ReportedMhz, $EffectiveMhz, $StretchRatio, $VcoreV
     Add-Content -Path $csvPath -Value $row -Encoding utf8NoBOM
 }
+
+function Resolve-PwshExecutable {
+    $stdPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
+    if (Test-Path -Path $stdPath) { return $stdPath }
+    $cmd = Get-Command -Name 'pwsh' -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+        return $cmd.Source
+    }
+    return 'pwsh.exe'
+}
+
+function Get-LocalLanIPv4 {
+    try {
+        $configs = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |
+            Where-Object { $null -ne $_.IPv4DefaultGateway -and $null -ne $_.NetAdapter -and $_.NetAdapter.Status -eq 'Up' })
+        foreach ($c in $configs) {
+            foreach ($ipObj in @($c.IPv4Address)) {
+                $ip = [string](Get-Prop $ipObj 'IPAddress' '')
+                if ($ip -and $ip -notmatch '^(127\.|169\.254\.)') {
+                    return $ip
+                }
+            }
+        }
+    } catch {}
+
+    # Pure routing-table UDP lookup fallback (sends zero packets)
+    try {
+        $sock = [System.Net.Sockets.Socket]::new(
+            [System.Net.Sockets.AddressFamily]::InterNetwork,
+            [System.Net.Sockets.SocketType]::Dgram,
+            [System.Net.Sockets.ProtocolType]::Udp
+        )
+        try {
+            $sock.Connect('1.1.1.1', 53)
+            $ep = [System.Net.IPEndPoint]$sock.LocalEndPoint
+            $ip = $ep.Address.ToString()
+            if ($ip -and $ip -notmatch '^(127\.|169\.254\.|0\.)') {
+                return $ip
+            }
+        }
+        finally {
+            $sock.Dispose()
+        }
+    } catch {}
+
+    return ''
+}
+
+function Test-LocalTcpPortOpen {
+    param(
+        [int]$Port = 8484,
+        [int]$TimeoutMs = 250
+    )
+    $tcp = [System.Net.Sockets.TcpClient]::new()
+    try {
+        $ar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+            $tcp.EndConnect($ar)
+            return $true
+        }
+        return $false
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $tcp.Dispose()
+    }
+}

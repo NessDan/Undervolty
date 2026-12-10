@@ -85,6 +85,28 @@ if ($ResumeOnly) {
         if ([string](Get-Prop $peekState 'status' '') -ne 'RUNNING') {
             exit 0
         }
+        # Adopt the saved profileName from state.json so boot recovery always uses the run's true profile
+        $savedProf = [string](Get-Prop $peekState 'profileName' '')
+        if (-not [string]::IsNullOrWhiteSpace($savedProf) -and $savedProf -ne $Profile -and $savedProf -in @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')) {
+            $Profile = $savedProf
+            $cfg = if ($ConfigPath) {
+                Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
+            } else {
+                Get-UndervoltConfig -ProfileName $Profile
+            }
+            if ($RuntimeRootOverride) {
+                $cfg.Paths.StateDir     = Join-Path $RuntimeRootOverride 'state'
+                $cfg.Paths.StateFile    = Join-Path $RuntimeRootOverride 'state\state.json'
+                $cfg.Paths.LogsDir      = Join-Path $RuntimeRootOverride 'logs'
+                $cfg.Paths.EventsLog    = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+                $cfg.Paths.TelemetryCsv = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+                $cfg.Paths.WorkDir      = Join-Path $RuntimeRootOverride 'work'
+                $cfg.Paths.ReportsDir   = Join-Path $RuntimeRootOverride 'reports'
+            }
+            if ($StatePathOverride) {
+                $cfg.Paths.StateFile = $StatePathOverride
+            }
+        }
     }
     catch {
         exit 0
@@ -92,6 +114,18 @@ if ($ResumeOnly) {
 }
 
 Initialize-WorkingDirectories -Config $cfg
+
+function Write-BootResumeLog {
+    param([string]$Message)
+    try {
+        $brLog = Join-Path $cfg.Paths.LogsDir 'boot_resume.log'
+        $line = "[{0}] {1}" -f ([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')), $Message
+        Add-Content -Path $brLog -Value $line -Encoding utf8NoBOM
+    } catch {}
+}
+
+$script:OrchMutex = $null
+$script:OrchMutexOwned = $false
 
 if ($Simulate) {
     if (-not (Test-SmuSimulationActive)) {
@@ -114,6 +148,34 @@ else {
     )
     if (-not $isAdmin) {
         throw "Start-OverclockFinder.ps1 must run elevated (Administrator) for live SMU/PawnIO control. Use -Simulate for dry-run testing."
+    }
+
+    # Single-instance cross-session mutex prevents duplicate runs when AtStartup & AtLogOn both fire
+    try {
+        $script:OrchMutex = [System.Threading.Mutex]::new($false, 'Global\UndervoltyOrchestrator')
+        try {
+            $script:OrchMutexOwned = $script:OrchMutex.WaitOne(0)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $script:OrchMutexOwned = $true
+        }
+        if (-not $script:OrchMutexOwned) {
+            $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if ($ResumeOnly) {
+                Write-BootResumeLog "Skipping -ResumeOnly trigger ($who): Global\UndervoltyOrchestrator is already held by an active run."
+                $script:OrchMutex.Dispose()
+                exit 0
+            }
+            $script:OrchMutex.Dispose()
+            throw "Another Undervolty tuning run is already active (possibly running in the background after a crash reboot). Open http://localhost:8484 to view live progress or stop it."
+        }
+    } catch {
+        if ($_.Exception.Message -like 'Another Undervolty tuning run*') { throw }
+    }
+
+    if ($ResumeOnly) {
+        $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        Write-BootResumeLog "Woke via -ResumeOnly (Principal=$who, Session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId), Profile=$Profile)."
     }
 }
 
@@ -445,33 +507,166 @@ function Get-SmuInfoWithRetry {
     throw $lastErr
 }
 
+function Ensure-UndervoltyReady {
+    if ($Simulate -or $ResumeOnly) { return }
+    $missingReasons = [System.Collections.Generic.List[string]]::new()
+
+    $pawnDrv = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue
+    if ($null -eq $pawnDrv -or [string]$pawnDrv.State -ne 'Running') {
+        $missingReasons.Add('PawnIO driver')
+    }
+    if (-not (Test-Path -Path $cfg.Paths.SmuCtlExe)) { $missingReasons.Add('SmuCtl.exe') }
+    if (-not (Test-Path -Path $cfg.Paths.YCruncherExe)) { $missingReasons.Add('y-cruncher.exe') }
+    if (-not (Test-Path -Path $cfg.Paths.Prime95Exe)) { $missingReasons.Add('prime95.exe') }
+    if (-not (Test-Path -Path (Join-Path $cfg.Paths.StateDir 'original_system_settings.json'))) {
+        $missingReasons.Add('unattended Windows power/crash settings')
+    }
+    $fwRule = Get-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' -ErrorAction SilentlyContinue
+    if ($null -eq $fwRule) { $missingReasons.Add('LAN web dashboard rule') }
+
+    if ($missingReasons.Count -eq 0) { return }
+
+    Write-Host ""
+    Write-Host "=====================================================================" -ForegroundColor Cyan
+    Write-Host "  [AUTO-SETUP] Preparing Undervolty Prerequisites Automatically" -ForegroundColor Cyan
+    Write-Host "=====================================================================" -ForegroundColor Cyan
+    Write-Host "  Missing/uninitialized: $($missingReasons -join ', ')" -ForegroundColor Yellow
+    Write-Host "  Configuring automatically before starting your $Profile run..." -ForegroundColor Gray
+    Write-Host ""
+
+    $setupScript = Join-Path $PSScriptRoot 'Setup-Environment.ps1'
+    if (Test-Path -Path $setupScript) {
+        & $setupScript -Profile $Profile -AutoBootstrap
+        $script:cfg = if ($ConfigPath) {
+            Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
+        } else {
+            Get-UndervoltConfig -ProfileName $Profile
+        }
+    }
+}
+
+function Ensure-BackgroundWebDashboard {
+    param([int]$Port = 8484)
+    if ($Simulate) { return }
+    try {
+        if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
+            $pwshExe = Resolve-PwshExecutable
+            $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
+            if (Test-Path -Path $webScript) {
+                Start-Process -FilePath $pwshExe `
+                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
+                    -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+                for ($i = 0; $i -lt 12; $i++) {
+                    Start-Sleep -Milliseconds 200
+                    if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200) { break }
+                }
+            }
+        }
+    } catch {}
+}
+
+function Write-LanDashboardBanner {
+    param([int]$Port = 8484)
+    if ($Simulate) { return }
+    $lanIp = Get-LocalLanIPv4
+    Write-Host ""
+    Write-Host "=====================================================================" -ForegroundColor Cyan
+    Write-Host "  UNDERVOLTY LIVE DASHBOARD & REMOTE MONITORING ACTIVE" -ForegroundColor Cyan
+    Write-Host "=====================================================================" -ForegroundColor Cyan
+    Write-Host "  On this PC : http://localhost:$Port" -ForegroundColor Green
+    if (-not [string]::IsNullOrWhiteSpace($lanIp)) {
+        Write-Host "  Same LAN   : http://${lanIp}:$Port" -ForegroundColor Yellow
+        Write-Host "  You can access this from another device on the same network at http://${lanIp}:$Port" -ForegroundColor Gray
+    }
+    Write-Host "=====================================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+function Clamp-LoadedStateSafetyBounds {
+    param([Parameter(Mandatory)][hashtable]$State)
+    $safeCoMin = [int]$cfg.Safety.coMin
+    $safeCoMax = [int]$cfg.Safety.coMax
+    $hw = Get-Prop $State 'hardware' $null
+    if ($null -ne $hw) {
+        $curMin = [int](Get-Prop $hw 'coMin' $safeCoMin)
+        $curMax = [int](Get-Prop $hw 'coMax' $safeCoMax)
+        $clampedMin = [Math]::Max($curMin, $safeCoMin)
+        $clampedMax = [Math]::Min($curMax, $safeCoMax)
+        if ($curMin -ne $clampedMin -or $curMax -ne $clampedMax) {
+            $hw['coMin'] = $clampedMin
+            $hw['coMax'] = $clampedMax
+            Write-RunEvent -Config $cfg -EventType 'SAFETY_BOUNDS_CLAMPED' -Level 'WARN' `
+                -Message "Clamped loaded state CO bounds from [$curMin, $curMax] to safety ceiling [$clampedMin, $clampedMax]."
+        }
+        $coresMap = Get-Prop $State 'cores' $null
+        if ($null -ne $coresMap) {
+            foreach ($ck in @($coresMap.Keys)) {
+                $cs = $coresMap[$ck]
+                if ($null -eq $cs) { continue }
+                $curFail = [int](Get-Prop $cs 'bsFailBound' ($clampedMin - 1))
+                if ($curFail -lt ($clampedMin - 1)) {
+                    $cs['bsFailBound'] = ($clampedMin - 1)
+                }
+                $curPass = [int](Get-Prop $cs 'bsPassBound' $clampedMax)
+                if ($curPass -lt $clampedMin) {
+                    $cs['bsPassBound'] = $clampedMin
+                }
+                $rl = Get-Prop $cs 'roughLimit' $null
+                if ($null -ne $rl -and [int]$rl -lt $clampedMin) {
+                    $cs['roughLimit'] = $clampedMin
+                }
+            }
+        }
+    }
+}
+
 function Ensure-ResumeScheduledTask {
     if ($Simulate) { return }
     try {
-        $pwshPath = (Get-Command pwsh).Source
+        $pwshPath = Resolve-PwshExecutable
+        $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
         $scriptFull = (Resolve-Path $PSCommandPath).Path
         $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`" -Profile $Profile -ResumeOnly"
         if ($IncludeCinebench) { $argStr += ' -IncludeCinebench' }
         if ($StartFromCurrentCo) { $argStr += ' -StartFromCurrentCo' }
 
-        $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
+        $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
             -Argument $argStr `
             -WorkingDirectory $cfg.RepoRoot
-        $taskTrigger = New-ScheduledTaskTrigger -AtStartup
-        $taskTrigger.Delay = 'PT20S'
+        $tBoot = New-ScheduledTaskTrigger -AtStartup
+        $tBoot.Delay = 'PT15S'
+        $tLogon = New-ScheduledTaskTrigger -AtLogOn
+        $tLogon.Delay = 'PT5S'
         $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
+            -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
         $legacyTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
         if ($null -ne $legacyTask) {
             Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
         }
         Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
-            -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+            -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+
+        # Also arm interactive desktop logon dashboard opener so logging back in after a crash reboot shows live progress immediately
+        $uiScript = Join-Path $PSScriptRoot 'Open-DashboardOnLogon.ps1'
+        if (Test-Path -Path $uiScript) {
+            try {
+                $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
+                    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
+                    -WorkingDirectory $cfg.RepoRoot
+                $uiTrigger = New-ScheduledTaskTrigger -AtLogOn
+                $uiTrigger.Delay = 'PT4S'
+                $uiPrincipal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+                $uiSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                    -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -RestartCount 0 -MultipleInstances IgnoreNew
+                Register-ScheduledTask -TaskName 'Undervolty-UI' -Action $uiAction `
+                    -Trigger $uiTrigger -Principal $uiPrincipal -Settings $uiSettings -Force | Out-Null
+            } catch {}
+        }
 
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_VERIFIED' -Level 'INFO' `
-            -Message "Crash-resume Scheduled Task 'Undervolty-Resume' armed as NT AUTHORITY\SYSTEM AtStartup (Delay=PT20S, no AutoLogon required; $scriptFull, Profile=$Profile)."
+            -Message "Crash-resume task 'Undervolty-Resume' armed as NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable; Profile=$Profile) + desktop logon UI notifier active."
     }
     catch {
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_WARN' -Level 'WARN' `
@@ -2270,10 +2465,12 @@ function Invoke-Phase7FinalReport {
 # MAIN ENTRYPOINT
 # ==============================================================================
 
+Ensure-UndervoltyReady
 Wait-BootGraceCountdown
 
 try {
     Enable-UnattendedSleepGuard
+    Ensure-BackgroundWebDashboard -Port 8484
 
     $stateFile = $cfg.Paths.StateFile
     if ($Fresh) {
@@ -2288,11 +2485,37 @@ try {
     $loadedExisting = Test-Path $stateFile
     [hashtable]$state = if ($loadedExisting) {
         $tmpState = (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
-        if ($tmpState.status -like 'ABORTED*') {
-            $abortedArchive = "$stateFile.aborted.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
-            Move-Item -Path $stateFile -Destination $abortedArchive -Force
+        $savedStatus = [string](Get-Prop $tmpState 'status' '')
+        $savedProf = [string](Get-Prop $tmpState 'profileName' '')
+        $updatedStr = [string](Get-Prop $tmpState 'updatedUtc' (Get-Prop $tmpState 'startedUtc' ''))
+        $ageHours = 0.0
+        if (-not [string]::IsNullOrWhiteSpace($updatedStr)) {
+            try {
+                $dtUpd = [DateTime]::Parse($updatedStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                $ageHours = ([DateTime]::UtcNow - $dtUpd.ToUniversalTime()).TotalHours
+            } catch {}
+        }
+
+        $autoArchiveReason = ''
+        if ($savedStatus -like 'ABORTED*') {
+            $autoArchiveReason = "previous aborted state ($savedStatus)"
+        }
+        elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
+            $autoArchiveReason = "previous COMPLETED $savedProf run"
+        }
+        elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
+            $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
+        }
+        elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
+            $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($autoArchiveReason)) {
+            Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+            $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+            Move-Item -Path $stateFile -Destination $archivedPath -Force
             Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
-                -Message "Archived previous aborted state ($($tmpState.status)) to $abortedArchive; starting fresh run."
+                -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
             $hwInfo = Get-SmuInfoWithRetry
             $init = New-InitialState -HwInfo $hwInfo
             Save-State -State $init
@@ -2301,10 +2524,11 @@ try {
             $init
         }
         else {
-            # Ensure v2 state fields exist when resuming an older state.json
+            # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
             if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
             if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
             if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
+            Clamp-LoadedStateSafetyBounds -State $tmpState
             if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
                 Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
                 $tmpState['status'] = 'RUNNING'
@@ -2312,7 +2536,7 @@ try {
                 Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
             }
             if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
-            Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile"
+            Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
             $tmpState
         }
     } else {
@@ -2331,9 +2555,10 @@ try {
         exit 0
     }
 
-    # Ensure zero-AutoLogon SYSTEM AtStartup crash-resume Scheduled Task is armed & run pre-flight checks
+    # Ensure zero-AutoLogon SYSTEM AtStartup (+AtLogOn fallback) crash-resume task & UI notifier are armed
     Ensure-ResumeScheduledTask
     Invoke-LivePreFlightChecks -State $state
+    Write-LanDashboardBanner -Port 8484
 
     # Check for & recover from any crash/reboot that interrupted the previous test!
     Resolve-InterruptedTest -State $state
@@ -2342,6 +2567,7 @@ try {
     while ($state.status -ne 'COMPLETED') {
         if (Test-StopRequested) { Invoke-GracefulUserStop -State $state -Phase $state.currentPhase }
         Enable-UnattendedSleepGuard
+        Ensure-BackgroundWebDashboard -Port 8484
         switch ($state.currentPhase) {
             'Phase0_Baseline'                { Invoke-Phase0Baseline -State $state }
             'Phase1_PboEnvelope'             { Invoke-Phase1PboEnvelope -State $state }
@@ -2356,10 +2582,17 @@ try {
     }
 }
 catch {
+    if ($ResumeOnly) {
+        Write-BootResumeLog "FATAL ERROR during -ResumeOnly: $($_.Exception.Message)"
+    }
     Write-RunEvent -Config $cfg -EventType 'FATAL_ERROR' -Level 'ERROR' `
         -Message "Unhandled exception in Start-OverclockFinder.ps1: $($_.Exception.Message)"
     throw
 }
 finally {
     Disable-UnattendedSleepGuard
+    if ($null -ne $script:OrchMutex) {
+        try { if ($script:OrchMutexOwned) { $script:OrchMutex.ReleaseMutex() } } catch {}
+        try { $script:OrchMutex.Dispose() } catch {}
+    }
 }

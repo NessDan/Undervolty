@@ -48,6 +48,8 @@ $requiredScripts = @(
     'Test-SystemDoctor.ps1',
     'Install-BootOverclock.ps1',
     'Start-WebDashboard.ps1',
+    'Open-DashboardOnLogon.ps1',
+    'Show-MenuBanner.ps1',
     'Start-OverclockFinder.ps1',
     'Setup-Environment.ps1',
     'Configure-AutoLogon.ps1',
@@ -614,6 +616,61 @@ try {
     $resumedState = Get-Content -Path (Join-Path $simStopDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
     $resumedEvs = @(Get-Content -Path (Join-Path $simStopDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
     Assert-True ($resumedExit -eq 0 -and $resumedState.status -eq 'COMPLETED' -and @($resumedEvs | Where-Object { $_.eventType -eq 'STATE_RESUMED_FROM_PAUSE' }).Count -ge 1) "Manual resume from PAUSED logs STATE_RESUMED_FROM_PAUSE and completes cleanly (exit=$resumedExit)"
+
+    # 9b.5: Profile mismatch & legacy coMin (-50) safety clamping + Open-DashboardOnLogon.ps1 DryRun check!
+    $simGuardDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-staleguard-$PID"
+    try {
+        New-Item -ItemType Directory -Force -Path (Join-Path $simGuardDir 'state') | Out-Null
+        $legacySt = [ordered]@{
+            profileName  = 'FullWeek'
+            status       = 'RUNNING'
+            currentPhase = 'Phase2_BinarySearch'
+            startedUtc   = '2026-12-01T06:00:00Z'
+            updatedUtc   = [DateTime]::UtcNow.ToString('O')
+            hardware     = [ordered]@{ physicalCores = 6; coMin = -50; coMax = 5 }
+            cores        = [ordered]@{ '0' = [ordered]@{ bsFailBound = -51; bsPassBound = 5 } }
+        }
+        Save-JsonAtomic -Path (Join-Path $simGuardDir 'state\state.json') -Data $legacySt
+        # DryRun logon opener on active RUNNING state must return OPEN_RUNNING
+        $logonScript = Join-Path $repoRoot 'scripts\Open-DashboardOnLogon.ps1'
+        $logonOut1 = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $logonScript -RuntimeRootOverride $simGuardDir -DryRun | Out-String).Trim()
+        Assert-True ($logonOut1 -eq 'OPEN_RUNNING') "Open-DashboardOnLogon -DryRun triggers OPEN_RUNNING on active state (actual=$logonOut1)"
+
+        # Launching -Profile Express over a FullWeek state.json (without -Fresh!) must auto-archive FullWeek & run Express cleanly with coMin=-40!
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Simulate -RuntimeRootOverride $simGuardDir | Out-Null
+        $swExit = $LASTEXITCODE
+        $swState = Get-Content -Path (Join-Path $simGuardDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+        $bakFiles = @(Get-ChildItem -Path (Join-Path $simGuardDir 'state') -Filter 'state.json.bak.*' -File)
+        Assert-True ($swExit -eq 0 -and $swState.profileName -eq 'Express' -and $swState.status -eq 'COMPLETED' -and [int]$swState.hardware.coMin -eq -40 -and $bakFiles.Count -ge 1) "Profile switch (FullWeek -> Express) auto-archives stale state and enforces coMin=-40 (exit=$swExit, profile=$($swState.profileName), coMin=$($swState.hardware.coMin), baks=$($bakFiles.Count))"
+
+        # DryRun logon opener on fresh COMPLETED state must return OPEN_FINISHED_ONCE
+        $logonOut2 = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $logonScript -RuntimeRootOverride $simGuardDir -DryRun | Out-String).Trim()
+        Assert-True ($logonOut2 -eq 'OPEN_FINISHED_ONCE') "Open-DashboardOnLogon -DryRun triggers OPEN_FINISHED_ONCE on newly completed run (actual=$logonOut2)"
+    }
+    finally {
+        Remove-Item $simGuardDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 9b.6: Legacy coMin (-50) clamping when resuming same-profile state (never allows probing -47!)
+    $simClampDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-clamp-$PID"
+    try {
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+            -SimInjectRebootPhase 'Phase2_BinarySearch' -RuntimeRootOverride $simClampDir | Out-Null
+        $clStPath = Join-Path $simClampDir 'state\state.json'
+        $clSt = Get-Content -Path $clStPath -Raw | ConvertFrom-Json -AsHashtable
+        $clSt.hardware['coMin'] = -50
+        $clSt.cores.'0'['bsFailBound'] = -51
+        Save-JsonAtomic -Path $clStPath -Data $clSt
+
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Simulate -RuntimeRootOverride $simClampDir | Out-Null
+        $clExit = $LASTEXITCODE
+        $clFin = Get-Content -Path $clStPath -Raw | ConvertFrom-Json -AsHashtable
+        $clEvs = @(Get-Content -Path (Join-Path $simClampDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-True ($clExit -eq 0 -and [int]$clFin.hardware.coMin -eq -40 -and @($clEvs | Where-Object { $_.eventType -eq 'SAFETY_BOUNDS_CLAMPED' }).Count -ge 1) "Resumed legacy state with coMin=-50 clamps safely to -40 and logs SAFETY_BOUNDS_CLAMPED (exit=$clExit, coMin=$($clFin.hardware.coMin))"
+    }
+    finally {
+        Remove-Item $simClampDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 finally {
     Remove-Item $simResumeEmptyDir, $simStopDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -20,7 +20,8 @@ param(
     [switch]$SkipStartupTask,
     [switch]$SkipPawnIO,
     [switch]$ForceRebuild,
-    [switch]$AutoElevate
+    [switch]$AutoElevate,
+    [switch]$AutoBootstrap
 )
 
 Set-StrictMode -Version Latest
@@ -287,28 +288,81 @@ if (Test-Path $uxKey) {
 }
 Write-Host "[OK] Unattended power & crash-reboot settings configured (original backed up to $origPath)." -ForegroundColor Green
 
-# 6. Register Zero-AutoLogon SYSTEM AtStartup Scheduled Task for automatic post-crash resume
+# 5b. Enable Safe Local-Subnet LAN Monitoring on Port 8484 (HTTP.sys urlacl + Private/Domain Firewall Rule)
+try {
+    $urlAclCheck = (& netsh http show urlacl url=http://+:8484/ 2>&1 | Out-String)
+    if ($urlAclCheck -notmatch 'http://\+:8484/') {
+        & netsh http add urlacl url=http://+:8484/ sddl="D:(A;;GX;;;BU)(A;;GA;;;BA)(A;;GA;;;SY)" 2>&1 | Out-Null
+    }
+    $fwExisting = Get-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' -ErrorAction SilentlyContinue
+    if ($null -eq $fwExisting) {
+        New-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' `
+            -DisplayName 'Undervolty LAN Web Dashboard (TCP 8484)' `
+            -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8484 `
+            -Profile Private,Domain -RemoteAddress LocalSubnet -ErrorAction SilentlyContinue | Out-Null
+    }
+    $lanIpSetup = Get-LocalLanIPv4
+    if ($lanIpSetup) {
+        Write-Host "[OK] LAN Dashboard monitoring enabled on Private/LocalSubnet -> http://${lanIpSetup}:8484" -ForegroundColor Green
+    } else {
+        Write-Host "[OK] LAN Dashboard HTTP.sys reservation & LocalSubnet firewall rule configured (port 8484)." -ForegroundColor Green
+    }
+}
+catch {
+    Write-Warning "Could not configure optional LAN dashboard firewall/urlacl rule: $($_.Exception.Message)"
+}
+
+# 6. Register Zero-AutoLogon SYSTEM AtStartup (+AtLogOn fallback) & Desktop UI Logon Notifier
 if (-not $SkipStartupTask) {
-    Write-Host "[6/8] Registering Zero-AutoLogon SYSTEM AtStartup task 'Undervolty-Resume'..." -ForegroundColor Yellow
+    Write-Host "[6/8] Registering Zero-AutoLogon SYSTEM recovery task 'Undervolty-Resume' + Desktop UI notifier..." -ForegroundColor Yellow
     $legacyResume = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
     if ($null -ne $legacyResume) {
         Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
     }
-    $pwshPath = (Get-Command pwsh).Source
+    $pwshPath = Resolve-PwshExecutable
+    $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'
-    $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
+    $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
         -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$orchScript`" -Profile $Profile -ResumeOnly" `
         -WorkingDirectory $root
-    $taskTrigger = New-ScheduledTaskTrigger -AtStartup
-    $taskTrigger.Delay = 'PT20S'
+    $tBoot = New-ScheduledTaskTrigger -AtStartup
+    $tBoot.Delay = 'PT15S'
+    $tLogon = New-ScheduledTaskTrigger -AtLogOn
+    $tLogon.Delay = 'PT5S'
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
+        -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
     Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
-        -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
-    Write-Host "[OK] Registered 'Undervolty-Resume' as NT AUTHORITY\SYSTEM AtStartup (+20s delay)." -ForegroundColor Green
+        -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+    Write-Host "[OK] Registered 'Undervolty-Resume' as NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable)." -ForegroundColor Green
+
+    # Interactive user-session logon task so logging back in after a crash reboot automatically opens the Live Web Dashboard!
+    $uiScript = Join-Path $root 'scripts\Open-DashboardOnLogon.ps1'
+    if (Test-Path -Path $uiScript) {
+        try {
+            $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
+                -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
+                -WorkingDirectory $root
+            $uiTrigger = New-ScheduledTaskTrigger -AtLogOn
+            $uiTrigger.Delay = 'PT4S'
+            $uiPrincipal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+            $uiSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -RestartCount 0 -MultipleInstances IgnoreNew
+            Register-ScheduledTask -TaskName 'Undervolty-UI' -Action $uiAction `
+                -Trigger $uiTrigger -Principal $uiPrincipal -Settings $uiSettings -Force | Out-Null
+            Write-Host "[OK] Registered 'Undervolty-UI' desktop logon dashboard opener (shows live progress automatically after reboots)." -ForegroundColor Green
+        }
+        catch {
+            Write-Warning "Could not register optional Undervolty-UI logon notifier: $($_.Exception.Message)"
+        }
+    }
     Write-Host "     No Windows AutoLogon needed — your PC stays safely locked behind your normal PIN/Microsoft Account!" -ForegroundColor Cyan
+}
+
+if ($AutoBootstrap) {
+    Write-Host "[OK] Automatic Undervolty environment bootstrap complete — proceeding directly to tuning!" -ForegroundColor Green
+    exit 0
 }
 
 # 7. Hardware self-test (PawnIO + SMU mailbox + Core 0 safe CO read/write/restore roundtrip!)

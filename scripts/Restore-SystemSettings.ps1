@@ -30,9 +30,9 @@ $cfg = Get-UndervoltConfig
 
 Write-Host "=== Restoring Original Windows Settings ===" -ForegroundColor Cyan
 
-# 1. Remove crash-resume Scheduled Task (current & legacy names)
+# 1. Remove crash-resume & desktop UI logon Scheduled Tasks (current & legacy names)
 $removedResume = $false
-foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume', 'Undervolty-UI')) {
     $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Unregister-ScheduledTask -TaskName $tn -Confirm:$false
@@ -43,6 +43,22 @@ foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
 if (-not $removedResume) {
     Write-Host "[OK] Scheduled Task 'Undervolty-Resume' not present." -ForegroundColor Gray
 }
+
+# 1b. Stop any background Web Dashboard & remove LAN firewall/urlacl rule
+try {
+    $webProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { ([string](Get-Prop $_ 'CommandLine' '')) -like '*Start-WebDashboard.ps1*' -and ([int]$_.ProcessId -ne $PID) })
+    foreach ($wp in $webProcs) {
+        Stop-Process -Id ([int]$wp.ProcessId) -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped background Web Dashboard process (PID $($wp.ProcessId))." -ForegroundColor Green
+    }
+    $fwRule = Get-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' -ErrorAction SilentlyContinue
+    if ($null -ne $fwRule) {
+        Remove-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' -ErrorAction SilentlyContinue
+        Write-Host "[OK] Removed Windows Firewall rule 'Undervolty-LAN-Dashboard'." -ForegroundColor Green
+    }
+    & netsh http delete urlacl url=http://+:8484/ 2>&1 | Out-Null
+} catch {}
 
 # 2. Remove Boot Overclock Auto-Apply Task unless -KeepSmuProfile is passed
 $bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
