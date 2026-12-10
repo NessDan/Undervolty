@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/Tests-145%20Passing-38BDF8?style=for-the-badge" alt="145 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-150%20Passing-38BDF8?style=for-the-badge" alt="150 Tests Passing" />
 </p>
 
 <p>
@@ -141,12 +141,10 @@ Clone the repo, double-click **`Run-Undervolty.bat`**, and pick your speed:
 
 *(Power users can still run `pwsh -File .\scripts\Setup-Environment.ps1 -AutoElevate` or `pwsh -File .\scripts\Test-SystemDoctor.ps1` standalone anytime.)*
 
-### 3. Monitor Live on This PC or Your Phone / Laptop (Same Wi-Fi)
-As soon as a run starts (and automatically after every crash reboot!), Undervolty starts the **Live Web Control Center** in the background and prints both URLs right in the terminal:
-- **On this PC:** `http://localhost:8484` *(opens automatically when you start a run OR log back into Windows after a crash reboot!)*
-- **From another device on the same network (phone / tablet / laptop):** `http://<YOUR-LAN-IP>:8484` *(e.g. `http://192.168.1.50:8484` — stays live right through BSOD reboots while your PC sits at the lock screen!)*
-
-You can also open the dashboard anytime via **`Run-Undervolty.bat`** → **`W`**, or launch via direct PowerShell 7 CLI (elevated):
+### 3. Monitor Live on This PC or Scan the Terminal QR Code With Your Phone
+As soon as a run starts (and automatically after every crash reboot!), Undervolty starts the **Live Web Control Center** quietly in the background (without hijacking your desktop browser!) and displays a **scannable terminal QR code** + LAN URL right inside the run window:
+- **Scan on your phone (same Wi-Fi / LAN):** Point your iPhone/Android camera at the QR code in the terminal to open `http://<YOUR-LAN-IP>:8484` instantly — stays live right through BSOD reboots while your PC sits at the lock screen!
+- **On this PC:** Open `http://localhost:8484` anytime (or press **`W`** in **`Run-Undervolty.bat`**). If your PC crashes and reboots unattended in Session 0, logging back in pops up a clean terminal status monitor (`Show-Status.ps1 -Watch`) with the QR code and live progress bar.
 ```powershell
 # Recommended daily-driver run (~2–2.5 hours; auto-sets up prerequisites on first run)
 pwsh -File .\scripts\Start-OverclockFinder.ps1 -Profile Standard -SkipBootGrace
@@ -230,13 +228,14 @@ Undervolty/
 │   ├── Configure-AutoLogon.ps1       # Optional legacy AutoLogon helper (not required in v2; clears stale LSA secrets)
 │   ├── Restore-SystemSettings.ps1    # One-command cleanup (resume task, optional boot profile, power & WU restore)
 │   └── lib/
-│       ├── Config.ps1                # Config loader, dynamic CoreCycler fallback, atomic JSON writer, JSONL/CSV logs
+│       ├── Config.ps1                # Config loader, LAN IP/cross-elevation heartbeat, atomic JSON, JSONL/CSV logs
+│       ├── QrCode.ps1                # Zero-dependency ISO 18004 QR code encoder + ANSI half-block terminal renderer
 │       ├── SmuBridge.ps1             # SmuCtl CLI bridge + X3D/Dual-CCD/multi-vendor hardware simulator (-Simulate)
 │       ├── Watchdog.ps1              # 5s WHEA x2APIC forensics, multi-CCD thermal watchdog, X3D cap enforcement
 │       ├── StressRunners.ps1         # y-cruncher (VT3/Kagari/Kizuna), Prime95, Pulse, All-Core & 1T Bench, Cinebench
 │       └── ReportGenerator.ps1       # Multi-vendor BIOS guide, FINAL_REPORT.md, offline dashboard.html, exports
 └── tests/
-    └── Invoke-TestSuite.ps1          # 145-assertion automated verification suite (no Admin required)
+    └── Invoke-TestSuite.ps1          # 150-assertion automated verification suite (no Admin required)
 ```
 
 ---
@@ -249,4 +248,4 @@ Verify the entire codebase safely in isolated temp directories (zero hardware wr
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-TestSuite.ps1
 ```
 
-Covers **145 automated assertions**: PowerShell AST syntax across all scripts, pure-ASCII `.bat` encoding, zero personal path leaks, `-ResumeOnly` boot-start guard, `Express` (<=40m) & `Standard` (<=160m) nominal timing validation, profile-switch auto-archiving & legacy `coMin` clamping, desktop logon UI opener (`Open-DashboardOnLogon.ps1`), Phase 0 `VT3`-first RAM gate (`<=10s` per test on Express), `SmuCtl.exe` CLI (`bench --all-cores`, `bench --core`, `pulse`, `--threads-per-core 1` SMT-off pinning, exit 4 `INVALID_CORE`), simulated `Express` & `Quick` 8-phase E2E runs, `USER_STOP -> PAUSED -> resume` roundtrip, two-process crash-reboot recovery, Killer-First Phase 4 stage ordering & Overnight Fast-Fail pre-screen, Dual-CCD x2APIC WHEA core attribution & high-TDP PBO scaling, X3D `87°C` auto clamping, non-zero BIOS CO & `-StartFromCurrentCo` Refine mode, Multi-Vendor BIOS guide generation (`ASUS`, `MSI`, `Gigabyte`, `ASRock`), `</script>` XSS JSON escaping & `--tctl` boot scripts, `Invoke-BootProfileSafe.ps1` StrictMode + anti-bootloop guard (`ARMED -> TRIPPED`), Phase 0 RAM gate & `coMax (+5)` ceiling guards, `Test-SystemDoctor.ps1 -Json`, and `Start-WebDashboard.ps1 -SelfTest` (CSP/XFO, RFC1918 LAN Host 200 vs DNS-rebinding domain Host 403, cross-origin CSRF 403, and `POST /api/stop` sentinel).
+Covers **150 automated assertions**: PowerShell AST syntax across all scripts, pure-ASCII `.bat` encoding, zero personal path leaks, `-ResumeOnly` boot-start guard, `Express` (<=40m) & `Standard` (<=160m) nominal timing validation, profile-switch auto-archiving & legacy `coMin` clamping, cross-elevation active-run heartbeat, ISO 18004 terminal QR code encoding, active-profile highlight in Web Control Center, desktop logon status monitor (`Open-DashboardOnLogon.ps1`), Phase 0 `VT3`-first RAM gate (`<=10s` per test on Express), `SmuCtl.exe` CLI (`bench --all-cores`, `bench --core`, `pulse`, `--threads-per-core 1` SMT-off pinning, exit 4 `INVALID_CORE`), simulated `Express` & `Quick` 8-phase E2E runs, `USER_STOP -> PAUSED -> resume` roundtrip, two-process crash-reboot recovery, Killer-First Phase 4 stage ordering & Overnight Fast-Fail pre-screen, Dual-CCD x2APIC WHEA core attribution & high-TDP PBO scaling, X3D `87°C` auto clamping, non-zero BIOS CO & `-StartFromCurrentCo` Refine mode, Multi-Vendor BIOS guide generation (`ASUS`, `MSI`, `Gigabyte`, `ASRock`), `</script>` XSS JSON escaping & `--tctl` boot scripts, `Invoke-BootProfileSafe.ps1` StrictMode + anti-bootloop guard (`ARMED -> TRIPPED`), Phase 0 RAM gate & `coMax (+5)` ceiling guards, `Test-SystemDoctor.ps1 -Json`, and `Start-WebDashboard.ps1 -SelfTest` (CSP/XFO, RFC1918 LAN Host 200 vs DNS-rebinding domain Host 403, cross-origin CSRF 403, and `POST /api/stop` sentinel).

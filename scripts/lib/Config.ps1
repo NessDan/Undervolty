@@ -312,3 +312,120 @@ function Test-LocalTcpPortOpen {
         $tcp.Dispose()
     }
 }
+
+function Set-ActiveRunHeartbeat {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [string]$ProfileName = '',
+        [string]$Stage = 'Running'
+    )
+    try {
+        $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
+        $data = [ordered]@{
+            pid         = $PID
+            profileName = $ProfileName
+            stage       = $Stage
+            updatedUtc  = [DateTime]::UtcNow.ToString('O')
+        }
+        Save-JsonAtomic -Path $hbPath -Data $data
+    } catch {}
+}
+
+function Clear-ActiveRunHeartbeat {
+    param([Parameter(Mandatory)]$Config)
+    try {
+        $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
+        if (Test-Path -Path $hbPath) {
+            Remove-Item -Path $hbPath -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+function Get-ActiveRunInfo {
+    param([Parameter(Mandatory)]$Config)
+
+    # Layer 1: Cross-elevation heartbeat file (Get-Process -Id works even from Medium -> Admin/SYSTEM!)
+    $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
+    if (Test-Path -Path $hbPath) {
+        try {
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $fs = [System.IO.FileStream]::new($hbPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $rawHb = try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+            if (-not [string]::IsNullOrWhiteSpace($rawHb)) {
+                $hb = $rawHb | ConvertFrom-Json
+                $hbPid = [int](Get-Prop $hb 'pid' 0)
+                if ($hbPid -gt 0) {
+                    $proc = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+                    if ($null -ne $proc -and $proc.ProcessName -imatch '^pwsh|^powershell') {
+                        return [PSCustomObject]@{
+                            IsActive    = $true
+                            Pids        = @($hbPid)
+                            ProfileName = [string](Get-Prop $hb 'profileName' '')
+                            Stage       = [string](Get-Prop $hb 'stage' 'Running')
+                            Source      = 'heartbeat'
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # Layer 2: Win32_Process CommandLine scan (works when same elevation or Admin/SYSTEM)
+    try {
+        $wmiProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $cmd = [string](Get-Prop $_ 'CommandLine' '')
+                $cmd -like '*Start-OverclockFinder.ps1*' -and ([int]$_.ProcessId -ne $PID)
+            })
+        if ($wmiProcs.Count -gt 0) {
+            return [PSCustomObject]@{
+                IsActive    = $true
+                Pids        = @($wmiProcs | ForEach-Object { [int]$_.ProcessId })
+                ProfileName = ''
+                Stage       = ''
+                Source      = 'wmi'
+            }
+        }
+    } catch {}
+
+    # Layer 3: Fallback for elevated runs started without active_run.json (fresh state.json + active stress tool)
+    $stPath = $Config.Paths.StateFile
+    if (Test-Path -Path $stPath) {
+        try {
+            $item = Get-Item -Path $stPath -ErrorAction Stop
+            $ageSec = ([DateTime]::Now - $item.LastWriteTime).TotalSeconds
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $fs = [System.IO.FileStream]::new($stPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $rawSt = try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+            if (-not [string]::IsNullOrWhiteSpace($rawSt)) {
+                $stObj = $rawSt | ConvertFrom-Json
+                if ([string](Get-Prop $stObj 'status' '') -eq 'RUNNING') {
+                    $stressProcs = @(Get-Process -Name 'y-cruncher', 'prime95', 'SmuCtl' -ErrorAction SilentlyContinue)
+                    if ($stressProcs.Count -gt 0 -or $ageSec -lt 180) {
+                        return [PSCustomObject]@{
+                            IsActive    = $true
+                            Pids        = @()
+                            ProfileName = [string](Get-Prop $stObj 'profileName' '')
+                            Stage       = [string](Get-Prop $stObj 'currentPhase' 'Running')
+                            Source      = 'state-fresh'
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    return [PSCustomObject]@{
+        IsActive    = $false
+        Pids        = @()
+        ProfileName = ''
+        Stage       = ''
+        Source      = 'none'
+    }
+}

@@ -32,6 +32,7 @@ echo   D^) Run AM5 System Health Check         ^(Hardware ^& BIOS pre-flight doc
 echo   R^) Reset ^& Restore Windows Settings    ^(Remove boot tasks ^& reset CO=0^)
 echo   Q^) Quit
 echo.
+echo   ^(Press Enter anytime to refresh live status above^)
 set "choice="
 set /p "choice=Select an option: "
 
@@ -64,11 +65,10 @@ set /p "refine=Refine on top of existing BIOS CO instead of starting at CO=0? (y
 if /i "%refine%"=="Y" set "extraFlags=%extraFlags% -StartFromCurrentCo"
 
 echo.
-echo Launching elevated %selProf% run (auto-setup runs first if needed)...
-echo Live Dashboard will open automatically at http://localhost:8484 once active.
+echo Launching elevated %selProf% run ^(auto-setup runs first if needed^)...
+echo A scannable phone QR code ^& LAN link will appear inside the run window.
 pwsh -NoProfile -Command "Start-Process pwsh -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -NoExit -File \"%~dp0scripts\Start-OverclockFinder.ps1\" -Profile %selProf% -SkipBootGrace %extraFlags%'"
-timeout /t 4 /nobreak >nul
-start "" "http://localhost:8484"
+pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Show-MenuBanner.ps1" -WaitForStart -TimeoutSec 12
 goto MENU
 
 :OPEN_WEB

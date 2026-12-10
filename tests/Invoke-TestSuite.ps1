@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $repoRoot 'scripts\lib\Config.ps1')
+. (Join-Path $repoRoot 'scripts\lib\QrCode.ps1')
 . (Join-Path $repoRoot 'scripts\lib\SmuBridge.ps1')
 . (Join-Path $repoRoot 'scripts\lib\Watchdog.ps1')
 . (Join-Path $repoRoot 'scripts\lib\StressRunners.ps1')
@@ -221,22 +222,27 @@ Assert-True (Test-Path $cfg.Paths.SmuCtlExe) "SmuCtl.exe exists at $($cfg.Paths.
 $helpOut = & $cfg.Paths.SmuCtlExe --help 2>&1 | Out-String
 Assert-True ($LASTEXITCODE -eq 0 -and $helpOut -match 'isolate-co' -and $helpOut -match '--all-cores' -and $helpOut -match '--threads-per-core') "SmuCtl --help exits 0 and documents isolate-co, --all-cores, and --threads-per-core"
 
-$benchJson = (& $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $benchJson.ok -and (-not $benchJson.allCores) -and $benchJson.checksumValid -and $benchJson.scoreOpsPerSec -gt 50) "SmuCtl bench --core 0 passes with valid checksum ($($benchJson.scoreOpsPerSec) ops/s)"
+if (-not $SkipLiveBench) {
+    $benchJson = (& $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $benchJson.ok -and (-not $benchJson.allCores) -and $benchJson.checksumValid -and $benchJson.scoreOpsPerSec -gt 50) "SmuCtl bench --core 0 passes with valid checksum ($($benchJson.scoreOpsPerSec) ops/s)"
 
-$allBenchJson = (& $cfg.Paths.SmuCtlExe bench --all-cores --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $allBenchJson.ok -and $allBenchJson.allCores -and $allBenchJson.checksumValid -and $allBenchJson.coreCount -ge 1 -and $allBenchJson.totalScoreOpsPerSec -gt 50 -and @($allBenchJson.perCoreOpsPerSec).Count -eq [int]$allBenchJson.coreCount) "SmuCtl bench --all-cores passes across $($allBenchJson.coreCount) cores ($($allBenchJson.totalScoreOpsPerSec) ops/s)"
+    $allBenchJson = (& $cfg.Paths.SmuCtlExe bench --all-cores --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $allBenchJson.ok -and $allBenchJson.allCores -and $allBenchJson.checksumValid -and $allBenchJson.coreCount -ge 1 -and $allBenchJson.totalScoreOpsPerSec -gt 50 -and @($allBenchJson.perCoreOpsPerSec).Count -eq [int]$allBenchJson.coreCount) "SmuCtl bench --all-cores passes across $($allBenchJson.coreCount) cores ($($allBenchJson.totalScoreOpsPerSec) ops/s)"
 
-$pulseJson = (& $cfg.Paths.SmuCtlExe pulse --core 0 --duration-sec 3 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $pulseJson.ok -and $pulseJson.burstsCompleted -ge 3 -and $pulseJson.errorCount -eq 0) "SmuCtl pulse --core 0 completes $($pulseJson.burstsCompleted) transient bursts cleanly"
+    $pulseJson = (& $cfg.Paths.SmuCtlExe pulse --core 0 --duration-sec 3 2>&1 | Out-String) | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $pulseJson.ok -and $pulseJson.burstsCompleted -ge 3 -and $pulseJson.errorCount -eq 0) "SmuCtl pulse --core 0 completes $($pulseJson.burstsCompleted) transient bursts cleanly"
 
-# SMT-off (--threads-per-core 1) pinning verification: core 2 must pin to OS thread 2 (NOT core*2=4!)
-$smtOffBench = (& $cfg.Paths.SmuCtlExe bench --core 2 --duration-sec 1 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $smtOffBench.ok -and $smtOffBench.checksumValid -and [int]$smtOffBench.threadsPerCore -eq 1 -and [int]$smtOffBench.osThread -eq 2) "SmuCtl bench --threads-per-core 1 pins core 2 -> OS thread 2 (actual=$($smtOffBench.osThread))"
+    # SMT-off (--threads-per-core 1) pinning verification: core 2 must pin to OS thread 2 (NOT core*2=4!)
+    $smtOffBench = (& $cfg.Paths.SmuCtlExe bench --core 2 --duration-sec 1 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $smtOffBench.ok -and $smtOffBench.checksumValid -and [int]$smtOffBench.threadsPerCore -eq 1 -and [int]$smtOffBench.osThread -eq 2) "SmuCtl bench --threads-per-core 1 pins core 2 -> OS thread 2 (actual=$($smtOffBench.osThread))"
 
-$smtOffPulse = (& $cfg.Paths.SmuCtlExe pulse --core 2 --duration-sec 2 --threads 2 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
-$smtOffThreads = @($smtOffPulse.threadIds)
-Assert-True ($LASTEXITCODE -eq 0 -and $smtOffPulse.ok -and [int]$smtOffPulse.threadsPerCore -eq 1 -and $smtOffThreads.Count -eq 1 -and [int]$smtOffThreads[0] -eq 2) "SmuCtl pulse --threads-per-core 1 clamps to 1T and pins core 2 -> OS thread 2 (threadIds=[$($smtOffThreads -join ',')])"
+    $smtOffPulse = (& $cfg.Paths.SmuCtlExe pulse --core 2 --duration-sec 2 --threads 2 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
+    $smtOffThreads = @($smtOffPulse.threadIds)
+    Assert-True ($LASTEXITCODE -eq 0 -and $smtOffPulse.ok -and [int]$smtOffPulse.threadsPerCore -eq 1 -and $smtOffThreads.Count -eq 1 -and [int]$smtOffThreads[0] -eq 2) "SmuCtl pulse --threads-per-core 1 clamps to 1T and pins core 2 -> OS thread 2 (threadIds=[$($smtOffThreads -join ',')])"
+}
+else {
+    Write-Host "  [SKIP] Live CPU SmuCtl bench/pulse load tests skipped (-SkipLiveBench)." -ForegroundColor Gray
+}
 
 # Invalid --core range validation must return exit code 4 (INVALID_CORE), never silently clamp!
 $badCoreBenchRaw = (& $cfg.Paths.SmuCtlExe bench --core 99 --duration-sec 1 2>&1 | Out-String)
@@ -743,13 +749,45 @@ finally {
     Remove-Item $simBootGuardDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests!
-$repoEventsExistedAfter = Test-Path $repoEventsPath
-$repoEventsLenAfter = if ($repoEventsExistedAfter) { (Get-Item $repoEventsPath).Length } else { -1 }
-$repoStateExistedAfter = Test-Path $repoStatePath
-$repoStateWriteAfter = if ($repoStateExistedAfter) { (Get-Item $repoStatePath).LastWriteTimeUtc } else { [DateTime]::MinValue }
-Assert-True ($repoEventsExistedBefore -eq $repoEventsExistedAfter -and $repoEventsLenBefore -eq $repoEventsLenAfter) "Test suite left repo logs\events.jsonl completely untouched (RuntimeRootOverride isolation)"
-Assert-True ($repoStateExistedBefore -eq $repoStateExistedAfter -and $repoStateWriteBefore -eq $repoStateWriteAfter) "Test suite left repo state\state.json completely untouched (RuntimeRootOverride isolation)"
+# Verify Terminal QR Code encoder (ISO 18004 V2-M 25x25 + half-block ANSI output) & cross-elevation active-run heartbeat
+$qrMat = Get-QrCodeMatrix -Text 'http://192.168.1.50:8484'
+$qrLines = Get-TerminalQrCodeLines -Text 'http://192.168.1.50:8484' -Indent '  '
+$qrFindersOk = ($qrMat.Length -eq 25 -and $qrMat[0][0] -and $qrMat[3][3] -and $qrMat[0][24] -and $qrMat[24][0] -and $qrMat[17][8])
+Assert-True ($qrFindersOk -and $qrLines.Count -eq 15) "Terminal QR encoder builds ISO V2-M 25x25 matrix with valid finders/dark module & 15 ANSI lines (size=$($qrMat.Length), lines=$($qrLines.Count))"
+
+$simHbDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-hb-$PID"
+try {
+    $hbCfg = Get-UndervoltConfig -ProfileName Express
+    $hbCfg.Paths.StateDir  = Join-Path $simHbDir 'state'
+    $hbCfg.Paths.StateFile = Join-Path $simHbDir 'state\state.json'
+    New-Item -ItemType Directory -Force -Path $hbCfg.Paths.StateDir | Out-Null
+    Set-ActiveRunHeartbeat -Config $hbCfg -ProfileName 'Express' -Stage 'Auto-Setup'
+    $hbInfo = Get-ActiveRunInfo -Config $hbCfg
+    Assert-True ($hbInfo.IsActive -and $hbInfo.ProfileName -eq 'Express' -and $hbInfo.Stage -eq 'Auto-Setup') "Cross-elevation active_run.json heartbeat reports IsActive=true even before state.json exists (src=$($hbInfo.Source))"
+    Clear-ActiveRunHeartbeat -Config $hbCfg
+    $hbCleared = Get-ActiveRunInfo -Config $hbCfg
+    Assert-True (-not $hbCleared.IsActive) "Clear-ActiveRunHeartbeat cleanly resets IsActive=false"
+}
+finally {
+    Remove-Item $simHbDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$webScriptRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
+Assert-True ($webScriptRaw -match 'RUNNING NOW' -and $webScriptRaw -match 'Active Run Control' -and $webScriptRaw -match 'userPickedProfile') "Web Control Center dynamically highlights the actively running profile with RUNNING NOW badge"
+
+# Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
+$liveRunNow = Get-ActiveRunInfo -Config $cfg
+if ($liveRunNow.IsActive) {
+    Write-Host "  [INFO] Skipping live repo unchanged check while an active Undervolty hardware run is in progress ($($liveRunNow.ProfileName))." -ForegroundColor Gray
+}
+else {
+    $repoEventsExistedAfter = Test-Path $repoEventsPath
+    $repoEventsLenAfter = if ($repoEventsExistedAfter) { (Get-Item $repoEventsPath).Length } else { -1 }
+    $repoStateExistedAfter = Test-Path $repoStatePath
+    $repoStateWriteAfter = if ($repoStateExistedAfter) { (Get-Item $repoStatePath).LastWriteTimeUtc } else { [DateTime]::MinValue }
+    Assert-True ($repoEventsExistedBefore -eq $repoEventsExistedAfter -and $repoEventsLenBefore -eq $repoEventsLenAfter) "Test suite left repo logs\events.jsonl completely untouched (RuntimeRootOverride isolation)"
+    Assert-True ($repoStateExistedBefore -eq $repoStateExistedAfter -and $repoStateWriteBefore -eq $repoStateWriteAfter) "Test suite left repo state\state.json completely untouched (RuntimeRootOverride isolation)"
+}
 
 if (-not $SkipLiveBench) {
     Write-Host "`n=== 11. Live Real-Hardware y-cruncher Single-Core Benchmark Check ===" -ForegroundColor Cyan

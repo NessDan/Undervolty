@@ -5,13 +5,16 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$OpenDashboard
+    [switch]$OpenDashboard,
+    [switch]$Watch,
+    [int]$Port = 8484
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
+. (Join-Path $PSScriptRoot 'lib\QrCode.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 
 $cfg = Get-UndervoltConfig
@@ -98,7 +101,41 @@ for ($i = 0; $i -lt $physCores; $i++) {
 Write-Host ""
 Write-Host "Dashboard : $($artifacts.HtmlDashboard)" -ForegroundColor Green
 Write-Host "Report    : $($artifacts.MarkdownReport)" -ForegroundColor Green
+$lanIpNow = Get-LocalLanIPv4
+Write-Host "Live UI   : http://localhost:$Port" -ForegroundColor Cyan
+if (-not [string]::IsNullOrWhiteSpace($lanIpNow)) {
+    $lanUrlNow = "http://${lanIpNow}:$Port"
+    Write-Host "Phone/LAN : $lanUrlNow  (Scan QR below from phone on same Wi-Fi)" -ForegroundColor Yellow
+    Write-Host ""
+    try { Write-TerminalQrCode -Text $lanUrlNow -Indent '  ' } catch {}
+}
 
 if ($OpenDashboard) {
     Start-Process $artifacts.HtmlDashboard
+}
+
+if ($Watch -and $statusStr -eq 'RUNNING') {
+    Write-Host ""
+    Write-Host "Monitoring live background run (refreshing every 5s; press Ctrl+C to close this monitor)..." -ForegroundColor Gray
+    while ($true) {
+        Start-Sleep -Seconds 5
+        if (-not (Test-Path $cfg.Paths.StateFile)) { break }
+        try {
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $fs = [System.IO.FileStream]::new($cfg.Paths.StateFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $rawUpd = try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+            $stUpd = $rawUpd | ConvertFrom-Json -AsHashtable
+            $stCode = [string](Get-Prop $stUpd 'status' '')
+            $prUpd = Get-RunProgressSummary -State $stUpd
+            $tsNow = [DateTime]::Now.ToString('HH:mm:ss')
+            Write-Host ("[{0}] Status={1} | {2}% | ETA: {3} | {4}" -f $tsNow, $stCode, $prUpd.PercentComplete, $prUpd.EtaText, $prUpd.ActiveStageLabel) -ForegroundColor Cyan
+            if ($stCode -ne 'RUNNING') {
+                Write-Host "Run transitioned to '$stCode'! View full results at http://localhost:$Port or reports\FINAL_REPORT.md." -ForegroundColor Green
+                break
+            }
+        } catch {}
+    }
 }

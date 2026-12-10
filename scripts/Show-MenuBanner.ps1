@@ -6,7 +6,9 @@
 [CmdletBinding()]
 param(
     [int]$Port = 8484,
-    [string]$CheckResumableProfile = ''
+    [string]$CheckResumableProfile = '',
+    [switch]$WaitForStart,
+    [int]$TimeoutSec = 12
 )
 
 Set-StrictMode -Version Latest
@@ -16,12 +18,30 @@ $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 
 $cfg = Get-UndervoltConfig
+
+# Mode 0: Wait briefly after UAC launch until Get-ActiveRunInfo detects the elevated orchestrator
+if ($WaitForStart) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $act = Get-ActiveRunInfo -Config $cfg
+        if ($act.IsActive) { exit 0 }
+        Start-Sleep -Milliseconds 300
+    }
+    exit 0
+}
+
 $statePath = $cfg.Paths.StateFile
 $state = $null
 $ageHours = 999.0
 if (Test-Path -Path $statePath) {
     try {
-        $state = Get-Content -Path $statePath -Raw | ConvertFrom-Json -AsHashtable
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $fs = [System.IO.FileStream]::new($statePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        $rawText = try {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+            try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+        $state = $rawText | ConvertFrom-Json -AsHashtable
         $updStr = [string](Get-Prop $state 'updatedUtc' (Get-Prop $state 'startedUtc' ''))
         if (-not [string]::IsNullOrWhiteSpace($updStr)) {
             $dt = [DateTime]::Parse($updStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
@@ -43,24 +63,32 @@ if (-not [string]::IsNullOrWhiteSpace($CheckResumableProfile)) {
 }
 
 # Mode 2: Render concise live status + Local & LAN dashboard URLs inside Run-Undervolty.bat
-$activeProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { ([string](Get-Prop $_ 'CommandLine' '')) -like '*Start-OverclockFinder.ps1*' })
-$isRunningLive = ($activeProcs.Count -gt 0)
+$activeInfo = Get-ActiveRunInfo -Config $cfg
+$isRunningLive = [bool]$activeInfo.IsActive
 $webUp = Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200
 $lanIp = Get-LocalLanIPv4
 
 $statusLine = 'IDLE (Ready - pick a speed below; first run auto-installs prerequisites)'
 $statusColor = 'Gray'
-if ($null -ne $state) {
+if ($isRunningLive) {
+    if ($null -ne $state -and [string](Get-Prop $state 'status' '') -eq 'RUNNING') {
+        $pr = [string](Get-Prop $state 'profileName' $activeInfo.ProfileName)
+        $prog = Get-RunProgressSummary -State $state
+        $statusLine = "RUNNING LIVE ($pr - $($prog.PercentComplete)% | ETA: $($prog.EtaText) | $($prog.ActiveStageLabel))"
+    }
+    else {
+        $pr = if ($activeInfo.ProfileName) { $activeInfo.ProfileName } else { 'Active' }
+        $stg = if ($activeInfo.Stage) { $activeInfo.Stage } else { 'Initializing...' }
+        $statusLine = "RUNNING LIVE ($pr - $stg)"
+    }
+    $statusColor = 'Green'
+}
+elseif ($null -ne $state) {
     $st = [string](Get-Prop $state 'status' 'IDLE')
     $pr = [string](Get-Prop $state 'profileName' '')
     $prog = Get-RunProgressSummary -State $state
-    if ($isRunningLive) {
-        $statusLine = "RUNNING LIVE ($pr - $($prog.PercentComplete)% | ETA: $($prog.EtaText) | $($prog.ActiveStageLabel))"
-        $statusColor = 'Green'
-    }
-    elseif ($st -eq 'RUNNING' -and $ageHours -le 24.0) {
-        $statusLine = "RECOVERABLE ($pr - $($prog.PercentComplete)% | Stopped/rebooted $([Math]::Round($ageHours * 60, 0))m ago - pick $pr to resume)"
+    if ($st -eq 'RUNNING' -and $ageHours -le 24.0) {
+        $statusLine = "RECOVERABLE ($pr - $($prog.PercentComplete)% | Interrupted $([Math]::Round($ageHours * 60, 0))m ago - pick $pr to resume)"
         $statusColor = 'Yellow'
     }
     elseif ($st -eq 'PAUSED' -and $ageHours -le 24.0) {
@@ -82,6 +110,6 @@ Write-Host $statusLine -ForegroundColor $statusColor
 $webTag = if ($webUp) { '(ONLINE)' } else { '(starts automatically with run or press W)' }
 Write-Host "  This PC     : http://localhost:$Port  $webTag" -ForegroundColor Cyan
 if (-not [string]::IsNullOrWhiteSpace($lanIp)) {
-    Write-Host "  Same LAN    : http://${lanIp}:$Port  (Monitor from phone/laptop on same Wi-Fi)" -ForegroundColor Yellow
+    Write-Host "  Same LAN    : http://${lanIp}:$Port  (Scan QR in run terminal from your phone)" -ForegroundColor Yellow
 }
 exit 0

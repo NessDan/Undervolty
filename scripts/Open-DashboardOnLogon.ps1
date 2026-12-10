@@ -6,8 +6,9 @@
     Because crash-reboot recovery runs unattended as NT AUTHORITY\SYSTEM in Session 0,
     logging back into Windows after a crash reboot previously showed no visible window.
     This lightweight logon helper checks state\state.json and, if a run is actively
-    RUNNING (or recently COMPLETED/ABORTED and not yet displayed), ensures the Live Web
-    Dashboard is listening and opens http://localhost:8484 right in your browser.
+    RUNNING (or recently COMPLETED/ABORTED and not yet displayed), ensures the background
+    Live Web Dashboard is listening (for phone/LAN monitoring) and opens a compact live
+    terminal status monitor (Show-Status.ps1 -Watch) without hijacking your web browser.
 #>
 [CmdletBinding()]
 param(
@@ -88,7 +89,7 @@ if ($status -ne 'RUNNING' -and -not [string]::IsNullOrWhiteSpace($updatedUtcStr)
     } catch {}
 }
 
-# Ensure Web Dashboard is listening on $Port before opening browser
+# Ensure background Web Dashboard is listening on $Port for phone/LAN monitoring (never opens browser automatically)
 if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
     $pwshExe = Resolve-PwshExecutable
     $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
@@ -96,14 +97,20 @@ if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
         Start-Process -FilePath $pwshExe `
             -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
             -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-        for ($i = 0; $i -lt 15; $i++) {
-            Start-Sleep -Milliseconds 200
-            if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200) { break }
-        }
     }
 }
 
+# Open a clean terminal status window (with scannable phone QR code & live progress) instead of hijacking the browser
 try {
-    Start-Process "http://localhost:$Port/"
+    $pwshExe = Resolve-PwshExecutable
+    $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
+    if (Test-Path -Path $statusScript) {
+        $argList = if ($status -eq 'RUNNING') {
+            @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch')
+        } else {
+            @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript)
+        }
+        Start-Process -FilePath $pwshExe -ArgumentList $argList | Out-Null
+    }
 } catch {}
 exit 0

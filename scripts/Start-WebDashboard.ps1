@@ -33,6 +33,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
+. (Join-Path $PSScriptRoot 'lib\QrCode.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 
 $cfg = Get-UndervoltConfig
@@ -86,6 +87,13 @@ function Get-StatusApiPayload {
     $mdPath = Join-Path $cfg.Paths.ReportsDir 'FINAL_REPORT.md'
     $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
     $activeProcs = @(Get-ActiveOrchestratorProcesses)
+    $activeInfo = Get-ActiveRunInfo -Config $cfg
+    $isRunActive = ($activeProcs.Count -gt 0 -or [bool]$activeInfo.IsActive)
+    $activePidsList = if ($activeProcs.Count -gt 0) {
+        @($activeProcs | ForEach-Object { [int]$_.ProcessId })
+    } else {
+        @($activeInfo.Pids)
+    }
 
     $bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
     if ($null -eq $bootTask) {
@@ -97,16 +105,19 @@ function Get-StatusApiPayload {
     } else { '' }
 
     if (-not (Test-Path -Path $statePath)) {
+        $initStatus = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
+        $initProf   = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
+        $initStage  = if ($isRunActive -and $activeInfo.Stage) { $activeInfo.Stage } else { 'Ready to start' }
         return [ordered]@{
             ok                    = $true
             hasState              = $false
-            status                = 'IDLE'
-            currentPhase          = 'Idle'
-            profileName           = ''
+            status                = $initStatus
+            currentPhase          = if ($isRunActive) { 'Initializing' } else { 'Idle' }
+            profileName           = $initProf
             lanBound              = [bool]$script:LanBound
             lanUrl                = $lanUrlVal
-            activeProcessRunning  = ($activeProcs.Count -gt 0)
-            activePids            = @($activeProcs | ForEach-Object { [int]$_.ProcessId })
+            activeProcessRunning  = $isRunActive
+            activePids            = $activePidsList
             staticReportAvailable = (Test-Path -Path $dashPath)
             finalReportAvailable  = (Test-Path -Path $mdPath)
             applyScriptAvailable  = (Test-Path -Path $applyPath)
@@ -117,8 +128,8 @@ function Get-StatusApiPayload {
                 totalPhases           = 8
                 percentComplete       = 0
                 estimatedRemainingMin = $null
-                etaText               = 'Ready'
-                activeStageLabel      = 'Ready to start'
+                etaText               = if ($isRunActive) { 'Starting...' } else { 'Ready' }
+                activeStageLabel      = $initStage
             }
             hardware              = $null
             cores                 = @()
@@ -218,8 +229,8 @@ function Get-StatusApiPayload {
         safetyBufferCo        = $buf
         lanBound              = [bool]$script:LanBound
         lanUrl                = $lanUrlVal
-        activeProcessRunning  = ($activeProcs.Count -gt 0)
-        activePids            = @($activeProcs | ForEach-Object { [int]$_.ProcessId })
+        activeProcessRunning  = $isRunActive
+        activePids            = $activePidsList
         staticReportAvailable = (Test-Path -Path $dashPath)
         finalReportAvailable  = (Test-Path -Path $mdPath)
         applyScriptAvailable  = (Test-Path -Path $applyPath)
@@ -592,6 +603,9 @@ $script:SpaHtml = @'
   .ev-INFO { color: #cbd5e1; }
   svg { width: 100%; height: auto; display: block; }
   .alert-abort { background: rgba(248,113,113,.13); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 13px 16px; margin-bottom: 16px; display: none; }
+  .prof-live-tag { display: none; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: .04em; background: rgba(52,211,153,.18); color: var(--green); border: 1px solid rgba(52,211,153,.45); vertical-align: middle; }
+  .prof-opt.is-live .prof-live-tag { display: inline-block; }
+  .prof-opt.dimmed { opacity: 0.48; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -628,32 +642,32 @@ $script:SpaHtml = @'
 
   <div class="card" style="margin-bottom:18px;">
     <h2>
-      <span>Launch &amp; Run Control</span>
-      <span class="subtitle">Loopback-only elevated launcher &bull; Zero AutoLogon needed</span>
+      <span id="controlTitle">Launch &amp; Run Control</span>
+      <span class="subtitle" id="controlSub">Loopback-only elevated launcher &bull; Zero AutoLogon needed</span>
     </h2>
     <div class="profiles" id="profileCards">
       <div class="prof-opt" data-profile="Express" onclick="selectProfile('Express')">
-        <div class="prof-name">Express</div>
+        <div class="prof-name">Express <span class="prof-live-tag">RUNNING NOW</span></div>
         <div class="prof-time">~30 minutes</div>
         <div class="prof-desc">Fast CO + PBO discovery (+2 buffer)</div>
       </div>
-      <div class="prof-opt active" data-profile="Standard" onclick="selectProfile('Standard')">
-        <div class="prof-name">Standard (Recommended)</div>
+      <div class="prof-opt" data-profile="Standard" onclick="selectProfile('Standard')">
+        <div class="prof-name">Standard (Recommended) <span class="prof-live-tag">RUNNING NOW</span></div>
         <div class="prof-time">~2 - 2.5 hours</div>
         <div class="prof-desc">Daily-driver validation (+2 buffer)</div>
       </div>
       <div class="prof-opt" data-profile="Overnight" onclick="selectProfile('Overnight')">
-        <div class="prof-name">Overnight</div>
+        <div class="prof-name">Overnight <span class="prof-live-tag">RUNNING NOW</span></div>
         <div class="prof-time">~8 - 10 hours</div>
         <div class="prof-desc">Deep multi-workload (+1 buffer)</div>
       </div>
       <div class="prof-opt" data-profile="FullWeek" onclick="selectProfile('FullWeek')">
-        <div class="prof-name">FullWeek</div>
+        <div class="prof-name">FullWeek <span class="prof-live-tag">RUNNING NOW</span></div>
         <div class="prof-time">~5 - 6 days</div>
         <div class="prof-desc">Enthusiast 42h soak + Cinebench</div>
       </div>
     </div>
-    <div class="toggles">
+    <div class="toggles" id="launchToggles">
       <label><input type="checkbox" id="optFresh" /> Start Fresh (<code>-Fresh</code>, archives old state)</label>
       <label><input type="checkbox" id="optCb" /> Include Cinebench 2024 (<code>-IncludeCinebench</code>)</label>
       <label><input type="checkbox" id="optRefine" /> Refine from current BIOS CO (<code>-StartFromCurrentCo</code>)</label>
@@ -715,6 +729,8 @@ $script:SpaHtml = @'
 
 <script>
 let selectedProfile = 'Standard';
+let userPickedProfile = false;
+let currentRunActive = false;
 let pollingActive = true;
 let pollTimer = null;
 let effectiveMaxTempC = 92;
@@ -722,12 +738,16 @@ let effectiveMaxTempC = 92;
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
 
-function selectProfile(name) {
+function selectProfile(name, isSystemSync) {
+  if (!isSystemSync && currentRunActive) return;
   selectedProfile = name;
+  if (!isSystemSync) userPickedProfile = true;
   document.querySelectorAll('.prof-opt').forEach(el => {
     el.classList.toggle('active', el.dataset.profile === name);
   });
-  document.getElementById('launchBtn').textContent = 'Launch Elevated Run (' + name + ')';
+  if (!currentRunActive) {
+    document.getElementById('launchBtn').textContent = 'Launch Elevated Run (' + name + ')';
+  }
 }
 
 function showToast(msg, isOk) {
@@ -833,16 +853,62 @@ async function loadStatus() {
     lanEl.style.display = 'none';
   }
   const isLocalHost = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost' || window.location.hostname === '::1');
-  if (!isLocalHost) {
-    const lb = document.getElementById('launchBtn');
+  const isRunningNow = !!(d.activeProcessRunning || st === 'RUNNING');
+  const activeProf = d.profileName || '';
+  currentRunActive = isRunningNow;
+
+  if (isRunningNow && activeProf) {
+    userPickedProfile = false;
+    selectProfile(activeProf, true);
+  } else if (!userPickedProfile) {
+    selectProfile(activeProf || 'Standard', true);
+  }
+
+  document.querySelectorAll('.prof-opt').forEach(el => {
+    const isThisLive = (isRunningNow && el.dataset.profile === activeProf);
+    el.classList.toggle('is-live', isThisLive);
+    el.classList.toggle('dimmed', (isRunningNow && !isThisLive) || (!isLocalHost && !isThisLive && el.dataset.profile !== selectedProfile));
+  });
+
+  const ctrlTitle = document.getElementById('controlTitle');
+  const ctrlSub = document.getElementById('controlSub');
+  const togglesEl = document.getElementById('launchToggles');
+  const lb = document.getElementById('launchBtn');
+  if (isRunningNow) {
+    ctrlTitle.textContent = 'Active Run Control';
+    ctrlSub.textContent = 'Currently running: ' + (activeProf || 'Active Profile') + ' • Stop gracefully anytime (resets CO=0)';
+    togglesEl.style.display = 'none';
+    if (!isLocalHost) {
+      lb.style.display = 'none';
+    } else {
+      lb.style.display = 'inline-flex';
+      lb.disabled = true;
+      lb.style.opacity = '0.55';
+      lb.style.cursor = 'not-allowed';
+      lb.textContent = 'Currently Running: ' + (activeProf || 'Active');
+    }
+  } else if (!isLocalHost) {
+    ctrlTitle.textContent = 'Run Status (LAN Monitor View)';
+    ctrlSub.textContent = 'Start new tuning runs directly on the host PC';
+    togglesEl.style.display = 'none';
+    lb.style.display = 'inline-flex';
     lb.disabled = true;
     lb.style.opacity = '0.5';
     lb.style.cursor = 'not-allowed';
     lb.textContent = 'LAN Monitor View (Launch on Host PC)';
+  } else {
+    ctrlTitle.textContent = 'Launch & Run Control';
+    ctrlSub.textContent = 'Host PC elevated launcher • Zero AutoLogon needed';
+    togglesEl.style.display = 'flex';
+    lb.style.display = 'inline-flex';
+    lb.disabled = false;
+    lb.style.opacity = '1';
+    lb.style.cursor = 'pointer';
+    lb.textContent = 'Launch Elevated Run (' + selectedProfile + ')';
   }
   document.getElementById('staticReportBtn').style.display = d.staticReportAvailable ? 'inline-flex' : 'none';
   document.getElementById('runStateHint').textContent = d.activeProcessRunning
-    ? 'Active process running (PID ' + (d.activePids||[]).join(', ') + ')'
+    ? ('Active process running' + ((d.activePids && d.activePids.length) ? (' (PID ' + d.activePids.join(', ') + ')') : ''))
     : 'No orchestrator process currently running';
 
   const abortEl = document.getElementById('abortBox');
@@ -1270,7 +1336,14 @@ Write-Host "  UNDERVOLTY LIVE WEB CONTROL CENTER" -ForegroundColor Cyan
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host "  This PC  : $localUrl" -ForegroundColor Green
 if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($lanIp)) {
-    Write-Host "  Same LAN : http://${lanIp}:$Port/  (Access from phone/laptop on same network)" -ForegroundColor Yellow
+    $lanFullUrl = "http://${lanIp}:$Port"
+    Write-Host "  Same LAN : $lanFullUrl  (Access from phone/laptop on same network)" -ForegroundColor Yellow
+    if (-not $NoBrowser) {
+        Write-Host "  Scan with your phone camera (same Wi-Fi):" -ForegroundColor White
+        Write-Host ""
+        try { Write-TerminalQrCode -Text $lanFullUrl -Indent '    ' } catch {}
+        Write-Host ""
+    }
 }
 else {
     Write-Host "  Same LAN : Local-only right now (LAN access auto-enables on first elevated run)" -ForegroundColor Gray

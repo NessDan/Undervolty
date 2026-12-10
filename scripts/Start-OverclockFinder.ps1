@@ -50,6 +50,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
+. (Join-Path $PSScriptRoot 'lib\QrCode.ps1')
 . (Join-Path $PSScriptRoot 'lib\SmuBridge.ps1')
 . (Join-Path $PSScriptRoot 'lib\Watchdog.ps1')
 . (Join-Path $PSScriptRoot 'lib\StressRunners.ps1')
@@ -177,6 +178,9 @@ else {
         $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         Write-BootResumeLog "Woke via -ResumeOnly (Principal=$who, Session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId), Profile=$Profile)."
     }
+
+    # Publish cross-elevation active-run heartbeat immediately (even during first-run Auto-Setup!)
+    Set-ActiveRunHeartbeat -Config $cfg -ProfileName $Profile -Stage 'Initializing / Auto-Setup'
 }
 
 # --- Helpers ---
@@ -575,8 +579,15 @@ function Write-LanDashboardBanner {
     Write-Host "=====================================================================" -ForegroundColor Cyan
     Write-Host "  On this PC : http://localhost:$Port" -ForegroundColor Green
     if (-not [string]::IsNullOrWhiteSpace($lanIp)) {
-        Write-Host "  Same LAN   : http://${lanIp}:$Port" -ForegroundColor Yellow
-        Write-Host "  You can access this from another device on the same network at http://${lanIp}:$Port" -ForegroundColor Gray
+        $lanUrl = "http://${lanIp}:$Port"
+        Write-Host "  Same LAN   : $lanUrl" -ForegroundColor Yellow
+        Write-Host "  You can access this from another device on the same network at $lanUrl" -ForegroundColor Gray
+        Write-Host "  Scan with your phone camera (same Wi-Fi):" -ForegroundColor White
+        Write-Host ""
+        try {
+            Write-TerminalQrCode -Text $lanUrl -Indent '    '
+        } catch {}
+        Write-Host ""
     }
     Write-Host "=====================================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -724,6 +735,16 @@ function Save-State {
     param([Parameter(Mandatory)][hashtable]$State)
     $State['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
     Save-JsonAtomic -Path $cfg.Paths.StateFile -Data $State
+    if (-not $Simulate) {
+        $stVal = [string](Get-Prop $State 'status' '')
+        if ($stVal -eq 'RUNNING') {
+            $prog = Get-Prop $State 'progress' $null
+            $stg = [string](Get-Prop $prog 'activeStageLabel' (Get-Prop $State 'currentPhase' 'Running'))
+            Set-ActiveRunHeartbeat -Config $cfg -ProfileName ([string](Get-Prop $State 'profileName' $Profile)) -Stage $stg
+        } else {
+            Clear-ActiveRunHeartbeat -Config $cfg
+        }
+    }
 }
 
 function New-InitialState {
@@ -2591,6 +2612,9 @@ catch {
 }
 finally {
     Disable-UnattendedSleepGuard
+    if (-not $Simulate) {
+        Clear-ActiveRunHeartbeat -Config $cfg
+    }
     if ($null -ne $script:OrchMutex) {
         try { if ($script:OrchMutexOwned) { $script:OrchMutex.ReleaseMutex() } } catch {}
         try { $script:OrchMutex.Dispose() } catch {}
