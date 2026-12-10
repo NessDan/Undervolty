@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Zero-dependency local Web Control Center for undervolt-finder (AM5 Ryzen Per-Core Tuning).
+    Zero-dependency local Web Control Center for Undervolty (AM5 Ryzen Per-Core Tuning).
 .DESCRIPTION
     Starts a loopback-only (http://127.0.0.1:<Port>/) System.Net.HttpListener web server serving:
       - GET  /              : Sleek dark AM5 Ryzen Control Center SPA (live telemetry, per-core CO, Doctor, Launch/Stop)
@@ -83,7 +83,10 @@ function Get-StatusApiPayload {
     $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
     $activeProcs = @(Get-ActiveOrchestratorProcesses)
 
-    $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+    $bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+    if ($null -eq $bootTask) {
+        $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+    }
 
     if (-not (Test-Path -Path $statePath)) {
         return [ordered]@{
@@ -334,7 +337,10 @@ function Test-PostCsrfSafe {
             return $false
         }
     }
-    $uiHeader = [string]$Request.Headers['X-UndervoltFinder-UI']
+    $uiHeader = [string]$Request.Headers['X-Undervolty-UI']
+    if ([string]::IsNullOrWhiteSpace($uiHeader)) {
+        $uiHeader = [string]$Request.Headers['X-UndervoltFinder-UI']
+    }
     if ($uiHeader -ne '1' -and (-not $hasValidOrigin)) {
         return $false
     }
@@ -375,7 +381,7 @@ function Invoke-LaunchApi {
             StatusCode = 409
             Payload    = [ordered]@{
                 ok    = $false
-                error = "An undervolt-finder run is already active (PID: $(($active | ForEach-Object { $_.ProcessId }) -join ', '))."
+                error = "An Undervolty run is already active (PID: $(($active | ForEach-Object { $_.ProcessId }) -join ', '))."
             }
         }
     }
@@ -478,7 +484,7 @@ $script:SpaHtml = @'
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>AMD Ryzen AM5 Control Center — undervolt-finder</title>
+<title>Undervolty — AMD Ryzen AM5 Control Center</title>
 <style>
   :root {
     --bg: #080c14; --surface: #111827; --surface2: #172033; --border: #24324a;
@@ -566,7 +572,7 @@ $script:SpaHtml = @'
     <div class="brand">
       <div class="logo">AM5</div>
       <div>
-        <h1>AMD Ryzen AM5 Control Center</h1>
+        <h1>Undervolty &mdash; AM5 Control Center</h1>
         <div class="subtitle" id="hwLine">Local Loopback Web UI (127.0.0.1) &bull; Zero-AutoLogon SYSTEM Recovery</div>
       </div>
     </div>
@@ -717,7 +723,7 @@ async function launchRun() {
   try {
     const res = await fetch('/api/launch', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-UndervoltFinder-UI': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
       body: JSON.stringify(payload)
     });
     const data = await res.json();
@@ -729,11 +735,11 @@ async function launchRun() {
 }
 
 async function stopRun() {
-  if (!confirm('Stop the currently running undervolt-finder session?')) return;
+  if (!confirm('Stop the currently running Undervolty session?')) return;
   try {
     const res = await fetch('/api/stop', {
       method: 'POST',
-      headers: { 'X-UndervoltFinder-UI': '1' }
+      headers: { 'X-Undervolty-UI': '1' }
     });
     const data = await res.json();
     showToast(data.message || data.error || 'Stop processed.', !!data.ok);
@@ -1075,7 +1081,7 @@ if ($SelfTest) {
         }
 
         $rRoot = & $invokeTest 'GET' '/'
-        if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'AMD Ryzen AM5 Control Center') {
+        if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
         if ((Get-Prop $rRoot.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rRoot.Headers 'Content-Security-Policy' '')) {
@@ -1114,7 +1120,7 @@ if ($SelfTest) {
         }
 
         # Security check 2: Cross-origin POST must be rejected with HTTP 403
-        $rBadOrigin = & $invokeTest 'POST' '/api/launch' '{"profile":"Express"}' @{ 'Origin' = 'https://evil.example.com'; 'X-UndervoltFinder-UI' = '1' }
+        $rBadOrigin = & $invokeTest 'POST' '/api/launch' '{"profile":"Express"}' @{ 'Origin' = 'https://evil.example.com'; 'X-Undervolty-UI' = '1' }
         if ($rBadOrigin.StatusCode -ne 403) {
             throw "SelfTest cross-origin POST expected HTTP 403, got $($rBadOrigin.StatusCode)"
         }
@@ -1126,7 +1132,7 @@ if ($SelfTest) {
         }
 
         # Security check 4: Strict allowlist rejects invalid launch profiles with HTTP 400
-        $rBadLaunch = & $invokeTest 'POST' '/api/launch' '{"profile":"InvalidProfile"}' @{ 'X-UndervoltFinder-UI' = '1' }
+        $rBadLaunch = & $invokeTest 'POST' '/api/launch' '{"profile":"InvalidProfile"}' @{ 'X-Undervolty-UI' = '1' }
         if ($rBadLaunch.StatusCode -ne 400) {
             throw "SelfTest POST /api/launch invalid profile expected HTTP 400, got $($rBadLaunch.StatusCode)"
         }
@@ -1136,7 +1142,7 @@ if ($SelfTest) {
         $tmpStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "uf-webstop-selftest-$PID"
         try {
             $cfg.Paths.StateDir = $tmpStopDir
-            $rStop = & $invokeTest 'POST' '/api/stop' '' @{ 'X-UndervoltFinder-UI' = '1' }
+            $rStop = & $invokeTest 'POST' '/api/stop' '' @{ 'X-Undervolty-UI' = '1' }
             $jStop = $rStop.Body | ConvertFrom-Json
             if ($rStop.StatusCode -ne 200 -or -not (Get-Prop $jStop 'stopRequested' $false) -or -not (Test-Path (Join-Path $tmpStopDir 'stop.requested'))) {
                 throw "SelfTest POST /api/stop failed to write stop.requested (HTTP $($rStop.StatusCode))"

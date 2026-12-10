@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>SmuCtl</AssemblyName>
-    <RootNamespace>UndervoltFinder.SmuCtl</RootNamespace>
+    <RootNamespace>Undervolty.SmuCtl</RootNamespace>
     <NuGetAudit>false</NuGetAudit>
     <NoWarn>CS8600;CS8601;CS8602;CS8604;NU1900</NoWarn>
   </PropertyGroup>

@@ -3,8 +3,8 @@
 .SYNOPSIS
     Cleanly reverses all temporary unattended tuning settings after overclock discovery completes.
 .DESCRIPTION
-    1. Unregisters 'UndervoltFinder-Resume' Scheduled Task.
-    2. Unregisters 'UndervoltFinder-ApplyBootProfile' Scheduled Task & anti-bootloop guard (unless -KeepSmuProfile is passed).
+    1. Unregisters 'Undervolty-Resume' (and legacy 'UndervoltFinder-Resume') Scheduled Task.
+    2. Unregisters 'Undervolty-ApplyBootProfile' (and legacy 'UndervoltFinder-ApplyBootProfile') Scheduled Task & anti-bootloop guard (unless -KeepSmuProfile is passed).
     3. Disables Windows AutoLogon and purges stale LSA/Registry entries.
     4. Resets volatile SMU Curve Optimizer to 0 (unless -KeepSmuProfile is passed).
     5. Restores original power plan / OS recovery settings (keeping AM5 S3 sleep = Never unless -RestoreSleepTimeout) and unpauses Windows Update.
@@ -30,25 +30,38 @@ $cfg = Get-UndervoltConfig
 
 Write-Host "=== Restoring Original Windows Settings ===" -ForegroundColor Cyan
 
-# 1. Remove crash-resume Scheduled Task
-$task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
-if ($null -ne $task) {
-    Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false
-    Write-Host "[OK] Removed Scheduled Task 'UndervoltFinder-Resume'." -ForegroundColor Green
-} else {
-    Write-Host "[OK] Scheduled Task 'UndervoltFinder-Resume' not present." -ForegroundColor Gray
+# 1. Remove crash-resume Scheduled Task (current & legacy names)
+$removedResume = $false
+foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+    $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+    if ($null -ne $task) {
+        Unregister-ScheduledTask -TaskName $tn -Confirm:$false
+        Write-Host "[OK] Removed Scheduled Task '$tn'." -ForegroundColor Green
+        $removedResume = $true
+    }
+}
+if (-not $removedResume) {
+    Write-Host "[OK] Scheduled Task 'Undervolty-Resume' not present." -ForegroundColor Gray
 }
 
 # 2. Remove Boot Overclock Auto-Apply Task unless -KeepSmuProfile is passed
-$bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+$bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+if ($null -eq $bootTask) {
+    $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+}
 $guardPath = Join-Path $cfg.Paths.StateDir 'boot_apply_guard.json'
 if (-not $KeepSmuProfile) {
-    if ($null -ne $bootTask) {
-        Unregister-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -Confirm:$false
-        Write-Host "[OK] Removed Scheduled Task 'UndervoltFinder-ApplyBootProfile'." -ForegroundColor Green
+    $removedBoot = $false
+    foreach ($btn in @('Undervolty-ApplyBootProfile', 'UndervoltFinder-ApplyBootProfile')) {
+        $bt = Get-ScheduledTask -TaskName $btn -ErrorAction SilentlyContinue
+        if ($null -ne $bt) {
+            Unregister-ScheduledTask -TaskName $btn -Confirm:$false
+            Write-Host "[OK] Removed Scheduled Task '$btn'." -ForegroundColor Green
+            $removedBoot = $true
+        }
     }
-    else {
-        Write-Host "[OK] Scheduled Task 'UndervoltFinder-ApplyBootProfile' not present." -ForegroundColor Gray
+    if (-not $removedBoot) {
+        Write-Host "[OK] Scheduled Task 'Undervolty-ApplyBootProfile' not present." -ForegroundColor Gray
     }
     if (Test-Path $guardPath) {
         Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
@@ -57,7 +70,7 @@ if (-not $KeepSmuProfile) {
 }
 else {
     if ($null -ne $bootTask) {
-        Write-Host "[OK] Kept Scheduled Task 'UndervoltFinder-ApplyBootProfile' (-KeepSmuProfile specified)." -ForegroundColor Cyan
+        Write-Host "[OK] Kept Scheduled Task '$($bootTask.TaskName)' (-KeepSmuProfile specified)." -ForegroundColor Cyan
     }
 }
 

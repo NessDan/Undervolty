@@ -351,7 +351,7 @@ function Export-FinalArtifacts {
 
     # --- 1. Markdown Final Report ---
     $md = [System.Text.StringBuilder]::new()
-    [void]$md.AppendLine("# AMD Ryzen AM5 Per-Core Overclock & Undervolt Report")
+    [void]$md.AppendLine("# Undervolty — AMD Ryzen AM5 Per-Core Overclock & Undervolt Report")
     [void]$md.AppendLine("")
     [void]$md.AppendLine("- **Generated (UTC):** $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))Z")
     [void]$md.AppendLine("- **Run Status:** ``$(Get-Prop $State 'status' 'RUNNING')`` (Phase: ``$(Get-Prop $State 'currentPhase' '')`` | Progress: **$($progressInfo.PercentComplete)%** | ETA: **$($progressInfo.EtaText)**)")
@@ -481,7 +481,7 @@ function Export-FinalArtifacts {
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Applies the winning per-core Curve Optimizer & PBO profile discovered by undervolt-finder via SmuCtl.
+    Applies the winning per-core Curve Optimizer & PBO profile discovered by Undervolty via SmuCtl.
     NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md,
     or install silent boot auto-apply with anti-bootloop protection via scripts\Install-BootOverclock.ps1 -Install.
 #>
@@ -511,7 +511,7 @@ Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
     # --- 3. CoreCycler v0.11 compatible reference snippet ---
     $ccValues = ($coreRows | ForEach-Object { "$($_.FinalCo)" }) -join ', '
     $ccSnippet = @"
-; Exported by undervolt-finder on $([DateTime]::UtcNow.ToString('O'))
+; Exported by Undervolty on $([DateTime]::UtcNow.ToString('O'))
 ; Final recommended per-core Curve Optimizer values (+$buf safety buffer):
 ; Logical cores 0..$([Math]::Max(0, $coreCount - 1)): $ccValues
 [AutomaticTestMode]
@@ -562,7 +562,7 @@ startValues = $ccValues
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Undervolt-Finder Dashboard — __CPU_NAME__</title>
+<title>Undervolty Dashboard — __CPU_NAME__</title>
 <style>
   :root {
     --bg: #0b0f17; --card: #131a27; --border: #233047; --text: #e6edf7;
@@ -612,7 +612,7 @@ startValues = $ccValues
 </head>
 <body>
 <div class="wrap">
-  <h1>AMD Ryzen AM5 Per-Core Overclock Dashboard</h1>
+  <h1>Undervolty &mdash; AMD Ryzen AM5 Per-Core Dashboard</h1>
   <div class="sub">
     <span class="badge __BADGE_CLASS__">__STATUS__</span>
     <span class="badge">Phase: __PHASE__</span>

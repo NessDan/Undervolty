@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Automated verification suite for undervolt-finder v2 (no Administrator privileges required).
+    Automated verification suite for Undervolty (no Administrator privileges required).
     Validates PowerShell AST syntax, portability (zero personal paths), SmuCtl CLI (all-core bench,
     single-core bench, pulse, SMT-off pinning), Dual-CCD x2APIC WHEA attribution, X3D auto thermal
     clamping, Multi-Vendor BIOS guide generation, Express & Quick simulated E2E runs, Killer-First
@@ -70,7 +70,7 @@ foreach ($f in $psFiles) {
 # ==============================================================================
 Write-Host "`n=== 2. Portability Audit (Zero Personal Paths) ===" -ForegroundColor Cyan
 $portableFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
-foreach ($rel in @('config\config.json', 'README.md', 'Run-UndervoltFinder.bat')) {
+foreach ($rel in @('config\config.json', 'README.md', 'Run-Undervolty.bat')) {
     $p = Join-Path $repoRoot $rel
     if (Test-Path $p) { $portableFiles.Add((Get-Item $p)) }
 }
@@ -96,10 +96,10 @@ $rawConfigJson = Get-Content -Path (Join-Path $repoRoot 'config\config.json') -R
 Assert-True ([string]::IsNullOrEmpty([string](Get-Prop $rawConfigJson.tools 'fallbackYCruncherDir' ''))) "config.json fallbackYCruncherDir is empty/portable"
 Assert-True ([string]::IsNullOrEmpty([string](Get-Prop $rawConfigJson.tools 'fallbackPrime95Dir' ''))) "config.json fallbackPrime95Dir is empty/portable"
 
-# Pure ASCII check on Run-UndervoltFinder.bat (prevents Windows cmd.exe CP437/CP1252 mojibake)
-$batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-UndervoltFinder.bat'))
+# Pure ASCII check on Run-Undervolty.bat (prevents Windows cmd.exe CP437/CP1252 mojibake)
+$batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-Undervolty.bat'))
 $nonAsciiBat = @($batBytes | Where-Object { $_ -gt 127 }).Count
-Assert-True ($nonAsciiBat -eq 0) "Run-UndervoltFinder.bat is 100% pure ASCII (nonAsciiBytes=$nonAsciiBat)"
+Assert-True ($nonAsciiBat -eq 0) "Run-Undervolty.bat is 100% pure ASCII (nonAsciiBytes=$nonAsciiBat)"
 
 # ==============================================================================
 # 3. Config Profiles, Affinity, Watchdog & Dual-CCD x2APIC WHEA Unit Tests
@@ -266,7 +266,7 @@ $orch = Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1'
 # 5. Express Profile Simulated E2E Run (Fast All-Core Bench, Zero Cinebench Clutter)
 # ==============================================================================
 Write-Host "`n=== 5. Express Profile E2E Run (Built-In All-Core Bench & Clean Report) ===" -ForegroundColor Cyan
-$simExpressDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-express-$PID"
+$simExpressDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-express-$PID"
 try {
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
         -RuntimeRootOverride $simExpressDir | Out-Null
@@ -299,7 +299,7 @@ finally {
 # 6. Two-Process Crash-Reboot Recovery + Killer-First Phase 4 Stage Ordering
 # ==============================================================================
 Write-Host "`n=== 6. Two-Process Crash-Reboot Recovery & Killer-First Phase 4 Ordering ===" -ForegroundColor Cyan
-$simRuntimeDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-test-$PID"
+$simRuntimeDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-test-$PID"
 if (Test-Path $simRuntimeDir) { Remove-Item $simRuntimeDir -Recurse -Force -ErrorAction SilentlyContinue }
 $simStateFile = Join-Path $simRuntimeDir 'state\state.json'
 $simEventsLog = Join-Path $simRuntimeDir 'logs\events.jsonl'
@@ -380,10 +380,10 @@ finally {
 # 7. Dual-CCD X3D (87C Cap), Non-Zero BIOS CO, Refine Mode & Overnight Fast-Fail
 # ==============================================================================
 Write-Host "`n=== 7. Dual-CCD X3D 87C Cap, Non-Zero BIOS CO, Refine Mode & Fast-Fail ===" -ForegroundColor Cyan
-$simX3dDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-x3d-$PID"
-$simNonZeroDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-nz-$PID"
-$simRefineDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-refine-$PID"
-$simOvernightDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-overnight-$PID"
+$simX3dDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-x3d-$PID"
+$simNonZeroDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-nz-$PID"
+$simRefineDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-refine-$PID"
+$simOvernightDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-overnight-$PID"
 try {
     # 7a. Dual-CCD Zen 4 X3D on Gigabyte board -> auto 87C thermal clamp, 12 cores, APIC 18 -> Core 7, V-Cache CCD0 badge
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
@@ -434,7 +434,7 @@ $vendorMatrix = @(
     @{ Vendor = 'ASRock';                Board = 'X870E Taichi';               ExpectedVendor = 'ASRock';      ExpectedPath = 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive' },
     @{ Vendor = 'Unknown OEM';           Board = 'Generic AM5 Mainboard';      ExpectedVendor = 'Generic AM5'; ExpectedPath = 'Advanced -> AMD Overclocking -> Precision Boost Overdrive' }
 )
-$simVendorDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-vendors-$PID"
+$simVendorDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-vendors-$PID"
 try {
     foreach ($vm in $vendorMatrix) {
         $g = Get-VendorBiosGuide -MbVendor $vm.Vendor -MbName $vm.Board
@@ -547,8 +547,8 @@ finally {
 # 9. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests
 # ==============================================================================
 Write-Host "`n=== 9. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests ===" -ForegroundColor Cyan
-$simAbortDir1 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ram-$PID"
-$simAbortDir2 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ceil-$PID"
+$simAbortDir1 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-abort-ram-$PID"
+$simAbortDir2 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-abort-ceil-$PID"
 try {
     # Test 1: Phase 0 Stock CO=0 RAM/IMC stability gate aborts cleanly with exit code 2
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate `
@@ -579,8 +579,8 @@ finally {
 # 9b. -ResumeOnly Guard & Graceful Cross-Elevation USER_STOP -> PAUSED -> Resume
 # ==============================================================================
 Write-Host "`n=== 9b. -ResumeOnly Guard & Graceful USER_STOP -> PAUSED -> Resume ===" -ForegroundColor Cyan
-$simResumeEmptyDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-resumeonly-$PID"
-$simStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-stop-$PID"
+$simResumeEmptyDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-resumeonly-$PID"
+$simStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-stop-$PID"
 try {
     # 9b.1: -ResumeOnly with NO state.json must exit 0 immediately without creating state.json!
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -ResumeOnly `
@@ -639,7 +639,7 @@ $bootStatusExit = $LASTEXITCODE
 Assert-True ($bootStatusExit -eq 0 -and $bootStatusOut -match 'Boot Overclock Auto-Apply' -and $bootStatusOut -match 'Anti-Bootloop') "Install-BootOverclock.ps1 -Status runs cleanly non-elevated (exit=$bootStatusExit)"
 
 # Verify generated Invoke-BootProfileSafe.ps1 under StrictMode (clean pure-PS run + ARMED -> TRIPPED anti-bootloop!)
-$simBootGuardDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-bootguard-$PID"
+$simBootGuardDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-bootguard-$PID"
 try {
     New-Item -ItemType Directory -Force -Path $simBootGuardDir | Out-Null
     $bootAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'), [ref]$null, [ref]$null)

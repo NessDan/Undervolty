@@ -13,7 +13,7 @@ if errorlevel 1 (
 :MENU
 cls
 echo ===========================================================================
-echo   AMD Ryzen AM5 Per-Core Overclock ^& Undervolt Finder  ^(Zen 4 / Zen 5^)
+echo   Undervolty  --  AMD Ryzen AM5 Per-Core Curve Optimizer ^& PBO2 Tuner
 echo   Zero-AutoLogon SYSTEM Recovery  ^|  X3D Safe  ^|  Multi-Vendor BIOS Guides
 echo ===========================================================================
 echo.

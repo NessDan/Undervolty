@@ -1,14 +1,14 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    One-time elevated environment setup for undervolt-finder on AMD Ryzen AM5 (Zen 4 / Zen 5).
+    One-time elevated environment setup for Undervolty on AMD Ryzen AM5 (Zen 4 / Zen 5).
 .DESCRIPTION
     1. Installs PawnIO signed kernel driver (via winget or official GitHub release).
     2. Downloads ZenStates-Core source and builds bin\SmuCtl\SmuCtl.exe (.NET 10 Release).
     3. Stages y-cruncher & Prime95 into vendor\ (auto-downloading standalone 7-Zip 7zr.exe if needed!).
     4. Creates a Windows System Restore Point before any overclocking.
     5. Saves current power/update settings and configures unattended crash-reboot & S3 sleep protection.
-    6. Registers the Zero-AutoLogon NT AUTHORITY\SYSTEM AtStartup Scheduled Task 'UndervoltFinder-Resume'.
+    6. Registers the Zero-AutoLogon NT AUTHORITY\SYSTEM AtStartup Scheduled Task 'Undervolty-Resume'.
     7. Runs SmuCtl.exe selftest --safe-write to verify hardware SMU control & readback.
     8. Runs Pre-Flight AM5 System Doctor (Test-SystemDoctor.ps1) and displays next steps.
 #>
@@ -116,7 +116,7 @@ function Find-LocalCoreCyclerProgramDir {
     return ''
 }
 
-Write-Host "=== undervolt-finder AM5 Environment Setup (Profile: $Profile) ===" -ForegroundColor Cyan
+Write-Host "=== Undervolty AM5 Environment Setup (Profile: $Profile) ===" -ForegroundColor Cyan
 
 # 1. Install PawnIO signed kernel driver
 if (-not $SkipPawnIO) {
@@ -233,9 +233,9 @@ Write-Host "[OK] Stress binaries staged under vendor\." -ForegroundColor Green
 
 # 4. System Restore Point (invokes Windows PowerShell 5.1 since Checkpoint-Computer is a desktop cmdlet)
 if (-not $SkipRestorePoint) {
-    Write-Host "[4/8] Creating Windows System Restore Point 'UndervoltFinder-PreOC'..." -ForegroundColor Yellow
+    Write-Host "[4/8] Creating Windows System Restore Point 'Undervolty-PreOC'..." -ForegroundColor Yellow
     try {
-        $rpCmd = "Enable-ComputerRestore -Drive '$env:SystemDrive\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'UndervoltFinder-PreOC' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop"
+        $rpCmd = "Enable-ComputerRestore -Drive '$env:SystemDrive\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'Undervolty-PreOC' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop"
         $rpOut = & powershell.exe -NoProfile -NonInteractive -Command $rpCmd 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) {
             Write-Host "[OK] Restore point created." -ForegroundColor Green
@@ -289,7 +289,11 @@ Write-Host "[OK] Unattended power & crash-reboot settings configured (original b
 
 # 6. Register Zero-AutoLogon SYSTEM AtStartup Scheduled Task for automatic post-crash resume
 if (-not $SkipStartupTask) {
-    Write-Host "[6/8] Registering Zero-AutoLogon SYSTEM AtStartup task 'UndervoltFinder-Resume'..." -ForegroundColor Yellow
+    Write-Host "[6/8] Registering Zero-AutoLogon SYSTEM AtStartup task 'Undervolty-Resume'..." -ForegroundColor Yellow
+    $legacyResume = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+    if ($null -ne $legacyResume) {
+        Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
+    }
     $pwshPath = (Get-Command pwsh).Source
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'
     $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
@@ -301,9 +305,9 @@ if (-not $SkipStartupTask) {
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
-    Register-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Action $taskAction `
+    Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
         -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
-    Write-Host "[OK] Registered 'UndervoltFinder-Resume' as NT AUTHORITY\SYSTEM AtStartup (+20s delay)." -ForegroundColor Green
+    Write-Host "[OK] Registered 'Undervolty-Resume' as NT AUTHORITY\SYSTEM AtStartup (+20s delay)." -ForegroundColor Green
     Write-Host "     No Windows AutoLogon needed — your PC stays safely locked behind your normal PIN/Microsoft Account!" -ForegroundColor Cyan
 }
 

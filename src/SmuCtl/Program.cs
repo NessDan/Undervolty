@@ -16,7 +16,7 @@ using ZenStates.Core.Hardware;
 using ZenStates.Core.Hardware.Apob;
 using ZenStates.Core.OHWM;
 
-namespace UndervoltFinder.SmuCtl;
+namespace Undervolty.SmuCtl;
 
 internal static class Program
 {

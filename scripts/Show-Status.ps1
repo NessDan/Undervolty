@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Displays live progress of an active or completed undervolt-finder run and regenerates the HTML dashboard.
+    Displays live progress of an active or completed Undervolty run and regenerates the HTML dashboard.
 #>
 [CmdletBinding()]
 param(
@@ -52,7 +52,7 @@ $pbo = Get-Prop $state 'pboEnvelope' $null
 $crashCount = @(Get-Prop $state 'crashHistory' @()).Count
 
 Write-Host ""
-Write-Host "================ UNDERVOLT-FINDER AM5 STATUS ================" -ForegroundColor Cyan
+Write-Host "================ UNDERVOLTY AM5 STATUS ================" -ForegroundColor Cyan
 $statusColor = if ($statusStr -eq 'COMPLETED') { 'Green' } elseif ($statusStr -like 'ABORTED*') { 'Red' } else { 'Yellow' }
 Write-Host "Status        : $statusStr" -ForegroundColor $statusColor
 $abortReason = [string](Get-Prop $state 'abortReason' '')

@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Pre-Flight AM5 System Doctor for undervolt-finder.
+    Pre-Flight AM5 System Doctor for Undervolty.
 .DESCRIPTION
     Performs read-only readiness diagnostics across Windows, PawnIO, stress binaries,
     conflicting overclock utilities, S3 sleep configuration, DDR5 capacity/speed,
@@ -259,9 +259,14 @@ else {
     }
 }
 
-# (h) UndervoltFinder-Resume Scheduled Task Status
+# (h) Undervolty-Resume Scheduled Task Status
 try {
-    $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+    $resumeTask = Get-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue
+    $isLegacyTask = $false
+    if ($null -eq $resumeTask) {
+        $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+        if ($null -ne $resumeTask) { $isLegacyTask = $true }
+    }
     if ($null -ne $resumeTask) {
         $principalId = [string](Get-Prop $resumeTask.Principal 'UserId' 'Unknown')
         $taskState = [string](Get-Prop $resumeTask 'State' 'Unknown')
@@ -273,25 +278,30 @@ try {
         }
         $isSystem = ($principalId -match '(^|\\)SYSTEM$' -or $principalId -ieq 'S-1-5-18')
 
-        if ($isSystem -and $isBootTrigger) {
+        if (-not $isLegacyTask -and $isSystem -and $isBootTrigger) {
             Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'PASS' `
-                -Detail "UndervoltFinder-Resume is armed as NT AUTHORITY\SYSTEM AtStartup (State=$taskState) — Zero-AutoLogon lock-screen recovery active!"
+                -Detail "Undervolty-Resume is armed as NT AUTHORITY\SYSTEM AtStartup (State=$taskState) — Zero-AutoLogon lock-screen recovery active!"
+        }
+        elseif ($isLegacyTask) {
+            Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'WARN' `
+                -Detail "Legacy task 'UndervoltFinder-Resume' detected (User=$principalId, BootTrigger=$isBootTrigger, State=$taskState)." `
+                -Fix 'Re-run Setup-Environment.ps1 (Menu Option 1) to upgrade to Undervolty-Resume (Zero-AutoLogon SYSTEM AtStartup).'
         }
         else {
             Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'WARN' `
-                -Detail "UndervoltFinder-Resume uses legacy trigger/principal (User=$principalId, BootTrigger=$isBootTrigger, State=$taskState)." `
-                -Fix 'Re-run Setup-Environment.ps1 (Menu Option 1) to upgrade to v2 Zero-AutoLogon SYSTEM AtStartup recovery.'
+                -Detail "Undervolty-Resume uses legacy trigger/principal (User=$principalId, BootTrigger=$isBootTrigger, State=$taskState)." `
+                -Fix 'Re-run Setup-Environment.ps1 (Menu Option 1) to upgrade to Zero-AutoLogon SYSTEM AtStartup recovery.'
         }
     }
     else {
         Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
-            -Detail 'UndervoltFinder-Resume task is not registered yet (auto-registered during Setup or run start).' `
+            -Detail 'Undervolty-Resume task is not registered yet (auto-registered during Setup or run start).' `
             -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to register Zero-AutoLogon SYSTEM AtStartup recovery.'
     }
 }
 catch {
     Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
-        -Detail "Could not query Scheduled Task 'UndervoltFinder-Resume': $($_.Exception.Message)"
+        -Detail "Could not query Scheduled Task 'Undervolty-Resume': $($_.Exception.Message)"
 }
 
 # (i) Live SMU Hardware Checks (Admin-only: AM5 Zen4/Zen5, X3D Thermal Cap, Non-Zero BIOS CO)

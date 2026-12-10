@@ -4,7 +4,7 @@
     Installs, uninstalls, or inspects an automatic boot-time Curve Optimizer & PBO profile applier
     with built-in anti-bootloop protection (ideal for A620 / locked OEM AM5 motherboards without BIOS CO menus).
 .DESCRIPTION
-    Registers a silent NT AUTHORITY\SYSTEM AtStartup Scheduled Task ('UndervoltFinder-ApplyBootProfile')
+    Registers a silent NT AUTHORITY\SYSTEM AtStartup Scheduled Task ('Undervolty-ApplyBootProfile')
     that runs reports\Invoke-BootProfileSafe.ps1 30 seconds after boot.
 
     Anti-Bootloop Safety Guard:
@@ -39,7 +39,8 @@ $repoRoot = Get-RepoRoot
 $reportsDir = Join-Path $repoRoot 'reports'
 $stateDir = Join-Path $repoRoot 'state'
 $logsDir = Join-Path $repoRoot 'logs'
-$taskName = 'UndervoltFinder-ApplyBootProfile'
+$taskName = 'Undervolty-ApplyBootProfile'
+$legacyTaskName = 'UndervoltFinder-ApplyBootProfile'
 
 $applyScript = if (-not [string]::IsNullOrWhiteSpace($ProfileScriptPath)) {
     $ProfileScriptPath
@@ -271,6 +272,10 @@ if ($Install) {
         -ExecutionTimeLimit (New-TimeSpan -Minutes ([Math]::Max(10, $GuardWindowMinutes + 5))) `
         -RestartCount 0 -MultipleInstances IgnoreNew
 
+    $legacyTask = Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+    if ($null -ne $legacyTask) {
+        Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
     Register-ScheduledTask -TaskName $taskName -Action $taskAction `
         -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
 
@@ -293,6 +298,11 @@ if ($Uninstall) {
     }
     else {
         Write-Host "[OK] Scheduled Task '$taskName' was not registered." -ForegroundColor Gray
+    }
+    $legacyTask = Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+    if ($null -ne $legacyTask) {
+        Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "[OK] Removed legacy Scheduled Task '$legacyTaskName'." -ForegroundColor Green
     }
     if (Test-Path $guardPath) {
         Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue

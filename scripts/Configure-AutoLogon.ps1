@@ -3,8 +3,8 @@
 .SYNOPSIS
     [OPTIONAL LEGACY UTILITY] Enables or disables Windows AutoLogon using Microsoft Sysinternals Autologon64.exe.
 .DESCRIPTION
-    IMPORTANT: Windows AutoLogon is NO LONGER REQUIRED in undervolt-finder v2!
-    Crash recovery now runs automatically at boot via the 'UndervoltFinder-Resume' Scheduled Task
+    IMPORTANT: Windows AutoLogon is NO LONGER REQUIRED in Undervolty!
+    Crash recovery now runs automatically at boot via the 'Undervolty-Resume' Scheduled Task
     as NT AUTHORITY\SYSTEM (AtStartup +20s delay) behind the Windows lock screen — keeping your PC
     safely locked behind your normal Windows Hello PIN or Microsoft Account with zero boot login dialogs.
 
@@ -93,7 +93,10 @@ function Get-AutoLogonStatus {
 }
 
 function Get-ResumeTaskSummary {
-    $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+    $resumeTask = Get-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue
+    if ($null -eq $resumeTask) {
+        $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+    }
     if ($null -eq $resumeTask) {
         return [PSCustomObject]@{
             Exists      = $false
@@ -133,8 +136,8 @@ function Get-ResumeTaskSummary {
 }
 
 Write-Host ""
-Write-Host "[NOTE] Windows AutoLogon is NO LONGER REQUIRED in undervolt-finder v2!" -ForegroundColor Cyan
-Write-Host "       'UndervoltFinder-Resume' now runs at boot as NT AUTHORITY\SYSTEM behind your lock screen." -ForegroundColor Gray
+Write-Host "[NOTE] Windows AutoLogon is NO LONGER REQUIRED in Undervolty!" -ForegroundColor Cyan
+Write-Host "       'Undervolty-Resume' now runs at boot as NT AUTHORITY\SYSTEM behind your lock screen." -ForegroundColor Gray
 Write-Host ""
 
 if ($Status -or (-not $Enable -and -not $Disable)) {
@@ -146,10 +149,10 @@ if ($Status -or (-not $Enable -and -not $Disable)) {
     Write-Host "DevicePasswordLessBuildVersion : $($st.PasswordLessVersion) $(if ($st.PasswordLessVersion -eq 2) { '(Windows Hello-only ON)' } else { '(Password login allowed)' })" -ForegroundColor Gray
     if ($rt.Exists) {
         $rtColor = if ($rt.Mode -like 'SYSTEM AtStartup*') { 'Green' } else { 'Yellow' }
-        Write-Host "UndervoltFinder-Resume Task    : REGISTERED ($($rt.Mode) | State=$($rt.State))" -ForegroundColor $rtColor
+        Write-Host "Undervolty-Resume Task         : REGISTERED ($($rt.Mode) | State=$($rt.State))" -ForegroundColor $rtColor
     }
     else {
-        Write-Host "UndervoltFinder-Resume Task    : NOT REGISTERED (run Setup-Environment.ps1 to arm SYSTEM AtStartup)" -ForegroundColor Yellow
+        Write-Host "Undervolty-Resume Task         : NOT REGISTERED (run Setup-Environment.ps1 to arm SYSTEM AtStartup)" -ForegroundColor Yellow
     }
     exit 0
 }

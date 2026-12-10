@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ undervolt-finder
+# ⚡ Undervolty
 
 ### Stop guessing all-core `-20`. Automated Per-Core Curve Optimizer & PBO2 Discovery for AMD AM5.
 
@@ -17,7 +17,7 @@
 
 <p>
   <a href="#-verified-real-hardware-results-4233-hour-soak">Real Hardware Proof</a> •
-  <a href="#-why-undervolt-finder">Why Not All-Core -20?</a> •
+  <a href="#-why-undervolty">Why Not All-Core -20?</a> •
   <a href="#-catching-silent-clock-stretching--x3d-protection">Clock-Stretch &amp; X3D</a> •
   <a href="#-speed-profiles">Speed Profiles</a> •
   <a href="#-quick-start">Quick Start</a> •
@@ -27,7 +27,7 @@
 
 <br/>
 
-<img src="docs/assets/web-control-center-hero.png" alt="undervolt-finder v2 Live Web Control Center running on a 16-core Dual-CCD Ryzen 9 9950X3D" width="100%" />
+<img src="docs/assets/web-control-center-hero.png" alt="Undervolty Live Web Control Center running on a 16-core Dual-CCD Ryzen 9 9950X3D" width="100%" />
 
 <sub><em>Live Web Control Center (<code>http://127.0.0.1:8484</code>) — Dual-CCD <code>V-Cache</code> vs <code>Freq</code> tracking, live Tctl &amp; effective/reported clock sparklines, per-core BIOS table, 100/100 Pre-Flight Doctor, and zero-AutoLogon <code>SYSTEM</code> recovery.</em></sub>
 
@@ -37,7 +37,7 @@
 
 ## 🔥 Verified Real Hardware Results (42.33-Hour Soak)
 
-Every AM5 chip has silicon variance across its cores. Instead of crashing on your weakest core or leaving performance on the table, `undervolt-finder` discovers each physical core's exact frontier, verifies **real** performance gain without clock stretching, and recovers from hard reboots automatically behind your Windows lock screen.
+Every AM5 chip has silicon variance across its cores. Instead of crashing on your weakest core or leaving performance on the table, **Undervolty** discovers each physical core's exact frontier, verifies **real** performance gain without clock stretching, and recovers from hard reboots automatically behind your Windows lock screen.
 
 Here are the **unmodified results from a full 42.33-hour real hardware soak** (`AMD Ryzen 5 8400F` on an `ASUS ROG STRIX X870E-E GAMING WIFI`, `FullWeek` profile — **3 hard reboots & 7 math rounding errors caught and recovered completely unattended**):
 
@@ -58,9 +58,9 @@ Here are the **unmodified results from a full 42.33-hour real hardware soak** (`
 
 ---
 
-## 🎯 Why `undervolt-finder`?
+## 🎯 Why Undervolty?
 
-| Capability | All-Core BIOS Guesswork (`-20`) | Ryzen Master Auto-CO | Manual CoreCycler + Spreadsheets | **`undervolt-finder` v2** |
+| Capability | All-Core BIOS Guesswork (`-20`) | Ryzen Master Auto-CO | Manual CoreCycler + Spreadsheets | **⚡ Undervolty** |
 |---|:---:|:---:|:---:|:---:|
 | **True Per-Core Silicon Binning** | ❌ Limited by weakest core | ⚠️ Often overly optimistic | ✅ Manual | ✅ **Fully automated binary + 1-unit refinement** |
 | **Silent Clock-Stretching Detection** | ❌ Blind to FPS loss | ❌ None | ❌ None | ✅ **Live MSR `APERF/MPERF` + throughput knee map** |
@@ -77,7 +77,7 @@ Here are the **unmodified results from a full 42.33-hour real hardware soak** (`
 
 On Zen 4 and Zen 5, pushing Curve Optimizer too negative doesn't always cause a blue screen — it frequently triggers **clock stretching**, where Windows still *reports* `5425 MHz` while effective execution clocks quietly plunge and your gaming 1% lows drop.
 
-In **Phase 3**, `undervolt-finder` sweeps every single core from `0` to its crash frontier while reading real deterministic ops/sec alongside hardware **MSR `APERF/MPERF` effective-to-reported clock ratios**, automatically capping each core right at its **true peak-performance knee** before efficiency drops off:
+In **Phase 3**, **Undervolty** sweeps every single core from `0` to its crash frontier while reading real deterministic ops/sec alongside hardware **MSR `APERF/MPERF` effective-to-reported clock ratios**, automatically capping each core right at its **true peak-performance knee** before efficiency drops off:
 
 <div align="center">
   <img src="docs/assets/clock-stretch-and-bios-guide.png" alt="Ryzen 7 9800X3D offline dashboard demonstrating clock-stretching knee detection and Gigabyte BIOS entry guide" width="100%" />
@@ -102,7 +102,7 @@ Choose how fast or how deep you want to go *(estimates for **6C–8C** CPUs; per
 | **`Overnight`** | **~8–10 hrs** | ~14–18 hrs | `+1` CO | Off *(optional)* | Enthusiast tune while you sleep |
 | **`FullWeek`** | **~5–6 days** | ~6–8 days | `+1` CO | On *(if installed)* | Maximum-performance multi-day thermal & idle soak |
 
-> **Why v2 is dramatically faster:** Built-in deterministic multi-core & per-core microbenchmarks (`SmuCtl bench --all-cores`) eliminate mandatory Cinebench overhead, **Killer-First Stage Ordering** re-tests whichever workload caused a core's failure *first* after backing off, and **Fast-Fail Screening Slices** catch weak candidates in 45 seconds before committing to 30–45 minute stages.
+> **Why Undervolty is dramatically faster:** Built-in deterministic multi-core & per-core microbenchmarks (`SmuCtl bench --all-cores`) eliminate mandatory Cinebench overhead, **Killer-First Stage Ordering** re-tests whichever workload caused a core's failure *first* after backing off, and **Fast-Fail Screening Slices** catch weak candidates in 45 seconds before committing to 30–45 minute stages.
 >
 > *(Pass `-IncludeCinebench` to include Cinebench 2024 on any profile, or `-StartFromCurrentCo` to refine an existing BIOS/SMU tune instead of starting at `CO = 0`. Legacy `Quick` profile is also retained.)*
 
@@ -111,8 +111,8 @@ Choose how fast or how deep you want to go *(estimates for **6C–8C** CPUs; per
 ## 🚀 Quick Start
 
 <div align="center">
-  <img src="docs/assets/cli-launcher-and-doctor.png" alt="Run-UndervoltFinder.bat interactive launcher and AM5 Pre-Flight System Doctor CLI" width="100%" />
-  <sub><em>Interactive <code>Run-UndervoltFinder.bat</code> launcher (left) &amp; 11-point <code>AM5 Pre-Flight System Doctor</code> (right) — checks PawnIO, conflicting OC apps, S3 Sleep, DDR5 IMC, BitLocker PINs, SYSTEM boot recovery, X3D caps, and BIOS CO state.</em></sub>
+  <img src="docs/assets/cli-launcher-and-doctor.png" alt="Run-Undervolty.bat interactive launcher and AM5 Pre-Flight System Doctor CLI" width="100%" />
+  <sub><em>Interactive <code>Run-Undervolty.bat</code> launcher (left) &amp; 11-point <code>AM5 Pre-Flight System Doctor</code> (right) — checks PawnIO, conflicting OC apps, S3 Sleep, DDR5 IMC, BitLocker PINs, SYSTEM boot recovery, X3D caps, and BIOS CO state.</em></sub>
 </div>
 
 ### Requirements
@@ -120,7 +120,7 @@ Choose how fast or how deep you want to go *(estimates for **6C–8C** CPUs; per
 - **Motherboard:** Any AM5 chipset (X870E, X870, X670E, X670, B850, B840, B650E, B650, A620)
 - **OS & Runtime:** Windows 10/11 64-bit, **PowerShell 7 (`pwsh`)**, and Administrator privileges for live SMU access
   - Signed **PawnIO** driver installs automatically during Setup
-  - Prebuilt `bin\SmuCtl\SmuCtl.exe` runs out of the box — **`.NET 10 SDK` is only needed if rebuilding from source** (`-ForceRebuild`)
+  - **`.NET 10 SDK` + `git`** are used automatically by Setup to build `bin\SmuCtl\SmuCtl.exe` from a source clone (`winget install --id Microsoft.DotNet.SDK.10 -e`), or skipped automatically when a prebuilt `bin\SmuCtl\SmuCtl.exe` is already present
   - Missing 7-Zip is handled automatically via standalone `7zr.exe`
 
 ### 1. BIOS Pre-Flight *(5 Minutes)*
@@ -131,11 +131,11 @@ Follow [`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md) fo
 - Keep **Global C-state Control = `Enabled`** so idle-transient crashes are caught during testing.
 
 ### 2. One-Time Setup & Pre-Flight Doctor
-Clone the repo, double-click **`Run-UndervoltFinder.bat`** → Option **`1`**, or run:
+Clone the repo, double-click **`Run-Undervolty.bat`** → Option **`1`**, or run:
 ```powershell
 pwsh -File .\scripts\Setup-Environment.ps1 -AutoElevate
 ```
-Setup automatically installs **PawnIO**, validates prebuilt `bin\SmuCtl\SmuCtl.exe`, downloads/stages `y-cruncher` and `Prime95`, creates a Windows System Restore Point, configures BSOD auto-reboot + AC Sleep protection, registers the zero-AutoLogon **`NT AUTHORITY\SYSTEM` `AtStartup` `-ResumeOnly`** recovery task, runs `SmuCtl.exe selftest --safe-write`, and executes the **AM5 Pre-Flight System Doctor**.
+Setup automatically installs **PawnIO**, builds (or reuses prebuilt) `bin\SmuCtl\SmuCtl.exe`, downloads/stages `y-cruncher` and `Prime95`, creates a Windows System Restore Point, configures BSOD auto-reboot + AC Sleep protection, registers the zero-AutoLogon **`NT AUTHORITY\SYSTEM` `AtStartup` `-ResumeOnly`** recovery task (`Undervolty-Resume`), runs `SmuCtl.exe selftest --safe-write`, and executes the **AM5 Pre-Flight System Doctor**.
 
 Run the System Doctor standalone anytime:
 ```powershell
@@ -145,7 +145,7 @@ pwsh -File .\scripts\Test-SystemDoctor.ps1 -Json
 
 ### 3. Launch via the Live Web Control Center or CLI
 **Option A — Live Web Control Center *(Recommended)*:**  
-Double-click **`Run-UndervoltFinder.bat`** → Option **`2`**, or run:
+Double-click **`Run-Undervolty.bat`** → Option **`2`**, or run:
 ```powershell
 pwsh -File .\scripts\Start-WebDashboard.ps1
 ```
@@ -169,15 +169,15 @@ pwsh -File .\scripts\Show-Status.ps1 -OpenDashboard
 ### 4. Apply Your Verified Tune & Clean Up
 When finished, open **`reports\FINAL_REPORT.md`** or **`reports\dashboard.html`**:
 - **Standard AM5 Boards (ASUS / MSI / Gigabyte / ASRock):** Enter each core's verified Sign & Magnitude permanently in BIOS using your board's exact path printed in `FINAL_REPORT.md`.
-- **A620 / Locked OEM Boards (No BIOS CO Menu):** Install the silent boot-time applier with 3-minute anti-bootloop protection (`Run-UndervoltFinder.bat` → Option **`8`**):
+- **A620 / Locked OEM Boards (No BIOS CO Menu):** Install the silent boot-time applier with 3-minute anti-bootloop protection (`Run-Undervolty.bat` → Option **`8`**):
   ```powershell
   pwsh -File .\scripts\Install-BootOverclock.ps1 -Install
   ```
-- **One-Command Cleanup:** Remove the discovery resume task, unpause Windows Update, and restore power settings (`Run-UndervoltFinder.bat` → Option **`9`**):
+- **One-Command Cleanup:** Remove the discovery resume task, unpause Windows Update, and restore power settings (`Run-Undervolty.bat` → Option **`9`**):
   ```powershell
   pwsh -File .\scripts\Restore-SystemSettings.ps1
   ```
-  *(Pass `-KeepSmuProfile` if you installed `UndervoltFinder-ApplyBootProfile` for an A620/OEM board and want to keep it active.)*
+  *(Pass `-KeepSmuProfile` if you installed `Undervolty-ApplyBootProfile` for an A620/OEM board and want to keep it active.)*
 
 ---
 
@@ -201,8 +201,8 @@ All thresholds, PBO sweeps, and stress durations are configurable in [`config/co
 ## 🛡️ Safety Architecture
 
 - **Volatile SMU-Only Discovery:** Curve Optimizer offsets are written strictly to volatile SMU registers while BIOS stays at `CO = 0`. Any hard crash reboots cleanly back to stock voltage.
-- **Zero-AutoLogon `SYSTEM` Boot Recovery (`-ResumeOnly` Safe):** `UndervoltFinder-Resume` triggers at boot (`AtStartup`, 20s delay) as `NT AUTHORITY\SYSTEM` with **`-ResumeOnly`**. Your PC stays locked behind your normal Windows Hello PIN / Microsoft Account with **zero plaintext passwords and zero AutoLogon login error popups**. If no run is actively `RUNNING` (after Setup, `PAUSED`, or `COMPLETED`), `-ResumeOnly` exits `0` immediately without ever starting an unrequested run. *(Note: If your OS drive uses BitLocker with a **pre-boot PIN**, suspend BitLocker during unattended tuning so crash reboots can reach Windows without manual PIN entry. Legacy `Configure-AutoLogon.ps1` remains available only if you explicitly want an interactive console on boot.)*
-- **Graceful Cross-Elevation Pause/Stop:** Clicking **Stop Active Run** in the Web Control Center (`POST /api/stop`) writes `state\stop.requested`, which the elevated/`SYSTEM` orchestrator and watchdog poll continuously — killing child stress processes, resetting SMU CO to `0`, saving `status = PAUSED`, disabling `UndervoltFinder-Resume`, and exiting cleanly.
+- **Zero-AutoLogon `SYSTEM` Boot Recovery (`-ResumeOnly` Safe):** `Undervolty-Resume` triggers at boot (`AtStartup`, 20s delay) as `NT AUTHORITY\SYSTEM` with **`-ResumeOnly`**. Your PC stays locked behind your normal Windows Hello PIN / Microsoft Account with **zero plaintext passwords and zero AutoLogon login error popups**. If no run is actively `RUNNING` (after Setup, `PAUSED`, or `COMPLETED`), `-ResumeOnly` exits `0` immediately without ever starting an unrequested run. *(Note: If your OS drive uses BitLocker with a **pre-boot PIN**, suspend BitLocker during unattended tuning so crash reboots can reach Windows without manual PIN entry. Legacy `Configure-AutoLogon.ps1` remains available only if you explicitly want an interactive console on boot.)*
+- **Graceful Cross-Elevation Pause/Stop:** Clicking **Stop Active Run** in the Web Control Center (`POST /api/stop`) writes `state\stop.requested`, which the elevated/`SYSTEM` orchestrator and watchdog poll continuously — killing child stress processes, resetting SMU CO to `0`, saving `status = PAUSED`, disabling `Undervolty-Resume`, and exiting cleanly.
 - **Loopback-Hardened Web UI:** `Start-WebDashboard.ps1` binds strictly to `127.0.0.1` and enforces anti-DNS-rebinding `Host` validation (`403`), cross-origin CSRF protection (`403`), `X-Frame-Options: DENY`, and strict `Content-Security-Policy` headers.
 - **Anti-Bootloop & Ceiling Guards:** `state\state.json` flushes atomically (`Flush($true)` + retry-hardened atomic replace) before every stress step. Repeated failures clamp safely upward toward `0`, and any instability at `coMax` (`+5`) aborts cleanly (`ABORTED_BASELINE_UNSTABLE`) instead of looping forever.
 - **X3D & Dual-CCD Thermal Watchdog:** Enforces `87°C` (7000X3D), `90°C` (9000X3D), or `92°C` (non-X3D) across `max(Tctl, CCD0, CCD1)` every 5 seconds alongside zero-tolerance WHEA Event ID `18/19/20/46/47` monitoring. Generated `Apply-FinalOverclock.ps1` scripts also enforce `--tctl` matching your verified thermal cap.
@@ -214,8 +214,8 @@ All thresholds, PBO sweeps, and stress durations are configurable in [`config/co
 ## 📁 Repository Layout
 
 ```text
-undervolt-finder/
-├── Run-UndervoltFinder.bat           # Interactive menu launcher (Setup, Web UI, Profiles, Doctor, Boot Profile)
+Undervolty/
+├── Run-Undervolty.bat                # Interactive menu launcher (Setup, Web UI, Profiles, Doctor, Boot Profile)
 ├── config/config.json                # Safety guardrails, PBO candidates, Express/Standard/Overnight/FullWeek profiles
 ├── docs/
 │   ├── BIOS_PREFLIGHT_CHECKLIST.md   # Universal AM5 BIOS checklist (ASUS, MSI, Gigabyte, ASRock, X3D & DDR5 tips)

@@ -1,6 +1,6 @@
-# Universal AMD AM5 BIOS Pre-Flight Checklist
+# Undervolty — Universal AMD AM5 BIOS Pre-Flight Checklist
 
-Complete this **5-minute one-time BIOS check** before running `undervolt-finder` on any AMD AM5 motherboard (**ASUS, MSI, Gigabyte, ASRock, or A620/OEM**).
+Complete this **5-minute one-time BIOS check** before running **Undervolty** on any AMD AM5 motherboard (**ASUS, MSI, Gigabyte, ASRock, or A620/OEM**).
 
 > [!IMPORTANT]
 > **Why BIOS prep matters on AM5 (Ryzen 7000 / 7000X3D / 8000G/F / 9000 / 9000X3D):**
@@ -12,7 +12,7 @@ Complete this **5-minute one-time BIOS check** before running `undervolt-finder`
 
 ## 1. CPU Family Guidelines (Zen 4, Zen 5, & X3D Thermal Caps)
 
-`undervolt-finder` automatically inspects your CPU via `SmuCtl info` and enforces silicon-safe thermal ceilings across `max(Tctl, CCD0, CCD1)`:
+**Undervolty** automatically inspects your CPU via `SmuCtl info` and enforces silicon-safe thermal ceilings across `max(Tctl, CCD0, CCD1)`:
 
 | AM5 CPU Family | Architecture | TjMax | Auto Watchdog Cap | Boost Clock Override Recommendation |
 |---|---|---:|---:|---|
@@ -24,7 +24,7 @@ Complete this **5-minute one-time BIOS check** before running `undervolt-finder`
 
 > [!TIP]
 > **Dual-CCD Chips (7900X / 7950X / 7900X3D / 7950X3D / 9900X / 9950X / 9900X3D / 9950X3D):**
-> `undervolt-finder` automatically maps every logical core's true hardware x2APIC ID (via `CPUID` leaf `0x0B`/`0x1F`) and monitors **both `CCD0` and `CCD1` temperatures**, so WHEA errors on CCD1 (where APIC IDs jump to `16+`) always attribute to the exact physical core.
+> **Undervolty** automatically maps every logical core's true hardware x2APIC ID (via `CPUID` leaf `0x0B`/`0x1F`) and monitors **both `CCD0` and `CCD1` temperatures**, so WHEA errors on CCD1 (where APIC IDs jump to `16+`) always attribute to the exact physical core.
 
 ---
 
@@ -59,7 +59,7 @@ Configure the following settings in your vendor's PBO menu before starting:
 | **Global C-state Control** *(under `AMD CBS → CPU Common Options`)* | **`Enabled`** | **Required** so Phase 4–6 idle-transient tests catch low-voltage C6 sleep/wake crashes |
 | **Power Supply Idle Control** | `Auto` *(or `Typical Current Idle` only if PSU trips at low load)* | Ensures realistic idle load behavior |
 
-*(SMT Enabled vs. Disabled: Leave SMT at whichever setting you intend to use daily. `undervolt-finder` detects 1T vs. 2T per core dynamically via `GetLogicalProcessorInformationEx`.)*
+*(SMT Enabled vs. Disabled: Leave SMT at whichever setting you intend to use daily. **Undervolty** detects 1T vs. 2T per core dynamically via `GetLogicalProcessorInformationEx`.)*
 
 ---
 
@@ -83,7 +83,7 @@ Phase 0 runs an automatic stock (`CO = 0`) **RAM / IMC stability gate** (`y-crun
 > Keep Windows **AC System Sleep set to `Never` (`powercfg /change standby-timeout-ac 0`)** and use **Monitor Turn-Off** instead. Both `Start-OverclockFinder.ps1` and `Restore-SystemSettings.ps1` preserve `AC Sleep = Never` by default.
 
 - **No AutoLogon Needed in v2 (`-ResumeOnly` Safe):** Crash-reboot recovery runs under `NT AUTHORITY\SYSTEM` at startup (`AtStartup`, 20-second delay) with **`-ResumeOnly`**. Your PC stays securely locked behind your Windows Hello PIN / Microsoft Account — you do **not** need to configure Windows AutoLogon or remove your login password, and rebooting when no run is actively `RUNNING` exits cleanly with zero side effects.
-- **No `.NET 10 SDK` Needed for End Users:** Prebuilt `bin\SmuCtl\SmuCtl.exe` is ready out of the box; Setup reuses it automatically unless you explicitly rebuild from source (`-ForceRebuild`).
+- **`.NET 10 SDK` Requirement:** When cloning from GitHub source, Setup uses `.NET 10 SDK` (`winget install --id Microsoft.DotNet.SDK.10 -e`) + `git` to build `bin\SmuCtl\SmuCtl.exe` automatically; if a prebuilt `bin\SmuCtl\SmuCtl.exe` is already present, Setup reuses it without requiring an SDK.
 - **BitLocker Pre-Boot PIN Check:** If your OS drive uses BitLocker with a **TPM + Pre-Boot PIN** prompt before Windows loads, pause BitLocker protection temporarily (`Suspend-BitLocker -MountPoint "C:" -RebootCount 0` in elevated PowerShell) for unattended runs (`Overnight` / `FullWeek`), otherwise a crash reboot will wait at the pre-boot PIN screen. Standard TPM-only BitLocker (no pre-boot PIN) resumes unattended automatically.
 - **Close Conflicting OC Software:** Before starting, exit **AMD Ryzen Master**, **ASUS AI Suite 3 / Armoury Crate tuning**, **MSI Center**, **Gigabyte Control Center**, **CoreCycler**, and **Hydra** so nothing overwrites SMU registers mid-test. (`Test-SystemDoctor.ps1` checks for these automatically!)
 - **Fan Curve Sanity Check:** Verify your CPU cooler fan curve ramps smoothly to 90–100% by `80–85°C` so discovery measures silicon headroom rather than an overly quiet fan curve.
@@ -93,7 +93,7 @@ Phase 0 runs an automatic stock (`CO = 0`) **RAM / IMC stability gate** (`y-crun
 ## 6. Save, Reboot & Verify in Windows
 
 1. Press **`F10`** to Save & Exit BIOS.
-2. Double-click **`Run-UndervoltFinder.bat`** → Option **`1`** (One-Time Setup + AM5 Pre-Flight System Doctor), or run Option **`D`** to inspect readiness anytime.
+2. Double-click **`Run-Undervolty.bat`** → Option **`1`** (One-Time Setup + AM5 Pre-Flight System Doctor), or run Option **`D`** to inspect readiness anytime.
 3. Confirm the Doctor reports **PASS** for PawnIO, `SmuCtl`, tools, conflicting apps, AC Sleep, and BIOS CO (`0` for fresh runs).
 4. Launch the **Live Web Control Center** (Option **`2`** → `http://127.0.0.1:8484` — includes one-click **Stop** to gracefully pause elevated/`SYSTEM` runs anytime) or start **`Express`** (Option **`3`**, ~25–35 min on 6C–8C; scales ~50–70 min on 12C–16C), **`Standard`** (Option **`4`**, ~1.8–2.5 hrs on 6C–8C, recommended), **`Overnight`** (Option **`5`**), or **`FullWeek`** (Option **`6`**).
 5. After completion:

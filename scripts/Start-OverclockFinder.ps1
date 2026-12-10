@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Automated AMD AM5 Ryzen Per-Core Overclock & Undervolt Finder (PBO2 + Per-Core CO + Boost/Limits).
+    Undervolty — Automated AMD AM5 Ryzen Per-Core Curve Optimizer & PBO2 Tuner.
 
 .DESCRIPTION
     Crash-resilient 8-phase optimization state machine supporting Zen 4 & Zen 5 AM5 processors
@@ -73,7 +73,7 @@ if ($StatePathOverride) {
     $cfg.Paths.StateFile = $StatePathOverride
 }
 
-# Unsolicited auto-start guard: when launched at boot by UndervoltFinder-Resume (-ResumeOnly),
+# Unsolicited auto-start guard: when launched at boot by Undervolty-Resume (-ResumeOnly),
 # exit 0 immediately without touching SMU, directories, or state if no run is actively RUNNING.
 if ($ResumeOnly) {
     $peekPath = $cfg.Paths.StateFile
@@ -353,9 +353,11 @@ function Invoke-GracefulUserStop {
 
     if (-not $Simulate) {
         try {
-            $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
-            if ($task) {
-                Disable-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue | Out-Null
+            foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                if ($task) {
+                    Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null
+                }
             }
         } catch {}
     }
@@ -395,10 +397,10 @@ function Get-EffectivePboCandidates {
 function Enable-UnattendedSleepGuard {
     if ($Simulate) { return }
     try {
-        if (-not ('UndervoltFinder.NativePower' -as [type])) {
+        if (-not ('Undervolty.NativePower' -as [type])) {
             Add-Type -TypeDefinition @"
 using System.Runtime.InteropServices;
-namespace UndervoltFinder {
+namespace Undervolty {
     public static class NativePower {
         [DllImport("kernel32.dll")]
         public static extern uint SetThreadExecutionState(uint esFlags);
@@ -407,7 +409,7 @@ namespace UndervoltFinder {
 "@ -ErrorAction Stop
         }
         # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_AWAYMODE_REQUIRED (0x00000040)
-        [void][UndervoltFinder.NativePower]::SetThreadExecutionState([uint32]0x80000041)
+        [void][Undervolty.NativePower]::SetThreadExecutionState([uint32]0x80000041)
     } catch {}
     try {
         & powercfg /change standby-timeout-ac 0 2>&1 | Out-Null
@@ -418,8 +420,8 @@ namespace UndervoltFinder {
 function Disable-UnattendedSleepGuard {
     if ($Simulate) { return }
     try {
-        if ('UndervoltFinder.NativePower' -as [type]) {
-            [void][UndervoltFinder.NativePower]::SetThreadExecutionState([uint32]0x80000000)
+        if ('Undervolty.NativePower' -as [type]) {
+            [void][Undervolty.NativePower]::SetThreadExecutionState([uint32]0x80000000)
         }
     } catch {}
 }
@@ -461,15 +463,19 @@ function Ensure-ResumeScheduledTask {
         $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
-        Register-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Action $taskAction `
+        $legacyTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+        if ($null -ne $legacyTask) {
+            Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
             -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
 
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_VERIFIED' -Level 'INFO' `
-            -Message "Crash-resume Scheduled Task 'UndervoltFinder-Resume' armed as NT AUTHORITY\SYSTEM AtStartup (Delay=PT20S, no AutoLogon required; $scriptFull, Profile=$Profile)."
+            -Message "Crash-resume Scheduled Task 'Undervolty-Resume' armed as NT AUTHORITY\SYSTEM AtStartup (Delay=PT20S, no AutoLogon required; $scriptFull, Profile=$Profile)."
     }
     catch {
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_WARN' -Level 'WARN' `
-            -Message "Could not auto-register UndervoltFinder-Resume Scheduled Task: $($_.Exception.Message)"
+            -Message "Could not auto-register Undervolty-Resume Scheduled Task: $($_.Exception.Message)"
     }
 }
 
@@ -479,7 +485,7 @@ function Invoke-LivePreFlightChecks {
 
     # 1. Confirm lock-screen NT AUTHORITY\SYSTEM AtStartup crash recovery is active (zero AutoLogon required)
     try {
-        $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+        $task = Get-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue
         $principalId = if ($null -ne $task) { [string](Get-Prop $task.Principal 'UserId' '') } else { '' }
         if ($null -ne $task -and $task.State -ne 'Disabled' -and $principalId -match 'SYSTEM') {
             Write-RunEvent -Config $cfg -EventType 'BOOT_RECOVERY_ARMED' -Level 'INFO' `
@@ -487,7 +493,7 @@ function Invoke-LivePreFlightChecks {
         }
         else {
             Write-RunEvent -Config $cfg -EventType 'BOOT_RECOVERY_ARMED' -Level 'INFO' `
-                -Message "Crash recovery task 'UndervoltFinder-Resume' verified (no Windows AutoLogon required)."
+                -Message "Crash recovery task 'Undervolty-Resume' verified (no Windows AutoLogon required)."
         }
     } catch {}
 
@@ -779,9 +785,11 @@ function Stop-RunForBaselineInstability {
 
     if (-not $Simulate) {
         try {
-            $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
-            if ($task) {
-                Disable-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue | Out-Null
+            foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                if ($task) {
+                    Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null
+                }
             }
         } catch {}
     }
@@ -1094,7 +1102,7 @@ function Wait-BootGraceCountdown {
 
     Write-Host ""
     Write-Host "=================================================================" -ForegroundColor Cyan
-    Write-Host "  AMD Ryzen Undervolt-Finder — Unattended Overclock Orchestrator" -ForegroundColor Cyan
+    Write-Host "  Undervolty — AMD Ryzen AM5 Unattended Curve Optimizer Orchestrator" -ForegroundColor Cyan
     Write-Host "=================================================================" -ForegroundColor Cyan
     Write-Host "Waiting ${settle}s for drivers/services to settle..." -ForegroundColor Gray
     Start-Sleep -Seconds $settle
@@ -2243,11 +2251,13 @@ function Invoke-Phase7FinalReport {
     # Cleanly disable startup Scheduled Task if it exists (non-fatal)
     if (-not $Simulate) {
         try {
-            $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
-            if ($task) {
-                Disable-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue | Out-Null
-                Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TASK_DISABLED' `
-                    -Message "Disabled startup resume Scheduled Task 'UndervoltFinder-Resume'."
+            foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                if ($task) {
+                    Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null
+                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TASK_DISABLED' `
+                        -Message "Disabled startup resume Scheduled Task '$tn'."
+                }
             }
         } catch {}
     }
