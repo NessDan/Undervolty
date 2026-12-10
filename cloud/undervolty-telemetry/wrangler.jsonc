@@ -1,0 +1,14 @@
+{
+  // Cloudflare Workers + D1 configuration for Undervolty Anonymous Telemetry API
+  "name": "undervolty-api",
+  "main": "src/index.mjs",
+  "compatibility_date": "2025-12-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "undervolty-telemetry",
+      "database_id": "c6a08b46-78b0-41af-b801-64fcf05a8811"
+    }
+  ]
+}

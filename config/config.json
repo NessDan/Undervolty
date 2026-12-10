@@ -39,6 +39,12 @@
     "fallbackYCruncherDir": "",
     "fallbackPrime95Dir": ""
   },
+  "telemetry": {
+    "enabledByDefault": false,
+    "endpointUrl": "https://undervolty-api.undervolty.workers.dev/api/v1/telemetry",
+    "statsUrl": "https://undervolty-api.undervolty.workers.dev/api/v1/stats",
+    "timeoutSec": 10
+  },
   "profiles": {
     "Express": {
       "description": "Fast ~25-35 min AM5 per-core discovery & validation on 6C-8C (+2 CO safety margin)",

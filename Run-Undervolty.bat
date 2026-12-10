@@ -25,8 +25,9 @@ echo   2^) Standard   ^(~2.5 hrs^)   Recommended daily-driver stability ^(+2 buf
 echo   3^) Overnight  ^(~8-10 hrs^)  Deep multi-workload validation ^(+1 buf^)
 echo   4^) FullWeek   ^(~5-6 days^)  Maximum 42h soak + Cinebench ^(+1 buf^)
 echo.
-echo   --- Monitor, Apply ^& Maintain ---
+echo   --- Monitor, Rank ^& Maintain ---
 echo   W^) Open Live Web Dashboard in Browser  ^(Graphs, BIOS table ^& LAN link^)
+echo   S^) Silicon Lottery Rank ^& Analytics    ^(Opt-in CPU percentile ^& JSON preview^)
 echo   B^) Boot Auto-Apply for Locked Boards   ^(A620 / OEM boards without BIOS CO^)
 echo   D^) Run AM5 System Health Check         ^(Hardware ^& BIOS pre-flight doctor^)
 echo   R^) Reset ^& Restore Windows Settings    ^(Remove boot tasks ^& reset CO=0^)
@@ -41,6 +42,7 @@ if /i "%choice%"=="2" (set "selProf=Standard" & goto LAUNCH_PROFILE)
 if /i "%choice%"=="3" (set "selProf=Overnight" & goto LAUNCH_PROFILE)
 if /i "%choice%"=="4" (set "selProf=FullWeek" & goto LAUNCH_PROFILE)
 if /i "%choice%"=="W" goto OPEN_WEB
+if /i "%choice%"=="S" goto SILICON_LOTTERY_MENU
 if /i "%choice%"=="B" goto BOOT_OC_MENU
 if /i "%choice%"=="D" goto DOCTOR_MENU
 if /i "%choice%"=="R" (
@@ -52,23 +54,45 @@ goto MENU
 
 :LAUNCH_PROFILE
 set "extraFlags="
+set "skipRefinePrompt=0"
 pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Show-MenuBanner.ps1" -CheckResumableProfile "%selProf%"
 if not errorlevel 1 (
     echo.
     set "resChoice="
     set /p "resChoice=Found an unfinished %selProf% run. [R]esume where it left off, or start [F]resh? (R/f): "
     if /i "%resChoice%"=="F" set "extraFlags=-Fresh"
+) else (
+    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Show-MenuBanner.ps1" -CheckUpgradableToProfile "%selProf%"
+    if not errorlevel 1 (
+        echo.
+        set "upgChoice="
+        set /p "upgChoice=[D]eepen your existing tune into %selProf% ^(skips Phases 0-3!^), or start [F]resh from 0? (D/f): "
+        if /i "%upgChoice%"=="F" (
+            set "extraFlags=-Fresh"
+        ) else (
+            set "extraFlags=-UpgradeFromPrevious"
+            set "skipRefinePrompt=1"
+        )
+    )
 )
-echo.
-set "refine="
-set /p "refine=Refine on top of existing BIOS CO instead of starting at CO=0? (y/N): "
-if /i "%refine%"=="Y" set "extraFlags=%extraFlags% -StartFromCurrentCo"
+if "%skipRefinePrompt%"=="0" (
+    echo.
+    set "refine="
+    set /p "refine=Refine on top of existing BIOS CO instead of starting at CO=0? (y/N): "
+    if /i "%refine%"=="Y" set "extraFlags=%extraFlags% -StartFromCurrentCo"
+)
+
+pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Submit-Telemetry.ps1" -PromptOnce
 
 echo.
 echo Launching elevated %selProf% run ^(auto-setup runs first if needed^)...
 echo A scannable phone QR code ^& LAN link will appear inside the run window.
 pwsh -NoProfile -Command "Start-Process pwsh -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -NoExit -File \"%~dp0scripts\Start-OverclockFinder.ps1\" -Profile %selProf% -SkipBootGrace %extraFlags%'"
 pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Show-MenuBanner.ps1" -WaitForStart -TimeoutSec 12
+goto MENU
+
+:SILICON_LOTTERY_MENU
+pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Submit-Telemetry.ps1"
 goto MENU
 
 :OPEN_WEB

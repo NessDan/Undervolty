@@ -29,6 +29,7 @@ param(
     [string]$Profile = 'Standard',
     [string]$ConfigPath = '',
     [switch]$Fresh,
+    [switch]$UpgradeFromPrevious,
     [switch]$ResumeOnly,
     [switch]$SkipBootGrace,
     [switch]$IncludeCinebench,
@@ -55,6 +56,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Watchdog.ps1')
 . (Join-Path $PSScriptRoot 'lib\StressRunners.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
+. (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 
 $cfg = if ($ConfigPath) {
     Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
@@ -62,13 +64,15 @@ $cfg = if ($ConfigPath) {
     Get-UndervoltConfig -ProfileName $Profile
 }
 if ($RuntimeRootOverride) {
-    $cfg.Paths.StateDir     = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile    = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.LogsDir      = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog    = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.WorkDir      = Join-Path $RuntimeRootOverride 'work'
-    $cfg.Paths.ReportsDir   = Join-Path $RuntimeRootOverride 'reports'
+    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
+    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
+    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
+    $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
+    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
 }
 if ($StatePathOverride) {
     $cfg.Paths.StateFile = $StatePathOverride
@@ -96,13 +100,15 @@ if ($ResumeOnly) {
                 Get-UndervoltConfig -ProfileName $Profile
             }
             if ($RuntimeRootOverride) {
-                $cfg.Paths.StateDir     = Join-Path $RuntimeRootOverride 'state'
-                $cfg.Paths.StateFile    = Join-Path $RuntimeRootOverride 'state\state.json'
-                $cfg.Paths.LogsDir      = Join-Path $RuntimeRootOverride 'logs'
-                $cfg.Paths.EventsLog    = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-                $cfg.Paths.TelemetryCsv = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-                $cfg.Paths.WorkDir      = Join-Path $RuntimeRootOverride 'work'
-                $cfg.Paths.ReportsDir   = Join-Path $RuntimeRootOverride 'reports'
+                $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
+                $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
+                $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
+                $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
+                $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+                $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+                $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
+                $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
+                $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
             }
             if ($StatePathOverride) {
                 $cfg.Paths.StateFile = $StatePathOverride
@@ -629,6 +635,119 @@ function Clamp-LoadedStateSafetyBounds {
             }
         }
     }
+}
+
+function Convert-StateForProfileUpgrade {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$NewProfile,
+        [Parameter(Mandatory)][string]$StateFilePath
+    )
+    $prevProf = [string](Get-Prop $State 'profileName' 'Express')
+    $prevBuf = [int](Get-Prop $State 'safetyBufferCo' 2)
+
+    # Preserve a snapshot backup of the completed shorter profile before deepening
+    if (Test-Path -Path $StateFilePath) {
+        $backupPath = "$StateFilePath.pre-upgrade.$prevProf.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+        Copy-Item -Path $StateFilePath -Destination $backupPath -Force -ErrorAction SilentlyContinue
+    }
+
+    Clamp-LoadedStateSafetyBounds -State $State
+    $hw = $State['hardware']
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $coMin = [int](Get-Prop $hw 'coMin' ([int]$cfg.Safety.coMin))
+    $coMax = [int](Get-Prop $hw 'coMax' ([int]$cfg.Safety.coMax))
+
+    $prevFinalMap = [ordered]@{}
+    $prevCombinedMap = [ordered]@{}
+    $prevFinalSum = 0.0
+    $prevFinalCount = 0
+
+    for ($i = 0; $i -lt $physCores; $i++) {
+        $cs = $State.cores["$i"]
+        $rough = [int](Get-Prop $cs 'roughLimit' 0)
+        $knee = [int](Get-Prop $cs 'perfKnee' $rough)
+        $prevComb = Get-Prop $cs 'combinedLimit' $null
+        $prevDeep = Get-Prop $cs 'deepIsolatedLimit' $null
+        $prevFin = Get-Prop $cs 'finalRecommendedCo' $null
+
+        if ($null -ne $prevFin) {
+            $prevFinalMap["$i"] = [int]$prevFin
+            $prevFinalSum += [double]$prevFin
+            $prevFinalCount++
+            $cs['previousProfileFinalCo'] = [int]$prevFin
+        }
+        elseif ($null -ne $prevComb) {
+            $prevFinalMap["$i"] = [Math]::Min($coMax, [int]$prevComb + $prevBuf)
+            $prevFinalSum += [double]$prevFinalMap["$i"]
+            $prevFinalCount++
+            $cs['previousProfileFinalCo'] = [int]$prevFinalMap["$i"]
+        }
+
+        if ($null -ne $prevComb) { $prevCombinedMap["$i"] = [int]$prevComb }
+
+        # Seed Phase 4 at the safer (less negative) of roughLimit, perfKnee, and any previously verified combined/deep floor
+        $seed = [Math]::Max($rough, $knee)
+        if ($null -ne $prevComb) { $seed = [Math]::Max($seed, [int]$prevComb) }
+        elseif ($null -ne $prevDeep) { $seed = [Math]::Max($seed, [int]$prevDeep) }
+        $seed = [Math]::Max($coMin, [Math]::Min($coMax, $seed))
+
+        $cs['bsDone'] = $true
+        $cs['perfCurveDone'] = $true
+        $cs['deepCandidate'] = $seed
+        $cs['deepStageIdx'] = 0
+        $cs['completedStageNames'] = @()
+        $cs['fastScreenPassedForCo'] = $null
+        $cs['deepDone'] = $false
+        $cs['deepIsolatedLimit'] = $null
+        $cs['combinedCandidate'] = $null
+        $cs['combinedLimit'] = $null
+        $cs['finalRecommendedCo'] = $null
+        $cs['consecutiveCrashes'] = 0
+    }
+
+    $hist = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @(Get-Prop $State 'upgradeHistory' @())) { $hist.Add($entry) }
+    $hist.Add([ordered]@{
+        fromProfile            = $prevProf
+        toProfile              = $NewProfile
+        upgradedUtc            = [DateTime]::UtcNow.ToString('O')
+        previousSafetyBufferCo = $prevBuf
+        previousAvgFinalCo     = if ($prevFinalCount -gt 0) { [Math]::Round($prevFinalSum / $prevFinalCount, 2) } else { $null }
+        previousCoreFinalCos   = $prevFinalMap
+        previousCombinedLimits = $prevCombinedMap
+    })
+    $State['upgradeHistory'] = $hist.ToArray()
+    $State['upgradedFromProfile'] = $prevProf
+
+    $State['profileName'] = $NewProfile
+    $State['safetyBufferCo'] = Get-EffectiveSafetyBufferCo
+    $State['includeCinebench'] = ($IncludeCinebench -or [bool](Get-Prop $cfg.Profile 'includeCinebench' $false))
+    $State['status'] = 'RUNNING'
+    $State['completedUtc'] = $null
+    $State['abortReason'] = ''
+    $State['activeTest'] = $null
+    $State['finalBench'] = $null
+    $State['siliconLottery'] = $null
+    $State['currentPhase'] = 'Phase4_DeepIsolated'
+    $State['combined'] = [ordered]@{
+        stageIdx      = 0
+        rotateCoreIdx = 0
+        rounds        = 0
+        done          = $false
+    }
+    $State['soak'] = [ordered]@{
+        cleanSecondsElapsed = 0.0
+        cycleIdx            = 0
+        adjustments         = 0
+        done                = $false
+    }
+
+    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+    Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Deepening $prevProf -> $NewProfile (Phases 0-3 preserved)"
+    Save-State -State $State
+    Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'STATE_UPGRADED_PROFILE' -Level 'SUCCESS' `
+        -Message "Progressive deepening $prevProf -> ${NewProfile}: preserved Phase 0-3 baseline, PBO envelope & per-core knees; starting directly at Phase 4 Deep Gauntlet!"
 }
 
 function Ensure-ResumeScheduledTask {
@@ -2462,6 +2581,29 @@ function Invoke-Phase7FinalReport {
     Update-RunProgress -State $State -ActiveStageLabel 'Completed'
     Save-State -State $State
 
+    # Strictly opt-in anonymous community analytics + Silicon Lottery Percentile (non-fatal if offline)
+    if (-not $Simulate) {
+        try {
+            $consent = Get-TelemetryConsent -Config $cfg
+            if ($consent.OptedIn) {
+                $tRes = Send-UndervoltyTelemetry -Config $cfg -State $State
+                if ($tRes.Ok -and $null -ne $tRes.SiliconLottery) {
+                    $sl = $tRes.SiliconLottery
+                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_SUBMITTED' -Level 'SUCCESS' `
+                        -Message "Silicon Lottery Percentile: Top $($sl['topPercent'])% ($($sl['percentile'])th percentile - $($sl['tier'])) vs $($sl['cohortLabel'])."
+                }
+                elseif (-not $tRes.Ok) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
+                        -Message "Optional anonymous telemetry did not complete ($($tRes.Reason)); local reports unaffected."
+                }
+            }
+        }
+        catch {
+            Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
+                -Message "Optional anonymous telemetry unavailable offline ($($_.Exception.Message)); local reports unaffected."
+        }
+    }
+
     $artifacts = Export-FinalArtifacts -Config $cfg -State $State
 
     # Cleanly disable startup Scheduled Task if it exists (non-fatal)
@@ -2517,48 +2659,66 @@ try {
             } catch {}
         }
 
-        $autoArchiveReason = ''
-        if ($savedStatus -like 'ABORTED*') {
-            $autoArchiveReason = "previous aborted state ($savedStatus)"
-        }
-        elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
-            $autoArchiveReason = "previous COMPLETED $savedProf run"
-        }
-        elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
-            $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
-        }
-        elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
-            $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
+        $upgradedInPlace = $false
+        if (-not $ResumeOnly -and -not $Fresh -and $UpgradeFromPrevious) {
+            $upgCheck = Test-CanUpgradeStateToProfile -State $tmpState -TargetProfile $Profile
+            if ($upgCheck.CanUpgrade) {
+                Convert-StateForProfileUpgrade -State $tmpState -NewProfile $Profile -StateFilePath $stateFile
+                $upgradedInPlace = $true
+            }
+            else {
+                Write-RunEvent -Config $cfg -EventType 'STATE_UPGRADE_SKIPPED' -Level 'WARN' `
+                    -Message "Cannot deepen existing state into '$Profile' ($($upgCheck.Reason)); falling back to standard initialization."
+            }
         }
 
-        if (-not [string]::IsNullOrWhiteSpace($autoArchiveReason)) {
-            Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
-            $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
-            Move-Item -Path $stateFile -Destination $archivedPath -Force
-            Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
-                -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
-            $hwInfo = Get-SmuInfoWithRetry
-            $init = New-InitialState -HwInfo $hwInfo
-            Save-State -State $init
-            Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
-                -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
-            $init
+        if ($upgradedInPlace) {
+            $tmpState
         }
         else {
-            # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
-            if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
-            if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
-            if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
-            Clamp-LoadedStateSafetyBounds -State $tmpState
-            if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
-                Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
-                $tmpState['status'] = 'RUNNING'
-                Save-State -State $tmpState
-                Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+            $autoArchiveReason = ''
+            if ($savedStatus -like 'ABORTED*') {
+                $autoArchiveReason = "previous aborted state ($savedStatus)"
             }
-            if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
-            Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
-            $tmpState
+            elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
+                $autoArchiveReason = "previous COMPLETED $savedProf run"
+            }
+            elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
+                $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
+            }
+            elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
+                $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($autoArchiveReason)) {
+                Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+                Move-Item -Path $stateFile -Destination $archivedPath -Force
+                Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
+                    -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
+                $hwInfo = Get-SmuInfoWithRetry
+                $init = New-InitialState -HwInfo $hwInfo
+                Save-State -State $init
+                Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
+                    -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
+                $init
+            }
+            else {
+                # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
+                if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
+                if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
+                if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
+                Clamp-LoadedStateSafetyBounds -State $tmpState
+                if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
+                    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                    $tmpState['status'] = 'RUNNING'
+                    Save-State -State $tmpState
+                    Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+                }
+                if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
+                Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
+                $tmpState
+            }
         }
     } else {
         $hwInfo = Get-SmuInfoWithRetry

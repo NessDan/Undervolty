@@ -356,7 +356,9 @@ function Export-FinalArtifacts {
     [void]$md.AppendLine("- **Generated (UTC):** $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))Z")
     [void]$md.AppendLine("- **Run Status:** ``$(Get-Prop $State 'status' 'RUNNING')`` (Phase: ``$(Get-Prop $State 'currentPhase' '')`` | Progress: **$($progressInfo.PercentComplete)%** | ETA: **$($progressInfo.EtaText)**)")
     $thermalLabel = if ($isX3d) { "``${effMaxTemp}°C`` **(X3D V-Cache Auto Thermal Cap)**" } else { "``${effMaxTemp}°C``" }
-    [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)`` | **Safety Buffer:** ``+$buf`` CO | **Thermal Cap:** $thermalLabel")
+    $upgFrom = [string](Get-Prop $State 'upgradedFromProfile' '')
+    $upgSuffix = if (-not [string]::IsNullOrWhiteSpace($upgFrom)) { " *(Deepened from ``$upgFrom`` — Phases 0-3 preserved)*" } else { '' }
+    [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)``$upgSuffix | **Safety Buffer:** ``+$buf`` CO | **Thermal Cap:** $thermalLabel")
     $archStr = if ($archGen) { "$archGen / $codeName" } else { $codeName }
     [void]$md.AppendLine("- **CPU:** $cpuName (``$archStr``, ${coreCount}C/${logicalThreads}T, ${ccds} CCD$(if ($ccds -gt 1) { 's' }), CPUID ``$cpuid``, SMU ``$smuVersion``)")
     $vendorTag = if (-not [string]::IsNullOrWhiteSpace($mbVendor)) { "$mbVendor — " } else { '' }
@@ -365,6 +367,37 @@ function Export-FinalArtifacts {
     $hardCrashTotal = @($crashHistory | Where-Object { (Get-Prop $_ 'type' '') -eq 'HARD_CRASH' }).Count
     $allEventTotal = $crashHistory.Count
     [void]$md.AppendLine("- **Hard Crashes Recovered:** $hardCrashTotal | **Total Stability Events Caught:** $allEventTotal | **Clean Soak Time:** $soakHrs hours")
+
+    $slInfo = Get-Prop $State 'siliconLottery' $null
+    if ($null -ne $slInfo) {
+        $slTier = [string](Get-Prop $slInfo 'tier' 'Ranked')
+        $slTop = Get-Prop $slInfo 'topPercent' '?'
+        $slPct = Get-Prop $slInfo 'percentile' '?'
+        $slAvg = Get-Prop $slInfo 'yourAvgCo' '?'
+        $slMean = Get-Prop $slInfo 'cohortMeanCo' '?'
+        $slTop10 = Get-Prop $slInfo 'cohortTop10Co' (Get-Prop $slInfo 'cohortP10Co' '?')
+        $slCohort = [string](Get-Prop $slInfo 'cohortLabel' $cpuName)
+        $slLive = Get-Prop $slInfo 'liveSampleCount' 0
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("> [!TIP]")
+        [void]$md.AppendLine("> **Silicon Lottery Community Ranking — $slTier (Top ${slTop}% / ${slPct}th Percentile)**")
+        [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``).")
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
+        $driftNotes = [System.Collections.Generic.List[string]]::new()
+        foreach ($r in $coreRows) {
+            $csDrift = Get-Prop $coresMap "$($r.LogicalCore)" $null
+            $prevCo = Get-Prop $csDrift 'previousProfileFinalCo' $null
+            if ($null -ne $prevCo -and [int]$prevCo -ne [int]$r.FinalCo) {
+                $driftNotes.Add("Core $($r.LogicalCore): $(Format-SignedCo $prevCo) -> $(Format-SignedCo $r.FinalCo)")
+            }
+        }
+        $driftText = if ($driftNotes.Count -gt 0) { $driftNotes -join ', ' } else { 'All cores held identical final CO values!' }
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("> [!NOTE]")
+        [void]$md.AppendLine("> **Progressive Profile Deepening (``$upgFrom`` -> ``$(Get-Prop $State 'profileName' '')``):** Phases 0-3 were preserved from your previous run. Per-core CO drift after deeper stress validation: $driftText")
+    }
 
     $abortReason = [string](Get-Prop $State 'abortReason' '')
     if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
@@ -555,6 +588,9 @@ startValues = $ccValues
     } else {
         "<span class=`"badge`">Thermal Cap: $([int]$effMaxTemp)&deg;C</span>"
     }
+    $upgBadgeHtml = if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
+        "<span class=`"badge ok`">Deepened from $(ConvertTo-HtmlSafe $upgFrom)</span>"
+    } else { '' }
 
     $htmlTemplate = @'
 <!DOCTYPE html>
@@ -607,6 +643,12 @@ startValues = $ccValues
   .bios-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #cbd5e1; }
   .bios-box ol { margin: 8px 0 0; padding-left: 20px; }
   .bios-box li { margin-bottom: 6px; }
+  .sl-card { background: linear-gradient(135deg, rgba(56,189,248,.12), rgba(251,191,36,.12)); border: 1px solid rgba(251,191,36,.42); border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; }
+  .sl-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .sl-tier { font-size: 20px; font-weight: 800; color: #fde68a; }
+  .sl-gauge { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #94a3b8 0%, #38bdf8 45%, #fbbf24 78%, #34d399 100%); margin: 10px 0 8px; }
+  .sl-marker { position: absolute; top: -4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid #0b0f17; box-shadow: 0 0 12px rgba(255,255,255,.8); transform: translateX(-50%); }
+  .sl-meta { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; color: #cbd5e1; }
   code { background: #1e293b; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; }
 </style>
 </head>
@@ -617,6 +659,7 @@ startValues = $ccValues
     <span class="badge __BADGE_CLASS__">__STATUS__</span>
     <span class="badge">Phase: __PHASE__</span>
     <span class="badge">Profile: __PROFILE__</span>
+    __UPG_BADGE__
     __THERMAL_BADGE__
     <span>__CPU_NAME__ &bull; __MB_NAME__ (BIOS __BIOS_VER__) &bull; Updated __UPDATED_UTC__Z</span>
   </div>
@@ -630,6 +673,7 @@ startValues = $ccValues
   </div>
 
   <div id="abortBanner"></div>
+  <div id="siliconLotteryBanner"></div>
   <div class="grid" id="kpis"></div>
 
   <div class="two-col">
@@ -714,6 +758,32 @@ document.getElementById('progStage').textContent = META.progress?.activeStageLab
 if (STATE.abortReason) {
   document.getElementById('abortBanner').innerHTML =
     `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Menu Option 7 (Start Fresh).</span></div>`;
+}
+
+// 0b. Silicon Lottery Community Ranking banner (when user opted in)
+if (STATE.siliconLottery && STATE.siliconLottery.percentile !== undefined) {
+  const sl = STATE.siliconLottery;
+  const pctNum = Math.max(1, Math.min(99, Number(sl.percentile) || 50));
+  const topPct = sl.topPercent ?? Math.max(1, 100 - pctNum);
+  const top10Co = sl.cohortTop10Co ?? sl.cohortP10Co ?? '—';
+  document.getElementById('siliconLotteryBanner').innerHTML = `
+    <div class="sl-card">
+      <div class="sl-top">
+        <div>
+          <div class="kpi-label" style="color:#fde68a;">Silicon Lottery Community Ranking</div>
+          <div class="sl-tier">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
+        </div>
+        <span class="badge ok">Cohort: ${esc(sl.cohortLabel || STATE.hardware?.cpuName || 'AM5')}</span>
+      </div>
+      <div class="sl-gauge"><div class="sl-marker" style="left:${pctNum}%"></div></div>
+      <div class="sl-meta">
+        <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
+        <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
+        <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
+        <span>Live Community Chips: <strong>${esc(sl.liveSampleCount ?? 0)}</strong></span>
+      </div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(sl.summary || '')}</div>
+    </div>`;
 }
 
 // 1. KPIs (smartly displays All-Core MicroBench & y-cruncher when Cinebench is skipped!)
@@ -916,6 +986,7 @@ document.getElementById('biosGuideBox').innerHTML = `
     $html = $html.Replace('__STATUS__', (ConvertTo-HtmlSafe $statusStr))
     $html = $html.Replace('__PHASE__', (ConvertTo-HtmlSafe ([string](Get-Prop $State 'currentPhase' ''))))
     $html = $html.Replace('__PROFILE__', (ConvertTo-HtmlSafe ([string](Get-Prop $State 'profileName' $Config.ProfileName))))
+    $html = $html.Replace('__UPG_BADGE__', $upgBadgeHtml)
     $html = $html.Replace('__THERMAL_BADGE__', $thermalBadgeHtml)
     $html = $html.Replace('__PCT__', ([string]$progressInfo.PercentComplete))
     $html = $html.Replace('__ETA__', (ConvertTo-HtmlSafe $progressInfo.EtaText))

@@ -23,3 +23,6 @@ Pi - *.txt
 Thumbs.db
 .DS_Store
 .vs/
+.cloudflare/
+.wrangler/
+node_modules/

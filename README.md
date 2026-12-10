@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/Tests-150%20Passing-38BDF8?style=for-the-badge" alt="150 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-173%20Passing-38BDF8?style=for-the-badge" alt="173 Tests Passing" />
 </p>
 
 <p>
@@ -102,9 +102,11 @@ Choose how fast or how deep you want to go *(estimates for **6C–8C** CPUs; per
 | **`Overnight`** | **~8–10 hrs** | ~14–18 hrs | `+1` CO | Off *(optional)* | Enthusiast tune while you sleep |
 | **`FullWeek`** | **~5–6 days** | ~6–8 days | `+1` CO | On *(if installed)* | Maximum-performance multi-day thermal & idle soak |
 
+> **Progressive Profile Deepening (`Express` → `Standard` → `Overnight` → `FullWeek`):** Start fast with a 30-minute `Express` tune — if you later want deeper stability validation, Undervolty preserves your Phase 0–3 baseline, PBO envelope, and per-core clock-stretch knees and jumps straight into **Phase 4 (`-UpgradeFromPrevious`)**, picking up halfway done instead of starting from `CO = 0`!
+>
 > **Why Undervolty is dramatically faster:** Built-in deterministic multi-core & per-core microbenchmarks (`SmuCtl bench --all-cores`) eliminate mandatory Cinebench overhead, **Killer-First Stage Ordering** re-tests whichever workload caused a core's failure *first* after backing off, and **Fast-Fail Screening Slices** catch weak candidates in 45 seconds before committing to 30–45 minute stages.
 >
-> *(Pass `-IncludeCinebench` to include Cinebench 2024 on any profile, or `-StartFromCurrentCo` to refine an existing BIOS/SMU tune instead of starting at `CO = 0`. Legacy `Quick` profile is also retained.)*
+> *(Pass `-IncludeCinebench` to include Cinebench 2024 on any profile, `-UpgradeFromPrevious` to deepen an existing tune from Phase 4, or `-StartFromCurrentCo` to refine an existing BIOS/SMU tune instead of starting at `CO = 0`. Legacy `Quick` profile is also retained.)*
 
 ---
 
@@ -152,6 +154,13 @@ pwsh -File .\scripts\Start-OverclockFinder.ps1 -Profile Standard -SkipBootGrace
 # Fast ~30-minute Express run
 pwsh -File .\scripts\Start-OverclockFinder.ps1 -Profile Express -SkipBootGrace
 
+# Deepen a completed Express tune into Standard or Overnight (skips Phases 0-3!)
+pwsh -File .\scripts\Start-OverclockFinder.ps1 -Profile Standard -UpgradeFromPrevious -SkipBootGrace
+
+# Preview exact anonymous JSON or opt in to check your Silicon Lottery Percentile
+pwsh -File .\scripts\Submit-Telemetry.ps1 -Preview
+pwsh -File .\scripts\Submit-Telemetry.ps1 -OptIn -SubmitNow
+
 # Refine an existing BIOS/SMU Curve Optimizer tune instead of starting at CO = 0
 pwsh -File .\scripts\Start-OverclockFinder.ps1 -Profile Standard -Fresh -StartFromCurrentCo -SkipBootGrace
 
@@ -171,6 +180,16 @@ When finished, open **`reports\FINAL_REPORT.md`** or **`reports\dashboard.html`*
   pwsh -File .\scripts\Restore-SystemSettings.ps1
   ```
   *(Pass `-KeepSmuProfile` if you installed `Undervolty-ApplyBootProfile` for an A620/OEM board and want to keep it active.)*
+
+---
+
+## 🏆 Opt-In Silicon Lottery Percentile & Anonymous Community Analytics
+
+Want to know if your chip is a golden sample? When you explicitly **opt in** (via **`Run-Undervolty.bat` → `S`**, the first-run prompt, or the **Silicon Lottery** card in the Live Web Control Center), Undervolty submits a strictly anonymous summary of your completed tune to our open-source **Cloudflare Workers + D1** backend ([`cloud/undervolty-telemetry/`](cloud/undervolty-telemetry/)) and unlocks your live **Silicon Lottery Community Ranking** card right inside `FINAL_REPORT.md`, `dashboard.html`, and the Web Control Center:
+
+- **Tier & Percentile Gauge:** Ranks your verified average Curve Optimizer against the AM5 community (**Diamond / Gold / Silver / Bronze Silicon**, e.g. `Top 7% — 93rd Percentile`) alongside cohort mean & Top 10% CO thresholds.
+- **Strictly Opt-In & Zero PII:** Off by default — nothing is ever sent unless you opt in. Zero usernames, hostnames, Windows serials, local file paths, or client IP addresses are collected or stored (`chipHash` is a non-reversible local SHA-256 digest used solely to deduplicate upgraded profiles like `Express -> Standard`).
+- **100% Transparent:** Preview every exact JSON field locally via **`Preview Exact Anonymous JSON`** in the Web UI or `pwsh .\scripts\Submit-Telemetry.ps1 -Preview` before opting in, and inspect the full server code in [`cloud/undervolty-telemetry/src/index.mjs`](cloud/undervolty-telemetry/src/index.mjs).
 
 ---
 
@@ -209,7 +228,8 @@ All thresholds, PBO sweeps, and stress durations are configurable in [`config/co
 ```text
 Undervolty/
 ├── Run-Undervolty.bat                # Interactive menu launcher (Setup, Web UI, Profiles, Doctor, Boot Profile)
-├── config/config.json                # Safety guardrails, PBO candidates, Express/Standard/Overnight/FullWeek profiles
+├── config/config.json                # Safety guardrails, PBO candidates, profiles & opt-in telemetry endpoint
+├── cloud/undervolty-telemetry/       # Open-source Cloudflare Workers + D1 anonymous analytics & Silicon Lottery API
 ├── docs/
 │   ├── BIOS_PREFLIGHT_CHECKLIST.md   # Universal AM5 BIOS checklist (ASUS, MSI, Gigabyte, ASRock, X3D & DDR5 tips)
 │   └── assets/                       # High-DPI UI, report, and CLI screenshots
@@ -221,8 +241,9 @@ Undervolty/
 │   ├── Test-SystemDoctor.ps1         # AM5 Pre-Flight System Doctor (interactive CLI & -Json API mode)
 │   ├── Start-WebDashboard.ps1        # Local + Private-LAN (port 8484) Live Web Control Center SPA + JSON API
 │   ├── Open-DashboardOnLogon.ps1     # Interactive logon notifier (auto-opens dashboard after Session 0 crash reboots)
-│   ├── Show-MenuBanner.ps1           # Live run status & LAN IP banner helper for Run-Undervolty.bat
-│   ├── Start-OverclockFinder.ps1     # Crash-resilient 8-phase orchestrator (Auto-Setup, Killer-First, Mutex, Guards)
+│   ├── Show-MenuBanner.ps1           # Live run status, upgrade eligibility & LAN IP banner helper for Run-Undervolty.bat
+│   ├── Submit-Telemetry.ps1          # Opt-in anonymous analytics CLI (JSON preview, consent toggle, Silicon Lottery rank)
+│   ├── Start-OverclockFinder.ps1     # Crash-resilient 8-phase orchestrator (Auto-Setup, Progressive Deepening, Killer-First)
 │   ├── Show-Status.ps1               # Live CLI status table + CCD/ETA summary + refreshes offline HTML dashboard
 │   ├── Install-BootOverclock.ps1     # Silent SYSTEM boot-profile applier with 3-min anti-bootloop guard (A620/OEM)
 │   ├── Configure-AutoLogon.ps1       # Optional legacy AutoLogon helper (not required in v2; clears stale LSA secrets)
@@ -233,9 +254,10 @@ Undervolty/
 │       ├── SmuBridge.ps1             # SmuCtl CLI bridge + X3D/Dual-CCD/multi-vendor hardware simulator (-Simulate)
 │       ├── Watchdog.ps1              # 5s WHEA x2APIC forensics, multi-CCD thermal watchdog, X3D cap enforcement
 │       ├── StressRunners.ps1         # y-cruncher (VT3/Kagari/Kizuna), Prime95, Pulse, All-Core & 1T Bench, Cinebench
-│       └── ReportGenerator.ps1       # Multi-vendor BIOS guide, FINAL_REPORT.md, offline dashboard.html, exports
+│       ├── ReportGenerator.ps1       # Multi-vendor BIOS guide, Silicon Lottery card, FINAL_REPORT.md, dashboard.html
+│       └── Telemetry.ps1             # Strict opt-in anonymous telemetry builder, PII guard & Silicon Lottery client
 └── tests/
-    └── Invoke-TestSuite.ps1          # 150-assertion automated verification suite (no Admin required)
+    └── Invoke-TestSuite.ps1          # Automated verification suite (no Admin required)
 ```
 
 ---
@@ -248,4 +270,4 @@ Verify the entire codebase safely in isolated temp directories (zero hardware wr
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-TestSuite.ps1
 ```
 
-Covers **150 automated assertions**: PowerShell AST syntax across all scripts, pure-ASCII `.bat` encoding, zero personal path leaks, `-ResumeOnly` boot-start guard, `Express` (<=40m) & `Standard` (<=160m) nominal timing validation, profile-switch auto-archiving & legacy `coMin` clamping, cross-elevation active-run heartbeat, ISO 18004 terminal QR code encoding, active-profile highlight in Web Control Center, desktop logon status monitor (`Open-DashboardOnLogon.ps1`), Phase 0 `VT3`-first RAM gate (`<=10s` per test on Express), `SmuCtl.exe` CLI (`bench --all-cores`, `bench --core`, `pulse`, `--threads-per-core 1` SMT-off pinning, exit 4 `INVALID_CORE`), simulated `Express` & `Quick` 8-phase E2E runs, `USER_STOP -> PAUSED -> resume` roundtrip, two-process crash-reboot recovery, Killer-First Phase 4 stage ordering & Overnight Fast-Fail pre-screen, Dual-CCD x2APIC WHEA core attribution & high-TDP PBO scaling, X3D `87°C` auto clamping, non-zero BIOS CO & `-StartFromCurrentCo` Refine mode, Multi-Vendor BIOS guide generation (`ASUS`, `MSI`, `Gigabyte`, `ASRock`), `</script>` XSS JSON escaping & `--tctl` boot scripts, `Invoke-BootProfileSafe.ps1` StrictMode + anti-bootloop guard (`ARMED -> TRIPPED`), Phase 0 RAM gate & `coMax (+5)` ceiling guards, `Test-SystemDoctor.ps1 -Json`, and `Start-WebDashboard.ps1 -SelfTest` (CSP/XFO, RFC1918 LAN Host 200 vs DNS-rebinding domain Host 403, cross-origin CSRF 403, and `POST /api/stop` sentinel).
+Covers **173 automated assertions**: PowerShell AST syntax across all scripts, pure-ASCII `.bat` encoding, zero personal path/email leaks (including `cloud/`), `-ResumeOnly` boot-start guard, `Express` (<=40m) & `Standard` (<=160m) nominal timing validation, Progressive Profile Deepening (`Express -> Standard` skips Phases 0–3, preserves baseline & records lineage), strictly opt-in anonymous telemetry PII audit & Silicon Lottery Percentile card rendering, profile-switch auto-archiving & legacy `coMin` clamping, cross-elevation active-run heartbeat, ISO 18004 terminal QR code encoding, active-profile highlight in Web Control Center, desktop logon status monitor (`Open-DashboardOnLogon.ps1`), Phase 0 `VT3`-first RAM gate (`<=10s` per test on Express), `SmuCtl.exe` CLI (`bench --all-cores`, `bench --core`, `pulse`, `--threads-per-core 1` SMT-off pinning, exit 4 `INVALID_CORE`), simulated `Express` & `Quick` 8-phase E2E runs, `USER_STOP -> PAUSED -> resume` roundtrip, two-process crash-reboot recovery, Killer-First Phase 4 stage ordering & Overnight Fast-Fail pre-screen, Dual-CCD x2APIC WHEA core attribution & high-TDP PBO scaling, X3D `87°C` auto clamping, non-zero BIOS CO & `-StartFromCurrentCo` Refine mode, Multi-Vendor BIOS guide generation (`ASUS`, `MSI`, `Gigabyte`, `ASRock`), `</script>` XSS JSON escaping & `--tctl` boot scripts, `Invoke-BootProfileSafe.ps1` StrictMode + anti-bootloop guard (`ARMED -> TRIPPED`), Phase 0 RAM gate & `coMax (+5)` ceiling guards, `Test-SystemDoctor.ps1 -Json`, and `Start-WebDashboard.ps1 -SelfTest` (CSP/XFO, RFC1918 LAN Host 200 vs DNS-rebinding domain Host 403, cross-origin CSRF 403 on launch/consent/submit, `GET /api/telemetry/preview`, and `POST /api/stop` sentinel).

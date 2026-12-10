@@ -100,6 +100,15 @@ function Get-UndervoltConfig {
 
     $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
     $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
+    $telemetryCfg = Get-Prop $raw 'telemetry' $null
+    if ($null -eq $telemetryCfg) {
+        $telemetryCfg = [PSCustomObject]@{
+            enabledByDefault = $false
+            endpointUrl      = 'https://undervolty-api.undervolty.workers.dev/api/v1/telemetry'
+            statsUrl         = 'https://undervolty-api.undervolty.workers.dev/api/v1/stats'
+            timeoutSec       = 10
+        }
+    }
 
     return [PSCustomObject]@{
         RepoRoot                = $root
@@ -110,22 +119,25 @@ function Get-UndervoltConfig {
         Raw                     = $raw
         Safety                  = $raw.safety
         PboSweep                = $raw.pboSweep
+        Telemetry               = $telemetryCfg
         Profile                 = $prof
         Paths                   = [PSCustomObject]@{
-            SmuCtlExe    = $smuCtl
-            YCruncherDir = $ycDir
-            YCruncherExe = Join-Path $ycDir 'y-cruncher.exe'
-            YCruncherBin = Join-Path $ycDir 'Binaries'
-            Prime95Dir   = $p95Dir
-            Prime95Exe   = Join-Path $p95Dir 'prime95.exe'
-            CinebenchExe = [string](Get-Prop $raw.tools 'cinebenchExe' '')
-            StateDir     = Join-Path $root 'state'
-            StateFile    = Join-Path $root 'state\state.json'
-            LogsDir      = Join-Path $root 'logs'
-            EventsLog    = Join-Path $root 'logs\events.jsonl'
-            TelemetryCsv = Join-Path $root 'logs\telemetry.csv'
-            WorkDir      = Join-Path $root 'work'
-            ReportsDir   = Join-Path $root 'reports'
+            SmuCtlExe                = $smuCtl
+            YCruncherDir             = $ycDir
+            YCruncherExe             = Join-Path $ycDir 'y-cruncher.exe'
+            YCruncherBin             = Join-Path $ycDir 'Binaries'
+            Prime95Dir               = $p95Dir
+            Prime95Exe               = Join-Path $p95Dir 'prime95.exe'
+            CinebenchExe             = [string](Get-Prop $raw.tools 'cinebenchExe' '')
+            StateDir                 = Join-Path $root 'state'
+            StateFile                = Join-Path $root 'state\state.json'
+            TelemetryConsentFile     = Join-Path $root 'state\telemetry_consent.json'
+            LogsDir                  = Join-Path $root 'logs'
+            EventsLog                = Join-Path $root 'logs\events.jsonl'
+            TelemetryCsv             = Join-Path $root 'logs\telemetry.csv'
+            TelemetryLastPayloadFile = Join-Path $root 'logs\telemetry_last_payload.json'
+            WorkDir                  = Join-Path $root 'work'
+            ReportsDir               = Join-Path $root 'reports'
         }
     }
 }
@@ -427,5 +439,84 @@ function Get-ActiveRunInfo {
         ProfileName = ''
         Stage       = ''
         Source      = 'none'
+    }
+}
+
+function Get-UndervoltProfileRank {
+    param([string]$ProfileName = '')
+    switch ($ProfileName) {
+        'Express'   { return 1 }
+        'Quick'     { return 2 }
+        'Standard'  { return 2 }
+        'Overnight' { return 3 }
+        'FullWeek'  { return 4 }
+        default     { return 0 }
+    }
+}
+
+function Test-CanUpgradeStateToProfile {
+    param(
+        $State,
+        [Parameter(Mandatory)][string]$TargetProfile
+    )
+    $fail = {
+        param([string]$why, [string]$src = '')
+        return [PSCustomObject]@{
+            CanUpgrade    = $false
+            SourceProfile = $src
+            AvgFinalCo    = $null
+            Reason        = $why
+        }
+    }
+
+    if ($null -eq $State) { return (& $fail 'No existing state loaded.') }
+    $savedProf = [string](Get-Prop $State 'profileName' '')
+    $srcRank = Get-UndervoltProfileRank -ProfileName $savedProf
+    $dstRank = Get-UndervoltProfileRank -ProfileName $TargetProfile
+    if ($srcRank -lt 1) { return (& $fail "Saved profile '$savedProf' is not eligible for deepening." $savedProf) }
+    if ($dstRank -le $srcRank) { return (& $fail "Target profile '$TargetProfile' (rank $dstRank) is not deeper than '$savedProf' (rank $srcRank)." $savedProf) }
+
+    $st = [string](Get-Prop $State 'status' '')
+    $phase = [string](Get-Prop $State 'currentPhase' '')
+    $deepPhases = @('Phase4_DeepIsolated', 'Phase5_CombinedValidation', 'Phase6_LongSoak', 'Phase7_FinalBenchmarkAndReport')
+    $statusEligible = ($st -eq 'COMPLETED') -or (($st -in @('PAUSED', 'RUNNING')) -and ($deepPhases -contains $phase))
+    if (-not $statusEligible) {
+        return (& $fail "Saved '$savedProf' run has not completed discovery Phases 0-3 yet (status=$st, phase=$phase)." $savedProf)
+    }
+
+    if ($null -eq (Get-Prop $State 'baseline' $null) -or $null -eq (Get-Prop $State 'pboEnvelope' $null)) {
+        return (& $fail "Saved '$savedProf' state is missing baseline or PBO envelope data." $savedProf)
+    }
+
+    $hw = Get-Prop $State 'hardware' $null
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $coresMap = Get-Prop $State 'cores' $null
+    if ($physCores -le 0 -or $null -eq $coresMap) {
+        return (& $fail 'Saved state has no physical core map.' $savedProf)
+    }
+
+    $coSum = 0.0
+    $coCount = 0
+    for ($i = 0; $i -lt $physCores; $i++) {
+        $cs = Get-Prop $coresMap "$i" $null
+        if ($null -eq $cs) { return (& $fail "Core $i missing from saved state." $savedProf) }
+        $rl = Get-Prop $cs 'roughLimit' $null
+        $pk = Get-Prop $cs 'perfKnee' $null
+        if ($null -eq $rl -or $null -eq $pk) {
+            return (& $fail "Core $i is missing Phase 2/3 roughLimit or perfKnee." $savedProf)
+        }
+        $fin = Get-Prop $cs 'finalRecommendedCo' (Get-Prop $cs 'combinedLimit' (Get-Prop $cs 'deepIsolatedLimit' $pk))
+        if ($null -ne $fin) {
+            $coSum += [double]$fin
+            $coCount++
+        }
+    }
+
+    $avgCo = if ($coCount -gt 0) { [Math]::Round($coSum / $coCount, 1) } else { 0.0 }
+    return [PSCustomObject]@{
+        CanUpgrade    = $true
+        SourceProfile = $savedProf
+        AvgFinalCo    = $avgCo
+        Reason        = "Eligible to deepen $savedProf (avg CO $avgCo) -> $TargetProfile starting at Phase 4."
     }
 }

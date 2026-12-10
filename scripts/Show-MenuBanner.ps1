@@ -7,6 +7,7 @@
 param(
     [int]$Port = 8484,
     [string]$CheckResumableProfile = '',
+    [string]$CheckUpgradableToProfile = '',
     [switch]$WaitForStart,
     [int]$TimeoutSec = 12
 )
@@ -62,6 +63,18 @@ if (-not [string]::IsNullOrWhiteSpace($CheckResumableProfile)) {
     exit 1
 }
 
+# Mode 1b: Fast check whether existing state can be deepened into a longer profile without restarting at Phase 0
+if (-not [string]::IsNullOrWhiteSpace($CheckUpgradableToProfile)) {
+    if ($null -ne $state) {
+        $upg = Test-CanUpgradeStateToProfile -State $state -TargetProfile $CheckUpgradableToProfile
+        if ($upg.CanUpgrade) {
+            Write-Host "  Found completed $($upg.SourceProfile) tune (avg CO $($upg.AvgFinalCo)) -- can skip Phases 0-3!" -ForegroundColor Green
+            exit 0
+        }
+    }
+    exit 1
+}
+
 # Mode 2: Render concise live status + Local & LAN dashboard URLs inside Run-Undervolty.bat
 $activeInfo = Get-ActiveRunInfo -Config $cfg
 $isRunningLive = [bool]$activeInfo.IsActive
@@ -96,7 +109,10 @@ elseif ($null -ne $state) {
         $statusColor = 'Yellow'
     }
     elseif ($st -eq 'COMPLETED') {
-        $statusLine = "COMPLETED ($pr - Press W to view interactive graphs & BIOS table!)"
+        $slObj = Get-Prop $state 'siliconLottery' $null
+        $slHint = if ($null -ne $slObj) { " | Silicon Rank: Top $(Get-Prop $slObj 'topPercent' '?')% ($(Get-Prop $slObj 'tier' ''))" } else { ' | Press S for Silicon Lottery Rank!' }
+        $canDeepenHint = if ((Get-UndervoltProfileRank -ProfileName $pr) -lt 4) { ' | Pick a longer profile to deepen from Phase 4' } else { '' }
+        $statusLine = "COMPLETED ($pr$slHint$canDeepenHint)"
         $statusColor = 'Cyan'
     }
     elseif ($st -like 'ABORTED*') {

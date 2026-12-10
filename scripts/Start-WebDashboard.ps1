@@ -35,15 +35,18 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
 . (Join-Path $PSScriptRoot 'lib\QrCode.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
+. (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 
 $cfg = Get-UndervoltConfig
 if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
-    $cfg.Paths.StateDir     = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile    = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.LogsDir      = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog    = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.ReportsDir   = Join-Path $RuntimeRootOverride 'reports'
+    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
+    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
+    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
+    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
 }
 
 $script:DoctorCache = $null
@@ -103,6 +106,7 @@ function Get-StatusApiPayload {
     $lanUrlVal = if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($script:CachedLanIp)) {
         "http://$($script:CachedLanIp):$($script:ListenPort)"
     } else { '' }
+    $consent = Get-TelemetryConsent -Config $cfg
 
     if (-not (Test-Path -Path $statePath)) {
         $initStatus = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
@@ -114,6 +118,9 @@ function Get-StatusApiPayload {
             status                = $initStatus
             currentPhase          = if ($isRunActive) { 'Initializing' } else { 'Idle' }
             profileName           = $initProf
+            upgradedFromProfile   = ''
+            upgradableTargets     = @()
+            completedSourceProfile = ''
             lanBound              = [bool]$script:LanBound
             lanUrl                = $lanUrlVal
             activeProcessRunning  = $isRunActive
@@ -122,6 +129,9 @@ function Get-StatusApiPayload {
             finalReportAvailable  = (Test-Path -Path $mdPath)
             applyScriptAvailable  = (Test-Path -Path $applyPath)
             bootAutoApplyEnabled  = ($null -ne $bootTask)
+            telemetryConsent      = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
+            siliconLottery        = $null
+            canSubmitTelemetry    = $false
             timestampUtc          = [DateTime]::UtcNow.ToString('O')
             progress              = [ordered]@{
                 phaseIndex            = 0
@@ -217,25 +227,43 @@ function Get-StatusApiPayload {
     $crashesAll = @(Get-Prop $state 'crashHistory' @())
     $recentCrashes = if ($crashesAll.Count -gt 20) { @($crashesAll[($crashesAll.Count - 20)..($crashesAll.Count - 1)]) } else { $crashesAll }
 
+    $upgTargets = [System.Collections.Generic.List[string]]::new()
+    $upgSrcProf = ''
+    foreach ($candProf in @('Standard', 'Overnight', 'FullWeek')) {
+        $uc = Test-CanUpgradeStateToProfile -State $state -TargetProfile $candProf
+        if ($uc.CanUpgrade) {
+            $upgTargets.Add($candProf)
+            if ([string]::IsNullOrWhiteSpace($upgSrcProf)) { $upgSrcProf = $uc.SourceProfile }
+        }
+    }
+    $stCodeNow = [string](Get-Prop $state 'status' 'RUNNING')
+    $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)))
+
     return [ordered]@{
-        ok                    = $true
-        hasState              = $true
-        status                = [string](Get-Prop $state 'status' 'RUNNING')
-        currentPhase          = [string](Get-Prop $state 'currentPhase' '')
-        profileName           = [string](Get-Prop $state 'profileName' '')
-        startedUtc            = [string](Get-Prop $state 'startedUtc' '')
-        updatedUtc            = [string](Get-Prop $state 'updatedUtc' '')
-        abortReason           = [string](Get-Prop $state 'abortReason' '')
-        safetyBufferCo        = $buf
-        lanBound              = [bool]$script:LanBound
-        lanUrl                = $lanUrlVal
-        activeProcessRunning  = $isRunActive
-        activePids            = $activePidsList
-        staticReportAvailable = (Test-Path -Path $dashPath)
-        finalReportAvailable  = (Test-Path -Path $mdPath)
-        applyScriptAvailable  = (Test-Path -Path $applyPath)
-        bootAutoApplyEnabled  = ($null -ne $bootTask)
-        timestampUtc          = [DateTime]::UtcNow.ToString('O')
+        ok                     = $true
+        hasState               = $true
+        status                 = $stCodeNow
+        currentPhase           = [string](Get-Prop $state 'currentPhase' '')
+        profileName            = [string](Get-Prop $state 'profileName' '')
+        upgradedFromProfile    = [string](Get-Prop $state 'upgradedFromProfile' '')
+        upgradableTargets      = $upgTargets.ToArray()
+        completedSourceProfile = $upgSrcProf
+        startedUtc             = [string](Get-Prop $state 'startedUtc' '')
+        updatedUtc             = [string](Get-Prop $state 'updatedUtc' '')
+        abortReason            = [string](Get-Prop $state 'abortReason' '')
+        safetyBufferCo         = $buf
+        lanBound               = [bool]$script:LanBound
+        lanUrl                 = $lanUrlVal
+        activeProcessRunning   = $isRunActive
+        activePids             = $activePidsList
+        staticReportAvailable  = (Test-Path -Path $dashPath)
+        finalReportAvailable   = (Test-Path -Path $mdPath)
+        applyScriptAvailable   = (Test-Path -Path $applyPath)
+        bootAutoApplyEnabled   = ($null -ne $bootTask)
+        telemetryConsent       = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
+        siliconLottery         = Get-Prop $state 'siliconLottery' $null
+        canSubmitTelemetry     = $canSubmitTelem
+        timestampUtc           = [DateTime]::UtcNow.ToString('O')
         progress              = [ordered]@{
             phaseIndex            = $prog.PhaseIndex
             totalPhases           = $prog.TotalPhases
@@ -411,6 +439,7 @@ function Invoke-LaunchApi {
     }
 
     $fresh = [bool](Get-Prop $req 'fresh' $false)
+    $upgradeFromPrev = [bool](Get-Prop $req 'upgradeFromPrevious' $false)
     $includeCb = [bool](Get-Prop $req 'includeCinebench' $false)
     $startFromCo = [bool](Get-Prop $req 'startFromCurrentCo' $false)
 
@@ -438,8 +467,9 @@ function Invoke-LaunchApi {
     $argsList.Add($profile)
     $argsList.Add('-SkipBootGrace')
     if ($fresh) { $argsList.Add('-Fresh') }
+    elseif ($upgradeFromPrev) { $argsList.Add('-UpgradeFromPrevious') }
     if ($includeCb) { $argsList.Add('-IncludeCinebench') }
-    if ($startFromCo) { $argsList.Add('-StartFromCurrentCo') }
+    if ($startFromCo -and (-not $upgradeFromPrev)) { $argsList.Add('-StartFromCurrentCo') }
 
     # Clear any stale stop sentinel before starting a fresh/resumed run
     $staleStop = Join-Path $cfg.Paths.StateDir 'stop.requested'
@@ -515,6 +545,65 @@ function Invoke-StopApi {
             message       = 'Stop signal written (state\stop.requested). No active local run detected; if a background SYSTEM run is active it will pause safely.'
         }
     }
+}
+
+function Invoke-TelemetryPreviewApi {
+    if (-not (Test-Path -Path $cfg.Paths.StateFile)) {
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; hasState = $false; payload = $null; endpointUrl = $cfg.Telemetry.endpointUrl } }
+    }
+    $raw = Read-TextShared -Path $cfg.Paths.StateFile
+    $st = $raw | ConvertFrom-Json -AsHashtable
+    $payload = Build-AnonymousTelemetryPayload -Config $cfg -State $st
+    return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; hasState = $true; payload = $payload; endpointUrl = $cfg.Telemetry.endpointUrl } }
+}
+
+function Invoke-TelemetryConsentApi {
+    param([Parameter(Mandatory)][string]$BodyText)
+    try { $req = $BodyText | ConvertFrom-Json -ErrorAction Stop }
+    catch { return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid JSON request body.' } } }
+    $optInVal = [bool](Get-Prop $req 'optedIn' $false)
+    $res = Set-TelemetryConsent -Config $cfg -OptedIn $optInVal -Source 'WebControlCenter'
+    $msg = if ($optInVal) { 'Opted in to 100% anonymous AM5 community stats & Silicon Lottery Ranking.' } else { 'Opted out. Undervolty will not transmit any telemetry.' }
+    return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; optedIn = $res.OptedIn; decidedUtc = $res.DecidedUtc; message = $msg } }
+}
+
+function Invoke-TelemetrySubmitApi {
+    param([string]$BodyText = '')
+    $req = $null
+    if (-not [string]::IsNullOrWhiteSpace($BodyText)) {
+        try { $req = $BodyText | ConvertFrom-Json -ErrorAction Stop } catch {}
+    }
+    if ($null -ne $req -and [bool](Get-Prop $req 'optIn' $false)) {
+        Set-TelemetryConsent -Config $cfg -OptedIn $true -Source 'WebControlCenter' | Out-Null
+    }
+    $consent = Get-TelemetryConsent -Config $cfg
+    if (-not $consent.OptedIn) {
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Opt-in consent is required before submitting anonymous telemetry.' } }
+    }
+    if (-not (Test-Path -Path $cfg.Paths.StateFile)) {
+        return @{ StatusCode = 404; Payload = [ordered]@{ ok = $false; error = 'No completed tuning run state found yet.' } }
+    }
+    $raw = Read-TextShared -Path $cfg.Paths.StateFile
+    $st = $raw | ConvertFrom-Json -AsHashtable
+    if ([string](Get-Prop $st 'status' '') -ne 'COMPLETED') {
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Complete a tuning run before submitting to the Silicon Lottery leaderboard.' } }
+    }
+    $dryRun = ($null -ne $req -and [bool](Get-Prop $req 'dryRun' $false))
+    $res = Send-UndervoltyTelemetry -Config $cfg -State $st -DryRun:$dryRun
+    if ($res.Ok) {
+        if (-not $dryRun) {
+            try { Export-FinalArtifacts -Config $cfg -State $st | Out-Null } catch {}
+        }
+        return @{
+            StatusCode = 200
+            Payload    = [ordered]@{
+                ok             = $true
+                siliconLottery = $res.SiliconLottery
+                message        = "Silicon Lottery Rank unlocked: $($res.SiliconLottery['tier']) — Top $($res.SiliconLottery['topPercent'])%!"
+            }
+        }
+    }
+    return @{ StatusCode = 502; Payload = [ordered]@{ ok = $false; error = "Telemetry submission did not succeed: $($res.Reason)" } }
 }
 
 $script:SpaHtml = @'
@@ -606,6 +695,10 @@ $script:SpaHtml = @'
   .prof-live-tag { display: none; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: .04em; background: rgba(52,211,153,.18); color: var(--green); border: 1px solid rgba(52,211,153,.45); vertical-align: middle; }
   .prof-opt.is-live .prof-live-tag { display: inline-block; }
   .prof-opt.dimmed { opacity: 0.48; pointer-events: none; }
+  .sl-panel { background: linear-gradient(135deg, rgba(56,189,248,.09), rgba(251,191,36,.10)); border: 1px solid rgba(251,191,36,.38); margin-bottom: 18px; }
+  .sl-gauge { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #94a3b8 0%, #38bdf8 45%, #fbbf24 78%, #34d399 100%); margin: 10px 0 8px; }
+  .sl-dot { position: absolute; top: -4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid #0b0f17; box-shadow: 0 0 10px rgba(255,255,255,.85); transform: translateX(-50%); }
+  .json-preview { display: none; margin-top: 12px; max-height: 260px; overflow: auto; background: #090e18; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-family: Consolas, monospace; font-size: 11px; color: #93c5fd; white-space: pre; }
 </style>
 </head>
 <body>
@@ -668,9 +761,10 @@ $script:SpaHtml = @'
       </div>
     </div>
     <div class="toggles" id="launchToggles">
-      <label><input type="checkbox" id="optFresh" /> Start Fresh (<code>-Fresh</code>, archives old state)</label>
+      <label id="optUpgradeWrap" style="display:none;color:var(--green);font-weight:600;"><input type="checkbox" id="optUpgrade" checked onchange="syncUpgradeFresh('upgrade')" /> Build on completed <span id="upgSrcName">Express</span> tune (<code>-UpgradeFromPrevious</code>, skips Phases 0-3!)</label>
+      <label><input type="checkbox" id="optFresh" onchange="syncUpgradeFresh('fresh')" /> Start Fresh (<code>-Fresh</code>, archives old state)</label>
       <label><input type="checkbox" id="optCb" /> Include Cinebench 2024 (<code>-IncludeCinebench</code>)</label>
-      <label><input type="checkbox" id="optRefine" /> Refine from current BIOS CO (<code>-StartFromCurrentCo</code>)</label>
+      <label id="optRefineWrap"><input type="checkbox" id="optRefine" /> Refine from current BIOS CO (<code>-StartFromCurrentCo</code>)</label>
     </div>
     <div class="actions">
       <button class="btn primary" id="launchBtn" onclick="launchRun()">Launch Elevated Run (Standard)</button>
@@ -678,6 +772,23 @@ $script:SpaHtml = @'
       <span class="subtitle" id="runStateHint"></span>
     </div>
     <div class="toast" id="actionToast"></div>
+  </div>
+
+  <div class="card sl-panel" id="siliconLotteryCard">
+    <h2>
+      <span>Silicon Lottery Rank &amp; Anonymous AM5 Analytics</span>
+      <span class="badge" id="telemConsentBadge">Opt-In Required (Off)</span>
+    </h2>
+    <div id="slRankBody" class="subtitle" style="margin-bottom:12px;">
+      Opt in to share 100% anonymous CPU tuning stats (model, per-core CO, stage temps &mdash; zero usernames, hostnames, serials, or IPs) and unlock your live <strong>Silicon Lottery Percentile</strong> against the AM5 community.
+    </div>
+    <div class="actions" id="slActions">
+      <button class="btn primary" id="slSubmitBtn" onclick="submitTelemetry(true)">Opt-In &amp; Check My Silicon Lottery Rank</button>
+      <button class="btn" id="slPreviewBtn" onclick="toggleTelemetryPreview()">Preview Exact Anonymous JSON</button>
+      <button class="btn" id="slOptOutBtn" onclick="setTelemetryConsent(false)" style="display:none;">Opt-Out / Disable</button>
+    </div>
+    <div class="toast" id="slToast"></div>
+    <pre class="json-preview" id="slJsonPreview"></pre>
   </div>
 
   <div class="grid-equal">
@@ -731,12 +842,59 @@ $script:SpaHtml = @'
 let selectedProfile = 'Standard';
 let userPickedProfile = false;
 let currentRunActive = false;
+let upgradableTargets = [];
+let completedSourceProfile = '';
 let pollingActive = true;
 let pollTimer = null;
 let effectiveMaxTempC = 92;
 
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
+
+function updateUpgradeToggleUi() {
+  const canUpg = (!currentRunActive && upgradableTargets.includes(selectedProfile) && !!completedSourceProfile);
+  const wrap = document.getElementById('optUpgradeWrap');
+  const chk = document.getElementById('optUpgrade');
+  const freshChk = document.getElementById('optFresh');
+  const refineWrap = document.getElementById('optRefineWrap');
+  if (!wrap || !chk) return;
+  if (canUpg) {
+    document.getElementById('upgSrcName').textContent = completedSourceProfile;
+    wrap.style.display = 'inline-flex';
+    if (!freshChk.checked) {
+      chk.checked = true;
+      refineWrap.style.display = 'none';
+    }
+  } else {
+    wrap.style.display = 'none';
+    chk.checked = false;
+    refineWrap.style.display = 'inline-flex';
+  }
+  if (!currentRunActive) {
+    const lb = document.getElementById('launchBtn');
+    if (lb && !lb.disabled) {
+      lb.textContent = (canUpg && chk.checked)
+        ? ('Deepen ' + completedSourceProfile + ' -> ' + selectedProfile + ' (Skip Phases 0-3)')
+        : ('Launch Elevated Run (' + selectedProfile + ')');
+    }
+  }
+}
+
+function syncUpgradeFresh(which) {
+  const chk = document.getElementById('optUpgrade');
+  const freshChk = document.getElementById('optFresh');
+  const refineWrap = document.getElementById('optRefineWrap');
+  if (which === 'upgrade' && chk.checked) {
+    freshChk.checked = false;
+    refineWrap.style.display = 'none';
+  } else if (which === 'fresh' && freshChk.checked) {
+    chk.checked = false;
+    refineWrap.style.display = 'inline-flex';
+  } else {
+    refineWrap.style.display = chk.checked ? 'none' : 'inline-flex';
+  }
+  updateUpgradeToggleUi();
+}
 
 function selectProfile(name, isSystemSync) {
   if (!isSystemSync && currentRunActive) return;
@@ -745,8 +903,70 @@ function selectProfile(name, isSystemSync) {
   document.querySelectorAll('.prof-opt').forEach(el => {
     el.classList.toggle('active', el.dataset.profile === name);
   });
-  if (!currentRunActive) {
-    document.getElementById('launchBtn').textContent = 'Launch Elevated Run (' + name + ')';
+  updateUpgradeToggleUi();
+}
+
+function showSlToast(msg, isOk) {
+  const el = document.getElementById('slToast');
+  el.textContent = msg;
+  el.className = 'toast ' + (isOk ? 'ok' : 'err');
+}
+
+async function toggleTelemetryPreview() {
+  const pre = document.getElementById('slJsonPreview');
+  if (pre.style.display === 'block') {
+    pre.style.display = 'none';
+    return;
+  }
+  pre.style.display = 'block';
+  pre.textContent = 'Building sanitized anonymous preview...';
+  try {
+    const res = await fetch('/api/telemetry/preview');
+    const data = await res.json();
+    if (!data.hasState || !data.payload) {
+      pre.textContent = 'Complete a tuning run first to preview its exact anonymous JSON payload.';
+    } else {
+      pre.textContent = JSON.stringify(data.payload, null, 2);
+    }
+  } catch (err) {
+    pre.textContent = 'Preview failed: ' + err.message;
+  }
+}
+
+async function setTelemetryConsent(optIn) {
+  try {
+    const res = await fetch('/api/telemetry/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ optedIn: !!optIn })
+    });
+    const data = await res.json();
+    showSlToast(data.message || data.error || 'Updated.', !!data.ok);
+    setTimeout(refreshAll, 500);
+  } catch (err) {
+    showSlToast('Update failed: ' + err.message, false);
+  }
+}
+
+async function submitTelemetry(optIn) {
+  const btn = document.getElementById('slSubmitBtn');
+  const prevTxt = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Checking Silicon Lottery Rank...';
+  try {
+    const res = await fetch('/api/telemetry/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ optIn: !!optIn })
+    });
+    const data = await res.json();
+    showSlToast(data.message || data.error || 'Completed.', !!data.ok);
+    await refreshAll();
+  } catch (err) {
+    showSlToast('Submit failed: ' + err.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevTxt;
   }
 }
 
@@ -763,11 +983,13 @@ function togglePolling() {
 }
 
 async function launchRun() {
+  const canUpg = (upgradableTargets.includes(selectedProfile) && document.getElementById('optUpgrade').checked && !document.getElementById('optFresh').checked);
   const payload = {
     profile: selectedProfile,
     fresh: document.getElementById('optFresh').checked,
+    upgradeFromPrevious: canUpg,
     includeCinebench: document.getElementById('optCb').checked,
-    startFromCurrentCo: document.getElementById('optRefine').checked
+    startFromCurrentCo: canUpg ? false : document.getElementById('optRefine').checked
   };
   try {
     const res = await fetch('/api/launch', {
@@ -856,12 +1078,16 @@ async function loadStatus() {
   const isRunningNow = !!(d.activeProcessRunning || st === 'RUNNING');
   const activeProf = d.profileName || '';
   currentRunActive = isRunningNow;
+  upgradableTargets = Array.isArray(d.upgradableTargets) ? d.upgradableTargets : [];
+  completedSourceProfile = d.completedSourceProfile || '';
 
   if (isRunningNow && activeProf) {
     userPickedProfile = false;
     selectProfile(activeProf, true);
   } else if (!userPickedProfile) {
     selectProfile(activeProf || 'Standard', true);
+  } else {
+    updateUpgradeToggleUi();
   }
 
   document.querySelectorAll('.prof-opt').forEach(el => {
@@ -904,7 +1130,48 @@ async function loadStatus() {
     lb.disabled = false;
     lb.style.opacity = '1';
     lb.style.cursor = 'pointer';
-    lb.textContent = 'Launch Elevated Run (' + selectedProfile + ')';
+    updateUpgradeToggleUi();
+  }
+
+  // Render Silicon Lottery Rank & Opt-In Anonymous Analytics card
+  const tc = d.telemetryConsent || {};
+  const sl = d.siliconLottery || null;
+  const cb = document.getElementById('telemConsentBadge');
+  cb.className = 'badge ' + (tc.optedIn ? 'ok' : '');
+  cb.textContent = tc.optedIn ? 'Opted In (Anonymous)' : (tc.hasDecision ? 'Opted Out (Disabled)' : 'Opt-In Required (Off)');
+  const slBody = document.getElementById('slRankBody');
+  const slBtn = document.getElementById('slSubmitBtn');
+  const optOutBtn = document.getElementById('slOptOutBtn');
+  optOutBtn.style.display = (isLocalHost && tc.optedIn) ? 'inline-flex' : 'none';
+  if (sl && sl.percentile !== undefined) {
+    const pctNum = Math.max(1, Math.min(99, Number(sl.percentile) || 50));
+    const topPct = sl.topPercent ?? Math.max(1, 100 - pctNum);
+    const top10Co = sl.cohortTop10Co ?? sl.cohortP10Co ?? '—';
+    slBody.innerHTML = `
+      <div style="font-size:19px;font-weight:800;color:#fde68a;margin-bottom:4px;">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
+      <div class="sl-gauge"><div class="sl-dot" style="left:${pctNum}%"></div></div>
+      <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:#cbd5e1;margin-top:6px;">
+        <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
+        <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
+        <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
+        <span>Cohort: <strong>${esc(sl.cohortLabel || '')}</strong> (live chips: ${esc(sl.liveSampleCount ?? 0)})</span>
+      </div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:5px;">${esc(sl.summary || '')}</div>`;
+    slBtn.textContent = 'Refresh Silicon Lottery Rank';
+    slBtn.style.display = (isLocalHost && d.canSubmitTelemetry) ? 'inline-flex' : 'none';
+  } else {
+    slBody.innerHTML = 'Opt in to share 100% anonymous CPU tuning stats (model, per-core CO, stage temps &mdash; zero usernames, hostnames, serials, or IPs) and unlock your live <strong>Silicon Lottery Percentile</strong> against the AM5 community.';
+    if (!isLocalHost) {
+      slBtn.style.display = 'none';
+    } else if (d.canSubmitTelemetry) {
+      slBtn.style.display = 'inline-flex';
+      slBtn.textContent = tc.optedIn ? 'Check My Silicon Lottery Rank Now' : 'Opt-In & Check My Silicon Lottery Rank';
+    } else {
+      slBtn.style.display = tc.optedIn ? 'none' : 'inline-flex';
+      slBtn.textContent = 'Opt-In for Future Runs';
+      slBtn.onclick = () => setTelemetryConsent(true);
+    }
+    if (d.canSubmitTelemetry) slBtn.onclick = () => submitTelemetry(true);
   }
   document.getElementById('staticReportBtn').style.display = d.staticReportAvailable ? 'inline-flex' : 'none';
   document.getElementById('runStateHint').textContent = d.activeProcessRunning
@@ -1107,6 +1374,41 @@ function Invoke-HandleRequest {
             Send-HttpResponse -Response $res -StatusCode 200 -Body ($payload | ConvertTo-Json -Depth 6 -Compress)
             return
         }
+        if ($method -eq 'GET' -and $path -eq '/api/telemetry/preview') {
+            $result = Invoke-TelemetryPreviewApi
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
+            return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/telemetry/consent') {
+            if (-not (Test-IsLoopbackClient -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Telemetry settings can only be changed on the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
+            if (-not (Test-PostCsrfSafe -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
+                return
+            }
+            $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+            $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $result = Invoke-TelemetryConsentApi -BodyText $bodyText
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 6 -Compress)
+            return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/telemetry/submit') {
+            if (-not (Test-IsLoopbackClient -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Telemetry submission can only be triggered on the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
+            if (-not (Test-PostCsrfSafe -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
+                return
+            }
+            $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+            $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $result = Invoke-TelemetrySubmitApi -BodyText $bodyText
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
+            return
+        }
         if ($method -eq 'GET' -and $path -eq '/api/doctor') {
             $refresh = ($req.QueryString['refresh'] -eq '1')
             $payload = Get-DoctorApiPayload -ForceRefresh:$refresh
@@ -1218,6 +1520,22 @@ if ($SelfTest) {
         $jTelem = $rTelem.Body | ConvertFrom-Json
         if ($rTelem.StatusCode -ne 200 -or -not (Get-Prop $jTelem 'ok' $false)) {
             throw "SelfTest GET /api/telemetry failed (HTTP $($rTelem.StatusCode))"
+        }
+
+        $rTelemPrev = & $invokeTest 'GET' '/api/telemetry/preview'
+        $jTelemPrev = $rTelemPrev.Body | ConvertFrom-Json
+        if ($rTelemPrev.StatusCode -ne 200 -or -not (Get-Prop $jTelemPrev 'ok' $false)) {
+            throw "SelfTest GET /api/telemetry/preview failed (HTTP $($rTelemPrev.StatusCode))"
+        }
+
+        $rConsentNoCsrf = & $invokeTest 'POST' '/api/telemetry/consent' '{"optedIn":true}' @{}
+        if ($rConsentNoCsrf.StatusCode -ne 403) {
+            throw "SelfTest POST /api/telemetry/consent without CSRF expected HTTP 403, got $($rConsentNoCsrf.StatusCode)"
+        }
+
+        $rSubmitNoCsrf = & $invokeTest 'POST' '/api/telemetry/submit' '{"optIn":true}' @{}
+        if ($rSubmitNoCsrf.StatusCode -ne 403) {
+            throw "SelfTest POST /api/telemetry/submit without CSRF expected HTTP 403, got $($rSubmitNoCsrf.StatusCode)"
         }
 
         $rDoc = & $invokeTest 'GET' '/api/doctor'

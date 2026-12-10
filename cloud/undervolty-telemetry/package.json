@@ -1,0 +1,10 @@
+{
+  "name": "undervolty-telemetry",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source Cloudflare Workers + D1 anonymous telemetry & Silicon Lottery Percentile backend for Undervolty.",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  }
+}

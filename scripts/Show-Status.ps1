@@ -65,6 +65,14 @@ if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
 Write-Host "Current Phase : $(Get-Prop $state 'currentPhase' '') (Stage: $($prog.ActiveStageLabel))" -ForegroundColor White
 Write-Host ("Progress      : {0}%  |  ETA: {1}  (Phase {2}/{3})" -f $prog.PercentComplete, $prog.EtaText, ([Math]::Min($prog.TotalPhases, $prog.PhaseIndex + 1)), $prog.TotalPhases) -ForegroundColor Cyan
 Write-Host "Profile       : $(Get-Prop $state 'profileName' $cfg.ProfileName)" -ForegroundColor White
+$upgFrom = [string](Get-Prop $state 'upgradedFromProfile' '')
+if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
+    Write-Host "Deepened From : $upgFrom (Phases 0-3 preserved)" -ForegroundColor Green
+}
+$slStat = Get-Prop $state 'siliconLottery' $null
+if ($null -ne $slStat) {
+    Write-Host ("Silicon Rank  : {0} (Top {1}% - {2}th percentile vs {3})" -f (Get-Prop $slStat 'tier' ''), (Get-Prop $slStat 'topPercent' '?'), (Get-Prop $slStat 'percentile' '?'), (Get-Prop $slStat 'cohortLabel' '')) -ForegroundColor Yellow
+}
 $cpuExtra = @()
 if ($archGen) { $cpuExtra += $archGen }
 $cpuExtra += "${ccds} CCD$(if ($ccds -gt 1) { 's' })"

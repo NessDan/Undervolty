@@ -24,6 +24,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $repoRoot 'scripts\lib\Watchdog.ps1')
 . (Join-Path $repoRoot 'scripts\lib\StressRunners.ps1')
 . (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1')
+. (Join-Path $repoRoot 'scripts\lib\Telemetry.ps1')
 
 $script:Passed = 0
 $script:Failed = 0
@@ -51,6 +52,7 @@ $requiredScripts = @(
     'Start-WebDashboard.ps1',
     'Open-DashboardOnLogon.ps1',
     'Show-MenuBanner.ps1',
+    'Submit-Telemetry.ps1',
     'Start-OverclockFinder.ps1',
     'Setup-Environment.ps1',
     'Configure-AutoLogon.ps1',
@@ -77,23 +79,24 @@ foreach ($rel in @('config\config.json', 'README.md', 'Run-Undervolty.bat')) {
     $p = Join-Path $repoRoot $rel
     if (Test-Path $p) { $portableFiles.Add((Get-Item $p)) }
 }
-foreach ($dirRel in @('docs', 'scripts')) {
+foreach ($dirRel in @('docs', 'scripts', 'cloud')) {
     $dp = Join-Path $repoRoot $dirRel
     if (Test-Path $dp) {
         foreach ($fi in (Get-ChildItem -Path $dp -File -Recurse)) {
+            if ($fi.FullName -match '[\\/](\.cloudflare|\.wrangler|node_modules)[\\/]') { continue }
             $portableFiles.Add($fi)
         }
     }
 }
 $personalPathHits = [System.Collections.Generic.List[string]]::new()
-$personalRegex = 'Users[\\/]+danie|\\bdanie\\b'
+$personalRegex = 'Users[\\/]+danie|\\bdanie\\b|daniel\.kaspo|kasprofessional'
 foreach ($fi in $portableFiles) {
     $raw = Get-Content -Path $fi.FullName -Raw -ErrorAction SilentlyContinue
     if ($null -ne $raw -and $raw -imatch $personalRegex) {
         $personalPathHits.Add($fi.FullName.Substring($repoRoot.Length + 1))
     }
 }
-Assert-True ($personalPathHits.Count -eq 0) "Zero personal path references (Users\danie) across config, README, docs, launcher, and scripts (hits=$($personalPathHits -join ', '))"
+Assert-True ($personalPathHits.Count -eq 0) "Zero personal path/email references across config, README, docs, launcher, scripts, and cloud (hits=$($personalPathHits -join ', '))"
 
 $rawConfigJson = Get-Content -Path (Join-Path $repoRoot 'config\config.json') -Raw | ConvertFrom-Json
 Assert-True ([string]::IsNullOrEmpty([string](Get-Prop $rawConfigJson.tools 'fallbackYCruncherDir' ''))) "config.json fallbackYCruncherDir is empty/portable"
@@ -774,6 +777,131 @@ finally {
 
 $webScriptRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
 Assert-True ($webScriptRaw -match 'RUNNING NOW' -and $webScriptRaw -match 'Active Run Control' -and $webScriptRaw -match 'userPickedProfile') "Web Control Center dynamically highlights the actively running profile with RUNNING NOW badge"
+
+# ==============================================================================
+# 10b. Progressive Profile Deepening (Express -> Standard, Skips Phases 0-3!)
+# ==============================================================================
+Write-Host "`n=== 10b. Progressive Profile Deepening (Express -> Standard) ===" -ForegroundColor Cyan
+$simUpgRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-upgrade-$PID"
+try {
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1') `
+        -Profile Express -Fresh -Simulate -SkipBootGrace -RuntimeRootOverride $simUpgRoot | Out-Null
+    $expExit = $LASTEXITCODE
+    $expStatePath = Join-Path $simUpgRoot 'state\state.json'
+    $expEventsPath = Join-Path $simUpgRoot 'logs\events.jsonl'
+    $expState = Get-Content -Path $expStatePath -Raw | ConvertFrom-Json -AsHashtable
+    $expBaseTs = [string](Get-Prop $expState.baseline 'timestampUtc' '')
+    $expEventLineCount = @(Get-Content -Path $expEventsPath).Count
+
+    Assert-True ($expExit -eq 0 -and $expState.status -eq 'COMPLETED' -and $expState.profileName -eq 'Express') "Baseline simulated Express run completed cleanly before upgrade (exit=$expExit)"
+
+    $canUpgStd = Test-CanUpgradeStateToProfile -State $expState -TargetProfile 'Standard'
+    $canUpgExp = Test-CanUpgradeStateToProfile -State $expState -TargetProfile 'Express'
+    Assert-True ($canUpgStd.CanUpgrade -and $canUpgStd.SourceProfile -eq 'Express') "Test-CanUpgradeStateToProfile allows Express -> Standard"
+    Assert-True (-not $canUpgExp.CanUpgrade) "Test-CanUpgradeStateToProfile rejects non-deeper Express -> Express"
+
+    # Deepen completed Express run into Standard (must skip Phases 0-3 and jump straight to Phase 4!)
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1') `
+        -Profile Standard -UpgradeFromPrevious -Simulate -SkipBootGrace -RuntimeRootOverride $simUpgRoot | Out-Null
+    $stdExit = $LASTEXITCODE
+    $stdState = Get-Content -Path $expStatePath -Raw | ConvertFrom-Json -AsHashtable
+    $allEventLines = @(Get-Content -Path $expEventsPath)
+    $newEventLines = if ($allEventLines.Count -gt $expEventLineCount) { @($allEventLines[$expEventLineCount..($allEventLines.Count - 1)]) } else { @() }
+    $newEvents = @($newEventLines | ForEach-Object { $_ | ConvertFrom-Json })
+    $newPhaseStarts = @($newEvents | Where-Object { $_.eventType -eq 'PHASE_START' } | ForEach-Object { [string]$_.phase })
+    $hadUpgEvent = @($newEvents | Where-Object { $_.eventType -eq 'STATE_UPGRADED_PROFILE' }).Count -ge 1
+    $preUpgBaks = @(Get-ChildItem -Path (Join-Path $simUpgRoot 'state') -Filter 'state.json.pre-upgrade.Express.*' -ErrorAction SilentlyContinue)
+
+    Assert-True ($stdExit -eq 0 -and $stdState.status -eq 'COMPLETED' -and $stdState.profileName -eq 'Standard') "Deepened Standard run completed cleanly (exit=$stdExit, profile=$($stdState.profileName))"
+    Assert-True ($hadUpgEvent -and [string](Get-Prop $stdState 'upgradedFromProfile' '') -eq 'Express' -and @(Get-Prop $stdState 'upgradeHistory' @()).Count -eq 1) "Upgrade lineage recorded (STATE_UPGRADED_PROFILE, upgradedFromProfile=Express, upgradeHistory=1)"
+    Assert-True ([string](Get-Prop $stdState.baseline 'timestampUtc' '') -eq $expBaseTs) "Original Phase 0 baseline timestamp preserved untouched across upgrade"
+    Assert-True (($newPhaseStarts -notcontains 'Phase0_Baseline') -and ($newPhaseStarts -notcontains 'Phase1_PboEnvelope') -and ($newPhaseStarts -notcontains 'Phase2_BinarySearch') -and ($newPhaseStarts -notcontains 'Phase3_ClockStretchMap')) "Upgrade skipped Phases 0-3 completely (new PHASE_STARTs=$($newPhaseStarts -join ','))"
+    Assert-True (($newPhaseStarts -contains 'Phase4_DeepIsolated') -and ($newPhaseStarts -contains 'Phase5_CombinedValidation') -and ($newPhaseStarts -contains 'Phase6_LongSoak') -and ($newPhaseStarts -contains 'Phase7_FinalBenchmarkAndReport')) "Upgrade executed full Phases 4-7 validation pipeline"
+    Assert-True ($preUpgBaks.Count -ge 1) "Pre-upgrade Express state snapshot archived safely ($($preUpgBaks.Count) backup)"
+
+    $upgMd = Get-Content -Path (Join-Path $simUpgRoot 'reports\FINAL_REPORT.md') -Raw
+    $upgHtml = Get-Content -Path (Join-Path $simUpgRoot 'reports\dashboard.html') -Raw
+    Assert-True ($upgMd -match 'Deepened from `Express`' -and $upgHtml -match 'Deepened from Express') "Generated FINAL_REPORT.md and dashboard.html render Express -> Standard deepening lineage"
+
+    # ==============================================================================
+    # 10c. Anonymous Telemetry PII Audit, Opt-Out Guard & Silicon Lottery Card
+    # ==============================================================================
+    Write-Host "`n=== 10c. Anonymous Telemetry PII Audit, Opt-Out Guard & Silicon Lottery Card ===" -ForegroundColor Cyan
+    $tCfg = Get-UndervoltConfig -ProfileName Standard
+    $tCfg.Paths.StateDir                 = Join-Path $simUpgRoot 'state'
+    $tCfg.Paths.StateFile                = $expStatePath
+    $tCfg.Paths.TelemetryConsentFile     = Join-Path $simUpgRoot 'state\telemetry_consent.json'
+    $tCfg.Paths.LogsDir                  = Join-Path $simUpgRoot 'logs'
+    $tCfg.Paths.TelemetryCsv             = Join-Path $simUpgRoot 'logs\telemetry.csv'
+    $tCfg.Paths.TelemetryLastPayloadFile = Join-Path $simUpgRoot 'logs\telemetry_last_payload.json'
+    $tCfg.Paths.ReportsDir               = Join-Path $simUpgRoot 'reports'
+
+    # Default consent must be unset & opted-out (zero network calls!)
+    $defConsent = Get-TelemetryConsent -Config $tCfg
+    Assert-True ((-not $defConsent.HasDecision) -and (-not $defConsent.OptedIn)) "Telemetry consent defaults to unset & opted-out"
+    $optOutRes = Send-UndervoltyTelemetry -Config $tCfg -State $stdState
+    Assert-True ((-not $optOutRes.Sent) -and $optOutRes.Reason -eq 'OptedOut') "Send-UndervoltyTelemetry refuses to transmit when opted out (Sent=$($optOutRes.Sent), Reason=$($optOutRes.Reason))"
+
+    # Build anonymous payload & verify zero PII
+    $anonPayload = Build-AnonymousTelemetryPayload -Config $tCfg -State $stdState
+    $anonJson = $anonPayload | ConvertTo-Json -Depth 8 -Compress
+    $hasNoUsername = [string]::IsNullOrWhiteSpace($env:USERNAME) -or ($anonJson.IndexOf($env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)
+    $hasNoCompName = [string]::IsNullOrWhiteSpace($env:COMPUTERNAME) -or ($anonJson.IndexOf($env:COMPUTERNAME, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)
+    $hasNoUserPath = ($anonJson -notmatch '[A-Z]:\\\\Users\\\\|/Users/|/home/')
+    Assert-True (($anonPayload.chipHash -match '^[0-9a-f]{32}$') -and $anonPayload.cores.Count -gt 0 -and $anonPayload.upgradedFrom -eq 'Express') "Anonymous telemetry payload has valid 32-hex chipHash, per-core metrics, and upgradedFrom lineage"
+    Assert-True ($hasNoUsername -and $hasNoCompName -and $hasNoUserPath) "Anonymous telemetry payload contains ZERO username, hostname, or local filesystem paths"
+
+    $piiBlocked = $false
+    try { Assert-TelemetryPayloadHasNoPii -JsonText ('{"leak":"C:\\Users\\' + $env:USERNAME + '\\secret"}') } catch { $piiBlocked = $true }
+    Assert-True $piiBlocked "Assert-TelemetryPayloadHasNoPii throws on leaked local username/path"
+
+    # Simulated runs must be blocked from live submission even when opted-in
+    Set-TelemetryConsent -Config $tCfg -OptedIn $true -Source 'TestSuite' | Out-Null
+    $simBlockRes = Send-UndervoltyTelemetry -Config $tCfg -State $stdState
+    Assert-True ((-not $simBlockRes.Sent) -and $simBlockRes.Reason -eq 'SimulatedRun') "Send-UndervoltyTelemetry blocks simulated dry-runs from live D1 upload"
+
+    # Verify Silicon Lottery Community Ranking card renders cleanly in FINAL_REPORT.md and dashboard.html
+    $stdState['siliconLottery'] = [ordered]@{
+        percentile      = 93
+        topPercent      = 7
+        tier            = 'Diamond Silicon'
+        yourAvgCo       = -35.0
+        yourMinCo       = -38
+        yourMaxCo       = -29
+        cohortLabel     = 'AMD Ryzen 5 8400F 6-Core Processor (Zen 4 AM5 Reference Cohort)'
+        cohortType      = 'am5_reference_calibrated'
+        liveSampleCount = 12
+        cohortMeanCo    = -24.5
+        cohortTop10Co   = -32.8
+        summary         = 'Top 7% (93rd percentile, Diamond Silicon) vs Zen 4 AM5 Reference Cohort.'
+    }
+    Export-FinalArtifacts -Config $tCfg -State $stdState | Out-Null
+    $slMd = Get-Content -Path (Join-Path $simUpgRoot 'reports\FINAL_REPORT.md') -Raw
+    $slHtml = Get-Content -Path (Join-Path $simUpgRoot 'reports\dashboard.html') -Raw
+    Assert-True ($slMd -match 'Silicon Lottery Community Ranking' -and $slMd -match 'Diamond Silicon' -and $slMd -match 'Top 7%') "FINAL_REPORT.md renders Silicon Lottery Community Ranking tier & percentile"
+    Assert-True ($slHtml -match 'siliconLotteryBanner' -and $slHtml -match 'Diamond Silicon' -and $slHtml -match 'sl-gauge') "dashboard.html embeds Silicon Lottery card & percentile gauge cleanly"
+}
+finally {
+    Remove-Item $simUpgRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Verify real completed user state (if present) is cleanly readable by upgrade & telemetry preview helpers (strictly read-only!)
+if (Test-Path -Path $repoStatePath) {
+    try {
+        $liveRoState = Get-Content -Path $repoStatePath -Raw | ConvertFrom-Json -AsHashtable
+        if ([string](Get-Prop $liveRoState 'status' '') -eq 'COMPLETED') {
+            $roPayload = Build-AnonymousTelemetryPayload -Config $cfg -State $liveRoState
+            Assert-True (($roPayload.chipHash -match '^[0-9a-f]{32}$') -and $roPayload.cores.Count -ge 4) "Read-only telemetry payload builder verified cleanly against real completed state.json (avgCO=$($roPayload.avgFinalCo))"
+        }
+    } catch {
+        Assert-True $false "Read-only verification against existing completed state.json failed: $($_.Exception.Message)"
+    }
+}
+
+# Verify Run-Undervolty.bat remains 100% pure ASCII (<= 127)
+$batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-Undervolty.bat'))
+$nonAsciiCount = @($batBytes | Where-Object { $_ -gt 127 }).Count
+Assert-True ($nonAsciiCount -eq 0) "Run-Undervolty.bat is 100% pure 7-bit ASCII (non-ASCII bytes=$nonAsciiCount)"
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
 $liveRunNow = Get-ActiveRunInfo -Config $cfg
