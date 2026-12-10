@@ -67,10 +67,10 @@ Configure the following settings in your vendor's PBO menu before starting:
 
 Phase 0 runs an automatic stock (`CO = 0`) **RAM / IMC stability gate** (`y-cruncher VT3` + `Prime95`) and aborts cleanly (`ABORTED_BASELINE_UNSTABLE`) if memory errors occur before CPU tuning begins. Save yourself time by checking these first:
 
-- **Dual-Rank DDR5 (2×32 GB / 2×48 GB / 4 DIMMs at 6000+ MT/s):** High-capacity Dual-Rank kits load the AM5 memory controller (IMC) far harder than 2×16 GB Single-Rank kits.
-  - Stick to **6000 MT/s (`1:1` UCLK = MCLK, FCLK = 2000 MHz)** for maximum stability across Zen 4 and Zen 5.
-  - Keep **VSOC <= `1.25V`** (and never exceed `1.30V`, especially on X3D chips).
-  - If Phase 0 fails at `CO = 0`, test dropping DDR5 speed one notch (e.g., `6000 → 5800` or `5600 MT/s`) or loosening primary timings before re-running.
+- **Single-Rank (`2×16 GB` / `2×24 GB`):** Roughly 95%+ of AM5 CPUs run `EXPO 6000 MT/s` right out of the box. Just make sure EXPO is enabled *before* running Undervolty (running at stock 4800 JEDEC and enabling EXPO later can invalidate your CPU undervolt).
+- **Dual-Rank DDR5 (`2×32 GB` / `2×48 GB`):** AMD's official guaranteed Dual-Rank IMC spec is `DDR5-5200` (Zen 4 / 8000) and `DDR5-5600` (Zen 5). Dual-Rank puts roughly 2× the load on the memory controller — ~65–75% of chips pass `6000 MT/s`, while ~25–35% hit an IMC wall under `y-cruncher VT3`.
+  - **Important (`EXPO I` vs `EXPO II`):** Both `EXPO I` and `EXPO II` default to the kit's full `6000 MT/s` clock (`EXPO II` uses the RAM manufacturer's SPD sub-timings instead of tighter board sub-timings). If Phase 0 fails at `6000 MT/s`, keep **`EXPO II` enabled** and **manually lower `DRAM Frequency` to `DDR5-5600` or `DDR5-5400`** (keeping `VSOC <= 1.25V`).
+- **4-Stick Configurations (`4×16 GB` / `4×32 GB`):** AMD's official 4-DIMM spec drops to `DDR5-3600`. Virtually all 4-stick AM5 builds require manually lowering `DRAM Frequency` to `4800–5400 MT/s` instead of `6000 MT/s`.
 - **Pair Memory Context Restore (MCR) & Power Down Enable (PDE):** Under your DRAM Timing Control menu, keep **Memory Context Restore** and **Power Down Enable** matched (**both `Enabled`** for fast boot, or **both `Disabled`** for maximum stability). Mismatched MCR/PDE on AM5 is a notorious cause of BSODs and wake hangs.
 
 ---

@@ -521,3 +521,230 @@ function Test-CanUpgradeStateToProfile {
         Reason        = "Eligible to deepen $savedProf (avg CO $avgCo) -> $TargetProfile starting at Phase 4."
     }
 }
+
+function Disable-ConsoleQuickEdit {
+    try {
+        if (-not ('Undervolty.NativeConsole' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace Undervolty {
+    public static class NativeConsole {
+        private const int STD_INPUT_HANDLE = -10;
+        private const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
+        private const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+        public static bool DisableQuickEdit() {
+            IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
+            if (hIn == IntPtr.Zero || hIn == new IntPtr(-1)) return false;
+            if (!GetConsoleMode(hIn, out uint mode)) return false;
+            uint newMode = (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            return SetConsoleMode(hIn, newMode);
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        return [bool][Undervolty.NativeConsole]::DisableQuickEdit()
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-Am5RamAndBiosAdvisory {
+    param(
+        [Nullable[int]]$DimmCount = $null,
+        [Nullable[int]]$TotalGb = $null,
+        [Nullable[int]]$ConfiguredMts = $null,
+        [string]$CpuName = '',
+        [string]$MbVendor = '',
+        [string]$MbName = ''
+    )
+
+    $dimms = if ($null -ne $DimmCount) { [int]$DimmCount } else { 0 }
+    $gb = if ($null -ne $TotalGb) { [int]$TotalGb } else { 0 }
+    $mts = if ($null -ne $ConfiguredMts) { [int]$ConfiguredMts } else { 0 }
+
+    if ($null -eq $DimmCount -or $null -eq $TotalGb -or $null -eq $ConfiguredMts) {
+        try {
+            $memRows = @(Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+            if ($memRows.Count -gt 0) {
+                if ($null -eq $DimmCount) { $dimms = $memRows.Count }
+                $bytesSum = [int64]0
+                $maxSpd = 0
+                foreach ($m in $memRows) {
+                    $bytesSum += [int64](Get-Prop $m 'Capacity' 0)
+                    $spd = [int](Get-Prop $m 'ConfiguredClockSpeed' 0)
+                    if ($spd -le 0) { $spd = [int](Get-Prop $m 'Speed' 0) }
+                    if ($spd -gt $maxSpd) { $maxSpd = $spd }
+                }
+                if ($null -eq $TotalGb) { $gb = [int][Math]::Round($bytesSum / 1GB, 0) }
+                if ($null -eq $ConfiguredMts) { $mts = $maxSpd }
+            }
+        } catch {}
+    }
+
+    if ([string]::IsNullOrWhiteSpace($CpuName)) {
+        try {
+            $proc = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $proc) { $CpuName = ([string](Get-Prop $proc 'Name' '')).Trim() }
+        } catch {}
+    }
+
+    if ([string]::IsNullOrWhiteSpace($MbVendor) -and [string]::IsNullOrWhiteSpace($MbName)) {
+        try {
+            $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $bb) {
+                $MbVendor = ([string](Get-Prop $bb 'Manufacturer' '')).Trim()
+                $MbName   = ([string](Get-Prop $bb 'Product' '')).Trim()
+            }
+        } catch {}
+    }
+
+    $vendor = 'Generic AM5'
+    if ($MbVendor -imatch 'ASUS|ASUSTEK' -or $MbName -imatch 'ASUS|\bROG\b|\bTUF\b|STRIX|CROSSHAIR|PROART|\bPRIME\b') { $vendor = 'ASUS' }
+    elseif ($MbVendor -imatch 'MSI|MICRO-STAR' -or $MbName -imatch '\bMSI\b|\bMPG\b|\bMAG\b|\bMEG\b|TOMAHAWK|CARBON|MORTAR|GODLIKE') { $vendor = 'MSI' }
+    elseif ($MbVendor -imatch 'GIGABYTE' -or $MbName -imatch 'GIGABYTE|AORUS|\bAERO\b|\bEAGLE\b|DS3H') { $vendor = 'Gigabyte' }
+    elseif ($MbVendor -imatch 'ASROCK' -or $MbName -imatch 'ASROCK|TAICHI|STEEL LEGEND|PHANTOM GAMING|PRO RS|RIPTIDE|LIVEMIXER|\bNOVA\b') { $vendor = 'ASRock' }
+
+    $expoPath = switch ($vendor) {
+        'ASUS'     { 'Ai Tweaker -> Ai Overclock Tuner (EXPO I / EXPO II) & Memory Frequency' }
+        'MSI'      { 'OC -> EXPO / A-XMP & Adjusted DRAM Frequency' }
+        'Gigabyte' { 'Tweaker -> Extreme Memory Profile (EXPO/XMP) & System Memory Multiplier' }
+        'ASRock'   { 'OC Tweaker -> DRAM Profile Configuration & DRAM Frequency' }
+        default    { 'BIOS Memory / DRAM Configuration -> EXPO / XMP & DRAM Frequency' }
+    }
+
+    $perStickGb = if ($dimms -gt 0 -and $gb -gt 0) { [int][Math]::Round($gb / [double]$dimms, 0) } else { 0 }
+    $isDualRank = ($perStickGb -ge 32)
+    $is8000Apu  = ($CpuName -match '8\d{3}[GF]')
+    $is7000X3d  = ($CpuName -match '7\d{3}X3D')
+
+    $ramLevel = 'INFO'
+    $ramHeadline = 'DDR5 speed not reported by SMBIOS.'
+    $ramAdvice = "Enable your daily EXPO/XMP profile in BIOS ($expoPath) before CPU tuning."
+
+    if ($dimms -ge 4) {
+        if ($mts -ge 5600) {
+            $ramLevel = 'WARN'
+            $ramHeadline = "4 DDR5 sticks (${gb} GB @ ${mts} MT/s) -- High AM5 IMC Load"
+            $ramAdvice = "AMD's official 4-DIMM spec is DDR5-3600; 6000 MT/s rarely passes heavy IMC stress on 4 sticks. Note: EXPO I and EXPO II both keep full 6000 MT/s -- if Phase 0 RAM Gate fails, keep EXPO enabled and manually lower DRAM Frequency to DDR5-5200 or 5400 ($expoPath)."
+        }
+        elseif ($mts -gt 0) {
+            $ramLevel = 'OK'
+            $ramHeadline = "4 DDR5 sticks (${gb} GB @ ${mts} MT/s) -- Sensible 4-DIMM Speed"
+            $ramAdvice = "Good 4-stick speed for AM5 IMC stability. Keep Memory Context Restore and Power Down Enable matched in BIOS."
+        }
+    }
+    elseif ($isDualRank -and $dimms -gt 0) {
+        if ($mts -gt 0 -and $mts -le 4800) {
+            $ramLevel = 'TIP'
+            $ramHeadline = "${gb} GB Dual-Rank DDR5 (${dimms}x${perStickGb} GB) running at stock JEDEC ${mts} MT/s"
+            $ramAdvice = "Enable EXPO II in BIOS before CPU tuning ($expoPath). Note: EXPO II defaults to full kit speed (e.g. 6000 MT/s); ~25-35% of AM5 CPUs need DRAM Frequency manually stepped down to 5600 or 5400 MT/s for Dual-Rank stability."
+        }
+        elseif ($mts -ge 6000) {
+            $ramLevel = 'WARN'
+            $ramHeadline = "${gb} GB Dual-Rank DDR5 (${dimms}x${perStickGb} GB @ ${mts} MT/s) -- Above Official Dual-Rank IMC Spec"
+            $ramAdvice = "6000 MT/s on Dual-Rank exceeds AMD's official 5200-5600 Dual-Rank spec (~65-75% of CPUs pass; ~25-35% hit an IMC wall). Note: EXPO II still defaults to 6000 MT/s -- if Phase 0 RAM Gate fails, keep EXPO II enabled and manually drop DRAM Frequency to 5600 or 5400 MT/s (keep VSOC <= 1.25V)."
+        }
+        elseif ($mts -ge 5000) {
+            $ramLevel = 'OK'
+            $ramHeadline = "${gb} GB Dual-Rank DDR5 (${dimms}x${perStickGb} GB @ ${mts} MT/s) -- Dual-Rank Stability Sweet Spot"
+            $ramAdvice = "Well-tuned Dual-Rank speed for AM5 IMC stability. Keep Memory Context Restore and Power Down Enable matched."
+        }
+    }
+    elseif ($dimms -gt 0) {
+        if ($mts -gt 0 -and $mts -le 4800) {
+            $ramLevel = 'TIP'
+            $ramHeadline = "${gb} GB DDR5 (${dimms}x${perStickGb} GB) running at stock JEDEC ${mts} MT/s (EXPO appears OFF)"
+            $ramAdvice = "Enable EXPO / XMP (e.g. DDR5-6000) in BIOS BEFORE CPU undervolting ($expoPath) -- turning EXPO on afterward increases CPU/IMC load and can make your tune unstable."
+        }
+        elseif ($mts -gt 6200 -and (-not $is8000Apu)) {
+            $ramLevel = 'WARN'
+            $ramHeadline = "${gb} GB DDR5 (${dimms}x${perStickGb} GB @ ${mts} MT/s) -- Above 1:1 AM5 Sweet Spot"
+            $ramAdvice = "Above 6000-6200 MT/s on chiplet AM5 often drops UCLK to 1:2 mode or stresses the IMC. DDR5-6000 (1:1) is recommended if Phase 0 RAM Gate fails."
+        }
+        elseif ($mts -gt 4800) {
+            $ramLevel = 'OK'
+            $ramHeadline = "${gb} GB Single-Rank DDR5 (${dimms}x${perStickGb} GB @ ${mts} MT/s) -- Ideal AM5 Sweet Spot"
+            $ramAdvice = "Single-Rank DDR5 at ${mts} MT/s is right in the AM5 IMC sweet spot (~95%+ pass rate)."
+        }
+    }
+
+    $cpuBiosTip = if ($is7000X3d) {
+        "7000X3D BIOS Tip ($vendor): Keep CPU Boost Clock Override = Auto (locked on 7000X3D) and BIOS Curve Optimizer = 0 for fresh discovery."
+    }
+    else {
+        "BIOS Tip ($vendor): Keep BIOS Curve Optimizer = 0 for fresh runs (optional +200 MHz Boost Override must be set in BIOS beforehand)."
+    }
+
+    return [PSCustomObject]@{
+        DimmCount     = $dimms
+        TotalGb       = $gb
+        PerStickGb    = $perStickGb
+        ConfiguredMts = $mts
+        IsDualRank    = $isDualRank
+        Vendor        = $vendor
+        ExpoBiosPath  = $expoPath
+        RamLevel      = $ramLevel
+        RamHeadline   = $ramHeadline
+        RamAdvice     = $ramAdvice
+        CpuBiosTip    = $cpuBiosTip
+    }
+}
+
+function Open-CompletedResultsInBrowser {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$State,
+        [int]$Port = 8484
+    )
+    try {
+        # Never open a browser from Session 0 (NT AUTHORITY\SYSTEM) or non-interactive headless sessions
+        if (-not [Environment]::UserInteractive) { return $false }
+        if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -le 0) { return $false }
+
+        $marker = [string](Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))
+        $openedFile = Join-Path $Config.Paths.StateDir 'last_completion_opened.txt'
+        if (-not [string]::IsNullOrWhiteSpace($marker) -and (Test-Path -Path $openedFile)) {
+            $prev = ([string](Get-Content -Path $openedFile -Raw -ErrorAction SilentlyContinue)).Trim()
+            if ($prev -eq $marker) { return $false }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($marker)) {
+            New-Item -ItemType Directory -Force -Path $Config.Paths.StateDir | Out-Null
+            Set-Content -Path $openedFile -Value $marker -Encoding utf8NoBOM
+            # Also sync last_logon_shown.txt so subsequent Windows logons won't re-open the same finished run
+            $updMarker = [string](Get-Prop $State 'updatedUtc' $marker)
+            Set-Content -Path (Join-Path $Config.Paths.StateDir 'last_logon_shown.txt') -Value $updMarker -Encoding utf8NoBOM
+        }
+
+        $targetUrl = $null
+        if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 350) {
+            $targetUrl = "http://localhost:$Port/"
+        }
+        else {
+            $dashHtml = Join-Path $Config.Paths.ReportsDir 'dashboard.html'
+            if (Test-Path -Path $dashHtml) {
+                $targetUrl = $dashHtml
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($targetUrl)) { return $false }
+
+        Start-Process -FilePath $targetUrl -ErrorAction SilentlyContinue | Out-Null
+        return $true
+    }
+    catch {
+        return $false
+    }
+}

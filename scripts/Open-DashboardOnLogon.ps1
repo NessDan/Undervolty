@@ -59,6 +59,12 @@ $lastShown = ''
 if (Test-Path -Path $shownFile) {
     $lastShown = ([string](Get-Content -Path $shownFile -Raw -ErrorAction SilentlyContinue)).Trim()
 }
+$openedFile = Join-Path $cfg.Paths.StateDir 'last_completion_opened.txt'
+$lastOpened = ''
+if (Test-Path -Path $openedFile) {
+    $lastOpened = ([string](Get-Content -Path $openedFile -Raw -ErrorAction SilentlyContinue)).Trim()
+}
+$completedMarker = [string](Get-Prop $state 'completedUtc' $updatedUtcStr)
 
 $shouldOpen = $false
 $reason = 'SKIP_IDLE'
@@ -66,7 +72,7 @@ if ($status -eq 'RUNNING' -and $ageHours -le 24.0) {
     $shouldOpen = $true
     $reason = 'OPEN_RUNNING'
 }
-elseif (($status -eq 'COMPLETED' -or $status -like 'ABORTED*') -and $ageHours -le 24.0 -and $lastShown -ne $updatedUtcStr) {
+elseif (($status -eq 'COMPLETED' -or $status -like 'ABORTED*') -and $ageHours -le 24.0 -and $lastShown -ne $updatedUtcStr -and $lastOpened -ne $completedMarker) {
     $shouldOpen = $true
     $reason = 'OPEN_FINISHED_ONCE'
 }
@@ -81,36 +87,54 @@ if ($DryRun) {
     exit 0
 }
 
-# Mark finished/aborted states as shown so subsequent logons don't keep popping the browser
+# Mark finished/aborted states as shown so subsequent logons don't keep re-opening the results page
 if ($status -ne 'RUNNING' -and -not [string]::IsNullOrWhiteSpace($updatedUtcStr)) {
     try {
         New-Item -ItemType Directory -Force -Path $cfg.Paths.StateDir | Out-Null
         Set-Content -Path $shownFile -Value $updatedUtcStr -Encoding utf8NoBOM
+        if (-not [string]::IsNullOrWhiteSpace($completedMarker)) {
+            Set-Content -Path $openedFile -Value $completedMarker -Encoding utf8NoBOM
+        }
     } catch {}
 }
 
-# Ensure background Web Dashboard is listening on $Port for phone/LAN monitoring (never opens browser automatically)
-if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
+# Ensure background Web Dashboard is listening on $Port for phone/LAN monitoring and finished results viewing
+$webReady = Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250
+if (-not $webReady) {
     $pwshExe = Resolve-PwshExecutable
     $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
     if (Test-Path -Path $webScript) {
         Start-Process -FilePath $pwshExe `
             -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
             -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        for ($w = 0; $w -lt 10; $w++) {
+            Start-Sleep -Milliseconds 250
+            if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200) { $webReady = $true; break }
+        }
     }
 }
 
-# Open a clean terminal status window (with scannable phone QR code & live progress) instead of hijacking the browser
-try {
-    $pwshExe = Resolve-PwshExecutable
-    $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
-    if (Test-Path -Path $statusScript) {
-        $argList = if ($status -eq 'RUNNING') {
-            @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch')
+if ($status -eq 'COMPLETED' -or $status -like 'ABORTED*') {
+    # Run finished while unattended! Open the full interactive Results & Next-Steps page in the browser automatically!
+    try {
+        $target = if ($webReady) {
+            "http://localhost:$Port/"
         } else {
-            @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript)
+            Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
         }
-        Start-Process -FilePath $pwshExe -ArgumentList $argList | Out-Null
-    }
-} catch {}
+        if (-not [string]::IsNullOrWhiteSpace($target)) {
+            Start-Process -FilePath $target -ErrorAction SilentlyContinue | Out-Null
+        }
+    } catch {}
+}
+else {
+    # Active run in progress: open a clean terminal status monitor (with QR code) without hijacking the browser
+    try {
+        $pwshExe = Resolve-PwshExecutable
+        $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
+        if (Test-Path -Path $statusScript) {
+            Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch') | Out-Null
+        }
+    } catch {}
+}
 exit 0

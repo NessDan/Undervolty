@@ -193,32 +193,18 @@ catch {
         -Detail "Could not query powercfg sleep settings: $($_.Exception.Message)"
 }
 
-# (f) DDR5 Speed & Dual-Rank Advisory (>= 64 GB at >= 6000 MT/s)
+# (f) Smart DDR5 Speed, Stick-Count & Dual-Rank Advisory (4-DIMM / Dual-Rank / JEDEC vs EXPO)
 try {
-    $dimms = @(Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction SilentlyContinue)
-    if ($dimms.Count -gt 0) {
-        $totalBytes = [int64]0
-        $maxSpeed = 0
-        foreach ($d in $dimms) {
-            $totalBytes += [int64](Get-Prop $d 'Capacity' 0)
-            $spd = [int](Get-Prop $d 'ConfiguredClockSpeed' 0)
-            if ($spd -le 0) { $spd = [int](Get-Prop $d 'Speed' 0) }
-            if ($spd -gt $maxSpeed) { $maxSpeed = $spd }
+    $ramAdv = Get-Am5RamAndBiosAdvisory
+    if ($ramAdv.DimmCount -gt 0) {
+        $docStatus = switch ($ramAdv.RamLevel) {
+            'WARN' { 'WARN' }
+            'TIP'  { 'WARN' }
+            'OK'   { 'PASS' }
+            default { 'INFO' }
         }
-        $totalGb = [Math]::Round($totalBytes / 1GB, 0)
-        if ($totalGb -ge 64 -and $maxSpeed -ge 6000) {
-            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'WARN' `
-                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs) at ${maxSpeed} MT/s (Dual-Rank / high-capacity DDR5). Heavy IMC load can trigger Phase 0 RAM Gate failures." `
-                -Fix 'Ensure EXPO/XMP is verified stable. If Phase 0 RAM Gate fails, try DDR5-5600 or EXPO II and verify VDDCR_SOC (<= 1.25V).'
-        }
-        elseif ($maxSpeed -gt 0) {
-            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'PASS' `
-                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs) running at ${maxSpeed} MT/s."
-        }
-        else {
-            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'INFO' `
-                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs); memory speed not reported by SMBIOS."
-        }
+        $docFix = if ($docStatus -eq 'PASS') { '' } else { $ramAdv.RamAdvice }
+        Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status $docStatus -Detail $ramAdv.RamHeadline -Fix $docFix
     }
     else {
         Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'INFO' `

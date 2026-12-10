@@ -122,6 +122,11 @@ if ($ResumeOnly) {
 
 Initialize-WorkingDirectories -Config $cfg
 
+if (-not $Simulate) {
+    # Prevent Windows conhost.exe QuickEdit click-to-select from freezing Write-Host output mid-run!
+    [void](Disable-ConsoleQuickEdit)
+}
+
 function Write-BootResumeLog {
     param([string]$Message)
     try {
@@ -1144,11 +1149,15 @@ function Stop-RunForBaselineInstability {
     Write-Host "  (e.g. Dual-Rank 2x32GB at 6000 MT/s) or excessive Boost Clock Override." -ForegroundColor Gray
     Write-Host ""
     Write-Host "  Recommended BIOS Fixes:" -ForegroundColor Cyan
-    Write-Host "    1. Drop Memory Frequency from DDR5-6000 -> DDR5-5600 (or DDR5-5200)," -ForegroundColor White
-    Write-Host "       OR switch EXPO I -> EXPO II and check VDDCR_SOC (~1.20-1.25V)." -ForegroundColor White
+    Write-Host "    1. Note: EXPO I and EXPO II both default to full kit speed (e.g. DDR5-6000)." -ForegroundColor White
+    Write-Host "       Keep EXPO II enabled AND manually lower DRAM Frequency to DDR5-5600 or 5400" -ForegroundColor White
+    Write-Host "       (4-stick kits: DDR5-5200 or 4800), and verify VDDCR_SOC <= 1.25V." -ForegroundColor White
     Write-Host "    2. If RAM is already at JEDEC 4800, lower Max CPU Boost Clock Override (+)." -ForegroundColor White
     Write-Host "    3. Then restart with -Fresh." -ForegroundColor White
     Write-Host "=====================================================================" -ForegroundColor Red
+    if (-not $Simulate) {
+        [void](Open-CompletedResultsInBrowser -Config $cfg -State $State -Port 8484)
+    }
     exit 2
 }
 
@@ -2622,6 +2631,13 @@ function Invoke-Phase7FinalReport {
 
     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'COMPLETED' -Level 'SUCCESS' `
         -Message "ALL PHASES COMPLETE! Final Report: $($artifacts.MarkdownReport) | Dashboard: $($artifacts.HtmlDashboard)"
+
+    if (-not $Simulate) {
+        Ensure-BackgroundWebDashboard -Port 8484
+        if (Open-CompletedResultsInBrowser -Config $cfg -State $State -Port 8484) {
+            Write-Host "Opened your interactive Results & Next-Steps Dashboard in your browser!" -ForegroundColor Green
+        }
+    }
 }
 
 # ==============================================================================

@@ -76,6 +76,12 @@ if not errorlevel 1 (
     )
 )
 if "%skipRefinePrompt%"=="0" (
+    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Show-MenuBanner.ps1" -ShowPreLaunchAdvisory
+    if errorlevel 2 (
+        echo.
+        set "advContinue="
+        set /p "advContinue=Press Enter to continue with current BIOS/RAM settings ^(or Ctrl+C to adjust BIOS first^): "
+    )
     echo.
     set "refine="
     set /p "refine=Refine on top of existing BIOS CO instead of starting at CO=0? (y/N): "

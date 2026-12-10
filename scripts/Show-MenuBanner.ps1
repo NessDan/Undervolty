@@ -8,6 +8,7 @@ param(
     [int]$Port = 8484,
     [string]$CheckResumableProfile = '',
     [string]$CheckUpgradableToProfile = '',
+    [switch]$ShowPreLaunchAdvisory,
     [switch]$WaitForStart,
     [int]$TimeoutSec = 12
 )
@@ -49,6 +50,27 @@ if (Test-Path -Path $statePath) {
             $ageHours = ([DateTime]::UtcNow - $dt.ToUniversalTime()).TotalHours
         }
     } catch { $state = $null }
+}
+
+# Mode 0b: Smart hardware-tailored DDR5 RAM & BIOS Pre-Flight Advisory before fresh launches
+# Exit 0 = OK (no pause needed), Exit 2 = TIP or WARN (caller offers pause to review BIOS settings)
+if ($ShowPreLaunchAdvisory) {
+    $adv = Get-Am5RamAndBiosAdvisory
+    $lvlColor = switch ($adv.RamLevel) {
+        'OK'   { 'Green' }
+        'TIP'  { 'Cyan' }
+        'WARN' { 'Yellow' }
+        default { 'Gray' }
+    }
+    Write-Host ""
+    Write-Host "  --- AM5 RAM & BIOS Pre-Flight Check ($($adv.Vendor)) ---" -ForegroundColor DarkCyan
+    Write-Host ("  [{0}] {1}" -f $adv.RamLevel, $adv.RamHeadline) -ForegroundColor $lvlColor
+    if ($adv.RamLevel -in @('TIP', 'WARN')) {
+        Write-Host ("        {0}" -f $adv.RamAdvice) -ForegroundColor Gray
+    }
+    Write-Host ("  [TIP] {0}" -f $adv.CpuBiosTip) -ForegroundColor DarkGray
+    if ($adv.RamLevel -in @('TIP', 'WARN')) { exit 2 }
+    exit 0
 }
 
 # Mode 1: Fast check whether a resumable (<24h) run of the chosen profile exists (exit 0=resumable, exit 1=start fresh)

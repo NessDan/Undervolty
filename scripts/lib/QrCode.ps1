@@ -350,3 +350,62 @@ function Write-TerminalQrCode {
         Write-Host $ln
     }
 }
+
+function Get-QrCodeSvg {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [int]$QuietZone = 2
+    )
+    $mat = [Undervolty.QrEncoder]::Encode($Text)
+    $n = $mat.Length
+    $size = $n + ($QuietZone * 2)
+    $path = [System.Text.StringBuilder]::new()
+    for ($r = 0; $r -lt $n; $r++) {
+        $c = 0
+        while ($c -lt $n) {
+            if ($mat[$r][$c]) {
+                $runStart = $c
+                while ($c -lt $n -and $mat[$r][$c]) { $c++ }
+                $runLen = $c - $runStart
+                [void]$path.Append("M$($runStart + $QuietZone),$($r + $QuietZone)h${runLen}v1h-${runLen}z")
+            }
+            else {
+                $c++
+            }
+        }
+    }
+    return "<svg xmlns=`"http://www.w3.org/2000/svg`" viewBox=`"0 0 $size $size`" shape-rendering=`"crispEdges`" role=`"img`" aria-label=`"BIOS Cheat Sheet QR Code`"><rect width=`"100%`" height=`"100%`" fill=`"#ffffff`"/><path d=`"$($path.ToString())`" fill=`"#000000`"/></svg>"
+}
+
+function Get-BiosCheatSheetQrPayload {
+    param(
+        [string]$Vendor = 'AM5',
+        [Parameter(Mandatory)][int[]]$CoreOffsets,
+        $PboPpt = $null,
+        [int]$ThermalCapC = 92
+    )
+    $vTag = if ([string]::IsNullOrWhiteSpace($Vendor)) { 'AM5' } else { ($Vendor -replace '\s+AM5$', '').Trim() }
+    $pboTag = if ($null -ne $PboPpt -and [int]$PboPpt -gt 0) { "${PboPpt}W" } else { 'Board' }
+    $n = $CoreOffsets.Count
+    $fmtOff = { param([int]$v) if ($v -gt 0) { "+$v" } else { "$v" } }
+
+    $text = if ($n -le 8) {
+        $vals = ($CoreOffsets | ForEach-Object { & $fmtOff $_ }) -join ','
+        "UNDERVOLTY $vTag BIOS | CO C0-$($n - 1): $vals | PBO:$pboTag | Cap:${ThermalCapC}C"
+    }
+    else {
+        $c0 = ($CoreOffsets[0..7] | ForEach-Object { & $fmtOff $_ }) -join ','
+        $c1 = ($CoreOffsets[8..($n - 1)] | ForEach-Object { & $fmtOff $_ }) -join ','
+        "$vTag CO C0-7:$c0 C8-$($n - 1):$c1 PBO:$pboTag Cap:${ThermalCapC}C"
+    }
+
+    # Guarantee payload fits inside QR Versions 1-5 (max 106 UTF-8 bytes)
+    if ([System.Text.Encoding]::UTF8.GetByteCount($text) -gt 104) {
+        $valsCompact = ($CoreOffsets | ForEach-Object { & $fmtOff $_ }) -join ','
+        $text = "$vTag CO:$valsCompact PBO:$pboTag Cap:${ThermalCapC}C"
+    }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($text) -gt 104) {
+        $text = $text.Substring(0, [Math]::Min($text.Length, 104))
+    }
+    return $text
+}

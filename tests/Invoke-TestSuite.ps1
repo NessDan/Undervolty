@@ -880,10 +880,39 @@ try {
     $slHtml = Get-Content -Path (Join-Path $simUpgRoot 'reports\dashboard.html') -Raw
     Assert-True ($slMd -match 'Silicon Lottery Community Ranking' -and $slMd -match 'Diamond Silicon' -and $slMd -match 'Top 7%') "FINAL_REPORT.md renders Silicon Lottery Community Ranking tier & percentile"
     Assert-True ($slHtml -match 'siliconLotteryBanner' -and $slHtml -match 'Diamond Silicon' -and $slHtml -match 'sl-gauge') "dashboard.html embeds Silicon Lottery card & percentile gauge cleanly"
+    Assert-True ($slHtml -match 'nextStepsBanner' -and $slHtml -match 'Option A: Windows Boot Auto-Apply' -and $slHtml -match 'biosCheatSheetQrSvg' -and $slHtml -match 'BIOS Cheat Sheet QR Code') "dashboard.html renders Run Complete Next-Steps hero card with embedded Phone BIOS Cheat-Sheet SVG QR"
 }
 finally {
     Remove-Item $simUpgRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# ==============================================================================
+# 10d. QuickEdit Freeze Guard, Smart RAM/BIOS Advisory & BIOS Cheat-Sheet QR
+# ==============================================================================
+Write-Host "`n=== 10d. QuickEdit Guard, Smart RAM/BIOS Pre-Flight & Phone BIOS QR ===" -ForegroundColor Cyan
+$qeNoThrow = $true
+try { [void](Disable-ConsoleQuickEdit) } catch { $qeNoThrow = $false }
+Assert-True $qeNoThrow "Disable-ConsoleQuickEdit runs cleanly without throwing in console or redirected environments"
+
+$adv4Dimm = Get-Am5RamAndBiosAdvisory -DimmCount 4 -TotalGb 64 -ConfiguredMts 6000 -CpuName 'AMD Ryzen 9 9950X3D' -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E'
+Assert-True ($adv4Dimm.RamLevel -eq 'WARN' -and $adv4Dimm.RamAdvice -match 'DDR5-3600' -and $adv4Dimm.RamAdvice -match '5200') "Smart RAM advisory flags 4-DIMM 6000 MT/s with 4-DIMM IMC warning"
+
+$advDr6000 = Get-Am5RamAndBiosAdvisory -DimmCount 2 -TotalGb 64 -ConfiguredMts 6000 -CpuName 'AMD Ryzen 5 8400F' -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E'
+Assert-True ($advDr6000.RamLevel -eq 'WARN' -and $advDr6000.IsDualRank -and $advDr6000.RamAdvice -match 'EXPO II still defaults to 6000' -and $advDr6000.RamAdvice -match '5600 or 5400') "Smart RAM advisory explains EXPO II defaults to 6000 & suggests manual 5600/5400 step-down on 2x32 GB Dual-Rank"
+
+$advDr5400 = Get-Am5RamAndBiosAdvisory -DimmCount 2 -TotalGb 64 -ConfiguredMts 5400 -CpuName 'AMD Ryzen 5 8400F' -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E'
+Assert-True ($advDr5400.RamLevel -eq 'OK' -and $advDr5400.RamHeadline -match 'Dual-Rank Stability Sweet Spot') "Smart RAM advisory recognizes 2x32 GB @ 5400 MT/s as Dual-Rank sweet spot (OK)"
+
+$advSr4800 = Get-Am5RamAndBiosAdvisory -DimmCount 2 -TotalGb 32 -ConfiguredMts 4800 -CpuName 'AMD Ryzen 7 7800X3D' -MbVendor 'MSI' -MbName 'MAG B650 TOMAHAWK'
+Assert-True ($advSr4800.RamLevel -eq 'TIP' -and $advSr4800.RamAdvice -match 'BEFORE CPU undervolting' -and $advSr4800.CpuBiosTip -match '7000X3D') "Smart RAM advisory catches 2x16 GB @ 4800 JEDEC (TIP to enable EXPO first) & emits 7000X3D Boost tip"
+
+$qr6Text = Get-BiosCheatSheetQrPayload -Vendor 'ASUS' -CoreOffsets @(-35, -35, -35, -35, -35, -35) -PboPpt $null -ThermalCapC 92
+$qr6Svg = Get-QrCodeSvg -Text $qr6Text
+Assert-True (([System.Text.Encoding]::UTF8.GetByteCount($qr6Text) -le 106) -and $qr6Svg -match '<svg ' -and $qr6Svg -match 'BIOS Cheat Sheet QR Code') "6-core Phone BIOS Cheat-Sheet QR payload fits V1-V5 (bytes=$([System.Text.Encoding]::UTF8.GetByteCount($qr6Text))) and renders crisp SVG"
+
+$qr16Text = Get-BiosCheatSheetQrPayload -Vendor 'Gigabyte' -CoreOffsets @(-28,-30,-26,-32,-29,-31,-27,-30,-25,-28,-24,-29,-26,-30,-27,-28) -PboPpt 200 -ThermalCapC 90
+$qr16Svg = Get-QrCodeSvg -Text $qr16Text
+Assert-True (([System.Text.Encoding]::UTF8.GetByteCount($qr16Text) -le 106) -and $qr16Svg -match '<svg ') "16-core Dual-CCD Phone BIOS Cheat-Sheet QR payload fits V1-V5 (bytes=$([System.Text.Encoding]::UTF8.GetByteCount($qr16Text))) and renders crisp SVG"
 
 # Verify real completed user state (if present) is cleanly readable by upgrade & telemetry preview helpers (strictly read-only!)
 if (Test-Path -Path $repoStatePath) {

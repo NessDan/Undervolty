@@ -1,6 +1,11 @@
 ﻿#Requires -Version 7.0
 Set-StrictMode -Version Latest
 
+if (-not (Get-Command Get-QrCodeSvg -ErrorAction SilentlyContinue)) {
+    $qrLib = Join-Path $PSScriptRoot 'QrCode.ps1'
+    if (Test-Path -Path $qrLib) { . $qrLib }
+}
+
 function Format-SignedCo {
     param([Nullable[int]]$Val)
     if ($null -eq $Val) { return 'N/A' }
@@ -554,6 +559,16 @@ startValues = $ccValues
     Set-Content -Path $ccPath -Value $ccSnippet -Encoding utf8NoBOM
 
     # --- 4. Self-Contained Interactive HTML Dashboard ---
+    $cheatText = ''
+    $cheatQrSvg = ''
+    if ($coreRows.Count -gt 0 -and (Get-Command Get-BiosCheatSheetQrPayload -ErrorAction SilentlyContinue)) {
+        try {
+            $coArr = [int[]]@($coreRows | ForEach-Object { [int]$_.FinalCo })
+            $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            $cheatQrSvg = Get-QrCodeSvg -Text $cheatText -QuietZone 2
+        } catch {}
+    }
+
     $stateJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $State -Depth 12
     $rowsJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $coreRows -Depth 6
     $metaObj = [ordered]@{
@@ -562,6 +577,8 @@ startValues = $ccValues
         ccds              = $ccds
         effectiveMaxTempC = $effMaxTemp
         safetyBufferCo    = $buf
+        biosCheatSheetText = $cheatText
+        biosCheatSheetQrSvg = $cheatQrSvg
         progress          = [ordered]@{
             phaseIndex            = $progressInfo.PhaseIndex
             totalPhases           = $progressInfo.TotalPhases
@@ -650,6 +667,19 @@ startValues = $ccValues
   .sl-gauge { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #94a3b8 0%, #38bdf8 45%, #fbbf24 78%, #34d399 100%); margin: 10px 0 8px; }
   .sl-marker { position: absolute; top: -4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid #0b0f17; box-shadow: 0 0 12px rgba(255,255,255,.8); transform: translateX(-50%); }
   .sl-meta { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; color: #cbd5e1; }
+  .next-card { background: linear-gradient(135deg, rgba(52,211,153,.11), rgba(56,189,248,.10)); border: 1px solid rgba(52,211,153,.45); border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; }
+  .next-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; margin-top: 10px; }
+  @media (max-width: 920px) { .next-grid { grid-template-columns: 1fr; } }
+  .path-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; font-size: 13px; color: #cbd5e1; }
+  .path-box h3 { margin: 0 0 6px; font-size: 14px; color: #f8fafc; }
+  .path-box ol { margin: 8px 0 0; padding-left: 18px; }
+  .path-box li { margin-bottom: 5px; }
+  .bios-flex { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .qr-box { width: 128px; flex-shrink: 0; text-align: center; background: #090e18; border: 1px solid var(--border); border-radius: 8px; padding: 7px; }
+  .qr-box svg { width: 110px; height: 110px; margin: 0 auto 5px; border-radius: 5px; }
+  .qr-cap { font-size: 10.5px; color: var(--muted); line-height: 1.3; }
+  .co-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .co-chip { font-family: Consolas, monospace; font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: rgba(52,211,153,.14); border: 1px solid rgba(52,211,153,.35); color: #a7f3d0; }
   code { background: #1e293b; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; }
 </style>
 </head>
@@ -674,6 +704,7 @@ startValues = $ccValues
   </div>
 
   <div id="abortBanner"></div>
+  <div id="nextStepsBanner"></div>
   <div id="siliconLotteryBanner"></div>
   <div class="grid" id="kpis"></div>
 
@@ -759,6 +790,49 @@ document.getElementById('progStage').textContent = META.progress?.activeStageLab
 if (STATE.abortReason) {
   document.getElementById('abortBanner').innerHTML =
     `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Menu Option 7 (Start Fresh).</span></div>`;
+}
+
+// 0a. Run Complete — Next Steps Wizard Hero Card (Option A Boot Auto-Apply vs Option B BIOS + Phone QR)
+if (STATE.status === 'COMPLETED' && ROWS.length > 0) {
+  const bg0 = META.biosGuide || {};
+  const pbo0 = STATE.pboEnvelope || {};
+  const pboLine0 = pbo0.ppt
+    ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo0.ppt}W</code>, TDC <code>${pbo0.tdc}A</code>, EDC <code>${pbo0.edc}A</code>)`
+    : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
+  const chips0 = ROWS.map(r => `<span class="co-chip">C${r.LogicalCore}: ${r.BiosSign === 'Negative' ? 'Neg' : 'Pos'} ${r.BiosMagnitude}</span>`).join('');
+  const qrHtml0 = META.biosCheatSheetQrSvg
+    ? `<div class="qr-box">${META.biosCheatSheetQrSvg}<div class="qr-cap"><strong>Scan with Phone</strong><br/>Keep CO values on screen inside BIOS!</div></div>`
+    : '';
+  document.getElementById('nextStepsBanner').innerHTML = `
+    <div class="next-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <h2 style="margin:0;">Run Complete &mdash; Choose How to Keep Your Verified Undervolt</h2>
+        <span class="badge ok">Verified Profile (+${META.safetyBufferCo} buf)</span>
+      </div>
+      <div class="next-grid">
+        <div class="path-box">
+          <h3>Option A: Windows Boot Auto-Apply (Zero BIOS Entry)</h3>
+          <p style="margin:4px 0 8px;color:var(--muted);font-size:12.5px;">Easiest path (and required on locked A620 / OEM boards). Silently applies your verified CO &amp; thermal cap at startup with a 3-minute anti-bootloop safety guard:</p>
+          <p style="margin:0;">In <code>Run-Undervolty.bat</code> press <strong>B &rarr; 1</strong>, open the Live Web Dashboard (<code>http://localhost:8484</code>) and click <strong>Enable Auto-Apply</strong>, or run:</p>
+          <p style="margin:6px 0 0;"><code>pwsh .\\scripts\\Install-BootOverclock.ps1 -Install</code></p>
+        </div>
+        <div class="path-box">
+          <h3>Option B: Permanent ${esc(bg0.vendor || 'AM5')} UEFI BIOS Entry (Zero Background Tasks)</h3>
+          <div class="bios-flex">
+            <div style="flex:1;min-width:220px;">
+              <ol>
+                <li>Press <strong>${esc(bg0.entryKey || 'Del / F2')}</strong> &rarr; open <code>${esc(bg0.pboPath || 'Advanced -> AMD Overclocking -> PBO')}</code>.</li>
+                <li>Set <strong>PBO</strong> = <code>Advanced / Manual</code>. ${pboLine0}.</li>
+                <li>Set <strong>Thermal Throttle Limit</strong> = <code>${Math.round(META.effectiveMaxTempC)}&deg;C</code>${META.isX3d ? ' <em>(X3D safe cap)</em>' : ''}.</li>
+                <li>Open <code>${esc(bg0.curveOptimizerPath || 'Curve Optimizer')}</code> &rarr; <strong>Per Core</strong>, enter values below, press <strong>${esc(bg0.saveKey || 'F10')}</strong> to Save &amp; Exit.</li>
+              </ol>
+              <div class="co-chips">${chips0}</div>
+            </div>
+            ${qrHtml0}
+          </div>
+        </div>
+      </div>
+    </div>`;
 }
 
 // 0b. Silicon Lottery Community Ranking banner (when user opted in)

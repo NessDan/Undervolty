@@ -51,7 +51,34 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
 
 $script:DoctorCache = $null
 $script:DoctorCacheUtc = [DateTime]::MinValue
+$script:RamAdvisoryCache = $null
+$script:RamAdvisoryCacheUtc = [DateTime]::MinValue
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
+
+function Get-CachedRamAdvisory {
+    $ageSec = ([DateTime]::UtcNow - $script:RamAdvisoryCacheUtc).TotalSeconds
+    if ($null -ne $script:RamAdvisoryCache -and $ageSec -lt 60) {
+        return $script:RamAdvisoryCache
+    }
+    try {
+        $adv = Get-Am5RamAndBiosAdvisory
+        $script:RamAdvisoryCache = [ordered]@{
+            dimmCount     = $adv.DimmCount
+            totalGb       = $adv.TotalGb
+            perStickGb    = $adv.PerStickGb
+            configuredMts = $adv.ConfiguredMts
+            isDualRank    = $adv.IsDualRank
+            vendor        = $adv.Vendor
+            expoBiosPath  = $adv.ExpoBiosPath
+            ramLevel      = $adv.RamLevel
+            ramHeadline   = $adv.RamHeadline
+            ramAdvice     = $adv.RamAdvice
+            cpuBiosTip    = $adv.CpuBiosTip
+        }
+        $script:RamAdvisoryCacheUtc = [DateTime]::UtcNow
+    } catch {}
+    return $script:RamAdvisoryCache
+}
 $script:LanBound = $false
 $script:ListenPort = $Port
 $script:CachedLanIp = Get-LocalLanIPv4
@@ -133,6 +160,10 @@ function Get-StatusApiPayload {
             siliconLottery        = $null
             canSubmitTelemetry    = $false
             publicStatsUrl        = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
+            ramAdvisory           = Get-CachedRamAdvisory
+            biosGuide             = $null
+            biosCheatSheetText    = ''
+            biosCheatSheetQrSvg   = ''
             timestampUtc          = [DateTime]::UtcNow.ToString('O')
             progress              = [ordered]@{
                 phaseIndex            = 0
@@ -239,6 +270,16 @@ function Get-StatusApiPayload {
     }
     $stCodeNow = [string](Get-Prop $state 'status' 'RUNNING')
     $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)))
+    $pboNow = Get-Prop $state 'pboEnvelope' $null
+    $cheatText = ''
+    $cheatQrSvg = ''
+    if ($coreList.Count -gt 0) {
+        try {
+            $coArr = [int[]]@($coreList | ForEach-Object { [int]$_['finalCo'] })
+            $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            $cheatQrSvg = Get-QrCodeSvg -Text $cheatText -QuietZone 2
+        } catch {}
+    }
 
     return [ordered]@{
         ok                     = $true
@@ -265,6 +306,17 @@ function Get-StatusApiPayload {
         siliconLottery         = Get-Prop $state 'siliconLottery' $null
         canSubmitTelemetry     = $canSubmitTelem
         publicStatsUrl         = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
+        ramAdvisory            = Get-CachedRamAdvisory
+        biosGuide              = [ordered]@{
+            vendor             = $biosGuide.Vendor
+            entryKey           = $biosGuide.EntryKey
+            pboPath            = $biosGuide.PboPath
+            curveOptimizerPath = $biosGuide.CurveOptimizerPath
+            menuNote           = $biosGuide.MenuNote
+            saveKey            = $biosGuide.SaveKey
+        }
+        biosCheatSheetText     = $cheatText
+        biosCheatSheetQrSvg    = $cheatQrSvg
         timestampUtc           = [DateTime]::UtcNow.ToString('O')
         progress              = [ordered]@{
             phaseIndex            = $prog.PhaseIndex
@@ -608,6 +660,60 @@ function Invoke-TelemetrySubmitApi {
     return @{ StatusCode = 502; Payload = [ordered]@{ ok = $false; error = "Telemetry submission did not succeed: $($res.Reason)" } }
 }
 
+function Invoke-BootProfileApi {
+    param([Parameter(Mandatory)][string]$BodyText)
+    try { $req = $BodyText | ConvertFrom-Json -ErrorAction Stop }
+    catch { return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid JSON request body.' } } }
+
+    $action = ([string](Get-Prop $req 'action' '')).Trim().ToLowerInvariant()
+    if ($action -notin @('install', 'uninstall')) {
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid action '$action'. Allowed values: install, uninstall." } }
+    }
+
+    $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
+    if ($action -eq 'install' -and (-not (Test-Path -Path $applyPath))) {
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'No completed reports\Apply-FinalOverclock.ps1 script found yet. Finish a tuning run first.' } }
+    }
+
+    $bootScript = Join-Path $PSScriptRoot 'Install-BootOverclock.ps1'
+    if (-not (Test-Path -Path $bootScript)) {
+        return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Install-BootOverclock.ps1 not found.' } }
+    }
+
+    $pwshPath = (Get-Command pwsh).Source
+    $flag = if ($action -eq 'install') { '-Install' } else { '-Uninstall' }
+    try {
+        Start-Process -FilePath $pwshPath -Verb RunAs -Wait -WindowStyle Hidden `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bootScript`" $flag" | Out-Null
+        $tNow = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+        $enabled = ($null -ne $tNow)
+        $msg = if ($action -eq 'install') {
+            if ($enabled) { 'Boot Auto-Apply ENABLED! Your verified per-core CO & thermal cap will apply silently on every Windows startup (3-min anti-bootloop guard armed).' }
+            else { 'Elevated setup exited without registering Undervolty-ApplyBootProfile (UAC may have been cancelled).' }
+        } else {
+            if (-not $enabled) { 'Boot Auto-Apply DISABLED & removed cleanly.' }
+            else { 'Task still present (UAC may have been cancelled).' }
+        }
+        return @{
+            StatusCode = 200
+            Payload    = [ordered]@{
+                ok                   = ($action -eq 'install' -and $enabled) -or ($action -eq 'uninstall' -and (-not $enabled))
+                bootAutoApplyEnabled = $enabled
+                message              = $msg
+            }
+        }
+    }
+    catch {
+        return @{
+            StatusCode = 500
+            Payload    = [ordered]@{
+                ok    = $false
+                error = "Failed to run Install-BootOverclock.ps1 (UAC may have been cancelled): $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
 $script:SpaHtml = @'
 <!DOCTYPE html>
 <html lang="en">
@@ -701,6 +807,23 @@ $script:SpaHtml = @'
   .sl-gauge { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #94a3b8 0%, #38bdf8 45%, #fbbf24 78%, #34d399 100%); margin: 10px 0 8px; }
   .sl-dot { position: absolute; top: -4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid #0b0f17; box-shadow: 0 0 10px rgba(255,255,255,.85); transform: translateX(-50%); }
   .json-preview { display: none; margin-top: 12px; max-height: 260px; overflow: auto; background: #090e18; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-family: Consolas, monospace; font-size: 11px; color: #93c5fd; white-space: pre; }
+  .next-card { background: linear-gradient(135deg, rgba(52,211,153,.11), rgba(56,189,248,.10)); border: 1px solid rgba(52,211,153,.45); margin-bottom: 18px; display: none; }
+  .next-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; }
+  @media (max-width: 960px) { .next-grid { grid-template-columns: 1fr; } }
+  .path-box { background: rgba(11,17,30,.85); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .path-box h3 { margin: 0 0 6px; font-size: 14px; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .path-box ol { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: #cbd5e1; line-height: 1.55; }
+  .path-box li { margin-bottom: 5px; }
+  .bios-flex { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .bios-qr-box { width: 132px; flex-shrink: 0; text-align: center; background: #090e18; border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+  .bios-qr-box svg { width: 112px; height: 112px; margin: 0 auto 6px; border-radius: 6px; }
+  .bios-qr-cap { font-size: 10.5px; color: var(--muted); line-height: 1.3; }
+  .co-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .co-chip { font-family: Consolas, monospace; font-size: 11.5px; padding: 2px 7px; border-radius: 6px; background: rgba(52,211,153,.14); border: 1px solid rgba(52,211,153,.35); color: #a7f3d0; }
+  .ram-strip { display: none; margin-bottom: 12px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; border: 1px solid var(--border); background: #0c1322; }
+  .ram-strip.OK { border-color: rgba(52,211,153,.35); color: #a7f3d0; }
+  .ram-strip.TIP { border-color: rgba(56,189,248,.4); color: #bae6fd; }
+  .ram-strip.WARN { border-color: rgba(251,191,36,.45); color: #fde68a; background: rgba(251,191,36,.07); }
 </style>
 </head>
 <body>
@@ -733,6 +856,49 @@ $script:SpaHtml = @'
     <div class="bar-bg"><div class="bar-fill" id="progressFill"></div></div>
   </div>
 
+  <div class="card next-card" id="nextStepsCard">
+    <h2>
+      <span>Run Complete &mdash; Choose How to Keep Your Verified Undervolt</span>
+      <span class="badge ok" id="nextStepsProfileBadge">Verified Tune Ready</span>
+    </h2>
+    <div class="subtitle" style="margin-bottom:12px;">
+      During discovery, Undervolty applied offsets temporarily in Windows so crashes safely reset to stock. Pick <strong>Option A</strong> (1-click automatic Windows boot apply) or <strong>Option B</strong> (enter permanently in UEFI BIOS &mdash; zero background tasks).
+    </div>
+    <div class="next-grid">
+      <div class="path-box">
+        <h3>
+          <span>Option A: 1-Click Windows Boot Auto-Apply</span>
+          <span class="badge" id="bootAutoBadge">Checking...</span>
+        </h3>
+        <div class="subtitle" style="margin-bottom:10px;">
+          Easiest option (and required on locked A620 / OEM boards with no BIOS Curve Optimizer menu). Silently applies your verified per-core CO &amp; thermal cap at every Windows startup with a <strong>3-minute anti-bootloop guard</strong>.
+        </div>
+        <div class="actions">
+          <button class="btn primary" id="bootInstallBtn" onclick="toggleBootProfile('install')">Enable Auto-Apply on Windows Boot</button>
+          <button class="btn danger" id="bootUninstallBtn" onclick="toggleBootProfile('uninstall')" style="display:none;">Disable Boot Auto-Apply</button>
+        </div>
+        <div class="toast" id="bootToast"></div>
+      </div>
+      <div class="path-box">
+        <h3>
+          <span id="biosPathTitle">Option B: Permanent UEFI BIOS Entry</span>
+          <button class="btn" style="padding:4px 10px;font-size:11.5px;" onclick="copyBiosCheatSheet()">Copy BIOS Values</button>
+        </h3>
+        <div class="bios-flex">
+          <div style="flex:1;min-width:240px;">
+            <div class="subtitle" id="biosMenuNote"></div>
+            <ol id="biosStepsList"></ol>
+            <div class="co-chips" id="biosCoChips"></div>
+          </div>
+          <div class="bios-qr-box" id="biosQrWrap" style="display:none;">
+            <div id="biosQrSvgBox"></div>
+            <div class="bios-qr-cap"><strong>Scan with Phone</strong><br/>Keep your CO numbers on screen while inside BIOS!</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="kpis" id="kpiGrid"></div>
 
   <div class="card" style="margin-bottom:18px;">
@@ -740,6 +906,7 @@ $script:SpaHtml = @'
       <span id="controlTitle">Launch &amp; Run Control</span>
       <span class="subtitle" id="controlSub">Loopback-only elevated launcher &bull; Zero AutoLogon needed</span>
     </h2>
+    <div class="ram-strip" id="ramAdvisoryStrip"></div>
     <div class="profiles" id="profileCards">
       <div class="prof-opt" data-profile="Express" onclick="selectProfile('Express')">
         <div class="prof-name">Express <span class="prof-live-tag">RUNNING NOW</span></div>
@@ -850,6 +1017,42 @@ let completedSourceProfile = '';
 let pollingActive = true;
 let pollTimer = null;
 let effectiveMaxTempC = 92;
+let latestBiosCheatSheet = '';
+
+async function toggleBootProfile(action) {
+  const toastEl = document.getElementById('bootToast');
+  const btn = document.getElementById(action === 'install' ? 'bootInstallBtn' : 'bootUninstallBtn');
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = action === 'install' ? 'Installing (approve UAC)...' : 'Removing (approve UAC)...';
+  try {
+    const res = await fetch('/api/boot-profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ action })
+    });
+    const data = await res.json();
+    toastEl.textContent = data.message || data.error || 'Done.';
+    toastEl.className = 'toast ' + (data.ok ? 'ok' : 'err');
+    await refreshAll();
+  } catch (err) {
+    toastEl.textContent = 'Boot Auto-Apply update failed: ' + err.message;
+    toastEl.className = 'toast err';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+}
+
+async function copyBiosCheatSheet() {
+  if (!latestBiosCheatSheet) return;
+  try {
+    await navigator.clipboard.writeText(latestBiosCheatSheet);
+    showToast('Copied BIOS values: ' + latestBiosCheatSheet, true);
+  } catch {
+    prompt('Copy BIOS values:', latestBiosCheatSheet);
+  }
+}
 
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
@@ -1210,7 +1413,63 @@ async function loadStatus() {
     document.getElementById('biosPathHint').textContent = `${hw.biosGuideVendor} BIOS: ${hw.biosGuidePath}`;
   }
 
+  // Render RAM & BIOS Pre-Flight Advisory inside Launch Control
+  const ramStrip = document.getElementById('ramAdvisoryStrip');
+  const ra = d.ramAdvisory || null;
+  if (ramStrip && ra && ra.dimmCount > 0) {
+    ramStrip.style.display = 'block';
+    ramStrip.className = 'ram-strip ' + (ra.ramLevel || 'INFO');
+    ramStrip.innerHTML = `<strong>[${esc(ra.ramLevel)}] RAM Pre-Flight (${esc(ra.vendor)}):</strong> ${esc(ra.ramHeadline)}<br/><span style="color:#cbd5e1;font-size:12px;">${esc(ra.ramAdvice)}</span>`;
+  } else if (ramStrip) {
+    ramStrip.style.display = 'none';
+  }
+
+  // Render prominent "Run Complete — Next Steps" Hero Card when status === COMPLETED
+  const nextCard = document.getElementById('nextStepsCard');
   const cores = d.cores || [];
+  if (nextCard && st === 'COMPLETED' && cores.length > 0) {
+    nextCard.style.display = 'block';
+    document.getElementById('nextStepsProfileBadge').textContent = (d.profileName || 'Completed') + ' Verified (+' + (d.safetyBufferCo ?? 1) + ' buf)';
+    const bootBadge = document.getElementById('bootAutoBadge');
+    const bootInst = document.getElementById('bootInstallBtn');
+    const bootUninst = document.getElementById('bootUninstallBtn');
+    bootBadge.className = 'badge ' + (d.bootAutoApplyEnabled ? 'ok' : '');
+    bootBadge.textContent = d.bootAutoApplyEnabled ? 'ACTIVE ON EVERY BOOT' : 'Not Installed';
+    if (!isLocalHost) {
+      bootInst.style.display = 'none';
+      bootUninst.style.display = 'none';
+    } else {
+      bootInst.style.display = d.bootAutoApplyEnabled ? 'none' : 'inline-flex';
+      bootUninst.style.display = d.bootAutoApplyEnabled ? 'inline-flex' : 'none';
+    }
+
+    const bg = d.biosGuide || {};
+    const pbo = d.pboEnvelope || {};
+    const vName = bg.vendor || hw?.biosGuideVendor || 'AM5';
+    document.getElementById('biosPathTitle').textContent = `Option B: Permanent ${vName} UEFI BIOS Entry`;
+    document.getElementById('biosMenuNote').textContent = bg.menuNote || '';
+    const pboTxtLine = pbo.ppt
+      ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo.ppt}W</code>, TDC <code>${pbo.tdc}A</code>, EDC <code>${pbo.edc}A</code>)`
+      : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
+    document.getElementById('biosStepsList').innerHTML = `
+      <li>Reboot and press <strong>${esc(bg.entryKey || 'Del / F2')}</strong> &rarr; open <code>${esc(bg.pboPath || 'Advanced -> AMD Overclocking -> Precision Boost Overdrive')}</code>.</li>
+      <li>Set <strong>Precision Boost Overdrive</strong> = <code>Advanced / Manual</code>. ${pboTxtLine}.</li>
+      <li>Set <strong>Platform Thermal Throttle Limit</strong> = <code>${Math.round(effectiveMaxTempC)}&deg;C</code>${hw?.isX3d ? ' <em>(X3D V-Cache protection)</em>' : ''}.</li>
+      <li>Open <code>${esc(bg.curveOptimizerPath || 'Curve Optimizer')}</code> &rarr; set <strong>Per Core</strong> and enter each core's Sign &amp; Magnitude below, then press <strong>${esc(bg.saveKey || 'F10')}</strong> to Save &amp; Exit.</li>`;
+    document.getElementById('biosCoChips').innerHTML = cores.map(c =>
+      `<span class="co-chip">C${c.logicalCore}: ${esc(c.biosSign === 'Negative' ? 'Neg' : 'Pos')} ${c.biosMagnitude}</span>`
+    ).join('');
+    latestBiosCheatSheet = d.biosCheatSheetText || '';
+    const qrWrap = document.getElementById('biosQrWrap');
+    if (d.biosCheatSheetQrSvg) {
+      qrWrap.style.display = 'block';
+      document.getElementById('biosQrSvgBox').innerHTML = d.biosCheatSheetQrSvg;
+    } else {
+      qrWrap.style.display = 'none';
+    }
+  } else if (nextCard) {
+    nextCard.style.display = 'none';
+  }
   const avgCo = cores.length ? (cores.reduce((a,c)=>a+c.finalCo, 0) / cores.length).toFixed(1) : '—';
   const soakHrs = ((d.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
   const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt || 'BIOS'}W / ${d.pboEnvelope.fmaxMhz || 'Auto'}MHz` : 'Pending';
@@ -1438,6 +1697,21 @@ function Invoke-HandleRequest {
             Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 6 -Compress)
             return
         }
+        if ($method -eq 'POST' -and $path -eq '/api/boot-profile') {
+            if (-not (Test-IsLoopbackClient -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Boot Auto-Apply can only be configured from the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
+            if (-not (Test-PostCsrfSafe -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
+                return
+            }
+            $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+            $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $result = Invoke-BootProfileApi -BodyText $bodyText
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 6 -Compress)
+            return
+        }
         if ($method -eq 'POST' -and $path -eq '/api/stop') {
             if (-not (Test-PostCsrfSafe -Request $req)) {
                 Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
@@ -1544,6 +1818,16 @@ if ($SelfTest) {
         $rSubmitNoCsrf = & $invokeTest 'POST' '/api/telemetry/submit' '{"optIn":true}' @{}
         if ($rSubmitNoCsrf.StatusCode -ne 403) {
             throw "SelfTest POST /api/telemetry/submit without CSRF expected HTTP 403, got $($rSubmitNoCsrf.StatusCode)"
+        }
+
+        $rBootNoCsrf = & $invokeTest 'POST' '/api/boot-profile' '{"action":"install"}' @{}
+        if ($rBootNoCsrf.StatusCode -ne 403) {
+            throw "SelfTest POST /api/boot-profile without CSRF expected HTTP 403, got $($rBootNoCsrf.StatusCode)"
+        }
+
+        $rBootBadAct = & $invokeTest 'POST' '/api/boot-profile' '{"action":"malicious"}' @{ 'X-Undervolty-UI' = '1' }
+        if ($rBootBadAct.StatusCode -ne 400) {
+            throw "SelfTest POST /api/boot-profile invalid action expected HTTP 400, got $($rBootBadAct.StatusCode)"
         }
 
         $rDoc = & $invokeTest 'GET' '/api/doctor'
