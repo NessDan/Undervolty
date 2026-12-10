@@ -951,6 +951,48 @@ if (Test-Path -Path $repoStatePath) {
     }
 }
 
+# Verify Setup-Environment.ps1 pins a FULL 40-char ZenStates-Core SHA, extracts zero-git HTTPS ZIP cleanly, and rejects short SHAs
+$setupPath = Join-Path $repoRoot 'scripts\Setup-Environment.ps1'
+$setupRaw = Get-Content -Path $setupPath -Raw
+$pinMatch = [regex]::Match($setupRaw, '\$zsPinCommit\s*=\s*''([0-9a-fA-F]+)''')
+Assert-True ($pinMatch.Success -and $pinMatch.Groups[1].Value -match '^[0-9a-f]{40}$') "Setup-Environment.ps1 pins a full 40-character ZenStates-Core SHA (got '$($pinMatch.Groups[1].Value)')"
+
+$csprojRaw = Get-Content -Path (Join-Path $repoRoot 'src\SmuCtl\SmuCtl.csproj') -Raw
+Assert-True ($csprojRaw -match '<SmuCtlTfm' -and $csprojRaw -match 'net10\.0-windows' -and $csprojRaw -match 'net9\.0-windows' -and $csprojRaw -match 'net8\.0-windows') "SmuCtl.csproj supports configurable SmuCtlTfm across .NET 8 / 9 / 10 SDKs"
+
+$simZsDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-zs-test-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simZsDir | Out-Null
+    $setupAst = [System.Management.Automation.Language.Parser]::ParseFile($setupPath, [ref]$null, [ref]$null)
+    $zsFnAst = $setupAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-ZenStatesCoreSource' }, $true)
+    Assert-True ($null -ne $zsFnAst) "Located Install-ZenStatesCoreSource helper in Setup-Environment.ps1"
+
+    # 1. Verify abbreviated 7-char SHA is rejected immediately
+    $shortShaRejected = $false
+    try {
+        $sbShort = [scriptblock]::Create($zsFnAst.Extent.Text + "`nInstall-ZenStatesCoreSource -DestinationDir `$args[0] -CommitSha '869b7e8'")
+        & $sbShort (Join-Path $simZsDir 'dest-short')
+    } catch {
+        if ($_.Exception.Message -match 'full 40-character') { $shortShaRejected = $true }
+    }
+    Assert-True $shortShaRejected "Install-ZenStatesCoreSource rejects abbreviated 7-char commit SHAs"
+
+    # 2. Verify zero-git ZIP archive extraction produces DestinationDir\ZenStates-Core.csproj cleanly
+    $testSha = '869b7e82572337e5a673e92230edc92bddf0e44b'
+    $mockSrcFolder = Join-Path $simZsDir "ZenStates-Core-$testSha"
+    New-Item -ItemType Directory -Force -Path $mockSrcFolder | Out-Null
+    Set-Content -Path (Join-Path $mockSrcFolder 'ZenStates-Core.csproj') -Value '<Project Sdk="Microsoft.NET.Sdk" />' -Encoding utf8NoBOM
+    $mockZip = Join-Path $simZsDir 'mock-zs.zip'
+    Compress-Archive -Path $mockSrcFolder -DestinationPath $mockZip -Force
+    $mockDest = Join-Path $simZsDir 'vendor\ZenStates-Core-src'
+    $sbZip = [scriptblock]::Create($zsFnAst.Extent.Text + "`nInstall-ZenStatesCoreSource -DestinationDir `$args[0] -CommitSha `$args[1] -LocalZipOverride `$args[2]")
+    & $sbZip $mockDest $testSha $mockZip
+    Assert-True (Test-Path (Join-Path $mockDest 'ZenStates-Core.csproj')) "Install-ZenStatesCoreSource extracts GitHub-style commit ZIP cleanly without requiring git"
+}
+finally {
+    Remove-Item $simZsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Verify Run-Undervolty.bat remains 100% pure ASCII (<= 127)
 $batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-Undervolty.bat'))
 $nonAsciiCount = @($batBytes | Where-Object { $_ -gt 127 }).Count

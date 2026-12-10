@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/Tests-181%20Passing-38BDF8?style=for-the-badge" alt="181 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-185%2B%20Passing-38BDF8?style=for-the-badge" alt="185+ Tests Passing" />
   <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 
@@ -122,9 +122,9 @@ Choose how fast or how deep you want to go *(estimates for **6C–8C** CPUs; per
 ### Requirements
 - **CPU:** Any AMD AM5 Ryzen 7000 / 7000X3D / 8000G / 8000F / 9000 / 9000X3D processor (6–16 cores, SMT On or Off)
 - **Motherboard:** Any AM5 chipset (X870E, X870, X670E, X670, B850, B840, B650E, B650, A620)
-- **OS & Runtime:** Windows 10/11 64-bit, **PowerShell 7 (`pwsh`)**, and Administrator privileges for live SMU access
+- **OS & Runtime:** Windows 10/11 64-bit, **PowerShell 7 (`pwsh`)** *(auto-offered via `winget` on first launch if missing)*, and Administrator privileges for live SMU access
   - Signed **PawnIO** driver installs automatically during Setup
-  - **`.NET 10 SDK` + `git`** are used automatically by Setup to build `bin\SmuCtl\SmuCtl.exe` from a source clone (`winget install --id Microsoft.DotNet.SDK.10 -e`), or skipped automatically when a prebuilt `bin\SmuCtl\SmuCtl.exe` is already present
+  - **`git` is NOT required** — Setup downloads pinned `ZenStates-Core` directly over HTTPS (with full-SHA `git` fallback), supports **`.NET 8 / 9 / 10` SDK**, and automatically installs `.NET 10 SDK` via `winget` if needed to build `bin\SmuCtl\SmuCtl.exe` (or reuses an up-to-date `SmuCtl.exe`)
   - Missing 7-Zip is handled automatically via standalone `7zr.exe`
 
 ### 1. BIOS Pre-Flight *(5 Minutes)*

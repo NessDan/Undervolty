@@ -4,6 +4,23 @@ cd /d "%~dp0"
 
 where pwsh >nul 2>&1
 if errorlevel 1 (
+    if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" set "PATH=%ProgramFiles%\PowerShell\7;%PATH%"
+)
+where pwsh >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] PowerShell 7 ^(pwsh^) was not found on this PC.
+    where winget >nul 2>&1
+    if not errorlevel 1 (
+        set "instPwsh="
+        set /p "instPwsh=Install PowerShell 7 automatically now via winget? (Y/n): "
+        if /i not "%instPwsh%"=="N" (
+            winget install --id Microsoft.PowerShell -e --accept-source-agreements --accept-package-agreements
+            if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" set "PATH=%ProgramFiles%\PowerShell\7;%PATH%"
+        )
+    )
+)
+where pwsh >nul 2>&1
+if errorlevel 1 (
     echo [ERROR] PowerShell 7 ^(pwsh^) is required but was not found in PATH.
     echo Install it with: winget install --id Microsoft.PowerShell -e
     pause

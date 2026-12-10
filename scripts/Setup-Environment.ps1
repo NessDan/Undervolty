@@ -117,6 +117,103 @@ function Find-LocalCoreCyclerProgramDir {
     return ''
 }
 
+function Install-ZenStatesCoreSource {
+    param(
+        [Parameter(Mandatory)][string]$DestinationDir,
+        [Parameter(Mandatory)][string]$CommitSha,
+        [string]$LocalZipOverride = ''
+    )
+    if ($CommitSha -notmatch '^[0-9a-fA-F]{40}$') {
+        throw "ZenStates-Core CommitSha must be a full 40-character hexadecimal SHA-1 (got '$CommitSha'); GitHub rejects abbreviated short SHAs."
+    }
+    $shaLower = $CommitSha.ToLowerInvariant()
+    $shortSha = $shaLower.Substring(0, 7)
+
+    if (Test-Path -Path $DestinationDir) {
+        Remove-Item -Path $DestinationDir -Recurse -Force
+    }
+
+    # Primary method: Zero-git HTTPS GitHub commit ZIP archive (works on every Windows 10/11 PC without Git installed!)
+    $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-zs-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+    try {
+        $zipFile = if (-not [string]::IsNullOrWhiteSpace($LocalZipOverride)) {
+            $LocalZipOverride
+        } else {
+            $dlZip = Join-Path $stageRoot "ZenStates-Core-$shortSha.zip"
+            $zipUrl = "https://github.com/irusanov/ZenStates-Core/archive/$shaLower.zip"
+            Write-Host "[2/8] Downloading ZenStates-Core source ($shortSha, native net8.0-windows pure PawnIO)..." -ForegroundColor Yellow
+            $dlOk = $false
+            try {
+                Invoke-WebRequest -Uri $zipUrl -OutFile $dlZip -UseBasicParsing
+                if ((Test-Path -Path $dlZip) -and (Get-Item -Path $dlZip).Length -gt 50000) { $dlOk = $true }
+            } catch {
+                $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+                if (Test-Path -Path $curlExe) {
+                    & $curlExe -fsSL -o $dlZip $zipUrl
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $dlZip) -and (Get-Item -Path $dlZip).Length -gt 50000) { $dlOk = $true }
+                }
+            }
+            if ($dlOk) { $dlZip } else { '' }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($zipFile) -and (Test-Path -Path $zipFile)) {
+            $extDir = Join-Path $stageRoot 'extracted'
+            Expand-Archive -Path $zipFile -DestinationPath $extDir -Force
+            $foundCsproj = Get-ChildItem -Path $extDir -Filter 'ZenStates-Core.csproj' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $foundCsproj) {
+                $parentDir = Split-Path -Parent $DestinationDir
+                if (-not (Test-Path -Path $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+                Move-Item -Path $foundCsproj.Directory.FullName -Destination $DestinationDir -Force
+                if (Test-Path -Path (Join-Path $DestinationDir 'ZenStates-Core.csproj')) {
+                    return
+                }
+            }
+        }
+    }
+    finally {
+        Remove-Item -Path $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Fallback method: git fetch using the FULL 40-character commit SHA (GitHub upload-pack accepts full 40-hex SHAs)
+    $gitCmd = Get-Command -Name 'git' -ErrorAction SilentlyContinue
+    if ($null -ne $gitCmd) {
+        Write-Host "[2/8] Fetching ZenStates-Core via git ($shortSha)..." -ForegroundColor Yellow
+        if (Test-Path -Path $DestinationDir) { Remove-Item -Path $DestinationDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $DestinationDir | Out-Null
+        & git -C $DestinationDir init | Out-Null
+        & git -C $DestinationDir remote add origin https://github.com/irusanov/ZenStates-Core.git
+        & git -C $DestinationDir fetch --depth 1 origin $shaLower
+        if ($LASTEXITCODE -eq 0) {
+            & git -C $DestinationDir checkout FETCH_HEAD | Out-Null
+            if (Test-Path -Path (Join-Path $DestinationDir 'ZenStates-Core.csproj')) {
+                return
+            }
+        }
+    }
+
+    throw "Failed to download ZenStates-Core source ($shaLower) via GitHub HTTPS ZIP or git. Check your internet connection and re-run setup."
+}
+
+function Resolve-DotnetSdkTfm {
+    $dotnetDir = Join-Path $env:ProgramFiles 'dotnet'
+    $dotnetExe = Join-Path $dotnetDir 'dotnet.exe'
+    $dotnetCmd = Get-Command -Name 'dotnet' -ErrorAction SilentlyContinue
+    if ($null -eq $dotnetCmd -and (Test-Path -Path $dotnetExe)) {
+        $env:Path = "$dotnetDir;$env:Path"
+        $dotnetCmd = Get-Command -Name 'dotnet' -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $dotnetCmd) { return '' }
+
+    try {
+        $sdkOut = (& dotnet --list-sdks 2>&1 | Out-String)
+        if ($sdkOut -match '(?m)^10\.') { return 'net10.0-windows' }
+        if ($sdkOut -match '(?m)^9\.')  { return 'net9.0-windows' }
+        if ($sdkOut -match '(?m)^8\.')  { return 'net8.0-windows' }
+    } catch {}
+    return ''
+}
+
 Write-Host "=== Undervolty AM5 Environment Setup (Profile: $Profile) ===" -ForegroundColor Cyan
 
 # 1. Install PawnIO signed kernel driver
@@ -145,39 +242,52 @@ if (-not $SkipPawnIO) {
     }
 }
 
-# 2. Build SmuCtl.exe from source (or reuse prebuilt binary cleanly on fresh PCs without .NET 10 SDK)
+# 2. Build SmuCtl.exe from source (or reuse up-to-date prebuilt binary cleanly)
 $zsSrcDir = Join-Path $root 'vendor\ZenStates-Core-src'
-$zsPinCommit = '869b7e8'
+$zsPinCommit = '869b7e82572337e5a673e92230edc92bddf0e44b'
 $prebuiltSmuCtl = Test-Path -Path $cfg.Paths.SmuCtlExe
-$dotnetCmd = Get-Command -Name 'dotnet' -ErrorAction SilentlyContinue
-$hasDotnet10Sdk = $false
-if ($null -ne $dotnetCmd) {
+$targetTfm = Resolve-DotnetSdkTfm
+
+$prebuiltUpToDate = $false
+if ($prebuiltSmuCtl -and (-not $ForceRebuild)) {
     try {
-        $sdkOut = (& dotnet --list-sdks 2>&1 | Out-String)
-        if ($sdkOut -match '(?m)^10\.') { $hasDotnet10Sdk = $true }
+        $exeUtc = (Get-Item -Path $cfg.Paths.SmuCtlExe).LastWriteTimeUtc
+        $srcFiles = @(
+            (Join-Path $root 'src\SmuCtl\Program.cs'),
+            (Join-Path $root 'src\SmuCtl\SmuCtl.csproj')
+        )
+        $newestSrcUtc = [DateTime]::MinValue
+        foreach ($sf in $srcFiles) {
+            if (Test-Path -Path $sf) {
+                $st = (Get-Item -Path $sf).LastWriteTimeUtc
+                if ($st -gt $newestSrcUtc) { $newestSrcUtc = $st }
+            }
+        }
+        if ($exeUtc -ge $newestSrcUtc) { $prebuiltUpToDate = $true }
     } catch {}
 }
 
-if ($prebuiltSmuCtl -and (-not $ForceRebuild) -and (-not $hasDotnet10Sdk)) {
-    Write-Host "[2/8] Using prebuilt SmuCtl.exe at $($cfg.Paths.SmuCtlExe) (.NET 10 SDK not detected; pass -ForceRebuild with .NET 10 SDK to rebuild from source)." -ForegroundColor Green
+if ($prebuiltSmuCtl -and (-not $ForceRebuild) -and ($prebuiltUpToDate -or [string]::IsNullOrWhiteSpace($targetTfm))) {
+    Write-Host "[2/8] Using existing SmuCtl.exe at $($cfg.Paths.SmuCtlExe) (up-to-date; pass -ForceRebuild to rebuild from source)." -ForegroundColor Green
 }
 else {
-    if (-not $hasDotnet10Sdk) {
-        throw ".NET 10 SDK is required to build SmuCtl.exe from source (not found in PATH / 'dotnet --list-sdks'). Install it with: winget install --id Microsoft.DotNet.SDK.10 -e"
+    if ([string]::IsNullOrWhiteSpace($targetTfm)) {
+        $winget = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
+        if ($null -ne $winget) {
+            Write-Host "[2/8] .NET SDK not found — auto-installing Microsoft .NET 10 SDK via winget..." -ForegroundColor Yellow
+            & winget install --id Microsoft.DotNet.SDK.10 -e --accept-source-agreements --accept-package-agreements
+            $targetTfm = Resolve-DotnetSdkTfm
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($targetTfm)) {
+        throw ".NET 8/9/10 SDK is required to build SmuCtl.exe from source (not found in PATH / 'dotnet --list-sdks'). Install it with: winget install --id Microsoft.DotNet.SDK.10 -e"
     }
     if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
-        Write-Host "[2/8] Cloning ZenStates-Core source ($zsPinCommit, native net8.0-windows pure PawnIO)..." -ForegroundColor Yellow
-        if (Test-Path $zsSrcDir) { Remove-Item $zsSrcDir -Recurse -Force }
-        New-Item -ItemType Directory -Force -Path $zsSrcDir | Out-Null
-        & git -C $zsSrcDir init | Out-Null
-        & git -C $zsSrcDir remote add origin https://github.com/irusanov/ZenStates-Core.git
-        & git -C $zsSrcDir fetch --depth 1 origin $zsPinCommit
-        if ($LASTEXITCODE -ne 0) { throw "Failed to fetch ZenStates-Core commit $zsPinCommit." }
-        & git -C $zsSrcDir checkout FETCH_HEAD | Out-Null
+        Install-ZenStatesCoreSource -DestinationDir $zsSrcDir -CommitSha $zsPinCommit
     }
     Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
-    Write-Host "[2/8] Building SmuCtl.exe (.NET 10 Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
-    & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release -o (Join-Path $root 'bin\SmuCtl') --nologo
+    Write-Host "[2/8] Building SmuCtl.exe ($targetTfm Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
+    & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release "-p:SmuCtlTfm=$targetTfm" -o (Join-Path $root 'bin\SmuCtl') --nologo
     if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
     Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
 }
