@@ -354,6 +354,66 @@ function Clear-ActiveRunHeartbeat {
     } catch {}
 }
 
+function Get-LiveOrchestratorWmiProcesses {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [object[]]$CandidateProcesses = $null
+    )
+    $procs = @(if ($null -ne $CandidateProcesses) {
+        $CandidateProcesses | Where-Object {
+            $cmd = [string](Get-Prop $_ 'CommandLine' '')
+            $cmd -like '*Start-OverclockFinder.ps1*' -and ([int](Get-Prop $_ 'ProcessId' 0) -ne $PID)
+        }
+    } else {
+        try {
+            Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $cmd = [string](Get-Prop $_ 'CommandLine' '')
+                    $cmd -like '*Start-OverclockFinder.ps1*' -and ([int]$_.ProcessId -ne $PID)
+                }
+        } catch {}
+    })
+    if ($procs.Count -eq 0) { return @() }
+
+    # If active_run.json is absent AND state.json exists with status != 'RUNNING',
+    # filter out idle '-NoExit' console windows left open from before the run finished!
+    $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
+    $stPath = $Config.Paths.StateFile
+    if ((-not (Test-Path -Path $hbPath)) -and (-not [string]::IsNullOrWhiteSpace($stPath)) -and (Test-Path -Path $stPath)) {
+        try {
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $fs = [System.IO.FileStream]::new($stPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $rawSt = try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+            if (-not [string]::IsNullOrWhiteSpace($rawSt)) {
+                $stObj = $rawSt | ConvertFrom-Json
+                $stStatus = [string](Get-Prop $stObj 'status' '')
+                if ($stStatus -ne 'RUNNING') {
+                    $updVal = Get-Prop $stObj 'updatedUtc' (Get-Prop $stObj 'completedUtc' $null)
+                    $updUtc = [DateTime]::MinValue
+                    if ($updVal -is [DateTime]) {
+                        $updUtc = $updVal.ToUniversalTime()
+                    } elseif (-not [string]::IsNullOrWhiteSpace([string]$updVal)) {
+                        $updUtc = ([DateTime]::Parse([string]$updVal, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime()
+                    }
+                    $procs = @($procs | Where-Object {
+                        $cd = Get-Prop $_ 'CreationDate' $null
+                        if ($null -eq $cd) { return $false }
+                        try {
+                            $cdUtc = ([DateTime]$cd).ToUniversalTime()
+                            # Keep only processes launched AFTER the finished state was written (e.g. a brand-new run starting up)
+                            return ($updUtc -gt [DateTime]::MinValue -and $cdUtc -gt $updUtc.AddSeconds(2))
+                        } catch { return $false }
+                    })
+                }
+            }
+        } catch {}
+    }
+    return $procs
+}
+
 function Get-ActiveRunInfo {
     param([Parameter(Mandatory)]$Config)
 
@@ -386,13 +446,9 @@ function Get-ActiveRunInfo {
         } catch {}
     }
 
-    # Layer 2: Win32_Process CommandLine scan (works when same elevation or Admin/SYSTEM)
+    # Layer 2: Win32_Process CommandLine scan (works when same elevation or Admin/SYSTEM, ignoring finished -NoExit windows)
     try {
-        $wmiProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object {
-                $cmd = [string](Get-Prop $_ 'CommandLine' '')
-                $cmd -like '*Start-OverclockFinder.ps1*' -and ([int]$_.ProcessId -ne $PID)
-            })
+        $wmiProcs = @(Get-LiveOrchestratorWmiProcesses -Config $Config)
         if ($wmiProcs.Count -gt 0) {
             return [PSCustomObject]@{
                 IsActive    = $true

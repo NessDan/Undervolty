@@ -99,16 +99,7 @@ function Read-TextShared {
 }
 
 function Get-ActiveOrchestratorProcesses {
-    try {
-        return @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object {
-                $cmd = [string](Get-Prop $_ 'CommandLine' '')
-                $cmd -like '*Start-OverclockFinder.ps1*' -and ([int]$_.ProcessId -ne $PID)
-            })
-    }
-    catch {
-        return @()
-    }
+    return @(Get-LiveOrchestratorWmiProcesses -Config $cfg)
 }
 
 function Get-StatusApiPayload {

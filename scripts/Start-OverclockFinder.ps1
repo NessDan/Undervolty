@@ -564,17 +564,55 @@ function Ensure-BackgroundWebDashboard {
     param([int]$Port = 8484)
     if ($Simulate) { return }
     try {
+        $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
+        if (-not (Test-Path -Path $webScript)) { return }
+
+        # If port $Port is already open, verify any running Start-WebDashboard.ps1 isn't older than updated scripts on disk
+        if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250) {
+            try {
+                $watchedPaths = @(
+                    $webScript,
+                    (Join-Path $PSScriptRoot 'lib\Config.ps1'),
+                    (Join-Path $PSScriptRoot 'lib\QrCode.ps1'),
+                    (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
+                )
+                $newestScriptUtc = [DateTime]::MinValue
+                foreach ($wp in $watchedPaths) {
+                    if (Test-Path -Path $wp) {
+                        $wt = (Get-Item -Path $wp -ErrorAction SilentlyContinue).LastWriteTimeUtc
+                        if ($wt -gt $newestScriptUtc) { $newestScriptUtc = $wt }
+                    }
+                }
+                if ($newestScriptUtc -gt [DateTime]::MinValue) {
+                    $staleWebProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object {
+                            $cmd = [string](Get-Prop $_ 'CommandLine' '')
+                            if ($cmd -notlike '*Start-WebDashboard.ps1*') { return $false }
+                            $cd = Get-Prop $_ 'CreationDate' $null
+                            if ($null -eq $cd) { return $false }
+                            try { return (([DateTime]$cd).ToUniversalTime() -lt $newestScriptUtc) } catch { return $false }
+                        })
+                    if ($staleWebProcs.Count -gt 0) {
+                        foreach ($p in $staleWebProcs) {
+                            Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+                        }
+                        for ($w = 0; $w -lt 6; $w++) {
+                            Start-Sleep -Milliseconds 250
+                            if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200)) { break }
+                        }
+                    }
+                }
+            } catch {}
+        }
+
         if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
             $pwshExe = Resolve-PwshExecutable
-            $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
-            if (Test-Path -Path $webScript) {
-                Start-Process -FilePath $pwshExe `
-                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
-                    -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-                for ($i = 0; $i -lt 12; $i++) {
-                    Start-Sleep -Milliseconds 200
-                    if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200) { break }
-                }
+            Start-Process -FilePath $pwshExe `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
+                -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+            for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Milliseconds 200
+                if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 200) { break }
             }
         }
     } catch {}

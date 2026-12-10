@@ -770,6 +770,30 @@ try {
     Clear-ActiveRunHeartbeat -Config $hbCfg
     $hbCleared = Get-ActiveRunInfo -Config $hbCfg
     Assert-True (-not $hbCleared.IsActive) "Clear-ActiveRunHeartbeat cleanly resets IsActive=false"
+
+    # Regression: idle -NoExit console window left open after run COMPLETED must NOT report active, while newly launched run MUST
+    $doneUtc = [DateTime]::UtcNow
+    Save-JsonAtomic -Path $hbCfg.Paths.StateFile -Data @{
+        status       = 'COMPLETED'
+        profileName  = 'Standard'
+        updatedUtc   = $doneUtc.ToString('O')
+        completedUtc = $doneUtc.ToString('O')
+    }
+    $mockFinishedWindow = [PSCustomObject]@{
+        ProcessId    = 999991
+        CommandLine  = 'pwsh.exe -NoExit -File Start-OverclockFinder.ps1'
+        CreationDate = $doneUtc.AddHours(-2)
+    }
+    $mockNewLaunch = [PSCustomObject]@{
+        ProcessId    = 999992
+        CommandLine  = 'pwsh.exe -NoExit -File Start-OverclockFinder.ps1'
+        CreationDate = $doneUtc.AddSeconds(10)
+    }
+    $wmiOldOnly = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockFinishedWindow))
+    $wmiNewOnly = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockNewLaunch))
+    $wmiBoth    = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockFinishedWindow, $mockNewLaunch))
+    Assert-True ($wmiOldOnly.Count -eq 0) "Get-LiveOrchestratorWmiProcesses filters out finished -NoExit console window when active_run.json is gone and state is COMPLETED"
+    Assert-True ($wmiNewOnly.Count -eq 1 -and $wmiBoth.Count -eq 1 -and [int]$wmiBoth[0].ProcessId -eq 999992) "Get-LiveOrchestratorWmiProcesses retains newly launched orchestrator started after previous COMPLETED state"
 }
 finally {
     Remove-Item $simHbDir -Recurse -Force -ErrorAction SilentlyContinue
