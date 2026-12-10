@@ -21,17 +21,43 @@ function Get-Prop {
     return $Default
 }
 
+function Find-CoreCyclerFallbackToolDir {
+    param(
+        [Parameter(Mandatory)][string[]]$RelativeSubDirs,
+        [Parameter(Mandatory)][string]$ExpectedExeName
+    )
+    if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { return $null }
+    $downloadsDir = Join-Path $env:USERPROFILE 'Downloads'
+    if (-not (Test-Path $downloadsDir)) { return $null }
+    try {
+        $ccDirs = @(Get-ChildItem -Path $downloadsDir -Directory -Filter 'CoreCycler*' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending)
+        foreach ($cc in $ccDirs) {
+            foreach ($sub in $RelativeSubDirs) {
+                $candidate = Join-Path $cc.FullName $sub
+                if (Test-Path (Join-Path $candidate $ExpectedExeName)) {
+                    return $candidate
+                }
+            }
+        }
+    }
+    catch {
+        # Best-effort scan; never fail config loading
+    }
+    return $null
+}
+
 function Get-UndervoltConfig {
     param(
         [string]$ConfigPath = (Join-Path (Get-RepoRoot) 'config\config.json'),
-        [ValidateSet('Quick', 'Overnight', 'FullWeek')]
-        [string]$ProfileName = 'FullWeek'
+        [ValidateSet('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')]
+        [string]$ProfileName = 'Standard'
     )
     if (-not (Test-Path $ConfigPath)) {
         throw "Configuration file not found: $ConfigPath"
     }
     $raw = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
-    $prof = $raw.profiles.$ProfileName
+    $prof = Get-Prop $raw.profiles $ProfileName
     if ($null -eq $prof) {
         throw "Profile '$ProfileName' not found in $ConfigPath"
     }
@@ -44,32 +70,55 @@ function Get-UndervoltConfig {
         return (Join-Path $root $relOrAbs)
     }
 
-    $smuCtl = & $resolveTool $raw.tools.smuCtlPath
-    $ycDir = & $resolveTool $raw.tools.yCruncherDir
-    if (-not (Test-Path (Join-Path $ycDir 'y-cruncher.exe')) -and $raw.tools.fallbackYCruncherDir) {
-        $ycDir = $raw.tools.fallbackYCruncherDir
-    }
-    $p95Dir = & $resolveTool $raw.tools.prime95Dir
-    if (-not (Test-Path (Join-Path $p95Dir 'prime95.exe')) -and $raw.tools.fallbackPrime95Dir) {
-        $p95Dir = $raw.tools.fallbackPrime95Dir
+    $smuCtl = & $resolveTool ([string](Get-Prop $raw.tools 'smuCtlPath' 'bin\SmuCtl\SmuCtl.exe'))
+
+    # Resolve y-cruncher: vendor\y-cruncher -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    $ycDir = & $resolveTool ([string](Get-Prop $raw.tools 'yCruncherDir' 'vendor\y-cruncher'))
+    if (-not (Test-Path (Join-Path $ycDir 'y-cruncher.exe'))) {
+        $fbYc = [string](Get-Prop $raw.tools 'fallbackYCruncherDir' '')
+        if (-not [string]::IsNullOrWhiteSpace($fbYc) -and (Test-Path (Join-Path $fbYc 'y-cruncher.exe'))) {
+            $ycDir = $fbYc
+        }
+        else {
+            $autoYc = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\y-cruncher', 'y-cruncher') -ExpectedExeName 'y-cruncher.exe'
+            if ($autoYc) { $ycDir = $autoYc }
+        }
     }
 
+    # Resolve Prime95: vendor\prime95 -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    $p95Dir = & $resolveTool ([string](Get-Prop $raw.tools 'prime95Dir' 'vendor\prime95'))
+    if (-not (Test-Path (Join-Path $p95Dir 'prime95.exe'))) {
+        $fbP95 = [string](Get-Prop $raw.tools 'fallbackPrime95Dir' '')
+        if (-not [string]::IsNullOrWhiteSpace($fbP95) -and (Test-Path (Join-Path $fbP95 'prime95.exe'))) {
+            $p95Dir = $fbP95
+        }
+        else {
+            $autoP95 = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\p95', 'test_programs\prime95', 'p95', 'prime95') -ExpectedExeName 'prime95.exe'
+            if ($autoP95) { $p95Dir = $autoP95 }
+        }
+    }
+
+    $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
+    $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
+
     return [PSCustomObject]@{
-        RepoRoot    = $root
-        ConfigPath  = $ConfigPath
-        ProfileName = $ProfileName
-        Raw         = $raw
-        Safety      = $raw.safety
-        PboSweep    = $raw.pboSweep
-        Profile     = $prof
-        Paths       = [PSCustomObject]@{
+        RepoRoot                = $root
+        ConfigPath              = $ConfigPath
+        ProfileName             = $ProfileName
+        EffectiveSafetyBufferCo = $effectiveSafetyBufferCo
+        IncludeCinebench        = $includeCinebench
+        Raw                     = $raw
+        Safety                  = $raw.safety
+        PboSweep                = $raw.pboSweep
+        Profile                 = $prof
+        Paths                   = [PSCustomObject]@{
             SmuCtlExe    = $smuCtl
             YCruncherDir = $ycDir
             YCruncherExe = Join-Path $ycDir 'y-cruncher.exe'
             YCruncherBin = Join-Path $ycDir 'Binaries'
             Prime95Dir   = $p95Dir
             Prime95Exe   = Join-Path $p95Dir 'prime95.exe'
-            CinebenchExe = $raw.tools.cinebenchExe
+            CinebenchExe = [string](Get-Prop $raw.tools 'cinebenchExe' '')
             StateDir     = Join-Path $root 'state'
             StateFile    = Join-Path $root 'state\state.json'
             LogsDir      = Join-Path $root 'logs'
@@ -111,7 +160,20 @@ function Save-JsonAtomic {
     finally {
         $fs.Dispose()
     }
-    Move-Item -Path $tmp -Destination $Path -Force
+    # Retry atomic NTFS overwrite to survive transient reader handles (e.g., Web UI 2.5s poll)
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            [System.IO.File]::Move($tmp, $Path, $true)
+            break
+        }
+        catch {
+            if ($attempt -eq 5) {
+                Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    }
 }
 
 function Write-RunEvent {

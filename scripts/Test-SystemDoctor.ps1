@@ -1,0 +1,442 @@
+﻿#Requires -Version 7.0
+<#
+.SYNOPSIS
+    Pre-Flight AM5 System Doctor for undervolt-finder.
+.DESCRIPTION
+    Performs read-only readiness diagnostics across Windows, PawnIO, stress binaries,
+    conflicting overclock utilities, S3 sleep configuration, DDR5 capacity/speed,
+    BitLocker pre-boot PIN protection, boot recovery task status, and (when elevated)
+    live AMD Ryzen AM5 SMU checks (Zen 4/5 detection, X3D auto thermal cap, and
+    non-zero BIOS Curve Optimizer warnings).
+
+    Safe to run both non-elevated (read-only checks, marking Admin-only checks as INFO)
+    and elevated (full live SMU hardware checks).
+.EXAMPLE
+    .\scripts\Test-SystemDoctor.ps1
+    .\scripts\Test-SystemDoctor.ps1 -Json
+#>
+[CmdletBinding()]
+param(
+    [switch]$Json,
+    [string]$ConfigPath = ''
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'lib\Config.ps1')
+
+$cfg = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
+    Get-UndervoltConfig -ConfigPath $ConfigPath
+} else {
+    Get-UndervoltConfig
+}
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+
+$checks = [System.Collections.Generic.List[object]]::new()
+
+function Add-DoctorCheck {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('PASS', 'WARN', 'FAIL', 'INFO')][string]$Status,
+        [Parameter(Mandatory)][string]$Detail,
+        [string]$Fix = ''
+    )
+    $checks.Add([ordered]@{
+        name   = $Name
+        status = $Status
+        detail = $Detail
+        fix    = $Fix
+    })
+}
+
+# (a) PowerShell 7 & OS Version
+try {
+    $psVer = $PSVersionTable.PSVersion
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $osCaption = [string](Get-Prop $os 'Caption' ([Environment]::OSVersion.VersionString))
+    $osBuild = [int](Get-Prop $os 'BuildNumber' ([Environment]::OSVersion.Version.Build))
+    if ($psVer.Major -ge 7 -and $osBuild -ge 19041) {
+        Add-DoctorCheck -Name 'PowerShell & OS' -Status 'PASS' `
+            -Detail "PowerShell $($psVer.ToString()) on $($osCaption.Trim()) (Build $osBuild)."
+    }
+    elseif ($psVer.Major -ge 7) {
+        Add-DoctorCheck -Name 'PowerShell & OS' -Status 'WARN' `
+            -Detail "PowerShell $($psVer.ToString()) on older Windows build ($osBuild)." `
+            -Fix 'Windows 10 2004+ (Build 19041) or Windows 11 is recommended.'
+    }
+    else {
+        Add-DoctorCheck -Name 'PowerShell & OS' -Status 'FAIL' `
+            -Detail "PowerShell $($psVer.ToString()) detected; PowerShell 7.0+ is required." `
+            -Fix 'Install PowerShell 7: winget install --id Microsoft.PowerShell -e'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'PowerShell & OS' -Status 'INFO' `
+        -Detail "Could not query OS details: $($_.Exception.Message)"
+}
+
+# (b) PawnIO Kernel Driver
+try {
+    $pawnDrv = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue
+    if ($null -ne $pawnDrv) {
+        $drvState = [string](Get-Prop $pawnDrv 'State' 'Unknown')
+        if ($drvState -eq 'Running') {
+            Add-DoctorCheck -Name 'PawnIO Driver' -Status 'PASS' `
+                -Detail 'PawnIO signed kernel driver is installed and Running.'
+        }
+        else {
+            Add-DoctorCheck -Name 'PawnIO Driver' -Status 'WARN' `
+                -Detail "PawnIO driver is installed but currently '$drvState'." `
+                -Fix 'Reboot once after installation or re-run scripts/Setup-Environment.ps1 as Administrator.'
+        }
+    }
+    else {
+        Add-DoctorCheck -Name 'PawnIO Driver' -Status 'FAIL' `
+            -Detail 'PawnIO kernel driver is not installed (required for live Ryzen SMU Curve Optimizer control).' `
+            -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to install PawnIO automatically.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'PawnIO Driver' -Status 'INFO' `
+        -Detail "Unable to inspect PawnIO service status: $($_.Exception.Message)" `
+        -Fix 'Run Setup-Environment.ps1 (Menu Option 1) if PawnIO is not installed.'
+}
+
+# (c) Tooling Binaries (SmuCtl.exe + y-cruncher + prime95)
+$smuExists = Test-Path -Path $cfg.Paths.SmuCtlExe
+$ycExists = Test-Path -Path $cfg.Paths.YCruncherExe
+$p95Exists = Test-Path -Path $cfg.Paths.Prime95Exe
+$missingTools = [System.Collections.Generic.List[string]]::new()
+if (-not $smuExists) { $missingTools.Add('SmuCtl.exe') }
+if (-not $ycExists)  { $missingTools.Add('y-cruncher.exe') }
+if (-not $p95Exists) { $missingTools.Add('prime95.exe') }
+
+if ($missingTools.Count -eq 0) {
+    Add-DoctorCheck -Name 'Core Binaries' -Status 'PASS' `
+        -Detail 'SmuCtl.exe, y-cruncher.exe, and prime95.exe are all staged and ready.'
+}
+else {
+    Add-DoctorCheck -Name 'Core Binaries' -Status 'FAIL' `
+        -Detail "Missing required binaries: $($missingTools -join ', ')." `
+        -Fix 'Run scripts/Setup-Environment.ps1 (Menu Option 1) to build SmuCtl.exe and stage y-cruncher & Prime95.'
+}
+
+# (d) Conflicting OC / Monitoring Utilities Currently Running
+try {
+    $conflictRules = @(
+        @{ Label = 'AMD Ryzen Master';   Pattern = '^(AMD\s*)?Ryzen\s*Master' },
+        @{ Label = 'ASUS AI Suite 3';    Pattern = '^AISuite3' },
+        @{ Label = 'ASUS TurboV';        Pattern = 'TurboV' },
+        @{ Label = 'MSI Center';         Pattern = '^MSI\.CentralServer|^MSI_Center' },
+        @{ Label = 'Gigabyte GCC';       Pattern = '^GCC$' },
+        @{ Label = 'CoreCycler';         Pattern = '^CoreCycler' },
+        @{ Label = 'Project Hydra';      Pattern = '^Hydra' },
+        @{ Label = 'PBO2 Tuner';         Pattern = '^PBO2' }
+    )
+    $runningProcs = @(Get-Process -ErrorAction SilentlyContinue)
+    $foundConflicts = [System.Collections.Generic.List[string]]::new()
+    foreach ($proc in $runningProcs) {
+        $pName = [string](Get-Prop $proc 'ProcessName' '')
+        if ([string]::IsNullOrWhiteSpace($pName)) { continue }
+        foreach ($rule in $conflictRules) {
+            if ($pName -imatch $rule.Pattern) {
+                $entry = "$($rule.Label) ($pName)"
+                if (-not $foundConflicts.Contains($entry)) {
+                    $foundConflicts.Add($entry)
+                }
+            }
+        }
+    }
+    if ($foundConflicts.Count -eq 0) {
+        Add-DoctorCheck -Name 'Conflicting OC Apps' -Status 'PASS' `
+            -Detail 'No conflicting Ryzen OC or motherboard tuning apps are currently running.'
+    }
+    else {
+        Add-DoctorCheck -Name 'Conflicting OC Apps' -Status 'WARN' `
+            -Detail "Conflicting OC/tuning processes detected: $($foundConflicts -join ', ')." `
+            -Fix 'Close Ryzen Master, AI Suite/TurboV, MSI Center, GCC, CoreCycler, Hydra, or PBO2 Tuner before starting a run to avoid SMU mailbox contention.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'Conflicting OC Apps' -Status 'INFO' `
+        -Detail "Could not scan running processes: $($_.Exception.Message)"
+}
+
+# (e) S3 Sleep Timeout (standby-timeout-ac == 0)
+try {
+    $pwrOut = (& powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>&1 | Out-String)
+    if ($pwrOut -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') {
+        $acSleepSec = [Convert]::ToInt32($Matches[1], 16)
+        if ($acSleepSec -eq 0) {
+            Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'PASS' `
+                -Detail 'AC standby timeout is Never (0s) — protects unattended runs and prevents AM5 S3 wake lockups.'
+        }
+        else {
+            $acSleepMin = [Math]::Round($acSleepSec / 60.0, 1)
+            Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'WARN' `
+                -Detail "AC sleep timeout is set to ${acSleepMin} min (${acSleepSec}s). Sleep interrupts unattended runs and can trigger AM5 S3 wake lockups." `
+                -Fix 'Run Setup-Environment.ps1 or execute: powercfg /change standby-timeout-ac 0'
+        }
+    }
+    else {
+        Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'INFO' `
+            -Detail 'Could not parse AC standby timeout from powercfg.' `
+            -Fix 'Verify Control Panel -> Power Options -> Sleep is set to Never on AC power.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'INFO' `
+        -Detail "Could not query powercfg sleep settings: $($_.Exception.Message)"
+}
+
+# (f) DDR5 Speed & Dual-Rank Advisory (>= 64 GB at >= 6000 MT/s)
+try {
+    $dimms = @(Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+    if ($dimms.Count -gt 0) {
+        $totalBytes = [int64]0
+        $maxSpeed = 0
+        foreach ($d in $dimms) {
+            $totalBytes += [int64](Get-Prop $d 'Capacity' 0)
+            $spd = [int](Get-Prop $d 'ConfiguredClockSpeed' 0)
+            if ($spd -le 0) { $spd = [int](Get-Prop $d 'Speed' 0) }
+            if ($spd -gt $maxSpeed) { $maxSpeed = $spd }
+        }
+        $totalGb = [Math]::Round($totalBytes / 1GB, 0)
+        if ($totalGb -ge 64 -and $maxSpeed -ge 6000) {
+            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'WARN' `
+                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs) at ${maxSpeed} MT/s (Dual-Rank / high-capacity DDR5). Heavy IMC load can trigger Phase 0 RAM Gate failures." `
+                -Fix 'Ensure EXPO/XMP is verified stable. If Phase 0 RAM Gate fails, try DDR5-5600 or EXPO II and verify VDDCR_SOC (<= 1.25V).'
+        }
+        elseif ($maxSpeed -gt 0) {
+            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'PASS' `
+                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs) running at ${maxSpeed} MT/s."
+        }
+        else {
+            Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'INFO' `
+                -Detail "Detected ${totalGb} GB ($($dimms.Count) DIMMs); memory speed not reported by SMBIOS."
+        }
+    }
+    else {
+        Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'INFO' `
+            -Detail 'SMBIOS did not return memory module details.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'DDR5 Memory & IMC' -Status 'INFO' `
+        -Detail "Could not inspect system memory: $($_.Exception.Message)"
+}
+
+# (g) BitLocker Pre-Boot PIN Check
+if (-not $isAdmin) {
+    Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'INFO' `
+        -Detail 'SKIP (Admin required): Re-run elevated to inspect BitLocker pre-boot PIN / Startup Key protectors.' `
+        -Fix 'Run Test-SystemDoctor.ps1 as Administrator (or Menu Option 1) for full BitLocker inspection.'
+}
+else {
+    try {
+        $bdeOut = (& manage-bde -status $env:SystemDrive 2>&1 | Out-String)
+        if ($bdeOut -match 'Protection On' -and $bdeOut -match 'PIN|Startup Key') {
+            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'WARN' `
+                -Detail "BitLocker with a pre-boot PIN or Startup Key is active on $env:SystemDrive — hard crash reboots will pause waiting for your PIN." `
+                -Fix "Temporarily suspend BitLocker during unattended runs: Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 0"
+        }
+        elseif ($bdeOut -match 'Protection On') {
+            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
+                -Detail "BitLocker on $env:SystemDrive uses TPM-only unlock (no pre-boot PIN blocking unattended reboots)."
+        }
+        else {
+            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
+                -Detail "BitLocker pre-boot PIN protection is not blocking $env:SystemDrive."
+        }
+    }
+    catch {
+        Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'INFO' `
+            -Detail "Could not query BitLocker status: $($_.Exception.Message)"
+    }
+}
+
+# (h) UndervoltFinder-Resume Scheduled Task Status
+try {
+    $resumeTask = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
+    if ($null -ne $resumeTask) {
+        $principalId = [string](Get-Prop $resumeTask.Principal 'UserId' 'Unknown')
+        $taskState = [string](Get-Prop $resumeTask 'State' 'Unknown')
+        $triggers = @($resumeTask.Triggers)
+        $isBootTrigger = $false
+        foreach ($tr in $triggers) {
+            $cimName = [string](Get-Prop $tr.CimClass 'CimClassName' '')
+            if ($cimName -like '*BootTrigger*') { $isBootTrigger = $true }
+        }
+        $isSystem = ($principalId -match '(^|\\)SYSTEM$' -or $principalId -ieq 'S-1-5-18')
+
+        if ($isSystem -and $isBootTrigger) {
+            Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'PASS' `
+                -Detail "UndervoltFinder-Resume is armed as NT AUTHORITY\SYSTEM AtStartup (State=$taskState) — Zero-AutoLogon lock-screen recovery active!"
+        }
+        else {
+            Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'WARN' `
+                -Detail "UndervoltFinder-Resume uses legacy trigger/principal (User=$principalId, BootTrigger=$isBootTrigger, State=$taskState)." `
+                -Fix 'Re-run Setup-Environment.ps1 (Menu Option 1) to upgrade to v2 Zero-AutoLogon SYSTEM AtStartup recovery.'
+        }
+    }
+    else {
+        Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
+            -Detail 'UndervoltFinder-Resume task is not registered yet (auto-registered during Setup or run start).' `
+            -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to register Zero-AutoLogon SYSTEM AtStartup recovery.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
+        -Detail "Could not query Scheduled Task 'UndervoltFinder-Resume': $($_.Exception.Message)"
+}
+
+# (i) Live SMU Hardware Checks (Admin-only: AM5 Zen4/Zen5, X3D Thermal Cap, Non-Zero BIOS CO)
+if (-not $isAdmin) {
+    Add-DoctorCheck -Name 'AM5 SMU Hardware Check' -Status 'INFO' `
+        -Detail 'SKIP (Admin required): Live SmuCtl info check (AM5 Zen4/Zen5 topology, X3D 87C/90C auto-cap, and BIOS CO=0 detection) requires Administrator privileges.' `
+        -Fix 'Run Test-SystemDoctor.ps1 as Administrator (or Menu Option 1) to execute live SMU hardware verification.'
+}
+elseif (-not $smuExists) {
+    Add-DoctorCheck -Name 'AM5 SMU Hardware Check' -Status 'FAIL' `
+        -Detail "Cannot run live SMU inspection because SmuCtl.exe is missing at '$($cfg.Paths.SmuCtlExe)'." `
+        -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to build SmuCtl.exe.'
+}
+else {
+    try {
+        $rawInfo = (& $cfg.Paths.SmuCtlExe info 2>&1 | Out-String).Trim()
+        $exitCode = $LASTEXITCODE
+        $info = $rawInfo | ConvertFrom-Json -ErrorAction Stop
+        if ($exitCode -ne 0 -or -not (Get-Prop $info 'ok' $false)) {
+            $errMsg = [string](Get-Prop $info 'message' $rawInfo)
+            Add-DoctorCheck -Name 'AM5 SMU Hardware Check' -Status 'FAIL' `
+                -Detail "SmuCtl info failed (exit $exitCode): $errMsg" `
+                -Fix 'Verify PawnIO driver is running (reboot once if freshly installed) and confirm CPU is an AMD AM5 processor.'
+        }
+        else {
+            $cpu = Get-Prop $info 'cpu' $null
+            $topo = Get-Prop $info 'topology' $null
+            $pbo = Get-Prop $info 'pbo' $null
+            $cores = @(Get-Prop $info 'cores' @())
+
+            $cpuName = [string](Get-Prop $cpu 'name' 'Unknown AMD CPU')
+            $codeName = [string](Get-Prop $cpu 'codeName' 'Unknown')
+            $family = [string](Get-Prop $cpu 'family' '')
+            $archGen = [string](Get-Prop $cpu 'archGeneration' '')
+            if ([string]::IsNullOrWhiteSpace($archGen)) {
+                $archGen = if ($family -match '1AH') { 'Zen5' } else { 'Zen4' }
+            }
+            $physCores = [int](Get-Prop $topo 'physicalCores' $cores.Count)
+            $logThreads = [int](Get-Prop $topo 'logicalThreads' 0)
+            $ccds = [int](Get-Prop $topo 'ccds' 1)
+            $tpc = [int](Get-Prop $topo 'threadsPerCore' 2)
+            $smtLabel = if ($tpc -le 1) { 'SMT Off' } else { 'SMT On' }
+
+            Add-DoctorCheck -Name 'AM5 SMU Hardware Check' -Status 'PASS' `
+                -Detail "$cpuName ($archGen / $codeName, ${physCores}C/${logThreads}T, ${ccds} CCD, $smtLabel) — live SMU communication OK."
+
+            # X3D Auto Thermal Cap Check
+            $isX3d = [bool](Get-Prop $cpu 'isX3d' ($cpuName -match 'X3D'))
+            $defaultCap = if ($isX3d -and $archGen -eq 'Zen4') { 87.0 } elseif ($isX3d -and $archGen -eq 'Zen5') { 90.0 } else { 92.0 }
+            $recMaxTemp = [double](Get-Prop $cpu 'recommendedMaxTempC' $defaultCap)
+            $effectiveCap = [Math]::Min([double]$cfg.Safety.maxTempC, $recMaxTemp)
+
+            if ($isX3d) {
+                Add-DoctorCheck -Name 'X3D Thermal Protection' -Status 'PASS' `
+                    -Detail "3D V-Cache CPU detected ($archGen X3D): automatic safety cap set to ${effectiveCap}°C (recommended ${recMaxTemp}°C for $archGen X3D)."
+            }
+            else {
+                Add-DoctorCheck -Name 'Thermal Cap Profile' -Status 'PASS' `
+                    -Detail "Standard AM5 thermal safety cap active at ${effectiveCap}°C."
+            }
+
+            # Non-Zero BIOS Curve Optimizer Check
+            $nonZeroList = [System.Collections.Generic.List[string]]::new()
+            foreach ($c in $cores) {
+                $co = [int](Get-Prop $c 'coOffset' 0)
+                if ($co -ne 0) {
+                    $cIdx = [int](Get-Prop $c 'logicalCore' 0)
+                    $sign = if ($co -gt 0) { '+' } else { '' }
+                    $nonZeroList.Add("C${cIdx}:${sign}${co}")
+                }
+            }
+            $hasNonZero = [bool](Get-Prop $pbo 'hasNonZeroCo' ($nonZeroList.Count -gt 0))
+            if ($hasNonZero -or $nonZeroList.Count -gt 0) {
+                $offsetSummary = if ($nonZeroList.Count -gt 0) { $nonZeroList -join ', ' } else { 'non-zero offsets reported by SMU' }
+                Add-DoctorCheck -Name 'BIOS Curve Optimizer State' -Status 'WARN' `
+                    -Detail "Non-zero Curve Optimizer currently active ($offsetSummary). Starting fresh from CO=0 will override live SMU offsets during the run." `
+                    -Fix 'Set BIOS Curve Optimizer to Disabled/0 before a clean baseline run, OR launch with -StartFromCurrentCo to refine from these offsets.'
+            }
+            else {
+                Add-DoctorCheck -Name 'BIOS Curve Optimizer State' -Status 'PASS' `
+                    -Detail 'All active cores are currently at CO = 0 (clean baseline ready for discovery).'
+            }
+        }
+    }
+    catch {
+        Add-DoctorCheck -Name 'AM5 SMU Hardware Check' -Status 'FAIL' `
+            -Detail "SmuCtl info check threw an error: $($_.Exception.Message)" `
+            -Fix 'Verify PawnIO driver is running and SmuCtl.exe is built cleanly via Setup-Environment.ps1.'
+    }
+}
+
+$passCount = @($checks | Where-Object { $_.status -eq 'PASS' }).Count
+$warnCount = @($checks | Where-Object { $_.status -eq 'WARN' }).Count
+$failCount = @($checks | Where-Object { $_.status -eq 'FAIL' }).Count
+$infoCount = @($checks | Where-Object { $_.status -eq 'INFO' }).Count
+
+$score = [Math]::Max(0, [Math]::Min(100, 100 - ($failCount * 25) - ($warnCount * 8)))
+$overallOk = ($failCount -eq 0)
+
+$report = [ordered]@{
+    ok           = $overallOk
+    score        = $score
+    elevated     = $isAdmin
+    timestampUtc = [DateTime]::UtcNow.ToString('O')
+    summary      = [ordered]@{
+        pass = $passCount
+        warn = $warnCount
+        fail = $failCount
+        info = $infoCount
+    }
+    checks       = $checks.ToArray()
+}
+
+if ($Json) {
+    $report | ConvertTo-Json -Depth 6
+    exit 0
+}
+
+Write-Host ""
+Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "  AMD RYZEN AM5 PRE-FLIGHT SYSTEM DOCTOR" -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "  Mode: $(if ($isAdmin) { 'Administrator (Full Live SMU Checks)' } else { 'Standard User (Read-Only; Admin SMU checks skipped)' })" -ForegroundColor Gray
+Write-Host ""
+
+foreach ($chk in $checks) {
+    $tagColor = switch ($chk.status) {
+        'PASS' { 'Green' }
+        'WARN' { 'Yellow' }
+        'FAIL' { 'Red' }
+        default { 'DarkCyan' }
+    }
+    Write-Host ("  [{0,-4}] " -f $chk.status) -ForegroundColor $tagColor -NoNewline
+    Write-Host ("{0,-28} " -f $chk.name) -ForegroundColor White -NoNewline
+    Write-Host $chk.detail -ForegroundColor Gray
+    if (-not [string]::IsNullOrWhiteSpace($chk.fix)) {
+        Write-Host ("         Fix: {0}" -f $chk.fix) -ForegroundColor Yellow
+    }
+}
+
+Write-Host ""
+$scoreColor = if ($failCount -gt 0) { 'Red' } elseif ($warnCount -gt 0) { 'Yellow' } else { 'Green' }
+Write-Host "-----------------------------------------------------------------" -ForegroundColor DarkGray
+Write-Host ("  Readiness Score: {0}/100  (PASS={1}, WARN={2}, FAIL={3}, INFO={4})" -f $score, $passCount, $warnCount, $failCount, $infoCount) -ForegroundColor $scoreColor
+Write-Host "-----------------------------------------------------------------" -ForegroundColor DarkGray
+
+if ($failCount -gt 0) { exit 1 }
+exit 0

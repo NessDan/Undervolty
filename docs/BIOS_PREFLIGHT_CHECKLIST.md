@@ -1,64 +1,101 @@
-# BIOS Pre-Flight Checklist — ASUS ROG STRIX X870E-E GAMING WIFI + Ryzen 5 8400F
+# Universal AMD AM5 BIOS Pre-Flight Checklist
 
-Complete this **5-minute one-time BIOS check** before starting the 7-day unattended overclock run.
+Complete this **5-minute one-time BIOS check** before running `undervolt-finder` on any AMD AM5 motherboard (**ASUS, MSI, Gigabyte, ASRock, or A620/OEM**).
 
-> **Why BIOS prep matters on AMD AM5 (Phoenix / Ryzen 5 8400F):**
-> 1. **Boost Clock Override (`+200 MHz`)** raises the SMU's boot-time FMax ceiling from `4750 MHz` to `4950 MHz`. It must be enabled in BIOS once at boot; `SmuCtl` can then sweep/tune downward from that ceiling if thermals require it.
-> 2. **BIOS Curve Optimizer MUST be `0` / `Disabled` during discovery!** Keeping BIOS CO at `0` guarantees that whenever an aggressive Windows SMU offset triggers a hard crash/reboot, the motherboard reboots cleanly to safe stock voltages (`CO = 0`) instead of bootlooping.
-
----
-
-## Detected Hardware on This System
-
-| Component | Detected Value |
-|---|---|
-| **CPU** | AMD Ryzen 5 8400F (6C / 12T, Zen 4 Phoenix, CPUID `0x00A70F52`) |
-| **Motherboard** | ASUS ROG STRIX X870E-E GAMING WIFI |
-| **BIOS Version** | `2503` (2026-09-17) |
-| **Memory** | 2 × 32 GB G.Skill `F5-6000J3040G32G` (currently running at **4800 MT/s** JEDEC!) |
-| **GPU** | NVIDIA GeForce RTX 5080 |
+> [!IMPORTANT]
+> **Why BIOS prep matters on AM5 (Ryzen 7000 / 7000X3D / 8000G/F / 9000 / 9000X3D):**
+> 1. **BIOS Curve Optimizer MUST be `Disabled` / `0` during a fresh discovery run!** Keeping BIOS CO at `0` guarantees that whenever an aggressive volatile Windows SMU offset causes a hard crash/reboot, the system boots straight back to safe stock voltages (`CO = 0`) instead of bootlooping. *(If you are intentionally tuning on top of an existing BIOS CO, pass `-StartFromCurrentCo` instead of running a fresh reset.)*
+> 2. **Enable your daily DDR5 EXPO/XMP profile first.** Faster memory lowers CPU stalls and raises IPC, current draw, and IMC noise — an undervolt tuned at 4800 MT/s JEDEC can become unstable after enabling EXPO 6000 MT/s later.
+> 3. **Boost Clock Override must be set at boot in BIOS** if you want to raise FMax (e.g., `+200 MHz`). `SmuCtl` can then sweep or trim FMax downward dynamically if thermals require it.
 
 ---
 
-## Step-by-Step BIOS Settings (Press `Del` / `F2` at Boot -> `F7` Advanced Mode)
+## 1. CPU Family Guidelines (Zen 4, Zen 5, & X3D Thermal Caps)
 
-### 1. Memory Profile (IMPORTANT!)
-Your G.Skill kit is rated for **DDR5-6000 CL30**, but is currently running at **4800 MT/s**.
-- **If you intend to run EXPO 6000 MT/s daily**, enable **Ai Overclock Tuner = `EXPO I`** (or `EXPO II`) **BEFORE** running the 7-day CPU tuner!
-- *Why?* Faster memory reduces CPU memory stalls, which increases core IPC, current draw, and FCLK/IMC noise — an undervolt tuned at 4800 MT/s can become unstable once you turn EXPO on later.
-- **ASUS X870E-E DDR5 Context Pairing:** Under **Ai Tweaker → DRAM Timing Control**, keep **Memory Context Restore** and **Power Down Enable** matched (**both `Enabled`** or **both `Disabled`**). Mismatched MCR/PDE on AM5 is a well-known cause of BSODs and sleep/wake Q-Code `00` hangs.
-- *(Note: If you enable EXPO now, verify quick RAM stability for 10 minutes with y-cruncher VT3 at CO=0 so you aren't chasing RAM instability while tuning CPU CO.)*
+`undervolt-finder` automatically inspects your CPU via `SmuCtl info` and enforces silicon-safe thermal ceilings across `max(Tctl, CCD0, CCD1)`:
+
+| AM5 CPU Family | Architecture | TjMax | Auto Watchdog Cap | Boost Clock Override Recommendation |
+|---|---|---:|---:|---|
+| **Ryzen 7000** (7600–7950X) | Zen 4 (`Raphael`) | 95°C | **92°C** | `+200 MHz` (or `+100 MHz` on modest coolers) |
+| **Ryzen 7000X3D** (7800X3D, 7900X3D, 7950X3D) | Zen 4 V-Cache | 89°C | **87°C** *(auto-clamped)* | **`Auto` / `Disabled`** *(7000X3D boost clock is fused/locked by AMD)* |
+| **Ryzen 8000G / 8000F** (8400F, 8500G–8700G) | Zen 4 (`Phoenix` / `HawkPoint`) | 95°C | **92°C** | `+200 MHz` |
+| **Ryzen 9000** (9600X–9950X) | Zen 5 (`GraniteRidge`) | 95°C | **92°C** | `+200 MHz` |
+| **Ryzen 9000X3D** (9800X3D, 9900X3D, 9950X3D) | Zen 5 2nd-Gen V-Cache | 95°C | **90°C** *(auto-clamped)* | `+200 MHz` *(unlocked on 9000X3D — verify cooling first)* |
+
+> [!TIP]
+> **Dual-CCD Chips (7900X / 7950X / 7900X3D / 7950X3D / 9900X / 9950X / 9900X3D / 9950X3D):**
+> `undervolt-finder` automatically maps every logical core's true hardware x2APIC ID (via `CPUID` leaf `0x0B`/`0x1F`) and monitors **both `CCD0` and `CCD1` temperatures**, so WHEA errors on CCD1 (where APIC IDs jump to `16+`) always attribute to the exact physical core.
+
+---
+
+## 2. Where to Find PBO2 & Curve Optimizer by Motherboard Vendor
+
+> [!NOTE]
+> **Avoid duplicate PBO menus!** Most AM5 BIOSes expose Precision Boost Overdrive in *two* places: the motherboard vendor's overclocking tab and `Advanced → AMD Overclocking`. Configure PBO in **one** place (your vendor's primary menu below) and leave the duplicate menu on **`Auto`** so they never conflict.
+
+| Vendor | Enter BIOS | Primary PBO2 / Curve Optimizer Menu Path | Memory Profile (EXPO / XMP) |
+|---|---|---|---|
+| **ASUS** | `Del` / `F2` → `F7` Advanced | `Ai Tweaker → Precision Boost Overdrive` | `Ai Tweaker → Ai Overclock Tuner` (`EXPO I` or `EXPO II`) |
+| **MSI** | `Del` → `F7` Advanced | `OC → Advanced CPU Configuration → AMD Overclocking → Precision Boost Overdrive` | `OC → EXPO` / `A-XMP` |
+| **Gigabyte** | `Del` → `F2` Advanced | `Tweaker → Advanced CPU Settings → AMD Overclocking → Precision Boost Overdrive` | `Tweaker → Extreme Memory Profile (X.M.P.) / EXPO` |
+| **ASRock** | `Del` / `F2` → `F6` Advanced | `OC Tweaker → AMD Overclocking → Precision Boost Overdrive` | `OC Tweaker → DRAM Profile Configuration` |
+| **Generic / Other AM5** | `Del` / `F2` | `Advanced → AMD Overclocking → Precision Boost Overdrive` | `Memory / DRAM Configuration → EXPO / XMP` |
+| **A620 / Locked OEM** | `Del` / `F2` | BIOS PBO/CO menus are typically hidden or locked — leave BIOS at stock and use **`Install-BootOverclock.ps1`** after discovery! | Enable EXPO/XMP if exposed |
+
+---
+
+## 3. Recommended BIOS Settings During Discovery
+
+Configure the following settings in your vendor's PBO menu before starting:
+
+| Setting | Value During Discovery | Why |
+|---|---|---|
+| **Precision Boost Overdrive** | `Advanced` or `Manual` | Unlocks PBO power limits & boost override |
+| **PBO Limits** | `Motherboard` *(or `Manual` with generous headroom)* | Allows `SmuCtl` to sweep Stock through Uncapped limits cleanly in Phase 1 |
+| **PBO Scalar Ctrl** | `Auto` (`1x`) | Best for silicon longevity; high scalars push extra voltage/heat |
+| **CPU Boost Clock Override** | `Enabled (Positive)` → `+200 MHz` *(or `Auto` on 7000X3D)* | Sets the boot-time FMax ceiling (`SmuCtl` can tune downward if thermally bound) |
+| **Platform Thermal Throttle Limit** | `Auto` *(or `Manual`: `87` on 7000X3D, `90` on 9000X3D, `92` on non-X3D)* | Hardware thermal backstop matching the software watchdog |
+| **Curve Optimizer** | **`Disabled`** *(or `All Cores = 0`)* | **CRITICAL for fresh runs:** ensures hard crashes always reboot safely to `CO = 0` |
+| **Global C-state Control** *(under `AMD CBS → CPU Common Options`)* | **`Enabled`** | **Required** so Phase 4–6 idle-transient tests catch low-voltage C6 sleep/wake crashes |
+| **Power Supply Idle Control** | `Auto` *(or `Typical Current Idle` only if PSU trips at low load)* | Ensures realistic idle load behavior |
+
+*(SMT Enabled vs. Disabled: Leave SMT at whichever setting you intend to use daily. `undervolt-finder` detects 1T vs. 2T per core dynamically via `GetLogicalProcessorInformationEx`.)*
+
+---
+
+## 4. DDR5 & Dual-Rank Memory Stability Tips (CRITICAL!)
+
+Phase 0 runs an automatic stock (`CO = 0`) **RAM / IMC stability gate** (`y-cruncher VT3` + `Prime95`) and aborts cleanly (`ABORTED_BASELINE_UNSTABLE`) if memory errors occur before CPU tuning begins. Save yourself time by checking these first:
+
+- **Dual-Rank DDR5 (2×32 GB / 2×48 GB / 4 DIMMs at 6000+ MT/s):** High-capacity Dual-Rank kits load the AM5 memory controller (IMC) far harder than 2×16 GB Single-Rank kits.
+  - Stick to **6000 MT/s (`1:1` UCLK = MCLK, FCLK = 2000 MHz)** for maximum stability across Zen 4 and Zen 5.
+  - Keep **VSOC <= `1.25V`** (and never exceed `1.30V`, especially on X3D chips).
+  - If Phase 0 fails at `CO = 0`, test dropping DDR5 speed one notch (e.g., `6000 → 5800` or `5600 MT/s`) or loosening primary timings before re-running.
+- **Pair Memory Context Restore (MCR) & Power Down Enable (PDE):** Under your DRAM Timing Control menu, keep **Memory Context Restore** and **Power Down Enable** matched (**both `Enabled`** for fast boot, or **both `Disabled`** for maximum stability). Mismatched MCR/PDE on AM5 is a notorious cause of BSODs and wake hangs.
+
+---
+
+## 5. S3 Sleep Protection, BitLocker & Windows Pre-Flight
 
 > [!WARNING]
-> **ASUS ROG STRIX X870E-E S3 Sleep → Q-Code `00` Protection:**
-> AM5 / ASUS X870E boards can fail the S3 Sleep suspend/resume handshake and lock on **Q-Code `00`** (requiring Clear CMOS) even at stock `CO = 0`. Keep Windows **AC System Sleep set to `Never` (`powercfg /change standby-timeout-ac 0`)** permanently on this board — use Monitor Turn-Off only. Both `Start-OverclockFinder.ps1` (via Win32 `SetThreadExecutionState` + `powercfg`) and `Restore-SystemSettings.ps1` now keep AC Sleep disabled by default.
+> **AM5 S3 Sleep → Hang / Q-Code `00` Protection:**
+> Many AM5 motherboards (particularly X670E and X870E boards) can fail the Windows S3 Sleep suspend/resume handshake and lock up (for example, Q-Code `00` requiring Clear CMOS) even at completely stock `CO = 0`.
+> Keep Windows **AC System Sleep set to `Never` (`powercfg /change standby-timeout-ac 0`)** and use **Monitor Turn-Off** instead. Both `Start-OverclockFinder.ps1` and `Restore-SystemSettings.ps1` preserve `AC Sleep = Never` by default.
 
-### 2. Precision Boost Overdrive (PBO2)
-Navigate to **Ai Tweaker → Precision Boost Overdrive** *(avoid setting conflicting values in both `Ai Tweaker` and `Advanced → AMD Overclocking` — use `Ai Tweaker` and leave the AMD Overclocking duplicate on `Auto`)*:
+- **No AutoLogon Needed in v2 (`-ResumeOnly` Safe):** Crash-reboot recovery runs under `NT AUTHORITY\SYSTEM` at startup (`AtStartup`, 20-second delay) with **`-ResumeOnly`**. Your PC stays securely locked behind your Windows Hello PIN / Microsoft Account — you do **not** need to configure Windows AutoLogon or remove your login password, and rebooting when no run is actively `RUNNING` exits cleanly with zero side effects.
+- **No `.NET 10 SDK` Needed for End Users:** Prebuilt `bin\SmuCtl\SmuCtl.exe` is ready out of the box; Setup reuses it automatically unless you explicitly rebuild from source (`-ForceRebuild`).
+- **BitLocker Pre-Boot PIN Check:** If your OS drive uses BitLocker with a **TPM + Pre-Boot PIN** prompt before Windows loads, pause BitLocker protection temporarily (`Suspend-BitLocker -MountPoint "C:" -RebootCount 0` in elevated PowerShell) for unattended runs (`Overnight` / `FullWeek`), otherwise a crash reboot will wait at the pre-boot PIN screen. Standard TPM-only BitLocker (no pre-boot PIN) resumes unattended automatically.
+- **Close Conflicting OC Software:** Before starting, exit **AMD Ryzen Master**, **ASUS AI Suite 3 / Armoury Crate tuning**, **MSI Center**, **Gigabyte Control Center**, **CoreCycler**, and **Hydra** so nothing overwrites SMU registers mid-test. (`Test-SystemDoctor.ps1` checks for these automatically!)
+- **Fan Curve Sanity Check:** Verify your CPU cooler fan curve ramps smoothly to 90–100% by `80–85°C` so discovery measures silicon headroom rather than an overly quiet fan curve.
 
-| Setting | Value for Discovery Week | Why |
-|---|---|---|
-| **Precision Boost Overdrive** | `Manual` or `Advanced` | Unlocks PBO limits & boost override |
-| **PBO Limits** | `Motherboard` | Lets `SmuCtl` sweep Stock (`88W`) through Uncapped (`160W`) cleanly |
-| **Precision Boost Overdrive Scalar Ctrl** | `Auto` (1x) | Safest for silicon longevity; higher scalar pushes extra voltage/heat |
-| **CPU Boost Clock Override** | `Enabled (Positive)` | Raises single/multi boost ceiling |
-| **Max CPU Boost Clock Override (+)** | `200 MHz` | Raises 8400F FMax ceiling from 4750 MHz → **4950 MHz** |
-| **Platform Thermal Throttle Ctrl** | `Auto` (or `Manual` → `92`) | Hardware safety backstop matching our 92°C software watchdog |
-| **Curve Optimizer** | **`Disabled`** (or `All Cores = 0`) | **CRITICAL:** Ensures hard crashes always reboot cleanly to safe voltage |
+---
 
-### 3. Idle & C-State Stability Settings (Catch Sneaky Idle Crashes!)
-Navigate to **Advanced → AMD CBS → CPU Common Options**:
-- **Global C-state Control**: `Enabled` *(MUST be Enabled so our Phase 4–6 transient & idle tests catch low-voltage C6 sleep/wake crashes!)*
-- **Power Supply Idle Control**: `Auto` (or `Typical Current Idle` only if your PSU ever trips at very low load)
+## 6. Save, Reboot & Verify in Windows
 
-### 4. Fan Curve Sanity Check
-- Open **Q-Fan Control (`F6`)** and ensure your CPU cooler fan ramps cleanly to 90–100% by `80–85°C` so the 7-day run measures true silicon headroom rather than a silent fan curve bottleneck.
-
-### 5. Save & Exit (`F10`)
-Once back in Windows:
-1. Double-click **`Run-UndervoltFinder.bat`** → Option **`1`** (One-Time Setup & Hardware Self-Test).
-2. Confirm **`SmuCtl.exe selftest --safe-write`** reports `"ok": true` (verifies PawnIO driver, Phoenix 8400F core fuse map, and live CO read/write/restore roundtrip).
-3. Option **`2`** to enable encrypted Sysinternals **AutoLogon** for unattended crash recovery.
-4. Option **`3`** to launch the **Full 7-Day Run** (or Option **`4`** for a 2–4 hour `Quick` validation run first!).
-5. Need to switch back to your main Windows account mid-week? Use Option **`6`** (**Pause AutoLogon ONLY** — keeps the Resume Scheduled Task and Sleep protection intact).
-6. After the run finishes, follow **`reports\FINAL_REPORT.md`** Section 4 to enter your permanent per-core CO values directly into BIOS, then run Option **`9`** (`Restore-SystemSettings.ps1`) to remove the startup task, disable AutoLogon, and unpause Windows Update.
+1. Press **`F10`** to Save & Exit BIOS.
+2. Double-click **`Run-UndervoltFinder.bat`** → Option **`1`** (One-Time Setup + AM5 Pre-Flight System Doctor), or run Option **`D`** to inspect readiness anytime.
+3. Confirm the Doctor reports **PASS** for PawnIO, `SmuCtl`, tools, conflicting apps, AC Sleep, and BIOS CO (`0` for fresh runs).
+4. Launch the **Live Web Control Center** (Option **`2`** → `http://127.0.0.1:8484` — includes one-click **Stop** to gracefully pause elevated/`SYSTEM` runs anytime) or start **`Express`** (Option **`3`**, ~25–35 min on 6C–8C; scales ~50–70 min on 12C–16C), **`Standard`** (Option **`4`**, ~1.8–2.5 hrs on 6C–8C, recommended), **`Overnight`** (Option **`5`**), or **`FullWeek`** (Option **`6`**).
+5. After completion:
+   - **Standard AM5 Boards:** Follow the vendor-tailored BIOS table in **`reports\FINAL_REPORT.md`** to enter your permanent per-core Curve Optimizer values in BIOS, then run Option **`9`** (`Restore-SystemSettings.ps1`) to clean up.
+   - **A620 / Locked OEM Boards:** Run Option **`8`** (`Install-BootOverclock.ps1 -Install`) to auto-apply your verified per-core CO silently at boot with a 3-minute anti-bootloop guard, then run `Restore-SystemSettings.ps1 -KeepSmuProfile`.

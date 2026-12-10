@@ -11,28 +11,149 @@ function Initialize-SmuSimulation {
         [int[]]$CombinedPenalty = @(2, 0, 2, 0, 1, 0),
         [int]$SimulateHardCrashCore = 3,
         [int]$SimulateHardCrashAtOrBelow = -24,
-        [double]$BaseTempC = 64.0
+        [double]$BaseTempC = 64.0,
+        [switch]$IsX3d,
+        [switch]$DualCcd,
+        [string]$MbVendor = 'ASUSTeK COMPUTER INC.',
+        [string]$MbName = 'ROG STRIX X870E-E GAMING WIFI',
+        [Nullable[double]]$RecommendedMaxTempC = $null,
+        [ValidateSet('Zen4', 'Zen5')]
+        [string]$ArchGeneration = 'Zen4',
+        [int]$ThreadsPerCore = 2,
+        [int[]]$InitialOffsets = $null,
+        [double]$Ccd1TempOffsetC = -0.5
     )
+
+    if ($DualCcd -and (-not $PSBoundParameters.ContainsKey('TrueCrashLimits'))) {
+        $TrueCrashLimits = @(-30, -26, -34, -22, -32, -28, -24, -20, -28, -26, -30, -22)
+        if (-not $PSBoundParameters.ContainsKey('ClockStretchKnees')) {
+            $ClockStretchKnees = @(-28, -26, -30, -22, -30, -28, -24, -20, -26, -26, -28, -22)
+        }
+        if (-not $PSBoundParameters.ContainsKey('CombinedPenalty')) {
+            $CombinedPenalty = @(2, 0, 2, 0, 1, 0, 1, 0, 2, 0, 1, 0)
+        }
+    }
+
     $coreCount = $TrueCrashLimits.Count
+    $tpc = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
+    $ccds = if ($DualCcd -or $coreCount -gt 8) { 2 } else { 1 }
+    $coresPerCcd = if ($ccds -gt 1) { [int][Math]::Ceiling($coreCount / 2.0) } else { $coreCount }
+
+    # Ensure knees & combined penalty arrays cover all cores cleanly
+    $knees = [int[]]::new($coreCount)
+    $penalties = [int[]]::new($coreCount)
+    for ($i = 0; $i -lt $coreCount; $i++) {
+        $knees[$i] = if ($i -lt $ClockStretchKnees.Count) { $ClockStretchKnees[$i] } else { [Math]::Min(0, $TrueCrashLimits[$i] + 2) }
+        $penalties[$i] = if ($i -lt $CombinedPenalty.Count) { $CombinedPenalty[$i] } else { ($i % 2) }
+    }
+
+    # Build realistic per-core topology, physical slots, OS threads, and hardware x2APIC IDs
+    $physSlots = [int[]]::new($coreCount)
+    $coreCcds = [int[]]::new($coreCount)
+    $coreApicIds = [object[]]::new($coreCount)
+    $coreOsThreads = [object[]]::new($coreCount)
+
+    $defaultSixSlots = @(0, 1, 2, 3, 5, 7)
+    for ($i = 0; $i -lt $coreCount; $i++) {
+        $ccdIdx = if ($ccds -gt 1 -and $i -ge $coresPerCcd) { 1 } else { 0 }
+        $slotInCcd = if ($ccdIdx -eq 0) { $i } else { $i - $coresPerCcd }
+        $coreCcds[$i] = $ccdIdx
+
+        if ($ccds -eq 1 -and $coreCount -eq 6) {
+            $physSlots[$i] = $defaultSixSlots[$i]
+        }
+        else {
+            $physSlots[$i] = ($ccdIdx * 8) + $slotInCcd
+        }
+
+        if ($tpc -ge 2) {
+            $coreOsThreads[$i] = @(($i * 2), ($i * 2 + 1))
+        }
+        else {
+            $coreOsThreads[$i] = @($i)
+        }
+
+        # On Dual-CCD AM5 (e.g. 7900X/9900X 12C), CCD0 uses APIC 0..11 and CCD1 jumps to 16..27 (stride 16 per CCD)
+        $baseApic = if ($ccds -gt 1) {
+            ($ccdIdx * 16) + ($slotInCcd * $tpc)
+        }
+        else {
+            $i * $tpc
+        }
+        if ($tpc -ge 2) {
+            $coreApicIds[$i] = @($baseApic, ($baseApic + 1))
+        }
+        else {
+            $coreApicIds[$i] = @($baseApic)
+        }
+    }
+
+    $recMaxTemp = if ($null -ne $RecommendedMaxTempC) {
+        [double]$RecommendedMaxTempC
+    }
+    elseif ($IsX3d) {
+        if ($ArchGeneration -eq 'Zen5') { 90.0 } else { 87.0 }
+    }
+    else {
+        92.0
+    }
+
+    $cpuName = if ($IsX3d -and $ccds -gt 1) {
+        if ($ArchGeneration -eq 'Zen5') { "AMD Ryzen 9 9950X3D ${coreCount}-Core Processor [SIMULATED]" }
+        else { "AMD Ryzen 9 7900X3D ${coreCount}-Core Processor [SIMULATED]" }
+    }
+    elseif ($IsX3d) {
+        if ($ArchGeneration -eq 'Zen5') { "AMD Ryzen 7 9800X3D ${coreCount}-Core Processor [SIMULATED]" }
+        else { "AMD Ryzen 7 7800X3D ${coreCount}-Core Processor [SIMULATED]" }
+    }
+    elseif ($ccds -gt 1) {
+        if ($ArchGeneration -eq 'Zen5') { "AMD Ryzen 9 9900X ${coreCount}-Core Processor [SIMULATED]" }
+        else { "AMD Ryzen 9 7900X ${coreCount}-Core Processor [SIMULATED]" }
+    }
+    else {
+        if ($ArchGeneration -eq 'Zen5') { "AMD Ryzen 5 9600X ${coreCount}-Core Processor [SIMULATED]" }
+        else { "AMD Ryzen 5 8400F ${coreCount}-Core Processor [SIMULATED]" }
+    }
+
+    $codeName = if ($ArchGeneration -eq 'Zen5') { 'GraniteRidge' } elseif ($IsX3d -or $ccds -gt 1) { 'Raphael' } else { 'Phoenix' }
+    $family = if ($ArchGeneration -eq 'Zen5') { 'FAMILY_1AH' } else { 'FAMILY_19H' }
+
     $offsets = @{}
-    for ($i = 0; $i -lt $coreCount; $i++) { $offsets["$i"] = 0 }
+    for ($i = 0; $i -lt $coreCount; $i++) {
+        $offsets["$i"] = if ($null -ne $InitialOffsets -and $i -lt $InitialOffsets.Count) { [int]$InitialOffsets[$i] } else { 0 }
+    }
+
     $script:SimState = [PSCustomObject]@{
-        Enabled                     = $true
-        CoreCount                   = $coreCount
-        PhysicalSlots               = @(0, 1, 2, 3, 5, 7)[0..($coreCount - 1)]
-        TrueCrashLimits             = $TrueCrashLimits
-        ClockStretchKnees           = $ClockStretchKnees
-        CombinedPenalty             = $CombinedPenalty
-        SimulateHardCrashCore       = $SimulateHardCrashCore
-        SimulateHardCrashAtOrBelow  = $SimulateHardCrashAtOrBelow
-        CurrentOffsets              = $offsets
-        CurrentFmaxMhz              = 4950
-        CurrentPptW                 = 88
-        CurrentTdcA                 = 75
-        CurrentEdcA                 = 150
-        CurrentScalar               = 1
-        BaseTempC                   = $BaseTempC
-        HardCrashCount              = 0
+        Enabled                    = $true
+        CoreCount                  = $coreCount
+        ThreadsPerCore             = $tpc
+        Ccds                       = $ccds
+        CoreCcds                   = $coreCcds
+        PhysicalSlots              = $physSlots
+        CoreApicIds                = $coreApicIds
+        CoreOsThreads              = $coreOsThreads
+        IsX3d                      = [bool]$IsX3d
+        ArchGeneration             = $ArchGeneration
+        RecommendedMaxTempC        = $recMaxTemp
+        CpuName                    = $cpuName
+        CodeName                   = $codeName
+        Family                     = $family
+        MbVendor                   = $MbVendor
+        MbName                     = $MbName
+        Ccd1TempOffsetC            = $Ccd1TempOffsetC
+        TrueCrashLimits            = $TrueCrashLimits
+        ClockStretchKnees          = $knees
+        CombinedPenalty            = $penalties
+        SimulateHardCrashCore      = $SimulateHardCrashCore
+        SimulateHardCrashAtOrBelow = $SimulateHardCrashAtOrBelow
+        CurrentOffsets             = $offsets
+        CurrentFmaxMhz             = 4950
+        CurrentPptW                = 88
+        CurrentTdcA                = 75
+        CurrentEdcA                = 150
+        CurrentScalar              = 1
+        BaseTempC                  = $BaseTempC
+        HardCrashCount             = 0
     }
 }
 
@@ -83,58 +204,65 @@ function Get-SmuInfo {
     param([Parameter(Mandatory)]$Config)
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
+        $hasNonZero = (@($s.CurrentOffsets.Values | Where-Object { [int]$_ -ne 0 }).Count -gt 0)
         $cores = for ($i = 0; $i -lt $s.CoreCount; $i++) {
             [PSCustomObject]@{
                 logicalCore      = $i
                 physicalSlot     = $s.PhysicalSlots[$i]
-                ccd              = 0
-                ccx              = 0
-                osThreads        = @(($i * 2), ($i * 2 + 1))
-                cppcPerfRank     = (196 - $i * 4)
-                coOffset         = $s.CurrentOffsets["$i"]
+                ccd              = $s.CoreCcds[$i]
+                ccx              = $s.CoreCcds[$i]
+                osThreads        = @($s.CoreOsThreads[$i])
+                apicIds          = @($s.CoreApicIds[$i])
+                cppcPerfRank     = [Math]::Max(100, 196 - $i * 4)
+                coOffset         = [int]$s.CurrentOffsets["$i"]
                 reportedClockMhz = [double]$s.CurrentFmaxMhz
             }
         }
+        $ccd1IdleTemp = if ($s.Ccds -gt 1) { [Math]::Round(41.0 + $s.Ccd1TempOffsetC, 2) } else { $null }
         return [PSCustomObject]@{
             ok           = $true
             timestampUtc = [DateTime]::UtcNow.ToString('O')
             cpu          = [PSCustomObject]@{
-                name         = 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]'
-                vendor       = 'AuthenticAMD'
-                codeName     = 'Phoenix'
-                cpuid        = '0x00A70F52'
-                family       = 'FAMILY_19H'
-                model        = '0x75'
-                stepping     = 2
-                smuVersion   = '76.80.0'
-                smuType      = 'TYPE_APU2'
-                isApuSmu     = $true
-                mbVendor     = 'ASUSTeK COMPUTER INC.'
-                mbName       = 'ROG STRIX X870E-E GAMING WIFI'
-                biosVersion  = '2503'
-                agesaVersion = 'ComboAm5PI 1.3.0.1'
+                name                = $s.CpuName
+                vendor              = 'AuthenticAMD'
+                codeName            = $s.CodeName
+                cpuid               = if ($s.ArchGeneration -eq 'Zen5') { '0x00B40F40' } else { '0x00A70F52' }
+                family              = $s.Family
+                model               = if ($s.ArchGeneration -eq 'Zen5') { '0x44' } else { '0x75' }
+                stepping            = 2
+                smuVersion          = if ($s.ArchGeneration -eq 'Zen5') { '98.80.0' } else { '76.80.0' }
+                smuType             = if ($s.CodeName -eq 'Phoenix') { 'TYPE_APU2' } else { 'TYPE_CPU4' }
+                isApuSmu            = ($s.CodeName -eq 'Phoenix')
+                isX3d               = [bool]$s.IsX3d
+                archGeneration      = $s.ArchGeneration
+                recommendedMaxTempC = [double]$s.RecommendedMaxTempC
+                mbVendor            = $s.MbVendor
+                mbName              = $s.MbName
+                biosVersion         = '2503'
+                agesaVersion        = 'ComboAm5PI 1.3.0.1'
             }
             topology = [PSCustomObject]@{
                 physicalCores  = $s.CoreCount
-                logicalThreads = $s.CoreCount * 2
-                threadsPerCore = 2
-                ccds           = 1
-                ccxs           = 1
+                logicalThreads = $s.CoreCount * $s.ThreadsPerCore
+                threadsPerCore = $s.ThreadsPerCore
+                ccds           = $s.Ccds
+                ccxs           = $s.Ccds
                 coresPerCcx    = 8
                 coreDisableMap = @('0x50')
             }
             pbo = [PSCustomObject]@{
-                coMin       = -50
-                coMax       = 50
-                fmaxMhz     = $s.CurrentFmaxMhz
-                pboScalar   = $s.CurrentScalar
-                ocMode      = $false
+                coMin        = -50
+                coMax        = 50
+                fmaxMhz      = $s.CurrentFmaxMhz
+                pboScalar    = $s.CurrentScalar
+                ocMode       = $false
                 isExpoActive = $true
-                fusedLimits = [PSCustomObject]@{
-                    powerLimit       = 88
-                    slowLimit        = 88
-                    fastLimit        = 88
-                    vrmVddTdcCurrent = 75
+                hasNonZeroCo = $hasNonZero
+                fusedLimits  = [PSCustomObject]@{
+                    powerLimit       = if ($s.Ccds -gt 1) { 170 } else { 88 }
+                    slowLimit        = if ($s.Ccds -gt 1) { 170 } else { 88 }
+                    fastLimit        = if ($s.Ccds -gt 1) { 170 } else { 88 }
+                    vrmVddTdcCurrent = if ($s.Ccds -gt 1) { 125 } else { 75 }
                 }
             }
             clocksAndPower = [PSCustomObject]@{
@@ -145,14 +273,15 @@ function Get-SmuInfo {
                 vddcrSocV = 1.20
                 tctlC     = 42.0
                 ccd0TempC = 41.0
+                ccd1TempC = $ccd1IdleTemp
             }
             cores = $cores
         }
     }
 
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('info')
-    if (-not $res.Json.ok) {
-        throw "SmuCtl info failed (exit $($res.ExitCode)): $($res.Json.message)"
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
+        throw "SmuCtl info failed (exit $($res.ExitCode)): $(Get-Prop $res.Json 'message' $res.Raw)"
     }
     return $res.Json
 }
@@ -161,17 +290,21 @@ function Get-SmuCo {
     param([Parameter(Mandatory)]$Config)
     if (Test-SmuSimulationActive) {
         $copy = @{}
+        $hasNonZero = $false
         foreach ($k in $script:SimState.CurrentOffsets.Keys) {
-            $copy[$k] = $script:SimState.CurrentOffsets[$k]
+            $v = [int]$script:SimState.CurrentOffsets[$k]
+            $copy[$k] = $v
+            if ($v -ne 0) { $hasNonZero = $true }
         }
         return [PSCustomObject]@{
             ok               = $true
+            hasNonZeroCo     = $hasNonZero
             offsetsByLogical = [PSCustomObject]$copy
         }
     }
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('get-co')
-    if (-not $res.Json.ok) {
-        throw "SmuCtl get-co failed: $($res.Json.message)"
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
+        throw "SmuCtl get-co failed: $(Get-Prop $res.Json 'message' $res.Raw)"
     }
     return $res.Json
 }
@@ -189,7 +322,7 @@ function Set-SmuCoIsolate {
         return [PSCustomObject]@{ ok = $true; simulated = $true; core = $Core; offset = $Offset }
     }
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('isolate-co', '--core', "$Core", '--offset', "$Offset")
-    if (-not $res.Json.ok) {
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl isolate-co (core $Core, offset $Offset) failed: $($res.Raw)"
     }
     return $res.Json
@@ -198,7 +331,7 @@ function Set-SmuCoIsolate {
 function Set-SmuCoMap {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][hashtable]$OffsetMap
+        [Parameter(Mandatory)][System.Collections.IDictionary]$OffsetMap
     )
     if (Test-SmuSimulationActive) {
         foreach ($k in $OffsetMap.Keys) {
@@ -208,7 +341,7 @@ function Set-SmuCoMap {
     }
     $pairs = ($OffsetMap.Keys | Sort-Object { [int]$_ } | ForEach-Object { "${_}:$($OffsetMap[$_])" }) -join ','
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('set-co', '--map', $pairs)
-    if (-not $res.Json.ok) {
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl set-co ($pairs) failed: $($res.Raw)"
     }
     return $res.Json
@@ -223,7 +356,7 @@ function Reset-SmuCo {
         return [PSCustomObject]@{ ok = $true; simulated = $true }
     }
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('reset-co')
-    if (-not $res.Json.ok) {
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl reset-co failed: $($res.Raw)"
     }
     return $res.Json
@@ -274,17 +407,18 @@ function Get-SmuTelemetry {
         $s = $script:SimState
         $avgCo = 0.0
         for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
-        $avgCo /= $s.CoreCount
+        $avgCo /= [Math]::Max(1, $s.CoreCount)
 
         # Higher PPT raises temp; negative CO lowers temp
         $pptDelta = ($s.CurrentPptW - 88) * 0.28
         $coCooling = $avgCo * 0.18
         $tctl = [Math]::Round([Math]::Max(40.0, $s.BaseTempC + $pptDelta + $coCooling), 2)
+        $ccd0 = [Math]::Round([Math]::Max(38.0, $tctl - 1.0), 2)
+        $ccd1 = if ($s.Ccds -gt 1) { [Math]::Round([Math]::Max(38.0, $tctl + $s.Ccd1TempOffsetC), 2) } else { $null }
 
         $cores = for ($i = 0; $i -lt $s.CoreCount; $i++) {
             $co = [int]$s.CurrentOffsets["$i"]
             $knee = $s.ClockStretchKnees[$i]
-            $reported = [double]$s.CurrentFmaxMhz - [Math]::Max(0, ($co + 50) * 0.6)
             $reported = [Math]::Min([double]$s.CurrentFmaxMhz, 4700.0 + (-$co * 4.5))
             # If pushed past clock stretch knee, effective clock drops sharply!
             $stretch = 0.996
@@ -293,14 +427,14 @@ function Get-SmuTelemetry {
             }
             $eff = [Math]::Round($reported * $stretch, 1)
             [PSCustomObject]@{
-                logicalCore      = $i
-                physicalSlot     = $s.PhysicalSlots[$i]
-                reportedClockMhz = [Math]::Round($reported, 1)
+                logicalCore       = $i
+                physicalSlot      = $s.PhysicalSlots[$i]
+                reportedClockMhz  = [Math]::Round($reported, 1)
                 effectiveClockMhz = $eff
-                activeClockMhz   = $eff
-                c0ResidencyPct   = 99.5
-                stretchRatio     = [Math]::Round($stretch, 4)
-                coOffset         = $co
+                activeClockMhz    = $eff
+                c0ResidencyPct    = 99.5
+                stretchRatio      = [Math]::Round($stretch, 4)
+                coOffset          = $co
             }
         }
 
@@ -309,7 +443,8 @@ function Get-SmuTelemetry {
             latest = [PSCustomObject]@{
                 timestampUtc    = [DateTime]::UtcNow.ToString('O')
                 tctlC           = $tctl
-                ccd0TempC       = $tctl - 1.0
+                ccd0TempC       = $ccd0
+                ccd1TempC       = $ccd1
                 bclkMhz         = 100.0
                 vcoreVidApproxV = [Math]::Round(1.26 + ($avgCo * 0.0035), 4)
                 cores           = $cores
@@ -318,9 +453,47 @@ function Get-SmuTelemetry {
     }
 
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('telemetry', '--samples', '1', '--interval-ms', "$IntervalMs")
-    if (-not $res.Json.ok) {
+    if (-not (Get-Prop $res.Json 'ok' $false)) {
         return $null
     }
+    return $res.Json
+}
+
+function Invoke-SmuAllCoreBench {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$DurationSec = 8
+    )
+    if (Test-SmuSimulationActive) {
+        $s = $script:SimState
+        $pptBonusPct = [Math]::Min(0.14, [Math]::Max(-0.05, ($s.CurrentPptW - 88) * 0.0018))
+        $fmaxBonusPct = [Math]::Max(-0.04, ($s.CurrentFmaxMhz - 4750) * 0.00018)
+        $perCoreOps = [System.Collections.Generic.List[double]]::new()
+        $totalOps = 0.0
+        for ($i = 0; $i -lt $s.CoreCount; $i++) {
+            $co = [int]$s.CurrentOffsets["$i"]
+            $knee = $s.ClockStretchKnees[$i]
+            $coGain = [Math]::Min(-$co, -$knee) * 16.0
+            $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 90.0 } else { 0.0 }
+            $baseCore = 4150.0 + ($i * 8.0)
+            $coreScore = [Math]::Round(($baseCore * (1.0 + $pptBonusPct + $fmaxBonusPct)) + $coGain - $stretchPenalty, 2)
+            $perCoreOps.Add($coreScore)
+            $totalOps += $coreScore
+        }
+        return [PSCustomObject]@{
+            ok                  = $true
+            command             = 'bench'
+            allCores            = $true
+            coreCount           = $s.CoreCount
+            elapsedSec          = [double]$DurationSec
+            totalScoreOpsPerSec = [Math]::Round($totalOps, 2)
+            perCoreOpsPerSec    = $perCoreOps.ToArray()
+            checksumValid       = $true
+            simulated           = $true
+        }
+    }
+
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('bench', '--all-cores', '--duration-sec', "$DurationSec")
     return $res.Json
 }
 

@@ -45,17 +45,43 @@ function Invoke-SimulatedStressOutcome {
         [string]$TestName,
         [int[]]$TargetCores,
         [bool]$IsCombined = $false,
-        [int]$SensitivityBias = 0
+        [int]$SensitivityBias = 0,
+        [Nullable[double]]$EffectiveMaxTempC = $null
     )
     $s = Get-SmuSimulationState
     $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
-    $peakTemp = [double]$tel.latest.tctlC
+    $maxDieTemp = Get-MaxDieTempC -TelemetryLatest $tel.latest
+    $peakTemp = if ($null -ne $maxDieTemp) { [double]$maxDieTemp } else { [double]$tel.latest.tctlC }
 
-    if ($peakTemp -ge [double]$Config.Safety.maxTempC) {
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+    if (Test-Path $stopSentinel) {
+        return [PSCustomObject]@{
+            Status          = 'USER_STOP'
+            Passed          = $false
+            Reason          = '[SIM] Graceful stop requested via stop.requested sentinel.'
+            ElapsedSec      = 0.1
+            OffendingCore   = -1
+            WheaEvents      = @()
+            PeakTempC       = $peakTemp
+            AvgTempC        = $peakTemp
+            AvgReportedMhz  = 4750.0
+            AvgEffectiveMhz = 4720.0
+            MinStretchRatio = 0.99
+            AvgVcoreV       = $tel.latest.vcoreVidApproxV
+        }
+    }
+
+    $maxTempC = if ($null -ne $EffectiveMaxTempC -and $EffectiveMaxTempC -gt 0) {
+        [double]$EffectiveMaxTempC
+    } else {
+        [double]$Config.Safety.maxTempC
+    }
+
+    if ($peakTemp -ge $maxTempC) {
         return [PSCustomObject]@{
             Status          = 'THERMAL_LIMIT'
             Passed          = $false
-            Reason          = "[SIM] Thermal limit exceeded (${peakTemp}C >= $($Config.Safety.maxTempC)C)"
+            Reason          = "[SIM] Die temperature exceeded cap (${peakTemp}C >= ${maxTempC}C)"
             ElapsedSec      = 1.0
             OffendingCore   = -1
             WheaEvents      = @()
@@ -75,6 +101,13 @@ function Invoke-SimulatedStressOutcome {
             $limit += $s.CombinedPenalty[$c]
         }
         if ($co -lt $limit) {
+            $coreApics = Get-Prop $s 'CoreApicIds' $null
+            $simApic = if ($null -ne $coreApics -and $c -lt @($coreApics).Count -and @($coreApics[$c]).Count -gt 0) {
+                [int]$coreApics[$c][0]
+            } else {
+                $c * [Math]::Max(1, [int](Get-Prop $s 'ThreadsPerCore' 2))
+            }
+
             # Simulate a realistic hard-crash reboot or WHEA/calc error
             $isHard = ($c -eq $s.SimulateHardCrashCore -and $co -le $s.SimulateHardCrashAtOrBelow)
             if ($isHard) {
@@ -85,7 +118,7 @@ function Invoke-SimulatedStressOutcome {
                     Reason          = "[SIM] Sudden reboot / WHEA 18 on core $c at CO $co (true limit $limit)"
                     ElapsedSec      = 0.5
                     OffendingCore   = $c
-                    WheaEvents      = @([PSCustomObject]@{ EventId = 18; ApicId = ($c * 2); LogicalCore = $c })
+                    WheaEvents      = @([PSCustomObject]@{ EventId = 18; ApicId = $simApic; LogicalCore = $c })
                     PeakTempC       = $peakTemp
                     AvgTempC        = $peakTemp
                     AvgReportedMhz  = 4900.0
@@ -101,7 +134,7 @@ function Invoke-SimulatedStressOutcome {
                 Reason          = "[SIM] $st on core $c at CO $co (true limit $limit) during $TestName"
                 ElapsedSec      = 0.5
                 OffendingCore   = $c
-                WheaEvents      = if ($st -eq 'WHEA_ERROR') { @([PSCustomObject]@{ EventId = 19; ApicId = ($c * 2); LogicalCore = $c }) } else { @() }
+                WheaEvents      = if ($st -eq 'WHEA_ERROR') { @([PSCustomObject]@{ EventId = 19; ApicId = $simApic; LogicalCore = $c }) } else { @() }
                 PeakTempC       = $peakTemp
                 AvgTempC        = $peakTemp
                 AvgReportedMhz  = 4900.0
@@ -145,6 +178,8 @@ function Invoke-YCruncherStress {
         [bool]$UseSmt = $true,
         [int]$ThreadsPerCore = 2,
         [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null,
+        [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
         [string]$CoMapStr = '',
         [bool]$IsCombined = $false
@@ -152,7 +187,8 @@ function Invoke-YCruncherStress {
     if (Test-SmuSimulationActive) {
         $bias = if ($BinaryProfile -eq 'Kagari') { 0 } else { 1 }
         return Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
-            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias
+            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
+            -EffectiveMaxTempC $EffectiveMaxTempC
     }
 
     $exePath = switch ($BinaryProfile) {
@@ -175,9 +211,14 @@ function Invoke-YCruncherStress {
     Remove-Item $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
 
     $logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
-    $perTestSec = [Math]::Max(20, [int][Math]::Floor($DurationSec / [Math]::Max(1, $Tests.Count)))
+    $effectiveTests = @($Tests)
+    $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 8))
+    if ($effectiveTests.Count -gt $maxTestsForDuration) {
+        $effectiveTests = @($effectiveTests | Select-Object -First $maxTestsForDuration)
+    }
+    $perTestSec = [Math]::Max(8, [int][Math]::Floor($DurationSec / [Math]::Max(1, $effectiveTests.Count)))
     $totalMemBytes = [int64]$MemoryMB * 1024L * 1024L
-    $testsBlock = ($Tests | ForEach-Object { "            `"$_`"" }) -join "`n"
+    $testsBlock = ($effectiveTests | ForEach-Object { "            `"$_`"" }) -join "`n"
     $coresBlock = ($logicalThreads -join ' ')
 
     $cfgContent = @"
@@ -232,9 +273,10 @@ $testsBlock
     try {
         $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
             -DurationSec ($DurationSec + 15) -StartUtc $startUtc `
-            -Phase $Phase -TestName "yCruncher-$BinaryProfile($($Tests -join '+'))" `
+            -Phase $Phase -TestName "yCruncher-$BinaryProfile($($effectiveTests -join '+'))" `
             -TargetCores $TargetCores -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
             -LiveErrorCheck $liveCheck -ExpectNaturalExit
     }
     finally {
@@ -255,6 +297,8 @@ function Invoke-Prime95Stress {
         [bool]$UseSmt = $true,
         [int]$ThreadsPerCore = 2,
         [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null,
+        [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
         [string]$CoMapStr = '',
         [bool]$IsCombined = $false
@@ -262,7 +306,8 @@ function Invoke-Prime95Stress {
     if (Test-SmuSimulationActive) {
         $bias = if ($Preset -like 'SSE*') { 0 } else { 1 }
         return Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
-            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias
+            -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
+            -EffectiveMaxTempC $EffectiveMaxTempC
     }
 
     $srcExe = $Config.Paths.Prime95Exe
@@ -270,7 +315,7 @@ function Invoke-Prime95Stress {
         throw "prime95.exe not found at '$srcExe'. Run Setup-Environment.ps1 first."
     }
 
-    # Copy Prime95 into an isolated working dir so we NEVER overwrite user's Downloads copy
+    # Copy Prime95 into an isolated working dir so we NEVER overwrite user's vendor/Downloads copy
     $workDir = Join-Path $Config.Paths.WorkDir 'prime95'
     New-Item -ItemType Directory -Force -Path $workDir | Out-Null
     $workExe = Join-Path $workDir 'prime95.exe'
@@ -294,6 +339,7 @@ function Invoke-Prime95Stress {
         'Blend_AllCore' { @{ Avx = 1; Avx2 = 1; Fma3 = 1; Avx512 = 0; MinFft = 8;    MaxFft = 8192;  Mem = 4096 } }
     }
 
+    $htFlag = if ($UseSmt -and $ThreadsPerCore -ge 2) { 1 } else { 0 }
     $localTxt = @"
 V24OptionsConverted=1
 WGUID_version=2
@@ -305,7 +351,7 @@ TortureMem=$($p.Mem)
 TortureTime=3
 TortureWeak=0
 TortureThreads=$threadCount
-TortureHyperthreading=$(if ($UseSmt) { 1 } else { 0 })
+TortureHyperthreading=$htFlag
 CpuSupportsAVX=$($p.Avx)
 CpuSupportsAVX2=$($p.Avx2)
 CpuSupportsFMA3=$($p.Fma3)
@@ -352,6 +398,7 @@ NumCPUs=$threadCount
             -Phase $Phase -TestName "Prime95-$Preset" `
             -TargetCores $TargetCores -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
             -LiveErrorCheck $liveCheck
     }
     finally {
@@ -370,6 +417,8 @@ function Invoke-PulseStress {
         [Parameter(Mandatory)][int]$DurationSec,
         [int]$ThreadsPerCore = 2,
         [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null,
+        [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
         [string]$CoMapStr = '',
         [bool]$IsCombined = $false
@@ -377,9 +426,11 @@ function Invoke-PulseStress {
     $coresList = if ($TargetCore -lt 0) { @(0..($PhysicalCores - 1)) } else { @($TargetCore) }
     if (Test-SmuSimulationActive) {
         return Invoke-SimulatedStressOutcome -Config $Config -TestName 'TransientPulse' `
-            -TargetCores $coresList -IsCombined $IsCombined -SensitivityBias 0
+            -TargetCores $coresList -IsCombined $IsCombined -SensitivityBias 0 `
+            -EffectiveMaxTempC $EffectiveMaxTempC
     }
 
+    $pulseThreads = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
     $startUtc = [DateTime]::UtcNow
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Config.Paths.SmuCtlExe
@@ -387,7 +438,7 @@ function Invoke-PulseStress {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($a in @('pulse', '--core', "$TargetCore", '--duration-sec', "$DurationSec", '--threads', '2')) {
+    foreach ($a in @('pulse', '--core', "$TargetCore", '--duration-sec', "$DurationSec", '--threads', "$pulseThreads")) {
         $psi.ArgumentList.Add($a)
     }
 
@@ -401,6 +452,7 @@ function Invoke-PulseStress {
             -Phase $Phase -TestName "Pulse(core=$TargetCore)" `
             -TargetCores $coresList -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+            -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
             -ExpectNaturalExit
     }
     finally {
@@ -435,19 +487,20 @@ function Invoke-PerCoreMicroBench {
         $knee = $s.ClockStretchKnees[$Core]
         $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
         $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
+        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
         # Simulate throughput rising gently with negative CO until knee, then dropping due to clock stretching!
         $gain = [Math]::Min(-$co, -$knee) * 18.0
         $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 95.0 } else { 0.0 }
         $score = [Math]::Round(4300.0 + $gain - $stretchPenalty + ($Core * 12.0), 2)
         return [PSCustomObject]@{
-            Ok              = $true
-            Core            = $Core
-            CoOffset        = $co
-            ScoreOpsPerSec  = $score
-            ReportedMhz     = $cTel.reportedClockMhz
-            EffectiveMhz    = $cTel.activeClockMhz
-            StretchRatio    = $cTel.stretchRatio
-            TctlC           = $tel.latest.tctlC
+            Ok             = $true
+            Core           = $Core
+            CoOffset       = $co
+            ScoreOpsPerSec = $score
+            ReportedMhz    = $cTel.reportedClockMhz
+            EffectiveMhz   = $cTel.activeClockMhz
+            StretchRatio   = $cTel.stretchRatio
+            TctlC          = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
         }
     }
 
@@ -477,7 +530,7 @@ function Invoke-PerCoreMicroBench {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
             $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
             if ($null -ne $lat) {
-                $tVal = Get-Prop $lat 'tctlC'
+                $tVal = Get-MaxDieTempC -TelemetryLatest $lat
                 if ($null -ne $tVal) { $tempVals.Add([double]$tVal) }
                 $cTel = @(Get-Prop $lat 'cores' @()) | Where-Object { [int](Get-Prop $_ 'logicalCore' -1) -eq $Core } | Select-Object -First 1
                 if ($null -ne $cTel) {
@@ -500,16 +553,84 @@ function Invoke-PerCoreMicroBench {
 
     $j = $null
     try { $j = $outText | ConvertFrom-Json } catch {}
-    $ok = ($exitCode -eq 0 -and $null -ne $j -and $j.ok)
+    $ok = ($exitCode -eq 0 -and $null -ne $j -and [bool](Get-Prop $j 'ok' $false))
 
     return [PSCustomObject]@{
         Ok             = $ok
         Core           = $Core
-        ScoreOpsPerSec = if ($j) { [double]$j.scoreOpsPerSec } else { 0.0 }
+        ScoreOpsPerSec = if ($j) { [double](Get-Prop $j 'scoreOpsPerSec' 0.0) } else { 0.0 }
         ReportedMhz    = if ($repVals.Count -gt 0) { [Math]::Round(($repVals | Measure-Object -Average).Average, 1) } else { 0.0 }
         EffectiveMhz   = if ($effVals.Count -gt 0) { [Math]::Round(($effVals | Measure-Object -Average).Average, 1) } else { 0.0 }
         StretchRatio   = if ($srVals.Count -gt 0) { [Math]::Round(($srVals | Measure-Object -Average).Average, 4) } else { 1.0 }
         TctlC          = if ($tempVals.Count -gt 0) { [Math]::Round(($tempVals | Measure-Object -Maximum).Maximum, 2) } else { 0.0 }
+    }
+}
+
+function Invoke-AllCoreMicroBench {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$DurationSec = 8
+    )
+    if (Test-SmuSimulationActive) {
+        $res = Invoke-SmuAllCoreBench -Config $Config -DurationSec $DurationSec
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
+        return [PSCustomObject]@{
+            Ok                  = [bool](Get-Prop $res 'ok' $false)
+            CoreCount           = [int](Get-Prop $res 'coreCount' 0)
+            ElapsedSec          = [double](Get-Prop $res 'elapsedSec' $DurationSec)
+            TotalScoreOpsPerSec = [double](Get-Prop $res 'totalScoreOpsPerSec' 0.0)
+            PerCoreOpsPerSec    = @(Get-Prop $res 'perCoreOpsPerSec' @())
+            ChecksumValid       = [bool](Get-Prop $res 'checksumValid' $false)
+            PeakTempC           = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+        }
+    }
+
+    # Run SmuCtl bench --all-cores asynchronously so we sample live SMU peak die temp mid-load
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Config.Paths.SmuCtlExe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in @('bench', '--all-cores', '--duration-sec', "$DurationSec")) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $peakTemp = 0.0
+
+    Start-Sleep -Milliseconds 1000
+    while (-not $proc.HasExited) {
+        try {
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 350
+            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
+            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                $peakTemp = [double]$tVal
+            }
+        }
+        catch { /* best-effort telemetry during all-core microbench */ }
+        Start-Sleep -Milliseconds 250
+    }
+
+    $outText = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+    $exitCode = $proc.ExitCode
+    $proc.Dispose()
+
+    $j = $null
+    try { $j = $outText | ConvertFrom-Json } catch {}
+    $ok = ($exitCode -eq 0 -and $null -ne $j -and [bool](Get-Prop $j 'ok' $false) -and [bool](Get-Prop $j 'checksumValid' $true))
+
+    return [PSCustomObject]@{
+        Ok                  = $ok
+        CoreCount           = [int](Get-Prop $j 'coreCount' 0)
+        ElapsedSec          = [double](Get-Prop $j 'elapsedSec' $DurationSec)
+        TotalScoreOpsPerSec = [double](Get-Prop $j 'totalScoreOpsPerSec' 0.0)
+        PerCoreOpsPerSec    = @(Get-Prop $j 'perCoreOpsPerSec' @())
+        ChecksumValid       = [bool](Get-Prop $j 'checksumValid' $false)
+        PeakTempC           = [Math]::Round($peakTemp, 2)
     }
 }
 
@@ -519,25 +640,28 @@ function Invoke-YCruncherBench {
         [ValidateSet('25m', '50m', '100m', '250m', '500m')]
         [string]$Digits = '250m',
         [switch]$SingleCore,
-        [int]$Core = 0
+        [int]$Core = 0,
+        [int]$ThreadsPerCore = 2
     )
     if (Test-SmuSimulationActive) {
         $s = Get-SmuSimulationState
         $avgCo = 0.0
         for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
-        $avgCo /= $s.CoreCount
+        $avgCo /= [Math]::Max(1, $s.CoreCount)
         $pptBonus = [Math]::Min(1.0, ($s.CurrentPptW - 75) / 50.0) * 0.14
         $fmaxBonus = ($s.CurrentFmaxMhz - 4750) / 200.0 * 0.04
         $coBonus = (-$avgCo / 30.0) * 0.07
         $baseSec = if ($SingleCore) { 4.8 } else { 2.2 }
         $timeSec = [Math]::Round($baseSec / (1.0 + $pptBonus + $fmaxBonus + $coBonus), 3)
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
         return [PSCustomObject]@{
-            Ok              = $true
-            Digits          = $Digits
-            SingleCore      = [bool]$SingleCore
-            ComputeTimeSec  = $timeSec
-            WallTimeSec     = [Math]::Round($timeSec + 0.08, 3)
-            PeakTempC       = (Get-SmuTelemetry -Config $Config -IntervalMs 50).latest.tctlC
+            Ok             = $true
+            Digits         = $Digits
+            SingleCore     = [bool]$SingleCore
+            ComputeTimeSec = $timeSec
+            WallTimeSec    = [Math]::Round($timeSec + 0.08, 3)
+            PeakTempC      = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
         }
     }
 
@@ -553,7 +677,7 @@ function Invoke-YCruncherBench {
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     if ($SingleCore) {
-        $maskHex = '0x{0:X}' -f (Get-AffinityMaskForCores -Cores @($Core) -ThreadsPerCore 2 -UseSmt $false)
+        $maskHex = '0x{0:X}' -f (Get-AffinityMaskForCores -Cores @($Core) -ThreadsPerCore $ThreadsPerCore -UseSmt $false)
         $psi.FileName = $Config.Paths.SmuCtlExe
         foreach ($a in @('run-pinned', '--mask', $maskHex, '--cwd', $workDir, '--exe', $exe, '--pass') + $ycArgs) {
             $psi.ArgumentList.Add($a)
@@ -576,7 +700,7 @@ function Invoke-YCruncherBench {
         try {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
             $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            $tVal = Get-Prop $lat 'tctlC'
+            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
             if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
                 $peakTemp = [double]$tVal
             }
@@ -613,8 +737,9 @@ function Invoke-Cinebench2024 {
         $s = Get-SmuSimulationState
         $avgCo = 0.0
         for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
-        $avgCo /= $s.CoreCount
+        $avgCo /= [Math]::Max(1, $s.CoreCount)
         $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
         if ($Mode -eq 'Multi') {
             $pptGain = [Math]::Min(120, [Math]::Max(0, ($s.CurrentPptW - 88) * 1.8))
             $coGain = (-$avgCo) * 2.2
@@ -629,13 +754,13 @@ function Invoke-Cinebench2024 {
             Ok        = $true
             Mode      = $Mode
             Score     = $score
-            PeakTempC = $tel.latest.tctlC
+            PeakTempC = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
         }
     }
 
-    $cbExe = $Config.Paths.CinebenchExe
-    if (-not (Test-Path $cbExe)) {
-        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; Reason = "Cinebench 2024 not found at $cbExe" }
+    $cbExe = [string](Get-Prop $Config.Paths 'CinebenchExe' '')
+    if ([string]::IsNullOrWhiteSpace($cbExe) -or (-not (Test-Path $cbExe))) {
+        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; PeakTempC = 0.0; Reason = "Cinebench 2024 not found at $cbExe" }
     }
 
     $flag = if ($Mode -eq 'Multi') { 'g_CinebenchCpuXTest=true' } else { 'g_CinebenchCpu1Test=true' }
@@ -659,7 +784,7 @@ function Invoke-Cinebench2024 {
         try {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
             $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            $tVal = Get-Prop $lat 'tctlC'
+            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
             if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
                 $peakTemp = [double]$tVal
             }

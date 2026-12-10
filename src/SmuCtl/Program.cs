@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -32,12 +33,41 @@ internal static class Program
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentThread();
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetLogicalProcessorInformationEx(
+        int relationshipType,
+        IntPtr buffer,
+        ref uint returnedLength);
+
+    [DllImport("kernel32.dll")]
+    private static extern ushort GetActiveProcessorGroupCount();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetActiveProcessorCount(ushort groupNumber);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetThreadGroupAffinity(
+        IntPtr hThread,
+        ref GROUP_AFFINITY groupAffinity,
+        out GROUP_AFFINITY previousGroupAffinity);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GROUP_AFFINITY
+    {
+        public UIntPtr Mask;
+        public ushort Group;
+        public ushort Reserved0;
+        public ushort Reserved1;
+        public ushort Reserved2;
+    }
+
     private sealed record CoreDescriptor(
         int LogicalCore,
         int PhysicalSlot,
         int Ccd,
         int Ccx,
         int[] OsThreads,
+        int[] ApicIds,
         uint CppcPerfRank
     );
 
@@ -131,10 +161,12 @@ Commands (require Administrator + PawnIO driver):
   selftest [--safe-write]                Verify driver, SMU mailbox, topology, and optional safe CO roundtrip
 
 Commands (no Administrator required):
-  pulse --core <L|-1> --duration-sec <S> [--threads <1|2>] [--seed <N>]
+  pulse --core <L|-1> --duration-sec <S> [--threads <1|2>] [--threads-per-core <1|2>] [--seed <N>]
                                          Low-load / C-state transient boost-drop stresser with checksums
-  bench --core <L> [--duration-sec <S>] [--iterations <N>]
+  bench --core <L> [--duration-sec <S>] [--iterations <N>] [--threads-per-core <1|2>]
                                          Deterministic per-core micro-benchmark for clock-stretch checks
+  bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>]
+                                         Simultaneous multi-core deterministic benchmark across all physical cores
   run-pinned --mask <decOrHex> --exe <path> [--cwd <dir>] [-- <child args...>]
                                          Launch child process inheriting exact CPU affinity from instruction 0
 """);
@@ -186,19 +218,344 @@ Commands (no Administrator required):
         return zen4OrNewer ? (-50, 50) : (-30, 30);
     }
 
+    private static int[] GetProcessorGroupBases()
+    {
+        int groupCount = 1;
+        try { groupCount = Math.Max(1, (int)GetActiveProcessorGroupCount()); } catch { groupCount = 1; }
+        var bases = new int[groupCount];
+        int running = 0;
+        for (int g = 0; g < groupCount; g++)
+        {
+            bases[g] = running;
+            int cnt = 64;
+            try { cnt = (int)GetActiveProcessorCount((ushort)g); } catch { cnt = 64; }
+            if (cnt <= 0) cnt = 64;
+            running += cnt;
+        }
+        return bases;
+    }
+
+    private static (ushort Group, int BitIndex) GetProcessorGroupAndIndex(int logicalProcessorId)
+    {
+        int id = Math.Max(0, logicalProcessorId);
+        var bases = GetProcessorGroupBases();
+        for (int g = 0; g < bases.Length; g++)
+        {
+            int nextBase = g + 1 < bases.Length ? bases[g + 1] : bases[g] + 64;
+            if (id >= bases[g] && id < nextBase)
+                return ((ushort)g, id - bases[g]);
+        }
+        return ((ushort)(id / 64), id % 64);
+    }
+
+    private static GROUP_AFFINITY? PinCurrentThreadToLogicalProcessor(int logicalProcessorId)
+    {
+        var (group, bitIndex) = GetProcessorGroupAndIndex(logicalProcessorId);
+        if (bitIndex < 0 || bitIndex >= 64)
+            return null;
+
+        ulong mask = 1UL << bitIndex;
+        var target = new GROUP_AFFINITY
+        {
+            Mask = (UIntPtr)mask,
+            Group = group
+        };
+
+        IntPtr thread = GetCurrentThread();
+        try
+        {
+            if (SetThreadGroupAffinity(thread, ref target, out GROUP_AFFINITY previous))
+                return previous;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Fallback below for pre-Win7 environments
+        }
+
+        if (group == 0)
+        {
+            UIntPtr prevMask = SetThreadAffinityMask(thread, (UIntPtr)mask);
+            if (prevMask != UIntPtr.Zero)
+            {
+                return new GROUP_AFFINITY
+                {
+                    Mask = prevMask,
+                    Group = 0
+                };
+            }
+        }
+
+        return null;
+    }
+
+    private static void RestoreThreadAffinity(GROUP_AFFINITY previous)
+    {
+        IntPtr thread = GetCurrentThread();
+        try
+        {
+            if (SetThreadGroupAffinity(thread, ref previous, out _))
+                return;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Fallback below
+        }
+
+        if (previous.Group == 0 && previous.Mask != UIntPtr.Zero)
+            SetThreadAffinityMask(thread, previous.Mask);
+    }
+
+    private static bool IsAmdCpu()
+    {
+        if (!X86Base.IsSupported)
+            return false;
+
+        try
+        {
+            var (_, ebx, ecx, edx) = X86Base.CpuId(0x00000000, 0);
+            string vendor =
+                Utils.IntToStr(unchecked((uint)ebx)) +
+                Utils.IntToStr(unchecked((uint)edx)) +
+                Utils.IntToStr(unchecked((uint)ecx));
+            return vendor == "AuthenticAMD" || vendor == "HygonGenuine";
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static int DetectCpuIdThreadsPerCoreFallback(int totalLogical)
+    {
+        if (X86Base.IsSupported && IsAmdCpu())
+        {
+            try
+            {
+                var (maxExt, _, _, _) = X86Base.CpuId(unchecked((int)0x80000000), 0);
+                if (unchecked((uint)maxExt) >= 0x8000001E)
+                {
+                    var (_, ebx, _, _) = X86Base.CpuId(unchecked((int)0x8000001E), 0);
+                    int tpc = (int)((unchecked((uint)ebx) >> 8) & 0xFF) + 1;
+                    if (tpc >= 1 && tpc <= 2 && totalLogical % tpc == 0)
+                        return tpc;
+                }
+            }
+            catch { /* fallback below */ }
+        }
+        return 1;
+    }
+
+    /// <summary>
+    /// Maps each OS physical core index (0..N-1) to its exact OS logical processor ID(s) without requiring
+    /// Administrator privileges, using Win32 GetLogicalProcessorInformationEx(RelationProcessorCore).
+    /// Supports SMT Enabled (2T/core), SMT Disabled (1T/core), 6C-16C+ Dual-CCD CPUs, 64-bit masks,
+    /// and an optional explicit --threads-per-core override for testing.
+    /// </summary>
+    private static (List<int[]> Cores, int ThreadsPerCore) GetOsPhysicalCoreMap(int? threadsPerCoreOverride)
+    {
+        int totalLogical = Math.Max(1, Environment.ProcessorCount);
+
+        if (threadsPerCoreOverride.HasValue)
+        {
+            int tpc = Math.Clamp(threadsPerCoreOverride.Value, 1, 2);
+            int coreCount = Math.Max(1, totalLogical / tpc);
+            var synthetic = new List<int[]>(coreCount);
+            for (int c = 0; c < coreCount; c++)
+            {
+                int first = c * tpc;
+                int count = Math.Min(tpc, totalLogical - first);
+                if (count <= 0) break;
+                var arr = new int[count];
+                for (int t = 0; t < count; t++)
+                    arr[t] = first + t;
+                synthetic.Add(arr);
+            }
+            return (synthetic, tpc);
+        }
+
+        const int RelationProcessorCore = 0;
+        var cores = new List<int[]>();
+        try
+        {
+            uint len = 0;
+            GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len);
+            if (len > 0)
+            {
+                var groupBases = GetProcessorGroupBases();
+                IntPtr buffer = Marshal.AllocHGlobal((int)len);
+                try
+                {
+                    if (GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref len))
+                    {
+                        long offset = 0;
+                        while (offset + 32 <= len)
+                        {
+                            int relationship = Marshal.ReadInt32(buffer, (int)offset);
+                            int size = Marshal.ReadInt32(buffer, (int)offset + 4);
+                            if (size < 32 || offset + size > len)
+                                break;
+
+                            if (relationship == RelationProcessorCore)
+                            {
+                                // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX x64 layout:
+                                // [0..3] Relationship, [4..7] Size,
+                                // [8] Flags, [9] EfficiencyClass, [10..29] Reserved[20],
+                                // [30..31] GroupCount, [32..] GROUP_AFFINITY[GroupCount] (16 bytes each)
+                                ushort groupCount = unchecked((ushort)Marshal.ReadInt16(buffer, (int)offset + 30));
+                                var threadList = new List<int>(2);
+                                for (int g = 0; g < groupCount; g++)
+                                {
+                                    int gaOffset = (int)offset + 32 + g * 16;
+                                    if (gaOffset + 16 > offset + size)
+                                        break;
+                                    ulong mask = unchecked((ulong)Marshal.ReadInt64(buffer, gaOffset));
+                                    ushort group = unchecked((ushort)Marshal.ReadInt16(buffer, gaOffset + 8));
+                                    int baseIdx = group < groupBases.Length ? groupBases[group] : group * 64;
+                                    while (mask != 0)
+                                    {
+                                        int bit = BitOperations.TrailingZeroCount(mask);
+                                        threadList.Add(baseIdx + bit);
+                                        mask &= mask - 1;
+                                    }
+                                }
+                                if (threadList.Count > 0)
+                                {
+                                    threadList.Sort();
+                                    cores.Add(threadList.ToArray());
+                                }
+                            }
+                            offset += size;
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+        }
+        catch
+        {
+            cores.Clear();
+        }
+
+        if (cores.Count > 0)
+        {
+            cores.Sort((a, b) => a[0].CompareTo(b[0]));
+            int detectedTpc = Math.Max(1, cores.Max(c => c.Length));
+            return (cores, detectedTpc);
+        }
+
+        // Safe fallback if Win32 API fails
+        int fallbackTpc = DetectCpuIdThreadsPerCoreFallback(totalLogical);
+        int fallbackCoreCount = Math.Max(1, totalLogical / fallbackTpc);
+        var fallback = new List<int[]>(fallbackCoreCount);
+        for (int c = 0; c < fallbackCoreCount; c++)
+        {
+            int first = c * fallbackTpc;
+            int count = Math.Min(fallbackTpc, totalLogical - first);
+            var arr = new int[count];
+            for (int t = 0; t < count; t++)
+                arr[t] = first + t;
+            fallback.Add(arr);
+        }
+        return (fallback, fallbackTpc);
+    }
+
+    private static bool TryParseThreadsPerCoreOverride(Dictionary<string, string> opts, out int? threadsPerCoreOverride)
+    {
+        threadsPerCoreOverride = null;
+        if (!opts.TryGetValue("threads-per-core", out string? tpcStr))
+            return true;
+
+        if (!int.TryParse(tpcStr, out int tpc) || (tpc != 1 && tpc != 2))
+        {
+            EmitError("INVALID_ARG", $"Invalid --threads-per-core value '{tpcStr}'. Expected 1 or 2.");
+            return false;
+        }
+        threadsPerCoreOverride = tpc;
+        return true;
+    }
+
+    /// <summary>
+    /// Queries the true hardware Initial/Extended x2APIC ID for an OS logical processor by pinning
+    /// the current thread and invoking CPUID (leaf 0x1F -> leaf 0x0B -> AMD leaf 0x8000001E -> leaf 0x01 EBX[31:24]).
+    /// Correctly handles Dual-CCD AM5 CPUs (e.g. 7900X/9900X where CCD1 APIC IDs jump to 16..27) and SMT-off packing.
+    /// </summary>
+    private static int QueryHardwareApicId(int osThread)
+    {
+        if (!X86Base.IsSupported)
+            return osThread;
+
+        Thread.BeginThreadAffinity();
+        GROUP_AFFINITY? previousAffinity = null;
+        try
+        {
+            previousAffinity = PinCurrentThreadToLogicalProcessor(osThread);
+            if (!previousAffinity.HasValue)
+                return osThread;
+
+            var (maxStd, _, _, _) = X86Base.CpuId(0x00000000, 0);
+            uint maxStdLeaf = unchecked((uint)maxStd);
+
+            // 1. Leaf 0x1F (V2 Extended Topology Enumeration) -> EDX = 32-bit x2APIC ID
+            if (maxStdLeaf >= 0x1F)
+            {
+                var (_, ebx1f, ecx1f, edx1f) = X86Base.CpuId(0x0000001F, 0);
+                if ((ebx1f & 0xFFFF) != 0 || ((ecx1f >> 8) & 0xFF) != 0)
+                    return edx1f;
+            }
+
+            // 2. Leaf 0x0B (Extended Topology Enumeration) -> EDX = 32-bit x2APIC ID
+            if (maxStdLeaf >= 0x0B)
+            {
+                var (_, ebx0b, ecx0b, edx0b) = X86Base.CpuId(0x0000000B, 0);
+                if ((ebx0b & 0xFFFF) != 0 || ((ecx0b >> 8) & 0xFF) != 0)
+                    return edx0b;
+            }
+
+            // 3. AMD Extended Leaf 0x8000001E -> EAX = 32-bit Extended APIC ID
+            if (IsAmdCpu())
+            {
+                var (maxExt, _, _, _) = X86Base.CpuId(unchecked((int)0x80000000), 0);
+                if (unchecked((uint)maxExt) >= 0x8000001E)
+                {
+                    var (eax1e, _, _, _) = X86Base.CpuId(unchecked((int)0x8000001E), 0);
+                    return eax1e;
+                }
+            }
+
+            // 4. Fallback Leaf 0x01 -> EBX[31:24] = 8-bit Initial APIC ID
+            var (_, ebx01, _, _) = X86Base.CpuId(0x00000001, 0);
+            return (int)((unchecked((uint)ebx01) >> 24) & 0xFF);
+        }
+        catch
+        {
+            return osThread;
+        }
+        finally
+        {
+            if (previousAffinity.HasValue)
+                RestoreThreadAffinity(previousAffinity.Value);
+            Thread.EndThreadAffinity();
+        }
+    }
+
     /// <summary>
     /// Maps OS logical physical cores (0..PhysicalCoreCount-1) to hardware CCD/CCX/PhysicalSlot,
-    /// skipping factory-fused disabled cores (verified on 6-core Phoenix 8400F where e.g. slots 4 and 6 are fused off).
+    /// skipping factory-fused disabled cores (verified on 6-core Phoenix 8400F where e.g. slots 4 and 6 are fused off)
+    /// and accurately handling Dual-CCD Zen 4/5 CPUs and SMT-disabled configurations.
     /// </summary>
-    private static List<CoreDescriptor> GetActiveCores(Cpu cpu)
+    private static List<CoreDescriptor> GetActiveCores(Cpu cpu, bool queryApicIds = false)
     {
         var topo = cpu.info.topology;
-        int threadsPerCore = (int)Math.Max(1, topo.threadsPerCore);
+        var (osCoreMap, osTpc) = GetOsPhysicalCoreMap(null);
+        int threadsPerCore = topo.threadsPerCore > 0 ? (int)topo.threadsPerCore : osTpc;
         int coresPerCcx = (int)Math.Max(1, topo.coresPerCcx);
         int ccds = (int)Math.Max(1, topo.ccds);
         // topo.cores is the ACTUAL enabled core count (e.g. 6 on Ryzen 5 8400F);
         // topo.physicalCores can equal die slot count (8) when cores are factory-fused off!
-        int osEnabledCores = Math.Max(1, Environment.ProcessorCount / threadsPerCore);
+        int osEnabledCores = osCoreMap.Count;
         int expectedEnabled = topo.cores > 0 && topo.cores <= osEnabledCores
             ? (int)topo.cores
             : osEnabledCores;
@@ -216,24 +573,33 @@ Commands (no Administrator required):
             }
         }
 
-        // 2. Fallback to hardware coreDisableMap fuse bitmask
+        // 2. Fallback to hardware coreDisableMap fuse bitmask (indexed by logical CCD, mapped to physical CCD via ccdEnableMap)
         if (enabledSlots.Count != expectedEnabled && topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
         {
             enabledSlots.Clear();
-            for (int ccd = 0; ccd < topo.coreDisableMap.Length && ccd < Math.Max(ccds, 2); ccd++)
+            uint enableMap = topo.ccdEnableMap != 0
+                ? topo.ccdEnableMap
+                : ((~topo.ccdDisableMap) & ((1u << Math.Max(ccds, topo.coreDisableMap.Length)) - 1u));
+            if (enableMap == 0)
+                enableMap = (1u << topo.coreDisableMap.Length) - 1u;
+
+            int logicalCcd = 0;
+            for (int physicalCcd = 0; physicalCcd < 8 && logicalCcd < topo.coreDisableMap.Length; physicalCcd++)
             {
-                if (((topo.ccdDisableMap >> ccd) & 1) != 0)
+                if ((enableMap & (1u << physicalCcd)) == 0)
                     continue;
-                uint disableMask = topo.coreDisableMap[ccd];
+
+                uint disableMask = topo.coreDisableMap[logicalCcd];
                 for (int slot = 0; slot < Math.Min(slotsPerCcd, 8); slot++)
                 {
                     bool enabled = (((~disableMask) >> slot) & 1) == 1;
                     if (enabled)
                     {
                         int ccx = coresPerCcx > 0 ? slot / coresPerCcx : 0;
-                        enabledSlots.Add((ccd, ccx, slot));
+                        enabledSlots.Add((physicalCcd, ccx, slot));
                     }
                 }
+                logicalCcd++;
             }
         }
 
@@ -241,15 +607,19 @@ Commands (no Administrator required):
         if (enabledSlots.Count != expectedEnabled)
         {
             var probed = new List<(int ccd, int ccx, int slot)>();
-            int probeCcds = Math.Max(1, ccds);
-            for (int ccd = 0; ccd < probeCcds; ccd++)
+            uint probeEnableMap = topo.ccdEnableMap != 0
+                ? topo.ccdEnableMap
+                : ((1u << Math.Max(ccds, 2)) - 1u);
+            for (int physicalCcd = 0; physicalCcd < 8 && probed.Count < expectedEnabled; physicalCcd++)
             {
+                if ((probeEnableMap & (1u << physicalCcd)) == 0)
+                    continue;
                 for (int slot = 0; slot < 8; slot++)
                 {
                     int ccx = coresPerCcx > 0 ? slot / coresPerCcx : 0;
-                    uint? m = cpu.GetPsmMarginSingleCore((uint)slot, (uint)ccd, (uint)ccx);
+                    uint? m = cpu.GetPsmMarginSingleCore((uint)slot, (uint)physicalCcd, (uint)ccx);
                     if (m.HasValue)
-                        probed.Add((ccd, ccx, slot));
+                        probed.Add((physicalCcd, ccx, slot));
                 }
             }
             if (probed.Count == expectedEnabled)
@@ -274,9 +644,21 @@ Commands (no Administrator required):
         for (int logical = 0; logical < enabledSlots.Count; logical++)
         {
             var (ccd, ccx, slot) = enabledSlots[logical];
-            var osThreads = new int[threadsPerCore];
-            for (int t = 0; t < threadsPerCore; t++)
-                osThreads[t] = logical * threadsPerCore + t;
+            int[] osThreads;
+            if (osCoreMap.Count == enabledSlots.Count && logical < osCoreMap.Count)
+            {
+                osThreads = osCoreMap[logical];
+            }
+            else
+            {
+                osThreads = new int[threadsPerCore];
+                for (int t = 0; t < threadsPerCore; t++)
+                    osThreads[t] = Math.Clamp(logical * threadsPerCore + t, 0, Math.Max(0, Environment.ProcessorCount - 1));
+            }
+
+            int[] apicIds = queryApicIds
+                ? osThreads.Select(QueryHardwareApicId).ToArray()
+                : Array.Empty<int>();
 
             uint perfRank = 0;
             if (topo.performanceOfCore != null && logical < topo.performanceOfCore.Length)
@@ -291,7 +673,7 @@ Commands (no Administrator required):
                 catch { /* optional */ }
             }
 
-            result.Add(new CoreDescriptor(logical, slot, ccd, ccx, osThreads, perfRank));
+            result.Add(new CoreDescriptor(logical, slot, ccd, ccx, osThreads, apicIds, perfRank));
         }
 
         return result;
@@ -328,19 +710,32 @@ Commands (no Administrator required):
 
     private static int RunInfo(Cpu cpu)
     {
-        var cores = GetActiveCores(cpu);
+        var cores = GetActiveCores(cpu, queryApicIds: true);
         var (coMin, coMax) = GetCoRange(cpu);
         var bclk = GetBclkSafe(cpu);
         var fmax = SafeCall(() => cpu.GetFMax());
         var scalar = SafeCall(() => (double)cpu.GetPBOScalar());
         var tctl = SafeCall(() => cpu.GetCpuTemperature());
+        int ccdsCount = cores.Count > 0
+            ? cores.Select(c => c.Ccd).Distinct().Count()
+            : (int)Math.Max(1, cpu.info.topology.ccds);
+        bool hasCcd1 = ccdsCount > 1 || cores.Any(c => c.Ccd == 1);
         var ccd0Temp = SafeCall(() => cpu.GetSingleCcdTemperature(0));
+        float? ccd1Temp = hasCcd1 ? SafeCall(() => cpu.GetSingleCcdTemperature(1)) : null;
         var fused = SafeCall(() => cpu.GetPboFusedLimits());
         var sysPwr = SafeCall(() => cpu.GetSystemPowerLimit());
         var expo = SafeCall(() => cpu.IsExpoProfileActive());
         var ocMode = SafeCall(() => cpu.GetOcMode());
 
         try { cpu.RefreshPowerTable(); } catch { /* ignore */ }
+
+        string cpuNameTrimmed = cpu.info.cpuName?.Trim() ?? string.Empty;
+        bool isX3d = cpuNameTrimmed.Contains("X3D", StringComparison.OrdinalIgnoreCase);
+        bool isZen5OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH;
+        string archGeneration = isZen5OrNewer ? "Zen5" : "Zen4";
+        double recommendedMaxTempC = isX3d
+            ? (isZen5OrNewer ? 90.0 : 87.0)
+            : 92.0;
 
         var coreList = cores.Select(c => new
         {
@@ -349,10 +744,13 @@ Commands (no Administrator required):
             ccd = c.Ccd,
             ccx = c.Ccx,
             osThreads = c.OsThreads,
+            apicIds = c.ApicIds,
             cppcPerfRank = c.CppcPerfRank,
             coOffset = ReadCoreCo(cpu, c),
             reportedClockMhz = Math.Round(cpu.GetCoreMulti(c.LogicalCore) * bclk, 1)
         }).ToList();
+
+        bool hasNonZeroCo = coreList.Any(c => c.coOffset.HasValue && c.coOffset.Value != 0);
 
         var payload = new
         {
@@ -371,6 +769,9 @@ Commands (no Administrator required):
                 smuVersion = cpu.systemInfo != null ? cpu.systemInfo.SmuVersion.ToString() : $"0x{cpu.GetSmuVersion():X}",
                 smuType = cpu.smu.SMU_TYPE.ToString(),
                 isApuSmu = IsApuType(cpu.smu),
+                isX3d,
+                archGeneration,
+                recommendedMaxTempC,
                 mbVendor = cpu.systemInfo?.MbVendor,
                 mbName = cpu.systemInfo?.MbName,
                 biosVersion = cpu.systemInfo?.BiosVersion,
@@ -379,17 +780,18 @@ Commands (no Administrator required):
             topology = new
             {
                 physicalCores = cores.Count,
-                logicalThreads = (int)cpu.info.topology.logicalCores,
-                threadsPerCore = (int)cpu.info.topology.threadsPerCore,
-                ccds = (int)cpu.info.topology.ccds,
-                ccxs = (int)cpu.info.topology.ccxs,
-                coresPerCcx = (int)cpu.info.topology.coresPerCcx,
+                logicalThreads = cpu.info.topology.logicalCores > 0 ? (int)cpu.info.topology.logicalCores : Environment.ProcessorCount,
+                threadsPerCore = cores.Count > 0 ? cores.Max(c => c.OsThreads.Length) : (int)Math.Max(1, cpu.info.topology.threadsPerCore),
+                ccds = ccdsCount,
+                ccxs = (int)Math.Max(1, cpu.info.topology.ccxs),
+                coresPerCcx = (int)Math.Max(1, cpu.info.topology.coresPerCcx),
                 coreDisableMap = cpu.info.topology.coreDisableMap?.Select(m => $"0x{m:X2}").ToArray()
             },
             pbo = new
             {
                 coMin,
                 coMax,
+                hasNonZeroCo,
                 fmaxMhz = fmax,
                 pboScalar = scalar,
                 ocMode,
@@ -417,7 +819,8 @@ Commands (no Administrator required):
                 mclkMhz = cpu.powerTable != null ? Math.Round(cpu.powerTable.MCLK, 1) : (double?)null,
                 vddcrSocV = cpu.powerTable != null ? Math.Round(cpu.powerTable.VDDCR_SOC, 4) : (double?)null,
                 tctlC = tctl.HasValue ? Math.Round(tctl.Value, 2) : (double?)null,
-                ccd0TempC = ccd0Temp.HasValue ? Math.Round(ccd0Temp.Value, 2) : (double?)null
+                ccd0TempC = ccd0Temp.HasValue ? Math.Round(ccd0Temp.Value, 2) : (double?)null,
+                ccd1TempC = ccd1Temp.HasValue ? Math.Round(ccd1Temp.Value, 2) : (double?)null
             },
             cores = coreList
         };
@@ -446,10 +849,13 @@ Commands (no Administrator required):
             });
         }
 
+        bool hasNonZeroCo = byLogical.Values.Any(v => v.HasValue && v.Value != 0);
+
         EmitJson(new
         {
             ok = true,
             timestampUtc = DateTime.UtcNow.ToString("O"),
+            hasNonZeroCo,
             offsetsByLogical = byLogical,
             cores = detail
         });
@@ -735,7 +1141,8 @@ Commands (no Administrator required):
         {
             foreach (var c in cores)
             {
-                string inst = $"0,{c.OsThreads[0]}";
+                var (group, bitIndex) = GetProcessorGroupAndIndex(c.OsThreads[0]);
+                string inst = $"{group},{bitIndex}";
                 var p = new PerformanceCounter("Processor Information", "% Processor Performance", inst, readOnly: true);
                 var u = new PerformanceCounter("Processor Information", "% Processor Utility", inst, readOnly: true);
                 var f = new PerformanceCounter("Processor Information", "Processor Frequency", inst, readOnly: true);
@@ -781,6 +1188,10 @@ Commands (no Administrator required):
 
         var cores = GetActiveCores(cpu);
         var bclk = GetBclkSafe(cpu);
+        int ccdsCount = cores.Count > 0
+            ? cores.Select(c => c.Ccd).Distinct().Count()
+            : (int)Math.Max(1, cpu.info.topology.ccds);
+        bool hasCcd1 = ccdsCount > 1 || cores.Any(c => c.Ccd == 1);
         var sampleList = new List<object>();
 
         for (int n = 0; n < samples; n++)
@@ -792,6 +1203,7 @@ Commands (no Administrator required):
             try { cpu.RefreshPowerTable(); } catch { /* ignore */ }
             var tctl = SafeCall(() => cpu.GetCpuTemperature());
             var ccd0 = SafeCall(() => cpu.GetSingleCcdTemperature(0));
+            float? ccd1 = hasCcd1 ? SafeCall(() => cpu.GetSingleCcdTemperature(1)) : null;
             var hwVid = SafeCall(() => cpu.GetCurrentHwVid());
             double? vcoreVidV = hwVid > 0 ? Math.Round(1.55 - hwVid * 0.00625, 4) : null;
 
@@ -859,6 +1271,7 @@ Commands (no Administrator required):
                 windowMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
                 tctlC = tctl.HasValue ? Math.Round(tctl.Value, 2) : (double?)null,
                 ccd0TempC = ccd0.HasValue ? Math.Round(ccd0.Value, 2) : (double?)null,
+                ccd1TempC = ccd1.HasValue ? Math.Round(ccd1.Value, 2) : (double?)null,
                 bclkMhz = Math.Round(bclk, 3),
                 fclkMhz = cpu.powerTable != null ? Math.Round(cpu.powerTable.FCLK, 1) : (double?)null,
                 uclkMhz = cpu.powerTable != null ? Math.Round(cpu.powerTable.UCLK, 1) : (double?)null,
@@ -899,7 +1312,8 @@ Commands (no Administrator required):
 
         // 2. Topology (must match actual OS enabled physical cores)
         var cores = GetActiveCores(cpu);
-        int expectedOsCores = Math.Max(1, Environment.ProcessorCount / (int)Math.Max(1, cpu.info.topology.threadsPerCore));
+        var (osCoreMap, _) = GetOsPhysicalCoreMap(null);
+        int expectedOsCores = osCoreMap.Count;
         AddCheck("core_topology", cores.Count == expectedOsCores, new
         {
             activeCores = cores.Count,
@@ -986,25 +1400,54 @@ Commands (no Administrator required):
     /// </summary>
     private static int RunPulse(Dictionary<string, string> opts)
     {
-        int targetCore = opts.TryGetValue("core", out string? cStr) && int.TryParse(cStr, out int c) ? c : 0;
-        int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 5, 86400) : 60;
-        int threadsPerCore = opts.TryGetValue("threads", out string? tStr) && int.TryParse(tStr, out int t) ? Math.Clamp(t, 1, 2) : 1;
+        if (!TryParseThreadsPerCoreOverride(opts, out int? threadsPerCoreOverride))
+            return 3;
+
+        int targetCore = 0;
+        if (opts.TryGetValue("core", out string? cStr))
+        {
+            if (!int.TryParse(cStr, out targetCore))
+            {
+                EmitError("INVALID_ARG", $"Invalid --core value '{cStr}'. Expected integer core index or -1.");
+                return 3;
+            }
+        }
+        int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 1, 86400) : 60;
+        int requestedThreads = opts.TryGetValue("threads", out string? tStr) && int.TryParse(tStr, out int t) ? Math.Clamp(t, 1, 2) : 1;
         int seed = opts.TryGetValue("seed", out string? sStr) && int.TryParse(sStr, out int s) ? s : 1337;
 
-        int totalLogicalThreads = Environment.ProcessorCount;
-        int physCores = Math.Max(1, totalLogicalThreads / 2);
+        var (coreMap, detectedTpc) = GetOsPhysicalCoreMap(threadsPerCoreOverride);
+        int physCores = coreMap.Count;
+
+        if (targetCore < -1 || targetCore >= physCores)
+        {
+            EmitError("INVALID_CORE", $"Logical core {targetCore} out of range [-1, 0..{physCores - 1}].");
+            return 4;
+        }
 
         int[] threadIds;
         if (targetCore < 0)
         {
-            // Rotate across all physical cores (one thread per core at a time, then pairs)
-            threadIds = Enumerable.Range(0, physCores).Select(i => i * 2).ToArray();
+            // Rotate across all physical cores (primary thread of every core, then SMT sibling if present & requested)
+            var list = new List<int>(physCores * Math.Min(requestedThreads, detectedTpc));
+            for (int i = 0; i < physCores; i++)
+                list.Add(coreMap[i][0]);
+            if (requestedThreads >= 2)
+            {
+                for (int i = 0; i < physCores; i++)
+                {
+                    if (coreMap[i].Length >= 2)
+                        list.Add(coreMap[i][1]);
+                }
+            }
+            threadIds = list.ToArray();
         }
         else
         {
-            int t0 = Math.Clamp(targetCore * 2, 0, totalLogicalThreads - 1);
-            int t1 = Math.Clamp(targetCore * 2 + 1, 0, totalLogicalThreads - 1);
-            threadIds = threadsPerCore == 2 && t1 != t0 ? new[] { t0, t1 } : new[] { t0 };
+            int[] coreThreads = coreMap[targetCore];
+            threadIds = requestedThreads == 2 && coreThreads.Length >= 2
+                ? new[] { coreThreads[0], coreThreads[1] }
+                : new[] { coreThreads[0] };
         }
 
         // Compute deterministic golden checksums for 3 heavy kernel sizes once at startup
@@ -1019,44 +1462,60 @@ Commands (no Administrator required):
         var rng = new Random(seed);
 
         int coreCursor = 0;
-        while (sw.Elapsed.TotalSeconds < durationSec && Volatile.Read(ref errorCount) == 0)
+        Thread.BeginThreadAffinity();
+        GROUP_AFFINITY? initialAffinity = null;
+        try
         {
-            int burstMode = rng.Next(0, 4);
-            int sleepMs = burstMode switch
+            while (sw.Elapsed.TotalSeconds < durationSec && Volatile.Read(ref errorCount) == 0)
             {
-                0 => rng.Next(15, 60),    // rapid C1/boost flicker
-                1 => rng.Next(80, 250),   // medium C6 entry/exit
-                2 => rng.Next(300, 750),  // deep C6 sleep -> sudden peak single-core boost
-                _ => rng.Next(5, 25)      // ultra-fast load-line transient
-            };
-
-            // Pin to chosen OS thread (alternating cores when targetCore == -1)
-            int activeThread = targetCore < 0
-                ? threadIds[coreCursor++ % threadIds.Length]
-                : threadIds[burstsCompleted % threadIds.Length];
-
-            int reps = rng.Next(8, 35);
-            int kSize = burstMode == 3 ? 1048576 : (burstMode == 1 ? 262144 : 65536);
-            int kSeed = kSize == 1048576 ? (seed ^ 0xA5A5) : (kSize == 262144 ? (seed ^ 0x5A5A) : seed);
-            ulong expected = kSize == 1048576 ? goldenLarge : (kSize == 262144 ? goldenMed : goldenSmall);
-
-            SetThreadAffinityMask(GetCurrentThread(), (UIntPtr)(1UL << activeThread));
-            for (int r = 0; r < reps; r++)
-            {
-                ulong actual = ComputeDeterministicKernel(kSize, kSeed);
-                if (actual != expected)
+                int burstMode = rng.Next(0, 4);
+                int sleepMs = burstMode switch
                 {
-                    Interlocked.Increment(ref errorCount);
-                    firstError = $"Checksum mismatch on OS thread {activeThread} (burst {burstsCompleted}, size {kSize}): expected 0x{expected:X16}, got 0x{actual:X16}";
-                    break;
+                    0 => rng.Next(15, 60),    // rapid C1/boost flicker
+                    1 => rng.Next(80, 250),   // medium C6 entry/exit
+                    2 => rng.Next(300, 750),  // deep C6 sleep -> sudden peak single-core boost
+                    _ => rng.Next(5, 25)      // ultra-fast load-line transient
+                };
+
+                // Pin to chosen OS thread (alternating cores when targetCore == -1)
+                int activeThread = targetCore < 0
+                    ? threadIds[coreCursor++ % threadIds.Length]
+                    : threadIds[burstsCompleted % threadIds.Length];
+
+                int reps = rng.Next(8, 35);
+                int kSize = burstMode == 3 ? 1048576 : (burstMode == 1 ? 262144 : 65536);
+                int kSeed = kSize == 1048576 ? (seed ^ 0xA5A5) : (kSize == 262144 ? (seed ^ 0x5A5A) : seed);
+                ulong expected = kSize == 1048576 ? goldenLarge : (kSize == 262144 ? goldenMed : goldenSmall);
+
+                var prev = PinCurrentThreadToLogicalProcessor(activeThread);
+                if (!initialAffinity.HasValue && prev.HasValue)
+                    initialAffinity = prev;
+
+                for (int r = 0; r < reps; r++)
+                {
+                    ulong actual = ComputeDeterministicKernel(kSize, kSeed);
+                    if (actual != expected)
+                    {
+                        Interlocked.Increment(ref errorCount);
+                        firstError = $"Checksum mismatch on OS thread {activeThread} (burst {burstsCompleted}, size {kSize}): expected 0x{expected:X16}, got 0x{actual:X16}";
+                        break;
+                    }
                 }
+
+                burstsCompleted++;
+                if (Volatile.Read(ref errorCount) > 0)
+                    break;
+
+                int remainingMs = (int)Math.Floor(durationSec * 1000.0 - sw.Elapsed.TotalMilliseconds);
+                if (remainingMs > 0)
+                    Thread.Sleep(Math.Min(sleepMs, remainingMs));
             }
-
-            burstsCompleted++;
-            if (Volatile.Read(ref errorCount) > 0)
-                break;
-
-            Thread.Sleep(sleepMs);
+        }
+        finally
+        {
+            if (initialAffinity.HasValue)
+                RestoreThreadAffinity(initialAffinity.Value);
+            Thread.EndThreadAffinity();
         }
 
         sw.Stop();
@@ -1066,6 +1525,8 @@ Commands (no Administrator required):
             ok,
             command = "pulse",
             targetCore,
+            threadsPerCore = detectedTpc,
+            threadIds,
             elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 2),
             burstsCompleted,
             errorCount,
@@ -1075,65 +1536,220 @@ Commands (no Administrator required):
     }
 
     /// <summary>
-    /// Deterministic single-core SIMD + FP + Integer micro-benchmark for fast clock-stretching detection.
-    /// Runs for a target duration (default 5s) or fixed iteration count and measures exact work-units/sec.
+    /// Deterministic single-core or simultaneous all-core SIMD + FP64 + Int64 micro-benchmark.
+    /// Single-core (--core L) detects per-core clock stretching; --all-cores benchmarks full multi-core throughput in seconds.
     /// </summary>
     private static int RunMicroBench(Dictionary<string, string> opts)
     {
-        int targetCore = opts.TryGetValue("core", out string? cStr) && int.TryParse(cStr, out int c) ? c : 0;
+        if (!TryParseThreadsPerCoreOverride(opts, out int? threadsPerCoreOverride))
+            return 3;
+
+        var (coreMap, detectedTpc) = GetOsPhysicalCoreMap(threadsPerCoreOverride);
+        bool allCores = opts.TryGetValue("all-cores", out string? acVal) &&
+                        !string.Equals(acVal, "false", StringComparison.OrdinalIgnoreCase);
+
+        if (allCores)
+            return RunAllCoreMicroBench(opts, coreMap, detectedTpc);
+
+        int targetCore = 0;
+        if (opts.TryGetValue("core", out string? cStr))
+        {
+            if (!int.TryParse(cStr, out targetCore))
+            {
+                EmitError("INVALID_ARG", $"Invalid --core value '{cStr}'. Expected integer core index.");
+                return 3;
+            }
+        }
         int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 1, 120) : 5;
         int fixedIter = opts.TryGetValue("iterations", out string? iStr) && int.TryParse(iStr, out int it) ? Math.Clamp(it, 10, 500000) : 0;
-        int osThread = Math.Clamp(targetCore * 2, 0, Environment.ProcessorCount - 1);
 
-        SetThreadAffinityMask(GetCurrentThread(), (UIntPtr)(1UL << osThread));
-        // 500ms warmup so core ramps to steady peak boost
-        ulong golden = ComputeDeterministicKernel(262144, 4242);
-        var warmSw = Stopwatch.StartNew();
-        while (warmSw.ElapsedMilliseconds < 400)
-            _ = ComputeDeterministicKernel(262144, 4242);
+        if (targetCore < 0 || targetCore >= coreMap.Count)
+        {
+            EmitError("INVALID_CORE", $"Logical core {targetCore} out of range [0..{coreMap.Count - 1}].");
+            return 4;
+        }
 
-        var sw = Stopwatch.StartNew();
+        int osThread = coreMap[targetCore][0];
+
+        Stopwatch sw;
         bool valid = true;
         long completed = 0;
-        if (fixedIter > 0)
+        Thread.BeginThreadAffinity();
+        GROUP_AFFINITY? previousAffinity = null;
+        try
         {
-            for (int i = 0; i < fixedIter; i++)
+            previousAffinity = PinCurrentThreadToLogicalProcessor(osThread);
+            // Short warmup so core ramps to steady peak boost
+            ulong golden = ComputeDeterministicKernel(262144, 4242);
+            int warmupMs = Math.Min(400, durationSec * 200);
+            var warmSw = Stopwatch.StartNew();
+            while (warmSw.ElapsedMilliseconds < warmupMs)
+                _ = ComputeDeterministicKernel(262144, 4242);
+
+            sw = Stopwatch.StartNew();
+            if (fixedIter > 0)
             {
-                if (ComputeDeterministicKernel(262144, 4242) != golden)
+                for (int i = 0; i < fixedIter; i++)
                 {
-                    valid = false;
-                    break;
+                    if (ComputeDeterministicKernel(262144, 4242) != golden)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    completed++;
                 }
-                completed++;
             }
+            else
+            {
+                while (sw.Elapsed.TotalSeconds < durationSec)
+                {
+                    if (ComputeDeterministicKernel(262144, 4242) != golden)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    completed++;
+                }
+            }
+            sw.Stop();
         }
-        else
+        finally
         {
-            while (sw.Elapsed.TotalSeconds < durationSec)
-            {
-                if (ComputeDeterministicKernel(262144, 4242) != golden)
-                {
-                    valid = false;
-                    break;
-                }
-                completed++;
-            }
+            if (previousAffinity.HasValue)
+                RestoreThreadAffinity(previousAffinity.Value);
+            Thread.EndThreadAffinity();
         }
-        sw.Stop();
 
         double opsPerSec = sw.Elapsed.TotalSeconds > 0 ? completed / sw.Elapsed.TotalSeconds : 0;
         EmitJson(new
         {
             ok = valid,
             command = "bench",
+            allCores = false,
             targetCore,
             osThread,
+            threadsPerCore = detectedTpc,
             completedUnits = completed,
             elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 4),
             scoreOpsPerSec = Math.Round(opsPerSec, 3),
             checksumValid = valid
         });
         return valid ? 0 : 42;
+    }
+
+    private static int RunAllCoreMicroBench(Dictionary<string, string> opts, List<int[]> coreMap, int detectedTpc)
+    {
+        int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 1, 120) : 5;
+        int coreCount = coreMap.Count;
+        int warmupMs = Math.Min(350, durationSec * 150);
+
+        // Compute deterministic golden checksum once on the coordinator thread
+        ulong golden = ComputeDeterministicKernel(262144, 4242);
+
+        var completedUnits = new long[coreCount];
+        var workerValid = new bool[coreCount];
+        var osThreads = new int[coreCount];
+        for (int i = 0; i < coreCount; i++)
+        {
+            osThreads[i] = coreMap[i][0];
+            workerValid[i] = true;
+        }
+
+        using var readyEvent = new CountdownEvent(coreCount);
+        using var startGate = new ManualResetEventSlim(false);
+        var sw = new Stopwatch();
+        var threads = new Thread[coreCount];
+
+        for (int i = 0; i < coreCount; i++)
+        {
+            int idx = i;
+            int threadId = osThreads[i];
+            threads[i] = new Thread(() =>
+            {
+                bool signaled = false;
+                Thread.BeginThreadAffinity();
+                GROUP_AFFINITY? previousAffinity = null;
+                try
+                {
+                    previousAffinity = PinCurrentThreadToLogicalProcessor(threadId);
+
+                    // Brief warmup to bring all cores up to sustained all-core boost
+                    var warmSw = Stopwatch.StartNew();
+                    while (warmSw.ElapsedMilliseconds < warmupMs)
+                        _ = ComputeDeterministicKernel(262144, 4242);
+
+                    readyEvent.Signal();
+                    signaled = true;
+                    startGate.Wait();
+
+                    long localCompleted = 0;
+                    bool localValid = true;
+                    while (sw.Elapsed.TotalSeconds < durationSec)
+                    {
+                        if (ComputeDeterministicKernel(262144, 4242) != golden)
+                        {
+                            localValid = false;
+                            break;
+                        }
+                        localCompleted++;
+                    }
+
+                    completedUnits[idx] = localCompleted;
+                    workerValid[idx] = localValid;
+                }
+                catch
+                {
+                    workerValid[idx] = false;
+                }
+                finally
+                {
+                    if (previousAffinity.HasValue)
+                        RestoreThreadAffinity(previousAffinity.Value);
+                    Thread.EndThreadAffinity();
+                    if (!signaled)
+                        readyEvent.Signal();
+                }
+            })
+            {
+                IsBackground = false,
+                Name = $"SmuCtl-BenchCore-{idx}"
+            };
+            threads[i].Start();
+        }
+
+        readyEvent.Wait();
+        sw.Start();
+        startGate.Set();
+
+        for (int i = 0; i < coreCount; i++)
+            threads[i].Join();
+
+        sw.Stop();
+
+        double elapsedSec = sw.Elapsed.TotalSeconds;
+        bool checksumValid = workerValid.All(v => v);
+        long totalUnits = completedUnits.Sum();
+        var perCoreOpsPerSec = new double[coreCount];
+        for (int i = 0; i < coreCount; i++)
+            perCoreOpsPerSec[i] = elapsedSec > 0 ? Math.Round(completedUnits[i] / elapsedSec, 3) : 0.0;
+
+        double totalScoreOpsPerSec = elapsedSec > 0 ? Math.Round(totalUnits / elapsedSec, 3) : 0.0;
+
+        EmitJson(new
+        {
+            ok = checksumValid,
+            command = "bench",
+            allCores = true,
+            coreCount,
+            threadsPerCore = detectedTpc,
+            osThreads,
+            completedUnits = totalUnits,
+            elapsedSec = Math.Round(elapsedSec, 4),
+            totalScoreOpsPerSec,
+            perCoreOpsPerSec,
+            checksumValid
+        });
+        return checksumValid ? 0 : 42;
     }
 
     private static ulong ComputeDeterministicKernel(int length, int seed)
@@ -1202,7 +1818,7 @@ Commands (no Administrator required):
         }
 
         // Apply affinity to self BEFORE CreateProcess so child inherits it atomically
-        Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)(long)mask;
+        Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)unchecked((long)mask);
 
         var psi = new ProcessStartInfo
         {

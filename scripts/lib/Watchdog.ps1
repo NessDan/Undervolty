@@ -6,14 +6,42 @@ function Get-SystemBootTimeUtc {
     return $os.LastBootUpTime.ToUniversalTime()
 }
 
+function Get-MaxDieTempC {
+    param($TelemetryLatest)
+    if ($null -eq $TelemetryLatest) { return $null }
+    $vals = [System.Collections.Generic.List[double]]::new()
+    foreach ($prop in @('tctlC', 'ccd0TempC', 'ccd1TempC')) {
+        $v = Get-Prop $TelemetryLatest $prop
+        if ($null -ne $v) {
+            $d = [double]$v
+            if ($d -gt 0.0 -and $d -lt 150.0) { $vals.Add($d) }
+        }
+    }
+    if ($vals.Count -eq 0) { return $null }
+    return [double](($vals | Measure-Object -Maximum).Maximum)
+}
+
 function Convert-ApicIdToLogicalCore {
     param(
         [int]$ApicId,
         [int]$ThreadsPerCore = 2,
-        [int]$PhysicalCores = 6
+        [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null
     )
     if ($ApicId -lt 0) { return -1 }
-    # On single-CCD AM5 Ryzen (e.g. 8400F 6C/12T), APIC IDs are 0..11 (2 threads/core)
+
+    # Prefer exact hardware x2APIC -> logical core map from SmuCtl info (essential for Dual-CCD Ryzen where CCD1 APIC jumps to 16+)
+    if ($null -ne $ApicToCoreMap) {
+        $keyStr = "$ApicId"
+        if ($ApicToCoreMap.Contains($keyStr) -and $null -ne $ApicToCoreMap[$keyStr]) {
+            return [int]$ApicToCoreMap[$keyStr]
+        }
+        if ($ApicToCoreMap.Contains($ApicId) -and $null -ne $ApicToCoreMap[$ApicId]) {
+            return [int]$ApicToCoreMap[$ApicId]
+        }
+    }
+
+    # Fallback heuristic for sequential single-CCD APIC IDs when hardware map is unavailable
     $core = [int][Math]::Floor($ApicId / [Math]::Max(1, $ThreadsPerCore))
     if ($core -ge 0 -and $core -lt $PhysicalCores) {
         return $core
@@ -25,7 +53,8 @@ function Get-WheaEventsSince {
     param(
         [Parameter(Mandatory)][DateTime]$SinceUtc,
         [int]$ThreadsPerCore = 2,
-        [int]$PhysicalCores = 6
+        [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null
     )
     $results = [System.Collections.Generic.List[object]]::new()
     try {
@@ -55,7 +84,8 @@ function Get-WheaEventsSince {
                     $apicId = [int]$Matches[1]
                 }
             }
-            $coreIdx = Convert-ApicIdToLogicalCore -ApicId $apicId -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores
+            $coreIdx = Convert-ApicIdToLogicalCore -ApicId $apicId `
+                -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap
             $results.Add([PSCustomObject]@{
                 TimeUtc     = $ev.TimeCreated.ToUniversalTime().ToString('O')
                 EventId     = $ev.Id
@@ -77,9 +107,11 @@ function Get-CrashForensicsSince {
     param(
         [Parameter(Mandatory)][DateTime]$SinceUtc,
         [int]$ThreadsPerCore = 2,
-        [int]$PhysicalCores = 6
+        [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null
     )
-    $whea = @(Get-WheaEventsSince -SinceUtc $SinceUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+    $whea = @(Get-WheaEventsSince -SinceUtc $SinceUtc -ThreadsPerCore $ThreadsPerCore `
+        -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
     $bugchecks = [System.Collections.Generic.List[object]]::new()
     $unexpectedShutdowns = [System.Collections.Generic.List[object]]::new()
 
@@ -149,11 +181,17 @@ function Wait-StressProcessWithWatchdog {
         [string]$CoMapStr = '',
         [int]$ThreadsPerCore = 2,
         [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null,
+        [Nullable[double]]$EffectiveMaxTempC = $null,
         [scriptblock]$LiveErrorCheck = $null,
         [switch]$ExpectNaturalExit
     )
     $pollSec = [Math]::Max(2, [int]$Config.Safety.watchdogPollIntervalSec)
-    $maxTempC = [double]$Config.Safety.maxTempC
+    $maxTempC = if ($null -ne $EffectiveMaxTempC -and $EffectiveMaxTempC -gt 0) {
+        [double]$EffectiveMaxTempC
+    } else {
+        [double]$Config.Safety.maxTempC
+    }
     $maxHotPolls = [int]$Config.Safety.maxTempConsecutivePolls
     $hotPolls = 0
 
@@ -168,12 +206,20 @@ function Wait-StressProcessWithWatchdog {
     $vcoreSamples = 0
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $status = 'PASS'
     $reason = ''
     $wheaHit = @()
     $offendingCore = if ($TargetCores.Count -eq 1) { $TargetCores[0] } else { -1 }
 
     while ($true) {
+        if (Test-Path $stopSentinel) {
+            $status = 'USER_STOP'
+            $reason = 'Graceful stop requested via stop.requested sentinel.'
+            Stop-ProcessTreeSafe -Process $Process
+            break
+        }
+
         if ($Process.HasExited) {
             Start-Sleep -Milliseconds 250
             if ($LiveErrorCheck) {
@@ -216,8 +262,9 @@ function Wait-StressProcessWithWatchdog {
             }
         }
 
-        # 2. Check WHEA-Logger events (Event ID 18/19/20/46/47)
-        $whea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+        # 2. Check WHEA-Logger events (Event ID 18/19/20/46/47) using exact hardware x2APIC map
+        $whea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore `
+            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
         if ($whea.Count -gt 0) {
             $status = 'WHEA_ERROR'
             $wheaHit = $whea
@@ -227,12 +274,12 @@ function Wait-StressProcessWithWatchdog {
             break
         }
 
-        # 3. Poll SMU telemetry for thermal guardrail + effective clock / clock stretch tracking
+        # 3. Poll SMU telemetry for thermal guardrail (max of Tctl, CCD0, CCD1) + effective clock / stretch tracking
         try {
             $tel = Get-SmuTelemetry -Config $Config -IntervalMs 250
             $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
             if ($null -ne $lat) {
-                $tVal = Get-Prop $lat 'tctlC'
+                $tVal = Get-MaxDieTempC -TelemetryLatest $lat
                 if ($null -ne $tVal) {
                     $t = [double]$tVal
                     $tempSum += $t
@@ -243,7 +290,13 @@ function Wait-StressProcessWithWatchdog {
                         $hotPolls++
                         if ($hotPolls -ge $maxHotPolls) {
                             $status = 'THERMAL_LIMIT'
-                            $reason = "Tctl reached $([Math]::Round($t,1))C (>= ${maxTempC}C) for $hotPolls consecutive polls."
+                            $tctlRaw = Get-Prop $lat 'tctlC'
+                            $ccd0Raw = Get-Prop $lat 'ccd0TempC'
+                            $ccd1Raw = Get-Prop $lat 'ccd1TempC'
+                            $sensorDetail = "Tctl=$(if ($null -ne $tctlRaw) { [Math]::Round([double]$tctlRaw,1) } else { 'n/a' })C"
+                            if ($null -ne $ccd0Raw) { $sensorDetail += ", CCD0=$([Math]::Round([double]$ccd0Raw,1))C" }
+                            if ($null -ne $ccd1Raw) { $sensorDetail += ", CCD1=$([Math]::Round([double]$ccd1Raw,1))C" }
+                            $reason = "Die temperature reached $([Math]::Round($t,1))C ($sensorDetail >= cap ${maxTempC}C) for $hotPolls consecutive polls."
                             Stop-ProcessTreeSafe -Process $Process
                             break
                         }
@@ -303,7 +356,8 @@ function Wait-StressProcessWithWatchdog {
 
     # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
     if ($status -eq 'PASS') {
-        $finalWhea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores | Where-Object { $null -ne $_ })
+        $finalWhea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore `
+            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
         if ($finalWhea.Count -gt 0) {
             $status = 'WHEA_ERROR'
             $wheaHit = $finalWhea

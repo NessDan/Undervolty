@@ -1,9 +1,13 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Automated verification suite for undervolt-finder (no Administrator privileges required).
-    Validates PowerShell syntax, SmuCtl CLI, watchdog math, full 7-phase simulated optimization,
-    two-process crash-reboot recovery, clock-stretching knee capping, and HTML/Markdown report generation.
+    Automated verification suite for undervolt-finder v2 (no Administrator privileges required).
+    Validates PowerShell AST syntax, portability (zero personal paths), SmuCtl CLI (all-core bench,
+    single-core bench, pulse, SMT-off pinning), Dual-CCD x2APIC WHEA attribution, X3D auto thermal
+    clamping, Multi-Vendor BIOS guide generation, Express & Quick simulated E2E runs, Killer-First
+    Phase 4 stage ordering, Overnight Fast-Fail pre-screen, non-zero BIOS CO & Refine mode,
+    two-process crash-reboot recovery, Phase 0 RAM gate & coMax ceiling guards, Pre-Flight System
+    Doctor, Boot Overclock status, and Live Web Control Center self-test — with zero repo pollution.
 #>
 [CmdletBinding()]
 param(
@@ -35,8 +39,25 @@ function Assert-True {
     }
 }
 
+# ==============================================================================
+# 1. PowerShell AST Syntax Validation (All Scripts Including v2 Additions)
+# ==============================================================================
 Write-Host "=== 1. PowerShell AST Syntax Validation ===" -ForegroundColor Cyan
-$psFiles = Get-ChildItem -Path (Join-Path $repoRoot 'scripts'), (Join-Path $repoRoot 'tests') -Filter '*.ps1' -Recurse
+$psFiles = @(Get-ChildItem -Path (Join-Path $repoRoot 'scripts'), (Join-Path $repoRoot 'tests') -Filter '*.ps1' -Recurse)
+$requiredScripts = @(
+    'Test-SystemDoctor.ps1',
+    'Install-BootOverclock.ps1',
+    'Start-WebDashboard.ps1',
+    'Start-OverclockFinder.ps1',
+    'Setup-Environment.ps1',
+    'Configure-AutoLogon.ps1',
+    'Restore-SystemSettings.ps1',
+    'Show-Status.ps1'
+)
+$foundNames = @($psFiles | ForEach-Object { $_.Name })
+foreach ($req in $requiredScripts) {
+    Assert-True ($foundNames -contains $req) "Required script exists: $req"
+}
 foreach ($f in $psFiles) {
     $tokens = $null
     $errs = $null
@@ -44,27 +65,141 @@ foreach ($f in $psFiles) {
     Assert-True ($errs.Count -eq 0) "Valid PowerShell syntax: $($f.Name)"
 }
 
-Write-Host "`n=== 2. Config, Affinity & Watchdog Unit Tests ===" -ForegroundColor Cyan
+# ==============================================================================
+# 2. Portability Audit (Zero Personal Paths Anywhere in Public Repo Files)
+# ==============================================================================
+Write-Host "`n=== 2. Portability Audit (Zero Personal Paths) ===" -ForegroundColor Cyan
+$portableFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+foreach ($rel in @('config\config.json', 'README.md', 'Run-UndervoltFinder.bat')) {
+    $p = Join-Path $repoRoot $rel
+    if (Test-Path $p) { $portableFiles.Add((Get-Item $p)) }
+}
+foreach ($dirRel in @('docs', 'scripts')) {
+    $dp = Join-Path $repoRoot $dirRel
+    if (Test-Path $dp) {
+        foreach ($fi in (Get-ChildItem -Path $dp -File -Recurse)) {
+            $portableFiles.Add($fi)
+        }
+    }
+}
+$personalPathHits = [System.Collections.Generic.List[string]]::new()
+$personalRegex = 'Users[\\/]+danie|\\bdanie\\b'
+foreach ($fi in $portableFiles) {
+    $raw = Get-Content -Path $fi.FullName -Raw -ErrorAction SilentlyContinue
+    if ($null -ne $raw -and $raw -imatch $personalRegex) {
+        $personalPathHits.Add($fi.FullName.Substring($repoRoot.Length + 1))
+    }
+}
+Assert-True ($personalPathHits.Count -eq 0) "Zero personal path references (Users\danie) across config, README, docs, launcher, and scripts (hits=$($personalPathHits -join ', '))"
+
+$rawConfigJson = Get-Content -Path (Join-Path $repoRoot 'config\config.json') -Raw | ConvertFrom-Json
+Assert-True ([string]::IsNullOrEmpty([string](Get-Prop $rawConfigJson.tools 'fallbackYCruncherDir' ''))) "config.json fallbackYCruncherDir is empty/portable"
+Assert-True ([string]::IsNullOrEmpty([string](Get-Prop $rawConfigJson.tools 'fallbackPrime95Dir' ''))) "config.json fallbackPrime95Dir is empty/portable"
+
+# Pure ASCII check on Run-UndervoltFinder.bat (prevents Windows cmd.exe CP437/CP1252 mojibake)
+$batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-UndervoltFinder.bat'))
+$nonAsciiBat = @($batBytes | Where-Object { $_ -gt 127 }).Count
+Assert-True ($nonAsciiBat -eq 0) "Run-UndervoltFinder.bat is 100% pure ASCII (nonAsciiBytes=$nonAsciiBat)"
+
+# ==============================================================================
+# 3. Config Profiles, Affinity, Watchdog & Dual-CCD x2APIC WHEA Unit Tests
+# ==============================================================================
+Write-Host "`n=== 3. Config, Affinity, Dual-CCD x2APIC & Watchdog Unit Tests ===" -ForegroundColor Cyan
 $cfg = Get-UndervoltConfig -ProfileName Quick
-Assert-True ($cfg.Safety.safetyBufferCo -eq 1) "Enthusiast safetyBufferCo == 1"
-Assert-True ($cfg.Safety.maxTempC -eq 92.0) "Enthusiast maxTempC == 92.0C"
+$cfgExpress = Get-UndervoltConfig -ProfileName Express
+$cfgStandard = Get-UndervoltConfig -ProfileName Standard
+$cfgOvernight = Get-UndervoltConfig -ProfileName Overnight
+$cfgFullWeek = Get-UndervoltConfig -ProfileName FullWeek
+
+Assert-True ($cfg.Safety.safetyBufferCo -eq 1) "Base Enthusiast safetyBufferCo == 1"
+Assert-True ($cfgExpress.EffectiveSafetyBufferCo -eq 2 -and (-not $cfgExpress.IncludeCinebench)) "Express profile uses +2 safety buffer and skips Cinebench"
+Assert-True ($cfgStandard.EffectiveSafetyBufferCo -eq 2 -and (-not $cfgStandard.IncludeCinebench)) "Standard profile uses +2 safety buffer and skips Cinebench"
+Assert-True ($cfgOvernight.EffectiveSafetyBufferCo -eq 1 -and (-not $cfgOvernight.IncludeCinebench)) "Overnight profile uses +1 safety buffer and skips Cinebench"
+Assert-True ($cfgFullWeek.EffectiveSafetyBufferCo -eq 1 -and $cfgFullWeek.IncludeCinebench) "FullWeek profile uses +1 safety buffer and enables Cinebench"
+
+# Verify nominal profile duration math (matching Update-RunProgress) stays genuinely fast: Express <= 40m, Standard <= 160m on 6C & 8C
+function Measure-NominalProfileMinutes {
+    param([Parameter(Mandatory)]$ProfileCfg, [int]$PhysCores = 6)
+    $p = $ProfileCfg.Profile
+    $cbOn = [bool]$ProfileCfg.IncludeCinebench
+    $allCoreSec = [int](Get-Prop $p 'baselineAllCoreBenchSec' 8)
+    $microSec = [int](Get-Prop $p 'baselineMicroBenchSec' 5)
+    $cbBase = if ($cbOn) { [Math]::Max(1, [int](Get-Prop $p 'baselineCinebenchRepeats' 1)) * 180 } else { 0 }
+    $cbFin  = if ($cbOn) { [Math]::Max(1, [int](Get-Prop $p 'finalCinebenchRepeats' 1)) * 180 } else { 0 }
+    $p0 = [int](Get-Prop $p 'baselineRamGateYcruncherSec' 30) + [int](Get-Prop $p 'baselineRamGatePrime95Sec' 30) + $allCoreSec + ($PhysCores * $microSec) + 20 + $cbBase
+    $p1 = @($ProfileCfg.PboSweep.limitCandidates).Count * ([int](Get-Prop $p 'pboSweepBenchSec' 15) + 8)
+    $bsGran = [Math]::Max(1, [int](Get-Prop $p 'binarySearchStepGranularity' 2))
+    $estProbes = if ($bsGran -ge 5) { 2.5 } elseif ($bsGran -ge 4) { 3.0 } else { 3.5 }
+    $p2 = $PhysCores * $estProbes * ([int](Get-Prop $p 'binarySearchYcruncherSec' 60) + [int](Get-Prop $p 'binarySearchPrime95Sec' 60) + [int](Get-Prop $p 'binarySearchPulseSec' 30))
+    $p3 = $PhysCores * 4.0 * [int](Get-Prop $p 'perfCurveBenchSec' 5)
+    $p4 = $PhysCores * ([int](Get-Prop $p 'deepYcruncherKagariSec' 180) + [int](Get-Prop $p 'deepYcruncherKizunaSec' 180) + [int](Get-Prop $p 'deepPrime95SseSec' 180) + [int](Get-Prop $p 'deepPrime95Avx2Sec' 120) + [int](Get-Prop $p 'deepPulseSec' 120))
+    $partialCnt = if ($PhysCores -gt 8) { 6 } else { 4 }
+    $p5 = [int](Get-Prop $p 'combinedAllCoreYcruncherSec' 300) + [int](Get-Prop $p 'combinedAllCorePrime95Sec' 300) + ($partialCnt * [int](Get-Prop $p 'combinedPartialLoadSecEach' 90)) + ($PhysCores * [int](Get-Prop $p 'combinedPerCoreCycleSec' 120))
+    $p6 = [double](Get-Prop $p 'soakTotalHours' 0.5) * 3600.0
+    $p7 = $allCoreSec + ($PhysCores * $microSec) + 20 + $cbFin
+    return [Math]::Round(($p0 + $p1 + $p2 + $p3 + $p4 + $p5 + $p6 + $p7) / 60.0, 1)
+}
+$expMin6 = Measure-NominalProfileMinutes -ProfileCfg $cfgExpress -PhysCores 6
+$expMin8 = Measure-NominalProfileMinutes -ProfileCfg $cfgExpress -PhysCores 8
+$stdMin6 = Measure-NominalProfileMinutes -ProfileCfg $cfgStandard -PhysCores 6
+$stdMin8 = Measure-NominalProfileMinutes -ProfileCfg $cfgStandard -PhysCores 8
+Assert-True ($expMin6 -ge 15.0 -and $expMin6 -le 40.0 -and $expMin8 -le 40.0) "Express nominal duration is genuinely ~25-35m (6C=${expMin6}m, 8C=${expMin8}m <= 40m)"
+Assert-True ($stdMin6 -ge 60.0 -and $stdMin6 -le 160.0 -and $stdMin8 -le 160.0) "Standard nominal duration is genuinely ~1.8-2.5h (6C=${stdMin6}m, 8C=${stdMin8}m <= 160m)"
+
+# Verify Phase 0 RAM gate runs VT3 first and does not starve VT3 on 20s Express runs (perTestSec <= 10, floor == 8)
+$orchSrc = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1') -Raw
+$ycRunnerSrc = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\StressRunners.ps1') -Raw
+$expRamSec = [int]$cfgExpress.Profile.baselineRamGateYcruncherSec
+$expMaxTests = [Math]::Max(1, [int][Math]::Floor($expRamSec / 8))
+$expPerTest = [Math]::Max(8, [int][Math]::Floor($expRamSec / [Math]::Min(2, $expMaxTests)))
+Assert-True ($ycRunnerSrc -match '\[Math\]::Max\(8,\s*\[int\]\[Math\]::Floor\(\$DurationSec' -and $ycRunnerSrc -notmatch '\[Math\]::Max\(20,\s*\[int\]\[Math\]::Floor\(\$DurationSec') "StressRunners.ps1 uses 8s per-test floor (no 20s VT3 starvation)"
+Assert-True ($orchSrc -match "Phase0_Baseline" -and $orchSrc -match "-Tests @\('VT3', 'N63'\)" -and $expPerTest -le 10 -and $expMaxTests -ge 2) "Phase 0 RAM gate puts VT3 first and schedules <=10s/test on ${expRamSec}s Express (perTestSec=${expPerTest}s, tests=${expMaxTests})"
+
+Assert-True ($cfg.Safety.maxTempC -eq 92.0) "Standard maxTempC == 92.0C"
 Assert-True ($cfg.Safety.coMin -eq -40) "Safe enthusiast coMin == -40"
 Assert-True ($cfg.Safety.binarySearchInitialProbe -eq -15) "Conservative binarySearchInitialProbe == -15"
 Assert-True ($cfg.Safety.binarySearchMaxStep -eq 10) "Gradual binarySearchMaxStep == 10"
 Assert-True ((Get-AffinityMaskForCores -Cores @(0) -ThreadsPerCore 2 -UseSmt $true) -eq 3) "Core 0 SMT affinity == 0x3"
 Assert-True ((Get-AffinityMaskForCores -Cores @(1) -ThreadsPerCore 2 -UseSmt $true) -eq 12) "Core 1 SMT affinity == 0xC"
 Assert-True ((Get-AffinityMaskForCores -Cores @(5) -ThreadsPerCore 2 -UseSmt $true) -eq 3072) "Core 5 SMT affinity == 0xC00"
-Assert-True ((Get-AffinityMaskForCores -Cores @(2) -ThreadsPerCore 2 -UseSmt $false) -eq 16) "Core 2 1T affinity == 0x10"
-Assert-True ((Convert-ApicIdToLogicalCore -ApicId 0 -ThreadsPerCore 2 -PhysicalCores 6) -eq 0) "APIC 0 -> Core 0"
-Assert-True ((Convert-ApicIdToLogicalCore -ApicId 11 -ThreadsPerCore 2 -PhysicalCores 6) -eq 5) "APIC 11 -> Core 5"
+Assert-True ((Get-AffinityMaskForCores -Cores @(2) -ThreadsPerCore 2 -UseSmt $false) -eq 16) "Core 2 1T (2T/core) affinity == 0x10"
+Assert-True ((Get-AffinityMaskForCores -Cores @(2) -ThreadsPerCore 1 -UseSmt $false) -eq 4) "Core 2 SMT-off (1T/core) affinity == 0x4"
+Assert-True ((Convert-ApicIdToLogicalCore -ApicId 0 -ThreadsPerCore 2 -PhysicalCores 6) -eq 0) "Fallback APIC 0 -> Core 0"
+Assert-True ((Convert-ApicIdToLogicalCore -ApicId 11 -ThreadsPerCore 2 -PhysicalCores 6) -eq 5) "Fallback APIC 11 -> Core 5"
+
+# Dual-CCD x2APIC WHEA mapping test: CCD1 APIC IDs jump to 16..27 on 12C Dual-CCD (so APIC 18 == Core 7, NOT Floor(18/2)=9!)
+try {
+    Initialize-SmuSimulation -DualCcd -IsX3d -ArchGeneration Zen4
+    $dualInfo = Get-SmuInfo -Config $cfg
+    $apicMap = @{}
+    foreach ($c in $dualInfo.cores) {
+        foreach ($aid in @($c.apicIds)) {
+            $apicMap["$aid"] = [int]$c.logicalCore
+        }
+    }
+    $naiveCore18 = Convert-ApicIdToLogicalCore -ApicId 18 -ThreadsPerCore 2 -PhysicalCores 12
+    $mappedCore18 = Convert-ApicIdToLogicalCore -ApicId 18 -ThreadsPerCore 2 -PhysicalCores 12 -ApicToCoreMap $apicMap
+    $mappedCore16 = Convert-ApicIdToLogicalCore -ApicId 16 -ThreadsPerCore 2 -PhysicalCores 12 -ApicToCoreMap $apicMap
+    Assert-True ($dualInfo.topology.ccds -eq 2 -and $dualInfo.topology.physicalCores -eq 12) "Dual-CCD simulator emits 2 CCDs / 12 physical cores"
+    Assert-True ($dualInfo.cpu.isX3d -and $dualInfo.cpu.recommendedMaxTempC -eq 87.0) "Zen 4 X3D simulator emits isX3d=true & recommendedMaxTempC=87.0C"
+    Assert-True ($mappedCore16 -eq 6) "Dual-CCD x2APIC map resolves ApicId=16 -> Core 6 (actual=$mappedCore16)"
+    Assert-True ($mappedCore18 -eq 7 -and $naiveCore18 -ne 7) "Dual-CCD x2APIC map resolves ApicId=18 -> Core 7 instead of naive Floor(18/2)=$naiveCore18"
+
+    # Multi-CCD thermal max helper picks hottest die across tctlC, ccd0TempC, ccd1TempC
+    $hotCcd1Sample = [PSCustomObject]@{ tctlC = 84.0; ccd0TempC = 82.5; ccd1TempC = 88.5 }
+    $maxDie = Get-MaxDieTempC -TelemetryLatest $hotCcd1Sample
+    Assert-True ($maxDie -eq 88.5) "Get-MaxDieTempC catches hotter CCD1 (88.5C > Tctl 84.0C)"
+}
+finally {
+    Disable-SmuSimulation
+}
 
 # Verify y-cruncher error pattern catches real-world BBP Checksum Mismatch / AlgorithmFailedException logs
 $ycErrSample = "Exception Encountered: AlgorithmFailedException`nChecksum Mismatch`nError(s) encountered on logical core 1.`nStressTestFailedException"
-$ycRunnerSrc = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\StressRunners.ps1') -Raw
 $ycPatternMatch = [regex]::Match($ycRunnerSrc, "\`$errorPatterns\s*=\s*'([^']+)'")
 Assert-True ($ycPatternMatch.Success -and ($ycErrSample -match $ycPatternMatch.Groups[1].Value)) "y-cruncher error regex catches AlgorithmFailedException / Checksum Mismatch"
 
-# StrictMode regression check: Get-Prop safely handles missing/null JSON properties (e.g. omitted stretchRatio)
+# StrictMode regression check: Get-Prop safely handles missing/null JSON properties
 $sparseObj = ('{"logicalCore":0,"reportedClockMhz":4200}' | ConvertFrom-Json)
 Assert-True ((Get-Prop $sparseObj 'stretchRatio' 1.0) -eq 1.0) "Get-Prop handles omitted stretchRatio safely under StrictMode"
 Assert-True ((Get-Prop $sparseObj 'reportedClockMhz' 0.0) -eq 4200) "Get-Prop reads present JSON property accurately"
@@ -75,33 +210,103 @@ $loadedAtomic = Get-Content -Path $tmpAtomic -Raw | ConvertFrom-Json
 Assert-True ($loadedAtomic.hello -eq 'world' -and $loadedAtomic.n -eq 42) "Save-JsonAtomic roundtrip succeeds"
 Remove-Item $tmpAtomic -Force -ErrorAction SilentlyContinue
 
-Write-Host "`n=== 3. SmuCtl CLI Binary Tests ===" -ForegroundColor Cyan
+# ==============================================================================
+# 4. SmuCtl CLI Binary Tests (Single-Core, All-Core, Pulse & SMT-Off Pinning)
+# ==============================================================================
+Write-Host "`n=== 4. SmuCtl CLI Binary Tests ===" -ForegroundColor Cyan
 Assert-True (Test-Path $cfg.Paths.SmuCtlExe) "SmuCtl.exe exists at $($cfg.Paths.SmuCtlExe)"
 
 $helpOut = & $cfg.Paths.SmuCtlExe --help 2>&1 | Out-String
-Assert-True ($LASTEXITCODE -eq 0 -and $helpOut -match 'isolate-co') "SmuCtl --help exits 0 and lists commands"
+Assert-True ($LASTEXITCODE -eq 0 -and $helpOut -match 'isolate-co' -and $helpOut -match '--all-cores' -and $helpOut -match '--threads-per-core') "SmuCtl --help exits 0 and documents isolate-co, --all-cores, and --threads-per-core"
 
-$benchJson = (& $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 2 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $benchJson.ok -and $benchJson.checksumValid -and $benchJson.scoreOpsPerSec -gt 50) "SmuCtl bench passes with valid checksum ($($benchJson.scoreOpsPerSec) ops/s)"
+$benchJson = (& $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
+Assert-True ($LASTEXITCODE -eq 0 -and $benchJson.ok -and (-not $benchJson.allCores) -and $benchJson.checksumValid -and $benchJson.scoreOpsPerSec -gt 50) "SmuCtl bench --core 0 passes with valid checksum ($($benchJson.scoreOpsPerSec) ops/s)"
 
-$pulseJson = (& $cfg.Paths.SmuCtlExe pulse --core 0 --duration-sec 5 2>&1 | Out-String) | ConvertFrom-Json
-Assert-True ($LASTEXITCODE -eq 0 -and $pulseJson.ok -and $pulseJson.burstsCompleted -ge 5 -and $pulseJson.errorCount -eq 0) "SmuCtl pulse completes $($pulseJson.burstsCompleted) transient bursts cleanly"
+$allBenchJson = (& $cfg.Paths.SmuCtlExe bench --all-cores --duration-sec 1 2>&1 | Out-String) | ConvertFrom-Json
+Assert-True ($LASTEXITCODE -eq 0 -and $allBenchJson.ok -and $allBenchJson.allCores -and $allBenchJson.checksumValid -and $allBenchJson.coreCount -ge 1 -and $allBenchJson.totalScoreOpsPerSec -gt 50 -and @($allBenchJson.perCoreOpsPerSec).Count -eq [int]$allBenchJson.coreCount) "SmuCtl bench --all-cores passes across $($allBenchJson.coreCount) cores ($($allBenchJson.totalScoreOpsPerSec) ops/s)"
 
-Write-Host "`n=== 4. End-to-End 7-Phase Simulated Run + Two-Process Crash-Reboot Recovery (Isolated) ===" -ForegroundColor Cyan
+$pulseJson = (& $cfg.Paths.SmuCtlExe pulse --core 0 --duration-sec 3 2>&1 | Out-String) | ConvertFrom-Json
+Assert-True ($LASTEXITCODE -eq 0 -and $pulseJson.ok -and $pulseJson.burstsCompleted -ge 3 -and $pulseJson.errorCount -eq 0) "SmuCtl pulse --core 0 completes $($pulseJson.burstsCompleted) transient bursts cleanly"
+
+# SMT-off (--threads-per-core 1) pinning verification: core 2 must pin to OS thread 2 (NOT core*2=4!)
+$smtOffBench = (& $cfg.Paths.SmuCtlExe bench --core 2 --duration-sec 1 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
+Assert-True ($LASTEXITCODE -eq 0 -and $smtOffBench.ok -and $smtOffBench.checksumValid -and [int]$smtOffBench.threadsPerCore -eq 1 -and [int]$smtOffBench.osThread -eq 2) "SmuCtl bench --threads-per-core 1 pins core 2 -> OS thread 2 (actual=$($smtOffBench.osThread))"
+
+$smtOffPulse = (& $cfg.Paths.SmuCtlExe pulse --core 2 --duration-sec 2 --threads 2 --threads-per-core 1 2>&1 | Out-String) | ConvertFrom-Json
+$smtOffThreads = @($smtOffPulse.threadIds)
+Assert-True ($LASTEXITCODE -eq 0 -and $smtOffPulse.ok -and [int]$smtOffPulse.threadsPerCore -eq 1 -and $smtOffThreads.Count -eq 1 -and [int]$smtOffThreads[0] -eq 2) "SmuCtl pulse --threads-per-core 1 clamps to 1T and pins core 2 -> OS thread 2 (threadIds=[$($smtOffThreads -join ',')])"
+
+# Invalid --core range validation must return exit code 4 (INVALID_CORE), never silently clamp!
+$badCoreBenchRaw = (& $cfg.Paths.SmuCtlExe bench --core 99 --duration-sec 1 2>&1 | Out-String)
+$badCoreBenchExit = $LASTEXITCODE
+$badCoreBenchJson = $badCoreBenchRaw | ConvertFrom-Json
+Assert-True ($badCoreBenchExit -eq 4 -and (-not $badCoreBenchJson.ok) -and $badCoreBenchJson.error -eq 'INVALID_CORE') "SmuCtl bench --core 99 returns exit 4 INVALID_CORE (actualExit=$badCoreBenchExit)"
+
+$badCorePulseRaw = (& $cfg.Paths.SmuCtlExe pulse --core 99 --duration-sec 1 2>&1 | Out-String)
+$badCorePulseExit = $LASTEXITCODE
+$badCorePulseJson = $badCorePulseRaw | ConvertFrom-Json
+Assert-True ($badCorePulseExit -eq 4 -and (-not $badCorePulseJson.ok) -and $badCorePulseJson.error -eq 'INVALID_CORE') "SmuCtl pulse --core 99 returns exit 4 INVALID_CORE (actualExit=$badCorePulseExit)"
+
+$negCoreBenchRaw = (& $cfg.Paths.SmuCtlExe bench --core -1 --duration-sec 1 2>&1 | Out-String)
+$negCoreBenchExit = $LASTEXITCODE
+$negCoreBenchJson = $negCoreBenchRaw | ConvertFrom-Json
+Assert-True ($negCoreBenchExit -eq 4 -and (-not $negCoreBenchJson.ok) -and $negCoreBenchJson.error -eq 'INVALID_CORE') "SmuCtl bench --core -1 returns exit 4 INVALID_CORE (actualExit=$negCoreBenchExit)"
+
+# Snapshot live repo events.jsonl & state.json before ALL isolated E2E tests to assert ZERO pollution!
+$repoEventsPath = $cfg.Paths.EventsLog
+$repoEventsExistedBefore = Test-Path $repoEventsPath
+$repoEventsLenBefore = if ($repoEventsExistedBefore) { (Get-Item $repoEventsPath).Length } else { -1 }
+$repoStatePath = $cfg.Paths.StateFile
+$repoStateExistedBefore = Test-Path $repoStatePath
+$repoStateWriteBefore = if ($repoStateExistedBefore) { (Get-Item $repoStatePath).LastWriteTimeUtc } else { [DateTime]::MinValue }
+
+$orch = Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1'
+
+# ==============================================================================
+# 5. Express Profile Simulated E2E Run (Fast All-Core Bench, Zero Cinebench Clutter)
+# ==============================================================================
+Write-Host "`n=== 5. Express Profile E2E Run (Built-In All-Core Bench & Clean Report) ===" -ForegroundColor Cyan
+$simExpressDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-express-$PID"
+try {
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -RuntimeRootOverride $simExpressDir | Out-Null
+    $expExit = $LASTEXITCODE
+    Assert-True ($expExit -eq 0) "Express simulated E2E exited 0 (actual=$expExit)"
+
+    $expState = Get-Content -Path (Join-Path $simExpressDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($expState.status -eq 'COMPLETED' -and $expState.profileName -eq 'Express') "Express run reached COMPLETED with profileName=Express"
+    Assert-True ([int](Get-Prop $expState.progress 'percentComplete' 0) -eq 100) "Express progress.percentComplete reached 100%"
+
+    $acBase = [double](Get-Prop (Get-Prop $expState.baseline 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    $acFin  = [double](Get-Prop (Get-Prop $expState.finalBench 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    Assert-True ($acBase -gt 0 -and $acFin -gt $acBase) "Express built-in allCoreBench improved over baseline ($([Math]::Round($acBase,0)) -> $([Math]::Round($acFin,0)) ops/s)"
+    Assert-True ($null -eq (Get-Prop $expState.baseline 'cinebenchMulti' $null) -and $null -eq (Get-Prop $expState.finalBench 'cinebenchMulti' $null)) "Express cleanly skipped Cinebench (null in baseline & finalBench)"
+
+    $expCore2 = $expState.cores.'2'
+    Assert-True (([int]$expCore2.finalRecommendedCo - [int]$expCore2.combinedLimit) -eq 2) "Express applied +2 safety buffer (combined=$($expCore2.combinedLimit), final=$($expCore2.finalRecommendedCo))"
+
+    $expMd = Get-Content -Path (Join-Path $simExpressDir 'reports\FINAL_REPORT.md') -Raw
+    $expHtml = Get-Content -Path (Join-Path $simExpressDir 'reports\dashboard.html') -Raw
+    Assert-True ($expMd -match 'Built-in All-Core MicroBench') "Express FINAL_REPORT.md includes Built-in All-Core MicroBench row"
+    Assert-True ($expMd -notmatch '\| Cinebench 2024' -and $expMd -notmatch '\|\s*0\s*\|\s*0\s*\|') "Express FINAL_REPORT.md omits Cinebench cleanly with zero '0 | 0' clutter"
+    Assert-True ($expHtml -match 'All-Core MicroBench' -and $expHtml -notmatch '0\s*->\s*0') "Express dashboard.html renders All-Core MicroBench with zero '0 -> 0' clutter"
+}
+finally {
+    Remove-Item $simExpressDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 6. Two-Process Crash-Reboot Recovery + Killer-First Phase 4 Stage Ordering
+# ==============================================================================
+Write-Host "`n=== 6. Two-Process Crash-Reboot Recovery & Killer-First Phase 4 Ordering ===" -ForegroundColor Cyan
 $simRuntimeDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-test-$PID"
 if (Test-Path $simRuntimeDir) { Remove-Item $simRuntimeDir -Recurse -Force -ErrorAction SilentlyContinue }
 $simStateFile = Join-Path $simRuntimeDir 'state\state.json'
 $simEventsLog = Join-Path $simRuntimeDir 'logs\events.jsonl'
 $simReportsDir = Join-Path $simRuntimeDir 'reports'
-$orch = Join-Path $repoRoot 'scripts\Start-OverclockFinder.ps1'
-
-# Snapshot live repo events.jsonl before E2E tests to assert zero pollution!
-$repoEventsPath = $cfg.Paths.EventsLog
-$repoEventsExistedBefore = Test-Path $repoEventsPath
-$repoEventsLenBefore = if ($repoEventsExistedBefore) { (Get-Item $repoEventsPath).Length } else { -1 }
 
 try {
-    # Process 1: Start fresh, inject simulated hard reboot right inside Phase 4 Deep Gauntlet!
+    # Process 1: Start fresh Quick run, inject simulated hard reboot inside Phase 4 Deep Gauntlet!
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate `
         -SimInjectRebootPhase 'Phase4_DeepIsolated' -RuntimeRootOverride $simRuntimeDir | Out-Null
     $p1Exit = $LASTEXITCODE
@@ -110,7 +315,13 @@ try {
     $midState = Get-Content -Path $simStateFile -Raw | ConvertFrom-Json -AsHashtable
     Assert-True ($null -ne $midState.activeTest -and $midState.activeTest.simulatedReboot -eq $true) "Crash state atomically persisted activeTest before reboot"
 
-    # Process 2: Simulate Windows startup resume -> should recover crash, back off, and finish all 7 phases!
+    # Simulate the hard crash occurring during canonical Stage 2 (Prime95 SSE_Huge) to verify Killer-First promotion!
+    $midState.activeTest['stageCanonicalIdx'] = 2
+    $midState.activeTest['testName'] = "Deep-Core0-CO$($midState.activeTest.candidateOffset)-Prime95-SSE-Huge"
+    $midState.cores.'0'['deepStageIdx'] = 2
+    Save-JsonAtomic -Path $simStateFile -Data $midState
+
+    # Process 2: Simulate Windows startup resume -> should recover crash, promote Stage 2 FIRST, back off, and finish all phases!
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Simulate `
         -RuntimeRootOverride $simRuntimeDir | Out-Null
     $p2Exit = $LASTEXITCODE
@@ -122,8 +333,16 @@ try {
     Assert-True (@($finalState.crashHistory).Count -ge 1) "Crash forensics recorded recovered hard reboot(s) (count=$(@($finalState.crashHistory).Count))"
     Assert-True ($null -ne $finalState.pboEnvelope -and $finalState.pboEnvelope.ppt -gt 0) "Phase 1 selected optimal PBO envelope ($($finalState.pboEnvelope.selectedName))"
 
+    # Verify Killer-First promoted Stage 2 to front of Core 0's stageOrder and executed [KILLER-FIRST] first!
+    $core0Final = $finalState.cores.'0'
+    $c0OrderStr = (@($core0Final.stageOrder)) -join ','
+    Assert-True ([int]$core0Final.lastFailedStageIdx -eq 2 -and $c0OrderStr -eq '2,0,1,3,4') "Killer-First promoted Stage 2 to front of Core 0 stageOrder (lastFailed=$($core0Final.lastFailedStageIdx), order=[$c0OrderStr])"
+    $simEvents = @(Get-Content -Path $simEventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $killerStageEv = $simEvents | Where-Object { $_.phase -eq 'Phase4_DeepIsolated' -and $_.eventType -eq 'GAUNTLET_STAGE' -and $_.message -match 'Core 0 .*Stage 1/5: Prime95-SSE-Huge \[KILLER-FIRST\]' } | Select-Object -First 1
+    Assert-True ($null -ne $killerStageEv) "Killer-First executed Prime95-SSE-Huge as Stage 1/5 with [KILLER-FIRST] tag after crash backoff"
+
     # Verify gradual binary search stepping on Core 2 (first probe -15, no downward jump > 10)
-    $core2Probes = @(Get-Content -Path $simEventsLog | ForEach-Object { $_ | ConvertFrom-Json } |
+    $core2Probes = @($simEvents |
         Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 2 isolated probe at CO=(-?\d+)' } |
         ForEach-Object { [int]$Matches[1] })
     $gradualOk = ($core2Probes.Count -ge 2 -and $core2Probes[0] -eq -15)
@@ -136,11 +355,11 @@ try {
     # Verify clock-stretching knee protection on Core 2 (trueCrash=-38, stretchKnee=-32, combinedPenalty=+2)
     $core2 = $finalState.cores.'2'
     Assert-True ([int]$core2.perfKnee -ge -32) "Core 2 clock-stretch knee capped above stretch cliff (knee=$($core2.perfKnee), trueKnee=-32)"
-    Assert-True ([int]$core2.finalRecommendedCo -gt [int]$core2.combinedLimit) "Core 2 finalRecommendedCo ($($core2.finalRecommendedCo)) applies +1 Enthusiast safety buffer over combinedLimit ($($core2.combinedLimit))"
+    Assert-True ([int]$core2.finalRecommendedCo -gt [int]$core2.combinedLimit) "Core 2 finalRecommendedCo ($($core2.finalRecommendedCo)) applies +1 safety buffer over combinedLimit ($($core2.combinedLimit))"
 
-    # Verify benchmark improvement vs baseline
+    # Verify Quick profile Cinebench Multi-Core improvement vs baseline
     $cbDelta = [double]$finalState.finalBench.cinebenchMulti.avgScore - [double]$finalState.baseline.cinebenchMulti.avgScore
-    Assert-True ($cbDelta -gt 0) "Final Cinebench Multi-Core improved over baseline (+$([Math]::Round($cbDelta,1)) pts)"
+    Assert-True ($cbDelta -gt 0) "Quick profile Cinebench Multi-Core improved over baseline (+$([Math]::Round($cbDelta,1)) pts)"
 
     # Verify generated reports exist inside isolated temp dir and contain expected content
     $mdPath = Join-Path $simReportsDir 'FINAL_REPORT.md'
@@ -148,21 +367,186 @@ try {
     $applyPath = Join-Path $simReportsDir 'Apply-FinalOverclock.ps1'
     $ccPath = Join-Path $simReportsDir 'CoreCycler-Export.ini'
 
-    Assert-True ((Test-Path $mdPath) -and (Get-Content $mdPath -Raw) -match 'ROG STRIX X870E-E') "Generated isolated reports\FINAL_REPORT.md with ASUS BIOS guide"
+    Assert-True ((Test-Path $mdPath) -and (Get-Content $mdPath -Raw) -match 'Ai Tweaker -> Precision Boost Overdrive') "Generated isolated reports\FINAL_REPORT.md with ASUS BIOS guide"
     Assert-True ((Test-Path $htmlPath) -and (Get-Content $htmlPath -Raw) -match 'renderCoChart') "Generated isolated offline reports\dashboard.html"
     Assert-True ((Test-Path $applyPath) -and (Get-Content $applyPath -Raw) -match 'set-co --map') "Generated isolated reports\Apply-FinalOverclock.ps1"
     Assert-True ((Test-Path $ccPath) -and (Get-Content $ccPath -Raw) -match 'startValues') "Generated isolated reports\CoreCycler-Export.ini"
-
-    # Verify ZERO pollution of live repo logs\events.jsonl
-    $repoEventsExistedAfter = Test-Path $repoEventsPath
-    $repoEventsLenAfter = if ($repoEventsExistedAfter) { (Get-Item $repoEventsPath).Length } else { -1 }
-    Assert-True ($repoEventsExistedBefore -eq $repoEventsExistedAfter -and $repoEventsLenBefore -eq $repoEventsLenAfter) "Test suite left repo logs\events.jsonl completely untouched (RuntimeRootOverride isolation)"
 }
 finally {
     Remove-Item $simRuntimeDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host "`n=== 4b. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests ===" -ForegroundColor Cyan
+# ==============================================================================
+# 7. Dual-CCD X3D (87C Cap), Non-Zero BIOS CO, Refine Mode & Overnight Fast-Fail
+# ==============================================================================
+Write-Host "`n=== 7. Dual-CCD X3D 87C Cap, Non-Zero BIOS CO, Refine Mode & Fast-Fail ===" -ForegroundColor Cyan
+$simX3dDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-x3d-$PID"
+$simNonZeroDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-nz-$PID"
+$simRefineDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-refine-$PID"
+$simOvernightDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-overnight-$PID"
+try {
+    # 7a. Dual-CCD Zen 4 X3D on Gigabyte board -> auto 87C thermal clamp, 12 cores, APIC 18 -> Core 7, V-Cache CCD0 badge
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimIsX3d -SimDualCcd -SimMbVendor 'GIGABYTE' -SimMbName 'X870E AORUS MASTER' `
+        -RuntimeRootOverride $simX3dDir | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Dual-CCD X3D Express simulated run exited 0"
+    $x3dState = Get-Content -Path (Join-Path $simX3dDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($x3dState.hardware.isX3d -eq $true -and [int]$x3dState.hardware.ccds -eq 2 -and [int]$x3dState.hardware.physicalCores -eq 12) "Dual-CCD X3D state persisted isX3d=true, ccds=2, physicalCores=12"
+    Assert-True ([double]$x3dState.hardware.effectiveMaxTempC -eq 87.0) "Zen 4 X3D auto-clamped effectiveMaxTempC to 87.0C (actual=$($x3dState.hardware.effectiveMaxTempC))"
+    Assert-True ([int]$x3dState.hardware.apicToCoreMap.'18' -eq 7) "Dual-CCD X3D state persisted exact x2APIC map (APIC 18 -> Core 7)"
+    $x3dPboNames = @($x3dState.pboSweepRuns | ForEach-Object { [string](Get-Prop $_ 'name' '') })
+    Assert-True (($x3dPboNames -contains 'High_200W') -and ($x3dPboNames -contains 'Uncapped_230W')) "Dual-CCD Phase 1 dynamically includes High_200W & Uncapped_230W PBO candidates"
+    $x3dMd = Get-Content -Path (Join-Path $simX3dDir 'reports\FINAL_REPORT.md') -Raw
+    Assert-True ($x3dMd -match '87°C' -and $x3dMd -match 'CCD 0 \(V-Cache\)' -and $x3dMd -match 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive') "Dual-CCD X3D report displays 87C X3D cap, CCD 0 (V-Cache), and Gigabyte BIOS guide"
+
+    # 7b. Non-zero BIOS CO detection warning (without -StartFromCurrentCo)
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimInitialOffsets '-15,-10,-15,-10,-15,-10' -RuntimeRootOverride $simNonZeroDir | Out-Null
+    $nzEvents = @(Get-Content -Path (Join-Path $simNonZeroDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    Assert-True ($LASTEXITCODE -eq 0 -and @($nzEvents | Where-Object { $_.eventType -eq 'NONZERO_BIOS_CO_DETECTED' }).Count -ge 1) "Non-zero BIOS CO emits WARN NONZERO_BIOS_CO_DETECTED when -StartFromCurrentCo is unset"
+
+    # 7c. Refine mode (-StartFromCurrentCo) seeds from detected CO instead of resetting
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimInitialOffsets '-15,-10,-15,-10,-15,-10' -StartFromCurrentCo -RuntimeRootOverride $simRefineDir | Out-Null
+    $refEvents = @(Get-Content -Path (Join-Path $simRefineDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    Assert-True ($LASTEXITCODE -eq 0 -and @($refEvents | Where-Object { $_.eventType -eq 'REFINE_FROM_CURRENT_CO' }).Count -ge 1) "-StartFromCurrentCo Refine mode logs REFINE_FROM_CURRENT_CO and completes cleanly"
+
+    # 7d. Overnight profile triggers Phase 4 Fast-Fail Pre-Screen (45s+45s) before long stages
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Overnight -Fresh -Simulate `
+        -RuntimeRootOverride $simOvernightDir | Out-Null
+    $ovEvents = @(Get-Content -Path (Join-Path $simOvernightDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $fsStartCount = @($ovEvents | Where-Object { $_.eventType -eq 'FAST_SCREEN_START' }).Count
+    $fsPassCount = @($ovEvents | Where-Object { $_.eventType -eq 'FAST_SCREEN_PASS' }).Count
+    Assert-True ($LASTEXITCODE -eq 0 -and $fsStartCount -ge 6 -and $fsPassCount -ge 6) "Overnight profile executes Phase 4 Fast-Fail Pre-Screen (starts=$fsStartCount, passes=$fsPassCount)"
+}
+finally {
+    Remove-Item $simX3dDir, $simNonZeroDir, $simRefineDir, $simOvernightDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 8. Multi-Vendor BIOS Guide Generation (ASUS, MSI, Gigabyte, ASRock & Generic)
+# ==============================================================================
+Write-Host "`n=== 8. Multi-Vendor BIOS Guide Generation (ASUS / MSI / Gigabyte / ASRock) ===" -ForegroundColor Cyan
+$vendorMatrix = @(
+    @{ Vendor = 'ASUSTeK COMPUTER INC.'; Board = 'ROG CROSSHAIR X870E HERO';   ExpectedVendor = 'ASUS';        ExpectedPath = 'Ai Tweaker -> Precision Boost Overdrive' },
+    @{ Vendor = 'Micro-Star International Co., Ltd.'; Board = 'MAG B650 TOMAHAWK WIFI'; ExpectedVendor = 'MSI'; ExpectedPath = 'OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive' },
+    @{ Vendor = 'Gigabyte Technology Co., Ltd.'; Board = 'B650E AORUS MASTER'; ExpectedVendor = 'Gigabyte';    ExpectedPath = 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive' },
+    @{ Vendor = 'ASRock';                Board = 'X870E Taichi';               ExpectedVendor = 'ASRock';      ExpectedPath = 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive' },
+    @{ Vendor = 'Unknown OEM';           Board = 'Generic AM5 Mainboard';      ExpectedVendor = 'Generic AM5'; ExpectedPath = 'Advanced -> AMD Overclocking -> Precision Boost Overdrive' }
+)
+$simVendorDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-vendors-$PID"
+try {
+    foreach ($vm in $vendorMatrix) {
+        $g = Get-VendorBiosGuide -MbVendor $vm.Vendor -MbName $vm.Board
+        Assert-True ($g.Vendor -eq $vm.ExpectedVendor -and $g.PboPath -eq $vm.ExpectedPath) "Get-VendorBiosGuide resolves $($vm.ExpectedVendor): $($g.PboPath)"
+
+        # Verify full artifact rendering (FINAL_REPORT.md + dashboard.html) in isolated folder
+        $vDir = Join-Path $simVendorDir ($vm.ExpectedVendor -replace '\s+', '_')
+        $vCfg = Get-UndervoltConfig -ProfileName Express
+        $vCfg.Paths.ReportsDir = Join-Path $vDir 'reports'
+        $vCfg.Paths.StateDir   = Join-Path $vDir 'state'
+        $vCfg.Paths.LogsDir    = Join-Path $vDir 'logs'
+        $vCfg.Paths.WorkDir    = Join-Path $vDir 'work'
+        Initialize-WorkingDirectories -Config $vCfg
+
+        $mockState = @{
+            status = 'COMPLETED'
+            profileName = 'Express'
+            currentPhase = 'Phase7_FinalBenchmarkAndReport'
+            startedUtc = [DateTime]::UtcNow.AddMinutes(-25).ToString('O')
+            completedUtc = [DateTime]::UtcNow.ToString('O')
+            hardware = @{
+                cpuName = 'AMD Ryzen 7 9800X3D 8-Core Processor'
+                codeName = 'GraniteRidge'
+                archGeneration = 'Zen5'
+                mbVendor = $vm.Vendor
+                mbName = $vm.Board
+                biosVersion = '1.00'
+                agesaVersion = 'ComboAM5PI'
+                physicalCores = 1
+                threadsPerCore = 2
+                ccds = 1
+                isX3d = $true
+                effectiveMaxTempC = 90.0
+                recommendedMaxTempC = 90.0
+                stockFmaxMhz = 5225
+            }
+            pboEnvelope = @{ selectedName = 'Tuned_125W'; ppt = 125; tdc = 95; edc = 165; scalar = 1; fmaxMhz = 5425 }
+            cores = @{
+                '0' = @{
+                    logicalCore = 0; physicalSlot = 0; ccd = 0
+                    roughLimit = -28; perfKnee = -26; deepIsolatedLimit = -26; combinedLimit = -24; finalRecommendedCo = -22
+                    hardCrashes = 0; softErrors = 0
+                }
+            }
+            baseline = @{ allCoreBench = @{ totalScoreOpsPerSec = 40000; peakTempC = 82.0 }; cinebenchMulti = $null; cinebenchSingle = $null }
+            finalBench = @{ allCoreBench = @{ totalScoreOpsPerSec = 43500; peakTempC = 78.0 }; cinebenchMulti = $null; cinebenchSingle = $null }
+            crashHistory = @()
+            soak = @{ cleanSecondsElapsed = 900 }
+            progress = @{ phaseIndex = 7; totalPhases = 8; percentComplete = 100; estimatedRemainingMin = 0; activeStageLabel = 'Completed' }
+        }
+        $art = Export-FinalArtifacts -Config $vCfg -State $mockState
+        $vMd = Get-Content -Path $art.MarkdownReport -Raw
+        $vHtml = Get-Content -Path $art.HtmlDashboard -Raw
+        $vApply = Get-Content -Path $art.ApplyScript -Raw
+        $expectedHtmlPath = $vm.ExpectedPath.Replace('>', '\u003e')
+        Assert-True (($vMd -like "*$($vm.ExpectedPath)*") -and ($vHtml -like "*$expectedHtmlPath*")) "Export-FinalArtifacts renders $($vm.ExpectedVendor) BIOS path in FINAL_REPORT.md & safe-escaped dashboard.html"
+        if ($vm.ExpectedVendor -eq 'ASUS') {
+            Assert-True (($vApply -match '--tctl 90') -and ($vApply -match '\$PSScriptRoot')) "Generated Apply-FinalOverclock.ps1 enforces --tctl 90 thermal cap and resolves SmuCtl relative to `$PSScriptRoot"
+        }
+    }
+
+    # XSS / script-break escaping & empty ROWS guard in ReportGenerator.ps1
+    $xssDir = Join-Path $simVendorDir 'XSS_Check'
+    $xssCfg = Get-UndervoltConfig -ProfileName Express
+    $xssCfg.Paths.ReportsDir = Join-Path $xssDir 'reports'
+    $xssCfg.Paths.StateDir   = Join-Path $xssDir 'state'
+    $xssCfg.Paths.LogsDir    = Join-Path $xssDir 'logs'
+    $xssCfg.Paths.WorkDir    = Join-Path $xssDir 'work'
+    Initialize-WorkingDirectories -Config $xssCfg
+    $xssState = @{
+        status = 'COMPLETED'
+        profileName = 'Express'
+        currentPhase = 'Phase7_FinalBenchmarkAndReport'
+        startedUtc = [DateTime]::UtcNow.ToString('O')
+        completedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = @{
+            cpuName = 'AMD <Ryzen> & X3D'
+            codeName = 'GraniteRidge'
+            archGeneration = 'Zen5'
+            mbVendor = 'ASUSTeK'
+            mbName = 'Evil </script><script>alert(1)</script> Board'
+            biosVersion = '1.00'
+            agesaVersion = 'ComboAM5PI'
+            physicalCores = 0
+            threadsPerCore = 2
+            ccds = 1
+            isX3d = $true
+            effectiveMaxTempC = 90.0
+            recommendedMaxTempC = 90.0
+            stockFmaxMhz = 5225
+        }
+        pboEnvelope = $null
+        cores = @{}
+        baseline = $null
+        finalBench = $null
+        crashHistory = @()
+        soak = @{ cleanSecondsElapsed = 0 }
+        progress = @{ phaseIndex = 7; totalPhases = 8; percentComplete = 100; estimatedRemainingMin = 0; activeStageLabel = 'Completed' }
+    }
+    $xssArt = Export-FinalArtifacts -Config $xssCfg -State $xssState
+    $xssHtml = Get-Content -Path $xssArt.HtmlDashboard -Raw
+    Assert-True ((-not ($xssHtml -like '*</script><script>alert(1)*')) -and ($xssHtml -like '*\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e*')) "ReportGenerator.ps1 safely escapes </script> to \u003c/script\u003e in embedded JSON"
+    Assert-True ($xssHtml -match 'ROWS\.length') "ReportGenerator.ps1 guards empty ROWS array in dashboard.html"
+}
+finally {
+    Remove-Item $simVendorDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 9. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests
+# ==============================================================================
+Write-Host "`n=== 9. Baseline RAM Gate & coMax (+5) Ceiling Infinite-Loop Guard Tests ===" -ForegroundColor Cyan
 $simAbortDir1 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ram-$PID"
 $simAbortDir2 = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-abort-ceil-$PID"
 try {
@@ -191,8 +575,127 @@ finally {
     Remove-Item $simAbortDir1, $simAbortDir2 -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ==============================================================================
+# 9b. -ResumeOnly Guard & Graceful Cross-Elevation USER_STOP -> PAUSED -> Resume
+# ==============================================================================
+Write-Host "`n=== 9b. -ResumeOnly Guard & Graceful USER_STOP -> PAUSED -> Resume ===" -ForegroundColor Cyan
+$simResumeEmptyDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-resumeonly-$PID"
+$simStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-stop-$PID"
+try {
+    # 9b.1: -ResumeOnly with NO state.json must exit 0 immediately without creating state.json!
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -ResumeOnly `
+        -RuntimeRootOverride $simResumeEmptyDir | Out-Null
+    $roExit = $LASTEXITCODE
+    Assert-True ($roExit -eq 0 -and (-not (Test-Path (Join-Path $simResumeEmptyDir 'state\state.json')))) "-ResumeOnly exits 0 with zero side effects when state.json is absent (exit=$roExit)"
+
+    # 9b.2: Create an active RUNNING run (paused via injected Phase 2 reboot), drop stop.requested -> must transition cleanly to PAUSED!
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimInjectRebootPhase 'Phase2_BinarySearch' -RuntimeRootOverride $simStopDir | Out-Null
+    Assert-True ($LASTEXITCODE -eq 99) "Stop-test Process 1 exited 99 mid-run in Phase 2"
+
+    Set-Content -Path (Join-Path $simStopDir 'state\stop.requested') -Value ([DateTime]::UtcNow.ToString('O')) -Encoding utf8NoBOM
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Simulate `
+        -RuntimeRootOverride $simStopDir | Out-Null
+    $stopExit = $LASTEXITCODE
+    $pausedState = Get-Content -Path (Join-Path $simStopDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($stopExit -eq 0 -and $pausedState.status -eq 'PAUSED' -and $null -eq $pausedState.activeTest -and (-not (Test-Path (Join-Path $simStopDir 'state\stop.requested')))) "stop.requested cleanly transitions active run to PAUSED, clears activeTest & removes sentinel (exit=$stopExit)"
+
+    # 9b.3: -ResumeOnly on a PAUSED run must exit 0 without resuming it!
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -ResumeOnly -Simulate `
+        -RuntimeRootOverride $simStopDir | Out-Null
+    $roPausedExit = $LASTEXITCODE
+    $stillPaused = Get-Content -Path (Join-Path $simStopDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($roPausedExit -eq 0 -and $stillPaused.status -eq 'PAUSED') "-ResumeOnly exits 0 and leaves PAUSED run untouched"
+
+    # 9b.4: Manual resume (without -ResumeOnly) flips PAUSED -> RUNNING and completes cleanly!
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Simulate `
+        -RuntimeRootOverride $simStopDir | Out-Null
+    $resumedExit = $LASTEXITCODE
+    $resumedState = Get-Content -Path (Join-Path $simStopDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    $resumedEvs = @(Get-Content -Path (Join-Path $simStopDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    Assert-True ($resumedExit -eq 0 -and $resumedState.status -eq 'COMPLETED' -and @($resumedEvs | Where-Object { $_.eventType -eq 'STATE_RESUMED_FROM_PAUSE' }).Count -ge 1) "Manual resume from PAUSED logs STATE_RESUMED_FROM_PAUSE and completes cleanly (exit=$resumedExit)"
+}
+finally {
+    Remove-Item $simResumeEmptyDir, $simStopDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10. Pre-Flight System Doctor, Boot Overclock Guard & Web Control Center Security
+# ==============================================================================
+Write-Host "`n=== 10. Pre-Flight System Doctor, Boot Overclock Guard & Web Control Center ===" -ForegroundColor Cyan
+$doctorRaw = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Test-SystemDoctor.ps1') -Json 2>&1 | Out-String
+$doctorExit = $LASTEXITCODE
+$doctorObj = $doctorRaw | ConvertFrom-Json
+$doctorCheckNames = @($doctorObj.checks | ForEach-Object { [string]$_.name })
+Assert-True ($doctorExit -eq 0 -and $null -ne $doctorObj.ok -and [int]$doctorObj.score -ge 0 -and [int]$doctorObj.score -le 100 -and @($doctorObj.checks).Count -ge 7) "Test-SystemDoctor.ps1 -Json succeeded (ok=$($doctorObj.ok), score=$($doctorObj.score), checks=$(@($doctorObj.checks).Count))"
+Assert-True (($doctorCheckNames -contains 'PowerShell & OS') -and ($doctorCheckNames -contains 'Core Binaries')) "System Doctor includes PowerShell & OS and Core Binaries checks"
+
+$webSelfTestOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -SelfTest 2>&1 | Out-String
+$webSelfTestExit = $LASTEXITCODE
+Assert-True ($webSelfTestExit -eq 0 -and $webSelfTestOut -match 'CSP/XFO' -and $webSelfTestOut -match 'DNS-rebinding/CSRF 403' -and $webSelfTestOut -match 'POST /api/stop sentinel') "Start-WebDashboard.ps1 -SelfTest passed (CSP/XFO, DNS-rebinding Host 403, cross-origin CSRF 403, POST /api/stop sentinel)"
+
+$bootStatusOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1') -Status 2>&1 | Out-String
+$bootStatusExit = $LASTEXITCODE
+Assert-True ($bootStatusExit -eq 0 -and $bootStatusOut -match 'Boot Overclock Auto-Apply' -and $bootStatusOut -match 'Anti-Bootloop') "Install-BootOverclock.ps1 -Status runs cleanly non-elevated (exit=$bootStatusExit)"
+
+# Verify generated Invoke-BootProfileSafe.ps1 under StrictMode (clean pure-PS run + ARMED -> TRIPPED anti-bootloop!)
+$simBootGuardDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolt-finder-bootguard-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simBootGuardDir | Out-Null
+    $bootAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'), [ref]$null, [ref]$null)
+    $fnAst = $bootAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-SafeBootWrapper' }, $true)
+    Assert-True ($null -ne $fnAst) "Located Write-SafeBootWrapper generator in Install-BootOverclock.ps1"
+
+    $dummyMarker = Join-Path $simBootGuardDir 'applied.marker'
+    $dummyApply  = Join-Path $simBootGuardDir 'Dummy-Apply.ps1'
+    $genWrapper  = Join-Path $simBootGuardDir 'Invoke-BootProfileSafe.ps1'
+    $genGuard    = Join-Path $simBootGuardDir 'boot_apply_guard.json'
+    $genLog      = Join-Path $simBootGuardDir 'boot_apply.log'
+
+    # Pure-PS apply script with ZERO native .exe calls -> proves StrictMode $LASTEXITCODE handling works cleanly!
+    Set-Content -Path $dummyApply -Value "Set-Content -Path '$($dummyMarker.Replace("'", "''"))' -Value 'APPLIED' -Encoding utf8NoBOM" -Encoding utf8NoBOM
+
+    # Invoke only the extracted Write-SafeBootWrapper function in an isolated child scope
+    $genSb = [scriptblock]::Create($fnAst.Extent.Text + "`nWrite-SafeBootWrapper -TargetWrapperPath `$args[0] -TargetApplyScript `$args[1] -TargetGuardPath `$args[2] -TargetLogPath `$args[3] -WindowMinutes 1")
+    & $genSb $genWrapper $dummyApply $genGuard $genLog
+
+    $wErrs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($genWrapper, [ref]$null, [ref]$wErrs)
+    Assert-True ($wErrs.Count -eq 0) "Generated Invoke-BootProfileSafe.ps1 passes PowerShell AST validation"
+
+    # Shorten sleep window only (60 -> 0s) while keeping all StrictMode & guard logic untouched
+    $wrapperText = (Get-Content -Path $genWrapper -Raw) -replace '\$guardSec\s*=\s*60', '$guardSec = 0'
+    Set-Content -Path $genWrapper -Value $wrapperText -Encoding utf8NoBOM
+
+    # Run A: Clean boot -> pure-PS apply succeeds under StrictMode and clears guard file
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper | Out-Null
+    $wrapCleanExit = $LASTEXITCODE
+    $cleanLog = if (Test-Path $genLog) { Get-Content -Path $genLog -Raw } else { '' }
+    Assert-True ($wrapCleanExit -eq 0 -and (Test-Path $dummyMarker) -and (-not (Test-Path $genGuard)) -and $cleanLog -match 'anti-bootloop guard cleared cleanly') "Invoke-BootProfileSafe.ps1 clean StrictMode run applied pure-PS script & cleared guard (exit=$wrapCleanExit)"
+
+    # Run B: Simulated crash (stale ARMED sentinel) -> must skip apply & mark guard TRIPPED!
+    Remove-Item -Path $dummyMarker -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $genGuard -Data @{ status = 'ARMED'; appliedUtc = [DateTime]::UtcNow.AddMinutes(-1).ToString('O') }
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper | Out-Null
+    $wrapTripExit = $LASTEXITCODE
+    $trippedGuard = Get-Content -Path $genGuard -Raw | ConvertFrom-Json
+    $tripLog = Get-Content -Path $genLog -Raw
+    Assert-True ($wrapTripExit -eq 0 -and (-not (Test-Path $dummyMarker)) -and $trippedGuard.status -eq 'TRIPPED' -and $tripLog -match 'ANTI-BOOTLOOP GUARD TRIGGERED') "Invoke-BootProfileSafe.ps1 ARMED -> TRIPPED anti-bootloop guard skipped apply safely (exit=$wrapTripExit)"
+}
+finally {
+    Remove-Item $simBootGuardDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests!
+$repoEventsExistedAfter = Test-Path $repoEventsPath
+$repoEventsLenAfter = if ($repoEventsExistedAfter) { (Get-Item $repoEventsPath).Length } else { -1 }
+$repoStateExistedAfter = Test-Path $repoStatePath
+$repoStateWriteAfter = if ($repoStateExistedAfter) { (Get-Item $repoStatePath).LastWriteTimeUtc } else { [DateTime]::MinValue }
+Assert-True ($repoEventsExistedBefore -eq $repoEventsExistedAfter -and $repoEventsLenBefore -eq $repoEventsLenAfter) "Test suite left repo logs\events.jsonl completely untouched (RuntimeRootOverride isolation)"
+Assert-True ($repoStateExistedBefore -eq $repoStateExistedAfter -and $repoStateWriteBefore -eq $repoStateWriteAfter) "Test suite left repo state\state.json completely untouched (RuntimeRootOverride isolation)"
+
 if (-not $SkipLiveBench) {
-    Write-Host "`n=== 5. Live Real-Hardware y-cruncher Single-Core Benchmark Check ===" -ForegroundColor Cyan
+    Write-Host "`n=== 11. Live Real-Hardware y-cruncher Single-Core Benchmark Check ===" -ForegroundColor Cyan
     $liveYc = Invoke-YCruncherBench -Config $cfg -Digits 25m -SingleCore -Core 0
     Assert-True ($liveYc.Ok -and $liveYc.ComputeTimeSec -gt 0.5) "Live y-cruncher 25m 1T benchmark succeeded ($($liveYc.ComputeTimeSec)s)"
 }

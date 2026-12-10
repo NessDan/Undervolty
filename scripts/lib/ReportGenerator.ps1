@@ -20,6 +20,170 @@ function Format-PctDelta {
     return ('{0}{1:F2}%' -f $sign, $pct)
 }
 
+function Format-DurationMinutes {
+    param($Minutes)
+    if ($null -eq $Minutes) { return 'Estimating...' }
+    $m = [double]$Minutes
+    if ($m -le 0) { return '< 1m' }
+    if ($m -lt 60) { return ('~{0}m' -f [Math]::Ceiling($m)) }
+    $hrs = [Math]::Floor($m / 60.0)
+    $rem = [Math]::Round($m - ($hrs * 60.0))
+    if ($hrs -ge 24) {
+        $days = [Math]::Floor($hrs / 24.0)
+        $remHrs = $hrs - ($days * 24)
+        return ('~{0}d {1}h' -f [int]$days, [int]$remHrs)
+    }
+    return ('~{0}h {1}m' -f [int]$hrs, [int]$rem)
+}
+
+function Get-VendorBiosGuide {
+    param(
+        [string]$MbVendor = '',
+        [string]$MbName = ''
+    )
+    $v = if ($null -ne $MbVendor) { $MbVendor.Trim() } else { '' }
+    $m = if ($null -ne $MbName) { $MbName.Trim() } else { '' }
+
+    $detected = ''
+    # Stage 1: Exact motherboard vendor string match
+    if ($v -imatch 'ASUS|ASUSTEK') { $detected = 'ASUS' }
+    elseif ($v -imatch 'MSI|MICRO-STAR') { $detected = 'MSI' }
+    elseif ($v -imatch 'GIGABYTE') { $detected = 'Gigabyte' }
+    elseif ($v -imatch 'ASROCK') { $detected = 'ASRock' }
+
+    # Stage 2: Board model fallback when vendor string is empty/generic
+    if ([string]::IsNullOrWhiteSpace($detected)) {
+        if ($m -imatch 'ASUS|\bROG\b|\bTUF\b|STRIX|CROSSHAIR|PROART|\bPRIME\b') { $detected = 'ASUS' }
+        elseif ($m -imatch '\bMSI\b|\bMPG\b|\bMAG\b|\bMEG\b|TOMAHAWK|CARBON|MORTAR|GODLIKE') { $detected = 'MSI' }
+        elseif ($m -imatch 'GIGABYTE|AORUS|\bAERO\b|\bEAGLE\b|DS3H') { $detected = 'Gigabyte' }
+        elseif ($m -imatch 'ASROCK|TAICHI|STEEL LEGEND|PHANTOM GAMING|PRO RS|RIPTIDE|LIVEMIXER|\bNOVA\b') { $detected = 'ASRock' }
+        else { $detected = 'Generic AM5' }
+    }
+
+    switch ($detected) {
+        'ASUS' {
+            return [PSCustomObject]@{
+                Vendor             = 'ASUS'
+                EntryKey           = 'Del or F2 -> F7 (Advanced Mode)'
+                PboPath            = 'Ai Tweaker -> Precision Boost Overdrive'
+                CurveOptimizerPath = 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer'
+                MenuNote           = 'Or use Advanced -> AMD Overclocking -> Precision Boost Overdrive; never set conflicting values in both menus!'
+                SaveKey            = 'F10'
+            }
+        }
+        'MSI' {
+            return [PSCustomObject]@{
+                Vendor             = 'MSI'
+                EntryKey           = 'Del -> F7 (Advanced Mode)'
+                PboPath            = 'OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive'
+                CurveOptimizerPath = 'OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer'
+                MenuNote           = 'Accept the AMD Overclocking disclaimer if prompted; avoid duplicating PBO/CO under Settings -> AMD Overclocking.'
+                SaveKey            = 'F10'
+            }
+        }
+        'Gigabyte' {
+            return [PSCustomObject]@{
+                Vendor             = 'Gigabyte'
+                EntryKey           = 'Del -> F2 (Advanced Mode)'
+                PboPath            = 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive'
+                CurveOptimizerPath = 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer'
+                MenuNote           = 'Also accessible under Settings -> AMD Overclocking -> Precision Boost Overdrive; configure in only one menu.'
+                SaveKey            = 'F10'
+            }
+        }
+        'ASRock' {
+            return [PSCustomObject]@{
+                Vendor             = 'ASRock'
+                EntryKey           = 'F2 or Del -> F6 (Advanced Mode)'
+                PboPath            = 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive'
+                CurveOptimizerPath = 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer'
+                MenuNote           = 'Also accessible under Advanced -> AMD Overclocking -> Precision Boost Overdrive; avoid configuring both menus.'
+                SaveKey            = 'F10'
+            }
+        }
+        default {
+            return [PSCustomObject]@{
+                Vendor             = 'Generic AM5'
+                EntryKey           = 'Del or F2 -> Advanced Mode'
+                PboPath            = 'Advanced -> AMD Overclocking -> Precision Boost Overdrive'
+                CurveOptimizerPath = 'Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer'
+                MenuNote           = 'Exact top-level tab names vary by OEM/board; AMD Overclocking -> Precision Boost Overdrive is the universal AGESA path.'
+                SaveKey            = 'F10'
+            }
+        }
+    }
+}
+
+function Get-RunProgressSummary {
+    param([Parameter(Mandatory)]$State)
+
+    $status = [string](Get-Prop $State 'status' 'RUNNING')
+    $curPhase = [string](Get-Prop $State 'currentPhase' 'Phase0_Baseline')
+    $prog = Get-Prop $State 'progress' $null
+
+    $phaseMap = @{
+        'Phase0_Baseline'                = 0
+        'Phase1_PboEnvelope'             = 1
+        'Phase2_BinarySearch'            = 2
+        'Phase3_ClockStretchMap'         = 3
+        'Phase4_DeepIsolated'            = 4
+        'Phase5_CombinedValidation'      = 5
+        'Phase6_LongSoak'                = 6
+        'Phase7_FinalBenchmarkAndReport' = 7
+    }
+    $fallbackIdx = if ($phaseMap.ContainsKey($curPhase)) { [int]$phaseMap[$curPhase] } else { 0 }
+    $totalPhases = [Math]::Max(1, [int](Get-Prop $prog 'totalPhases' 8))
+    $phaseIndex = [int](Get-Prop $prog 'phaseIndex' $fallbackIdx)
+    $stageLabel = [string](Get-Prop $prog 'activeStageLabel' $curPhase)
+    $estMinRaw = Get-Prop $prog 'estimatedRemainingMin' $null
+
+    $pct = if ($status -eq 'COMPLETED') {
+        100.0
+    }
+    elseif ($null -ne (Get-Prop $prog 'percentComplete' $null)) {
+        [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, [double](Get-Prop $prog 'percentComplete' 0))), 1)
+    }
+    else {
+        [Math]::Round(([Math]::Max(0, [Math]::Min($totalPhases, $phaseIndex)) / [double]$totalPhases) * 100.0, 1)
+    }
+
+    $etaText = if ($status -eq 'COMPLETED') {
+        'Completed'
+    }
+    elseif ($status -like 'ABORTED*') {
+        'Halted'
+    }
+    else {
+        Format-DurationMinutes -Minutes $estMinRaw
+    }
+
+    return [PSCustomObject]@{
+        PhaseIndex            = $phaseIndex
+        TotalPhases           = $totalPhases
+        PercentComplete       = $pct
+        EstimatedRemainingMin = if ($status -eq 'COMPLETED') { 0 } else { $estMinRaw }
+        EtaText               = $etaText
+        ActiveStageLabel      = $stageLabel
+    }
+}
+
+function ConvertTo-HtmlSafe {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function ConvertTo-SafeEmbeddedJson {
+    param(
+        $InputObject,
+        [int]$Depth = 12
+    )
+    $raw = ($InputObject | ConvertTo-Json -Depth $Depth -Compress)
+    if ($null -eq $raw) { return 'null' }
+    # Prevent </script> tag breakout or HTML parser interference inside inline <script> blocks
+    return $raw.Replace('<', '\u003c').Replace('>', '\u003e').Replace('&', '\u0026')
+}
+
 function Export-FinalArtifacts {
     param(
         [Parameter(Mandatory)]$Config,
@@ -33,40 +197,108 @@ function Export-FinalArtifacts {
     $applyPath = Join-Path $reportsDir 'Apply-FinalOverclock.ps1'
     $ccPath = Join-Path $reportsDir 'CoreCycler-Export.ini'
 
-    $coreCount = [int]$State.hardware.physicalCores
-    $buf = [int]$Config.Safety.safetyBufferCo
-    $pbo = $State.pboEnvelope
-    $base = $State.baseline
-    $fin = $State.finalBench
+    $hw = Get-Prop $State 'hardware' $null
+    $coreCount = [int](Get-Prop $hw 'physicalCores' 0)
+    $logicalThreads = [int](Get-Prop $hw 'logicalThreads' ($coreCount * 2))
+    $cpuName = [string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')
+    $codeName = [string](Get-Prop $hw 'codeName' 'AM5')
+    $cpuid = [string](Get-Prop $hw 'cpuid' 'N/A')
+    $smuVersion = [string](Get-Prop $hw 'smuVersion' 'N/A')
+    $mbVendor = [string](Get-Prop $hw 'mbVendor' '')
+    $mbName = [string](Get-Prop $hw 'mbName' 'AM5 Motherboard')
+    $biosVersion = [string](Get-Prop $hw 'biosVersion' 'N/A')
+    $agesaVersion = [string](Get-Prop $hw 'agesaVersion' 'N/A')
+    $isX3d = [bool](Get-Prop $hw 'isX3d' ($cpuName -match 'X3D'))
+    $archGen = [string](Get-Prop $hw 'archGeneration' '')
+
+    $coMax = [int](Get-Prop $hw 'coMax' (Get-Prop $Config.Safety 'coMax' 5))
+    $bufRaw = Get-Prop $State 'safetyBufferCo' $null
+    if ($null -eq $bufRaw) { $bufRaw = Get-Prop $Config.Profile 'safetyBufferCo' $null }
+    if ($null -eq $bufRaw) { $bufRaw = Get-Prop $Config.Safety 'safetyBufferCo' 1 }
+    $buf = [int]$bufRaw
+
+    $cfgMaxTemp = [double](Get-Prop $Config.Safety 'maxTempC' 92.0)
+    $recMaxTemp = [double](Get-Prop $hw 'recommendedMaxTempC' 0)
+    $effMaxTemp = [double](Get-Prop $hw 'effectiveMaxTempC' 0)
+    if ($effMaxTemp -le 0) {
+        $effMaxTemp = if ($recMaxTemp -gt 0) { [Math]::Min($cfgMaxTemp, $recMaxTemp) } else { $cfgMaxTemp }
+    }
+
+    $pbo = Get-Prop $State 'pboEnvelope' $null
+    $base = Get-Prop $State 'baseline' $null
+    $fin = Get-Prop $State 'finalBench' $null
+    $soakObj = Get-Prop $State 'soak' $null
+    $soakHrs = [Math]::Round(([double](Get-Prop $soakObj 'cleanSecondsElapsed' 0.0)) / 3600.0, 2)
+    $coresMap = Get-Prop $State 'cores' $null
+    $progressInfo = Get-RunProgressSummary -State $State
+    $biosGuide = Get-VendorBiosGuide -MbVendor $mbVendor -MbName $mbName
+
+    # Determine CCD count (from state.hardware.ccds or distinct CCDs across active cores)
+    $ccds = [int](Get-Prop $hw 'ccds' 0)
+    if ($ccds -le 0) {
+        $distinctCcds = [System.Collections.Generic.HashSet[int]]::new()
+        for ($i = 0; $i -lt $coreCount; $i++) {
+            $csCheck = Get-Prop $coresMap "$i" $null
+            [void]$distinctCcds.Add([int](Get-Prop $csCheck 'ccd' 0))
+        }
+        $ccds = [Math]::Max(1, $distinctCcds.Count)
+    }
 
     # Build per-core summary rows
     $coreRows = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $coreCount; $i++) {
-        $cs = $State.cores."$i"
-        $finalCo = if ($null -ne $cs.finalRecommendedCo) { [int]$cs.finalRecommendedCo }
-                   elseif ($null -ne $cs.combinedLimit) { [Math]::Min([int]$Config.Safety.coMax, [int]$cs.combinedLimit + $buf) }
-                   elseif ($null -ne $cs.deepIsolatedLimit) { [Math]::Min([int]$Config.Safety.coMax, [int]$cs.deepIsolatedLimit + $buf) }
-                   elseif ($null -ne $cs.roughLimit) { [int]$cs.roughLimit }
+        $cs = Get-Prop $coresMap "$i" $null
+        $roughLimit = Get-Prop $cs 'roughLimit' $null
+        $perfKnee = Get-Prop $cs 'perfKnee' $null
+        $deepLimit = Get-Prop $cs 'deepIsolatedLimit' $null
+        $combLimit = Get-Prop $cs 'combinedLimit' $null
+        $finalRec = Get-Prop $cs 'finalRecommendedCo' $null
+
+        $finalCo = if ($null -ne $finalRec) { [int]$finalRec }
+                   elseif ($null -ne $combLimit) { [Math]::Min($coMax, [int]$combLimit + $buf) }
+                   elseif ($null -ne $deepLimit) { [Math]::Min($coMax, [int]$deepLimit + $buf) }
+                   elseif ($null -ne $roughLimit) { [int]$roughLimit }
                    else { 0 }
 
-        $baseOps = if ($base -and $base.perCoreBench -and $base.perCoreBench."$i") { [double]$base.perCoreBench."$i".scoreOpsPerSec } else { 0.0 }
-        $finOps = if ($fin -and $fin.perCoreBench -and $fin.perCoreBench."$i") { [double]$fin.perCoreBench."$i".scoreOpsPerSec } else { 0.0 }
-        $finEff = if ($fin -and $fin.perCoreBench -and $fin.perCoreBench."$i") { [double]$fin.perCoreBench."$i".effectiveMhz } else { 0.0 }
-        $finStretch = if ($fin -and $fin.perCoreBench -and $fin.perCoreBench."$i") { [double]$fin.perCoreBench."$i".stretchRatio } else { 1.0 }
+        $ccdNum = [int](Get-Prop $cs 'ccd' 0)
+        $ccdLabel = if ($ccds -gt 1 -and $isX3d -and $ccdNum -eq 0) {
+            'CCD 0 (V-Cache)'
+        }
+        elseif ($ccds -gt 1 -and $isX3d) {
+            "CCD $ccdNum (Freq)"
+        }
+        elseif ($isX3d -and $ccdNum -eq 0) {
+            'CCD 0 (V-Cache)'
+        }
+        else {
+            "CCD $ccdNum"
+        }
+
+        $basePerCore = Get-Prop $base 'perCoreBench' $null
+        $finPerCore = Get-Prop $fin 'perCoreBench' $null
+        $baseCoreEntry = Get-Prop $basePerCore "$i" $null
+        $finCoreEntry = Get-Prop $finPerCore "$i" $null
+
+        $baseOps = [double](Get-Prop $baseCoreEntry 'scoreOpsPerSec' 0.0)
+        $finOps = [double](Get-Prop $finCoreEntry 'scoreOpsPerSec' 0.0)
+        $finEff = [double](Get-Prop $finCoreEntry 'effectiveMhz' 0.0)
+        $finStretch = [double](Get-Prop $finCoreEntry 'stretchRatio' 1.0)
 
         $coreRows.Add([PSCustomObject]@{
             LogicalCore       = $i
-            PhysicalSlot      = $cs.physicalSlot
-            CppcRank          = $cs.cppcPerfRank
-            RoughLimit        = $cs.roughLimit
-            PerfKnee          = $cs.perfKnee
-            DeepIsolatedLimit = $cs.deepIsolatedLimit
-            CombinedLimit     = $cs.combinedLimit
+            Ccd               = $ccdNum
+            CcdLabel          = $ccdLabel
+            PhysicalSlot      = [int](Get-Prop $cs 'physicalSlot' $i)
+            CppcRank          = [int](Get-Prop $cs 'cppcPerfRank' 0)
+            RoughLimit        = $roughLimit
+            PerfKnee          = $perfKnee
+            DeepIsolatedLimit = $deepLimit
+            CombinedLimit     = $combLimit
             FinalCo           = $finalCo
             BiosSign          = if ($finalCo -le 0) { 'Negative' } else { 'Positive' }
             BiosMagnitude     = [Math]::Abs($finalCo)
-            HardCrashes       = $cs.hardCrashes
-            SoftErrors        = $cs.softErrors
+            HardCrashes       = [int](Get-Prop $cs 'hardCrashes' 0)
+            SoftErrors        = [int](Get-Prop $cs 'softErrors' 0)
             BaseOps           = $baseOps
             FinalOps          = $finOps
             OpsDelta          = Format-PctDelta -Base $baseOps -Final $finOps
@@ -75,59 +307,11 @@ function Export-FinalArtifacts {
         })
     }
 
-    # --- 1. Markdown Final Report ---
-    $md = [System.Text.StringBuilder]::new()
-    [void]$md.AppendLine("# AMD Ryzen Per-Core Overclock & Undervolt Report")
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("- **Generated (UTC):** $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))Z")
-    [void]$md.AppendLine("- **Run Status:** ``$($State.status)`` (Current/Last Phase: ``$($State.currentPhase)``)")
-    [void]$md.AppendLine("- **Profile:** ``$($State.profileName)`` | **Safety Buffer:** ``+$buf`` CO | **Thermal Cap:** ``$($Config.Safety.maxTempC)°C``")
-    [void]$md.AppendLine("- **CPU:** $($State.hardware.cpuName) (``$($State.hardware.codeName)``, CPUID ``$($State.hardware.cpuid)``, SMU ``$($State.hardware.smuVersion)``)")
-    [void]$md.AppendLine("- **Motherboard / BIOS:** $($State.hardware.mbName) (BIOS ``$($State.hardware.biosVersion)``, AGESA ``$($State.hardware.agesaVersion)``)")
-    $hardCrashTotal = @($State.crashHistory | Where-Object { $_.type -eq 'HARD_CRASH' }).Count
-    $allEventTotal = @($State.crashHistory).Count
-    [void]$md.AppendLine("- **Hard Crashes Recovered:** $hardCrashTotal | **Total Stability Events Caught:** $allEventTotal | **Clean Soak Time:** $([Math]::Round(($State.soak.cleanSecondsElapsed ?? 0) / 3600.0, 2)) hours")
-    $abortReason = [string](Get-Prop $State 'abortReason' '')
-    if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
-        [void]$md.AppendLine("")
-        [void]$md.AppendLine("> [!CAUTION]")
-        [void]$md.AppendLine("> **RUN ABORTED — Baseline / RAM / EXPO Instability:** $abortReason")
-        [void]$md.AppendLine(">")
-        [void]$md.AppendLine("> Errors at stock ``CO = 0`` or maximum positive offset ``CO = +$($State.hardware.coMax)`` cannot be fixed by Curve Optimizer. Stabilize DDR5 RAM in BIOS (e.g. drop ``DDR5-6000`` -> ``DDR5-5600``, or switch ``EXPO I`` -> ``EXPO II`` and verify ``VDDCR_SOC``) or reduce Boost Clock Override, then restart with **Option 0 (Start FRESH Full 7-Day Run)**.")
-    }
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("## 1. Recommended Per-Core Curve Optimizer Profile")
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("| Logical Core | Physical Slot | CPPC Rank | Rough Limit | Stretch Knee | Deep Isolated | Combined Raw | **Final CO (+$buf)** | BIOS Entry | 1T Gain | Crashes / Errors |")
-    [void]$md.AppendLine("|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
-    foreach ($r in $coreRows) {
-        [void]$md.AppendLine("| Core $($r.LogicalCore) | Slot $($r.PhysicalSlot) | $($r.CppcRank) | $(Format-SignedCo $r.RoughLimit) | $(Format-SignedCo $r.PerfKnee) | $(Format-SignedCo $r.DeepIsolatedLimit) | $(Format-SignedCo $r.CombinedLimit) | **$(Format-SignedCo $r.FinalCo)** | $($r.BiosSign) **$($r.BiosMagnitude)** | $($r.OpsDelta) | $($r.HardCrashes) / $($r.SoftErrors) |")
-    }
-
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("## 2. Optimal PBO Power, Current & Boost Envelope")
-    [void]$md.AppendLine("")
-    if ($pbo) {
-        [void]$md.AppendLine("- **Selected Candidate:** ``$($pbo.selectedName)``")
-        [void]$md.AppendLine("- **PPT Limit:** $(if ($null -ne $pbo.ppt) { "$($pbo.ppt) W" } else { 'BIOS Motherboard / Auto' })")
-        [void]$md.AppendLine("- **TDC Limit:** $(if ($null -ne $pbo.tdc) { "$($pbo.tdc) A" } else { 'BIOS Motherboard / Auto' })")
-        [void]$md.AppendLine("- **EDC Limit:** $(if ($null -ne $pbo.edc) { "$($pbo.edc) A" } else { 'BIOS Motherboard / Auto' })")
-        [void]$md.AppendLine("- **FMax Ceiling:** $(if ($null -ne $pbo.fmaxMhz) { "$($pbo.fmaxMhz) MHz" } else { 'BIOS Default' })")
-        [void]$md.AppendLine("- **PBO Scalar:** $($pbo.scalar)x")
-    }
-
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("## 3. Baseline (CO=0) vs Final Overclock Performance")
-    [void]$md.AppendLine("")
-    [void]$md.AppendLine("| Benchmark | Baseline (CO=0) | Final Optimized | Delta | Baseline Peak Temp | Final Peak Temp |")
-    [void]$md.AppendLine("|---|---:|---:|---:|---:|---:|")
-
     $getNum = {
         param($obj, [string]$k1, [string]$k2)
-        if ($null -eq $obj) { return 0.0 }
-        $v1 = $obj[$k1]
+        $v1 = Get-Prop $obj $k1 $null
         if ($null -eq $v1) { return 0.0 }
-        $v2 = $v1[$k2]
+        $v2 = Get-Prop $v1 $k2 $null
         if ($null -eq $v2) { return 0.0 }
         return [double]$v2
     }
@@ -142,6 +326,13 @@ function Export-FinalArtifacts {
     $cbScBaseT = & $getNum $base 'cinebenchSingle' 'peakTempC'
     $cbScFinT  = & $getNum $fin  'cinebenchSingle' 'peakTempC'
 
+    $acBase    = & $getNum $base 'allCoreBench'    'totalScoreOpsPerSec'
+    if ($acBase -le 0) { $acBase = & $getNum $base 'allCoreBench' 'scoreOpsPerSec' }
+    $acFin     = & $getNum $fin  'allCoreBench'    'totalScoreOpsPerSec'
+    if ($acFin -le 0) { $acFin = & $getNum $fin 'allCoreBench' 'scoreOpsPerSec' }
+    $acBaseT   = & $getNum $base 'allCoreBench'    'peakTempC'
+    $acFinT    = & $getNum $fin  'allCoreBench'    'peakTempC'
+
     $ycMcBase  = & $getNum $base 'ycruncherMulti'  'computeTimeSec'
     $ycMcFin   = & $getNum $fin  'ycruncherMulti'  'computeTimeSec'
     $ycMcBaseT = & $getNum $base 'ycruncherMulti'  'peakTempC'
@@ -152,64 +343,167 @@ function Export-FinalArtifacts {
     $ycScBaseT = & $getNum $base 'ycruncherSingle' 'peakTempC'
     $ycScFinT  = & $getNum $fin  'ycruncherSingle' 'peakTempC'
 
-    [void]$md.AppendLine("| Cinebench 2024 Multi-Core (pts) | $cbMcBase | $cbMcFin | **$(Format-PctDelta -Base $cbMcBase -Final $cbMcFin)** | ${cbMcBaseT}°C | ${cbMcFinT}°C |")
-    [void]$md.AppendLine("| Cinebench 2024 Single-Core (pts) | $cbScBase | $cbScFin | **$(Format-PctDelta -Base $cbScBase -Final $cbScFin)** | ${cbScBaseT}°C | ${cbScFinT}°C |")
-    [void]$md.AppendLine("| y-cruncher 250m Multi-Core (sec, lower=better) | ${ycMcBase}s | ${ycMcFin}s | **$(Format-PctDelta -Base $ycMcBase -Final $ycMcFin -LowerIsBetter)** | ${ycMcBaseT}°C | ${ycMcFinT}°C |")
-    [void]$md.AppendLine("| y-cruncher 50m Single-Core (sec, lower=better) | ${ycScBase}s | ${ycScFin}s | **$(Format-PctDelta -Base $ycScBase -Final $ycScFin -LowerIsBetter)** | ${ycScBaseT}°C | ${ycScFinT}°C |")
+    $fmtTemp = {
+        param([double]$t)
+        if ($t -gt 0) { return ('{0:F1}°C' -f $t) }
+        return '—'
+    }
+
+    # --- 1. Markdown Final Report ---
+    $md = [System.Text.StringBuilder]::new()
+    [void]$md.AppendLine("# AMD Ryzen AM5 Per-Core Overclock & Undervolt Report")
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("- **Generated (UTC):** $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))Z")
+    [void]$md.AppendLine("- **Run Status:** ``$(Get-Prop $State 'status' 'RUNNING')`` (Phase: ``$(Get-Prop $State 'currentPhase' '')`` | Progress: **$($progressInfo.PercentComplete)%** | ETA: **$($progressInfo.EtaText)**)")
+    $thermalLabel = if ($isX3d) { "``${effMaxTemp}°C`` **(X3D V-Cache Auto Thermal Cap)**" } else { "``${effMaxTemp}°C``" }
+    [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)`` | **Safety Buffer:** ``+$buf`` CO | **Thermal Cap:** $thermalLabel")
+    $archStr = if ($archGen) { "$archGen / $codeName" } else { $codeName }
+    [void]$md.AppendLine("- **CPU:** $cpuName (``$archStr``, ${coreCount}C/${logicalThreads}T, ${ccds} CCD$(if ($ccds -gt 1) { 's' }), CPUID ``$cpuid``, SMU ``$smuVersion``)")
+    $vendorTag = if (-not [string]::IsNullOrWhiteSpace($mbVendor)) { "$mbVendor — " } else { '' }
+    [void]$md.AppendLine("- **Motherboard / BIOS:** ${vendorTag}$mbName (BIOS ``$biosVersion``, AGESA ``$agesaVersion`` | Guide: **$($biosGuide.Vendor)**)")
+    $crashHistory = @(Get-Prop $State 'crashHistory' @())
+    $hardCrashTotal = @($crashHistory | Where-Object { (Get-Prop $_ 'type' '') -eq 'HARD_CRASH' }).Count
+    $allEventTotal = $crashHistory.Count
+    [void]$md.AppendLine("- **Hard Crashes Recovered:** $hardCrashTotal | **Total Stability Events Caught:** $allEventTotal | **Clean Soak Time:** $soakHrs hours")
+
+    $abortReason = [string](Get-Prop $State 'abortReason' '')
+    if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("> [!CAUTION]")
+        [void]$md.AppendLine("> **RUN ABORTED — Baseline / RAM / EXPO Instability:** $abortReason")
+        [void]$md.AppendLine(">")
+        [void]$md.AppendLine("> Errors at stock ``CO = 0`` or maximum positive offset ``CO = +$coMax`` cannot be fixed by Curve Optimizer. Stabilize DDR5 RAM in BIOS (e.g. drop ``DDR5-6000`` -> ``DDR5-5600``, or switch ``EXPO I`` -> ``EXPO II`` and verify ``VDDCR_SOC``) or reduce Boost Clock Override, then restart with **Menu Option 7 (Start Fresh)** or ``-Fresh``.")
+    }
 
     [void]$md.AppendLine("")
-    [void]$md.AppendLine("## 4. Permanent BIOS Entry Instructions (ASUS ROG STRIX X870E-E GAMING WIFI)")
+    [void]$md.AppendLine("## 1. Recommended Per-Core Curve Optimizer Profile")
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("| Logical Core | CCD | Physical Slot | CPPC Rank | Rough Limit | Stretch Knee | Deep Isolated | Combined Raw | **Final CO (+$buf)** | BIOS Entry | 1T Gain | Crashes / Errors |")
+    [void]$md.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
+    foreach ($r in $coreRows) {
+        [void]$md.AppendLine("| Core $($r.LogicalCore) | $($r.CcdLabel) | Slot $($r.PhysicalSlot) | $($r.CppcRank) | $(Format-SignedCo $r.RoughLimit) | $(Format-SignedCo $r.PerfKnee) | $(Format-SignedCo $r.DeepIsolatedLimit) | $(Format-SignedCo $r.CombinedLimit) | **$(Format-SignedCo $r.FinalCo)** | $($r.BiosSign) **$($r.BiosMagnitude)** | $($r.OpsDelta) | $($r.HardCrashes) / $($r.SoftErrors) |")
+    }
+
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("## 2. Optimal PBO Power, Current & Boost Envelope")
+    [void]$md.AppendLine("")
+    if ($null -ne $pbo) {
+        $pboPpt = Get-Prop $pbo 'ppt' $null
+        $pboTdc = Get-Prop $pbo 'tdc' $null
+        $pboEdc = Get-Prop $pbo 'edc' $null
+        $pboFmax = Get-Prop $pbo 'fmaxMhz' $null
+        $pboScalar = Get-Prop $pbo 'scalar' 1
+        [void]$md.AppendLine("- **Selected Candidate:** ``$(Get-Prop $pbo 'selectedName' 'BIOS_Current')``")
+        [void]$md.AppendLine("- **PPT Limit:** $(if ($null -ne $pboPpt) { "$pboPpt W" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **TDC Limit:** $(if ($null -ne $pboTdc) { "$pboTdc A" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **EDC Limit:** $(if ($null -ne $pboEdc) { "$pboEdc A" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **FMax Ceiling:** $(if ($null -ne $pboFmax) { "$pboFmax MHz" } else { 'BIOS Default' })")
+        [void]$md.AppendLine("- **PBO Scalar:** ${pboScalar}x")
+    }
+    else {
+        [void]$md.AppendLine("- *PBO Envelope sweep not yet completed.*")
+    }
+
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("## 3. Baseline (CO=0) vs Final Overclock Performance")
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("| Benchmark | Baseline (CO=0) | Final Optimized | Delta | Baseline Peak Temp | Final Peak Temp |")
+    [void]$md.AppendLine("|---|---:|---:|---:|---:|---:|")
+
+    if ($acBase -gt 0 -or $acFin -gt 0) {
+        $acBaseFmt = if ($acBase -gt 0) { ('{0:N0}' -f $acBase) } else { '—' }
+        $acFinFmt = if ($acFin -gt 0) { ('{0:N0}' -f $acFin) } else { '—' }
+        [void]$md.AppendLine("| Built-in All-Core MicroBench (ops/s) | $acBaseFmt | $acFinFmt | **$(Format-PctDelta -Base $acBase -Final $acFin)** | $(& $fmtTemp $acBaseT) | $(& $fmtTemp $acFinT) |")
+    }
+    if ($cbMcBase -gt 0 -or $cbMcFin -gt 0) {
+        [void]$md.AppendLine("| Cinebench 2024 Multi-Core (pts) | $cbMcBase | $cbMcFin | **$(Format-PctDelta -Base $cbMcBase -Final $cbMcFin)** | $(& $fmtTemp $cbMcBaseT) | $(& $fmtTemp $cbMcFinT) |")
+    }
+    if ($cbScBase -gt 0 -or $cbScFin -gt 0) {
+        [void]$md.AppendLine("| Cinebench 2024 Single-Core (pts) | $cbScBase | $cbScFin | **$(Format-PctDelta -Base $cbScBase -Final $cbScFin)** | $(& $fmtTemp $cbScBaseT) | $(& $fmtTemp $cbScFinT) |")
+    }
+    $ycMcBaseStr = if ($ycMcBase -gt 0) { "${ycMcBase}s" } else { '—' }
+    $ycMcFinStr = if ($ycMcFin -gt 0) { "${ycMcFin}s" } else { '—' }
+    $ycScBaseStr = if ($ycScBase -gt 0) { "${ycScBase}s" } else { '—' }
+    $ycScFinStr = if ($ycScFin -gt 0) { "${ycScFin}s" } else { '—' }
+    [void]$md.AppendLine("| y-cruncher 250m Multi-Core (sec, lower=better) | $ycMcBaseStr | $ycMcFinStr | **$(Format-PctDelta -Base $ycMcBase -Final $ycMcFin -LowerIsBetter)** | $(& $fmtTemp $ycMcBaseT) | $(& $fmtTemp $ycMcFinT) |")
+    [void]$md.AppendLine("| y-cruncher 50m Single-Core (sec, lower=better) | $ycScBaseStr | $ycScFinStr | **$(Format-PctDelta -Base $ycScBase -Final $ycScFin -LowerIsBetter)** | $(& $fmtTemp $ycScBaseT) | $(& $fmtTemp $ycScFinT) |")
+
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("## 4. Permanent BIOS Entry Instructions ($($biosGuide.Vendor) — $mbName)")
     [void]$md.AppendLine("")
     [void]$md.AppendLine("Once satisfied with the results, enter these values directly in UEFI BIOS so no background software is required:")
     [void]$md.AppendLine("")
-    [void]$md.AppendLine("1. Press **Del** or **F2** at boot -> **F7** (Advanced Mode) -> **Ai Tweaker** -> **Precision Boost Overdrive** (or **Advanced -> AMD Overclocking -> Precision Boost Overdrive**; avoid setting conflicting values in both menus!).")
-    [void]$md.AppendLine("2. Set **Precision Boost Overdrive** = ``Manual`` / ``Advanced``.")
-    if ($pbo -and $null -ne $pbo.ppt) {
-        [void]$md.AppendLine("3. Set **PBO Limits** = ``Manual`` -> PPT: ``$($pbo.ppt)``, TDC: ``$($pbo.tdc)``, EDC: ``$($pbo.edc)``.")
+    [void]$md.AppendLine("1. Press **$($biosGuide.EntryKey)** -> navigate to **$($biosGuide.PboPath)**.")
+    [void]$md.AppendLine("   - *$($biosGuide.MenuNote)*")
+    [void]$md.AppendLine("2. Set **Precision Boost Overdrive** = ``Advanced`` / ``Manual``.")
+    $pboPptVal = Get-Prop $pbo 'ppt' $null
+    if ($null -ne $pboPptVal) {
+        [void]$md.AppendLine("3. Set **PBO Limits** = ``Manual`` -> PPT: ``$pboPptVal``, TDC: ``$(Get-Prop $pbo 'tdc' '')``, EDC: ``$(Get-Prop $pbo 'edc' '')``.")
     } else {
         [void]$md.AppendLine("3. Set **PBO Limits** = ``Motherboard``.")
     }
-    $pboScalarVal = if ($pbo -and $null -ne $pbo.scalar) { $pbo.scalar } else { 1 }
-    $pboFmaxVal = if ($pbo -and $null -ne $pbo.fmaxMhz) { $pbo.fmaxMhz } else { $State.hardware.initialFmaxMhz }
+    $pboScalarVal = Get-Prop $pbo 'scalar' 1
+    $pboFmaxVal = Get-Prop $pbo 'fmaxMhz' (Get-Prop $hw 'initialFmaxMhz' 'Auto')
     [void]$md.AppendLine("4. Set **Precision Boost Overdrive Scalar Ctrl** = ``Auto`` (or ``Manual -> ${pboScalarVal}X``).")
     [void]$md.AppendLine("5. Set **CPU Boost Clock Override** = ``Enabled (Positive)`` -> keep the same boost override used during this run (target FMax ``${pboFmaxVal} MHz``).")
-    [void]$md.AppendLine("6. Set **Platform Thermal Throttle Ctrl** = ``Manual`` -> ``$([int]$Config.Safety.maxTempC)`` °C (or Auto 95°C).")
-    [void]$md.AppendLine("7. Open **Curve Optimizer** -> set **Curve Optimizer** = ``Per Core``:")
+    [void]$md.AppendLine("6. Set **Platform Thermal Throttle Ctrl** = ``Manual`` -> ``$([int]$effMaxTemp)`` °C$(if ($isX3d) { ' *(X3D V-Cache safe cap)*' } else { ' (or Auto)' }).")
+    [void]$md.AppendLine("7. Open **$($biosGuide.CurveOptimizerPath)** -> set **Curve Optimizer** = ``Per Core``:")
     foreach ($r in $coreRows) {
-        [void]$md.AppendLine("   - **Core $($r.LogicalCore)**: Sign = ``$($r.BiosSign)``, Magnitude = ``$($r.BiosMagnitude)``")
+        [void]$md.AppendLine("   - **Core $($r.LogicalCore)** ($($r.CcdLabel)): Sign = ``$($r.BiosSign)``, Magnitude = ``$($r.BiosMagnitude)``")
     }
-    [void]$md.AppendLine("8. Press **F10** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to remove AutoLogon and the startup task.")
+    [void]$md.AppendLine("8. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
+    [void]$md.AppendLine("")
+    [void]$md.AppendLine("> [!TIP]")
+    [void]$md.AppendLine("> **Locked A620 / OEM Motherboards without BIOS Curve Optimizer:** You can auto-apply ``reports\Apply-FinalOverclock.ps1`` silently on every Windows boot (with a 3-minute anti-bootloop safety guard) by running ``pwsh .\scripts\Install-BootOverclock.ps1 -Install`` (or Menu Option 8).")
 
     Set-Content -Path $mdPath -Value $md.ToString() -Encoding utf8NoBOM
 
     # --- 2. One-click Software Apply Script ---
     $mapStr = ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.FinalCo)" }) -join ','
-    $pboCmd = ''
-    if ($pbo -and ($null -ne $pbo.ppt -or $null -ne $pbo.fmaxMhz)) {
-        $pboArgs = [System.Collections.Generic.List[string]]::new()
-        if ($null -ne $pbo.ppt) { $pboArgs.Add("--ppt $($pbo.ppt)") }
-        if ($null -ne $pbo.tdc) { $pboArgs.Add("--tdc $($pbo.tdc)") }
-        if ($null -ne $pbo.edc) { $pboArgs.Add("--edc $($pbo.edc)") }
-        if ($null -ne $pbo.fmaxMhz) { $pboArgs.Add("--fmax $($pbo.fmaxMhz)") }
-        if ($pboArgs.Count -gt 0) {
-            $pboCmd = "& `"$($Config.Paths.SmuCtlExe)`" set-pbo $($pboArgs -join ' ')"
-        }
+    $pboArgs = [System.Collections.Generic.List[string]]::new()
+    if ($null -ne $pbo) {
+        $pPpt = Get-Prop $pbo 'ppt' $null
+        $pTdc = Get-Prop $pbo 'tdc' $null
+        $pEdc = Get-Prop $pbo 'edc' $null
+        $pFmax = Get-Prop $pbo 'fmaxMhz' $null
+        if ($null -ne $pPpt) { $pboArgs.Add("--ppt $pPpt") }
+        if ($null -ne $pTdc) { $pboArgs.Add("--tdc $pTdc") }
+        if ($null -ne $pEdc) { $pboArgs.Add("--edc $pEdc") }
+        if ($null -ne $pFmax) { $pboArgs.Add("--fmax $pFmax") }
     }
+    # Always enforce effective thermal cap (critical for X3D 87C/90C V-Cache protection!)
+    $pboArgs.Add("--tctl $([int]$effMaxTemp)")
+    $pboCmd = "& `$smuCtl set-pbo $($pboArgs -join ' ')"
+
+    $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace('"', '`"')
     $applyScript = @"
 #Requires -Version 7.0
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Applies the winning per-core Curve Optimizer & PBO profile discovered by undervolt-finder via SmuCtl.
-    NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md.
+    NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md,
+    or install silent boot auto-apply with anti-bootloop protection via scripts\Install-BootOverclock.ps1 -Install.
 #>
+Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
-`$smuCtl = "$($Config.Paths.SmuCtlExe)"
 
-Write-Host "Applying winning PBO & Per-Core Curve Optimizer profile..." -ForegroundColor Cyan
+`$relSmuCtl = Join-Path (Split-Path -Path `$PSScriptRoot -Parent) 'bin\SmuCtl\SmuCtl.exe'
+`$smuCtl = if (Test-Path -Path `$relSmuCtl) { `$relSmuCtl } else { "$escapedFallbackSmu" }
+if (-not (Test-Path -Path `$smuCtl)) {
+    throw "SmuCtl.exe not found at '`$relSmuCtl' or '$escapedFallbackSmu'."
+}
+
+Write-Host "Applying winning PBO (Thermal Cap $([int]$effMaxTemp)C) & Per-Core Curve Optimizer profile..." -ForegroundColor Cyan
+`$global:LASTEXITCODE = 0
 $pboCmd
+`$pboExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+if (`$null -ne `$pboExit -and [int]`$pboExit -ne 0) { Write-Warning "set-pbo returned exit code `$pboExit (continuing to apply CO map)." }
+
+`$global:LASTEXITCODE = 0
 & `$smuCtl set-co --map "$mapStr"
-if (`$LASTEXITCODE -ne 0) { throw "Failed to apply Curve Optimizer map: $mapStr" }
+`$coExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: $mapStr (exit `$coExit)" }
 Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
 "@
     Set-Content -Path $applyPath -Value $applyScript -Encoding utf8NoBOM
@@ -218,18 +512,49 @@ Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
     $ccValues = ($coreRows | ForEach-Object { "$($_.FinalCo)" }) -join ', '
     $ccSnippet = @"
 ; Exported by undervolt-finder on $([DateTime]::UtcNow.ToString('O'))
-; Final recommended per-core Curve Optimizer values (+$buf Enthusiast safety buffer):
-; Logical cores 0..$($coreCount - 1): $ccValues
+; Final recommended per-core Curve Optimizer values (+$buf safety buffer):
+; Logical cores 0..$([Math]::Max(0, $coreCount - 1)): $ccValues
 [AutomaticTestMode]
 startValues = $ccValues
 "@
     Set-Content -Path $ccPath -Value $ccSnippet -Encoding utf8NoBOM
 
     # --- 4. Self-Contained Interactive HTML Dashboard ---
-    $stateJsonEmbedded = ($State | ConvertTo-Json -Depth 12 -Compress)
-    $rowsJsonEmbedded = ($coreRows | ConvertTo-Json -Depth 6 -Compress)
-    $statusBadgeClass = if ($State.status -eq 'COMPLETED') { 'ok' } elseif ($State.status -like 'ABORTED*') { 'err' } else { 'run' }
+    $stateJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $State -Depth 12
+    $rowsJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $coreRows -Depth 6
+    $metaObj = [ordered]@{
+        isX3d             = $isX3d
+        archGeneration    = $archGen
+        ccds              = $ccds
+        effectiveMaxTempC = $effMaxTemp
+        safetyBufferCo    = $buf
+        progress          = [ordered]@{
+            phaseIndex            = $progressInfo.PhaseIndex
+            totalPhases           = $progressInfo.TotalPhases
+            percentComplete       = $progressInfo.PercentComplete
+            estimatedRemainingMin = $progressInfo.EstimatedRemainingMin
+            etaText               = $progressInfo.EtaText
+            activeStageLabel      = $progressInfo.ActiveStageLabel
+        }
+        biosGuide         = [ordered]@{
+            vendor             = $biosGuide.Vendor
+            entryKey           = $biosGuide.EntryKey
+            pboPath            = $biosGuide.PboPath
+            curveOptimizerPath = $biosGuide.CurveOptimizerPath
+            menuNote           = $biosGuide.MenuNote
+            saveKey            = $biosGuide.SaveKey
+        }
+    }
+    $metaJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $metaObj -Depth 6
+
+    $statusStr = [string](Get-Prop $State 'status' 'RUNNING')
+    $statusBadgeClass = if ($statusStr -eq 'COMPLETED') { 'ok' } elseif ($statusStr -like 'ABORTED*') { 'err' } else { 'run' }
     $updatedIso = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')
+    $thermalBadgeHtml = if ($isX3d) {
+        "<span class=`"badge x3d`">X3D Auto Cap: $([int]$effMaxTemp)&deg;C</span>"
+    } else {
+        "<span class=`"badge`">Thermal Cap: $([int]$effMaxTemp)&deg;C</span>"
+    }
 
     $htmlTemplate = @'
 <!DOCTYPE html>
@@ -246,18 +571,24 @@ startValues = $ccValues
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px; }
-  .wrap { max-width: 1260px; margin: 0 auto; }
+  .wrap { max-width: 1320px; margin: 0 auto; }
   h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
-  .sub { color: var(--muted); font-size: 14px; margin-bottom: 22px; }
-  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); margin-right: 8px; }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
   .badge.ok { color: var(--green); border-color: rgba(52,211,153,.4); }
   .badge.run { color: var(--accent); border-color: rgba(56,189,248,.4); }
   .badge.err { color: var(--red); border-color: rgba(248,113,113,.5); }
+  .badge.x3d { color: var(--amber); background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.45); }
+  .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 2px 7px; }
+  .progress-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; margin-bottom: 18px; }
+  .progress-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 8px; color: var(--muted); }
+  .progress-bar { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius: 999px; transition: width .3s ease; }
   .alert-err { background: rgba(248,113,113,.12); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 14px 18px; margin-bottom: 20px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 22px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
   .kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .kpi-val { font-size: 25px; font-weight: 700; margin-top: 4px; }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
   h2 { font-size: 17px; margin: 0 0 12px; color: #f8fafc; }
   .two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 22px; }
@@ -273,16 +604,29 @@ startValues = $ccValues
   select { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 13px; }
   svg { width: 100%; height: auto; display: block; }
   .mono { font-family: Consolas, 'Cascadia Mono', monospace; }
+  .bios-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #cbd5e1; }
+  .bios-box ol { margin: 8px 0 0; padding-left: 20px; }
+  .bios-box li { margin-bottom: 6px; }
+  code { background: #1e293b; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>AMD Ryzen Per-Core Overclock Dashboard</h1>
+  <h1>AMD Ryzen AM5 Per-Core Overclock Dashboard</h1>
   <div class="sub">
     <span class="badge __BADGE_CLASS__">__STATUS__</span>
     <span class="badge">Phase: __PHASE__</span>
     <span class="badge">Profile: __PROFILE__</span>
+    __THERMAL_BADGE__
     <span>__CPU_NAME__ &bull; __MB_NAME__ (BIOS __BIOS_VER__) &bull; Updated __UPDATED_UTC__Z</span>
+  </div>
+
+  <div class="progress-wrap">
+    <div class="progress-head">
+      <span><strong>Progress:</strong> <span id="progStage">__PHASE__</span></span>
+      <span id="progMeta">__PCT__% &bull; ETA: __ETA__</span>
+    </div>
+    <div class="progress-bar"><div class="progress-fill" style="width:__PCT__%"></div></div>
   </div>
 
   <div id="abortBanner"></div>
@@ -313,11 +657,11 @@ startValues = $ccValues
   </div>
 
   <div class="card" style="margin-bottom:22px;">
-    <h2>Per-Core Summary &amp; ASUS BIOS Entry Table</h2>
+    <h2>Per-Core Summary &amp; __VENDOR__ BIOS Entry Table</h2>
     <table id="coreTable">
       <thead>
         <tr>
-          <th>Core</th><th class="num">Slot</th><th class="num">CPPC</th>
+          <th>Core</th><th>CCD</th><th class="num">Slot</th><th class="num">CPPC</th>
           <th class="num">Rough</th><th class="num">Stretch Knee</th>
           <th class="num">Deep Isol.</th><th class="num">Combined</th>
           <th class="num">Final (+__BUF__)</th><th>BIOS Entry</th>
@@ -344,12 +688,19 @@ startValues = $ccValues
       </table>
     </div>
   </div>
+
+  <div class="card">
+    <h2>Permanent BIOS Guide (__VENDOR__ &mdash; __MB_NAME__)</h2>
+    <div class="bios-box" id="biosGuideBox"></div>
+  </div>
 </div>
 
 <script>
 const STATE = __STATE_JSON__;
 const ROWS = __ROWS_JSON__;
+const META = __META_JSON__;
 
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
 const pct = (b, f, lower) => {
   if (!b || !f) return '—';
@@ -357,31 +708,53 @@ const pct = (b, f, lower) => {
   return (d >= 0 ? '+' : '') + d.toFixed(2) + '%';
 };
 
+document.getElementById('progStage').textContent = META.progress?.activeStageLabel || STATE.currentPhase || '';
+
 // 0. Abort banner if baseline/RAM instability halted the run
 if (STATE.abortReason) {
-  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   document.getElementById('abortBanner').innerHTML =
-    `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Option 0 (Start FRESH Full 7-Day Run).</span></div>`;
+    `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Menu Option 7 (Start Fresh).</span></div>`;
 }
 
-// 1. KPIs
+// 1. KPIs (smartly displays All-Core MicroBench & y-cruncher when Cinebench is skipped!)
 const avgCo = ROWS.reduce((a, r) => a + r.FinalCo, 0) / Math.max(1, ROWS.length);
+const acBase = STATE.baseline?.allCoreBench?.totalScoreOpsPerSec || STATE.baseline?.allCoreBench?.scoreOpsPerSec || 0;
+const acFin = STATE.finalBench?.allCoreBench?.totalScoreOpsPerSec || STATE.finalBench?.allCoreBench?.scoreOpsPerSec || 0;
 const cbBase = STATE.baseline?.cinebenchMulti?.avgScore || 0;
 const cbFin = STATE.finalBench?.cinebenchMulti?.avgScore || 0;
 const cb1Base = STATE.baseline?.cinebenchSingle?.avgScore || 0;
 const cb1Fin = STATE.finalBench?.cinebenchSingle?.avgScore || 0;
+const ycBase = STATE.baseline?.ycruncherMulti?.computeTimeSec || 0;
+const ycFin = STATE.finalBench?.ycruncherMulti?.computeTimeSec || 0;
 const soakHrs = ((STATE.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
 const crashes = (STATE.crashHistory || []).length;
 
+const coRangeSub = ROWS.length > 0
+  ? ('Range: ' + Math.min(...ROWS.map(r=>r.FinalCo)) + ' to ' + Math.max(...ROWS.map(r=>r.FinalCo)) + ' (+' + META.safetyBufferCo + ' buf)')
+  : 'Pending per-core discovery';
 const kpiData = [
-  { label: 'Average Final CO', val: avgCo.toFixed(1), sub: 'Per-core range: ' + Math.min(...ROWS.map(r=>r.FinalCo)) + ' to ' + Math.max(...ROWS.map(r=>r.FinalCo)) },
-  { label: 'Cinebench 2024 Multi', val: cbFin ? cbFin.toFixed(0) + ' pts' : (cbBase ? cbBase.toFixed(0) + ' (base)' : 'Pending'), sub: 'Delta vs CO=0: ' + pct(cbBase, cbFin, false) },
-  { label: 'Cinebench 2024 Single', val: cb1Fin ? cb1Fin.toFixed(0) + ' pts' : (cb1Base ? cb1Base.toFixed(0) + ' (base)' : 'Pending'), sub: 'Delta vs CO=0: ' + pct(cb1Base, cb1Fin, false) },
-  { label: 'PBO Envelope', val: (STATE.pboEnvelope?.ppt ? STATE.pboEnvelope.ppt + 'W' : 'BIOS') + ' / ' + (STATE.pboEnvelope?.fmaxMhz || 'Auto') + 'MHz', sub: STATE.pboEnvelope?.selectedName || 'Pending sweep' },
-  { label: 'Clean Soak Hours', val: soakHrs + 'h', sub: crashes + ' crash/reboot events auto-recovered' }
+  { label: 'Average Final CO', val: ROWS.length > 0 ? avgCo.toFixed(1) : '—', sub: coRangeSub }
 ];
+
+if (cbBase > 0 || cbFin > 0) {
+  kpiData.push(
+    { label: 'Cinebench 2024 Multi', val: cbFin ? cbFin.toFixed(0) + ' pts' : cbBase.toFixed(0) + ' (base)', sub: 'Delta vs CO=0: ' + pct(cbBase, cbFin, false) },
+    { label: 'Cinebench 2024 Single', val: cb1Fin ? cb1Fin.toFixed(0) + ' pts' : (cb1Base ? cb1Base.toFixed(0) + ' (base)' : 'Pending'), sub: 'Delta vs CO=0: ' + pct(cb1Base, cb1Fin, false) }
+  );
+} else {
+  kpiData.push(
+    { label: 'All-Core MicroBench', val: acFin ? Math.round(acFin).toLocaleString() : (acBase ? Math.round(acBase).toLocaleString() + ' (base)' : 'Pending'), sub: 'ops/s Delta vs CO=0: ' + pct(acBase, acFin, false) },
+    { label: 'y-cruncher 250m Multi', val: ycFin ? ycFin.toFixed(2) + 's' : (ycBase ? ycBase.toFixed(2) + 's (base)' : 'Pending'), sub: 'Speedup vs CO=0: ' + pct(ycBase, ycFin, true) }
+  );
+}
+
+kpiData.push(
+  { label: 'PBO Envelope', val: (STATE.pboEnvelope?.ppt ? STATE.pboEnvelope.ppt + 'W' : 'BIOS') + ' / ' + (STATE.pboEnvelope?.fmaxMhz || 'Auto') + 'MHz', sub: STATE.pboEnvelope?.selectedName || 'Pending sweep' },
+  { label: 'Clean Soak & Safety', val: soakHrs + 'h', sub: crashes + ' crash/WHEA events • Cap ' + META.effectiveMaxTempC + '°C' }
+);
+
 document.getElementById('kpis').innerHTML = kpiData.map(k =>
-  `<div class="card"><div class="kpi-label">${k.label}</div><div class="kpi-val">${k.val}</div><div class="kpi-sub">${k.sub}</div></div>`
+  `<div class="card"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`
 ).join('');
 
 // 2. Per-core CO convergence SVG bar chart
@@ -390,7 +763,7 @@ document.getElementById('kpis').innerHTML = kpiData.map(k =>
   const maxNeg = 50;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const groupW = plotW / Math.max(1, ROWS.length);
-  const barW = Math.min(18, (groupW - 14) / 4);
+  const barW = Math.max(3, Math.min(18, (groupW - 10) / 4));
   const yOf = val => padT + (Math.max(0, Math.min(maxNeg, -val)) / maxNeg) * plotH;
 
   let svg = `<svg viewBox="0 0 ${W} ${H}">`;
@@ -406,16 +779,17 @@ document.getElementById('kpis').innerHTML = kpiData.map(k =>
     { key: 'FinalCo', color: '#34d399' }
   ];
   ROWS.forEach((r, idx) => {
-    const gx = padL + idx * groupW + (groupW - barW * 4 - 9) / 2;
+    const gx = padL + idx * groupW + (groupW - barW * 4 - 6) / 2;
     series.forEach((s, si) => {
       const val = r[s.key];
       if (val === null || val === undefined) return;
       const h = Math.max(2, yOf(val) - padT);
-      const x = gx + si * (barW + 3);
-      svg += `<rect x="${x}" y="${padT}" width="${barW}" height="${h}" rx="3" fill="${s.color}" opacity="0.92"><title>Core ${r.LogicalCore} ${s.key}: ${fmtCo(val)}</title></rect>`;
+      const x = gx + si * (barW + 2);
+      svg += `<rect x="${x}" y="${padT}" width="${barW}" height="${h}" rx="2" fill="${s.color}" opacity="0.92"><title>Core ${r.LogicalCore} (${r.CcdLabel}) ${s.key}: ${fmtCo(val)}</title></rect>`;
     });
     const cx = padL + idx * groupW + groupW / 2;
-    svg += `<text x="${cx}" y="${H-10}" text-anchor="middle" fill="#e6edf7" font-size="12" font-weight="600">Core ${r.LogicalCore}</text>`;
+    const lbl = ROWS.length > 10 ? 'C' + r.LogicalCore : 'Core ' + r.LogicalCore;
+    svg += `<text x="${cx}" y="${H-10}" text-anchor="middle" fill="#e6edf7" font-size="11" font-weight="600">${lbl}</text>`;
   });
   svg += `</svg>`;
   document.getElementById('coChart').innerHTML = svg;
@@ -426,7 +800,7 @@ const sel = document.getElementById('coreSelect');
 ROWS.forEach(r => {
   const opt = document.createElement('option');
   opt.value = r.LogicalCore;
-  opt.textContent = 'Core ' + r.LogicalCore + ' (Final ' + fmtCo(r.FinalCo) + ')';
+  opt.textContent = 'Core ' + r.LogicalCore + ' [' + r.CcdLabel + '] (Final ' + fmtCo(r.FinalCo) + ')';
   sel.appendChild(opt);
 });
 
@@ -434,7 +808,7 @@ function renderStretch(coreIdx) {
   const pts = (STATE.cores?.[String(coreIdx)]?.perfCurve || []).slice().sort((a,b) => b.co - a.co);
   const box = document.getElementById('stretchChart');
   if (!pts.length) {
-    box.innerHTML = '<div style="color:#8fa3bf;padding:40px 0;text-align:center;">Clock-stretching sweep data not yet recorded for Core ' + coreIdx + '.</div>';
+    box.innerHTML = '<div style="color:#8fa3bf;padding:40px 0;text-align:center;">Clock-stretching sweep data not yet recorded for Core ' + esc(coreIdx) + '.</div>';
     return;
   }
   const W = 500, H = 260, padL = 52, padR = 46, padT = 18, padB = 34;
@@ -467,12 +841,16 @@ function renderStretch(coreIdx) {
   box.innerHTML = svg;
 }
 sel.addEventListener('change', e => renderStretch(e.target.value));
-renderStretch(0);
+if (ROWS.length > 0) renderStretch(ROWS[0].LogicalCore);
 
 // 4. Core Table
-document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => `
-  <tr>
+document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => {
+  const ccdBadge = r.CcdLabel.includes('V-Cache')
+    ? `<span class="badge vcache">${esc(r.CcdLabel)}</span>`
+    : `<span class="mono" style="color:var(--muted)">${esc(r.CcdLabel)}</span>`;
+  return `<tr>
     <td><strong>Core ${r.LogicalCore}</strong></td>
+    <td>${ccdBadge}</td>
     <td class="num">${r.PhysicalSlot}</td>
     <td class="num">${r.CppcRank}</td>
     <td class="num mono">${fmtCo(r.RoughLimit)}</td>
@@ -480,45 +858,72 @@ document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => `
     <td class="num mono">${fmtCo(r.DeepIsolatedLimit)}</td>
     <td class="num mono">${fmtCo(r.CombinedLimit)}</td>
     <td class="num"><span class="co-pill mono">${fmtCo(r.FinalCo)}</span></td>
-    <td class="mono">${r.BiosSign} ${r.BiosMagnitude}</td>
-    <td class="num">${r.OpsDelta}</td>
+    <td class="mono">${esc(r.BiosSign)} ${r.BiosMagnitude}</td>
+    <td class="num">${esc(r.OpsDelta)}</td>
     <td class="num">${r.HardCrashes} / ${r.SoftErrors}</td>
-  </tr>
-`).join('');
+  </tr>`;
+}).join('');
 
-// 5. Benchmarks Table
-const bRows = [
-  ['Cinebench 2024 Multi-Core (pts)', STATE.baseline?.cinebenchMulti?.avgScore, STATE.finalBench?.cinebenchMulti?.avgScore, false],
-  ['Cinebench 2024 Single-Core (pts)', STATE.baseline?.cinebenchSingle?.avgScore, STATE.finalBench?.cinebenchSingle?.avgScore, false],
-  ['y-cruncher 250m Multi (s)', STATE.baseline?.ycruncherMulti?.computeTimeSec, STATE.finalBench?.ycruncherMulti?.computeTimeSec, true],
-  ['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec, STATE.finalBench?.ycruncherSingle?.computeTimeSec, true]
-];
-document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low]) =>
-  `<tr><td>${name}</td><td class="num mono">${b ? b.toFixed(2) : '—'}</td><td class="num mono">${f ? f.toFixed(2) : '—'}</td><td class="num" style="color:var(--green);font-weight:600">${pct(b, f, low)}</td></tr>`
-).join('');
+// 5. Benchmarks Table (cleanly hides Cinebench rows when skipped!)
+const bRows = [];
+if (acBase > 0 || acFin > 0) {
+  bRows.push(['Built-in All-Core MicroBench (ops/s)', acBase, acFin, false, true]);
+}
+if (cbBase > 0 || cbFin > 0) {
+  bRows.push(['Cinebench 2024 Multi-Core (pts)', cbBase, cbFin, false, false]);
+}
+if (cb1Base > 0 || cb1Fin > 0) {
+  bRows.push(['Cinebench 2024 Single-Core (pts)', cb1Base, cb1Fin, false, false]);
+}
+bRows.push(['y-cruncher 250m Multi (s)', ycBase, ycFin, true, false]);
+bRows.push(['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec || 0, STATE.finalBench?.ycruncherSingle?.computeTimeSec || 0, true, false]);
+
+document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low, isInt]) => {
+  const fmtVal = v => v ? (isInt ? Math.round(v).toLocaleString() : Number(v).toFixed(2)) : '—';
+  return `<tr><td>${esc(name)}</td><td class="num mono">${fmtVal(b)}</td><td class="num mono">${fmtVal(f)}</td><td class="num" style="color:var(--green);font-weight:600">${pct(b, f, low)}</td></tr>`;
+}).join('');
 
 // 6. Crash Table
 const cList = (STATE.crashHistory || []).slice(-12).reverse();
 document.querySelector('#crashTable tbody').innerHTML = cList.length
-  ? cList.map(c => `<tr><td class="mono">${(c.timestampUtc||'').replace('T',' ').slice(0,19)}</td><td>${c.phase||''}</td><td class="mono">Core ${c.core ?? 'All'} / ${fmtCo(c.offset)}</td><td>${c.reason||c.type||''}</td></tr>`).join('')
+  ? cList.map(c => `<tr><td class="mono">${esc((c.timestampUtc||'').replace('T',' ').slice(0,19))}</td><td>${esc(c.phase||'')}</td><td class="mono">Core ${esc(c.core ?? 'All')} / ${fmtCo(c.offset)}</td><td>${esc(c.reason||c.type||'')}</td></tr>`).join('')
   : '<tr><td colspan="4" style="color:var(--muted);text-align:center;padding:18px;">No crashes or WHEA errors recorded.</td></tr>';
+
+// 7. Vendor BIOS Guide Box
+const bg = META.biosGuide || {};
+const pbo = STATE.pboEnvelope || {};
+const pboLimitLine = pbo.ppt ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT: <code>${pbo.ppt}W</code>, TDC: <code>${pbo.tdc}A</code>, EDC: <code>${pbo.edc}A</code>)` : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
+document.getElementById('biosGuideBox').innerHTML = `
+  <div><strong>Detected Board Guide:</strong> <code>${esc(bg.vendor || 'Generic AM5')}</code> &mdash; ${esc(bg.menuNote || '')}</div>
+  <ol>
+    <li>Enter UEFI BIOS via <strong>${esc(bg.entryKey || 'Del / F2')}</strong> and open <code>${esc(bg.pboPath || 'Advanced -> AMD Overclocking -> Precision Boost Overdrive')}</code>.</li>
+    <li>Set <strong>Precision Boost Overdrive</strong> = <code>Advanced / Manual</code>. ${pboLimitLine}.</li>
+    <li>Set <strong>Platform Thermal Throttle Ctrl</strong> = <code>${Math.round(META.effectiveMaxTempC)}&deg;C</code>${META.isX3d ? ' <em>(X3D V-Cache protection)</em>' : ''}.</li>
+    <li>Open <code>${esc(bg.curveOptimizerPath || 'Curve Optimizer')}</code> &rarr; set <strong>Per Core</strong> and enter each core's Sign &amp; Magnitude from the table above.</li>
+    <li>Press <strong>${esc(bg.saveKey || 'F10')}</strong> to Save &amp; Reset. <em>Locked A620/OEM board? Run <code>scripts\\Install-BootOverclock.ps1 -Install</code> for safe boot-time auto-apply.</em></li>
+  </ol>`;
 </script>
 </body>
 </html>
 '@
 
     $html = $htmlTemplate
-    $html = $html.Replace('__CPU_NAME__', [string]$State.hardware.cpuName)
-    $html = $html.Replace('__MB_NAME__', [string]$State.hardware.mbName)
-    $html = $html.Replace('__BIOS_VER__', [string]$State.hardware.biosVersion)
+    $html = $html.Replace('__CPU_NAME__', (ConvertTo-HtmlSafe $cpuName))
+    $html = $html.Replace('__MB_NAME__', (ConvertTo-HtmlSafe $mbName))
+    $html = $html.Replace('__BIOS_VER__', (ConvertTo-HtmlSafe $biosVersion))
+    $html = $html.Replace('__VENDOR__', (ConvertTo-HtmlSafe $biosGuide.Vendor))
     $html = $html.Replace('__BADGE_CLASS__', $statusBadgeClass)
-    $html = $html.Replace('__STATUS__', [string]$State.status)
-    $html = $html.Replace('__PHASE__', [string]$State.currentPhase)
-    $html = $html.Replace('__PROFILE__', [string]$State.profileName)
+    $html = $html.Replace('__STATUS__', (ConvertTo-HtmlSafe $statusStr))
+    $html = $html.Replace('__PHASE__', (ConvertTo-HtmlSafe ([string](Get-Prop $State 'currentPhase' ''))))
+    $html = $html.Replace('__PROFILE__', (ConvertTo-HtmlSafe ([string](Get-Prop $State 'profileName' $Config.ProfileName))))
+    $html = $html.Replace('__THERMAL_BADGE__', $thermalBadgeHtml)
+    $html = $html.Replace('__PCT__', ([string]$progressInfo.PercentComplete))
+    $html = $html.Replace('__ETA__', (ConvertTo-HtmlSafe $progressInfo.EtaText))
     $html = $html.Replace('__UPDATED_UTC__', $updatedIso)
     $html = $html.Replace('__BUF__', [string]$buf)
     $html = $html.Replace('__STATE_JSON__', $stateJsonEmbedded)
     $html = $html.Replace('__ROWS_JSON__', $rowsJsonEmbedded)
+    $html = $html.Replace('__META_JSON__', $metaJsonEmbedded)
 
     Set-Content -Path $htmlPath -Value $html -Encoding utf8NoBOM
 

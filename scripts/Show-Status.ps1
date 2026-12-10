@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Displays live progress of an active or completed undervolt-finder run and regenerates the HTML dashboard.
@@ -16,44 +16,84 @@ $ErrorActionPreference = 'Stop'
 
 $cfg = Get-UndervoltConfig
 if (-not (Test-Path $cfg.Paths.StateFile)) {
-    Write-Host "No run state found yet at $($cfg.Paths.StateFile). Start a run with scripts\Start-OverclockFinder.ps1." -ForegroundColor Yellow
+    Write-Host "No run state found yet at $($cfg.Paths.StateFile). Start a run with scripts\Start-OverclockFinder.ps1 or scripts\Start-WebDashboard.ps1." -ForegroundColor Yellow
     exit 0
 }
 
 $state = Get-Content -Path $cfg.Paths.StateFile -Raw | ConvertFrom-Json -AsHashtable
 $artifacts = Export-FinalArtifacts -Config $cfg -State $state
 
+$hw = Get-Prop $state 'hardware' $null
+$statusStr = [string](Get-Prop $state 'status' 'RUNNING')
+$cpuName = [string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')
+$isX3d = [bool](Get-Prop $hw 'isX3d' ($cpuName -match 'X3D'))
+$archGen = [string](Get-Prop $hw 'archGeneration' '')
+$physCores = [int](Get-Prop $hw 'physicalCores' 0)
+$ccds = [int](Get-Prop $hw 'ccds' 0)
+if ($ccds -le 0) {
+    $distinctCcds = [System.Collections.Generic.HashSet[int]]::new()
+    $coresMapTmp = Get-Prop $state 'cores' $null
+    for ($i = 0; $i -lt $physCores; $i++) {
+        [void]$distinctCcds.Add([int](Get-Prop (Get-Prop $coresMapTmp "$i" $null) 'ccd' 0))
+    }
+    $ccds = [Math]::Max(1, $distinctCcds.Count)
+}
+
+$effMaxTemp = [double](Get-Prop $hw 'effectiveMaxTempC' 0)
+if ($effMaxTemp -le 0) {
+    $recMax = [double](Get-Prop $hw 'recommendedMaxTempC' 0)
+    $effMaxTemp = if ($recMax -gt 0) { [Math]::Min([double]$cfg.Safety.maxTempC, $recMax) } else { [double]$cfg.Safety.maxTempC }
+}
+
+$prog = Get-RunProgressSummary -State $state
+$soakObj = Get-Prop $state 'soak' $null
+$soakHrs = [Math]::Round(([double](Get-Prop $soakObj 'cleanSecondsElapsed' 0.0)) / 3600.0, 2)
+$pbo = Get-Prop $state 'pboEnvelope' $null
+$crashCount = @(Get-Prop $state 'crashHistory' @()).Count
+
 Write-Host ""
-Write-Host "================ UNDERVOLT-FINDER STATUS ================" -ForegroundColor Cyan
-$statusColor = if ($state.status -eq 'COMPLETED') { 'Green' } elseif ($state.status -like 'ABORTED*') { 'Red' } else { 'Yellow' }
-Write-Host "Status        : $($state.status)" -ForegroundColor $statusColor
+Write-Host "================ UNDERVOLT-FINDER AM5 STATUS ================" -ForegroundColor Cyan
+$statusColor = if ($statusStr -eq 'COMPLETED') { 'Green' } elseif ($statusStr -like 'ABORTED*') { 'Red' } else { 'Yellow' }
+Write-Host "Status        : $statusStr" -ForegroundColor $statusColor
 $abortReason = [string](Get-Prop $state 'abortReason' '')
 if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
     Write-Host "Abort Reason  : $abortReason" -ForegroundColor Red
 }
-Write-Host "Current Phase : $($state.currentPhase)" -ForegroundColor White
-Write-Host "Profile       : $($state.profileName)" -ForegroundColor White
-Write-Host "CPU           : $($state.hardware.cpuName)" -ForegroundColor Gray
-Write-Host "Started (UTC) : $($state.startedUtc)" -ForegroundColor Gray
-Write-Host "Updated (UTC) : $($state.updatedUtc)" -ForegroundColor Gray
-Write-Host "Crashes Recov : $(@($state.crashHistory).Count)" -ForegroundColor Gray
-Write-Host "Soak Elapsed  : $([Math]::Round(($state.soak.cleanSecondsElapsed ?? 0) / 3600.0, 2)) hours" -ForegroundColor Gray
-if ($state.pboEnvelope) {
-    Write-Host "PBO Envelope  : $($state.pboEnvelope.selectedName) (PPT=$($state.pboEnvelope.ppt)W, TDC=$($state.pboEnvelope.tdc)A, EDC=$($state.pboEnvelope.edc)A, FMax=$($state.pboEnvelope.fmaxMhz)MHz)" -ForegroundColor Cyan
+Write-Host "Current Phase : $(Get-Prop $state 'currentPhase' '') (Stage: $($prog.ActiveStageLabel))" -ForegroundColor White
+Write-Host ("Progress      : {0}%  |  ETA: {1}  (Phase {2}/{3})" -f $prog.PercentComplete, $prog.EtaText, ([Math]::Min($prog.TotalPhases, $prog.PhaseIndex + 1)), $prog.TotalPhases) -ForegroundColor Cyan
+Write-Host "Profile       : $(Get-Prop $state 'profileName' $cfg.ProfileName)" -ForegroundColor White
+$cpuExtra = @()
+if ($archGen) { $cpuExtra += $archGen }
+$cpuExtra += "${ccds} CCD$(if ($ccds -gt 1) { 's' })"
+if ($isX3d) { $cpuExtra += '3D V-Cache' }
+Write-Host "CPU           : $cpuName ($($cpuExtra -join ', '))" -ForegroundColor Gray
+$capColor = if ($isX3d) { 'Yellow' } else { 'Gray' }
+Write-Host "Thermal Cap   : ${effMaxTemp}°C$(if ($isX3d) { ' (X3D V-Cache Auto-Cap)' })" -ForegroundColor $capColor
+Write-Host "Started (UTC) : $(Get-Prop $state 'startedUtc' 'N/A')" -ForegroundColor Gray
+Write-Host "Updated (UTC) : $(Get-Prop $state 'updatedUtc' 'N/A')" -ForegroundColor Gray
+Write-Host "Crashes Recov : $crashCount" -ForegroundColor Gray
+Write-Host "Soak Elapsed  : $soakHrs hours" -ForegroundColor Gray
+if ($null -ne $pbo) {
+    Write-Host "PBO Envelope  : $(Get-Prop $pbo 'selectedName' 'BIOS') (PPT=$(Get-Prop $pbo 'ppt' 'Auto')W, TDC=$(Get-Prop $pbo 'tdc' 'Auto')A, EDC=$(Get-Prop $pbo 'edc' 'Auto')A, FMax=$(Get-Prop $pbo 'fmaxMhz' 'Auto')MHz)" -ForegroundColor Cyan
 }
+
 Write-Host ""
-Write-Host ("{0,-7} {1,6} {2,7} {3,7} {4,7} {5,9} {6,8} {7,12}" -f 'Core','Slot','Rough','Knee','Deep','Combined','Final','Crash/Err') -ForegroundColor Cyan
-Write-Host ('-' * 70) -ForegroundColor DarkGray
-for ($i = 0; $i -lt [int]$state.hardware.physicalCores; $i++) {
-    $c = $state.cores["$i"]
-    Write-Host ("Core {0,-2} {1,6} {2,7} {3,7} {4,7} {5,9} {6,8} {7,12}" -f `
-        $i, $c.physicalSlot, `
-        (Format-SignedCo $c.roughLimit), `
-        (Format-SignedCo $c.perfKnee), `
-        (Format-SignedCo $c.deepIsolatedLimit), `
-        (Format-SignedCo $c.combinedLimit), `
-        (Format-SignedCo $c.finalRecommendedCo), `
-        "$($c.hardCrashes) / $($c.softErrors)")
+Write-Host ("{0,-7} {1,-13} {2,5} {3,7} {4,7} {5,7} {6,9} {7,8} {8,11}" -f 'Core','CCD','Slot','Rough','Knee','Deep','Combined','Final','Crash/Err') -ForegroundColor Cyan
+Write-Host ('-' * 82) -ForegroundColor DarkGray
+$coresMap = Get-Prop $state 'cores' $null
+for ($i = 0; $i -lt $physCores; $i++) {
+    $c = Get-Prop $coresMap "$i" $null
+    $ccdNum = [int](Get-Prop $c 'ccd' 0)
+    $ccdStr = if ($isX3d -and $ccdNum -eq 0) { 'CCD0 V-Cache' } else { "CCD $ccdNum" }
+    Write-Host ("Core {0,-2} {1,-13} {2,5} {3,7} {4,7} {5,7} {6,9} {7,8} {8,11}" -f `
+        $i, $ccdStr, `
+        (Get-Prop $c 'physicalSlot' $i), `
+        (Format-SignedCo (Get-Prop $c 'roughLimit' $null)), `
+        (Format-SignedCo (Get-Prop $c 'perfKnee' $null)), `
+        (Format-SignedCo (Get-Prop $c 'deepIsolatedLimit' $null)), `
+        (Format-SignedCo (Get-Prop $c 'combinedLimit' $null)), `
+        (Format-SignedCo (Get-Prop $c 'finalRecommendedCo' $null)), `
+        "$(Get-Prop $c 'hardCrashes' 0) / $(Get-Prop $c 'softErrors' 0)")
 }
 Write-Host ""
 Write-Host "Dashboard : $($artifacts.HtmlDashboard)" -ForegroundColor Green

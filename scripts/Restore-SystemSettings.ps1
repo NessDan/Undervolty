@@ -1,12 +1,13 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Cleanly reverses all temporary 7-day unattended settings after overclock discovery completes.
+    Cleanly reverses all temporary unattended tuning settings after overclock discovery completes.
 .DESCRIPTION
     1. Unregisters 'UndervoltFinder-Resume' Scheduled Task.
-    2. Disables Windows AutoLogon.
-    3. Resets volatile SMU Curve Optimizer to 0 (unless -KeepSmuProfile is passed).
-    4. Restores original power plan / sleep settings and unpauses Windows Update.
+    2. Unregisters 'UndervoltFinder-ApplyBootProfile' Scheduled Task & anti-bootloop guard (unless -KeepSmuProfile is passed).
+    3. Disables Windows AutoLogon and purges stale LSA/Registry entries.
+    4. Resets volatile SMU Curve Optimizer to 0 (unless -KeepSmuProfile is passed).
+    5. Restores original power plan / OS recovery settings (keeping AM5 S3 sleep = Never unless -RestoreSleepTimeout) and unpauses Windows Update.
 #>
 [CmdletBinding()]
 param(
@@ -29,31 +30,54 @@ $cfg = Get-UndervoltConfig
 
 Write-Host "=== Restoring Original Windows Settings ===" -ForegroundColor Cyan
 
-# 1. Remove startup Scheduled Task
+# 1. Remove crash-resume Scheduled Task
 $task = Get-ScheduledTask -TaskName 'UndervoltFinder-Resume' -ErrorAction SilentlyContinue
-if ($task) {
+if ($null -ne $task) {
     Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false
     Write-Host "[OK] Removed Scheduled Task 'UndervoltFinder-Resume'." -ForegroundColor Green
 } else {
     Write-Host "[OK] Scheduled Task 'UndervoltFinder-Resume' not present." -ForegroundColor Gray
 }
 
-# 2. Disable AutoLogon
+# 2. Remove Boot Overclock Auto-Apply Task unless -KeepSmuProfile is passed
+$bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+$guardPath = Join-Path $cfg.Paths.StateDir 'boot_apply_guard.json'
+if (-not $KeepSmuProfile) {
+    if ($null -ne $bootTask) {
+        Unregister-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -Confirm:$false
+        Write-Host "[OK] Removed Scheduled Task 'UndervoltFinder-ApplyBootProfile'." -ForegroundColor Green
+    }
+    else {
+        Write-Host "[OK] Scheduled Task 'UndervoltFinder-ApplyBootProfile' not present." -ForegroundColor Gray
+    }
+    if (Test-Path $guardPath) {
+        Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Cleaned anti-bootloop guard sentinel ($guardPath)." -ForegroundColor Green
+    }
+}
+else {
+    if ($null -ne $bootTask) {
+        Write-Host "[OK] Kept Scheduled Task 'UndervoltFinder-ApplyBootProfile' (-KeepSmuProfile specified)." -ForegroundColor Cyan
+    }
+}
+
+# 3. Disable legacy AutoLogon & purge stale LSA/Registry keys
 & (Join-Path $PSScriptRoot 'Configure-AutoLogon.ps1') -Disable
 
-# 3. Reset volatile SMU Curve Optimizer unless user wants to keep it active
+# 4. Reset volatile SMU Curve Optimizer unless user wants to keep it active
 if (-not $KeepSmuProfile -and (Test-Path $cfg.Paths.SmuCtlExe)) {
     Write-Host "Resetting volatile SMU Curve Optimizer offsets to 0..." -ForegroundColor Yellow
     & $cfg.Paths.SmuCtlExe reset-co | Out-Null
     Write-Host "[OK] SMU Curve Optimizer reset to 0." -ForegroundColor Green
 }
 
-# 4. Restore power plan & BSOD settings
+# 5. Restore power plan & BSOD settings
 $origPath = Join-Path $cfg.Paths.StateDir 'original_system_settings.json'
 if (Test-Path $origPath) {
     $orig = Get-Content -Path $origPath -Raw | ConvertFrom-Json
-    if ($orig.powerSchemeGuid) {
-        & powercfg /setactive $orig.powerSchemeGuid
+    $schemeGuid = [string](Get-Prop $orig 'powerSchemeGuid' '')
+    if (-not [string]::IsNullOrWhiteSpace($schemeGuid)) {
+        & powercfg /setactive $schemeGuid
     }
     if ($RestoreSleepTimeout) {
         & powercfg /change standby-timeout-ac 30
@@ -62,19 +86,19 @@ if (Test-Path $origPath) {
     else {
         & powercfg /change standby-timeout-ac 0
         & powercfg /change hibernate-timeout-ac 0
-        Write-Host "[OK] Kept AC Sleep timeout = Never (0) to prevent AM5/X870E S3 sleep Q-Code 00 lockups (pass -RestoreSleepTimeout to re-enable 30m sleep)." -ForegroundColor Green
+        Write-Host "[OK] Kept AC Sleep timeout = Never (0) to prevent AM5 S3 sleep wake lockups (pass -RestoreSleepTimeout to re-enable 30m sleep)." -ForegroundColor Green
     }
     try {
         $osRec = Get-CimInstance -ClassName Win32_OSRecoveryConfiguration
         Set-CimInstance -InputObject $osRec -Property @{
-            AutoReboot    = [bool]$orig.autoReboot
-            DebugInfoType = [int]$orig.debugInfoType
+            AutoReboot    = [bool](Get-Prop $orig 'autoReboot' $true)
+            DebugInfoType = [int](Get-Prop $orig 'debugInfoType' 3)
         } -ErrorAction SilentlyContinue
     } catch {}
     Write-Host "[OK] Restored power plan & OS recovery settings." -ForegroundColor Green
 }
 
-# 5. Unpause Windows Update
+# 6. Unpause Windows Update
 $uxKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
 if (Test-Path $uxKey) {
     foreach ($prop in @('PauseUpdatesExpiryTime','PauseFeatureUpdatesStartTime','PauseFeatureUpdatesEndTime','PauseQualityUpdatesStartTime','PauseQualityUpdatesEndTime')) {
@@ -84,5 +108,6 @@ if (Test-Path $uxKey) {
 }
 
 Write-Host ""
-Write-Host "All temporary 7-day unattended settings have been cleanly restored!" -ForegroundColor Green
-Write-Host "Remember: Enter your winning per-core CO values permanently into BIOS using reports\FINAL_REPORT.md." -ForegroundColor Cyan
+Write-Host "All temporary unattended tuning settings have been cleanly restored!" -ForegroundColor Green
+Write-Host "Next: Enter your winning per-core CO values permanently into BIOS using reports\FINAL_REPORT.md," -ForegroundColor Cyan
+Write-Host "      or install boot-time auto-apply on A620/OEM boards via scripts\Install-BootOverclock.ps1 -Install." -ForegroundColor Cyan

@@ -1,23 +1,25 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    One-time elevated environment setup for undervolt-finder on AMD Ryzen AM5 (Phoenix / 8400F).
+    One-time elevated environment setup for undervolt-finder on AMD Ryzen AM5 (Zen 4 / Zen 5).
 .DESCRIPTION
     1. Installs PawnIO signed kernel driver (via winget or official GitHub release).
-    2. Downloads ZenStates-Core v1.93.768 and builds bin\SmuCtl\SmuCtl.exe.
-    3. Stages y-cruncher & Prime95 into vendor\ (reusing existing Downloads copy or fetching CoreCycler v0.11.0.3).
+    2. Downloads ZenStates-Core source and builds bin\SmuCtl\SmuCtl.exe (.NET 10 Release).
+    3. Stages y-cruncher & Prime95 into vendor\ (auto-downloading standalone 7-Zip 7zr.exe if needed!).
     4. Creates a Windows System Restore Point before any overclocking.
-    5. Saves current power/update settings and configures unattended crash-reboot settings.
-    6. Registers the elevated Logon Scheduled Task 'UndervoltFinder-Resume'.
+    5. Saves current power/update settings and configures unattended crash-reboot & S3 sleep protection.
+    6. Registers the Zero-AutoLogon NT AUTHORITY\SYSTEM AtStartup Scheduled Task 'UndervoltFinder-Resume'.
     7. Runs SmuCtl.exe selftest --safe-write to verify hardware SMU control & readback.
+    8. Runs Pre-Flight AM5 System Doctor (Test-SystemDoctor.ps1) and displays next steps.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Overnight', 'FullWeek')]
-    [string]$Profile = 'FullWeek',
+    [ValidateSet('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')]
+    [string]$Profile = 'Standard',
     [switch]$SkipRestorePoint,
     [switch]$SkipStartupTask,
     [switch]$SkipPawnIO,
+    [switch]$ForceRebuild,
     [switch]$AutoElevate
 )
 
@@ -33,6 +35,7 @@ if (-not $isAdmin) {
         if ($SkipRestorePoint) { $argList += '-SkipRestorePoint' }
         if ($SkipStartupTask) { $argList += '-SkipStartupTask' }
         if ($SkipPawnIO) { $argList += '-SkipPawnIO' }
+        if ($ForceRebuild) { $argList += '-ForceRebuild' }
         Write-Host "Requesting Administrator elevation (UAC)..." -ForegroundColor Yellow
         Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs -Wait
         exit 0
@@ -45,16 +48,84 @@ $cfg = Get-UndervoltConfig -ProfileName $Profile
 Initialize-WorkingDirectories -Config $cfg
 $root = $cfg.RepoRoot
 
-Write-Host "=== undervolt-finder Environment Setup ===" -ForegroundColor Cyan
+function Resolve-SevenZipExecutable {
+    param([Parameter(Mandatory)][string]$RepoRoot)
+
+    $candidates = @(
+        'C:\Program Files\7-Zip\7z.exe',
+        'C:\Program Files (x86)\7-Zip\7z.exe',
+        (Join-Path $RepoRoot 'vendor\7zip\7zr.exe')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -Path $c) { return $c }
+    }
+
+    foreach ($cmdName in @('7z', '7zr')) {
+        $cmd = Get-Command -Name $cmdName -ErrorAction SilentlyContinue
+        if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+            return $cmd.Source
+        }
+    }
+
+    # Auto-download standalone official 7zr.exe into vendor\7zip\7zr.exe (zero manual install required!)
+    $localDir = Join-Path $RepoRoot 'vendor\7zip'
+    $localExe = Join-Path $localDir '7zr.exe'
+    New-Item -ItemType Directory -Force -Path $localDir | Out-Null
+    try {
+        Write-Host "7-Zip not found — auto-downloading official standalone 7zr.exe..." -ForegroundColor Yellow
+        Invoke-WebRequest -Uri 'https://www.7-zip.org/a/7zr.exe' -OutFile $localExe -UseBasicParsing
+        if (Test-Path -Path $localExe) {
+            Write-Host "[OK] Downloaded standalone 7zr.exe to $localExe" -ForegroundColor Green
+            return $localExe
+        }
+    }
+    catch {
+        Write-Warning "Direct download of 7zr.exe failed ($($_.Exception.Message)); trying winget 7zip.7zip..."
+    }
+
+    # Fallback: install 7-Zip via winget if available
+    $winget = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
+    if ($null -ne $winget) {
+        & winget install --id 7zip.7zip -e --accept-source-agreements --accept-package-agreements
+        if (Test-Path 'C:\Program Files\7-Zip\7z.exe') { return 'C:\Program Files\7-Zip\7z.exe' }
+        if (Test-Path 'C:\Program Files (x86)\7-Zip\7z.exe') { return 'C:\Program Files (x86)\7-Zip\7z.exe' }
+    }
+
+    throw "Unable to locate or download 7-Zip (7z.exe / 7zr.exe). Install 7-Zip via 'winget install --id 7zip.7zip -e' and re-run setup."
+}
+
+function Find-LocalCoreCyclerProgramDir {
+    param(
+        [Parameter(Mandatory)][string]$SubFolder,
+        [Parameter(Mandatory)][string]$ExeName,
+        [string]$ConfiguredFallback = ''
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredFallback) -and (Test-Path (Join-Path $ConfiguredFallback $ExeName))) {
+        return $ConfiguredFallback
+    }
+    $dlDir = Join-Path $env:USERPROFILE 'Downloads'
+    if (Test-Path $dlDir) {
+        $ccFolders = @(Get-ChildItem -Path $dlDir -Directory -Filter 'CoreCycler*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        foreach ($folder in $ccFolders) {
+            $candidate = Join-Path $folder.FullName "test_programs\$SubFolder"
+            if (Test-Path (Join-Path $candidate $ExeName)) {
+                return $candidate
+            }
+        }
+    }
+    return ''
+}
+
+Write-Host "=== undervolt-finder AM5 Environment Setup (Profile: $Profile) ===" -ForegroundColor Cyan
 
 # 1. Install PawnIO signed kernel driver
 if (-not $SkipPawnIO) {
     $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue
     if ($pawnSvc) {
-        Write-Host "[OK] PawnIO driver already installed (State=$($pawnSvc.State))." -ForegroundColor Green
+        Write-Host "[1/8] PawnIO driver already installed (State=$($pawnSvc.State))." -ForegroundColor Green
     }
     else {
-        Write-Host "[1/7] Installing PawnIO signed driver..." -ForegroundColor Yellow
+        Write-Host "[1/8] Installing PawnIO signed driver..." -ForegroundColor Yellow
         $winget = Get-Command winget -ErrorAction SilentlyContinue
         $installed = $false
         if ($winget) {
@@ -73,59 +144,96 @@ if (-not $SkipPawnIO) {
     }
 }
 
-# 2. Fetch official ZenStates-Core source pinned to verified commit 869b7e8 (native net8.0-windows pure PawnIO) & build SmuCtl.exe
+# 2. Build SmuCtl.exe from source (or reuse prebuilt binary cleanly on fresh PCs without .NET 10 SDK)
 $zsSrcDir = Join-Path $root 'vendor\ZenStates-Core-src'
 $zsPinCommit = '869b7e8'
-if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
-    Write-Host "[2/7] Cloning ZenStates-Core source ($zsPinCommit, native net8.0-windows pure PawnIO)..." -ForegroundColor Yellow
-    if (Test-Path $zsSrcDir) { Remove-Item $zsSrcDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $zsSrcDir | Out-Null
-    & git -C $zsSrcDir init | Out-Null
-    & git -C $zsSrcDir remote add origin https://github.com/irusanov/ZenStates-Core.git
-    & git -C $zsSrcDir fetch --depth 1 origin $zsPinCommit
-    if ($LASTEXITCODE -ne 0) { throw "Failed to fetch ZenStates-Core commit $zsPinCommit." }
-    & git -C $zsSrcDir checkout FETCH_HEAD | Out-Null
+$prebuiltSmuCtl = Test-Path -Path $cfg.Paths.SmuCtlExe
+$dotnetCmd = Get-Command -Name 'dotnet' -ErrorAction SilentlyContinue
+$hasDotnet10Sdk = $false
+if ($null -ne $dotnetCmd) {
+    try {
+        $sdkOut = (& dotnet --list-sdks 2>&1 | Out-String)
+        if ($sdkOut -match '(?m)^10\.') { $hasDotnet10Sdk = $true }
+    } catch {}
 }
-Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
-Write-Host "[2/7] Building SmuCtl.exe (.NET 10 Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
-& dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release -o (Join-Path $root 'bin\SmuCtl') --nologo
-if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
-Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
 
-# 3. Stage y-cruncher & Prime95 into vendor\
+if ($prebuiltSmuCtl -and (-not $ForceRebuild) -and (-not $hasDotnet10Sdk)) {
+    Write-Host "[2/8] Using prebuilt SmuCtl.exe at $($cfg.Paths.SmuCtlExe) (.NET 10 SDK not detected; pass -ForceRebuild with .NET 10 SDK to rebuild from source)." -ForegroundColor Green
+}
+else {
+    if (-not $hasDotnet10Sdk) {
+        throw ".NET 10 SDK is required to build SmuCtl.exe from source (not found in PATH / 'dotnet --list-sdks'). Install it with: winget install --id Microsoft.DotNet.SDK.10 -e"
+    }
+    if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
+        Write-Host "[2/8] Cloning ZenStates-Core source ($zsPinCommit, native net8.0-windows pure PawnIO)..." -ForegroundColor Yellow
+        if (Test-Path $zsSrcDir) { Remove-Item $zsSrcDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $zsSrcDir | Out-Null
+        & git -C $zsSrcDir init | Out-Null
+        & git -C $zsSrcDir remote add origin https://github.com/irusanov/ZenStates-Core.git
+        & git -C $zsSrcDir fetch --depth 1 origin $zsPinCommit
+        if ($LASTEXITCODE -ne 0) { throw "Failed to fetch ZenStates-Core commit $zsPinCommit." }
+        & git -C $zsSrcDir checkout FETCH_HEAD | Out-Null
+    }
+    Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
+    Write-Host "[2/8] Building SmuCtl.exe (.NET 10 Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
+    & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release -o (Join-Path $root 'bin\SmuCtl') --nologo
+    if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
+    Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
+}
+
+# 3. Stage y-cruncher & Prime95 into vendor\ (with automatic 7-Zip / 7zr.exe handling)
 $vendorYc = Join-Path $root 'vendor\y-cruncher'
 $vendorP95 = Join-Path $root 'vendor\prime95'
-if (-not (Test-Path (Join-Path $vendorYc 'y-cruncher.exe'))) {
-    $fallbackYc = $cfg.Raw.tools.fallbackYCruncherDir
-    if ($fallbackYc -and (Test-Path (Join-Path $fallbackYc 'y-cruncher.exe'))) {
-        Write-Host "[3/7] Staging y-cruncher from local CoreCycler installation..." -ForegroundColor Yellow
+$needYc = -not (Test-Path (Join-Path $vendorYc 'y-cruncher.exe'))
+$needP95 = -not (Test-Path (Join-Path $vendorP95 'prime95.exe'))
+
+if ($needYc) {
+    $fallbackYc = Find-LocalCoreCyclerProgramDir -SubFolder 'y-cruncher' -ExeName 'y-cruncher.exe' `
+        -ConfiguredFallback ([string](Get-Prop $cfg.Raw.tools 'fallbackYCruncherDir' ''))
+    if ($fallbackYc) {
+        Write-Host "[3/8] Staging y-cruncher from local CoreCycler installation ($fallbackYc)..." -ForegroundColor Yellow
         Copy-Item -Path $fallbackYc -Destination $vendorYc -Recurse -Force
-    }
-    else {
-        Write-Host "[3/7] Downloading CoreCycler v0.11.0.3 (includes y-cruncher & Prime95)..." -ForegroundColor Yellow
-        $ccDir = Join-Path $root 'vendor\CoreCycler'
-        New-Item -ItemType Directory -Force -Path $ccDir | Out-Null
-        $ccArchive = Join-Path $ccDir 'CoreCycler-v0.11.0.3.7z'
-        Invoke-WebRequest -Uri 'https://github.com/sp00n/CoreCycler/releases/download/v0.11.0.3/CoreCycler-v0.11.0.3.7z' -OutFile $ccArchive
-        $sevenZ = 'C:\Program Files\7-Zip\7z.exe'
-        if (-not (Test-Path $sevenZ)) { throw "7-Zip is required to extract $ccArchive." }
-        & $sevenZ x $ccArchive "-o$ccDir\extracted" -y | Out-Null
-        Copy-Item -Path (Join-Path $ccDir 'extracted\test_programs\y-cruncher') -Destination $vendorYc -Recurse -Force
-        Copy-Item -Path (Join-Path $ccDir 'extracted\test_programs\p95') -Destination $vendorP95 -Recurse -Force
+        $needYc = $false
     }
 }
-if (-not (Test-Path (Join-Path $vendorP95 'prime95.exe'))) {
-    $fallbackP95 = $cfg.Raw.tools.fallbackPrime95Dir
-    if ($fallbackP95 -and (Test-Path (Join-Path $fallbackP95 'prime95.exe'))) {
-        Write-Host "[3/7] Staging Prime95 from local CoreCycler installation..." -ForegroundColor Yellow
+if ($needP95) {
+    $fallbackP95 = Find-LocalCoreCyclerProgramDir -SubFolder 'p95' -ExeName 'prime95.exe' `
+        -ConfiguredFallback ([string](Get-Prop $cfg.Raw.tools 'fallbackPrime95Dir' ''))
+    if ($fallbackP95) {
+        Write-Host "[3/8] Staging Prime95 from local CoreCycler installation ($fallbackP95)..." -ForegroundColor Yellow
         Copy-Item -Path $fallbackP95 -Destination $vendorP95 -Recurse -Force
+        $needP95 = $false
+    }
+}
+if ($needYc -or $needP95) {
+    Write-Host "[3/8] Downloading CoreCycler v0.11.0.3 (includes y-cruncher & Prime95)..." -ForegroundColor Yellow
+    $ccDir = Join-Path $root 'vendor\CoreCycler'
+    New-Item -ItemType Directory -Force -Path $ccDir | Out-Null
+    $ccArchive = Join-Path $ccDir 'CoreCycler-v0.11.0.3.7z'
+    if (-not (Test-Path $ccArchive)) {
+        Invoke-WebRequest -Uri 'https://github.com/sp00n/CoreCycler/releases/download/v0.11.0.3/CoreCycler-v0.11.0.3.7z' -OutFile $ccArchive
+    }
+    $sevenZ = Resolve-SevenZipExecutable -RepoRoot $root
+    $extractRoot = Join-Path $ccDir 'extracted'
+    Write-Host "Extracting CoreCycler archive with '$sevenZ'..." -ForegroundColor Yellow
+    & $sevenZ x $ccArchive "-o$extractRoot" -y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction of $ccArchive failed (exit $LASTEXITCODE)." }
+    if ($needYc) {
+        $ycHit = Get-ChildItem -Path $extractRoot -Filter 'y-cruncher.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $ycHit) { throw "Could not locate y-cruncher.exe inside extracted archive '$extractRoot'." }
+        Copy-Item -Path $ycHit.Directory.FullName -Destination $vendorYc -Recurse -Force
+    }
+    if ($needP95) {
+        $p95Hit = Get-ChildItem -Path $extractRoot -Filter 'prime95.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $p95Hit) { throw "Could not locate prime95.exe inside extracted archive '$extractRoot'." }
+        Copy-Item -Path $p95Hit.Directory.FullName -Destination $vendorP95 -Recurse -Force
     }
 }
 Write-Host "[OK] Stress binaries staged under vendor\." -ForegroundColor Green
 
 # 4. System Restore Point (invokes Windows PowerShell 5.1 since Checkpoint-Computer is a desktop cmdlet)
 if (-not $SkipRestorePoint) {
-    Write-Host "[4/7] Creating Windows System Restore Point 'UndervoltFinder-PreOC'..." -ForegroundColor Yellow
+    Write-Host "[4/8] Creating Windows System Restore Point 'UndervoltFinder-PreOC'..." -ForegroundColor Yellow
     try {
         $rpCmd = "Enable-ComputerRestore -Drive '$env:SystemDrive\' -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'UndervoltFinder-PreOC' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop"
         $rpOut = & powershell.exe -NoProfile -NonInteractive -Command $rpCmd 2>&1 | Out-String
@@ -141,8 +249,8 @@ if (-not $SkipRestorePoint) {
     }
 }
 
-# 5. Save original Windows power & crash recovery settings, configure unattended week mode
-Write-Host "[5/7] Configuring unattended power, BSOD auto-reboot, and 7-day Windows Update pause..." -ForegroundColor Yellow
+# 5. Save original Windows power & crash recovery settings, configure unattended mode
+Write-Host "[5/8] Configuring unattended power, S3 sleep protection, BSOD auto-reboot, and 8-day Windows Update pause..." -ForegroundColor Yellow
 $origPath = Join-Path $cfg.Paths.StateDir 'original_system_settings.json'
 $activeSchemeLine = (& powercfg /getactivescheme) | Out-String
 $activeGuid = if ($activeSchemeLine -match '([0-9a-fA-F\-]{36})') { $Matches[1] } else { '381b4222-f694-41f0-9685-ff5bb260df2e' }
@@ -158,7 +266,7 @@ if (-not (Test-Path $origPath)) {
     Save-JsonAtomic -Path $origPath -Data $origSettings
 }
 
-# Disable standby & hibernate on AC power so 7-day run never sleeps
+# Disable standby & hibernate on AC power so unattended runs never sleep and AM5 S3 wake lockups are avoided
 & powercfg /change standby-timeout-ac 0
 & powercfg /change hibernate-timeout-ac 0
 & powercfg /change disk-timeout-ac 0
@@ -179,27 +287,28 @@ if (Test-Path $uxKey) {
 }
 Write-Host "[OK] Unattended power & crash-reboot settings configured (original backed up to $origPath)." -ForegroundColor Green
 
-# 6. Register elevated Logon Scheduled Task for automatic post-crash resume
+# 6. Register Zero-AutoLogon SYSTEM AtStartup Scheduled Task for automatic post-crash resume
 if (-not $SkipStartupTask) {
-    Write-Host "[6/7] Registering elevated Logon Scheduled Task 'UndervoltFinder-Resume'..." -ForegroundColor Yellow
+    Write-Host "[6/8] Registering Zero-AutoLogon SYSTEM AtStartup task 'UndervoltFinder-Resume'..." -ForegroundColor Yellow
     $pwshPath = (Get-Command pwsh).Source
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'
     $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$orchScript`" -Profile $Profile" `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$orchScript`" -Profile $Profile -ResumeOnly" `
         -WorkingDirectory $root
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
+    $taskTrigger = New-ScheduledTaskTrigger -AtStartup
+    $taskTrigger.Delay = 'PT20S'
+    $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
     Register-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Action $taskAction `
         -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
-    Write-Host "[OK] Registered Scheduled Task 'UndervoltFinder-Resume' (runs elevated on logon for $currentUser)." -ForegroundColor Green
+    Write-Host "[OK] Registered 'UndervoltFinder-Resume' as NT AUTHORITY\SYSTEM AtStartup (+20s delay)." -ForegroundColor Green
+    Write-Host "     No Windows AutoLogon needed — your PC stays safely locked behind your normal PIN/Microsoft Account!" -ForegroundColor Cyan
 }
 
 # 7. Hardware self-test (PawnIO + SMU mailbox + Core 0 safe CO read/write/restore roundtrip!)
-Write-Host "[7/7] Running hardware self-test (SmuCtl.exe selftest --safe-write)..." -ForegroundColor Yellow
+Write-Host "[7/8] Running hardware self-test (SmuCtl.exe selftest --safe-write)..." -ForegroundColor Yellow
 $stOut = & $cfg.Paths.SmuCtlExe selftest --safe-write 2>&1 | Out-String
 Write-Host $stOut
 if ($LASTEXITCODE -ne 0) {
@@ -207,15 +316,34 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+# 8. Run Pre-Flight AM5 System Doctor
+Write-Host "[8/8] Running Pre-Flight AM5 System Doctor..." -ForegroundColor Yellow
+$doctorScript = Join-Path $PSScriptRoot 'Test-SystemDoctor.ps1'
+if (Test-Path $doctorScript) {
+    try {
+        & $doctorScript
+    }
+    catch {
+        Write-Warning "System Doctor reported an issue: $($_.Exception.Message)"
+    }
+}
+
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Green
-Write-Host "  SETUP COMPLETE & HARDWARE VERIFIED!" -ForegroundColor Green
+Write-Host "  SETUP COMPLETE & AM5 HARDWARE VERIFIED!" -ForegroundColor Green
 Write-Host "=================================================================" -ForegroundColor Green
-Write-Host "Next steps before starting your 7-day unattended run:" -ForegroundColor Cyan
-Write-Host "  1. Review docs\BIOS_PREFLIGHT_CHECKLIST.md (EXPO, PBO +200 MHz, BIOS CO = 0)." -ForegroundColor White
-Write-Host "  2. Enable unattended login after crashes:" -ForegroundColor White
-Write-Host "       pwsh .\scripts\Configure-AutoLogon.ps1 -Enable" -ForegroundColor Yellow
-Write-Host "  3. Launch the 7-day run (elevated):" -ForegroundColor White
-Write-Host "       pwsh .\scripts\Start-OverclockFinder.ps1 -Profile FullWeek -Fresh -SkipBootGrace" -ForegroundColor Yellow
-Write-Host "  4. When finished (7 days later), clean up everything in one command:" -ForegroundColor White
+Write-Host "Zero-AutoLogon Recovery is ACTIVE: if a hard crash occurs, Windows" -ForegroundColor Cyan
+Write-Host "reboots cleanly behind your lock screen and resumes as SYSTEM." -ForegroundColor Cyan
+Write-Host ""
+Write-Host "Next steps:" -ForegroundColor Cyan
+Write-Host "  1. Launch the Live Web Control Center (recommended):" -ForegroundColor White
+Write-Host "       pwsh .\scripts\Start-WebDashboard.ps1    (or Menu Option 2 -> http://127.0.0.1:8484)" -ForegroundColor Yellow
+Write-Host "  2. Or launch a CLI tuning profile directly (elevated):" -ForegroundColor White
+Write-Host "       Express   (~30m)   : pwsh .\scripts\Start-OverclockFinder.ps1 -Profile Express -Fresh -SkipBootGrace" -ForegroundColor Yellow
+Write-Host "       Standard  (~2.5h)  : pwsh .\scripts\Start-OverclockFinder.ps1 -Profile Standard -Fresh -SkipBootGrace" -ForegroundColor Yellow
+Write-Host "       Overnight (~8-10h) : pwsh .\scripts\Start-OverclockFinder.ps1 -Profile Overnight -Fresh -SkipBootGrace" -ForegroundColor Yellow
+Write-Host "       FullWeek  (~5-6d)  : pwsh .\scripts\Start-OverclockFinder.ps1 -Profile FullWeek -Fresh -SkipBootGrace" -ForegroundColor Yellow
+Write-Host "  3. When finished, enter winning offsets in BIOS (see reports\FINAL_REPORT.md)" -ForegroundColor White
+Write-Host "     or use Install-BootOverclock.ps1 -Install on locked A620/OEM boards." -ForegroundColor White
+Write-Host "  4. Clean up all temporary settings in one command:" -ForegroundColor White
 Write-Host "       pwsh .\scripts\Restore-SystemSettings.ps1" -ForegroundColor Yellow
