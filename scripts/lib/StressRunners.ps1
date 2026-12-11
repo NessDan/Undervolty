@@ -471,7 +471,7 @@ function Invoke-PulseStress {
                 $result.Reason = "Pulse checksum mismatch: $(Get-Prop $j 'firstError' 'unknown')"
             }
         }
-        catch { /* ignore non-json tail */ }
+        catch { <# ignore non-json tail #> }
     }
 
     return $result
@@ -560,7 +560,7 @@ function Invoke-PerCoreMicroBench {
                     }
                 }
             }
-            catch { /* best-effort telemetry during microbench */ }
+            catch { <# best-effort telemetry during microbench #> }
             Start-Sleep -Milliseconds 250
         }
 
@@ -650,7 +650,7 @@ function Invoke-AllCoreMicroBench {
                     $peakTemp = [double]$tVal
                 }
             }
-            catch { /* best-effort telemetry during all-core microbench */ }
+            catch { <# best-effort telemetry during all-core microbench #> }
             Start-Sleep -Milliseconds 250
         }
 

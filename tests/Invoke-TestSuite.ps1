@@ -63,12 +63,21 @@ $foundNames = @($psFiles | ForEach-Object { $_.Name })
 foreach ($req in $requiredScripts) {
     Assert-True ($foundNames -contains $req) "Required script exists: $req"
 }
+$badCStyleCmds = [System.Collections.Generic.List[string]]::new()
 foreach ($f in $psFiles) {
     $tokens = $null
     $errs = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
     Assert-True ($errs.Count -eq 0) "Valid PowerShell syntax: $($f.Name)"
+    $cStyleNodes = @($ast.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.CommandAst] -and ($n.GetCommandName() -in @('/*', '//'))
+    }, $true))
+    foreach ($cn in $cStyleNodes) {
+        $badCStyleCmds.Add("$($f.Name):$($cn.Extent.StartLineNumber)")
+    }
 }
+Assert-True ($badCStyleCmds.Count -eq 0) "Zero invalid C-style /* or // comment commands in PowerShell AST (hits=$($badCStyleCmds -join ','))"
 
 # ==============================================================================
 # 2. Portability Audit (Zero Personal Paths Anywhere in Public Repo Files)

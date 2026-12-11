@@ -137,7 +137,7 @@ function Get-CrashForensicsSince {
             }
         }
     }
-    catch { /* no events */ }
+    catch { <# no events #> }
 
     $attributedCore = -1
     $wheaWithCore = $whea | Where-Object { $_.LogicalCore -ge 0 } | Select-Object -First 1
