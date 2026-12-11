@@ -183,7 +183,7 @@ function ConvertTo-SafeEmbeddedJson {
         $InputObject,
         [int]$Depth = 12
     )
-    $raw = ($InputObject | ConvertTo-Json -Depth $Depth -Compress)
+    $raw = ConvertTo-Json -InputObject $InputObject -Depth $Depth -Compress
     if ($null -eq $raw) { return 'null' }
     # Prevent </script> tag breakout or HTML parser interference inside inline <script> blocks
     return $raw.Replace('<', '\u003c').Replace('>', '\u003e').Replace('&', '\u0026')
@@ -221,6 +221,8 @@ function Export-FinalArtifacts {
     if ($null -eq $bufRaw) { $bufRaw = Get-Prop $Config.Profile 'safetyBufferCo' $null }
     if ($null -eq $bufRaw) { $bufRaw = Get-Prop $Config.Safety 'safetyBufferCo' 1 }
     $buf = [int]$bufRaw
+    $userSafetyAdd = [int](Get-Prop $State 'userSafetyAddCo' 0)
+    $statusStr = [string](Get-Prop $State 'status' 'RUNNING')
 
     $cfgMaxTemp = [double](Get-Prop $Config.Safety 'maxTempC' 92.0)
     $recMaxTemp = [double](Get-Prop $hw 'recommendedMaxTempC' 0)
@@ -264,6 +266,8 @@ function Export-FinalArtifacts {
                    elseif ($null -ne $deepLimit) { [Math]::Min($coMax, [int]$deepLimit + $buf) }
                    elseif ($null -ne $roughLimit) { [int]$roughLimit }
                    else { 0 }
+        $discFinal = Get-Prop $cs 'discoveredFinalCo' $finalCo
+        $userAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
 
         $ccdNum = [int](Get-Prop $cs 'ccd' 0)
         $ccdLabel = if ($ccds -gt 1 -and $isX3d -and $ccdNum -eq 0) {
@@ -299,6 +303,8 @@ function Export-FinalArtifacts {
             PerfKnee          = $perfKnee
             DeepIsolatedLimit = $deepLimit
             CombinedLimit     = $combLimit
+            DiscoveredFinalCo = [int]$discFinal
+            UserAdjustCo      = $userAdj
             FinalCo           = $finalCo
             BiosSign          = if ($finalCo -le 0) { 'Negative' } else { 'Positive' }
             BiosMagnitude     = [Math]::Abs($finalCo)
@@ -363,7 +369,8 @@ function Export-FinalArtifacts {
     $thermalLabel = if ($isX3d) { "``${effMaxTemp}°C`` **(X3D V-Cache Auto Thermal Cap)**" } else { "``${effMaxTemp}°C``" }
     $upgFrom = [string](Get-Prop $State 'upgradedFromProfile' '')
     $upgSuffix = if (-not [string]::IsNullOrWhiteSpace($upgFrom)) { " *(Deepened from ``$upgFrom`` — Phases 0-3 preserved)*" } else { '' }
-    [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)``$upgSuffix | **Safety Buffer:** ``+$buf`` CO | **Thermal Cap:** $thermalLabel")
+    $dialNote = if ($userSafetyAdd -gt 0) { " | **Safety Margin Dial:** ``+$userSafetyAdd``" } else { '' }
+    [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)``$upgSuffix | **Safety Buffer:** ``+$buf`` CO$dialNote | **Thermal Cap:** $thermalLabel")
     $archStr = if ($archGen) { "$archGen / $codeName" } else { $codeName }
     [void]$md.AppendLine("- **CPU:** $cpuName (``$archStr``, ${coreCount}C/${logicalThreads}T, ${ccds} CCD$(if ($ccds -gt 1) { 's' }), CPUID ``$cpuid``, SMU ``$smuVersion``)")
     $vendorTag = if (-not [string]::IsNullOrWhiteSpace($mbVendor)) { "$mbVendor — " } else { '' }
@@ -503,28 +510,38 @@ function Export-FinalArtifacts {
         [void]$md.AppendLine("")
         [void]$md.AppendLine("## 5. Saved Local Tune History (``state\run_history.json``)")
         [void]$md.AppendLine("")
-        [void]$md.AppendLine("| Completed (UTC) | Profile | Soak | Avg CO | Per-Core CO Map | All-Core (ops/s) | yC-250m | Crashes/Err |")
-        [void]$md.AppendLine("|---|---|---:|---:|---|---:|---:|---:|")
+        [void]$md.AppendLine("| Completed (UTC) | CPU | Profile | Soak | Avg CO | Per-Core CO Map | Rank | All-Core (ops/s) | yC-250m | Crashes/Err |")
+        [void]$md.AppendLine("|---|---|---|---:|---:|---|---|---:|---:|---:|")
         foreach ($h in $runHistoryList) {
             $hTs = ([string](Get-Prop $h 'completedUtc' '')).Replace('T', ' ')
             if ($hTs.Length -gt 19) { $hTs = $hTs.Substring(0, 19) }
+            $hCpu = [string](Get-Prop $h 'cpuName' '—')
+            if ([string]::IsNullOrWhiteSpace($hCpu)) { $hCpu = '—' }
             $hProf = [string](Get-Prop $h 'profileName' '')
             $hFrom = [string](Get-Prop $h 'upgradedFromProfile' '')
             $hProfDisp = if ($hFrom) { "$hProf *(from $hFrom)*" } else { $hProf }
+            $hTier = [string](Get-Prop $h 'siliconTier' '')
+            $hTopPct = Get-Prop $h 'siliconTopPercent' $null
+            $hRankStr = if ($null -ne $hTopPct -and $hTier) { "Top ${hTopPct}% ($hTier)" }
+                        elseif ($null -ne $hTopPct) { "Top ${hTopPct}%" }
+                        elseif ($hTier) { $hTier }
+                        else { '—' }
             $hAc = Get-Prop $h 'allCoreOpsPerSec' $null
             $hYc = Get-Prop $h 'yc250mSec' $null
             $hAcStr = if ($null -ne $hAc) { ([Math]::Round([double]$hAc, 0)).ToString('N0') } else { '—' }
             $hYcStr = if ($null -ne $hYc) { "$([Math]::Round([double]$hYc, 3))s" } else { '—' }
-            [void]$md.AppendLine("| $hTs | $hProfDisp | $(Get-Prop $h 'soakHours' 0)h | **$(Get-Prop $h 'avgFinalCo' 0)** | ``$(Get-Prop $h 'coMap' '')`` | $hAcStr | $hYcStr | $(Get-Prop $h 'hardCrashes' 0) / $(Get-Prop $h 'softErrors' 0) |")
+            [void]$md.AppendLine("| $hTs | $hCpu | $hProfDisp | $(Get-Prop $h 'soakHours' 0)h | **$(Get-Prop $h 'avgFinalCo' 0)** | ``$(Get-Prop $h 'coMap' '')`` | $hRankStr | $hAcStr | $hYcStr | $(Get-Prop $h 'hardCrashes' 0) / $(Get-Prop $h 'softErrors' 0) |")
         }
     }
 
     Set-Content -Path $mdPath -Value $md.ToString() -Encoding utf8NoBOM
 
-    # --- 2. One-click Software Apply Script (with 4-Layer CPU-Swap Silicon Guard!) ---
+    # --- 2. One-click Software Apply Script (ONLY written on COMPLETED runs; never overwrites verified script mid-run!) ---
     $mapStr = ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.FinalCo)" }) -join ','
     $pboArgs = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $pbo) {
+        $pSelName = [string](Get-Prop $pbo 'selectedName' 'BIOS_Current')
+        $pFmaxStepped = [bool](Get-Prop $pbo 'fmaxSteppedDown' $false)
         $pPpt = Get-Prop $pbo 'ppt' $null
         $pTdc = Get-Prop $pbo 'tdc' $null
         $pEdc = Get-Prop $pbo 'edc' $null
@@ -532,7 +549,10 @@ function Export-FinalArtifacts {
         if ($null -ne $pPpt) { $pboArgs.Add("--ppt $pPpt") }
         if ($null -ne $pTdc) { $pboArgs.Add("--tdc $pTdc") }
         if ($null -ne $pEdc) { $pboArgs.Add("--edc $pEdc") }
-        if ($null -ne $pFmax) { $pboArgs.Add("--fmax $pFmax") }
+        # NEVER emit --fmax on ANY X3D CPU (Zen 4 or Zen 5 9950X3D), on BIOS_Current, or when FMax was not stepped down!
+        if ((-not $isX3d) -and ($pSelName -ne 'BIOS_Current') -and $pFmaxStepped -and ($null -ne $pFmax)) {
+            $pboArgs.Add("--fmax $pFmax")
+        }
     }
     # Always enforce effective thermal cap (critical for X3D 87C/90C V-Cache protection!)
     $pboArgs.Add("--tctl $([int]$effMaxTemp)")
@@ -549,8 +569,10 @@ function Export-FinalArtifacts {
     $slotMapSpec = ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$($_.FinalCo)" }) -join ','
     $slotMapSpecEsc = $slotMapSpec.Replace("'", "''")
 
-    $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace('"', '`"')
-    $applyScript = @"
+    $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace("'", "''")
+    $applyScriptWritten = $false
+    if ($statusStr -eq 'COMPLETED') {
+        $applyScript = @"
 #Requires -Version 7.0
 #Requires -RunAsAdministrator
 <#
@@ -597,15 +619,19 @@ foreach (`$entry in (`$tunedSlotMapSpec -split ',')) {
 }
 
 `$relSmuCtl = Join-Path (Split-Path -Path `$PSScriptRoot -Parent) 'bin\SmuCtl\SmuCtl.exe'
+`$pdSmuCtl = Join-Path `$PSScriptRoot 'SmuCtl\SmuCtl.exe'
+`$fallbackSmuCtl = '$escapedFallbackSmu'
 `$smuCtl = if (-not [string]::IsNullOrWhiteSpace(`$SmuCtlPathOverride)) {
     `$SmuCtlPathOverride
+} elseif (Test-Path -Path `$pdSmuCtl) {
+    `$pdSmuCtl
 } elseif (Test-Path -Path `$relSmuCtl) {
     `$relSmuCtl
 } else {
-    "$escapedFallbackSmu"
+    `$fallbackSmuCtl
 }
 if (-not (Test-Path -Path `$smuCtl)) {
-    throw "SmuCtl.exe not found at '`$relSmuCtl' or '$escapedFallbackSmu'."
+    throw "SmuCtl.exe not found at '`$pdSmuCtl', '`$relSmuCtl', or '`$fallbackSmuCtl'."
 }
 
 `$effectiveCoMap = "$mapStr"
@@ -707,7 +733,48 @@ if (`$null -ne `$pboExit -and [int]`$pboExit -ne 0) { Write-Warning "set-pbo ret
 if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: `$effectiveCoMap (exit `$coExit)" }
 Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
 "@
-    Set-Content -Path $applyPath -Value $applyScript -Encoding utf8NoBOM
+        Set-Content -Path $applyPath -Value $applyScript -Encoding utf8NoBOM
+        $applyScriptWritten = $true
+
+        # Refresh boot_auto_apply.json metadata when a COMPLETED run updates coMap/profileName/userSafetyAddCo for the SAME CPU!
+        $bootMetaPath = Join-Path $Config.Paths.StateDir 'boot_auto_apply.json'
+        if (Test-Path -Path $bootMetaPath) {
+            try {
+                $bmHt = Read-JsonShared -Path $bootMetaPath -AsHashtable
+                if ($null -ne $bmHt) {
+                    $bmCpu = Convert-NormalizedCpuName ([string](Get-Prop $bmHt 'cpuName' ''))
+                    $bmCpuid = Convert-NormalizedCpuid ([string](Get-Prop $bmHt 'cpuid' ''))
+                    $curCpuNorm = Convert-NormalizedCpuName $cpuName
+                    $curCpuidNorm = Convert-NormalizedCpuid ([string](Get-Prop $hw 'cpuid' ''))
+                    $sameCpu = ((-not [string]::IsNullOrWhiteSpace($bmCpu)) -and ($bmCpu -ieq $curCpuNorm)) -and
+                               ([string]::IsNullOrWhiteSpace($bmCpuid) -or [string]::IsNullOrWhiteSpace($curCpuidNorm) -or ($bmCpuid -ieq $curCpuidNorm))
+                    if ($sameCpu) {
+                        $bmHt['coMap'] = $mapStr
+                        $bmHt['profileName'] = [string](Get-Prop $State 'profileName' $Config.ProfileName)
+                        $bmHt['userSafetyAddCo'] = $userSafetyAdd
+                        if (-not [string]::IsNullOrWhiteSpace($expSiliconVec)) { $bmHt['siliconVector'] = $expSiliconVec }
+                        $bmHt['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+                        Save-JsonAtomic -Path $bootMetaPath -Data $bmHt
+                        if (Get-Command Sync-BootAutoApplyProgramDataMirror -ErrorAction SilentlyContinue) {
+                            [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $bootMetaPath -Data $bmHt)
+                        }
+                        # Keep ACL-locked %ProgramData%\Undervolty\Apply-FinalOverclock.ps1 synced on same-CPU completion
+                        try {
+                            $isAdmSync = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                            $tmpRootSync = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
+                            $isTempSync = (-not [string]::IsNullOrWhiteSpace($tmpRootSync)) -and $bootMetaPath.StartsWith($tmpRootSync, [System.StringComparison]::OrdinalIgnoreCase)
+                            if ($isAdmSync -and (-not $isTempSync) -and (-not [string]::IsNullOrWhiteSpace($env:ProgramData))) {
+                                $pdApplyPath = Join-Path $env:ProgramData 'Undervolty\Apply-FinalOverclock.ps1'
+                                if (Test-Path -Path (Split-Path -Path $pdApplyPath -Parent)) {
+                                    Copy-Item -Path $applyPath -Destination $pdApplyPath -Force -ErrorAction SilentlyContinue
+                                }
+                            }
+                        } catch {}
+                    }
+                }
+            } catch {}
+        }
+    }
 
     # --- 3. CoreCycler v0.11 compatible reference snippet ---
     $ccValues = ($coreRows | ForEach-Object { "$($_.FinalCo)" }) -join ', '
@@ -736,13 +803,14 @@ startValues = $ccValues
     }
 
     $stateJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $State -Depth 12
-    $rowsJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $coreRows -Depth 6
+    $rowsJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $coreRows.ToArray() -Depth 6
     $metaObj = [ordered]@{
         isX3d               = $isX3d
         archGeneration      = $archGen
         ccds                = $ccds
         effectiveMaxTempC   = $effMaxTemp
         safetyBufferCo      = $buf
+        userSafetyAddCo     = $userSafetyAdd
         biosCheatSheetText  = $cheatText
         biosCheatSheetQrUrl = $cheatQrUrl
         biosCheatSheetQrSvg = $cheatQrSvg
@@ -766,7 +834,6 @@ startValues = $ccValues
     }
     $metaJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $metaObj -Depth 6
 
-    $statusStr = [string](Get-Prop $State 'status' 'RUNNING')
     $statusBadgeClass = if ($statusStr -eq 'COMPLETED') { 'ok' } elseif ($statusStr -like 'ABORTED*') { 'err' } else { 'run' }
     $updatedIso = [DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')
     $thermalBadgeHtml = if ($isX3d) {
@@ -938,8 +1005,8 @@ startValues = $ccValues
     <table id="historyTable">
       <thead>
         <tr>
-          <th>Completed (UTC)</th><th>Profile</th><th class="num">Soak</th>
-          <th class="num">Avg CO</th><th>Per-Core CO Map</th>
+          <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
+          <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
           <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
         </tr>
       </thead>
@@ -1223,15 +1290,21 @@ if (histRows.length > 0) {
   if (hc) hc.style.display = 'block';
   document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
     const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+    const cpuLbl = esc(h.cpuName || '—');
     const profLbl = h.upgradedFromProfile ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>` : esc(h.profileName || '');
+    const rankLbl = (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && h.siliconTier)
+      ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(h.siliconTier)})</span>`
+      : (h.siliconTier ? `<span class="badge">${esc(h.siliconTier)}</span>` : '—');
     const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
     const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
     return `<tr>
       <td class="mono">${esc(dt)}</td>
+      <td style="font-size:12px;">${cpuLbl}</td>
       <td><strong>${profLbl}</strong></td>
       <td class="num">${esc(h.soakHours ?? 0)}h</td>
       <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
       <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+      <td>${rankLbl}</td>
       <td class="num mono">${acVal}</td>
       <td class="num mono">${ycVal}</td>
       <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
@@ -1281,7 +1354,7 @@ document.getElementById('biosGuideBox').innerHTML = `
     return [PSCustomObject]@{
         MarkdownReport = $mdPath
         HtmlDashboard  = $htmlPath
-        ApplyScript    = $applyPath
+        ApplyScript    = if ($applyScriptWritten) { $applyPath } else { $null }
         CoreCyclerIni  = $ccPath
     }
 }

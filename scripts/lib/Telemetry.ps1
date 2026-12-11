@@ -23,7 +23,7 @@ function ConvertTo-OrderedHashtableRecursive {
         foreach ($item in $InputObject) {
             $list.Add((ConvertTo-OrderedHashtableRecursive -InputObject $item))
         }
-        return $list.ToArray()
+        return ,$list.ToArray()
     }
     return $InputObject
 }
@@ -138,11 +138,24 @@ function Get-AnonymousRamSummary {
 }
 
 function Get-PhaseTemperatureSummary {
-    param([Parameter(Mandatory)]$Config)
+    param(
+        [Parameter(Mandatory)]$Config,
+        $State = $null,
+        [string]$SinceUtc = ''
+    )
     $csvPath = $Config.Paths.TelemetryCsv
     $result = [ordered]@{}
     if ([string]::IsNullOrWhiteSpace($csvPath) -or (-not (Test-Path -Path $csvPath))) {
         return $result
+    }
+    $cutoffUtc = [DateTime]::MinValue
+    $sinceVal = if (-not [string]::IsNullOrWhiteSpace($SinceUtc)) {
+        $SinceUtc
+    } elseif ($null -ne $State) {
+        Get-Prop $State 'attemptStartedUtc' (Get-Prop $State 'startedUtc' $null)
+    } else { $null }
+    if ($null -ne $sinceVal) {
+        $cutoffUtc = ConvertFrom-UtcTimestamp -Value $sinceVal
     }
     try {
         $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
@@ -156,6 +169,13 @@ function Get-PhaseTemperatureSummary {
         $rows = @($rawText | ConvertFrom-Csv)
         $acc = @{}
         foreach ($r in $rows) {
+            if ($cutoffUtc -gt [DateTime]::MinValue) {
+                $rowTsVal = Get-Prop $r 'TimestampUtc' $null
+                if ($null -ne $rowTsVal) {
+                    $rowDt = ConvertFrom-UtcTimestamp -Value $rowTsVal
+                    if ($rowDt -gt [DateTime]::MinValue -and $rowDt -lt $cutoffUtc) { continue }
+                }
+            }
             $ph = [string](Get-Prop $r 'Phase' '')
             if ([string]::IsNullOrWhiteSpace($ph)) { continue }
             $t = 0.0
@@ -352,15 +372,13 @@ function Build-AnonymousTelemetryPayload {
 
     # Run duration
     $runDurationMin = $null
-    $startStr = [string](Get-Prop $State 'startedUtc' '')
-    $endStr = [string](Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))
-    if (-not [string]::IsNullOrWhiteSpace($startStr) -and -not [string]::IsNullOrWhiteSpace($endStr)) {
-        try {
-            $dtStart = [DateTime]::Parse($startStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-            $dtEnd   = [DateTime]::Parse($endStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-            $mins = ($dtEnd.ToUniversalTime() - $dtStart.ToUniversalTime()).TotalMinutes
-            if ($mins -ge 0 -and $mins -le 50000) { $runDurationMin = [Math]::Round($mins, 1) }
-        } catch {}
+    $startVal = Get-Prop $State 'startedUtc' $null
+    $endVal = Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' $null)
+    $dtStart = ConvertFrom-UtcTimestamp -Value $startVal
+    $dtEnd = ConvertFrom-UtcTimestamp -Value $endVal
+    if ($dtStart -gt [DateTime]::MinValue -and $dtEnd -gt [DateTime]::MinValue) {
+        $mins = ($dtEnd - $dtStart).TotalMinutes
+        if ($mins -ge 0 -and $mins -le 50000) { $runDurationMin = [Math]::Round($mins, 1) }
     }
 
     # Categorize failures cleanly (zero raw message strings!)
@@ -446,7 +464,7 @@ function Build-AnonymousTelemetryPayload {
         basePeakTempC       = $baseTemp
         finalPeakTempC      = $finTemp
         tempDeltaC          = $tempDelta
-        phaseTemps          = Get-PhaseTemperatureSummary -Config $Config
+        phaseTemps          = Get-PhaseTemperatureSummary -Config $Config -State $State
         cores               = $coreList.ToArray()
         failureBreakdown    = $failureBreakdown
     }
@@ -558,9 +576,15 @@ function Send-UndervoltyTelemetry {
     $slHt = if ($null -ne $slObj) { ConvertTo-OrderedHashtableRecursive -InputObject $slObj } else { $null }
     if ($null -ne $slHt -and (-not $DryRun)) {
         $slHt['computedUtc'] = [DateTime]::UtcNow.ToString('O')
-        $State['siliconLottery'] = $slHt
-        if (-not [string]::IsNullOrWhiteSpace($Config.Paths.StateFile) -and (Test-Path -Path $Config.Paths.StateFile)) {
+        if ($State -is [System.Collections.IDictionary]) {
+            $State['siliconLottery'] = $slHt
             $State['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+        }
+        else {
+            $State | Add-Member -NotePropertyName 'siliconLottery' -NotePropertyValue $slHt -Force
+            $State | Add-Member -NotePropertyName 'updatedUtc' -NotePropertyValue ([DateTime]::UtcNow.ToString('O')) -Force
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Config.Paths.StateFile) -and (Test-Path -Path $Config.Paths.StateFile)) {
             Save-JsonAtomic -Path $Config.Paths.StateFile -Data $State
         }
     }

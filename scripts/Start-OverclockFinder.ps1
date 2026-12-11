@@ -37,6 +37,8 @@ param(
     [switch]$Simulate,
     [switch]$SimIsX3d,
     [switch]$SimDualCcd,
+    [ValidateSet('', 'Zen4', 'Zen5')]
+    [string]$SimArchGeneration = '',
     [string]$SimMbVendor = '',
     [string]$SimMbName = '',
     [string]$SimInitialOffsets = '',
@@ -86,8 +88,8 @@ if ($ResumeOnly) {
         exit 0
     }
     try {
-        $peekState = Get-Content -Path $peekPath -Raw | ConvertFrom-Json -AsHashtable
-        if ([string](Get-Prop $peekState 'status' '') -ne 'RUNNING') {
+        $peekState = Read-JsonShared -Path $peekPath -AsHashtable
+        if ($null -eq $peekState -or [string](Get-Prop $peekState 'status' '') -ne 'RUNNING') {
             exit 0
         }
         # Adopt the saved profileName from state.json so boot recovery always uses the run's true profile
@@ -144,6 +146,7 @@ if ($Simulate) {
         $simInit = @{}
         if ($SimIsX3d) { $simInit['IsX3d'] = $true }
         if ($SimDualCcd) { $simInit['DualCcd'] = $true }
+        if (-not [string]::IsNullOrWhiteSpace($SimArchGeneration)) { $simInit['ArchGeneration'] = $SimArchGeneration }
         if (-not [string]::IsNullOrWhiteSpace($SimMbVendor)) { $simInit['MbVendor'] = $SimMbVendor }
         if (-not [string]::IsNullOrWhiteSpace($SimMbName)) { $simInit['MbName'] = $SimMbName }
         if (-not [string]::IsNullOrWhiteSpace($SimInitialOffsets)) {
@@ -437,6 +440,7 @@ function Invoke-GracefulUserStop {
                 }
             }
         } catch {}
+        Resume-BootProfileTaskAfterRun -State $State
     }
 
     Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
@@ -611,7 +615,7 @@ function Ensure-BackgroundWebDashboard {
         if (-not (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250)) {
             $pwshExe = Resolve-PwshExecutable
             Start-Process -FilePath $pwshExe `
-                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
+                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$webScript`"", '-Port', "$Port", '-NoBrowser') `
                 -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
             for ($i = 0; $i -lt 12; $i++) {
                 Start-Sleep -Milliseconds 200
@@ -748,6 +752,8 @@ function Convert-StateForProfileUpgrade {
         $cs['deepIsolatedLimit'] = $null
         $cs['combinedCandidate'] = $null
         $cs['combinedLimit'] = $null
+        $cs['discoveredFinalCo'] = $null
+        $cs['userAdjustCo'] = 0
         $cs['finalRecommendedCo'] = $null
         $cs['consecutiveCrashes'] = 0
     }
@@ -768,6 +774,8 @@ function Convert-StateForProfileUpgrade {
 
     $State['profileName'] = $NewProfile
     $State['safetyBufferCo'] = Get-EffectiveSafetyBufferCo
+    $State['userSafetyAddCo'] = 0
+    $State['attemptStartedUtc'] = [DateTime]::UtcNow.ToString('O')
     $State['includeCinebench'] = ($IncludeCinebench -or [bool](Get-Prop $cfg.Profile 'includeCinebench' $false))
     $State['status'] = 'RUNNING'
     $State['completedUtc'] = $null
@@ -862,6 +870,142 @@ function Ensure-ResumeScheduledTask {
     }
 }
 
+function Convert-SmuInfoToIdentity {
+    param([Parameter(Mandatory)]$HwInfo)
+    $c = Get-Prop $HwInfo 'cpu' $null
+    $t = Get-Prop $HwInfo 'topology' $null
+    return [PSCustomObject]@{
+        CpuName        = Convert-NormalizedCpuName ([string](Get-Prop $c 'name' ''))
+        Cpuid          = Convert-NormalizedCpuid ([string](Get-Prop $c 'cpuid' ''))
+        PhysicalCores  = [int](Get-Prop $t 'physicalCores' 0)
+        LogicalThreads = [int](Get-Prop $t 'logicalThreads' 0)
+        IsX3d          = [bool](Get-Prop $c 'isX3d' $false)
+        Source         = 'smuctl'
+    }
+}
+
+function Suspend-BootProfileTaskForActiveRun {
+    param([hashtable]$State = $null)
+    if ($Simulate) { return }
+    try {
+        $bt = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+        if ($null -ne $bt -and [string]$bt.State -ine 'Disabled') {
+            Disable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null
+            $pauseFlag = Join-Path $cfg.Paths.StateDir 'boot_task_paused_by_run.json'
+            $hw = if ($null -ne $State) { Get-Prop $State 'hardware' $null } else { $null }
+            Save-JsonAtomic -Path $pauseFlag -Data ([ordered]@{
+                pausedUtc = [DateTime]::UtcNow.ToString('O')
+                cpuName   = if ($null -ne $hw) { [string](Get-Prop $hw 'cpuName' '') } else { '' }
+                cpuid     = if ($null -ne $hw) { [string](Get-Prop $hw 'cpuid' '') } else { '' }
+            })
+            Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_PAUSED_FOR_RUN' -Level 'INFO' `
+                -Message "Temporarily paused 'Undervolty-ApplyBootProfile' during active tuning run (will auto re-enable on same-CPU completion)."
+        }
+    } catch {}
+}
+
+function Resume-BootProfileTaskAfterRun {
+    param([Parameter(Mandatory)][hashtable]$State)
+    if ($Simulate) { return }
+    $pauseFlag = Join-Path $cfg.Paths.StateDir 'boot_task_paused_by_run.json'
+    if (-not (Test-Path -Path $pauseFlag)) { return }
+    try {
+        $metaPath = Join-Path $cfg.Paths.StateDir 'boot_auto_apply.json'
+        $meta = Read-JsonShared -Path $metaPath
+        $sameCpu = $true
+        if ($null -ne $meta -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $meta 'cpuName' '')))) {
+            $curHw = Get-Prop $State 'hardware' $null
+            $liveId = [PSCustomObject]@{
+                CpuName       = [string](Get-Prop $curHw 'cpuName' '')
+                Cpuid         = [string](Get-Prop $curHw 'cpuid' '')
+                PhysicalCores = [int](Get-Prop $curHw 'physicalCores' 0)
+            }
+            $pseudoOld = @{
+                simulated = $false
+                hardware  = @{
+                    cpuName       = [string](Get-Prop $meta 'cpuName' '')
+                    cpuid         = [string](Get-Prop $meta 'cpuid' '')
+                    physicalCores = [int](Get-Prop $meta 'physicalCores' 0)
+                }
+            }
+            $cmp = Test-StateMatchesHardware -State $pseudoOld -LiveIdentity $liveId
+            if ($cmp.IsCpuMismatch) { $sameCpu = $false }
+        }
+        if ($sameCpu) {
+            $bt = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+            if ($null -ne $bt) {
+                Enable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null
+                Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_REENABLED' -Level 'INFO' `
+                    -Message "Re-enabled 'Undervolty-ApplyBootProfile' for matching CPU."
+            }
+        }
+        else {
+            Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_KEPT_DISABLED_CPU_SWAP' -Level 'WARN' `
+                -Message "Kept 'Undervolty-ApplyBootProfile' disabled because CPU changed since it was installed."
+        }
+        Remove-Item -Path $pauseFlag -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Invoke-ArchiveCpuSwapState {
+    param(
+        [Parameter(Mandatory)][hashtable]$OldState,
+        [Parameter(Mandatory)][string]$StateFilePath,
+        [Parameter(Mandatory)]$LiveHwInfo,
+        [Parameter(Mandatory)][string]$MismatchReason
+    )
+    # 1. Preserve completed old-CPU tune into run_history.json before archiving state.json
+    if ([string](Get-Prop $OldState 'status' '') -eq 'COMPLETED' -and (-not [bool](Get-Prop $OldState 'simulated' $false))) {
+        try {
+            if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
+                Sync-CompletedRunHistory -Config $cfg -CurrentState $OldState | Out-Null
+            }
+        } catch {}
+    }
+
+    # 2. Archive mismatched state.json -> state.json.cpu-swap.<ts>
+    $ts = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+    $swapArchive = "$StateFilePath.cpu-swap.$ts"
+    if (Test-Path -Path $StateFilePath) {
+        Move-Item -Path $StateFilePath -Destination $swapArchive -Force
+    }
+    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'boot_task_paused_by_run.json') -Force -ErrorAction SilentlyContinue
+
+    # 3. Rotate logs\telemetry.csv so old CPU temperatures never contaminate new CPU charts/telemetry
+    [void](Invoke-RotateTelemetryCsv -Config $cfg)
+
+    # 4. Disable stale Undervolty-ApplyBootProfile task & mark boot_auto_apply.json DISABLED_CPU_CHANGED
+    $metaPath = Join-Path $cfg.Paths.StateDir 'boot_auto_apply.json'
+    if (Test-Path -Path $metaPath) {
+        try {
+            $metaHt = Read-JsonShared -Path $metaPath -AsHashtable
+            if ($null -ne $metaHt) {
+                $metaHt['installed'] = $false
+                $metaHt['status'] = 'DISABLED_CPU_CHANGED'
+                $metaHt['lastGuardStatus'] = 'CPU_CHANGED'
+                $metaHt['detail'] = $MismatchReason
+                $metaHt['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+                Save-JsonAtomic -Path $metaPath -Data $metaHt
+                [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $metaHt)
+            }
+        } catch {}
+    }
+    if (-not $Simulate) {
+        try {
+            foreach ($btn in @('Undervolty-ApplyBootProfile', 'UndervoltFinder-ApplyBootProfile')) {
+                $bt = Get-ScheduledTask -TaskName $btn -ErrorAction SilentlyContinue
+                if ($null -ne $bt -and [string]$bt.State -ine 'Disabled') {
+                    Disable-ScheduledTask -TaskName $btn -ErrorAction SilentlyContinue | Out-Null
+                }
+            }
+        } catch {}
+    }
+
+    Write-RunEvent -Config $cfg -EventType 'CPU_SWAP_STATE_ARCHIVED' -Level 'WARN' `
+        -Message "New CPU detected ($MismatchReason)! Preserved previous tune in run_history.json, archived state to $swapArchive, rotated telemetry.csv, and disabled stale boot auto-apply."
+}
+
 function Invoke-LivePreFlightChecks {
     param([Parameter(Mandatory)][hashtable]$State)
     if ($Simulate) { return }
@@ -887,9 +1031,17 @@ function Invoke-LivePreFlightChecks {
             -Message "3D V-Cache processor detected ($(Get-Prop $State.hardware 'archGeneration' 'Zen4')): auto thermal cap clamped to ${effMaxTemp}C (config max $($cfg.Safety.maxTempC)C)."
     }
 
-    # 3. Check live BIOS FMax vs saved state FMax (detects Clear CMOS or BIOS profile reset on resume)
+    # 3. Verify live CPU identity matches state.json AND check live BIOS FMax drift
     try {
         $liveHw = Get-SmuInfoWithRetry
+        $liveId = Convert-SmuInfoToIdentity -HwInfo $liveHw
+        $hwCheck = Test-StateMatchesHardware -State $State -LiveIdentity $liveId
+        if ($hwCheck.IsCpuMismatch) {
+            try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+            Write-RunEvent -Config $cfg -EventType 'CPU_SWAP_PREFLIGHT_ABORT' -Level 'ERROR' `
+                -Message "Pre-flight CPU identity mismatch ($($hwCheck.Reason)) — refusing to apply saved CO state onto different hardware!"
+            throw "CPU_SWAP_DETECTED in Invoke-LivePreFlightChecks: $($hwCheck.Reason)"
+        }
         $liveFmax = [int](Get-Prop $liveHw.pbo 'fmaxMhz' 0)
         $savedFmax = [int](Get-Prop $State.hardware 'initialFmaxMhz' 0)
         if ($liveFmax -gt 0 -and $savedFmax -gt 0 -and [Math]::Abs($liveFmax - $savedFmax) -ge 50) {
@@ -898,6 +1050,7 @@ function Invoke-LivePreFlightChecks {
         }
     }
     catch {
+        if ($_.Exception.Message -match 'CPU_SWAP_DETECTED') { throw }
         Write-RunEvent -Config $cfg -EventType 'PREFLIGHT_HW_WARN' -Level 'WARN' `
             -Message "Live hardware pre-flight check warning: $($_.Exception.Message)"
     }
@@ -1002,6 +1155,8 @@ function New-InitialState {
             combinedCandidate     = $null
             combinedLimit         = $null
             # Phase 6/7 final
+            discoveredFinalCo     = $null
+            userAdjustCo          = 0
             finalRecommendedCo    = $null
             # Counters & anti-bootloop tracking
             hardCrashes           = 0
@@ -1024,16 +1179,19 @@ function New-InitialState {
         }
     }
 
+    $nowUtcIso = [DateTime]::UtcNow.ToString('O')
     $initState = [ordered]@{
         schemaVersion      = 2
         status             = 'RUNNING'
         profileName        = $cfg.ProfileName
         safetyBufferCo     = $bufCo
+        userSafetyAddCo    = 0
         includeCinebench   = $includeCb
         startFromCurrentCo = [bool]$StartFromCurrentCo
         simulated          = [bool]$Simulate
-        startedUtc         = [DateTime]::UtcNow.ToString('O')
-        updatedUtc         = [DateTime]::UtcNow.ToString('O')
+        startedUtc         = $nowUtcIso
+        attemptStartedUtc  = $nowUtcIso
+        updatedUtc         = $nowUtcIso
         currentPhase       = 'Phase0_Baseline'
         progress           = [ordered]@{
             phaseIndex            = 0
@@ -1098,8 +1256,11 @@ function Apply-ActivePboEnvelope {
     $pbo = Get-Prop $State 'pboEnvelope' $null
     if ($null -eq $pbo) { return }
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
-    $isZen4X3d = ([bool](Get-Prop $State.hardware 'isX3d' $false)) -and ([string](Get-Prop $State.hardware 'archGeneration' 'Zen4') -eq 'Zen4')
-    $fmaxArg = if ($isZen4X3d) { $null } else { Get-Prop $pbo 'fmaxMhz' $null }
+    $isX3d = [bool](Get-Prop $State.hardware 'isX3d' $false)
+    $selName = [string](Get-Prop $pbo 'selectedName' 'BIOS_Current')
+    $fmaxSteppedDown = [bool](Get-Prop $pbo 'fmaxSteppedDown' $false)
+    # NEVER send --fmax on ANY X3D CPU (Zen 4 or Zen 5 dual-CCD 9950X3D), on BIOS_Current, or when FMax was not stepped down!
+    $fmaxArg = if ($isX3d -or $selName -eq 'BIOS_Current' -or (-not $fmaxSteppedDown)) { $null } else { Get-Prop $pbo 'fmaxMhz' $null }
     $null = Set-SmuPbo -Config $cfg `
         -Ppt (Get-Prop $pbo 'ppt' $null) `
         -Tdc (Get-Prop $pbo 'tdc' $null) `
@@ -1223,7 +1384,9 @@ function Record-FailureAndBackoff {
         [Nullable[int]]$TargetCore = $null,
         [Nullable[int]]$CandidateOffset = $null,
         [int]$AttributedCore = -1,
-        [int]$FailedStageIdx = -1
+        [int]$FailedStageIdx = -1,
+        [string]$TestName = '',
+        [int[]]$CandidateCores = @()
     )
     $isHard = ($ErrorType -eq 'HARD_CRASH')
     $step = if ($isHard) { [int]$cfg.Safety.hardCrashBackoffStep } else { [int]$cfg.Safety.softErrorBackoffStep }
@@ -1305,9 +1468,16 @@ function Record-FailureAndBackoff {
             }
         }
         'Phase1_PboEnvelope' {
+            $candName = if ($TestName -match '^PBO-(.+)$') {
+                $Matches[1]
+            } elseif ($Reason -match 'PBO-([^\s\)]+)') {
+                $Matches[1]
+            } else {
+                $Reason
+            }
             $runs = [System.Collections.Generic.List[object]]::new()
             foreach ($r in @(Get-Prop $State 'pboSweepRuns' @())) { $runs.Add($r) }
-            $runs.Add([ordered]@{ name = $Reason; ok = $false; failed = $true })
+            $runs.Add([ordered]@{ name = $candName; ok = $false; failed = $true; reason = $Reason })
             $State['pboSweepRuns'] = $runs.ToArray()
         }
         'Phase2_BinarySearch' {
@@ -1329,7 +1499,8 @@ function Record-FailureAndBackoff {
                 $cs = $State.cores["$coreIdx"]
                 $safeFloor = [Math]::Min($coMax, [int]$CandidateOffset + $step)
                 $cs['roughLimit'] = [Math]::Max([int](Get-Prop $cs 'roughLimit' $safeFloor), $safeFloor)
-                $cs['perfKnee'] = $cs.roughLimit
+                $cs['perfKnee'] = [int]$cs.roughLimit
+                $cs['deepCandidate'] = [int]$cs.roughLimit
                 $cs['perfCurveDone'] = $true
             }
         }
@@ -1390,7 +1561,15 @@ function Record-FailureAndBackoff {
                     -Message "Attributed combined failure to Core $coreIdx -> backed off to $next."
             }
             else {
-                $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                $scopeCores = if (@($CandidateCores).Count -gt 0) {
+                    @($CandidateCores | Where-Object { $_ -ge 0 -and $_ -lt $physCores })
+                } else {
+                    @(0..($physCores - 1))
+                }
+                $eligible = @($scopeCores | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                if ($eligible.Count -eq 0 -and @($CandidateCores).Count -gt 0) {
+                    $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                }
                 if ($eligible.Count -eq 0) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "All cores reached maximum positive offset CO=$coMax and Phase 5 Combined Validation still failed ($Reason)"
@@ -1417,6 +1596,7 @@ function Record-FailureAndBackoff {
                         -Reason "Core $coreIdx failed Phase 6 Long Soak even at maximum positive offset CO=$coMax ($Reason)"
                 }
                 $next = [Math]::Min($coMax, $cur + [Math]::Max(1, $step))
+                $cs['discoveredFinalCo'] = $next
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF' -Level 'WARN' `
                     -Message "Soak failure on Core $coreIdx -> adjusted finalRecommendedCo to $next."
@@ -1430,6 +1610,7 @@ function Record-FailureAndBackoff {
                 $c = $eligible[0]
                 $cs = $State.cores["$c"]
                 $next = [Math]::Min($coMax, [int]$cs.finalRecommendedCo + [Math]::Max(1, $step))
+                $cs['discoveredFinalCo'] = $next
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF_UNATTRIBUTED' -Level 'WARN' `
                     -Message "Unattributed soak failure -> adjusted most aggressive Core $c to $next."
@@ -1453,9 +1634,10 @@ function Resolve-InterruptedTest {
     if ($null -eq $act) { return }
 
     $currentBootUtc = Get-SystemBootTimeUtc
-    $prevBootUtc = [DateTime]::Parse([string]$act.bootTimeUtc).ToUniversalTime()
-    $startedUtc = [DateTime]::Parse([string]$act.startedUtc).ToUniversalTime()
-    $wasReboot = ([bool](Get-Prop $act 'simulatedReboot' $false)) -or ($currentBootUtc -gt $prevBootUtc.AddSeconds(5))
+    $prevBootUtc = ConvertFrom-UtcTimestamp -Value (Get-Prop $act 'bootTimeUtc' $null)
+    $startedUtc = ConvertFrom-UtcTimestamp -Value (Get-Prop $act 'startedUtc' $null)
+    if ($startedUtc -eq [DateTime]::MinValue) { $startedUtc = [DateTime]::UtcNow.AddMinutes(-15) }
+    $wasReboot = ([bool](Get-Prop $act 'simulatedReboot' $false)) -or ($prevBootUtc -gt [DateTime]::MinValue -and $currentBootUtc -gt $prevBootUtc.AddSeconds(5))
     $apicMap = Get-ApicToCoreMap -State $State
 
     if ($wasReboot) {
@@ -1477,11 +1659,18 @@ function Resolve-InterruptedTest {
         if (@($forensics.BugChecks).Count -gt 0) { $reason += " (BugCheck: $($forensics.BugChecks[0].Message))" }
 
         $failedStageIdx = [int](Get-Prop $act 'stageCanonicalIdx' -1)
+        $actTestName = [string](Get-Prop $act 'testName' '')
+        $partialSubset = @()
+        if ($actTestName -match '^Combined-Partial-([\d_]+)$') {
+            $partialSubset = @($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+        }
         Record-FailureAndBackoff -State $State -Phase $act.phase -Reason $reason -ErrorType 'HARD_CRASH' `
             -TargetCore (Get-Prop $act 'targetCore' $null) `
             -CandidateOffset (Get-Prop $act 'candidateOffset' $null) `
             -AttributedCore $forensics.AttributedCore `
-            -FailedStageIdx $failedStageIdx
+            -FailedStageIdx $failedStageIdx `
+            -TestName $actTestName `
+            -CandidateCores $partialSubset
     }
     else {
         Write-RunEvent -Config $cfg -Phase $act.phase -EventType 'RESUME_INTERRUPTED' -Level 'INFO' `
@@ -1859,18 +2048,19 @@ function Invoke-Phase1PboEnvelope {
                 -Reason "Every PBO candidate failed at stock CO=0 (first error: $(Get-Prop $nonThermalFails[0] 'reason' 'unknown'))"
         }
         $State['pboEnvelope'] = [ordered]@{
-            selectedName = 'BIOS_Current'
-            ppt          = $null
-            tdc          = $null
-            edc          = $null
-            fmaxMhz      = $baseFmax
-            scalar       = $scalar
+            selectedName    = 'BIOS_Current'
+            ppt             = $null
+            tdc             = $null
+            edc             = $null
+            fmaxMhz         = $baseFmax
+            fmaxSteppedDown = $false
+            scalar          = $scalar
         }
     }
     else {
         $bestFmax = $baseFmax
-        $isZen4X3d = ([bool](Get-Prop $State.hardware 'isX3d' $false)) -and ([string](Get-Prop $State.hardware 'archGeneration' 'Zen4') -eq 'Zen4')
-        if (-not $isZen4X3d -and $baseFmax -gt 4750 -and (-not (Get-Prop $winner 'thermalOk' $true))) {
+        $isX3d = [bool](Get-Prop $State.hardware 'isX3d' $false)
+        if (-not $isX3d -and $baseFmax -gt 4750 -and (-not (Get-Prop $winner 'thermalOk' $true))) {
             foreach ($drop in @($cfg.PboSweep.testFmaxStepsDownMhz | Where-Object { $_ -gt 0 })) {
                 $tryFmax = $baseFmax - [int]$drop
                 Set-SmuPbo -Config $cfg -Ppt $winner.ppt -Tdc $winner.tdc -Edc $winner.edc -Fmax $tryFmax -Scalar $scalar | Out-Null
@@ -1881,13 +2071,15 @@ function Invoke-Phase1PboEnvelope {
                 }
             }
         }
+        $fmaxSteppedDown = (-not $isX3d) -and ($bestFmax -gt 0) -and ($baseFmax -gt 0) -and ($bestFmax -lt $baseFmax)
         $State['pboEnvelope'] = [ordered]@{
-            selectedName = $winner.name
-            ppt          = $winner.ppt
-            tdc          = $winner.tdc
-            edc          = $winner.edc
-            fmaxMhz      = $bestFmax
-            scalar       = $scalar
+            selectedName    = $winner.name
+            ppt             = $winner.ppt
+            tdc             = $winner.tdc
+            edc             = $winner.edc
+            fmaxMhz         = $bestFmax
+            fmaxSteppedDown = [bool]$fmaxSteppedDown
+            scalar          = $scalar
         }
     }
 
@@ -2071,6 +2263,7 @@ function Invoke-Phase3ClockStretchMap {
             if ($eSc -gt $runningPeak) { $runningPeak = $eSc }
         }
 
+        $coreFailedInPhase3 = $false
         foreach ($co in $orderedPts) {
             if ($doneCo -contains $co) { continue }
             if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase3_ClockStretchMap' }
@@ -2095,6 +2288,7 @@ function Invoke-Phase3ClockStretchMap {
                 Record-FailureAndBackoff -State $State -Phase 'Phase3_ClockStretchMap' `
                     -Reason "MicroBench checksum failure at CO=$co" -ErrorType 'CALC_ERROR' `
                     -TargetCore $k -CandidateOffset $co -AttributedCore $k
+                $coreFailedInPhase3 = $true
                 break
             }
 
@@ -2116,8 +2310,14 @@ function Invoke-Phase3ClockStretchMap {
                 -Message "Core $k CO=${co}: $($mb.ScoreOpsPerSec) ops/s | Eff/Rep=$($mb.EffectiveMhz)/$($mb.ReportedMhz) MHz (ratio=$($mb.StretchRatio))"
         }
 
+        if ($coreFailedInPhase3) {
+            Write-RunEvent -Config $cfg -Phase 'Phase3_ClockStretchMap' -EventType 'CORE_KNEE' -Level 'WARN' `
+                -Message "Core $k Phase 3 backed off to perfKnee=$($cs.perfKnee), roughLimit=$($cs.roughLimit) -> Phase 4 start=$($cs.deepCandidate)"
+            continue
+        }
+
         $kneeEval = Select-ClockStretchKnee -CurvePoints @(Get-Prop $cs 'perfCurve' @()) `
-            -RoughLimit $rough -MinStretchRatio $minRatio -PerfDropPct $dropPct
+            -RoughLimit ([int]$cs.roughLimit) -MinStretchRatio $minRatio -PerfDropPct $dropPct
         $kneeCo = [int]$kneeEval.KneeCo
         if ($null -ne $kneeEval.TriggeredAt) {
             $tp = $kneeEval.TriggeredAt
@@ -2405,6 +2605,7 @@ function Invoke-Phase5CombinedValidation {
             $partSec = [int]$cfg.Profile.combinedPartialLoadSecEach
             $partTests = if ($partSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
             $res = [PSCustomObject]@{ Passed = $true; Status = 'PASS'; Reason = ''; OffendingCore = -1 }
+            $failedPartialSubset = @()
             foreach ($sub in $subsets) {
                 if ($sub.Count -eq 0) { continue }
                 if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
@@ -2421,7 +2622,10 @@ function Invoke-Phase5CombinedValidation {
                     -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
                 Reset-SmuCo -Config $cfg | Out-Null
                 End-GuardedTest -State $State
-                if (-not $res.Passed) { break }
+                if (-not $res.Passed) {
+                    $failedPartialSubset = @($sub)
+                    break
+                }
             }
         }
         elseif ($stage -eq 3) {
@@ -2454,11 +2658,15 @@ function Invoke-Phase5CombinedValidation {
             # All 4 combined stages passed! Lock combinedLimit and apply per-profile safetyBufferCo
             $buf = Get-EffectiveSafetyBufferCo
             $State['safetyBufferCo'] = $buf
+            $State['userSafetyAddCo'] = 0
             $coMax = [int]$State.hardware.coMax
             for ($i = 0; $i -lt $physCores; $i++) {
                 $cs = $State.cores["$i"]
                 $cs['combinedLimit'] = [int]$cs.combinedCandidate
-                $cs['finalRecommendedCo'] = [Math]::Min($coMax, [int]$cs.combinedLimit + $buf)
+                $discCo = [Math]::Min($coMax, [int]$cs.combinedLimit + $buf)
+                $cs['discoveredFinalCo'] = $discCo
+                $cs['userAdjustCo'] = 0
+                $cs['finalRecommendedCo'] = Resolve-EffectiveCoreCo -DiscoveredFinalCo $discCo -UserSafetyAddCo 0 -UserAdjustCo 0
             }
             $State.combined['done'] = $true
             Update-RunProgress -State $State -ActiveStageLabel 'Phase 5 Passed — Locking Limits'
@@ -2479,9 +2687,10 @@ function Invoke-Phase5CombinedValidation {
         else {
             $attr = if ($res.OffendingCore -ge 0) { $res.OffendingCore } else { -1 }
             $candOff = if ($attr -ge 0) { $map["$attr"] } else { $null }
+            $subsetScope = if ($stage -eq 2 -and (Get-Variable -Name 'failedPartialSubset' -ErrorAction SilentlyContinue)) { @($failedPartialSubset) } else { @() }
             Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
                 -Reason $res.Reason -ErrorType $res.Status -TargetCore $(if ($attr -ge 0) { $attr } else { $null }) `
-                -CandidateOffset $candOff -AttributedCore $attr
+                -CandidateOffset $candOff -AttributedCore $attr -CandidateCores $subsetScope
         }
     }
 
@@ -2678,7 +2887,7 @@ function Invoke-Phase7FinalReport {
         } catch {}
     }
 
-    # Cleanly disable startup Scheduled Task if it exists (non-fatal)
+    # Cleanly disable startup Scheduled Task if it exists (non-fatal) and re-enable boot task if paused for same CPU
     if (-not $Simulate) {
         try {
             foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
@@ -2690,6 +2899,7 @@ function Invoke-Phase7FinalReport {
                 }
             }
         } catch {}
+        Resume-BootProfileTaskAfterRun -State $State
     }
 
     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'COMPLETED' -Level 'SUCCESS' `
@@ -2718,85 +2928,140 @@ try {
     if ($Fresh) {
         Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
         if (Test-Path $stateFile) {
-            $archive = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
-            Move-Item -Path $stateFile -Destination $archive -Force
-            Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Message "Archived previous state to $archive"
+            $oldFreshSt = Read-JsonShared -Path $stateFile -AsHashtable
+            $handledAsSwap = $false
+            if ($null -ne $oldFreshSt) {
+                try {
+                    $freshHwInfo = Get-SmuInfoWithRetry
+                    $freshLiveId = Convert-SmuInfoToIdentity -HwInfo $freshHwInfo
+                    $freshHwMatch = Test-StateMatchesHardware -State $oldFreshSt -LiveIdentity $freshLiveId
+                    if ($freshHwMatch.IsCpuMismatch) {
+                        Invoke-ArchiveCpuSwapState -OldState $oldFreshSt -StateFilePath $stateFile -LiveHwInfo $freshHwInfo -MismatchReason $freshHwMatch.Reason
+                        $handledAsSwap = $true
+                    }
+                } catch {}
+                if (-not $handledAsSwap) {
+                    if ([string](Get-Prop $oldFreshSt 'status' '') -eq 'COMPLETED' -and (-not [bool](Get-Prop $oldFreshSt 'simulated' $false))) {
+                        try {
+                            if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
+                                Sync-CompletedRunHistory -Config $cfg -CurrentState $oldFreshSt | Out-Null
+                            }
+                        } catch {}
+                    }
+                }
+            }
+            if (-not $handledAsSwap -and (Test-Path $stateFile)) {
+                $archive = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+                Move-Item -Path $stateFile -Destination $archive -Force
+                Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Message "Archived previous state to $archive"
+            }
         }
+        [void](Invoke-RotateTelemetryCsv -Config $cfg)
     }
 
     $loadedExisting = Test-Path $stateFile
     [hashtable]$state = if ($loadedExisting) {
-        $tmpState = (Get-Content -Path $stateFile -Raw | ConvertFrom-Json -AsHashtable)
+        $tmpState = Read-JsonShared -Path $stateFile -AsHashtable
+        if ($null -eq $tmpState) { throw "Existing state file '$stateFile' could not be parsed as JSON." }
         $savedStatus = [string](Get-Prop $tmpState 'status' '')
         $savedProf = [string](Get-Prop $tmpState 'profileName' '')
-        $updatedStr = [string](Get-Prop $tmpState 'updatedUtc' (Get-Prop $tmpState 'startedUtc' ''))
+        $updatedVal = Get-Prop $tmpState 'updatedUtc' (Get-Prop $tmpState 'startedUtc' $null)
         $ageHours = 0.0
-        if (-not [string]::IsNullOrWhiteSpace($updatedStr)) {
-            try {
-                $dtUpd = [DateTime]::Parse($updatedStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-                $ageHours = ([DateTime]::UtcNow - $dtUpd.ToUniversalTime()).TotalHours
-            } catch {}
+        $dtUpd = ConvertFrom-UtcTimestamp -Value $updatedVal
+        if ($dtUpd -gt [DateTime]::MinValue) {
+            $ageHours = ([DateTime]::UtcNow - $dtUpd).TotalHours
         }
 
-        $upgradedInPlace = $false
-        if (-not $ResumeOnly -and -not $Fresh -and $UpgradeFromPrevious) {
-            $upgCheck = Test-CanUpgradeStateToProfile -State $tmpState -TargetProfile $Profile
-            if ($upgCheck.CanUpgrade) {
-                Convert-StateForProfileUpgrade -State $tmpState -NewProfile $Profile -StateFilePath $stateFile
-                $upgradedInPlace = $true
+        # Hardware CPU-Swap Check BEFORE resuming or upgrading any existing state.json!
+        $liveHwInfo = Get-SmuInfoWithRetry
+        $liveId = Convert-SmuInfoToIdentity -HwInfo $liveHwInfo
+        $hwMatch = Test-StateMatchesHardware -State $tmpState -LiveIdentity $liveId
+        if ($hwMatch.IsCpuMismatch) {
+            Invoke-ArchiveCpuSwapState -OldState $tmpState -StateFilePath $stateFile -LiveHwInfo $liveHwInfo -MismatchReason $hwMatch.Reason
+            if ($ResumeOnly) {
+                if (-not $Simulate) {
+                    try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
+                }
+                Write-RunEvent -Config $cfg -EventType 'CPU_SWAP_ABORT_RESUME' -Level 'WARN' `
+                    -Message "Aborted -ResumeOnly because CPU changed ($($hwMatch.Reason)); old state archived safely."
+                exit 0
             }
-            else {
-                Write-RunEvent -Config $cfg -EventType 'STATE_UPGRADE_SKIPPED' -Level 'WARN' `
-                    -Message "Cannot deepen existing state into '$Profile' ($($upgCheck.Reason)); falling back to standard initialization."
-            }
-        }
-
-        if ($upgradedInPlace) {
-            $tmpState
+            $init = New-InitialState -HwInfo $liveHwInfo
+            Save-State -State $init
+            Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
+                -Message "Initialized fresh run after CPU swap for $($liveHwInfo.cpu.name) ($($liveHwInfo.topology.physicalCores)C/$($liveHwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
+            $init
         }
         else {
-            $autoArchiveReason = ''
-            if ($savedStatus -like 'ABORTED*') {
-                $autoArchiveReason = "previous aborted state ($savedStatus)"
-            }
-            elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
-                $autoArchiveReason = "previous COMPLETED $savedProf run"
-            }
-            elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
-                $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
-            }
-            elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
-                $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
+            $upgradedInPlace = $false
+            if (-not $ResumeOnly -and -not $Fresh -and $UpgradeFromPrevious) {
+                $upgCheck = Test-CanUpgradeStateToProfile -State $tmpState -TargetProfile $Profile -LiveIdentity $liveId
+                if ($upgCheck.CanUpgrade) {
+                    Convert-StateForProfileUpgrade -State $tmpState -NewProfile $Profile -StateFilePath $stateFile
+                    $upgradedInPlace = $true
+                }
+                else {
+                    Write-RunEvent -Config $cfg -EventType 'STATE_UPGRADE_SKIPPED' -Level 'WARN' `
+                        -Message "Cannot deepen existing state into '$Profile' ($($upgCheck.Reason)); falling back to standard initialization."
+                }
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($autoArchiveReason)) {
-                Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
-                $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
-                Move-Item -Path $stateFile -Destination $archivedPath -Force
-                Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
-                    -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
-                $hwInfo = Get-SmuInfoWithRetry
-                $init = New-InitialState -HwInfo $hwInfo
-                Save-State -State $init
-                Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
-                    -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
-                $init
+            if ($upgradedInPlace) {
+                $tmpState
             }
             else {
-                # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
-                if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
-                if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
-                if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
-                Clamp-LoadedStateSafetyBounds -State $tmpState
-                if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
-                    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
-                    $tmpState['status'] = 'RUNNING'
-                    Save-State -State $tmpState
-                    Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+                $autoArchiveReason = ''
+                if ($savedStatus -like 'ABORTED*') {
+                    $autoArchiveReason = "previous aborted state ($savedStatus)"
                 }
-                if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
-                Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
-                $tmpState
+                elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
+                    $autoArchiveReason = "previous COMPLETED $savedProf run"
+                }
+                elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
+                    $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
+                }
+                elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
+                    $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($autoArchiveReason)) {
+                    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                    if ($savedStatus -eq 'COMPLETED' -and (-not [bool](Get-Prop $tmpState 'simulated' $false))) {
+                        try {
+                            if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
+                                Sync-CompletedRunHistory -Config $cfg -CurrentState $tmpState | Out-Null
+                            }
+                        } catch {}
+                    }
+                    $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+                    Move-Item -Path $stateFile -Destination $archivedPath -Force
+                    [void](Invoke-RotateTelemetryCsv -Config $cfg)
+                    Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
+                        -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
+                    $init = New-InitialState -HwInfo $liveHwInfo
+                    Save-State -State $init
+                    Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
+                        -Message "Initialized new run for $($liveHwInfo.cpu.name) ($($liveHwInfo.topology.physicalCores)C/$($liveHwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
+                    $init
+                }
+                else {
+                    # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
+                    if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
+                    if (-not $tmpState.ContainsKey('userSafetyAddCo')) { $tmpState['userSafetyAddCo'] = 0 }
+                    if (-not $tmpState.ContainsKey('attemptStartedUtc')) { $tmpState['attemptStartedUtc'] = [string](Get-Prop $tmpState 'startedUtc' ([DateTime]::UtcNow.ToString('O'))) }
+                    if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
+                    if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
+                    Clamp-LoadedStateSafetyBounds -State $tmpState
+                    if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
+                        Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                        $tmpState['status'] = 'RUNNING'
+                        Save-State -State $tmpState
+                        Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+                    }
+                    if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
+                    Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
+                    $tmpState
+                }
             }
         }
     } else {
@@ -2814,6 +3079,9 @@ try {
         Export-FinalArtifacts -Config $cfg -State $state | Out-Null
         exit 0
     }
+
+    # Temporarily pause Undervolty-ApplyBootProfile so it can never collide with Undervolty-Resume during active runs
+    Suspend-BootProfileTaskForActiveRun -State $state
 
     # Ensure zero-AutoLogon SYSTEM AtStartup (+AtLogOn fallback) crash-resume task & UI notifier are armed
     Ensure-ResumeScheduledTask

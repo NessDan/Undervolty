@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 Set-StrictMode -Version Latest
 
 function Get-RepoRoot {
@@ -152,6 +152,35 @@ function Initialize-WorkingDirectories {
     }
 }
 
+function ConvertFrom-UtcTimestamp {
+    param(
+        $Value,
+        [DateTime]$Default = [DateTime]::MinValue
+    )
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) {
+            return [DateTime]::SpecifyKind($Value, [System.DateTimeKind]::Utc)
+        }
+        return $Value.ToUniversalTime()
+    }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    $s = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $Default }
+    try {
+        $dto = [DateTimeOffset]::MinValue
+        $utcStyles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([DateTimeOffset]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, $utcStyles, [ref]$dto)) {
+            return $dto.UtcDateTime
+        }
+        $dt = [DateTime]::MinValue
+        if ([DateTime]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, $utcStyles, [ref]$dt)) {
+            return $dt.ToUniversalTime()
+        }
+    } catch {}
+    return $Default
+}
+
 function Save-JsonAtomic {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -161,10 +190,17 @@ function Save-JsonAtomic {
     if (-not (Test-Path $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
-    $tmp = "$Path.tmp.$PID"
-    $json = $Data | ConvertTo-Json -Depth 14
+    if (Test-Path -Path $Path) {
+        $existingAttrs = [System.IO.File]::GetAttributes($Path)
+        if (($existingAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to overwrite NTFS reparse point/symlink: $Path"
+        }
+    }
+    $rand = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $tmp = "$Path.tmp.$PID.$rand"
+    $json = ConvertTo-Json -InputObject $Data -Depth 14
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     try {
         $bytes = $utf8NoBom.GetBytes($json)
         $fs.Write($bytes, 0, $bytes.Length)
@@ -211,6 +247,12 @@ function Write-RunEvent {
     $logPath = $Config.Paths.EventsLog
     $parent = Split-Path -Path $logPath -Parent
     if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    if (Test-Path -Path $logPath) {
+        $logAttrs = [System.IO.File]::GetAttributes($logPath)
+        if (($logAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to append through NTFS reparse point/symlink: $logPath"
+        }
+    }
 
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     $fs = [System.IO.FileStream]::new($logPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
@@ -251,9 +293,12 @@ function Write-TelemetryRow {
     if (-not (Test-Path $csvPath)) {
         Set-Content -Path $csvPath -Value 'TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV' -Encoding utf8NoBOM
     }
-    $row = '{0},{1},{2},{3},"{4}",{5:F2},{6:F1},{7:F1},{8:F4},{9:F4}' -f `
-        ([DateTime]::UtcNow.ToString('O')), $Phase, $TestName, $TargetCore, $CoMapStr, `
+    $row = [string]::Format(
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        '{0},{1},{2},{3},"{4}",{5:F2},{6:F1},{7:F1},{8:F4},{9:F4}',
+        ([DateTime]::UtcNow.ToString('O')), $Phase, $TestName, $TargetCore, $CoMapStr,
         $TctlC, $ReportedMhz, $EffectiveMhz, $StretchRatio, $VcoreV
+    )
     Add-Content -Path $csvPath -Value $row -Encoding utf8NoBOM
 }
 
@@ -407,17 +452,12 @@ function Get-LiveOrchestratorWmiProcesses {
                 $stStatus = [string](Get-Prop $stObj 'status' '')
                 if ($stStatus -ne 'RUNNING') {
                     $updVal = Get-Prop $stObj 'updatedUtc' (Get-Prop $stObj 'completedUtc' $null)
-                    $updUtc = [DateTime]::MinValue
-                    if ($updVal -is [DateTime]) {
-                        $updUtc = $updVal.ToUniversalTime()
-                    } elseif (-not [string]::IsNullOrWhiteSpace([string]$updVal)) {
-                        $updUtc = ([DateTime]::Parse([string]$updVal, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime()
-                    }
+                    $updUtc = ConvertFrom-UtcTimestamp -Value $updVal
                     $procs = @($procs | Where-Object {
                         $cd = Get-Prop $_ 'CreationDate' $null
                         if ($null -eq $cd) { return $false }
                         try {
-                            $cdUtc = ([DateTime]$cd).ToUniversalTime()
+                            $cdUtc = ConvertFrom-UtcTimestamp -Value $cd
                             # Keep only processes launched AFTER the finished state was written (e.g. a brand-new run starting up)
                             return ($updUtc -gt [DateTime]::MinValue -and $cdUtc -gt $updUtc.AddSeconds(2))
                         } catch { return $false }
@@ -445,15 +485,35 @@ function Get-ActiveRunInfo {
             if (-not [string]::IsNullOrWhiteSpace($rawHb)) {
                 $hb = $rawHb | ConvertFrom-Json
                 $hbPid = [int](Get-Prop $hb 'pid' 0)
-                if ($hbPid -gt 0) {
+                $hbUpdUtc = ConvertFrom-UtcTimestamp -Value (Get-Prop $hb 'updatedUtc' $null)
+                $staleBeforeBoot = $false
+                if ($hbUpdUtc -gt [DateTime]::MinValue) {
+                    try {
+                        $osBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
+                        if ($null -ne $osBoot -and $hbUpdUtc -lt $osBoot.ToUniversalTime()) {
+                            $staleBeforeBoot = $true
+                        }
+                    } catch {}
+                }
+                if ($hbPid -gt 0 -and (-not $staleBeforeBoot)) {
                     $proc = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
                     if ($null -ne $proc -and $proc.ProcessName -imatch '^pwsh|^powershell') {
-                        return [PSCustomObject]@{
-                            IsActive    = $true
-                            Pids        = @($hbPid)
-                            ProfileName = [string](Get-Prop $hb 'profileName' '')
-                            Stage       = [string](Get-Prop $hb 'stage' 'Running')
-                            Source      = 'heartbeat'
+                        $pidReused = $false
+                        if ($hbUpdUtc -gt [DateTime]::MinValue) {
+                            try {
+                                if ($proc.StartTime.ToUniversalTime() -gt $hbUpdUtc.AddSeconds(5)) {
+                                    $pidReused = $true
+                                }
+                            } catch {}
+                        }
+                        if (-not $pidReused) {
+                            return [PSCustomObject]@{
+                                IsActive    = $true
+                                Pids        = @($hbPid)
+                                ProfileName = [string](Get-Prop $hb 'profileName' '')
+                                Stage       = [string](Get-Prop $hb 'stage' 'Running')
+                                Source      = 'heartbeat'
+                            }
                         }
                     }
                 }
@@ -529,7 +589,8 @@ function Get-UndervoltProfileRank {
 function Test-CanUpgradeStateToProfile {
     param(
         $State,
-        [Parameter(Mandatory)][string]$TargetProfile
+        [Parameter(Mandatory)][string]$TargetProfile,
+        $LiveIdentity = $null
     )
     $fail = {
         param([string]$why, [string]$src = '')
@@ -543,6 +604,12 @@ function Test-CanUpgradeStateToProfile {
 
     if ($null -eq $State) { return (& $fail 'No existing state loaded.') }
     $savedProf = [string](Get-Prop $State 'profileName' '')
+
+    $hwCheck = Test-StateMatchesHardware -State $State -LiveIdentity $LiveIdentity
+    if ($hwCheck.IsCpuMismatch) {
+        return (& $fail "Hardware mismatch ($($hwCheck.Reason)) — cannot deepen a tune from a different CPU; start a fresh run." $savedProf)
+    }
+
     $srcRank = Get-UndervoltProfileRank -ProfileName $savedProf
     $dstRank = Get-UndervoltProfileRank -ProfileName $TargetProfile
     if ($srcRank -lt 1) { return (& $fail "Saved profile '$savedProf' is not eligible for deepening." $savedProf) }
@@ -785,18 +852,23 @@ function Open-CompletedResultsInBrowser {
         if (-not [Environment]::UserInteractive) { return $false }
         if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -le 0) { return $false }
 
-        $marker = [string](Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))
+        $marker = Convert-IsoUtcString (Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))
         $openedFile = Join-Path $Config.Paths.StateDir 'last_completion_opened.txt'
         if (-not [string]::IsNullOrWhiteSpace($marker) -and (Test-Path -Path $openedFile)) {
             $prev = ([string](Get-Content -Path $openedFile -Raw -ErrorAction SilentlyContinue)).Trim()
             if ($prev -eq $marker) { return $false }
+            $prevDt = ConvertFrom-UtcTimestamp -Value $prev
+            $curDt = ConvertFrom-UtcTimestamp -Value $marker
+            if ($prevDt -gt [DateTime]::MinValue -and $curDt -gt [DateTime]::MinValue -and [Math]::Abs(($curDt - $prevDt).TotalSeconds) -le 1.5) {
+                return $false
+            }
         }
 
         if (-not [string]::IsNullOrWhiteSpace($marker)) {
             New-Item -ItemType Directory -Force -Path $Config.Paths.StateDir | Out-Null
             Set-Content -Path $openedFile -Value $marker -Encoding utf8NoBOM
-            # Also sync last_logon_shown.txt so subsequent Windows logons won't re-open the same finished run
-            $updMarker = [string](Get-Prop $State 'updatedUtc' $marker)
+            # Also sync last_logon_shown.txt in canonical ISO-8601 UTC so subsequent Windows logons won't re-open the same finished run
+            $updMarker = Convert-IsoUtcString (Get-Prop $State 'updatedUtc' $marker)
             Set-Content -Path (Join-Path $Config.Paths.StateDir 'last_logon_shown.txt') -Value $updMarker -Encoding utf8NoBOM
         }
 
@@ -822,13 +894,10 @@ function Open-CompletedResultsInBrowser {
 
 function Convert-IsoUtcString {
     param($Value)
+    $dt = ConvertFrom-UtcTimestamp -Value $Value
+    if ($dt -gt [DateTime]::MinValue) { return $dt.ToString('O') }
     if ($null -eq $Value) { return '' }
-    if ($Value -is [DateTime]) { return $Value.ToUniversalTime().ToString('O') }
-    $s = ([string]$Value).Trim()
-    if ([string]::IsNullOrWhiteSpace($s)) { return '' }
-    try {
-        return ([DateTime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime().ToString('O')
-    } catch { return $s }
+    return ([string]$Value).Trim()
 }
 
 function Build-RunHistoryEntry {
@@ -941,12 +1010,12 @@ function Sync-CompletedRunHistory {
     $histPath = Join-Path $stateDir 'run_history.json'
     $byId = [ordered]@{}
 
-    # Load existing saved history entries first
+    # Load existing saved history entries first (shared FileShare.ReadWrite|Delete reader)
     if (Test-Path -Path $histPath) {
         try {
-            $existingRaw = Get-Content -Path $histPath -Raw -ErrorAction Stop
-            if (-not [string]::IsNullOrWhiteSpace($existingRaw)) {
-                foreach ($item in @($existingRaw | ConvertFrom-Json)) {
+            $existingParsed = Read-JsonShared -Path $histPath
+            if ($null -ne $existingParsed) {
+                foreach ($item in @($existingParsed)) {
                     $eid = [string](Get-Prop $item 'id' '')
                     if (-not [string]::IsNullOrWhiteSpace($eid)) {
                         $ht = [ordered]@{}
@@ -1018,4 +1087,697 @@ function Sync-CompletedRunHistory {
         } catch {}
     }
     return $sorted
+}
+
+# ==============================================================================
+# CPU-SWAP DETECTION, SAFETY MARGIN DIAL, STARTUP APPROVAL & UNIFIED BOOT STATUS
+# ==============================================================================
+
+$script:LiveProcessorIdentityCache = $null
+$script:LiveProcessorIdentityCacheUtc = [DateTime]::MinValue
+
+function Read-JsonShared {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$AsHashtable
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -Path $Path))) { return $null }
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        $raw = try {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+            try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        if ($AsHashtable) { return ($raw | ConvertFrom-Json -AsHashtable) }
+        return ($raw | ConvertFrom-Json)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Invoke-RotateTelemetryCsv {
+    param([Parameter(Mandatory)]$Config)
+    $csvPath = [string](Get-Prop $Config.Paths 'TelemetryCsv' '')
+    if ([string]::IsNullOrWhiteSpace($csvPath) -or (-not (Test-Path -Path $csvPath))) { return $null }
+    try {
+        $fi = Get-Item -Path $csvPath -ErrorAction Stop
+        if ($fi.Length -le 0) { return $null }
+        $ts = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+        $dest = "$csvPath.$ts.bak"
+        $seq = 1
+        while (Test-Path -Path $dest) {
+            $dest = "$csvPath.$ts.$seq.bak"
+            $seq++
+        }
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                Move-Item -Path $csvPath -Destination $dest -Force -ErrorAction Stop
+                return $dest
+            }
+            catch {
+                if ($attempt -eq 5) {
+                    Copy-Item -Path $csvPath -Destination $dest -Force -ErrorAction SilentlyContinue
+                    Clear-Content -Path $csvPath -ErrorAction SilentlyContinue
+                    return $dest
+                }
+                Start-Sleep -Milliseconds 60
+            }
+        }
+    }
+    catch {}
+    return $null
+}
+
+function Convert-NormalizedCpuid {
+    param([string]$Cpuid = '')
+    if ([string]::IsNullOrWhiteSpace($Cpuid)) { return '' }
+    $clean = $Cpuid.Trim() -replace '^0[xX]', ''
+    $clean = $clean.TrimStart('0')
+    if ([string]::IsNullOrWhiteSpace($clean)) { return '' }
+    return ('0x' + $clean.ToUpperInvariant().PadLeft(8, '0'))
+}
+
+function Convert-NormalizedCpuName {
+    param([string]$CpuName = '')
+    if ([string]::IsNullOrWhiteSpace($CpuName)) { return '' }
+    return (($CpuName.Trim()) -replace '\s+', ' ')
+}
+
+function Get-LiveProcessorIdentity {
+    param(
+        [switch]$NoCache,
+        [string]$SmuCtlPath = '',
+        $MockWmiProcessor = $null,
+        $MockSmuInfo = $null
+    )
+    $hasMock = ($null -ne $MockWmiProcessor -or $null -ne $MockSmuInfo)
+    if (-not $NoCache -and (-not $hasMock) -and [string]::IsNullOrWhiteSpace($SmuCtlPath)) {
+        $ageSec = ([DateTime]::UtcNow - $script:LiveProcessorIdentityCacheUtc).TotalSeconds
+        if ($null -ne $script:LiveProcessorIdentityCache -and $ageSec -lt 60) {
+            return $script:LiveProcessorIdentityCache
+        }
+    }
+
+    $cpuName = ''
+    $cpuid = ''
+    $physCores = 0
+    $logicalThreads = 0
+    $source = 'none'
+
+    $wmiProc = $MockWmiProcessor
+    if ($null -eq $wmiProc -and $null -eq $MockSmuInfo) {
+        try {
+            $wmiProc = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+        } catch {}
+    }
+
+    if ($null -ne $wmiProc) {
+        $cpuName = Convert-NormalizedCpuName ([string](Get-Prop $wmiProc 'Name' ''))
+        $physCores = [int](Get-Prop $wmiProc 'NumberOfCores' 0)
+        $logicalThreads = [int](Get-Prop $wmiProc 'NumberOfLogicalProcessors' 0)
+        $procId = ([string](Get-Prop $wmiProc 'ProcessorId' '')).Trim()
+        # On x86/x64 Windows WMI, Win32_Processor.ProcessorId is 16 hex chars: high 8 = EDX features, low 8 = EAX CPUID leaf 1 signature
+        if ($procId -match '^[0-9a-fA-F]{8,16}$') {
+            $eaxHex = if ($procId.Length -ge 8) { $procId.Substring($procId.Length - 8) } else { $procId }
+            $cpuid = Convert-NormalizedCpuid $eaxHex
+        }
+        $source = 'wmi'
+    }
+
+    $smuObj = $MockSmuInfo
+    if ($null -eq $smuObj -and (-not [string]::IsNullOrWhiteSpace($SmuCtlPath)) -and (Test-Path -Path $SmuCtlPath)) {
+        try {
+            $rawOut = (& $SmuCtlPath info 2>&1 | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($rawOut)) {
+                $parsed = $rawOut | ConvertFrom-Json -ErrorAction Stop
+                if ([bool](Get-Prop $parsed 'ok' $false)) {
+                    $smuObj = $parsed
+                }
+            }
+        } catch {}
+    }
+
+    if ($null -ne $smuObj) {
+        $cObj = Get-Prop $smuObj 'cpu' $null
+        $tObj = Get-Prop $smuObj 'topology' $null
+        $sName = Convert-NormalizedCpuName ([string](Get-Prop $cObj 'name' ''))
+        $sCpuid = Convert-NormalizedCpuid ([string](Get-Prop $cObj 'cpuid' ''))
+        $sCores = [int](Get-Prop $tObj 'physicalCores' 0)
+        $sThreads = [int](Get-Prop $tObj 'logicalThreads' 0)
+        if (-not [string]::IsNullOrWhiteSpace($sName)) { $cpuName = $sName }
+        if (-not [string]::IsNullOrWhiteSpace($sCpuid)) { $cpuid = $sCpuid }
+        if ($sCores -gt 0) { $physCores = $sCores }
+        if ($sThreads -gt 0) { $logicalThreads = $sThreads }
+        $source = 'smuctl'
+    }
+
+    $result = [PSCustomObject]@{
+        CpuName        = $cpuName
+        Cpuid          = $cpuid
+        PhysicalCores  = $physCores
+        LogicalThreads = $logicalThreads
+        IsX3d          = ($cpuName -imatch 'X3D')
+        Source         = $source
+    }
+
+    if (-not $hasMock -and [string]::IsNullOrWhiteSpace($SmuCtlPath) -and (-not [string]::IsNullOrWhiteSpace($cpuName))) {
+        $script:LiveProcessorIdentityCache = $result
+        $script:LiveProcessorIdentityCacheUtc = [DateTime]::UtcNow
+    }
+    return $result
+}
+
+function Test-StateMatchesHardware {
+    param(
+        $State,
+        $LiveIdentity = $null
+    )
+    if ($null -eq $State) {
+        return [PSCustomObject]@{
+            Matches          = $false
+            IsCpuMismatch    = $false
+            IsGameModeSubset = $false
+            SavedCpuName     = ''
+            SavedCpuid       = ''
+            SavedCores       = 0
+            LiveCpuName      = ''
+            LiveCpuid        = ''
+            LiveCores        = 0
+            Reason           = 'No saved state present.'
+        }
+    }
+
+    $hw = Get-Prop $State 'hardware' $null
+    $savedCpuName = Convert-NormalizedCpuName ([string](Get-Prop $hw 'cpuName' ''))
+    $savedCpuid = Convert-NormalizedCpuid ([string](Get-Prop $hw 'cpuid' ''))
+    $savedCores = [int](Get-Prop $hw 'physicalCores' 0)
+
+    # For simulated states with no explicit LiveIdentity override, skip live host WMI check
+    # so simulated E2E tests remain 100% deterministic on any host CPU.
+    if ([bool](Get-Prop $State 'simulated' $false) -and $null -eq $LiveIdentity) {
+        return [PSCustomObject]@{
+            Matches          = $true
+            IsCpuMismatch    = $false
+            IsGameModeSubset = $false
+            SavedCpuName     = $savedCpuName
+            SavedCpuid       = $savedCpuid
+            SavedCores       = $savedCores
+            LiveCpuName      = $savedCpuName
+            LiveCpuid        = $savedCpuid
+            LiveCores        = $savedCores
+            Reason           = 'Simulated state matches simulated hardware.'
+        }
+    }
+
+    $live = if ($null -ne $LiveIdentity) { $LiveIdentity } else { Get-LiveProcessorIdentity }
+    $liveCpuName = Convert-NormalizedCpuName ([string](Get-Prop $live 'CpuName' (Get-Prop $live 'cpuName' '')))
+    $liveCpuid = Convert-NormalizedCpuid ([string](Get-Prop $live 'Cpuid' (Get-Prop $live 'cpuid' '')))
+    $liveCores = [int](Get-Prop $live 'PhysicalCores' (Get-Prop $live 'physicalCores' 0))
+
+    $mismatches = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($savedCpuName) -and -not [string]::IsNullOrWhiteSpace($liveCpuName) -and $savedCpuName -ine $liveCpuName) {
+        $mismatches.Add("CPU changed (saved '$savedCpuName' vs live '$liveCpuName')")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($savedCpuid) -and -not [string]::IsNullOrWhiteSpace($liveCpuid) -and $savedCpuid -ine $liveCpuid) {
+        $mismatches.Add("CPUID changed (saved '$savedCpuid' vs live '$liveCpuid')")
+    }
+    if ($savedCores -gt 0 -and $liveCores -gt 0 -and $liveCores -gt $savedCores) {
+        $mismatches.Add("Active core count increased (saved $savedCores cores vs live $liveCores cores)")
+    }
+
+    if ($mismatches.Count -gt 0) {
+        return [PSCustomObject]@{
+            Matches          = $false
+            IsCpuMismatch    = $true
+            IsGameModeSubset = $false
+            SavedCpuName     = $savedCpuName
+            SavedCpuid       = $savedCpuid
+            SavedCores       = $savedCores
+            LiveCpuName      = $liveCpuName
+            LiveCpuid        = $liveCpuid
+            LiveCores        = $liveCores
+            Reason           = ($mismatches -join '; ')
+        }
+    }
+
+    $isGameModeSubset = ($savedCores -gt 0 -and $liveCores -gt 0 -and $liveCores -lt $savedCores)
+    $okReason = if ($isGameModeSubset) {
+        "BIOS Game Mode / Downcore subset ($liveCores of $savedCores cores active on $liveCpuName)."
+    } else {
+        'Live CPU identity matches saved state.'
+    }
+
+    return [PSCustomObject]@{
+        Matches          = $true
+        IsCpuMismatch    = $false
+        IsGameModeSubset = $isGameModeSubset
+        SavedCpuName     = $savedCpuName
+        SavedCpuid       = $savedCpuid
+        SavedCores       = $savedCores
+        LiveCpuName      = $liveCpuName
+        LiveCpuid        = $liveCpuid
+        LiveCores        = $liveCores
+        Reason           = $okReason
+    }
+}
+
+function Resolve-EffectiveCoreCo {
+    param(
+        [Parameter(Mandatory)][int]$DiscoveredFinalCo,
+        [int]$UserSafetyAddCo = 0,
+        [int]$UserAdjustCo = 0
+    )
+    $delta = $UserSafetyAddCo + $UserAdjustCo
+    if ($DiscoveredFinalCo -le 0 -and $delta -ge 0) {
+        return [int][Math]::Min(0, [Math]::Max(-50, $DiscoveredFinalCo + $delta))
+    }
+    return [int][Math]::Min(10, [Math]::Max(-50, $DiscoveredFinalCo + $delta))
+}
+
+function Set-SafetyMarginDial {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [ValidateRange(0, 15)][int]$UserSafetyAddCo = 0,
+        [string]$CoreAdjustMap = '',
+        [switch]$ResetPerCoreAdjustments,
+        $StateOverride = $null,
+        [switch]$NoSave
+    )
+
+    $state = $StateOverride
+    if ($null -eq $state) {
+        $stPath = $Config.Paths.StateFile
+        if ([string]::IsNullOrWhiteSpace($stPath) -or (-not (Test-Path -Path $stPath))) {
+            throw "No saved tuning state found at '$stPath'."
+        }
+        $state = Read-JsonShared -Path $stPath -AsHashtable
+        if ($null -eq $state) {
+            throw "Failed to parse state file '$stPath'."
+        }
+    }
+
+    $parsedAdjust = @{}
+    if (-not [string]::IsNullOrWhiteSpace($CoreAdjustMap)) {
+        foreach ($tok in ($CoreAdjustMap -split ',')) {
+            $t = $tok.Trim()
+            if ([string]::IsNullOrWhiteSpace($t)) { continue }
+            if ($t -notmatch '^(\d+):(-?\d+)$') {
+                throw "Invalid CoreAdjustMap entry '$t'. Expected format 'coreIndex:delta' (e.g. '3:2')."
+            }
+            $cIdx = [int]$Matches[1]
+            $cAdj = [int]$Matches[2]
+            if ($cAdj -lt -10 -or $cAdj -gt 15) {
+                throw "Per-core userAdjustCo for Core $cIdx must be between -10 and 15 (got $cAdj)."
+            }
+            $parsedAdjust[$cIdx] = $cAdj
+        }
+    }
+
+    $hw = Get-Prop $state 'hardware' $null
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $coresMap = Get-Prop $state 'cores' $null
+    if ($null -eq $coresMap -or $physCores -le 0) {
+        throw "Saved state has no physical core map to apply Safety Margin Dial."
+    }
+
+    $buf = [int](Get-Prop $state 'safetyBufferCo' (Get-Prop $Config.Safety 'safetyBufferCo' 1))
+    $coMax = [int](Get-Prop $hw 'coMax' (Get-Prop $Config.Safety 'coMax' 5))
+    $state['userSafetyAddCo'] = $UserSafetyAddCo
+
+    $coPairs = [System.Collections.Generic.List[string]]::new()
+    $coreSummaries = [System.Collections.Generic.List[object]]::new()
+
+    for ($i = 0; $i -lt $physCores; $i++) {
+        $cs = Get-Prop $coresMap "$i" $null
+        if ($null -eq $cs) { continue }
+
+        # Backfill discoveredFinalCo from legacy finalRecommendedCo (or combined/deep/rough) without overwriting once recorded!
+        $disc = Get-Prop $cs 'discoveredFinalCo' $null
+        if ($null -eq $disc) {
+            $legacyFin = Get-Prop $cs 'finalRecommendedCo' $null
+            if ($null -ne $legacyFin) {
+                $disc = [int]$legacyFin
+            }
+            else {
+                $comb = Get-Prop $cs 'combinedLimit' $null
+                $deep = Get-Prop $cs 'deepIsolatedLimit' $null
+                $rough = Get-Prop $cs 'roughLimit' $null
+                $disc = if ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $buf) }
+                        elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $buf) }
+                        elseif ($null -ne $rough) { [int]$rough }
+                        else { 0 }
+            }
+            $cs['discoveredFinalCo'] = [int]$disc
+        }
+        $discInt = [int]$cs['discoveredFinalCo']
+
+        $curAdj = if ($ResetPerCoreAdjustments) { 0 } else { [int](Get-Prop $cs 'userAdjustCo' 0) }
+        if ($parsedAdjust.ContainsKey($i)) {
+            $curAdj = [int]$parsedAdjust[$i]
+        }
+        $curAdj = [Math]::Max(-10, [Math]::Min(15, $curAdj))
+        $cs['userAdjustCo'] = $curAdj
+
+        $effCo = Resolve-EffectiveCoreCo -DiscoveredFinalCo $discInt -UserSafetyAddCo $UserSafetyAddCo -UserAdjustCo $curAdj
+        $cs['finalRecommendedCo'] = $effCo
+        $coPairs.Add("${i}:${effCo}")
+        $coreSummaries.Add([ordered]@{
+            logicalCore        = $i
+            discoveredFinalCo  = $discInt
+            userAdjustCo       = $curAdj
+            finalRecommendedCo = $effCo
+        })
+    }
+
+    $state['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+    if (-not $NoSave) {
+        Save-JsonAtomic -Path $Config.Paths.StateFile -Data $state
+    }
+
+    return [PSCustomObject]@{
+        Ok              = $true
+        UserSafetyAddCo = $UserSafetyAddCo
+        CoMap           = ($coPairs -join ',')
+        Cores           = $coreSummaries.ToArray()
+        State           = $state
+    }
+}
+
+function Test-StartupApprovedEnabled {
+    param(
+        [string]$ValueName = 'Undervolty',
+        [string]$UserSid = '',
+        [byte[]]$BytesOverride = $null,
+        [switch]$UseBytesOverride
+    )
+    $bytes = $null
+    if ($UseBytesOverride) {
+        $bytes = $BytesOverride
+    }
+    else {
+        $regPath = if (-not [string]::IsNullOrWhiteSpace($UserSid)) {
+            "Registry::HKEY_USERS\$UserSid\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+        } else {
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+        }
+        try {
+            if (Test-Path -Path $regPath) {
+                $props = Get-ItemProperty -Path $regPath -Name $ValueName -ErrorAction SilentlyContinue
+                if ($null -ne $props) {
+                    $propEntry = $props.PSObject.Properties[$ValueName]
+                    $val = if ($null -ne $propEntry) { $propEntry.Value } else { $null }
+                    if ($val -is [System.Array] -and $val.Length -gt 0) { $bytes = $val }
+                }
+            }
+        } catch {}
+    }
+
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        return $true
+    }
+    return (([int]$bytes[0] -band 1) -eq 0)
+}
+
+function Set-StartupApprovedEnabled {
+    param(
+        [string]$ValueName = 'Undervolty',
+        [string]$UserSid = ''
+    )
+    $regPath = if (-not [string]::IsNullOrWhiteSpace($UserSid)) {
+        "Registry::HKEY_USERS\$UserSid\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    } else {
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+    }
+    try {
+        if (-not (Test-Path -Path $regPath)) { return $false }
+        $props = Get-ItemProperty -Path $regPath -Name $ValueName -ErrorAction SilentlyContinue
+        if ($null -eq $props) { return $false }
+        $propEntry = $props.PSObject.Properties[$ValueName]
+        $bytes = if ($null -ne $propEntry) { $propEntry.Value } else { $null }
+        if ($bytes -is [System.Array] -and $bytes.Length -gt 0 -and (([int]$bytes[0] -band 1) -eq 1)) {
+            $enabledBytes = [byte[]](2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            Set-ItemProperty -Path $regPath -Name $ValueName -Value $enabledBytes -Type Binary -ErrorAction Stop
+            return $true
+        }
+    } catch {}
+    return $false
+}
+
+function Set-PostCrashAlertAcknowledged {
+    param(
+        [Parameter(Mandatory)][string]$StateDirPath
+    )
+    $alertPath = Join-Path $StateDirPath 'post_crash_alert.json'
+    if (-not (Test-Path -Path $alertPath)) { return $false }
+    try {
+        $existing = Read-JsonShared -Path $alertPath -AsHashtable
+        if ($null -eq $existing) { $existing = [ordered]@{} }
+        $existing['active'] = $false
+        $existing['acknowledged'] = $true
+        $existing['resolvedUtc'] = [DateTime]::UtcNow.ToString('O')
+        Save-JsonAtomic -Path $alertPath -Data $existing
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Sync-BootAutoApplyProgramDataMirror {
+    param(
+        [Parameter(Mandatory)][string]$MetaPath,
+        [Parameter(Mandatory)]$Data
+    )
+    try {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+        if (-not $isAdmin) { return $false }
+        # Never touch host ProgramData during isolated temp-directory tests
+        $tmpRoot = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
+        if (-not [string]::IsNullOrWhiteSpace($tmpRoot) -and $MetaPath.StartsWith($tmpRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+        $progData = $env:ProgramData
+        if ([string]::IsNullOrWhiteSpace($progData)) { return $false }
+        $mirrorPath = Join-Path $progData 'Undervolty\boot_profile.json'
+        Save-JsonAtomic -Path $mirrorPath -Data $Data
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-BootAutoApplyStatus {
+    param(
+        [Parameter(Mandatory)]$Config,
+        $MockTask = $null,
+        [switch]$UseMockTask,
+        [Nullable[bool]]$MockIsAdmin = $null,
+        [byte[]]$MockStartupApprovedBytes = $null,
+        [switch]$UseMockStartupApproved,
+        $LiveIdentity = $null
+    )
+    $stateDir = $Config.Paths.StateDir
+    $reportsDir = $Config.Paths.ReportsDir
+    $metaPath = Join-Path $stateDir 'boot_auto_apply.json'
+    $guardPath = Join-Path $stateDir 'boot_apply_guard.json'
+    $alertPath = Join-Path $stateDir 'post_crash_alert.json'
+    $applyPath = Join-Path $reportsDir 'Apply-FinalOverclock.ps1'
+    $wrapperPath = Join-Path $reportsDir 'Invoke-BootProfileSafe.ps1'
+
+    $isAdmin = if ($null -ne $MockIsAdmin) {
+        [bool]$MockIsAdmin
+    } else {
+        ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+    }
+
+    $task = $null
+    if ($UseMockTask) {
+        $task = $MockTask
+    }
+    else {
+        try {
+            $task = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
+            if ($null -eq $task) {
+                $task = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+
+    $meta = Read-JsonShared -Path $metaPath
+    $guard = Read-JsonShared -Path $guardPath
+    $crashAlert = Read-JsonShared -Path $alertPath
+
+    $taskFound = ($null -ne $task)
+    $taskState = if ($taskFound) { [string](Get-Prop $task 'State' 'Unknown') } else { 'NotVisible' }
+    $taskExplicitlyDisabled = ($taskFound -and ($taskState -ieq 'Disabled'))
+    $taskEnabled = ($taskFound -and (-not $taskExplicitlyDisabled))
+
+    $metaInstalled = ($null -ne $meta -and [bool](Get-Prop $meta 'installed' $false))
+    $metaStatus = if ($null -ne $meta) { [string](Get-Prop $meta 'status' '') } else { '' }
+    $ownerSid = if ($null -ne $meta) { [string](Get-Prop $meta 'ownerUserSid' '') } else { '' }
+    $trayReg = ($null -ne $meta -and [bool](Get-Prop $meta 'trayStartupRegistered' $false))
+    $userSafetyAdd = if ($null -ne $meta) { [int](Get-Prop $meta 'userSafetyAddCo' 0) } else { 0 }
+
+    $guardStatus = if ($null -ne $guard) { [string](Get-Prop $guard 'status' 'ARMED') } else { 'CLEAR' }
+    $guardReason = if ($null -ne $guard) { [string](Get-Prop $guard 'reason' '') } else { '' }
+    $postCrashActive = ($null -ne $crashAlert -and [bool](Get-Prop $crashAlert 'active' $false) -and (-not [bool](Get-Prop $crashAlert 'acknowledged' $false)))
+
+    $installed = $false
+    $taskVisibility = 'None'
+    if ($taskFound) {
+        $installed = $true
+        $taskVisibility = 'Visible'
+    }
+    elseif (-not $isAdmin) {
+        # SYSTEM scheduled tasks are invisible from Medium-IL queries; trust boot_auto_apply.json metadata cleanly
+        if ($metaInstalled -and ($metaStatus -notin @('DISABLED', 'DISABLED_CPU_CHANGED', 'UNINSTALLED'))) {
+            $installed = $true
+            $taskVisibility = 'HiddenNonElevated'
+        }
+        elseif ($metaStatus -eq 'DISABLED_CPU_CHANGED') {
+            $installed = $false
+            $taskVisibility = 'HiddenNonElevated'
+        }
+    }
+    else {
+        # Elevated query did NOT find the task -> genuinely not installed
+        $installed = $false
+        $taskVisibility = 'NotInstalled'
+    }
+
+    # Check Task Manager StartupApproved\Run toggle
+    $startupApprovedEnabled = if ($UseMockStartupApproved) {
+        Test-StartupApprovedEnabled -BytesOverride $MockStartupApprovedBytes -UseBytesOverride
+    }
+    else {
+        if ($isAdmin -and (-not [string]::IsNullOrWhiteSpace($ownerSid))) {
+            Test-StartupApprovedEnabled -ValueName 'Undervolty' -UserSid $ownerSid
+        } else {
+            Test-StartupApprovedEnabled -ValueName 'Undervolty'
+        }
+    }
+
+    # Check if bound CPU in boot_auto_apply.json mismatches live hardware
+    $boundCpuMismatch = $false
+    $boundMismatchReason = ''
+    if ($null -ne $meta -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $meta 'cpuName' '')))) {
+        $pseudoState = @{
+            simulated = $false
+            hardware  = @{
+                cpuName       = [string](Get-Prop $meta 'cpuName' '')
+                cpuid         = [string](Get-Prop $meta 'cpuid' '')
+                physicalCores = [int](Get-Prop $meta 'physicalCores' 0)
+            }
+        }
+        $hwCmp = Test-StateMatchesHardware -State $pseudoState -LiveIdentity $LiveIdentity
+        if ($hwCmp.IsCpuMismatch) {
+            $boundCpuMismatch = $true
+            $boundMismatchReason = $hwCmp.Reason
+        }
+    }
+
+    $effectiveState = 'NOT_INSTALLED'
+    $isActive = $false
+    $severity = 'muted'
+    $statusLabel = 'Not Installed'
+    $detail = 'Boot Auto-Apply is not installed.'
+
+    if ($guardStatus -eq 'POST_CRASH_HOLD' -or $postCrashActive) {
+        $effectiveState = 'POST_CRASH_HOLD'
+        $isActive = $false
+        $severity = 'err'
+        $statusLabel = 'POST-CRASH HOLD (CO=0)'
+        $detail = if ($postCrashActive -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $crashAlert 'reason' '')))) {
+            [string](Get-Prop $crashAlert 'reason' '')
+        } elseif (-not [string]::IsNullOrWhiteSpace($guardReason)) {
+            $guardReason
+        } else {
+            'An unexpected OS crash or WHEA error occurred after applying CO; holding safely at stock CO=0.'
+        }
+    }
+    elseif ($guardStatus -eq 'TRIPPED') {
+        $effectiveState = 'TRIPPED'
+        $isActive = $false
+        $severity = 'err'
+        $statusLabel = 'BOOTLOOP GUARD TRIPPED (CO=0)'
+        $detail = if ($guardReason) { $guardReason } else { 'System rebooted during the 3-minute stability guard; keeping stock CO=0.' }
+    }
+    elseif ($guardStatus -eq 'CPU_CHANGED' -or $metaStatus -eq 'DISABLED_CPU_CHANGED' -or $boundCpuMismatch) {
+        $effectiveState = 'CPU_CHANGED'
+        $isActive = $false
+        $severity = 'warn'
+        $statusLabel = 'AUTO-DISABLED (CPU CHANGED)'
+        $detail = if ($boundMismatchReason) { $boundMismatchReason }
+                  elseif ($guardReason) { $guardReason }
+                  else { [string](Get-Prop $meta 'detail' 'CPU change detected; boot auto-apply disabled safely.') }
+    }
+    elseif ($taskExplicitlyDisabled) {
+        $effectiveState = 'DISABLED'
+        $isActive = $false
+        $severity = 'warn'
+        $statusLabel = 'DISABLED IN TASK SCHEDULER'
+        $detail = 'Scheduled task Undervolty-ApplyBootProfile exists but is currently Disabled.'
+    }
+    elseif (-not $installed) {
+        $effectiveState = 'NOT_INSTALLED'
+        $isActive = $false
+        $severity = 'muted'
+        $statusLabel = 'Not Installed'
+        $detail = 'Boot Auto-Apply is not installed.'
+    }
+    elseif (-not $startupApprovedEnabled) {
+        $effectiveState = 'PAUSED_TASK_MANAGER'
+        $isActive = $false
+        $severity = 'warn'
+        $statusLabel = 'PAUSED IN TASK MANAGER'
+        $detail = 'Paused via Windows Task Manager Startup Apps toggle — keeping stock CO=0 until re-enabled.'
+    }
+    elseif ($guardStatus -eq 'ARMED') {
+        $effectiveState = 'ARMED_VERIFYING'
+        $isActive = $true
+        $severity = 'warn'
+        $statusLabel = 'ACTIVE (VERIFYING 3m GUARD)'
+        $detail = 'Curve Optimizer applied at boot; completing 3-minute anti-bootloop stability verification.'
+    }
+    else {
+        $effectiveState = 'ACTIVE'
+        $isActive = $true
+        $severity = 'ok'
+        $statusLabel = 'ACTIVE ON EVERY BOOT'
+        $lastVer = [string](Get-Prop $meta 'lastVerifiedStableUtc' '')
+        $detail = if ($lastVer) { "Verified stable after 3m boot guard ($lastVer)." } else { 'Armed to apply verified Curve Optimizer silently on Windows startup.' }
+    }
+
+    return [ordered]@{
+        installed              = [bool]$installed
+        isActive               = [bool]$isActive
+        effectiveState         = $effectiveState
+        severity               = $severity
+        statusLabel            = $statusLabel
+        detail                 = $detail
+        taskFound              = [bool]$taskFound
+        taskState              = $taskState
+        taskEnabled            = [bool]$taskEnabled
+        taskVisibility         = $taskVisibility
+        guardStatus            = $guardStatus
+        guardReason            = $guardReason
+        guard                  = $guard
+        postCrashAlertActive   = [bool]$postCrashActive
+        postCrashAlert         = $crashAlert
+        startupApprovedEnabled = [bool]$startupApprovedEnabled
+        trayStartupRegistered  = [bool]$trayReg
+        boundCpuMismatch       = [bool]$boundCpuMismatch
+        userSafetyAddCo        = $userSafetyAdd
+        applyScriptExists      = (Test-Path -Path $applyPath)
+        wrapperExists          = (Test-Path -Path $wrapperPath)
+        meta                   = $meta
+    }
 }

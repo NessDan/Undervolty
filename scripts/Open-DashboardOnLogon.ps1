@@ -9,12 +9,16 @@
     RUNNING (or recently COMPLETED/ABORTED and not yet displayed), ensures the background
     Live Web Dashboard is listening (for phone/LAN monitoring) and opens a compact live
     terminal status monitor (Show-Status.ps1 -Watch) without hijacking your web browser.
+    If the native Undervolty.exe tray app is already running or registered at logon,
+    skips double-popping finished-run browser tabs cleanly.
 #>
 [CmdletBinding()]
 param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 8484,
     [string]$RuntimeRootOverride = '',
+    [switch]$AssumeTrayAppActive,
+    [switch]$IgnoreHostTrayCheck,
     [switch]$DryRun
 )
 
@@ -25,8 +29,35 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 $cfg = Get-UndervoltConfig
 if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
-    $cfg.Paths.StateDir  = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.StateDir   = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile  = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.ReportsDir = Join-Path $RuntimeRootOverride 'reports'
+}
+
+function Test-UndervoltyTrayAppHandlesUi {
+    if ($AssumeTrayAppActive) { return $true }
+    if ($IgnoreHostTrayCheck) { return $false }
+    try {
+        $runningTray = @(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue)
+        if ($runningTray.Count -gt 0) { return $true }
+    } catch {}
+
+    try {
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if (Test-Path -Path $runKey) {
+            $props = Get-ItemProperty -Path $runKey -Name 'Undervolty' -ErrorAction SilentlyContinue
+            $val = [string](Get-Prop $props 'Undervolty' '')
+            if (-not [string]::IsNullOrWhiteSpace($val) -and (Test-StartupApprovedEnabled -ValueName 'Undervolty')) {
+                $exeCandidate = $val.Trim()
+                if ($exeCandidate -match '^"([^"]+)"') { $exeCandidate = $Matches[1] }
+                else { $exeCandidate = ($exeCandidate -split '\s+')[0] }
+                if (-not [string]::IsNullOrWhiteSpace($exeCandidate) -and (Test-Path -Path $exeCandidate)) {
+                    return $true
+                }
+            }
+        }
+    } catch {}
+    return $false
 }
 
 $statePath = $cfg.Paths.StateFile
@@ -36,8 +67,8 @@ if (-not (Test-Path -Path $statePath)) {
 }
 
 try {
-    $raw = Get-Content -Path $statePath -Raw -ErrorAction Stop
-    $state = $raw | ConvertFrom-Json -AsHashtable
+    $state = Read-JsonShared -Path $statePath -AsHashtable
+    if ($null -eq $state) { throw 'Empty state' }
 }
 catch {
     if ($DryRun) { Write-Output 'SKIP_INVALID_STATE' }
@@ -45,13 +76,20 @@ catch {
 }
 
 $status = [string](Get-Prop $state 'status' '')
-$updatedUtcStr = [string](Get-Prop $state 'updatedUtc' (Get-Prop $state 'completedUtc' ''))
-$ageHours = 999.0
-if (-not [string]::IsNullOrWhiteSpace($updatedUtcStr)) {
-    try {
-        $dt = [DateTime]::Parse($updatedUtcStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-        $ageHours = ([DateTime]::UtcNow - $dt.ToUniversalTime()).TotalHours
-    } catch {}
+$updatedVal = Get-Prop $state 'updatedUtc' (Get-Prop $state 'completedUtc' $null)
+$updatedUtcDt = ConvertFrom-UtcTimestamp -Value $updatedVal
+$updatedUtcStr = Convert-IsoUtcString $updatedVal
+$ageHours = if ($updatedUtcDt -gt [DateTime]::MinValue) { ([DateTime]::UtcNow - $updatedUtcDt).TotalHours } else { 999.0 }
+
+function Test-MarkerMatchesTimestamp {
+    param([string]$SavedText, [string]$CanonicalIso, [DateTime]$CanonicalDt)
+    if ([string]::IsNullOrWhiteSpace($SavedText) -or [string]::IsNullOrWhiteSpace($CanonicalIso)) { return $false }
+    if ($SavedText.Trim() -eq $CanonicalIso.Trim()) { return $true }
+    $savedDt = ConvertFrom-UtcTimestamp -Value $SavedText
+    if ($savedDt -gt [DateTime]::MinValue -and $CanonicalDt -gt [DateTime]::MinValue) {
+        return ([Math]::Abs(($CanonicalDt - $savedDt).TotalSeconds) -le 1.5)
+    }
+    return $false
 }
 
 $shownFile = Join-Path $cfg.Paths.StateDir 'last_logon_shown.txt'
@@ -64,7 +102,13 @@ $lastOpened = ''
 if (Test-Path -Path $openedFile) {
     $lastOpened = ([string](Get-Content -Path $openedFile -Raw -ErrorAction SilentlyContinue)).Trim()
 }
-$completedMarker = [string](Get-Prop $state 'completedUtc' $updatedUtcStr)
+$completedVal = Get-Prop $state 'completedUtc' $updatedVal
+$completedDt = ConvertFrom-UtcTimestamp -Value $completedVal
+$completedMarker = Convert-IsoUtcString $completedVal
+
+$trayActive = Test-UndervoltyTrayAppHandlesUi
+$alreadyShown = (Test-MarkerMatchesTimestamp -SavedText $lastShown -CanonicalIso $updatedUtcStr -CanonicalDt $updatedUtcDt) -or
+                (Test-MarkerMatchesTimestamp -SavedText $lastOpened -CanonicalIso $completedMarker -CanonicalDt $completedDt)
 
 $shouldOpen = $false
 $reason = 'SKIP_IDLE'
@@ -72,9 +116,15 @@ if ($status -eq 'RUNNING' -and $ageHours -le 24.0) {
     $shouldOpen = $true
     $reason = 'OPEN_RUNNING'
 }
-elseif (($status -eq 'COMPLETED' -or $status -like 'ABORTED*') -and $ageHours -le 24.0 -and $lastShown -ne $updatedUtcStr -and $lastOpened -ne $completedMarker) {
-    $shouldOpen = $true
-    $reason = 'OPEN_FINISHED_ONCE'
+elseif (($status -eq 'COMPLETED' -or $status -like 'ABORTED*') -and $ageHours -le 24.0 -and (-not $alreadyShown)) {
+    if ($trayActive) {
+        $shouldOpen = $false
+        $reason = 'SKIP_TRAY_APP_HANDLES_UI'
+    }
+    else {
+        $shouldOpen = $true
+        $reason = 'OPEN_FINISHED_ONCE'
+    }
 }
 
 if (-not $shouldOpen) {
@@ -105,7 +155,7 @@ if (-not $webReady) {
     $webScript = Join-Path $PSScriptRoot 'Start-WebDashboard.ps1'
     if (Test-Path -Path $webScript) {
         Start-Process -FilePath $pwshExe `
-            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $webScript, '-Port', "$Port", '-NoBrowser') `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$webScript`"", '-Port', "$Port", '-NoBrowser') `
             -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
         for ($w = 0; $w -lt 10; $w++) {
             Start-Sleep -Milliseconds 250
@@ -144,9 +194,11 @@ else {
         }
 
         if ($runnerActive) {
-            $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
-            if (Test-Path -Path $statusScript) {
-                Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch') | Out-Null
+            if (-not $trayActive) {
+                $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
+                if (Test-Path -Path $statusScript) {
+                    Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$statusScript`"", '-Watch') | Out-Null
+                }
             }
         }
         else {

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Fast status & LAN URL header helper for Run-Undervolty.bat.
@@ -10,7 +10,8 @@ param(
     [string]$CheckUpgradableToProfile = '',
     [switch]$ShowPreLaunchAdvisory,
     [switch]$WaitForStart,
-    [int]$TimeoutSec = 12
+    [int]$TimeoutSec = 12,
+    [string]$RuntimeRootOverride = ''
 )
 
 Set-StrictMode -Version Latest
@@ -20,6 +21,11 @@ $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 
 $cfg = Get-UndervoltConfig
+if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
+    $cfg.Paths.StateDir   = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile  = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.ReportsDir = Join-Path $RuntimeRootOverride 'reports'
+}
 
 # Mode 0: Wait briefly after UAC launch until Get-ActiveRunInfo detects the elevated orchestrator
 if ($WaitForStart) {
@@ -44,10 +50,10 @@ if (Test-Path -Path $statePath) {
             try { $sr.ReadToEnd() } finally { $sr.Dispose() }
         } finally { $fs.Dispose() }
         $state = $rawText | ConvertFrom-Json -AsHashtable
-        $updStr = [string](Get-Prop $state 'updatedUtc' (Get-Prop $state 'startedUtc' ''))
-        if (-not [string]::IsNullOrWhiteSpace($updStr)) {
-            $dt = [DateTime]::Parse($updStr, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
-            $ageHours = ([DateTime]::UtcNow - $dt.ToUniversalTime()).TotalHours
+        $updVal = Get-Prop $state 'updatedUtc' (Get-Prop $state 'startedUtc' $null)
+        $dt = ConvertFrom-UtcTimestamp -Value $updVal
+        if ($dt -gt [DateTime]::MinValue) {
+            $ageHours = ([DateTime]::UtcNow - $dt).TotalHours
         }
     } catch { $state = $null }
 }
@@ -73,9 +79,13 @@ if ($ShowPreLaunchAdvisory) {
     exit 0
 }
 
+$liveHw = Get-LiveProcessorIdentity
+$hwMatch = if ($null -ne $state) { Test-StateMatchesHardware -State $state -LiveIdentity $liveHw } else { $null }
+$isCpuMismatch = ($null -ne $hwMatch -and $hwMatch.IsCpuMismatch)
+
 # Mode 1: Fast check whether a resumable (<24h) run of the chosen profile exists (exit 0=resumable, exit 1=start fresh)
 if (-not [string]::IsNullOrWhiteSpace($CheckResumableProfile)) {
-    if ($null -ne $state) {
+    if ($null -ne $state -and (-not $isCpuMismatch)) {
         $st = [string](Get-Prop $state 'status' '')
         $pr = [string](Get-Prop $state 'profileName' '')
         if (($st -eq 'RUNNING' -or $st -eq 'PAUSED') -and $pr -eq $CheckResumableProfile -and $ageHours -le 24.0) {
@@ -87,8 +97,8 @@ if (-not [string]::IsNullOrWhiteSpace($CheckResumableProfile)) {
 
 # Mode 1b: Fast check whether existing state can be deepened into a longer profile without restarting at Phase 0
 if (-not [string]::IsNullOrWhiteSpace($CheckUpgradableToProfile)) {
-    if ($null -ne $state) {
-        $upg = Test-CanUpgradeStateToProfile -State $state -TargetProfile $CheckUpgradableToProfile
+    if ($null -ne $state -and (-not $isCpuMismatch)) {
+        $upg = Test-CanUpgradeStateToProfile -State $state -TargetProfile $CheckUpgradableToProfile -LiveIdentity $liveHw
         if ($upg.CanUpgrade) {
             Write-Host "  Found completed $($upg.SourceProfile) tune (avg CO $($upg.AvgFinalCo)) -- can skip Phases 0-3!" -ForegroundColor Green
             exit 0
@@ -119,32 +129,42 @@ if ($isRunningLive) {
     $statusColor = 'Green'
 }
 elseif ($null -ne $state) {
-    $st = [string](Get-Prop $state 'status' 'IDLE')
-    $pr = [string](Get-Prop $state 'profileName' '')
-    $prog = Get-RunProgressSummary -State $state
-    if ($st -eq 'RUNNING' -and $ageHours -le 24.0) {
-        $statusLine = "RECOVERABLE ($pr - $($prog.PercentComplete)% | Interrupted $([Math]::Round($ageHours * 60, 0))m ago - pick $pr to resume)"
-        $statusColor = 'Yellow'
-    }
-    elseif ($st -eq 'PAUSED' -and $ageHours -le 24.0) {
-        $statusLine = "PAUSED ($pr - $($prog.PercentComplete)% | Pick $pr to resume or start fresh)"
-        $statusColor = 'Yellow'
-    }
-    elseif ($st -eq 'COMPLETED') {
-        $slObj = Get-Prop $state 'siliconLottery' $null
-        $slHint = if ($null -ne $slObj) { " | Silicon Rank: Top $(Get-Prop $slObj 'topPercent' '?')% ($(Get-Prop $slObj 'tier' ''))" } else { ' | Press S for Silicon Lottery Rank!' }
-        $canDeepenHint = if ((Get-UndervoltProfileRank -ProfileName $pr) -lt 4) { ' | Pick a longer profile to deepen from Phase 4' } else { '' }
-        $statusLine = "COMPLETED ($pr$slHint$canDeepenHint)"
+    if ($isCpuMismatch) {
+        $statusLine = "NEW CPU DETECTED ($($liveHw.CpuName) vs saved $($hwMatch.SavedCpuName) - pick a profile to start fresh!)"
         $statusColor = 'Cyan'
     }
-    elseif ($st -like 'ABORTED*') {
-        $statusLine = "ABORTED ($st - Press W for details, or pick a profile to start fresh)"
-        $statusColor = 'Red'
+    else {
+        $st = [string](Get-Prop $state 'status' 'IDLE')
+        $pr = [string](Get-Prop $state 'profileName' '')
+        $prog = Get-RunProgressSummary -State $state
+        if ($st -eq 'RUNNING' -and $ageHours -le 24.0) {
+            $statusLine = "RECOVERABLE ($pr - $($prog.PercentComplete)% | Interrupted $([Math]::Round($ageHours * 60, 0))m ago - pick $pr to resume)"
+            $statusColor = 'Yellow'
+        }
+        elseif ($st -eq 'PAUSED' -and $ageHours -le 24.0) {
+            $statusLine = "PAUSED ($pr - $($prog.PercentComplete)% | Pick $pr to resume or start fresh)"
+            $statusColor = 'Yellow'
+        }
+        elseif ($st -eq 'COMPLETED') {
+            $slObj = Get-Prop $state 'siliconLottery' $null
+            $slHint = if ($null -ne $slObj) { " | Silicon Rank: Top $(Get-Prop $slObj 'topPercent' '?')% ($(Get-Prop $slObj 'tier' ''))" } else { ' | Press S for Silicon Lottery Rank!' }
+            $canDeepenHint = if ((Get-UndervoltProfileRank -ProfileName $pr) -lt 4) { ' | Pick a longer profile to deepen from Phase 4' } else { '' }
+            $statusLine = "COMPLETED ($pr$slHint$canDeepenHint)"
+            $statusColor = 'Cyan'
+        }
+        elseif ($st -like 'ABORTED*') {
+            $statusLine = "ABORTED ($st - Press W for details, or pick a profile to start fresh)"
+            $statusColor = 'Red'
+        }
     }
 }
 
 Write-Host "  Current Run : " -NoNewline -ForegroundColor White
 Write-Host $statusLine -ForegroundColor $statusColor
+$bootStatus = Get-BootAutoApplyStatus -Config $cfg -LiveIdentity $liveHw
+if ($bootStatus.postCrashAlertActive) {
+    Write-Host "  POST-CRASH  : Holding safely at CO=0 ($(Get-Prop $bootStatus.postCrashAlert 'reason' 'OS crash detected')) — Open Undervolty to recover!" -ForegroundColor Red
+}
 $webTag = if ($webUp) { '(ONLINE)' } else { '(starts automatically with run or press W)' }
 Write-Host "  This PC     : http://localhost:$Port  $webTag" -ForegroundColor Cyan
 if (-not [string]::IsNullOrWhiteSpace($lanIp)) {

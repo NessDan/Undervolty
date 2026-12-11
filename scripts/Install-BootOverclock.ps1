@@ -1,48 +1,109 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Installs, uninstalls, or inspects an automatic boot-time Curve Optimizer & PBO profile applier
-    with built-in anti-bootloop protection (ideal for A620 / locked OEM AM5 motherboards without BIOS CO menus).
+    Installs, uninstalls, dials safety margin, or inspects the automatic boot-time Curve Optimizer
+    & PBO profile applier with built-in anti-bootloop, CPU-swap, Task Manager StartupApproved,
+    and post-crash OS Event Log forensics protection.
 .DESCRIPTION
     Registers a silent NT AUTHORITY\SYSTEM AtStartup Scheduled Task ('Undervolty-ApplyBootProfile')
     that runs reports\Invoke-BootProfileSafe.ps1 30 seconds after boot.
 
-    Anti-Bootloop Safety Guard:
-      1. Before applying Curve Optimizer / PBO offsets, the wrapper atomically flushes a sentinel file
-         (state\boot_apply_guard.json with status='ARMED') to disk.
-      2. After applying reports\Apply-FinalOverclock.ps1, the wrapper waits 3 minutes (180 seconds)
-         and then deletes the sentinel file.
-      3. If Windows crashes or reboots within 3 minutes of applying the profile, the sentinel remains
-         'ARMED' on the next boot -> the wrapper detects it, marks it 'TRIPPED', logs a warning to
-         logs\boot_apply.log, and SKIPS applying offsets so the system can NEVER bootloop!
+    Safety Layers:
+      1. Active-Run Isolation: Exits immediately if active_run.json exists, state.json is RUNNING (<24h),
+         or Undervolty-Resume is enabled/active.
+      2. Task Manager Startup Apps Sync: Honors HKCU/HKEY_USERS\<ownerUserSid>\...\StartupApproved\Run
+         ("Undervolty") odd-byte disable flag so toggling off in Windows Task Manager keeps stock CO=0.
+      3. Post-Crash OS Forensics Guard: Queries System Event Log from lastAppliedUtc through UtcNow
+         (capturing Kernel-Power 41, EventLog 6008, BugCheck/WER 1001, and BERT WHEA 18/19/20/46/47
+         logged during early startup of the new boot), writes state\post_crash_alert.json, and holds
+         safely at stock CO=0 until the user dials a safer margin or dismisses the alert.
+      4. 3-Minute Anti-Bootloop Guard: Arms state\boot_apply_guard.json before touching SMU and clears
+         it only after surviving 3 minutes; if a crash interrupts that window, next boot trips safely.
+      5. 4-Layer CPU-Swap Silicon Guard: Apply-FinalOverclock.ps1 exits 42 on CPU/CPUID/die mismatch
+         and auto-disables the boot task without retrying.
 .EXAMPLE
     .\scripts\Install-BootOverclock.ps1 -Status
-    .\scripts\Install-BootOverclock.ps1 -Install
-    .\scripts\Install-BootOverclock.ps1 -Uninstall
+    .\scripts\Install-BootOverclock.ps1 -Status -Json
+    .\scripts\Install-BootOverclock.ps1 -Install -RegisterTrayStartup -ApplyImmediately
+    .\scripts\Install-BootOverclock.ps1 -SetSafetyMargin 2 -ReArmBoot
+    .\scripts\Install-BootOverclock.ps1 -PauseAtStockNow
+    .\scripts\Install-BootOverclock.ps1 -DismissCrashAlert
+    .\scripts\Install-BootOverclock.ps1 -Uninstall -RemoveTrayStartup
 #>
 [CmdletBinding(DefaultParameterSetName = 'Status')]
 param(
     [Parameter(ParameterSetName = 'Install', Mandatory)][switch]$Install,
+    [Parameter(ParameterSetName = 'Install')][string]$ProfileScriptPath = '',
+    [Parameter(ParameterSetName = 'Install')][ValidateRange(5, 300)][int]$DelaySeconds = 30,
+    [Parameter(ParameterSetName = 'Install')][ValidateRange(1, 30)][int]$GuardWindowMinutes = 3,
+    [Parameter(ParameterSetName = 'Install')][switch]$RegisterTrayStartup,
+    [Parameter(ParameterSetName = 'Install')][switch]$ApplyImmediately,
+
     [Parameter(ParameterSetName = 'Uninstall', Mandatory)][switch]$Uninstall,
+    [Parameter(ParameterSetName = 'Uninstall')][switch]$KeepLiveSmu,
+    [Parameter(ParameterSetName = 'Uninstall')][switch]$RemoveTrayStartup,
+
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Uninstall')]
+    [string]$OwnerUserSid = '',
+
+    [Parameter(ParameterSetName = 'SetSafetyMargin', Mandatory)][ValidateRange(0, 15)][int]$SetSafetyMargin,
+    [Parameter(ParameterSetName = 'SetSafetyMargin')][string]$CoreAdjustMap = '',
+    [Parameter(ParameterSetName = 'SetSafetyMargin')][switch]$NoLiveApply,
+    [Parameter(ParameterSetName = 'SetSafetyMargin')][switch]$ResetPerCoreAdjustments,
+
+    [Parameter(ParameterSetName = 'PauseAtStockNow', Mandatory)][switch]$PauseAtStockNow,
+
+    [Parameter(ParameterSetName = 'DismissCrashAlert', Mandatory)][switch]$DismissCrashAlert,
+    [Parameter(ParameterSetName = 'DismissCrashAlert')][switch]$ReApplyAfterDismiss,
+
+    [Parameter(ParameterSetName = 'SetSafetyMargin')]
+    [Parameter(ParameterSetName = 'DismissCrashAlert')]
+    [switch]$ReArmBoot,
+
     [Parameter(ParameterSetName = 'Status')][switch]$Status,
-    [string]$ProfileScriptPath = '',
-    [ValidateRange(5, 300)][int]$DelaySeconds = 30,
-    [ValidateRange(1, 30)][int]$GuardWindowMinutes = 3
+
+    [Parameter(ParameterSetName = 'Status')]
+    [Parameter(ParameterSetName = 'SetSafetyMargin')]
+    [Parameter(ParameterSetName = 'PauseAtStockNow')]
+    [Parameter(ParameterSetName = 'DismissCrashAlert')]
+    [switch]$Json,
+
+    [string]$RuntimeRootOverride = '',
+    [string]$SmuCtlPathOverride = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
+if (Test-Path (Join-Path $PSScriptRoot 'lib\QrCode.ps1')) { . (Join-Path $PSScriptRoot 'lib\QrCode.ps1') }
+if (Test-Path (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')) { . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1') }
 
-$repoRoot = Get-RepoRoot
-$reportsDir = Join-Path $repoRoot 'reports'
-$stateDir = Join-Path $repoRoot 'state'
-$logsDir = Join-Path $repoRoot 'logs'
+$cfg = Get-UndervoltConfig
+$repoRoot = $cfg.RepoRoot
+if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
+    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
+    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
+    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
+    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
+    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
+    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
+    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
+    $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
+    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
+}
+if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
+    $cfg.Paths.SmuCtlExe = $SmuCtlPathOverride
+}
+
+$reportsDir = $cfg.Paths.ReportsDir
+$stateDir = $cfg.Paths.StateDir
+$logsDir = $cfg.Paths.LogsDir
 $taskName = 'Undervolty-ApplyBootProfile'
 $legacyTaskName = 'UndervoltFinder-ApplyBootProfile'
 
-$applyScript = if (-not [string]::IsNullOrWhiteSpace($ProfileScriptPath)) {
+$applyScript = if ($PSCmdlet.ParameterSetName -eq 'Install' -and (-not [string]::IsNullOrWhiteSpace($ProfileScriptPath))) {
     $ProfileScriptPath
 } else {
     Join-Path $reportsDir 'Apply-FinalOverclock.ps1'
@@ -50,25 +111,26 @@ $applyScript = if (-not [string]::IsNullOrWhiteSpace($ProfileScriptPath)) {
 $wrapperPath = Join-Path $reportsDir 'Invoke-BootProfileSafe.ps1'
 $guardPath = Join-Path $stateDir 'boot_apply_guard.json'
 $metaPath = Join-Path $stateDir 'boot_auto_apply.json'
+$alertPath = Join-Path $stateDir 'post_crash_alert.json'
 $logPath = Join-Path $logsDir 'boot_apply.log'
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
-if (-not $isAdmin -and ($Install -or $Uninstall)) {
-    throw "Install-BootOverclock.ps1 -Install/-Uninstall requires Administrator privileges."
+
+$needsAdmin = $false
+if ($Install -or $Uninstall) { $needsAdmin = $true }
+elseif ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin' -and ((-not $NoLiveApply) -or $ReArmBoot)) { $needsAdmin = $true }
+elseif ($PauseAtStockNow -and [string]::IsNullOrWhiteSpace($SmuCtlPathOverride) -and [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) { $needsAdmin = $true }
+elseif ($DismissCrashAlert -and ($ReArmBoot -or $ReApplyAfterDismiss)) { $needsAdmin = $true }
+
+if ($needsAdmin -and (-not $isAdmin)) {
+    throw "Install-BootOverclock.ps1 ($($PSCmdlet.ParameterSetName)) requires Administrator privileges."
 }
 
 function Read-BootAutoApplyMeta {
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -Path $Path)) { return $null }
-    try {
-        $raw = Get-Content -Path $Path -Raw -ErrorAction Stop
-        if (-not [string]::IsNullOrWhiteSpace($raw)) {
-            return ($raw | ConvertFrom-Json)
-        }
-    } catch {}
-    return $null
+    return (Read-JsonShared -Path $Path)
 }
 
 function Get-BootTargetSummaryFromRepo {
@@ -82,35 +144,39 @@ function Get-BootTargetSummaryFromRepo {
     $siliconVec = ''
     $coMap = ''
     $profileName = ''
+    $userSafetyAddCo = 0
 
     $stFile = Join-Path $StateDirPath 'state.json'
     if (Test-Path -Path $stFile) {
         try {
-            $st = Get-Content -Path $stFile -Raw | ConvertFrom-Json
-            $profileName = [string](Get-Prop $st 'profileName' '')
-            $hw = Get-Prop $st 'hardware' $null
-            if ($null -ne $hw) {
-                $cpuName = ([string](Get-Prop $hw 'cpuName' '')).Trim()
-                $cpuid = ([string](Get-Prop $hw 'cpuid' '')).Trim()
-                $physCores = [int](Get-Prop $hw 'physicalCores' 0)
-            }
-            $coresObj = Get-Prop $st 'cores' $null
-            if ($null -ne $coresObj -and $physCores -gt 0) {
-                $vecParts = @()
-                $coParts = @()
-                $hasCppc = $false
-                for ($i = 0; $i -lt $physCores; $i++) {
-                    $c = Get-Prop $coresObj "$i" $null
-                    $ccd = [int](Get-Prop $c 'ccd' 0)
-                    $slot = [int](Get-Prop $c 'physicalSlot' $i)
-                    $rank = [int](Get-Prop $c 'cppcPerfRank' 0)
-                    if ($rank -gt 0) { $hasCppc = $true }
-                    $vecParts += "${ccd}:${slot}:${rank}"
-                    $fin = Get-Prop $c 'finalRecommendedCo' $null
-                    if ($null -ne $fin) { $coParts += "${i}:${fin}" }
+            $st = Read-JsonShared -Path $stFile
+            if ($null -ne $st) {
+                $profileName = [string](Get-Prop $st 'profileName' '')
+                $userSafetyAddCo = [int](Get-Prop $st 'userSafetyAddCo' 0)
+                $hw = Get-Prop $st 'hardware' $null
+                if ($null -ne $hw) {
+                    $cpuName = ([string](Get-Prop $hw 'cpuName' '')).Trim()
+                    $cpuid = ([string](Get-Prop $hw 'cpuid' '')).Trim()
+                    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
                 }
-                if ($hasCppc) { $siliconVec = $vecParts -join ',' }
-                if ($coParts.Count -gt 0) { $coMap = $coParts -join ',' }
+                $coresObj = Get-Prop $st 'cores' $null
+                if ($null -ne $coresObj -and $physCores -gt 0) {
+                    $vecParts = @()
+                    $coParts = @()
+                    $hasCppc = $false
+                    for ($i = 0; $i -lt $physCores; $i++) {
+                        $c = Get-Prop $coresObj "$i" $null
+                        $ccd = [int](Get-Prop $c 'ccd' 0)
+                        $slot = [int](Get-Prop $c 'physicalSlot' $i)
+                        $rank = [int](Get-Prop $c 'cppcPerfRank' 0)
+                        if ($rank -gt 0) { $hasCppc = $true }
+                        $vecParts += "${ccd}:${slot}:${rank}"
+                        $fin = Get-Prop $c 'finalRecommendedCo' $null
+                        if ($null -ne $fin) { $coParts += "${i}:${fin}" }
+                    }
+                    if ($hasCppc) { $siliconVec = $vecParts -join ',' }
+                    if ($coParts.Count -gt 0) { $coMap = $coParts -join ',' }
+                }
             }
         } catch {}
     }
@@ -119,16 +185,132 @@ function Get-BootTargetSummaryFromRepo {
         try {
             $rawApply = Get-Content -Path $ApplyScriptPath -Raw
             if ($rawApply -match '--map\s+"([^"]+)"') { $coMap = $Matches[1] }
+            elseif ($rawApply -match 'effectiveCoMap\s*=\s*"([^"]+)"') { $coMap = $Matches[1] }
         } catch {}
     }
 
     return [ordered]@{
-        profileName   = $profileName
-        cpuName       = $cpuName
-        cpuid         = $cpuid
-        physicalCores = $physCores
-        siliconVector = $siliconVec
-        coMap         = $coMap
+        profileName     = $profileName
+        cpuName         = $cpuName
+        cpuid           = $cpuid
+        physicalCores   = $physCores
+        siliconVector   = $siliconVec
+        coMap           = $coMap
+        userSafetyAddCo = $userSafetyAddCo
+    }
+}
+
+function Register-TrayStartupKeys {
+    param(
+        [Parameter(Mandatory)][string]$RootPath,
+        [string]$TargetUserSid = ''
+    )
+    $trayExe = Join-Path $RootPath 'bin\Undervolty\Undervolty.exe'
+    $runValue = "`"$trayExe`" --tray"
+
+    $baseHive = 'HKCU:'
+    $sidArg = ''
+    if (-not [string]::IsNullOrWhiteSpace($TargetUserSid)) {
+        $hkuPath = "Registry::HKEY_USERS\$TargetUserSid"
+        if (Test-Path -Path $hkuPath) {
+            $baseHive = $hkuPath
+            $sidArg = $TargetUserSid
+        }
+    }
+
+    $runKeyPath = "$baseHive\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (-not (Test-Path -Path $runKeyPath)) {
+        New-Item -Path $runKeyPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $runKeyPath -Name 'Undervolty' -Value $runValue -Type String -ErrorAction Stop
+
+    $appKeyPath = "$baseHive\Software\Undervolty"
+    if (-not (Test-Path -Path $appKeyPath)) {
+        New-Item -Path $appKeyPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $appKeyPath -Name 'RepoRoot' -Value $RootPath -Type String -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $appKeyPath -Name 'ExePath' -Value $trayExe -Type String -ErrorAction SilentlyContinue
+
+    # If user previously disabled Undervolty in Task Manager Startup Apps (odd first byte), re-enable it cleanly!
+    [void](Set-StartupApprovedEnabled -ValueName 'Undervolty' -UserSid $sidArg)
+    return $true
+}
+
+function Unregister-TrayStartupKeys {
+    param([string]$TargetUserSid = '')
+    $targets = [System.Collections.Generic.List[string]]::new()
+    $targets.Add('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')
+    if (-not [string]::IsNullOrWhiteSpace($TargetUserSid)) {
+        $hkuRun = "Registry::HKEY_USERS\$TargetUserSid\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (Test-Path -Path $hkuRun) { $targets.Add($hkuRun) }
+    }
+    foreach ($rk in $targets) {
+        try {
+            if (Test-Path -Path $rk) {
+                Remove-ItemProperty -Path $rk -Name 'Undervolty' -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
+
+function Initialize-SecureProgramDataDir {
+    param([string]$TargetDir = '')
+    if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+        if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { return '' }
+        $TargetDir = Join-Path $env:ProgramData 'Undervolty'
+    }
+    if (-not (Test-Path -Path $TargetDir)) {
+        New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+    }
+    try {
+        $acl = Get-Acl -Path $TargetDir
+        # Disable inheritance & drop user-writable rules: SYSTEM:F, Administrators:F, Users:RX
+        $acl.SetAccessRuleProtection($true, $false)
+        $inheritFlags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $propFlags = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $rules = @(
+            [System.Security.AccessControl.FileSystemAccessRule]::new('NT AUTHORITY\SYSTEM', [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
+            [System.Security.AccessControl.FileSystemAccessRule]::new('BUILTIN\Administrators', [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
+            [System.Security.AccessControl.FileSystemAccessRule]::new('BUILTIN\Users', [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allow)
+        )
+        foreach ($r in $rules) { $acl.AddAccessRule($r) }
+        Set-Acl -Path $TargetDir -AclObject $acl
+    } catch {}
+    return $TargetDir
+}
+
+function Sync-ProgramDataBootArtifacts {
+    param(
+        [Parameter(Mandatory)][string]$SourceApplyScript,
+        [Parameter(Mandatory)][string]$RepoSmuDir,
+        [Parameter(Mandatory)][string]$TargetGuardPath,
+        [Parameter(Mandatory)][string]$TargetLogPath,
+        [Parameter(Mandatory)][string]$TargetMetaPath,
+        [int]$WindowMinutes = 3
+    )
+    if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { return $null }
+    $pdDir = Initialize-SecureProgramDataDir
+    if ([string]::IsNullOrWhiteSpace($pdDir)) { return $null }
+
+    $pdApply = Join-Path $pdDir 'Apply-FinalOverclock.ps1'
+    $pdWrapper = Join-Path $pdDir 'Invoke-BootProfileSafe.ps1'
+    $pdSmuDir = Join-Path $pdDir 'SmuCtl'
+
+    if (Test-Path -Path $SourceApplyScript) {
+        Copy-Item -Path $SourceApplyScript -Destination $pdApply -Force
+    }
+    if ((Test-Path -Path $RepoSmuDir) -and (Test-Path -Path (Join-Path $RepoSmuDir 'SmuCtl.exe'))) {
+        New-Item -ItemType Directory -Force -Path $pdSmuDir | Out-Null
+        Copy-Item -Path (Join-Path $RepoSmuDir '*') -Destination $pdSmuDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-SafeBootWrapper -TargetWrapperPath $pdWrapper -TargetApplyScript $pdApply `
+        -TargetGuardPath $TargetGuardPath -TargetLogPath $TargetLogPath -WindowMinutes $WindowMinutes -TargetMetaPath $TargetMetaPath
+
+    return [PSCustomObject]@{
+        ProgramDataDir = $pdDir
+        ApplyScript    = $pdApply
+        WrapperScript  = $pdWrapper
     }
 }
 
@@ -154,7 +336,19 @@ function Write-SafeBootWrapper {
     $wrapperContent = @"
 #Requires -Version 7.0
 # Auto-generated by scripts/Install-BootOverclock.ps1 — DO NOT EDIT MANUALLY
-# Applies reports\Apply-FinalOverclock.ps1 silently at boot with CPU-swap silicon verification & ${WindowMinutes}-minute anti-bootloop guard.
+# Applies reports\Apply-FinalOverclock.ps1 silently at boot with:
+#   - Active-run vs boot-task isolation
+#   - Windows Task Manager StartupApproved\Run toggle respect
+#   - Post-crash OS Event Log forensics guard (Kernel-Power 41 / EventLog 6008 / WER 1001 / WHEA 18-47)
+#   - ${WindowMinutes}-minute anti-bootloop guard & 4-layer CPU-swap silicon verification
+param(
+    [switch]`$SkipSystemTaskCheck,
+    [string]`$StartupApprovedRegPathOverride = '',
+    [string]`$MockForensicsJsonPath = '',
+    [string]`$BootTimeUtcOverride = '',
+    [switch]`$SkipEventLogForensics
+)
+
 Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
 
@@ -162,26 +356,103 @@ Set-StrictMode -Version Latest
 `$guardPath   = '$escapedGuard'
 `$metaPath    = '$escapedMeta'
 `$logPath     = '$escapedLog'
+`$stateDir    = Split-Path -Path `$guardPath -Parent
+`$alertPath   = Join-Path `$stateDir 'post_crash_alert.json'
+`$statePath   = Join-Path `$stateDir 'state.json'
+`$hbPath      = Join-Path `$stateDir 'active_run.json'
 `$guardSec    = $($WindowMinutes * 60)
+
+function Get-SafeProp {
+    param(`$Obj, [string]`$Name, `$Default = `$null)
+    if (`$null -eq `$Obj) { return `$Default }
+    if (`$Obj -is [System.Collections.IDictionary]) {
+        if (`$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }
+        return `$Default
+    }
+    `$p = `$Obj.PSObject.Properties[`$Name]
+    if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }
+    return `$Default
+}
 
 function Write-BootLog {
     param([string]`$Level, [string]`$Message)
     try {
         `$logDir = Split-Path -Path `$logPath -Parent
         if (-not (Test-Path `$logDir)) { New-Item -ItemType Directory -Force -Path `$logDir | Out-Null }
+        if (Test-Path -Path `$logPath) {
+            `$attrs = [System.IO.File]::GetAttributes(`$logPath)
+            if ((`$attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+        }
         `$line = "[{0}] [{1}] {2}" -f ([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ssZ')), `$Level, `$Message
         Add-Content -Path `$logPath -Value `$line -Encoding utf8NoBOM
     } catch {}
 }
 
+function ConvertFrom-UtcSafe {
+    param(`$Value, [DateTime]`$Default = [DateTime]::MinValue)
+    if (`$null -eq `$Value) { return `$Default }
+    if (`$Value -is [DateTime]) {
+        if (`$Value.Kind -eq [System.DateTimeKind]::Unspecified) {
+            return [DateTime]::SpecifyKind(`$Value, [System.DateTimeKind]::Utc)
+        }
+        return `$Value.ToUniversalTime()
+    }
+    if (`$Value -is [DateTimeOffset]) { return `$Value.UtcDateTime }
+    `$s = ([string]`$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace(`$s)) { return `$Default }
+    try {
+        `$dto = [DateTimeOffset]::MinValue
+        `$utcStyles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([DateTimeOffset]::TryParse(`$s, [System.Globalization.CultureInfo]::InvariantCulture, `$utcStyles, [ref]`$dto)) {
+            return `$dto.UtcDateTime
+        }
+        `$dt = [DateTime]::MinValue
+        if ([DateTime]::TryParse(`$s, [System.Globalization.CultureInfo]::InvariantCulture, `$utcStyles, [ref]`$dt)) {
+            return `$dt.ToUniversalTime()
+        }
+    } catch {}
+    return `$Default
+}
+
+function ConvertTo-IsoUtcSafe {
+    param(`$Value)
+    `$dt = ConvertFrom-UtcSafe -Value `$Value
+    if (`$dt -gt [DateTime]::MinValue) { return `$dt.ToString('O') }
+    if (`$null -eq `$Value) { return '' }
+    return ([string]`$Value).Trim()
+}
+
+function Read-JsonSafe {
+    param([string]`$Path, [switch]`$AsHashtable)
+    if ([string]::IsNullOrWhiteSpace(`$Path) -or (-not (Test-Path -Path `$Path))) { return `$null }
+    try {
+        `$share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        `$fs = [System.IO.FileStream]::new(`$Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, `$share)
+        `$raw = try {
+            `$sr = [System.IO.StreamReader]::new(`$fs, [System.Text.Encoding]::UTF8, `$true)
+            try { `$sr.ReadToEnd() } finally { `$sr.Dispose() }
+        } finally { `$fs.Dispose() }
+        if ([string]::IsNullOrWhiteSpace(`$raw)) { return `$null }
+        if (`$AsHashtable) { return (`$raw | ConvertFrom-Json -AsHashtable) }
+        return (`$raw | ConvertFrom-Json)
+    } catch { return `$null }
+}
+
 function Save-JsonFileAtomic {
-    param([string]`$Path, [hashtable]`$Data)
+    param([string]`$Path, [System.Collections.IDictionary]`$Data)
     `$dir = Split-Path -Path `$Path -Parent
     if (-not (Test-Path `$dir)) { New-Item -ItemType Directory -Force -Path `$dir | Out-Null }
-    `$tmp = "`$Path.tmp.`$PID"
-    `$json = `$Data | ConvertTo-Json -Depth 5
+    if (Test-Path -Path `$Path) {
+        `$existingAttrs = [System.IO.File]::GetAttributes(`$Path)
+        if ((`$existingAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to write through NTFS reparse point/symlink: `$Path"
+        }
+    }
+    `$rand = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    `$tmp = "`$Path.tmp.`$PID.`$rand"
+    `$json = ConvertTo-Json -InputObject `$Data -Depth 8
     `$utf8 = [System.Text.UTF8Encoding]::new(`$false)
-    `$fs = [System.IO.FileStream]::new(`$tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    `$fs = [System.IO.FileStream]::new(`$tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     try {
         `$bytes = `$utf8.GetBytes(`$json)
         `$fs.Write(`$bytes, 0, `$bytes.Length)
@@ -190,19 +461,154 @@ function Save-JsonFileAtomic {
     finally {
         `$fs.Dispose()
     }
-    Move-Item -Path `$tmp -Destination `$Path -Force
+    for (`$attempt = 1; `$attempt -le 5; `$attempt++) {
+        try {
+            [System.IO.File]::Move(`$tmp, `$Path, `$true)
+            break
+        }
+        catch {
+            if (`$attempt -eq 5) {
+                Remove-Item -Path `$tmp -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    }
 }
 
 function Update-BootMeta {
     param([hashtable]`$Patch)
     try {
         `$meta = [ordered]@{}
-        if (Test-Path -Path `$metaPath) {
-            `$existing = Get-Content -Path `$metaPath -Raw | ConvertFrom-Json -AsHashtable
+        `$existing = Read-JsonSafe -Path `$metaPath -AsHashtable
+        if (`$null -ne `$existing) {
             foreach (`$k in `$existing.Keys) { `$meta["`$k"] = `$existing[`$k] }
         }
         foreach (`$k in `$Patch.Keys) { `$meta["`$k"] = `$Patch[`$k] }
         Save-JsonFileAtomic -Path `$metaPath -Data `$meta
+
+        # Mirror to %ProgramData%\Undervolty\boot_profile.json when running elevated outside temp test directories
+        `$tmpRoot = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
+        `$isTemp = (-not [string]::IsNullOrWhiteSpace(`$tmpRoot)) -and `$metaPath.StartsWith(`$tmpRoot, [System.StringComparison]::OrdinalIgnoreCase)
+        if (-not `$isTemp -and (-not [string]::IsNullOrWhiteSpace(`$env:ProgramData))) {
+            try {
+                `$isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                if (`$isAdm) {
+                    Save-JsonFileAtomic -Path (Join-Path `$env:ProgramData 'Undervolty\boot_profile.json') -Data `$meta
+                }
+            } catch {}
+        }
+    } catch {}
+}
+
+function Get-CurrentBootTimeUtc {
+    if (-not [string]::IsNullOrWhiteSpace(`$BootTimeUtcOverride)) {
+        `$ov = ConvertFrom-UtcSafe -Value `$BootTimeUtcOverride
+        if (`$ov -gt [DateTime]::MinValue) { return `$ov }
+    }
+    try {
+        `$os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+        if (`$os -and `$os.LastBootUpTime) { return `$os.LastBootUpTime.ToUniversalTime() }
+    } catch {}
+    return [DateTime]::UtcNow
+}
+
+function Convert-ApicToCore {
+    param([int]`$ApicId, [hashtable]`$ApicMap, [int]`$ThreadsPerCore = 2, [int]`$PhysicalCores = 16)
+    if (`$ApicId -lt 0) { return -1 }
+    if (`$null -ne `$ApicMap) {
+        if (`$ApicMap.ContainsKey("`$ApicId") -and `$null -ne `$ApicMap["`$ApicId"]) { return [int]`$ApicMap["`$ApicId"] }
+        if (`$ApicMap.ContainsKey(`$ApicId) -and `$null -ne `$ApicMap[`$ApicId]) { return [int]`$ApicMap[`$ApicId] }
+    }
+    `$core = [int][Math]::Floor(`$ApicId / [Math]::Max(1, `$ThreadsPerCore))
+    if (`$core -ge 0 -and `$core -lt `$PhysicalCores) { return `$core }
+    return -1
+}
+
+`$bootDtUtc = Get-CurrentBootTimeUtc
+`$bootUtc = `$bootDtUtc.ToString('O')
+
+# 0. Active-Run Isolation Guard: NEVER interfere with an active Undervolty tuning/crash-recovery run!
+if (Test-Path -Path `$hbPath) {
+    `$hb = Read-JsonSafe -Path `$hbPath
+    `$hbActive = `$false
+    if (`$null -ne `$hb) {
+        `$hbDt = ConvertFrom-UtcSafe -Value (Get-SafeProp `$hb 'updatedUtc' `$null)
+        `$staleBeforeBoot = (`$hbDt -gt [DateTime]::MinValue -and `$hbDt -lt `$bootDtUtc)
+        if (-not `$staleBeforeBoot) {
+            `$hbPid = [int](Get-SafeProp `$hb 'pid' 0)
+            if (`$hbPid -gt 0) {
+                `$p = Get-Process -Id `$hbPid -ErrorAction SilentlyContinue
+                if (`$null -ne `$p -and `$p.ProcessName -imatch '^pwsh|^powershell') {
+                    `$pidReused = `$false
+                    if (`$hbDt -gt [DateTime]::MinValue) {
+                        try { if (`$p.StartTime.ToUniversalTime() -gt `$hbDt.AddSeconds(5)) { `$pidReused = `$true } } catch {}
+                    }
+                    if (-not `$pidReused) { `$hbActive = `$true }
+                }
+            }
+            if (-not `$hbActive -and `$hbDt -gt [DateTime]::MinValue -and (([DateTime]::UtcNow - `$hbDt).TotalMinutes -lt 5.0)) {
+                `$hbActive = `$true
+            }
+        }
+    }
+    if (`$hbActive) {
+        Write-BootLog -Level 'INFO' -Message 'Active Undervolty tuning run detected (active_run.json) — skipping boot auto-apply.'
+        exit 0
+    }
+}
+
+if (Test-Path -Path `$statePath) {
+    `$stCheck = Read-JsonSafe -Path `$statePath
+    if (`$null -ne `$stCheck -and [string](Get-SafeProp `$stCheck 'status' '') -eq 'RUNNING') {
+        `$stAgeHrs = 999.0
+        `$stDt = ConvertFrom-UtcSafe -Value (Get-SafeProp `$stCheck 'updatedUtc' (Get-SafeProp `$stCheck 'startedUtc' `$null))
+        if (`$stDt -gt [DateTime]::MinValue) {
+            `$stAgeHrs = ([DateTime]::UtcNow - `$stDt).TotalHours
+        }
+        if (`$stAgeHrs -lt 24.0) {
+            `$ageRnd = [Math]::Round(`$stAgeHrs, 2)
+            Write-BootLog -Level 'INFO' -Message "Active Undervolty tuning run in progress (state.json status=RUNNING, age=`$ageRnd h < 24h) — skipping boot auto-apply."
+            exit 0
+        }
+    }
+}
+
+if (-not `$SkipSystemTaskCheck) {
+    try {
+        `$resTask = Get-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue
+        if (`$null -ne `$resTask -and [string]`$resTask.State -ine 'Disabled') {
+            Write-BootLog -Level 'INFO' -Message "Undervolty-Resume crash recovery task is active/enabled (State=`$(`$resTask.State)) — skipping boot auto-apply."
+            exit 0
+        }
+    } catch {}
+}
+
+`$metaObj = Read-JsonSafe -Path `$metaPath
+
+# 1. Task Manager StartupApproved\Run Check: if owner disabled Undervolty in Task Manager Startup Apps, stay at stock CO=0!
+`$approvalPath = ''
+if (-not [string]::IsNullOrWhiteSpace(`$StartupApprovedRegPathOverride)) {
+    `$approvalPath = `$StartupApprovedRegPathOverride
+}
+elseif (`$null -ne `$metaObj) {
+    `$ownerSid = [string](Get-SafeProp `$metaObj 'ownerUserSid' '')
+    if (-not [string]::IsNullOrWhiteSpace(`$ownerSid)) {
+        `$approvalPath = "Registry::HKEY_USERS\`$ownerSid\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace(`$approvalPath)) {
+    try {
+        if (Test-Path -Path `$approvalPath) {
+            `$apProps = Get-ItemProperty -Path `$approvalPath -Name 'Undervolty' -ErrorAction SilentlyContinue
+            `$apPropEntry = if (`$null -ne `$apProps) { `$apProps.PSObject.Properties['Undervolty'] } else { `$null }
+            `$apBytes = if (`$null -ne `$apPropEntry) { `$apPropEntry.Value } else { `$null }
+            if (`$apBytes -is [System.Array] -and `$apBytes.Length -gt 0 -and (([int]`$apBytes[0] -band 1) -eq 1)) {
+                Write-BootLog -Level 'INFO' -Message 'Paused via Windows Task Manager Startup Apps toggle — keeping stock CO=0'
+                Update-BootMeta -Patch @{ lastGuardStatus = 'PAUSED_TASK_MANAGER'; updatedUtc = [DateTime]::UtcNow.ToString('O') }
+                exit 0
+            }
+        }
     } catch {}
 }
 
@@ -211,40 +617,223 @@ if (-not (Test-Path `$applyScript)) {
     exit 1
 }
 
-# 1. Anti-Bootloop & CPU-Swap Check: If previous boot left guard ARMED, TRIPPED, or CPU_CHANGED, abort safely!
+# 2. Anti-Bootloop, Post-Crash Hold & CPU-Swap Sentinel Check
 if (Test-Path `$guardPath) {
     `$prevStatus = 'ARMED'
     `$prevTime = 'unknown'
     try {
-        `$prev = Get-Content -Path `$guardPath -Raw | ConvertFrom-Json
-        if (`$prev.PSObject.Properties['status']) { `$prevStatus = [string]`$prev.status }
-        if (`$prev.PSObject.Properties['appliedUtc']) { `$prevTime = [string]`$prev.appliedUtc }
+        `$prev = Read-JsonSafe -Path `$guardPath
+        if (`$null -ne `$prev) {
+            `$prevStatus = [string](Get-SafeProp `$prev 'status' 'ARMED')
+            `$prevTime = ConvertTo-IsoUtcSafe (Get-SafeProp `$prev 'appliedUtc' 'unknown')
+        }
     } catch {}
 
     if (`$prevStatus -eq 'CPU_CHANGED') {
         Write-BootLog -Level 'WARN' -Message "CPU SWAP GUARD ACTIVE (status=CPU_CHANGED). Skipping boot overclock until you run Undervolty on the new CPU and re-install Boot Auto-Apply."
         exit 0
     }
+    if (`$prevStatus -eq 'POST_CRASH_HOLD') {
+        Write-BootLog -Level 'WARN' -Message "POST-CRASH HOLD ACTIVE (status=POST_CRASH_HOLD). Keeping stock CO=0 until you dial a safer CO margin or dismiss the crash alert."
+        exit 0
+    }
     if (`$prevStatus -eq 'ARMED' -or `$prevStatus -eq 'TRIPPED') {
-        Write-BootLog -Level 'WARN' -Message "ANTI-BOOTLOOP GUARD TRIGGERED (previous status=`$prevStatus at `$prevTime). System crashed/rebooted within ${WindowMinutes}m of applying offsets. SKIPPING overclock apply to protect Windows boot stability! Re-run Install-BootOverclock.ps1 -Install after tuning safer offsets."
+        `$nowIso = [DateTime]::UtcNow.ToString('O')
+        `$tripReason = "Previous boot did not survive the ${WindowMinutes}-minute stability guard (armed at `$prevTime)."
+        Write-BootLog -Level 'WARN' -Message "ANTI-BOOTLOOP GUARD TRIGGERED (previous status=`$prevStatus at `$prevTime). System crashed/rebooted within ${WindowMinutes}m of applying offsets. SKIPPING overclock apply to protect Windows boot stability!"
         Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
             status             = 'TRIPPED'
             previousAppliedUtc = `$prevTime
-            trippedUtc         = [DateTime]::UtcNow.ToString('O')
-            reason             = "Previous boot did not survive the ${WindowMinutes}-minute stability guard."
+            trippedUtc         = `$nowIso
+            bootTimeUtc        = `$bootUtc
+            reason             = `$tripReason
         })
-        Update-BootMeta -Patch @{ lastGuardStatus = 'TRIPPED'; lastTrippedUtc = [DateTime]::UtcNow.ToString('O') }
+        `$prevAdd = if (`$null -ne `$metaObj) { [int](Get-SafeProp `$metaObj 'userSafetyAddCo' 0) } else { 0 }
+        `$existingAlert = Read-JsonSafe -Path `$alertPath
+        `$existingAlertBoot = ConvertTo-IsoUtcSafe (Get-SafeProp `$existingAlert 'bootTimeUtc' '')
+        `$alreadyHandled = (`$null -ne `$existingAlert -and `$existingAlertBoot -eq `$bootUtc)
+        if (-not `$alreadyHandled) {
+            Save-JsonFileAtomic -Path `$alertPath -Data ([ordered]@{
+                active                  = `$true
+                acknowledged            = `$false
+                detectedUtc             = `$nowIso
+                bootTimeUtc             = `$bootUtc
+                cpuName                 = if (`$null -ne `$metaObj) { [string](Get-SafeProp `$metaObj 'cpuName' '') } else { '' }
+                previousCoMap           = if (`$null -ne `$metaObj) { [string](Get-SafeProp `$metaObj 'coMap' '') } else { '' }
+                previousSafetyAddCo     = `$prevAdd
+                recommendedSafetyAddCo  = [Math]::Min(15, `$prevAdd + 2)
+                attributedCore          = -1
+                hasWhea                 = `$false
+                bugCheckCount           = 0
+                unexpectedShutdownCount = 1
+                reason                  = `$tripReason
+            })
+        }
+        Update-BootMeta -Patch @{
+            lastGuardStatus         = 'TRIPPED'
+            lastTrippedUtc          = `$nowIso
+            lastHandledCrashBootUtc = `$bootUtc
+            updatedUtc              = `$nowIso
+        }
         exit 0
     }
 }
 
-# 2. Record ARMED sentinel on disk (flushed) BEFORE touching SMU
-`$bootUtc = ''
-try {
-    `$os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
-    if (`$os -and `$os.LastBootUpTime) { `$bootUtc = `$os.LastBootUpTime.ToUniversalTime().ToString('O') }
-} catch {}
+# 3. Post-Crash OS Event Log Forensics Guard:
+#    Catches BSODs, hard resets, and WHEA-Logger hardware errors occurring AFTER the 3-minute guard cleared!
+#    CRITICAL: Query from lastAppliedUtc through UtcNow (NOT capped at bootTimeUtc), because Windows writes
+#    Kernel-Power 41, EventLog 6008, WER/BugCheck 1001, and BERT WHEA records during early startup of the new boot!
+if (`$null -ne `$metaObj) {
+    `$lastAppVal = Get-SafeProp `$metaObj 'lastAppliedUtc' `$null
+    `$lastAppDt = ConvertFrom-UtcSafe -Value `$lastAppVal
+    `$lastAppStr = ConvertTo-IsoUtcSafe `$lastAppVal
+    `$lastHandledCrashBoot = ConvertTo-IsoUtcSafe (Get-SafeProp `$metaObj 'lastHandledCrashBootUtc' '')
+    if (`$lastAppDt -gt [DateTime]::MinValue -and `$bootUtc -ne `$lastHandledCrashBoot) {
+        if (`$bootDtUtc -gt `$lastAppDt) {
+            # Load exact hardware APIC->Core map from state.json if available
+            `$apicMap = @{}
+            `$tpc = 2
+            `$physCores = 16
+            `$stForApic = Read-JsonSafe -Path `$statePath -AsHashtable
+            if (`$null -ne `$stForApic) {
+                `$hwSec = Get-SafeProp `$stForApic 'hardware' `$null
+                if (`$null -ne `$hwSec) {
+                    `$tpc = [Math]::Max(1, [int](Get-SafeProp `$hwSec 'threadsPerCore' 2))
+                    `$physCores = [Math]::Max(1, [int](Get-SafeProp `$hwSec 'physicalCores' 16))
+                    `$rawMap = Get-SafeProp `$hwSec 'apicToCoreMap' `$null
+                    if (`$rawMap -is [System.Collections.IDictionary]) {
+                        foreach (`$mk in `$rawMap.Keys) { `$apicMap["`$mk"] = [int]`$rawMap[`$mk] }
+                    }
+                }
+            }
 
+            `$hasWhea = `$false
+            `$wheaCount = 0
+            `$bugCheckCount = 0
+            `$unexpectedShutdownCount = 0
+            `$attributedCore = -1
+
+            if (-not [string]::IsNullOrWhiteSpace(`$MockForensicsJsonPath) -and (Test-Path -Path `$MockForensicsJsonPath)) {
+                `$mockF = Read-JsonSafe -Path `$MockForensicsJsonPath
+                if (`$null -ne `$mockF) {
+                    foreach (`$we in @(Get-SafeProp `$mockF 'wheaEvents' @())) {
+                        `$evDt = ConvertFrom-UtcSafe -Value (Get-SafeProp `$we 'timeUtc' `$null)
+                        if (`$evDt -gt [DateTime]::MinValue -and `$evDt -lt `$lastAppDt) { continue }
+                        `$wheaCount++
+                        `$hasWhea = `$true
+                        if (`$attributedCore -lt 0) {
+                            `$lcVal = Get-SafeProp `$we 'logicalCore' `$null
+                            if (`$null -ne `$lcVal -and [int]`$lcVal -ge 0) {
+                                `$attributedCore = [int]`$lcVal
+                            } else {
+                                `$aidVal = [int](Get-SafeProp `$we 'apicId' -1)
+                                `$mapped = Convert-ApicToCore -ApicId `$aidVal -ApicMap `$apicMap -ThreadsPerCore `$tpc -PhysicalCores `$physCores
+                                if (`$mapped -ge 0) { `$attributedCore = `$mapped }
+                            }
+                        }
+                    }
+                    foreach (`$se in @(Get-SafeProp `$mockF 'systemEvents' @())) {
+                        `$evDt = ConvertFrom-UtcSafe -Value (Get-SafeProp `$se 'timeUtc' `$null)
+                        if (`$evDt -gt [DateTime]::MinValue -and `$evDt -lt `$lastAppDt) { continue }
+                        `$evId = [int](Get-SafeProp `$se 'eventId' 0)
+                        `$prov = [string](Get-SafeProp `$se 'provider' '')
+                        if (`$evId -eq 1001 -and `$prov -match 'BugCheck|WER') { `$bugCheckCount++ }
+                        elseif ((`$evId -eq 41 -and `$prov -eq 'Microsoft-Windows-Kernel-Power') -or (`$evId -eq 6008 -and `$prov -eq 'EventLog')) { `$unexpectedShutdownCount++ }
+                    }
+                }
+            }
+            elseif (-not `$SkipEventLogForensics) {
+                `$startLocal = `$lastAppDt.ToLocalTime()
+                try {
+                    `$wheaEvs = @(Get-WinEvent -FilterHashtable @{
+                        LogName      = 'System'
+                        ProviderName = 'Microsoft-Windows-WHEA-Logger'
+                        StartTime    = `$startLocal
+                    } -ErrorAction SilentlyContinue)
+                    foreach (`$ev in `$wheaEvs) {
+                        if (`$ev.Id -notin @(18, 19, 20, 46, 47)) { continue }
+                        `$wheaCount++
+                        `$hasWhea = `$true
+                        if (`$attributedCore -lt 0) {
+                            `$apicId = -1
+                            try {
+                                [xml]`$xml = `$ev.ToXml()
+                                foreach (`$d in `$xml.Event.EventData.Data) {
+                                    if (`$d.Name -eq 'ApicId' -and `$d.'#text' -match '^\d+$') { `$apicId = [int]`$d.'#text' }
+                                }
+                            }
+                            catch {
+                                if (`$ev.Message -match 'Processor APIC ID:\s*(\d+)') { `$apicId = [int]`$Matches[1] }
+                            }
+                            `$mapped = Convert-ApicToCore -ApicId `$apicId -ApicMap `$apicMap -ThreadsPerCore `$tpc -PhysicalCores `$physCores
+                            if (`$mapped -ge 0) { `$attributedCore = `$mapped }
+                        }
+                    }
+                } catch {}
+
+                try {
+                    `$sysEvs = @(Get-WinEvent -FilterHashtable @{
+                        LogName   = 'System'
+                        Id        = @(41, 6008, 1001)
+                        StartTime = `$startLocal
+                    } -ErrorAction SilentlyContinue)
+                    foreach (`$ev in `$sysEvs) {
+                        if (`$ev.Id -eq 1001 -and `$ev.ProviderName -match 'BugCheck|WER') {
+                            `$bugCheckCount++
+                        }
+                        elseif ((`$ev.Id -eq 41 -and `$ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or (`$ev.Id -eq 6008 -and `$ev.ProviderName -eq 'EventLog')) {
+                            `$unexpectedShutdownCount++
+                        }
+                    }
+                } catch {}
+            }
+
+            if (`$hasWhea -or `$bugCheckCount -gt 0 -or `$unexpectedShutdownCount -gt 0) {
+                `$nowIso = [DateTime]::UtcNow.ToString('O')
+                `$prevAdd = [int](Get-SafeProp `$metaObj 'userSafetyAddCo' 0)
+                `$parts = [System.Collections.Generic.List[string]]::new()
+                if (`$hasWhea) {
+                    `$cTag = if (`$attributedCore -ge 0) { " (Core `$attributedCore)" } else { '' }
+                    `$parts.Add("WHEA=`$wheaCount`$cTag")
+                }
+                if (`$bugCheckCount -gt 0) { `$parts.Add("BugCheck=`$bugCheckCount") }
+                if (`$unexpectedShutdownCount -gt 0) { `$parts.Add("UnexpectedShutdown=`$unexpectedShutdownCount") }
+                `$crashReason = "Post-crash OS forensics detected " + (`$parts -join ', ') + " since last CO apply (`$lastAppStr). Holding safely at stock CO=0."
+
+                Write-BootLog -Level 'WARN' -Message "POST-CRASH FORENSICS GUARD TRIGGERED: `$crashReason"
+                Save-JsonFileAtomic -Path `$alertPath -Data ([ordered]@{
+                    active                  = `$true
+                    acknowledged            = `$false
+                    detectedUtc             = `$nowIso
+                    bootTimeUtc             = `$bootUtc
+                    cpuName                 = [string](Get-SafeProp `$metaObj 'cpuName' '')
+                    previousCoMap           = [string](Get-SafeProp `$metaObj 'coMap' '')
+                    previousSafetyAddCo     = `$prevAdd
+                    recommendedSafetyAddCo  = [Math]::Min(15, `$prevAdd + 2)
+                    attributedCore          = `$attributedCore
+                    hasWhea                 = `$hasWhea
+                    bugCheckCount           = `$bugCheckCount
+                    unexpectedShutdownCount = `$unexpectedShutdownCount
+                    reason                  = `$crashReason
+                })
+                Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
+                    status      = 'POST_CRASH_HOLD'
+                    detectedUtc = `$nowIso
+                    bootTimeUtc = `$bootUtc
+                    reason      = `$crashReason
+                })
+                Update-BootMeta -Patch @{
+                    lastGuardStatus         = 'POST_CRASH_HOLD'
+                    lastHandledCrashBootUtc = `$bootUtc
+                    updatedUtc              = `$nowIso
+                }
+                exit 0
+            }
+        }
+    }
+}
+
+# 4. Record ARMED sentinel on disk (flushed) BEFORE touching SMU
 Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
     status             = 'ARMED'
     appliedUtc         = [DateTime]::UtcNow.ToString('O')
@@ -254,7 +843,7 @@ Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
 })
 Write-BootLog -Level 'INFO' -Message "Guard ARMED; verifying CPU identity and applying boot overclock profile (`$applyScript)..."
 
-# 3. Apply winning profile (retry up to 3x in case PawnIO driver is still initializing; NEVER retry exit code 42 CPU_SWAP_DETECTED!)
+# 5. Apply winning profile (retry up to 3x in case PawnIO driver is still initializing; NEVER retry exit code 42 CPU_SWAP_DETECTED!)
 `$applied = `$false
 `$cpuSwapped = `$false
 `$lastErr = ''
@@ -289,9 +878,9 @@ for (`$attempt = 1; `$attempt -le 3; `$attempt++) {
 if (`$cpuSwapped) {
     Write-BootLog -Level 'WARN' -Message "CPU SWAP / HARDWARE CHANGE DETECTED — SKIPPING OVERCLOCK & AUTO-DISABLING BOOT TASK: `$lastErr"
     Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
-        status     = 'CPU_CHANGED'
+        status      = 'CPU_CHANGED'
         detectedUtc = [DateTime]::UtcNow.ToString('O')
-        reason     = `$lastErr
+        reason      = `$lastErr
     })
     Update-BootMeta -Patch @{
         installed       = `$false
@@ -300,7 +889,9 @@ if (`$cpuSwapped) {
         detail          = `$lastErr
         updatedUtc      = [DateTime]::UtcNow.ToString('O')
     }
-    try { Disable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null } catch {}
+    if (-not `$SkipSystemTaskCheck) {
+        try { Disable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null } catch {}
+    }
     exit 0
 }
 
@@ -315,16 +906,20 @@ Update-BootMeta -Patch @{
     lastAppliedUtc  = `$appliedNowUtc
     lastBootTimeUtc = `$bootUtc
     lastGuardStatus = 'ARMED'
+    updatedUtc      = `$appliedNowUtc
 }
 Write-BootLog -Level 'OK' -Message "Boot overclock applied successfully! Monitoring stability for ${WindowMinutes} minutes before clearing anti-bootloop guard..."
 
-# 4. Survive the guard window, then clear sentinel cleanly
-Start-Sleep -Seconds `$guardSec
+# 6. Survive the guard window, then clear sentinel cleanly
+if (`$guardSec -gt 0) {
+    Start-Sleep -Seconds `$guardSec
+}
 Remove-Item -Path `$guardPath -Force -ErrorAction SilentlyContinue
 `$verifiedNowUtc = [DateTime]::UtcNow.ToString('O')
 Update-BootMeta -Patch @{
     lastVerifiedStableUtc = `$verifiedNowUtc
     lastGuardStatus       = 'VERIFIED_STABLE'
+    updatedUtc            = `$verifiedNowUtc
 }
 Write-BootLog -Level 'OK' -Message "System remained stable for ${WindowMinutes} minutes — anti-bootloop guard cleared cleanly."
 exit 0
@@ -335,51 +930,52 @@ exit 0
     Set-Content -Path $TargetWrapperPath -Value $wrapperContent -Encoding utf8NoBOM
 }
 
-if ($Status -or (-not $Install -and -not $Uninstall)) {
-    Write-Host ""
-    Write-Host "=== Boot Overclock Auto-Apply Status (CPU-Swap Protected) ===" -ForegroundColor Cyan
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    $meta = Read-BootAutoApplyMeta -Path $metaPath
-    $metaInstalled = ($null -ne $meta -and [bool](Get-Prop $meta 'installed' $false))
+# ==============================================================================
+# MODE 1: -Status (optional -Json) — Unified Get-BootAutoApplyStatus
+# ==============================================================================
+if ($PSCmdlet.ParameterSetName -eq 'Status') {
+    $bootSt = Get-BootAutoApplyStatus -Config $cfg
+    if ($Json) {
+        Write-Output ($bootSt | ConvertTo-Json -Depth 8 -Compress)
+        exit 0
+    }
 
-    if ($null -ne $task) {
-        $principalId = [string](Get-Prop $task.Principal 'UserId' 'Unknown')
-        $delayStr = ''
-        foreach ($tr in @($task.Triggers)) {
-            $d = [string](Get-Prop $tr 'Delay' '')
-            if (-not [string]::IsNullOrWhiteSpace($d)) { $delayStr = $d }
-        }
-        Write-Host "Scheduled Task    : REGISTERED ($taskName)" -ForegroundColor Green
-        Write-Host "  State           : $($task.State)" -ForegroundColor Gray
-        Write-Host "  Principal       : $principalId (AtStartup, Delay=$delayStr)" -ForegroundColor Gray
+    Write-Host ""
+    Write-Host "=== Boot Overclock Auto-Apply Status (CPU-Swap & Post-Crash Protected) ===" -ForegroundColor Cyan
+    $stColor = switch ($bootSt.severity) {
+        'ok'   { 'Green' }
+        'warn' { 'Yellow' }
+        'err'  { 'Red' }
+        default { 'Gray' }
     }
-    elseif ($metaInstalled) {
-        $instAt = [string](Get-Prop $meta 'installedUtc' '')
-        $delayVal = [int](Get-Prop $meta 'delaySeconds' 30)
-        Write-Host "Scheduled Task    : REGISTERED ($taskName — SYSTEM AtStartup +${delayVal}s)" -ForegroundColor Green
-        Write-Host "  Note            : Installed at $instAt (SYSTEM tasks are hidden from non-elevated Task Scheduler queries)." -ForegroundColor Gray
+    Write-Host "Effective State   : $($bootSt.statusLabel) [$($bootSt.effectiveState)]" -ForegroundColor $stColor
+    Write-Host "  Detail          : $($bootSt.detail)" -ForegroundColor Gray
+
+    if ($bootSt.taskFound) {
+        Write-Host "Scheduled Task    : REGISTERED ($taskName | State=$($bootSt.taskState))" -ForegroundColor $(if ($bootSt.taskEnabled) { 'Green' } else { 'Yellow' })
     }
-    elseif ($null -ne $meta -and [string](Get-Prop $meta 'status' '') -eq 'DISABLED_CPU_CHANGED') {
-        Write-Host "Scheduled Task    : AUTO-DISABLED (CPU SWAP DETECTED!)" -ForegroundColor Yellow
-        Write-Host "  Detail          : $(Get-Prop $meta 'detail' '')" -ForegroundColor Yellow
+    elseif ($bootSt.installed) {
+        $delayVal = if ($null -ne $bootSt.meta) { [int](Get-Prop $bootSt.meta 'delaySeconds' 30) } else { 30 }
+        Write-Host "Scheduled Task    : REGISTERED ($taskName — SYSTEM AtStartup +${delayVal}s; hidden non-elevated)" -ForegroundColor Green
     }
     else {
         Write-Host "Scheduled Task    : NOT INSTALLED" -ForegroundColor Yellow
     }
 
-    $applyExists = Test-Path $applyScript
-    Write-Host "Profile Script    : $(if ($applyExists) { "READY ($applyScript)" } else { "MISSING ($applyScript)" })" -ForegroundColor $(if ($applyExists) { 'Green' } else { 'Yellow' })
-    Write-Host "Safe Wrapper      : $(if (Test-Path $wrapperPath) { "PRESENT ($wrapperPath)" } else { 'Not generated yet' })" -ForegroundColor Gray
+    Write-Host "Task Mgr Startup  : $(if ($bootSt.startupApprovedEnabled) { 'ENABLED' } else { 'DISABLED (paused in Task Manager Startup Apps)' })" -ForegroundColor $(if ($bootSt.startupApprovedEnabled) { 'Green' } else { 'Yellow' })
+    Write-Host "Profile Script    : $(if ($bootSt.applyScriptExists) { "READY ($applyScript)" } else { "MISSING ($applyScript)" })" -ForegroundColor $(if ($bootSt.applyScriptExists) { 'Green' } else { 'Yellow' })
+    Write-Host "Safe Wrapper      : $(if ($bootSt.wrapperExists) { "PRESENT ($wrapperPath)" } else { 'Not generated yet' })" -ForegroundColor Gray
 
-    if ($null -ne $meta) {
-        $bCpu = [string](Get-Prop $meta 'cpuName' '')
-        $bCpuid = [string](Get-Prop $meta 'cpuid' '')
-        $bCores = [int](Get-Prop $meta 'physicalCores' 0)
-        $bMap = [string](Get-Prop $meta 'coMap' '')
+    if ($null -ne $bootSt.meta) {
+        $bCpu = [string](Get-Prop $bootSt.meta 'cpuName' '')
+        $bCpuid = [string](Get-Prop $bootSt.meta 'cpuid' '')
+        $bCores = [int](Get-Prop $bootSt.meta 'physicalCores' 0)
+        $bMap = [string](Get-Prop $bootSt.meta 'coMap' '')
+        $bAdd = [int](Get-Prop $bootSt.meta 'userSafetyAddCo' 0)
         if ($bCpu) { Write-Host "Bound CPU Guard   : $bCpu ($bCores cores, CPUID=$bCpuid)" -ForegroundColor Cyan }
-        if ($bMap) { Write-Host "Target CO Profile : $bMap" -ForegroundColor Cyan }
-        $lastVer = [string](Get-Prop $meta 'lastVerifiedStableUtc' '')
-        $lastApp = [string](Get-Prop $meta 'lastAppliedUtc' '')
+        if ($bMap) { Write-Host "Target CO Profile : $bMap (Safety Dial: +$bAdd)" -ForegroundColor Cyan }
+        $lastVer = [string](Get-Prop $bootSt.meta 'lastVerifiedStableUtc' '')
+        $lastApp = [string](Get-Prop $bootSt.meta 'lastAppliedUtc' '')
         if ($lastVer) {
             Write-Host "Last 3m Verified  : $lastVer (Applied & survived 3-minute guard!)" -ForegroundColor Green
         } elseif ($lastApp) {
@@ -387,24 +983,15 @@ if ($Status -or (-not $Install -and -not $Uninstall)) {
         }
     }
 
-    if (Test-Path $guardPath) {
-        try {
-            $g = Get-Content -Path $guardPath -Raw | ConvertFrom-Json
-            $gStatus = [string](Get-Prop $g 'status' 'UNKNOWN')
-            $gColor = if ($gStatus -eq 'TRIPPED' -or $gStatus -eq 'CPU_CHANGED') { 'Red' } else { 'Yellow' }
-            Write-Host "Anti-Bootloop     : $gStatus ($guardPath)" -ForegroundColor $gColor
-            $gReason = [string](Get-Prop $g 'reason' '')
-            if ($gReason) { Write-Host "  Detail          : $gReason" -ForegroundColor Yellow }
-        }
-        catch {
-            Write-Host "Anti-Bootloop     : SENTINEL PRESENT ($guardPath)" -ForegroundColor Yellow
-        }
-    }
-    else {
-        Write-Host "Anti-Bootloop     : CLEAR (ready / verified stable)" -ForegroundColor Green
+    $gColor = if ($bootSt.guardStatus -in @('TRIPPED', 'POST_CRASH_HOLD', 'CPU_CHANGED')) { 'Red' } elseif ($bootSt.guardStatus -eq 'ARMED') { 'Yellow' } else { 'Green' }
+    Write-Host "Anti-Bootloop     : $($bootSt.guardStatus)$(if ($bootSt.guardReason) { " — $($bootSt.guardReason)" })" -ForegroundColor $gColor
+
+    if ($bootSt.postCrashAlertActive -and $null -ne $bootSt.postCrashAlert) {
+        Write-Host "Post-Crash Alert  : ACTIVE — $(Get-Prop $bootSt.postCrashAlert 'reason' '')" -ForegroundColor Red
+        Write-Host "  Recommended     : Run Install-BootOverclock.ps1 -SetSafetyMargin $(Get-Prop $bootSt.postCrashAlert 'recommendedSafetyAddCo' 2) -ReArmBoot" -ForegroundColor Yellow
     }
 
-    $smuExe = Join-Path $repoRoot 'bin\SmuCtl\SmuCtl.exe'
+    $smuExe = $cfg.Paths.SmuCtlExe
     if ($isAdmin -and (Test-Path -Path $smuExe)) {
         try {
             $coRaw = (& $smuExe get-co 2>&1 | Out-String)
@@ -428,6 +1015,200 @@ if ($Status -or (-not $Install -and -not $Uninstall)) {
     exit 0
 }
 
+# ==============================================================================
+# MODE 2: -SetSafetyMargin <0..15> (Non-Destructive Safety Margin Dial)
+# ==============================================================================
+if ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin') {
+    New-Item -ItemType Directory -Force -Path $stateDir, $logsDir, $reportsDir | Out-Null
+    $dialRes = Set-SafetyMarginDial -Config $cfg -UserSafetyAddCo $SetSafetyMargin `
+        -CoreAdjustMap $CoreAdjustMap -ResetPerCoreAdjustments:$ResetPerCoreAdjustments
+
+    $artifacts = Export-FinalArtifacts -Config $cfg -State $dialRes.State
+
+    # Clear any POST_CRASH_HOLD / TRIPPED guard and acknowledge post_crash_alert.json
+    if (Test-Path -Path $guardPath) {
+        $gObj = Read-JsonShared -Path $guardPath
+        $gSt = if ($null -ne $gObj) { [string](Get-Prop $gObj 'status' '') } else { '' }
+        if ($gSt -in @('POST_CRASH_HOLD', 'TRIPPED', 'ARMED', '')) {
+            Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    [void](Set-PostCrashAlertAcknowledged -StateDirPath $stateDir)
+
+    # Update boot_auto_apply.json metadata (preserving existing fields & syncing new coMap / userSafetyAddCo)
+    $existingMeta = Read-JsonShared -Path $metaPath -AsHashtable
+    if ($null -ne $existingMeta) {
+        $targetSum = Get-BootTargetSummaryFromRepo -StateDirPath $stateDir -ApplyScriptPath $applyScript
+        $existingMeta['coMap'] = $dialRes.CoMap
+        $existingMeta['userSafetyAddCo'] = $SetSafetyMargin
+        if (-not [string]::IsNullOrWhiteSpace($targetSum.profileName)) { $existingMeta['profileName'] = $targetSum.profileName }
+        if (-not [string]::IsNullOrWhiteSpace($targetSum.siliconVector)) { $existingMeta['siliconVector'] = $targetSum.siliconVector }
+        if ([bool](Get-Prop $existingMeta 'installed' $false)) {
+            $existingMeta['status'] = 'ACTIVE'
+            $existingMeta['lastGuardStatus'] = 'CLEAR'
+        }
+        $existingMeta['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+        Save-JsonAtomic -Path $metaPath -Data $existingMeta
+        [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $existingMeta)
+    }
+
+    $reArmed = $false
+    if ($isAdmin -and [string]::IsNullOrWhiteSpace($RuntimeRootOverride) -and (-not [string]::IsNullOrWhiteSpace($env:ProgramData))) {
+        $pdDir = Join-Path $env:ProgramData 'Undervolty'
+        if ((Test-Path -Path $pdDir) -and (Test-Path -Path $applyScript)) {
+            try {
+                $winMin = if ($null -ne $existingMeta) { [int](Get-Prop $existingMeta 'guardWindowMinutes' 3) } else { 3 }
+                [void](Sync-ProgramDataBootArtifacts -SourceApplyScript $applyScript `
+                    -RepoSmuDir (Split-Path -Path $cfg.Paths.SmuCtlExe -Parent) `
+                    -TargetGuardPath $guardPath -TargetLogPath $logPath -TargetMetaPath $metaPath -WindowMinutes $winMin)
+            } catch {}
+        }
+    }
+    if ($ReArmBoot) {
+        try {
+            $bt = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($null -ne $bt) {
+                Enable-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Out-Null
+                $reArmed = $true
+            }
+            if (Test-Path -Path $wrapperPath) {
+                $winMin = if ($null -ne $existingMeta) { [int](Get-Prop $existingMeta 'guardWindowMinutes' 3) } else { 3 }
+                Write-SafeBootWrapper -TargetWrapperPath $wrapperPath -TargetApplyScript $applyScript `
+                    -TargetGuardPath $guardPath -TargetLogPath $logPath -WindowMinutes $winMin -TargetMetaPath $metaPath
+            }
+        } catch {}
+    }
+
+    $appliedLive = $false
+    if (-not $NoLiveApply) {
+        if (-not (Test-Path -Path $applyScript)) {
+            throw "Apply script not found at '$applyScript' after updating safety margin."
+        }
+        $applyArgs = @{}
+        if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
+            $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
+        }
+        & $applyScript @applyArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE."
+        }
+        $appliedLive = $true
+        if ($null -ne $existingMeta) {
+            $existingMeta['lastAppliedUtc'] = [DateTime]::UtcNow.ToString('O')
+            $existingMeta['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+            Save-JsonAtomic -Path $metaPath -Data $existingMeta
+            [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $existingMeta)
+        }
+    }
+
+    $outObj = [ordered]@{
+        ok              = $true
+        userSafetyAddCo = $SetSafetyMargin
+        coMap           = $dialRes.CoMap
+        appliedLive     = $appliedLive
+        reArmedBoot     = $reArmed
+        applyScript     = $artifacts.ApplyScript
+    }
+    if ($Json) {
+        Write-Output ($outObj | ConvertTo-Json -Depth 6 -Compress)
+    }
+    else {
+        Write-Host "[OK] Safety Margin Dial updated to +$SetSafetyMargin (CO Map: $($dialRes.CoMap))." -ForegroundColor Green
+        if ($appliedLive) { Write-Host "     Applied live to Ryzen SMU!" -ForegroundColor Green }
+        if ($reArmed) { Write-Host "     Re-armed Boot Auto-Apply task '$taskName'." -ForegroundColor Cyan }
+    }
+    exit 0
+}
+
+# ==============================================================================
+# MODE 3: -PauseAtStockNow (Reset live SMU CO=0 without deleting saved tune)
+# ==============================================================================
+if ($PSCmdlet.ParameterSetName -eq 'PauseAtStockNow') {
+    $smuResetOk = $false
+    $smuExe = $cfg.Paths.SmuCtlExe
+    if (Test-Path -Path $smuExe) {
+        $global:LASTEXITCODE = 0
+        & $smuExe reset-co 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $smuResetOk = $true }
+    }
+    $ackOk = Set-PostCrashAlertAcknowledged -StateDirPath $stateDir
+
+    $outObj = [ordered]@{
+        ok               = $true
+        smuResetToStock  = $smuResetOk
+        alertAcknowledged = $ackOk
+        message          = 'Live SMU Curve Optimizer reset to stock CO=0; saved tuning profile preserved.'
+    }
+    if ($Json) {
+        Write-Output ($outObj | ConvertTo-Json -Depth 5 -Compress)
+    }
+    else {
+        Write-Host "[OK] Paused at stock CO=0 (live SMU reset=$smuResetOk; saved tune preserved)." -ForegroundColor Yellow
+    }
+    exit 0
+}
+
+# ==============================================================================
+# MODE 4: -DismissCrashAlert (Acknowledge alert & clear POST_CRASH_HOLD guard)
+# ==============================================================================
+if ($PSCmdlet.ParameterSetName -eq 'DismissCrashAlert') {
+    $ackOk = Set-PostCrashAlertAcknowledged -StateDirPath $stateDir
+    $clearedGuard = $false
+    if (Test-Path -Path $guardPath) {
+        $gObj = Read-JsonShared -Path $guardPath
+        $gSt = if ($null -ne $gObj) { [string](Get-Prop $gObj 'status' '') } else { '' }
+        if ($gSt -in @('POST_CRASH_HOLD', 'TRIPPED')) {
+            Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+            $clearedGuard = $true
+        }
+    }
+
+    $existingMeta = Read-JsonShared -Path $metaPath -AsHashtable
+    if ($null -ne $existingMeta) {
+        $existingMeta['lastGuardStatus'] = 'CLEAR'
+        if ([bool](Get-Prop $existingMeta 'installed' $false)) { $existingMeta['status'] = 'ACTIVE' }
+        $existingMeta['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+        Save-JsonAtomic -Path $metaPath -Data $existingMeta
+        [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $existingMeta)
+    }
+
+    $reArmed = $false
+    if ($ReArmBoot) {
+        try {
+            $bt = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($null -ne $bt) {
+                Enable-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Out-Null
+                $reArmed = $true
+            }
+        } catch {}
+    }
+
+    $appliedLive = $false
+    if ($ReApplyAfterDismiss -and (Test-Path -Path $applyScript)) {
+        & $applyScript
+        if ($LASTEXITCODE -ne 0) { throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE." }
+        $appliedLive = $true
+    }
+
+    $outObj = [ordered]@{
+        ok                = $true
+        alertAcknowledged = $ackOk
+        guardCleared      = $clearedGuard
+        reArmedBoot       = $reArmed
+        appliedLive       = $appliedLive
+    }
+    if ($Json) {
+        Write-Output ($outObj | ConvertTo-Json -Depth 5 -Compress)
+    }
+    else {
+        Write-Host "[OK] Crash alert dismissed (acknowledged=$ackOk, guardCleared=$clearedGuard)." -ForegroundColor Green
+    }
+    exit 0
+}
+
+# ==============================================================================
+# MODE 5: -Install
+# ==============================================================================
 if ($Install) {
     if (-not (Test-Path $applyScript)) {
         throw "Cannot install boot overclock: '$applyScript' does not exist yet. Complete a tuning run first so reports\Apply-FinalOverclock.ps1 is generated."
@@ -435,22 +1216,49 @@ if ($Install) {
 
     New-Item -ItemType Directory -Force -Path $stateDir, $logsDir, $reportsDir | Out-Null
 
-    # Clear any old tripped guard sentinel when user explicitly re-installs
+    # Clear any old tripped / post-crash guard sentinel & acknowledge alert when user explicitly installs
     if (Test-Path $guardPath) {
         Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
     }
+    [void](Set-PostCrashAlertAcknowledged -StateDirPath $stateDir)
 
     Write-SafeBootWrapper -TargetWrapperPath $wrapperPath -TargetApplyScript $applyScript `
         -TargetGuardPath $guardPath -TargetLogPath $logPath -WindowMinutes $GuardWindowMinutes -TargetMetaPath $metaPath
 
+    # Stage ACL-locked copy in %ProgramData%\Undervolty (SYSTEM:F, Administrators:F, Users:RX) so SYSTEM never runs user-writable scripts!
+    $execWrapperPath = $wrapperPath
+    $execWorkDir = $repoRoot
+    if ([string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
+        try {
+            $pdStaged = Sync-ProgramDataBootArtifacts -SourceApplyScript $applyScript `
+                -RepoSmuDir (Split-Path -Path $cfg.Paths.SmuCtlExe -Parent) `
+                -TargetGuardPath $guardPath -TargetLogPath $logPath -TargetMetaPath $metaPath -WindowMinutes $GuardWindowMinutes
+            if ($null -ne $pdStaged -and (Test-Path -Path $pdStaged.WrapperScript)) {
+                $execWrapperPath = $pdStaged.WrapperScript
+                $execWorkDir = $pdStaged.ProgramDataDir
+            }
+        } catch {}
+    }
+
     $pwshPath = Resolve-PwshExecutable
     $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
     $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$wrapperPath`"" `
-        -WorkingDirectory $repoRoot
-    $taskTrigger = New-ScheduledTaskTrigger -AtStartup
-    $taskTrigger.Delay = "PT${DelaySeconds}S"
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$execWrapperPath`"" `
+        -WorkingDirectory $execWorkDir
+
+    $isStorePwsh = Test-IsStoreMsixPwshPath -Path $pwshPath
+    if ($isStorePwsh) {
+        Write-Warning "Detected Microsoft Store MSIX PowerShell ($pwshPath). NT AUTHORITY\SYSTEM cannot execute per-user WindowsApps aliases; registering AtLogOn Highest for current Admin user instead (install Win32 PowerShell 7 via 'winget install Microsoft.PowerShell' for pre-logon SYSTEM execution)."
+        $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
+        $taskTrigger.Delay = "PT${DelaySeconds}S"
+        $currentUserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUserId -LogonType Interactive -RunLevel Highest
+    }
+    else {
+        $taskTrigger = New-ScheduledTaskTrigger -AtStartup
+        $taskTrigger.Delay = "PT${DelaySeconds}S"
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    }
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Minutes ([Math]::Max(10, $GuardWindowMinutes + 5))) `
         -RestartCount 0 -MultipleInstances IgnoreNew
@@ -462,21 +1270,64 @@ if ($Install) {
     Register-ScheduledTask -TaskName $taskName -Action $taskAction `
         -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
 
+    $resolvedSid = if (-not [string]::IsNullOrWhiteSpace($OwnerUserSid)) {
+        $OwnerUserSid.Trim()
+    } else {
+        try { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { '' }
+    }
+
+    $prevMeta = Read-JsonShared -Path $metaPath
+    $trayRegistered = if ($null -ne $prevMeta) { [bool](Get-Prop $prevMeta 'trayStartupRegistered' $false) } else { $false }
+    if ($RegisterTrayStartup) {
+        try {
+            $trayRegistered = Register-TrayStartupKeys -RootPath $repoRoot -TargetUserSid $resolvedSid
+        }
+        catch {
+            Write-Warning "Could not register tray startup key: $($_.Exception.Message)"
+        }
+    }
+
+    $prevHandledBoot = if ($null -ne $prevMeta) { [string](Get-Prop $prevMeta 'lastHandledCrashBootUtc' '') } else { '' }
     $targetSummary = Get-BootTargetSummaryFromRepo -StateDirPath $stateDir -ApplyScriptPath $applyScript
-    Save-JsonAtomic -Path $metaPath -Data ([ordered]@{
-        installed          = $true
-        status             = 'ACTIVE'
-        installedUtc       = [DateTime]::UtcNow.ToString('O')
-        delaySeconds       = $DelaySeconds
-        guardWindowMinutes = $GuardWindowMinutes
-        profileName        = $targetSummary.profileName
-        cpuName            = $targetSummary.cpuName
-        cpuid              = $targetSummary.cpuid
-        physicalCores      = $targetSummary.physicalCores
-        siliconVector      = $targetSummary.siliconVector
-        coMap              = $targetSummary.coMap
-        applyScript        = $applyScript
-    })
+    $nowIso = [DateTime]::UtcNow.ToString('O')
+    $metaData = [ordered]@{
+        installed               = $true
+        status                  = 'ACTIVE'
+        installedUtc            = $nowIso
+        updatedUtc              = $nowIso
+        delaySeconds            = $DelaySeconds
+        guardWindowMinutes      = $GuardWindowMinutes
+        profileName             = $targetSummary.profileName
+        cpuName                 = $targetSummary.cpuName
+        cpuid                   = $targetSummary.cpuid
+        physicalCores           = $targetSummary.physicalCores
+        siliconVector           = $targetSummary.siliconVector
+        coMap                   = $targetSummary.coMap
+        applyScript             = $applyScript
+        ownerUserSid            = $resolvedSid
+        trayStartupRegistered   = [bool]$trayRegistered
+        userSafetyAddCo         = [int]$targetSummary.userSafetyAddCo
+        lastHandledCrashBootUtc = $prevHandledBoot
+        lastGuardStatus         = 'CLEAR'
+    }
+    Save-JsonAtomic -Path $metaPath -Data $metaData
+    [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $metaData)
+
+    if ($ApplyImmediately) {
+        Write-Host "Applying profile immediately to live silicon (-ApplyImmediately)..." -ForegroundColor Cyan
+        $applyArgs = @{}
+        if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
+            $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
+        }
+        & $applyScript @applyArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Apply-FinalOverclock.ps1 failed during -ApplyImmediately (exit $LASTEXITCODE)."
+        }
+        $metaData['lastAppliedUtc'] = [DateTime]::UtcNow.ToString('O')
+        $metaData['updatedUtc'] = $metaData['lastAppliedUtc']
+        Save-JsonAtomic -Path $metaPath -Data $metaData
+        [void](Sync-BootAutoApplyProgramDataMirror -MetaPath $metaPath -Data $metaData)
+    }
 
     Write-Host ""
     Write-Host "[OK] Installed silent Boot Overclock Scheduled Task '$taskName'!" -ForegroundColor Green
@@ -484,15 +1335,28 @@ if ($Install) {
     if ($targetSummary.cpuName) {
         Write-Host "     CPU-Swap Guard  : Bound strictly to $($targetSummary.cpuName) ($($targetSummary.physicalCores)C, CPUID=$($targetSummary.cpuid))" -ForegroundColor Cyan
     }
+    if ($trayRegistered) {
+        Write-Host "     Tray Startup    : Registered HKCU\...\Run\Undervolty (Task Manager Startup toggle honored)" -ForegroundColor Cyan
+    }
     Write-Host "     Profile Script  : $applyScript" -ForegroundColor Gray
     Write-Host "     Safe Wrapper    : $wrapperPath" -ForegroundColor Gray
-    Write-Host "     Bootloop Guard  : ${GuardWindowMinutes}-minute stability sentinel ($guardPath)" -ForegroundColor Cyan
-    Write-Host "     Note            : If you swap CPUs (e.g., RMA replacement) OR crash within ${GuardWindowMinutes}m of boot," -ForegroundColor Yellow
+    Write-Host "     Bootloop Guard  : ${GuardWindowMinutes}-minute stability sentinel + post-crash OS Event Log forensics" -ForegroundColor Cyan
+    Write-Host "     Note            : If you swap CPUs, disable Undervolty in Task Manager Startup, or experience an OS crash," -ForegroundColor Yellow
     Write-Host "                       Undervolty automatically SKIPS applying offsets so Windows always boots safely." -ForegroundColor Yellow
     exit 0
 }
 
+# ==============================================================================
+# MODE 6: -Uninstall
+# ==============================================================================
 if ($Uninstall) {
+    $prevMeta = Read-JsonShared -Path $metaPath
+    $prevOwnerSid = if (-not [string]::IsNullOrWhiteSpace($OwnerUserSid)) {
+        $OwnerUserSid.Trim()
+    } elseif ($null -ne $prevMeta) {
+        [string](Get-Prop $prevMeta 'ownerUserSid' '')
+    } else { '' }
+
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
@@ -517,6 +1381,32 @@ if ($Uninstall) {
     if (Test-Path $wrapperPath) {
         Remove-Item -Path $wrapperPath -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Removed safe boot wrapper ($wrapperPath)." -ForegroundColor Green
+    }
+    if ([string]::IsNullOrWhiteSpace($RuntimeRootOverride) -and (-not [string]::IsNullOrWhiteSpace($env:ProgramData))) {
+        foreach ($pdRel in @('boot_profile.json', 'Invoke-BootProfileSafe.ps1', 'Apply-FinalOverclock.ps1')) {
+            $pdFile = Join-Path $env:ProgramData "Undervolty\$pdRel"
+            if (Test-Path -Path $pdFile) {
+                Remove-Item -Path $pdFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    if ($RemoveTrayStartup) {
+        Unregister-TrayStartupKeys -TargetUserSid $prevOwnerSid
+        Write-Host "[OK] Removed Undervolty Windows Startup tray entry." -ForegroundColor Green
+    }
+
+    if (-not $KeepLiveSmu) {
+        $smuExe = $cfg.Paths.SmuCtlExe
+        if (Test-Path -Path $smuExe) {
+            try {
+                & $smuExe reset-co 2>&1 | Out-Null
+                Write-Host "[OK] Reset live volatile SMU Curve Optimizer offsets to stock CO=0." -ForegroundColor Green
+            }
+            catch {
+                Write-Warning "Could not reset live SMU CO to 0: $($_.Exception.Message)"
+            }
+        }
     }
     exit 0
 }

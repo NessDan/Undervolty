@@ -24,11 +24,25 @@ if (-not (Test-Path $cfg.Paths.StateFile)) {
     exit 0
 }
 
-$state = Get-Content -Path $cfg.Paths.StateFile -Raw | ConvertFrom-Json -AsHashtable
-$artifacts = Export-FinalArtifacts -Config $cfg -State $state
-
+$state = Read-JsonShared -Path $cfg.Paths.StateFile -AsHashtable
+if ($null -eq $state) {
+    Write-Host "Could not read run state from $($cfg.Paths.StateFile)." -ForegroundColor Yellow
+    exit 0
+}
 $hw = Get-Prop $state 'hardware' $null
 $statusStr = [string](Get-Prop $state 'status' 'RUNNING')
+
+# Avoid racing with an active orchestrator writing reports/* and run_history.json while RUNNING (unless -OpenDashboard was requested)
+$artifacts = if ($statusStr -ne 'RUNNING' -or $OpenDashboard) {
+    Export-FinalArtifacts -Config $cfg -State $state
+} else {
+    [PSCustomObject]@{
+        MarkdownReport = Join-Path $cfg.Paths.ReportsDir 'FINAL_REPORT.md'
+        HtmlDashboard  = Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
+        ApplyScript    = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
+        CoreCyclerIni  = Join-Path $cfg.Paths.ReportsDir 'CoreCycler-Export.ini'
+    }
+}
 $cpuName = [string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')
 $isX3d = [bool](Get-Prop $hw 'isX3d' ($cpuName -match 'X3D'))
 $archGen = [string](Get-Prop $hw 'archGeneration' '')

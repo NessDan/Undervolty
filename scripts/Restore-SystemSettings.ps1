@@ -44,8 +44,13 @@ if (-not $removedResume) {
     Write-Host "[OK] Scheduled Task 'Undervolty-Resume' not present." -ForegroundColor Gray
 }
 
-# 1b. Stop any background Web Dashboard & remove LAN firewall/urlacl rule
+# 1b. Stop any background Web Dashboard, Undervolty.exe tray app & remove LAN firewall/urlacl rule
 try {
+    $trayProcs = @(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue)
+    foreach ($tp in $trayProcs) {
+        Stop-Process -Id $tp.Id -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped Undervolty.exe tray app (PID $($tp.Id))." -ForegroundColor Green
+    }
     $webProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { ([string](Get-Prop $_ 'CommandLine' '')) -like '*Start-WebDashboard.ps1*' -and ([int]$_.ProcessId -ne $PID) })
     foreach ($wp in $webProcs) {
@@ -60,13 +65,22 @@ try {
     & netsh http delete urlacl url=http://+:8484/ 2>&1 | Out-Null
 } catch {}
 
-# 2. Remove Boot Overclock Auto-Apply Task unless -KeepSmuProfile is passed
+# 2. Remove Boot Overclock Auto-Apply Task, HKCU Run\Undervolty & alerts unless -KeepSmuProfile is passed
 $bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
 if ($null -eq $bootTask) {
     $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
 }
 $guardPath = Join-Path $cfg.Paths.StateDir 'boot_apply_guard.json'
+$bootMetaPath = Join-Path $cfg.Paths.StateDir 'boot_auto_apply.json'
+$postCrashPath = Join-Path $cfg.Paths.StateDir 'post_crash_alert.json'
+$pausedFlagPath = Join-Path $cfg.Paths.StateDir 'boot_task_paused_by_run.json'
 if (-not $KeepSmuProfile) {
+    $prevOwnerSid = ''
+    $prevBootMeta = Read-JsonShared -Path $bootMetaPath
+    if ($null -ne $prevBootMeta) {
+        $prevOwnerSid = [string](Get-Prop $prevBootMeta 'ownerUserSid' '')
+    }
+
     $removedBoot = $false
     foreach ($btn in @('Undervolty-ApplyBootProfile', 'UndervoltFinder-ApplyBootProfile')) {
         $bt = Get-ScheduledTask -TaskName $btn -ErrorAction SilentlyContinue
@@ -79,9 +93,41 @@ if (-not $KeepSmuProfile) {
     if (-not $removedBoot) {
         Write-Host "[OK] Scheduled Task 'Undervolty-ApplyBootProfile' not present." -ForegroundColor Gray
     }
-    if (Test-Path $guardPath) {
-        Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
-        Write-Host "[OK] Cleaned anti-bootloop guard sentinel ($guardPath)." -ForegroundColor Green
+
+    # Remove HKCU (and ownerUserSid if different) Run\Undervolty tray startup registration
+    $runKeys = [System.Collections.Generic.List[string]]::new()
+    $runKeys.Add('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')
+    if (-not [string]::IsNullOrWhiteSpace($prevOwnerSid)) {
+        $hkuRun = "Registry::HKEY_USERS\$prevOwnerSid\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (Test-Path -Path $hkuRun) { $runKeys.Add($hkuRun) }
+    }
+    foreach ($rk in $runKeys) {
+        try {
+            if (Test-Path -Path $rk) {
+                $existingVal = Get-ItemProperty -Path $rk -Name 'Undervolty' -ErrorAction SilentlyContinue
+                if ($null -ne $existingVal) {
+                    Remove-ItemProperty -Path $rk -Name 'Undervolty' -ErrorAction SilentlyContinue
+                    Write-Host "[OK] Removed tray startup entry '$rk\Undervolty'." -ForegroundColor Green
+                }
+            }
+        } catch {}
+    }
+
+    $bootWrapperPath = Join-Path $cfg.Paths.ReportsDir 'Invoke-BootProfileSafe.ps1'
+    foreach ($cleanFile in @($guardPath, $bootMetaPath, $postCrashPath, $pausedFlagPath, $bootWrapperPath)) {
+        if (Test-Path -Path $cleanFile) {
+            Remove-Item -Path $cleanFile -Force -ErrorAction SilentlyContinue
+            Write-Host "[OK] Cleaned $(Split-Path -Leaf $cleanFile)." -ForegroundColor Green
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        foreach ($pdRel in @('boot_profile.json', 'Invoke-BootProfileSafe.ps1', 'Apply-FinalOverclock.ps1')) {
+            $pdFile = Join-Path $env:ProgramData "Undervolty\$pdRel"
+            if (Test-Path -Path $pdFile) {
+                Remove-Item -Path $pdFile -Force -ErrorAction SilentlyContinue
+                Write-Host "[OK] Cleaned $pdFile." -ForegroundColor Green
+            }
+        }
     }
 }
 else {
