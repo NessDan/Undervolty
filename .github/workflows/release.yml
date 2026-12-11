@@ -21,6 +21,16 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
+          $env:PATH = "$toolsDir;$env:PATH"
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+          wix --version
+
       - name: Fetch pinned ZenStates-Core source
         shell: pwsh
         run: |
@@ -33,45 +43,99 @@ jobs:
           $csproj = Get-ChildItem -Path $ext -Filter 'ZenStates-Core.csproj' -Recurse -File | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
           Move-Item -Path $csproj.Directory.FullName -Destination $dest -Force
+          Copy-Item -Path (Join-Path $PWD 'src\SmuCtl\nuget.config') -Destination (Join-Path $dest 'nuget.config') -Force
 
-      - name: Verify .NET SDK builds (UndervoltyApp & UndervoltySetup, warnings as errors)
+      - name: Verify UndervoltyApp .NET build (warnings as errors)
         shell: pwsh
         run: |
           dotnet build src/UndervoltyApp/UndervoltyApp.csproj -c Release -p:TreatWarningsAsErrors=true --nologo
           if ($LASTEXITCODE -ne 0) { throw "UndervoltyApp dotnet build failed." }
-          dotnet build src/UndervoltySetup/UndervoltySetup.csproj -c Release -p:TreatWarningsAsErrors=true --nologo
-          if ($LASTEXITCODE -ne 0) { throw "UndervoltySetup dotnet build failed." }
 
-      - name: Build single-file Undervolty-Setup.exe, Portable ZIP & self-contained SmuCtl
+      - name: Build Undervolty-Setup.msi, Portable ZIP & self-contained SmuCtl
         shell: pwsh
         run: |
-          $ver = '2.4.0'
+          $ver = '2.4.1'
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') {
             $ver = $Matches[1]
           }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-UndervoltyInstaller.ps1 -Version $ver -SelfContainedSmuCtl
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-UndervoltyInstaller.ps1 -Version $ver -SelfContainedSmuCtl -RequireMsi
           if ($LASTEXITCODE -ne 0) { throw "Build-UndervoltyInstaller.ps1 failed." }
 
-      - name: Verify Undervolty.exe --selftest
+      - name: End-to-End MSI Install, App SelfTest, DataRoot & Uninstall Verification
         shell: pwsh
         run: |
-          $stOut = Join-Path $env:RUNNER_TEMP 'undervolty_selftest.json'
-          $p = Start-Process -FilePath (Join-Path $PWD 'bin\Undervolty\Undervolty.exe') -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stOut
+          $msiPath = Join-Path $PWD 'dist\Undervolty-Setup.msi'
+          $instLog = Join-Path $env:RUNNER_TEMP 'msi_install.log'
+          $uninstLog = Join-Path $env:RUNNER_TEMP 'msi_uninstall.log'
+
+          $pInst = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$msiPath`"", '/qn', '/norestart', '/l*v', "`"$instLog`"") -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) {
+            if (Test-Path $instLog) { Get-Content $instLog -Tail 80 | Write-Host }
+            throw "MSI silent install failed with exit code $($pInst.ExitCode)"
+          }
+
+          $installedRoot = Join-Path $env:LOCALAPPDATA 'Programs\Undervolty'
+          $installedExe = Join-Path $installedRoot 'bin\Undervolty\Undervolty.exe'
+          $installedSmu = Join-Path $installedRoot 'bin\SmuCtl\SmuCtl.exe'
+          if (-not (Test-Path $installedExe)) { throw "Installed Undervolty.exe missing at $installedExe" }
+          if (-not (Test-Path $installedSmu)) { throw "Installed SmuCtl.exe missing at $installedSmu" }
+
+          # Verify installed Undervolty.exe --selftest
+          $stOut = Join-Path $env:RUNNER_TEMP 'installed_app_selftest.json'
+          $pSt = Start-Process -FilePath $installedExe -ArgumentList '--selftest' -WorkingDirectory $installedRoot -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stOut
           $raw = Get-Content -Path $stOut -Raw
-          Write-Host "App SelfTest Output: $raw"
-          if ($p.ExitCode -ne 0) { throw "Undervolty.exe --selftest failed with exit code $($p.ExitCode)" }
-          $parsed = $raw | ConvertFrom-Json
-          if (-not $parsed.ok) { throw "Undervolty.exe --selftest returned ok=false" }
+          Write-Host "Installed App SelfTest: $raw"
+          if ($pSt.ExitCode -ne 0) { throw "Installed Undervolty.exe --selftest failed (exit $($pSt.ExitCode))" }
+          if (-not ($raw | ConvertFrom-Json).ok) { throw "Installed Undervolty.exe --selftest returned ok=false" }
+
+          # Verify install_manifest.json resolves persistent DataRoot -> %LOCALAPPDATA%\Undervolty
+          . (Join-Path $installedRoot 'scripts\lib\Config.ps1')
+          $resolvedData = Get-DataRoot -RepoRoot $installedRoot
+          $expectedData = Join-Path $env:LOCALAPPDATA 'Undervolty'
+          Write-Host "Resolved DataRoot: $resolvedData (expected: $expectedData)"
+          if ($resolvedData -ine $expectedData) { throw "DataRoot mismatch: got '$resolvedData', expected '$expectedData'" }
+
+          # Verify persistent user data survives MSI uninstall
+          $sentinelFile = Join-Path $expectedData 'state\sentinel.txt'
+          New-Item -ItemType Directory -Force -Path (Split-Path $sentinelFile -Parent) | Out-Null
+          Set-Content -Path $sentinelFile -Value 'KEEP_ME' -Encoding utf8NoBOM
+
+          $pUn = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', "`"$msiPath`"", '/qn', '/norestart', '/l*v', "`"$uninstLog`"") -Wait -PassThru
+          if ($pUn.ExitCode -ne 0) {
+            if (Test-Path $uninstLog) { Get-Content $uninstLog -Tail 80 | Write-Host }
+            throw "MSI silent uninstall failed with exit code $($pUn.ExitCode)"
+          }
+          if (Test-Path $installedExe) { throw "MSI uninstall left Undervolty.exe behind at $installedExe" }
+          if (-not (Test-Path $sentinelFile)) { throw "MSI uninstall deleted persistent user data at $sentinelFile!" }
+          Write-Host "[OK] MSI install -> selftest -> DataRoot -> uninstall verified cleanly!"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: undervolty-windows-x64
           path: |
-            dist/Undervolty-Setup.exe
+            dist/Undervolty-Setup.msi
             dist/Undervolty-Portable-win-x64.zip
             dist/SmuCtl-win-x64.zip
+            dist/msi-metadata.json
             dist/SHA256SUMS.txt
+
+      - name: Remove legacy v2.4.0 custom-EXE release if present
+        if: startsWith(github.ref, 'refs/tags/v') && github.ref_name != 'v2.4.0'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'undervolty-ci' }
+          try {
+            $oldRel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v2.4.0" -Headers $headers -ErrorAction Stop
+            if ($oldRel -and $oldRel.id) {
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($oldRel.id)" -Headers $headers | Out-Null
+              Write-Host "Removed legacy v2.4.0 release (replaced by clean MSI release)."
+            }
+          } catch {
+            Write-Host "No legacy v2.4.0 release found (nothing to clean up)."
+          }
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -79,7 +143,8 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/Undervolty-Setup.exe
+            dist/Undervolty-Setup.msi
             dist/Undervolty-Portable-win-x64.zip
             dist/SmuCtl-win-x64.zip
+            dist/msi-metadata.json
             dist/SHA256SUMS.txt

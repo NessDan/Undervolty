@@ -1,25 +1,29 @@
-<#
+﻿<#
 .SYNOPSIS
-    Builds the single-file Undervolty-Setup.exe Windows Installer, complete Undervolty-Portable-win-x64.zip,
-    standalone SmuCtl-win-x64.zip, and SHA256SUMS.txt.
+    Builds the native Windows Installer (Undervolty-Setup.msi via WiX v5), complete Undervolty-Portable-win-x64.zip,
+    standalone SmuCtl-win-x64.zip, msi-metadata.json, and SHA256SUMS.txt.
 .DESCRIPTION
     1. Compiles bin\Undervolty\Undervolty.exe (zero-install net48 native desktop & tray app).
-    2. Stages SmuCtl.exe (reusing bin\SmuCtl or publishing a self-contained single-file trimmed SmuCtl
+    2. Stages SmuCtl.exe (reusing bin\SmuCtl or publishing a self-contained single-file compressed SmuCtl
        when -SelfContainedSmuCtl is specified for zero-.NET GitHub Releases).
-    3. Packages the complete ready-to-run bundle into dist\Undervolty-Portable-win-x64.zip and dist\SmuCtl-win-x64.zip.
-    4. Compiles src\UndervoltySetup\*.cs via Windows built-in csc.exe (net48, C# 5, /warnaserror+) with
-       the portable payload embedded as a managed resource -> dist\Undervolty-Setup.exe.
-    5. Writes dist\SHA256SUMS.txt and verifies dist\Undervolty-Setup.exe --selftest (isolated, --no-registry).
+    3. Packages the complete ready-to-run portable bundle into dist\Undervolty-Portable-win-x64.zip
+       and dist\SmuCtl-win-x64.zip.
+    4. Generates a 100% ICE38/ICE64-compliant per-user WiX v5 source file (dist\Undervolty.wxs) targeting
+       %LOCALAPPDATA%\Programs\Undervolty with persistent profiles in %LOCALAPPDATA%\Undervolty
+       (via install_manifest.json dataDir = "..\..\Undervolty", zero CustomActions, zero UAC to install).
+    5. When WiX v5 (`wix.exe`) is available (or -RequireMsi is passed), compiles dist\Undervolty-Setup.msi,
+       reads its exact ProductCode & UpgradeCode via WindowsInstaller.Installer COM, and writes dist\msi-metadata.json.
+    6. Writes dist\SHA256SUMS.txt for all produced release artifacts.
 .EXAMPLE
-    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.0
-    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.0 -SelfContainedSmuCtl
+    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.1
+    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.1 -SelfContainedSmuCtl -RequireMsi
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.4.0',
+    [string]$Version = '2.4.1',
     [string]$OutputDir = '',
     [switch]$SelfContainedSmuCtl,
-    [switch]$SkipSelfTest,
+    [switch]$RequireMsi,
     [switch]$Quiet
 )
 
@@ -34,15 +38,69 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputDir)) {
     $OutputDir = Join-Path $repoRoot $OutputDir
 }
 
-$setupSrcDir = Join-Path $repoRoot 'src\UndervoltySetup'
-$setupManifest = Join-Path $setupSrcDir 'app.manifest'
-$cscPath = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path -Path $cscPath)) {
-    throw "Built-in .NET Framework 4.x x64 compiler not found at: $cscPath"
+$upgradeCodeGuid = '8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40'
+$msiVersion = if ($Version -match '^(\d+\.\d+\.\d+)\.(\d+)$') { $Version } elseif ($Version -match '^(\d+\.\d+\.\d+)$') { "$Version.0" } else { '2.4.1.0' }
+
+function New-DeterministicGuid {
+    param([Parameter(Mandatory)][string]$Seed)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("Undervolty-WiX-Component|$Seed"))
+        $b = New-Object byte[] 16
+        [Array]::Copy($hash, 0, $b, 0, 16)
+        $b[6] = [byte](($b[6] -band 0x0F) -bor 0x50)
+        $b[8] = [byte](($b[8] -band 0x3F) -bor 0x80)
+        return ([Guid]::new($b)).ToString('D').ToUpperInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Escape-XmlAttr {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return [System.Security.SecurityElement]::Escape($Text)
+}
+
+function Read-MsiProperty {
+    param(
+        [Parameter(Mandatory)][string]$MsiPath,
+        [Parameter(Mandatory)][string]$PropertyName
+    )
+    $installer = $null
+    $db = $null
+    $view = $null
+    $rec = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($MsiPath, 0))
+        $query = "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$PropertyName'"
+        $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($query))
+        $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+        $rec = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+        if ($null -ne $rec) {
+            return [string]($rec.GetType().InvokeMember('StringData', 'GetProperty', $null, $rec, @(1)))
+        }
+        return ''
+    }
+    finally {
+        foreach ($comObj in @($rec, $view, $db, $installer)) {
+            if ($null -ne $comObj) {
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObj) } catch {}
+            }
+        }
+    }
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+
+# Remove any legacy custom-dropper Setup.exe artifact if present
+$legacyExe = Join-Path $OutputDir 'Undervolty-Setup.exe'
+if (Test-Path -Path $legacyExe) {
+    Remove-Item -Path $legacyExe -Force -ErrorAction SilentlyContinue
+}
 
 # 1. Build zero-install Undervolty.exe + Undervolty.ico
 $buildAppScript = Join-Path $repoRoot 'scripts\Build-UndervoltyApp.ps1'
@@ -56,15 +114,17 @@ if ($LASTEXITCODE -ne 0) {
 
 $appExe = Join-Path $repoRoot 'bin\Undervolty\Undervolty.exe'
 $appIco = Join-Path $repoRoot 'bin\Undervolty\Undervolty.ico'
-if (-not (Test-Path -Path $appExe)) {
-    throw "Expected Undervolty.exe not found at $appExe"
-}
+$licenseRtf = Join-Path $repoRoot 'packaging\License.rtf'
+if (-not (Test-Path -Path $appExe)) { throw "Expected Undervolty.exe not found at $appExe" }
+if (-not (Test-Path -Path $appIco)) { throw "Expected Undervolty.ico not found at $appIco" }
+if (-not (Test-Path -Path $licenseRtf)) { throw "Expected License.rtf not found at $licenseRtf" }
 
-# 2. Stage SmuCtl binaries (self-contained single-file trimmed for release, or existing bin\SmuCtl)
+# 2. Stage SmuCtl binaries (self-contained compressed single-file for release, or existing bin\SmuCtl)
 $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("undervolty-pkg-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-$payloadDir = Join-Path $stageRoot 'payload'
+$payloadDir = Join-Path $stageRoot 'portable'
+$msiPayloadDir = Join-Path $stageRoot 'msi_payload'
 $smuStageDir = Join-Path $stageRoot 'smuctl'
-New-Item -ItemType Directory -Force -Path $payloadDir, $smuStageDir | Out-Null
+New-Item -ItemType Directory -Force -Path $payloadDir, $msiPayloadDir, $smuStageDir | Out-Null
 
 try {
     if ($SelfContainedSmuCtl) {
@@ -119,7 +179,7 @@ try {
         }
     }
 
-    # 3. Assemble clean portable payload directory
+    # 3. Assemble clean portable payload directory & zip archives
     if (-not $Quiet) {
         Write-Host "[3/5] Packaging Undervolty-Portable-win-x64.zip & SmuCtl-win-x64.zip..." -ForegroundColor Cyan
     }
@@ -128,9 +188,7 @@ try {
     New-Item -ItemType Directory -Force -Path $payUndervoltyDir, $paySmuDir | Out-Null
 
     Copy-Item -Path $appExe -Destination $payUndervoltyDir -Force
-    if (Test-Path -Path $appIco) {
-        Copy-Item -Path $appIco -Destination $payUndervoltyDir -Force
-    }
+    Copy-Item -Path $appIco -Destination $payUndervoltyDir -Force
     Get-ChildItem -Path $smuStageDir -File | Where-Object { $_.Extension -ne '.pdb' } | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination $paySmuDir -Force
     }
@@ -157,72 +215,236 @@ try {
     [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadDir, $portableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
     [System.IO.Compression.ZipFile]::CreateFromDirectory($smuStageDir, $smuZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-    # 4. Compile single-file Undervolty-Setup.exe with embedded payload.zip
+    # 4. Assemble MSI payload (portable bundle + install_manifest.json pinning persistent ..\..\Undervolty DataDir)
+    Copy-Item -Path (Join-Path $payloadDir '*') -Destination $msiPayloadDir -Recurse -Force
+    $msiManifestJson = ([ordered]@{
+        installMode = 'msi-peruser'
+        version     = $Version
+        dataDir     = '..\..\Undervolty'
+    } | ConvertTo-Json -Depth 4)
+    Set-Content -Path (Join-Path $msiPayloadDir 'install_manifest.json') -Value $msiManifestJson -Encoding utf8NoBOM
+
     if (-not $Quiet) {
-        Write-Host "[4/5] Compiling single-file Undervolty-Setup.exe (v$Version, embedded payload)..." -ForegroundColor Cyan
-    }
-    $setupExe = Join-Path $OutputDir 'Undervolty-Setup.exe'
-    if (Test-Path -Path $setupExe) { Remove-Item -Path $setupExe -Force }
-
-    $setupCsFiles = @(Get-ChildItem -Path $setupSrcDir -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
-    $cscArgs = @(
-        '/nologo',
-        '/target:winexe',
-        '/platform:x64',
-        '/optimize+',
-        '/warnaserror+',
-        "/win32manifest:$setupManifest",
-        "/resource:$portableZip,Undervolty.Setup.payload.zip",
-        '/r:System.dll',
-        '/r:System.Core.dll',
-        '/r:System.Drawing.dll',
-        '/r:System.IO.Compression.dll',
-        '/r:System.IO.Compression.FileSystem.dll',
-        '/r:System.Management.dll',
-        '/r:System.Web.Extensions.dll',
-        '/r:System.Windows.Forms.dll'
-    )
-    if (Test-Path -Path $appIco) {
-        $cscArgs += "/win32icon:$appIco"
-    }
-    $cscArgs += "/out:$setupExe"
-
-    $cscOut = (& $cscPath @cscArgs @setupCsFiles 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        if ($cscOut) { Write-Host $cscOut -ForegroundColor Red }
-        throw "Undervolty-Setup.exe csc.exe compilation failed with exit code $LASTEXITCODE"
-    }
-    if (-not (Test-Path -Path $setupExe)) {
-        throw "Undervolty-Setup.exe was not produced at $setupExe"
+        Write-Host "[4/5] Generating ICE38/ICE64-compliant WiX v5 source (Undervolty.wxs)..." -ForegroundColor Cyan
     }
 
-    # 5. Generate SHA256SUMS.txt & run isolated --selftest
-    $artifacts = @($setupExe, $portableZip, $smuZip)
+    # Recursively build WiX <Directory> tree + explicit HKCU-keyed <Component> entries for every file & folder
+    $dirIdMap = @{}
+    $dirIdMap[''] = 'INSTALLFOLDER'
+    $allCreatedDirIds = [System.Collections.Generic.List[string]]::new()
+    $allCreatedDirIds.Add('LocalProgramsDir')
+    $allCreatedDirIds.Add('INSTALLFOLDER')
+    $dirCounter = 0
+
+    $script:BuildDirXml = {
+        param([string]$CurrentFullDir, [string]$RelPrefix, [int]$Indent)
+        $sbLocal = [System.Text.StringBuilder]::new()
+        $pad = ' ' * $Indent
+        $subs = @(Get-ChildItem -Path $CurrentFullDir -Directory | Sort-Object Name)
+        foreach ($sd in $subs) {
+            $script:dirCounter++
+            $rel = if ([string]::IsNullOrEmpty($RelPrefix)) { $sd.Name } else { "$RelPrefix\$($sd.Name)" }
+            $dId = "Dir_$($script:dirCounter)"
+            $dirIdMap[$rel] = $dId
+            $allCreatedDirIds.Add($dId)
+            $escName = Escape-XmlAttr $sd.Name
+            $childXml = & $script:BuildDirXml $sd.FullName $rel ($Indent + 2)
+            if ([string]::IsNullOrEmpty($childXml)) {
+                [void]$sbLocal.AppendLine("$pad<Directory Id=`"$dId`" Name=`"$escName`" />")
+            }
+            else {
+                [void]$sbLocal.AppendLine("$pad<Directory Id=`"$dId`" Name=`"$escName`">")
+                [void]$sbLocal.Append($childXml)
+                [void]$sbLocal.AppendLine("$pad</Directory>")
+            }
+        }
+        return $sbLocal.ToString()
+    }
+
+    $nestedDirsXml = & $script:BuildDirXml $msiPayloadDir '' 10
+
+    $compSb = [System.Text.StringBuilder]::new()
+    $allFiles = @(Get-ChildItem -Path $msiPayloadDir -File -Recurse | Sort-Object FullName)
+    $fileIdx = 0
+    foreach ($f in $allFiles) {
+        $fileIdx++
+        $relDir = $f.Directory.FullName.Substring($msiPayloadDir.Length).TrimStart('\')
+        $targetDirId = $dirIdMap[$relDir]
+        $relFilePath = if ([string]::IsNullOrEmpty($relDir)) { $f.Name } else { "$relDir\$($f.Name)" }
+        $cmpId = "Cmp_File_$fileIdx"
+        $filId = "Fil_$fileIdx"
+        $cmpGuid = New-DeterministicGuid -Seed "File|$relFilePath"
+        $escSrc = Escape-XmlAttr $f.FullName
+
+        [void]$compSb.AppendLine("      <Component Id=`"$cmpId`" Directory=`"$targetDirId`" Guid=`"$cmpGuid`">")
+        [void]$compSb.AppendLine("        <RegistryValue Root=`"HKCU`" Key=`"Software\Undervolty\Components`" Name=`"$cmpId`" Type=`"integer`" Value=`"1`" KeyPath=`"yes`" />")
+        [void]$compSb.AppendLine("        <File Id=`"$filId`" Source=`"$escSrc`" />")
+        [void]$compSb.AppendLine("      </Component>")
+    }
+
+    # Explicit directory removal component (satisfies ICE64 for all per-user directories)
+    $dirCleanGuid = New-DeterministicGuid -Seed 'DirCleanup'
+    $rmFolderSb = [System.Text.StringBuilder]::new()
+    $rmIdx = 0
+    foreach ($dId in $allCreatedDirIds) {
+        $rmIdx++
+        [void]$rmFolderSb.AppendLine("        <RemoveFolder Id=`"RmDir_$rmIdx`" Directory=`"$dId`" On=`"uninstall`" />")
+    }
+
+    $metaGuid = New-DeterministicGuid -Seed 'AppMetadataReg'
+    $startMenuGuid = New-DeterministicGuid -Seed 'StartMenuShortcut'
+    $desktopGuid = New-DeterministicGuid -Seed 'DesktopShortcut'
+
+    $escIco = Escape-XmlAttr $appIco
+    $escLicRtf = Escape-XmlAttr $licenseRtf
+    $escVer = Escape-XmlAttr $msiVersion
+    $escShortVer = Escape-XmlAttr $Version
+
+    $wxsContent = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Undervolty"
+           Manufacturer="Daniel Kaspo"
+           Version="$escVer"
+           UpgradeCode="$upgradeCodeGuid"
+           Scope="perUser"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="UndervoltyIcon.ico" SourceFile="$escIco" />
+    <Property Id="ARPPRODUCTICON" Value="UndervoltyIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/NessDan/Undervolty" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/NessDan/Undervolty/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$escLicRtf" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Undervolty">
+$nestedDirsXml        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuDir" Name="Undervolty" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainFeature" Title="Undervolty" Level="1">
+      <ComponentGroupRef Id="AppPayloadComponents" />
+      <ComponentGroupRef Id="AppIntegrationComponents" />
+    </Feature>
+
+    <ComponentGroup Id="AppPayloadComponents">
+$($compSb.ToString())    </ComponentGroup>
+
+    <ComponentGroup Id="AppIntegrationComponents">
+      <Component Id="Cmp_DirCleanup" Directory="INSTALLFOLDER" Guid="$dirCleanGuid">
+        <RegistryValue Root="HKCU" Key="Software\Undervolty\Components" Name="DirCleanup" Type="integer" Value="1" KeyPath="yes" />
+$($rmFolderSb.ToString())      </Component>
+
+      <Component Id="Cmp_AppLocator" Directory="INSTALLFOLDER" Guid="$metaGuid">
+        <RegistryValue Root="HKCU" Key="Software\Undervolty" Name="RepoRoot" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty" Name="DataRoot" Type="string" Value="[LocalAppDataFolder]Undervolty" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty" Name="ExePath" Type="string" Value="[INSTALLFOLDER]bin\Undervolty\Undervolty.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty" Name="InstallMode" Type="string" Value="msi-peruser" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty" Name="Version" Type="string" Value="$escShortVer" />
+      </Component>
+
+      <Component Id="Cmp_StartMenuShortcut" Directory="AppProgramMenuDir" Guid="$startMenuGuid">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="Undervolty"
+                  Description="Undervolty AMD AM5 Curve Optimizer Control Center"
+                  Target="[INSTALLFOLDER]bin\Undervolty\Undervolty.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="UndervoltyIcon.ico" />
+        <RemoveFolder Id="RmAppProgramMenuDir" Directory="AppProgramMenuDir" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty\Components" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_DesktopShortcut" Directory="DesktopFolder" Guid="$desktopGuid">
+        <Shortcut Id="DesktopShortcut"
+                  Name="Undervolty"
+                  Description="Undervolty AMD AM5 Curve Optimizer Control Center"
+                  Target="[INSTALLFOLDER]bin\Undervolty\Undervolty.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="UndervoltyIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Undervolty\Components" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>
+"@
+
+    $wxsPath = Join-Path $OutputDir 'Undervolty.wxs'
+    Set-Content -Path $wxsPath -Value $wxsContent -Encoding utf8NoBOM
+    # Validate generated WiX XML is well-formed
+    $null = [xml](Get-Content -Path $wxsPath -Raw)
+
+    # 5. Compile dist\Undervolty-Setup.msi if WiX v5 is installed
+    $msiPath = Join-Path $OutputDir 'Undervolty-Setup.msi'
+    if (Test-Path -Path $msiPath) { Remove-Item -Path $msiPath -Force }
+    $artifacts = [System.Collections.Generic.List[string]]::new()
+
+    $wixCmd = Get-Command -Name 'wix' -ErrorAction SilentlyContinue
+    if ($null -eq $wixCmd) {
+        $globalWix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+        if (Test-Path -Path $globalWix) {
+            $wixCmd = Get-Command -Name $globalWix -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($null -ne $wixCmd) {
+        if (-not $Quiet) {
+            Write-Host "[5/5] Compiling Undervolty-Setup.msi via WiX v5 ($($wixCmd.Source))..." -ForegroundColor Cyan
+        }
+        $wixOut = (& $wixCmd.Source build $wxsPath -ext WixToolset.UI.wixext -arch x64 -o $msiPath 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or (-not (Test-Path -Path $msiPath))) {
+            if ($wixOut) { Write-Host $wixOut -ForegroundColor Red }
+            throw "wix build failed with exit code $LASTEXITCODE"
+        }
+
+        $prodCode = Read-MsiProperty -MsiPath $msiPath -PropertyName 'ProductCode'
+        $upgCode  = Read-MsiProperty -MsiPath $msiPath -PropertyName 'UpgradeCode'
+        $msiSha   = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+        $metaObj = [ordered]@{
+            version     = $Version
+            msiVersion  = $msiVersion
+            productCode = $prodCode
+            upgradeCode = $upgCode
+            msiSha256   = $msiSha
+            scope       = 'user'
+            arch        = 'x64'
+            builtUtc    = [DateTime]::UtcNow.ToString('O')
+        }
+        Set-Content -Path (Join-Path $OutputDir 'msi-metadata.json') -Value ($metaObj | ConvertTo-Json -Depth 4) -Encoding utf8NoBOM
+        $artifacts.Add($msiPath)
+        if (-not $Quiet) {
+            Write-Host "[OK] Built Undervolty-Setup.msi (ProductCode=$prodCode, UpgradeCode=$upgCode)" -ForegroundColor Green
+        }
+    }
+    elseif ($RequireMsi) {
+        throw "WiX v5 (`wix.exe`) is required when -RequireMsi is specified. Install via: dotnet tool install --global wix --version 5.0.2 && wix extension add --global WixToolset.UI.wixext/5.0.2"
+    }
+    elseif (-not $Quiet) {
+        Write-Host "[5/5] WiX v5 (wix.exe) not installed locally — validated Undervolty.wxs XML cleanly (CI builds Undervolty-Setup.msi on release tags)." -ForegroundColor Yellow
+    }
+
+    $artifacts.Add($portableZip)
+    $artifacts.Add($smuZip)
+
     $sumLines = foreach ($a in $artifacts) {
         $hash = (Get-FileHash -Path $a -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $(Split-Path -Leaf $a)"
     }
-    $sumsPath = Join-Path $OutputDir 'SHA256SUMS.txt'
-    Set-Content -Path $sumsPath -Value ($sumLines -join "`n") -Encoding utf8NoBOM
-
-    if (-not $SkipSelfTest) {
-        if (-not $Quiet) {
-            Write-Host "[5/5] Running Undervolty-Setup.exe --selftest (isolated, --no-registry)..." -ForegroundColor Cyan
-        }
-        $stOutFile = Join-Path $stageRoot 'setup_selftest.json'
-        $p = Start-Process -FilePath $setupExe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stOutFile
-        $stRaw = if (Test-Path $stOutFile) { (Get-Content -Path $stOutFile -Raw).Trim() } else { '' }
-        if ($p.ExitCode -ne 0) {
-            throw "Undervolty-Setup.exe --selftest failed (exit $($p.ExitCode)): $stRaw"
-        }
-        $parsed = $stRaw | ConvertFrom-Json
-        if (-not $parsed.ok) {
-            throw "Undervolty-Setup.exe --selftest reported ok=false: $stRaw"
-        }
-        if (-not $Quiet) {
-            Write-Host "[OK] Installer SelfTest passed ($($parsed.testsPassed)/$($parsed.testsPassed) checks)." -ForegroundColor Green
-        }
-    }
+    Set-Content -Path (Join-Path $OutputDir 'SHA256SUMS.txt') -Value ($sumLines -join "`n") -Encoding utf8NoBOM
 }
 finally {
     if (Test-Path -Path $stageRoot) {
@@ -232,12 +454,15 @@ finally {
 
 $sw.Stop()
 if (-not $Quiet) {
-    $setupMb = [Math]::Round((Get-Item -Path (Join-Path $OutputDir 'Undervolty-Setup.exe')).Length / 1MB, 2)
     $portMb = [Math]::Round((Get-Item -Path (Join-Path $OutputDir 'Undervolty-Portable-win-x64.zip')).Length / 1MB, 2)
     Write-Host ""
-    Write-Host ("[OK] Built Undervolty Installer Release Suite in {0}s:" -f [Math]::Round($sw.Elapsed.TotalSeconds, 1)) -ForegroundColor Green
-    Write-Host "     Undervolty-Setup.exe            : $setupMb MB" -ForegroundColor Cyan
+    Write-Host ("[OK] Built Undervolty Release Artifacts in {0}s:" -f [Math]::Round($sw.Elapsed.TotalSeconds, 1)) -ForegroundColor Green
+    if (Test-Path -Path (Join-Path $OutputDir 'Undervolty-Setup.msi')) {
+        $msiMb = [Math]::Round((Get-Item -Path (Join-Path $OutputDir 'Undervolty-Setup.msi')).Length / 1MB, 2)
+        Write-Host "     Undervolty-Setup.msi            : $msiMb MB" -ForegroundColor Cyan
+    }
     Write-Host "     Undervolty-Portable-win-x64.zip : $portMb MB" -ForegroundColor Cyan
+    Write-Host "     WiX v5 Source                   : $(Join-Path $OutputDir 'Undervolty.wxs')" -ForegroundColor Gray
     Write-Host "     Output Directory                : $OutputDir" -ForegroundColor Gray
 }
 exit 0

@@ -41,6 +41,9 @@ function Get-DataRoot {
     if ($null -ne $manifest) {
         $dataDir = ([string](Get-Prop $manifest 'dataDir' '')).Trim()
         if (-not [string]::IsNullOrWhiteSpace($dataDir)) {
+            if (-not [System.IO.Path]::IsPathRooted($dataDir)) {
+                $dataDir = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $dataDir))
+            }
             return $dataDir.TrimEnd('\', '/')
         }
     }

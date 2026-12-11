@@ -131,6 +131,10 @@ namespace Undervolty.App
                     string dataDir = GetString(manifest, "dataDir", string.Empty).Trim();
                     if (!string.IsNullOrEmpty(dataDir))
                     {
+                        if (!Path.IsPathRooted(dataDir))
+                        {
+                            dataDir = Path.GetFullPath(Path.Combine(repoRoot, dataDir));
+                        }
                         return dataDir.TrimEnd('\\', '/');
                     }
                 }
@@ -183,224 +187,6 @@ namespace Undervolty.App
                 return true;
             }
             return false;
-        }
-
-        public static bool InstallAppToLocalPrograms(string sourceRepoRoot, out string installedExePath, out string errorMessage)
-        {
-            installedExePath = string.Empty;
-            errorMessage = string.Empty;
-            try
-            {
-                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                if (string.IsNullOrEmpty(localApp))
-                {
-                    errorMessage = "Could not resolve LocalAppData directory.";
-                    return false;
-                }
-
-                string appDir = Path.Combine(Path.Combine(localApp, "Programs"), "Undervolty");
-                string dataDir = Path.Combine(localApp, "Undervolty");
-                Directory.CreateDirectory(appDir);
-                Directory.CreateDirectory(dataDir);
-                Directory.CreateDirectory(Path.Combine(dataDir, "state"));
-                Directory.CreateDirectory(Path.Combine(dataDir, "reports"));
-                Directory.CreateDirectory(Path.Combine(dataDir, "logs"));
-                Directory.CreateDirectory(Path.Combine(dataDir, "work"));
-                Directory.CreateDirectory(Path.Combine(dataDir, "vendor"));
-
-                string[] copyDirs = new string[] { "bin", "scripts", "config", "docs" };
-                for (int i = 0; i < copyDirs.Length; i++)
-                {
-                    string srcSub = Path.Combine(sourceRepoRoot, copyDirs[i]);
-                    if (Directory.Exists(srcSub))
-                    {
-                        CopyDirectoryRecursive(srcSub, Path.Combine(appDir, copyDirs[i]), true);
-                    }
-                }
-
-                string[] copyFiles = new string[] { "Undervolty.bat", "Run-Undervolty.bat", "README.md", "LICENSE", "Undervolty-Uninstall.exe" };
-                for (int i = 0; i < copyFiles.Length; i++)
-                {
-                    string srcFile = Path.Combine(sourceRepoRoot, copyFiles[i]);
-                    if (File.Exists(srcFile))
-                    {
-                        File.Copy(srcFile, Path.Combine(appDir, copyFiles[i]), true);
-                    }
-                }
-
-                // Non-destructively migrate any existing tunes/reports/vendor tools into persistent DataDir
-                string[] dataDirs = new string[] { "state", "reports", "vendor" };
-                for (int i = 0; i < dataDirs.Length; i++)
-                {
-                    string srcData = Path.Combine(sourceRepoRoot, dataDirs[i]);
-                    if (Directory.Exists(srcData))
-                    {
-                        CopyDirectoryRecursive(srcData, Path.Combine(dataDir, dataDirs[i]), false);
-                    }
-                }
-
-                installedExePath = Path.Combine(Path.Combine(appDir, "bin"), Path.Combine("Undervolty", "Undervolty.exe"));
-                if (!File.Exists(installedExePath))
-                {
-                    errorMessage = "Installed Undervolty.exe was not found after copying files.";
-                    return false;
-                }
-
-                Dictionary<string, object> manifest = new Dictionary<string, object>();
-                manifest["installMode"] = "installed";
-                manifest["version"] = "2.4.0";
-                manifest["appDir"] = appDir;
-                manifest["dataDir"] = dataDir;
-                manifest["installedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
-                WriteTextAtomic(Path.Combine(appDir, "install_manifest.json"), CreateSerializer().Serialize(manifest));
-
-                EnsureAppLocatorRegistry(appDir, installedExePath);
-                try
-                {
-                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppLocatorRegKeyPath))
-                    {
-                        if (key != null)
-                        {
-                            key.SetValue("DataRoot", dataDir, RegistryValueKind.String);
-                        }
-                    }
-                }
-                catch
-                {
-                }
-
-                CreateStartMenuShortcut(appDir, installedExePath);
-
-                // Register in Windows Settings -> Installed Apps (Add/Remove Programs)
-                try
-                {
-                    using (RegistryKey uKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Undervolty"))
-                    {
-                        if (uKey != null)
-                        {
-                            string icoPath = Path.Combine(Path.GetDirectoryName(installedExePath) ?? appDir, "Undervolty.ico");
-                            string uninstallExe = Path.Combine(appDir, "Undervolty-Uninstall.exe");
-                            string uninstallTarget = File.Exists(uninstallExe) ? uninstallExe : installedExePath;
-                            uKey.SetValue("DisplayName", "Undervolty - AMD Ryzen AM5 Curve Optimizer", RegistryValueKind.String);
-                            uKey.SetValue("DisplayVersion", "2.4.0", RegistryValueKind.String);
-                            uKey.SetValue("Publisher", "Undervolty Open Source", RegistryValueKind.String);
-                            uKey.SetValue("DisplayIcon", File.Exists(icoPath) ? icoPath : (installedExePath + ",0"), RegistryValueKind.String);
-                            uKey.SetValue("InstallLocation", appDir, RegistryValueKind.String);
-                            uKey.SetValue("UninstallString", string.Format("\"{0}\" --uninstall", uninstallTarget), RegistryValueKind.String);
-                            uKey.SetValue("QuietUninstallString", string.Format("\"{0}\" --uninstall --silent", uninstallTarget), RegistryValueKind.String);
-                            uKey.SetValue("NoModify", 1, RegistryValueKind.DWord);
-                            uKey.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-                        }
-                    }
-                }
-                catch
-                {
-                }
-
-                // If HKCU\...\Run\Undervolty is already registered, retarget it to the installed path
-                bool runReg;
-                bool approved;
-                GetTrayStartupStatus(out runReg, out approved);
-                if (runReg)
-                {
-                    RegisterUserTrayStartup(appDir, installedExePath);
-                }
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
-                return false;
-            }
-        }
-
-        private static void CopyDirectoryRecursive(string sourceDir, string destDir, bool overwriteExisting)
-        {
-            Directory.CreateDirectory(destDir);
-            string[] files = Directory.GetFiles(sourceDir);
-            for (int i = 0; i < files.Length; i++)
-            {
-                string name = Path.GetFileName(files[i]);
-                if (string.IsNullOrEmpty(name)) continue;
-                string dst = Path.Combine(destDir, name);
-                if (overwriteExisting || !File.Exists(dst))
-                {
-                    File.Copy(files[i], dst, overwriteExisting);
-                }
-            }
-            string[] subDirs = Directory.GetDirectories(sourceDir);
-            for (int i = 0; i < subDirs.Length; i++)
-            {
-                string name = Path.GetFileName(subDirs[i]);
-                if (string.IsNullOrEmpty(name)) continue;
-                CopyDirectoryRecursive(subDirs[i], Path.Combine(destDir, name), overwriteExisting);
-            }
-        }
-
-        public static int RunSelfUninstall(string repoRoot, bool silent, bool wipeData)
-        {
-            string dataRoot = ResolveDataRoot(repoRoot);
-            if (!silent)
-            {
-                System.Windows.Forms.DialogResult dr = System.Windows.Forms.MessageBox.Show(
-                    string.Format(
-                        CultureInfo.InvariantCulture,
-                        "Uninstall Undervolty from:\n{0}\n\nYour saved Curve Optimizer profiles in:\n{1}\nwill be preserved unless you delete that folder manually.",
-                        repoRoot,
-                        dataRoot),
-                    "Uninstall Undervolty",
-                    System.Windows.Forms.MessageBoxButtons.YesNo,
-                    System.Windows.Forms.MessageBoxIcon.Question);
-                if (dr != System.Windows.Forms.DialogResult.Yes)
-                {
-                    return 0;
-                }
-            }
-
-            try { UnregisterUserTrayStartup(); } catch { }
-            try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Undervolty", false); } catch { }
-            try { Registry.CurrentUser.DeleteSubKeyTree(AppLocatorRegKeyPath, false); } catch { }
-
-            try
-            {
-                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                string startLnk = Path.Combine(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Undervolty.lnk");
-                if (File.Exists(startLnk)) File.Delete(startLnk);
-            }
-            catch { }
-
-            try
-            {
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                string deskLnk = Path.Combine(desktop, "Undervolty.lnk");
-                if (File.Exists(deskLnk)) File.Delete(deskLnk);
-            }
-            catch { }
-
-            if (wipeData && !string.IsNullOrEmpty(dataRoot) &&
-                !string.Equals(dataRoot.TrimEnd('\\'), repoRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(dataRoot))
-            {
-                try { Directory.Delete(dataRoot, true); } catch { }
-            }
-
-            if (File.Exists(Path.Combine(repoRoot, "install_manifest.json")))
-            {
-                try
-                {
-                    ProcessStartInfo psi = new ProcessStartInfo();
-                    psi.FileName = "cmd.exe";
-                    psi.Arguments = string.Format("/c ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{0}\"", repoRoot.TrimEnd('\\'));
-                    psi.CreateNoWindow = true;
-                    psi.UseShellExecute = false;
-                    psi.WindowStyle = ProcessWindowStyle.Hidden;
-                    Process.Start(psi);
-                }
-                catch { }
-            }
-
-            return 0;
         }
 
         public static string ResolveExePath(string repoRoot)
@@ -543,10 +329,40 @@ namespace Undervolty.App
             }
         }
 
+        [ComImport]
+        [Guid("00021401-0000-0000-C000-000000000046")]
+        private class ShellLinkCoClass
+        {
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("000214F9-0000-0000-C000-000000000046")]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out short pwHotkey);
+            void SetHotkey(short wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+            void Resolve(IntPtr hwnd, int fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
         public static bool CreateStartMenuShortcut(string repoRoot, string exePath)
         {
-            object shell = null;
-            object shortcut = null;
+            IShellLinkW link = null;
             try
             {
                 string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -561,28 +377,23 @@ namespace Undervolty.App
                 }
                 string lnkPath = Path.Combine(programsDir, "Undervolty.lnk");
 
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                if (shellType == null)
-                {
-                    return false;
-                }
-                shell = Activator.CreateInstance(shellType);
-                shortcut = shellType.InvokeMember(
-                    "CreateShortcut",
-                    BindingFlags.InvokeMethod,
-                    null,
-                    shell,
-                    new object[] { lnkPath });
-
-                Type scType = shortcut.GetType();
-                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { exePath });
-                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { repoRoot });
-                scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "Undervolty AMD AM5 Curve Optimizer Control Center" });
+                link = (IShellLinkW)new ShellLinkCoClass();
+                link.SetPath(exePath);
+                link.SetWorkingDirectory(repoRoot);
+                link.SetDescription("Undervolty AMD AM5 Curve Optimizer Control Center");
 
                 string icoPath = Path.Combine(Path.GetDirectoryName(exePath) ?? repoRoot, "Undervolty.ico");
-                string iconLoc = File.Exists(icoPath) ? icoPath : (exePath + ",0");
-                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconLoc });
-                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+                if (File.Exists(icoPath))
+                {
+                    link.SetIconLocation(icoPath, 0);
+                }
+                else
+                {
+                    link.SetIconLocation(exePath, 0);
+                }
+
+                System.Runtime.InteropServices.ComTypes.IPersistFile persist = (System.Runtime.InteropServices.ComTypes.IPersistFile)link;
+                persist.Save(lnkPath, false);
                 return File.Exists(lnkPath);
             }
             catch
@@ -591,13 +402,9 @@ namespace Undervolty.App
             }
             finally
             {
-                if (shortcut != null && Marshal.IsComObject(shortcut))
+                if (link != null && Marshal.IsComObject(link))
                 {
-                    Marshal.ReleaseComObject(shortcut);
-                }
-                if (shell != null && Marshal.IsComObject(shell))
-                {
-                    Marshal.ReleaseComObject(shell);
+                    Marshal.ReleaseComObject(link);
                 }
             }
         }

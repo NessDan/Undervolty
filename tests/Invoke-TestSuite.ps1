@@ -1578,39 +1578,47 @@ finally {
 $repGenRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1') -Raw
 Assert-True ($repGenRaw -match '\| Completed \(UTC\) \| CPU \| Profile \|' -and $repGenRaw -match '\| Rank \|' -and $webScriptRaw -match '<th>CPU</th>' -and $webScriptRaw -match '<th>Rank</th>') "Saved Local Tune History includes CPU and Rank columns in both ReportGenerator.ps1 and Start-WebDashboard.ps1"
 
-# 8. Persistent DataRoot (install_manifest.json), Native App SelfTest & Undervolty-Setup.exe Installer Verification
+# 8. MIT License, Dropper-Free Cleanliness, Persistent DataRoot (absolute & relative), Native App SelfTest & WiX v5 MSI Generator
 $simInstRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-inst-test-$PID"
 try {
-    $simAppDir  = Join-Path $simInstRoot 'App'
-    $simDataDir = Join-Path $simInstRoot 'Data'
+    Assert-True ((Test-Path (Join-Path $repoRoot 'LICENSE')) -and (Test-Path (Join-Path $repoRoot 'packaging\License.rtf'))) "MIT LICENSE and packaging\License.rtf exist"
+    Assert-True (-not (Test-Path (Join-Path $repoRoot 'src\UndervoltySetup'))) "Legacy custom C# dropper project src\UndervoltySetup has been removed"
+
+    $appCsJoined = (@(Get-ChildItem -Path (Join-Path $repoRoot 'src\UndervoltyApp') -Filter '*.cs' -File | ForEach-Object { Get-Content -Path $_.FullName -Raw })) -join "`n"
+    Assert-True ($appCsJoined -notmatch 'WScript\.Shell' -and $appCsJoined -notmatch 'ping -n 2 127\.0\.0\.1') "src\UndervoltyApp contains zero WScript.Shell or cmd self-delete dropper heuristics"
+
+    $simAppDir  = Join-Path $simInstRoot 'LocalApp\Programs\Undervolty'
+    $simDataDir = Join-Path $simInstRoot 'LocalApp\Undervolty'
     New-Item -ItemType Directory -Force -Path $simAppDir, $simDataDir | Out-Null
 
     Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -eq $simAppDir) "Get-DataRoot defaults to RepoRoot when install_manifest.json is absent"
     Save-JsonAtomic -Path (Join-Path $simAppDir 'install_manifest.json') -Data ([ordered]@{
-        installMode  = 'installed'
-        version      = '2.4.0'
-        appDir       = $simAppDir
-        dataDir      = $simDataDir
-        installedUtc = [DateTime]::UtcNow.ToString('O')
+        installMode  = 'msi-peruser'
+        version      = '2.4.1'
+        dataDir      = '..\..\Undervolty'
     })
-    Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -eq $simDataDir) "Get-DataRoot resolves persistent DataDir from install_manifest.json (SYSTEM-safe across Session 0)"
+    Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -ieq $simDataDir) "Get-DataRoot resolves relative '..\..\Undervolty' from MSI install_manifest.json (SYSTEM-safe across Session 0)"
 
     $instBuildScript = Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1'
     Assert-True (Test-Path -Path $instBuildScript) "scripts\Build-UndervoltyInstaller.ps1 exists"
     $webInstScript = Join-Path $repoRoot 'install.ps1'
-    Assert-True (Test-Path -Path $webInstScript) "install.ps1 1-line web installer exists"
+    Assert-True ((Test-Path -Path $webInstScript) -and ((Get-Content -Path $webInstScript -Raw) -match 'Undervolty-Setup\.msi')) "install.ps1 1-line web installer targets Undervolty-Setup.msi"
 
     $distTestOut = Join-Path $simInstRoot 'dist_out'
-    & $instBuildScript -Version '2.4.0' -OutputDir $distTestOut -Quiet
+    & $instBuildScript -Version '2.4.1' -OutputDir $distTestOut -Quiet
     $instBuildExit = $LASTEXITCODE
-    Assert-True ($instBuildExit -eq 0 -and (Test-Path (Join-Path $distTestOut 'Undervolty-Setup.exe')) -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 builds Undervolty-Setup.exe, Portable ZIP, SHA256SUMS.txt and passes isolated --selftest"
+    $wxsOut = Join-Path $distTestOut 'Undervolty.wxs'
+    $wxsRaw = if (Test-Path $wxsOut) { Get-Content -Path $wxsOut -Raw } else { '' }
+    $wxsXmlOk = $false
+    if ($wxsRaw) { try { $null = [xml]$wxsRaw; $wxsXmlOk = $true } catch {} }
+    Assert-True ($instBuildExit -eq 0 -and $wxsXmlOk -and $wxsRaw -match 'Scope="perUser"' -and $wxsRaw -match 'UpgradeCode="8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40"' -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 generates valid ICE-clean WiX v5 Undervolty.wxs, Portable ZIP, and SHA256SUMS.txt"
 
     $appBinExe = Join-Path $repoRoot 'bin\Undervolty\Undervolty.exe'
     if (Test-Path -Path $appBinExe) {
         $appStFile = Join-Path $simInstRoot 'app_st.json'
         $ap = Start-Process -FilePath $appBinExe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $appStFile
         $apJson = if (Test-Path $appStFile) { Get-Content -Path $appStFile -Raw | ConvertFrom-Json } else { $null }
-        Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 35) "Undervolty.exe --selftest passes all native app + DataRoot + Downloads guard checks ($($apJson.testsPassed) passed)"
+        Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 36) "Undervolty.exe --selftest passes all native app + relative DataRoot + Downloads guard checks ($($apJson.testsPassed) passed)"
     }
 }
 finally {

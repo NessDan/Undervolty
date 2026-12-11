@@ -249,6 +249,15 @@ namespace Undervolty.App
                 check(string.Equals(StateService.ResolveDataRoot(instAppDir), instDataDir, StringComparison.OrdinalIgnoreCase), "install_manifest_data_root");
                 check(!StateService.IsTransientDownloadOrTempFolder(instAppDir), "installed_app_not_transient");
 
+                // Verify relative dataDir ("..\..\Undervolty") used by per-user MSI install_manifest.json
+                string msiSimApp = Path.Combine(Path.Combine(tempRoot, "LocalApp"), Path.Combine("Programs", "Undervolty"));
+                string msiSimExpectedData = Path.Combine(Path.Combine(tempRoot, "LocalApp"), "Undervolty");
+                Directory.CreateDirectory(msiSimApp);
+                StateService.WriteTextAtomic(
+                    Path.Combine(msiSimApp, "install_manifest.json"),
+                    "{\"installMode\":\"msi-peruser\",\"version\":\"2.4.1\",\"dataDir\":\"..\\\\..\\\\Undervolty\"}");
+                check(string.Equals(StateService.ResolveDataRoot(msiSimApp), msiSimExpectedData, StringComparison.OrdinalIgnoreCase), "install_manifest_relative_data_root");
+
                 string tempUninstalledDir = Path.Combine(tempRoot, "extracted_uninstalled");
                 Directory.CreateDirectory(tempUninstalledDir);
                 check(StateService.IsTransientDownloadOrTempFolder(tempUninstalledDir), "temp_folder_detected_transient");

@@ -435,22 +435,22 @@ namespace Undervolty.App
 
             _lblTransientBanner = new Label();
             _lblTransientBanner.UseMnemonic = false;
-            _lblTransientBanner.Text = "Running from Downloads/Temp — install Undervolty to your PC so cleaning Downloads never deletes your saved CO profile.";
+            _lblTransientBanner.Text = "Running from Downloads/Temp — use the Windows MSI installer so cleaning Downloads never deletes your saved CO profile.";
             _lblTransientBanner.Font = _smallFont;
             _lblTransientBanner.ForeColor = DarkTheme.TextPrimary;
             _lblTransientBanner.BackColor = Color.Transparent;
             _lblTransientBanner.TextAlign = ContentAlignment.MiddleLeft;
             _lblTransientBanner.Location = new Point(14, 6);
-            _lblTransientBanner.Size = new Size(828, 30);
+            _lblTransientBanner.Size = new Size(816, 30);
             _transientInstallBanner.Controls.Add(_lblTransientBanner);
 
             _btnInstallToPc = new PillButton();
-            _btnInstallToPc.Text = "Install to PC (1-Click)";
+            _btnInstallToPc.Text = "Download MSI Installer";
             _btnInstallToPc.Font = _smallFont;
             _btnInstallToPc.IsPrimary = true;
             _btnInstallToPc.AccentColor = DarkTheme.AccentCyan;
-            _btnInstallToPc.Location = new Point(850, 6);
-            _btnInstallToPc.Size = new Size(176, 30);
+            _btnInstallToPc.Location = new Point(838, 6);
+            _btnInstallToPc.Size = new Size(188, 30);
             _btnInstallToPc.Click += OnInstallToPcClicked;
             _transientInstallBanner.Controls.Add(_btnInstallToPc);
 
@@ -1605,46 +1605,17 @@ namespace Undervolty.App
 
         private void OnInstallToPcClicked(object sender, EventArgs e)
         {
-            string installedExe;
-            string err;
-            _btnInstallToPc.Enabled = false;
-            _btnInstallToPc.Text = "Installing...";
             try
             {
-                if (StateService.InstallAppToLocalPrograms(_repoRoot, out installedExe, out err))
-                {
-                    MessageBox.Show(
-                        "Undervolty is now installed to your PC (Start Menu & Windows Installed Apps)!\n\nYour saved CO profiles live permanently in %LOCALAPPDATA%\\Undervolty so cleaning Downloads will never lose them.",
-                        "Undervolty Installed",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information);
-                    try
-                    {
-                        System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
-                        psi.FileName = installedExe;
-                        psi.Arguments = "--open";
-                        psi.WorkingDirectory = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(installedExe))) ?? _repoRoot;
-                        psi.UseShellExecute = true;
-                        System.Diagnostics.Process.Start(psi);
-                    }
-                    catch
-                    {
-                    }
-                    _isExitRequested = true;
-                    Application.Exit();
-                }
-                else
-                {
-                    SetStatusMessage("Install failed: " + err, DarkTheme.AccentRed);
-                    _btnInstallToPc.Enabled = true;
-                    _btnInstallToPc.Text = "Install to PC (1-Click)";
-                }
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = "https://github.com/NessDan/Undervolty/releases/latest";
+                psi.UseShellExecute = true;
+                System.Diagnostics.Process.Start(psi);
+                SetStatusMessage("Opened GitHub Releases to download Undervolty-Setup.msi.", DarkTheme.AccentCyan);
             }
             catch (Exception ex)
             {
-                SetStatusMessage("Install failed: " + ex.Message, DarkTheme.AccentRed);
-                _btnInstallToPc.Enabled = true;
-                _btnInstallToPc.Text = "Install to PC (1-Click)";
+                SetStatusMessage("Could not open Releases page: " + ex.Message, DarkTheme.AccentRed);
             }
         }
 

@@ -8,11 +8,11 @@
 **ASUS • MSI • Gigabyte • ASRock • A620 / Locked OEM Boards**
 
 <p>
-  <a href="https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.exe"><img src="https://img.shields.io/badge/Download-Undervolty--Setup.exe-22C55E?style=for-the-badge&logo=windows&logoColor=white" alt="Download Undervolty-Setup.exe" /></a>
+  <a href="https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.msi"><img src="https://img.shields.io/badge/Download-Undervolty--Setup.msi-22C55E?style=for-the-badge&logo=windows&logoColor=white" alt="Download Undervolty-Setup.msi" /></a>
   <img src="https://img.shields.io/badge/Platform-AMD%20AM5%20Zen%204%20%26%20Zen%205-ED1C24?style=for-the-badge&logo=amd&logoColor=white" alt="AMD AM5 Zen 4 & Zen 5" />
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
   <img src="https://img.shields.io/badge/Desktop%20%26%20Tray-Zero%20.NET%20Download-38BDF8?style=for-the-badge" alt="Zero-Install Native Windows App" />
-  <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 
@@ -154,9 +154,9 @@ Follow [`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md) fo
 
 ### 2. Install & Launch — Zero Manual Setup Required!
 
-**Option A — 1-Click Windows Installer *(Recommended)*:**
-1. Download **[`Undervolty-Setup.exe`](https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.exe)** from [GitHub Releases](https://github.com/NessDan/Undervolty/releases/latest) *(bundles prebuilt `Undervolty.exe` + self-contained `SmuCtl.exe` — **0 MB `.NET` download** required!)*.
-2. Double-click **`Undervolty-Setup.exe`** — installs cleanly to `%LOCALAPPDATA%\Programs\Undervolty` (zero UAC to install!), adds **Start Menu** & **Desktop** shortcuts, registers a clean uninstaller in **Windows Settings → Installed Apps**, and stores your discovered CO profiles & tune history permanently in **`%LOCALAPPDATA%\Undervolty`** so updates or cleaning your `Downloads` folder never lose your tunes!
+**Option A — Native Windows Installer `.msi` *(Recommended)*:**
+1. Download **[`Undervolty-Setup.msi`](https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.msi)** from [GitHub Releases](https://github.com/NessDan/Undervolty/releases/latest) *(bundles prebuilt `Undervolty.exe` + self-contained `SmuCtl.exe` — **0 MB `.NET` download** required!)*.
+2. Double-click **`Undervolty-Setup.msi`** — installs cleanly via standard Windows Installer (`msiexec.exe`) to `%LOCALAPPDATA%\Programs\Undervolty` (zero UAC to install!), adds **Start Menu** & **Desktop** shortcuts, registers cleanly in **Windows Settings → Installed Apps**, and stores your discovered CO profiles & tune history permanently in **`%LOCALAPPDATA%\Undervolty`** so updates or cleaning your `Downloads` folder never lose your tunes!
 
 **Option B — 1-Line PowerShell Installer *(SHA-256 Verified)*:**
 ```powershell
@@ -164,7 +164,7 @@ irm https://raw.githubusercontent.com/NessDan/Undervolty/main/install.ps1 | iex
 ```
 
 **Option C — Portable ZIP or Source Clone:**
-Download **`Undervolty-Portable-win-x64.zip`** from [Releases](https://github.com/NessDan/Undervolty/releases/latest) (or `git clone`) and double-click **`Undervolty.bat`** (auto-compiles `Undervolty.exe` in `< 1s` using Windows' built-in compiler; if launched from `Downloads`, offers a 1-click **"Install to PC"** button) or **`Run-Undervolty.bat`**:
+Download **`Undervolty-Portable-win-x64.zip`** from [Releases](https://github.com/NessDan/Undervolty/releases/latest) (or `git clone`) and double-click **`Undervolty.bat`** (auto-compiles `Undervolty.exe` in `< 1s` using Windows' built-in compiler) or **`Run-Undervolty.bat`**:
 - **`A)` Native Desktop & System Tray App** — Interactive Safety Margin Dial, Dual-CCD curve matrix, Phone BIOS QR, and Task Manager Startup toggle
 - **`1)` `Express` (~30 min)** — Fast per-core undervolt + PBO tune (`+2` safety buffer)
 - **`2)` `Standard` (~2.5 hrs, Recommended)** — Daily-driver validation (`+2` safety buffer)
