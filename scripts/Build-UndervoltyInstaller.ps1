@@ -69,7 +69,12 @@ New-Item -ItemType Directory -Force -Path $payloadDir, $smuStageDir | Out-Null
 try {
     if ($SelfContainedSmuCtl) {
         if (-not $Quiet) {
-            Write-Host "[2/5] Publishing self-contained trimmed SmuCtl.exe (win-x64, zero .NET runtime required)..." -ForegroundColor Cyan
+            Write-Host "[2/5] Publishing self-contained compressed single-file SmuCtl.exe (win-x64, zero .NET runtime required)..." -ForegroundColor Cyan
+        }
+        $zsSrcDir = Join-Path $repoRoot 'vendor\ZenStates-Core-src'
+        $smuNugetCfg = Join-Path $repoRoot 'src\SmuCtl\nuget.config'
+        if ((Test-Path -Path $zsSrcDir) -and (Test-Path -Path $smuNugetCfg)) {
+            Copy-Item -Path $smuNugetCfg -Destination (Join-Path $zsSrcDir 'nuget.config') -Force
         }
         $smuCsproj = Join-Path $repoRoot 'src\SmuCtl\SmuCtl.csproj'
         & dotnet publish $smuCsproj `
@@ -77,9 +82,10 @@ try {
             -r win-x64 `
             --self-contained true `
             -p:PublishSingleFile=true `
-            -p:PublishTrimmed=true `
-            -p:TrimMode=partial `
+            -p:EnableCompressionInSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:PublishAot=false `
+            -p:PublishTrimmed=false `
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -o $smuStageDir `
@@ -90,6 +96,10 @@ try {
         & (Join-Path $smuStageDir 'SmuCtl.exe') --help | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Published SmuCtl.exe --help verification failed."
+        }
+        $benchOut = (& (Join-Path $smuStageDir 'SmuCtl.exe') bench --duration-ms 150 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $benchOut -notmatch '"ok"\s*:\s*true') {
+            throw "Published SmuCtl.exe bench JSON verification failed: $benchOut"
         }
     }
     else {
