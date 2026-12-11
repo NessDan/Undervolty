@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/Tests-194%20Passing-38BDF8?style=for-the-badge" alt="194 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-198%20Passing-38BDF8?style=for-the-badge" alt="198 Tests Passing" />
   <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 

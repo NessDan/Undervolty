@@ -7,6 +7,7 @@
 param(
     [switch]$OpenDashboard,
     [switch]$Watch,
+    [switch]$NoAutoResume,
     [int]$Port = 8484
 )
 
@@ -123,8 +124,15 @@ if ($OpenDashboard) {
 }
 
 if ($Watch -and $statusStr -eq 'RUNNING') {
+    [void](Disable-ConsoleQuickEdit)
     Write-Host ""
-    Write-Host "Monitoring live background run (refreshing every 5s; press Ctrl+C to close this monitor)..." -ForegroundColor Gray
+    Write-Host "Monitoring live background run (updates in-place every 5s; press Ctrl+C to close this monitor)..." -ForegroundColor Gray
+    $lastStagePrinted = ''
+    $stageStartedAt = [DateTime]::UtcNow
+    $inactivePolls = 0
+    $attemptedAutoResume = $false
+    $lastLineLen = 0
+
     while ($true) {
         Start-Sleep -Seconds 5
         if (-not (Test-Path $cfg.Paths.StateFile)) { break }
@@ -139,8 +147,75 @@ if ($Watch -and $statusStr -eq 'RUNNING') {
             $stCode = [string](Get-Prop $stUpd 'status' '')
             $prUpd = Get-RunProgressSummary -State $stUpd
             $tsNow = [DateTime]::Now.ToString('HH:mm:ss')
-            Write-Host ("[{0}] Status={1} | {2}% | ETA: {3} | {4}" -f $tsNow, $stCode, $prUpd.PercentComplete, $prUpd.EtaText, $prUpd.ActiveStageLabel) -ForegroundColor Cyan
+
+            # Check whether a live orchestrator process is actually running!
+            $actInfo = Get-ActiveRunInfo -Config $cfg
+            if ($stCode -eq 'RUNNING' -and (-not $actInfo.IsActive)) {
+                $inactivePolls++
+                if ($inactivePolls -ge 3) {
+                    if ($lastLineLen -gt 0) { Write-Host "" }
+                    Write-Host "[$tsNow][WARN] Background Undervolty runner is NOT active (post-crash auto-resume did not start)." -ForegroundColor Yellow
+                    if (-not $NoAutoResume -and (-not $attemptedAutoResume)) {
+                        $attemptedAutoResume = $true
+                        $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
+                        if (Test-Path -Path $orchScript) {
+                            Write-Host "[$tsNow][INFO] Self-healing: launching elevated Start-OverclockFinder.ps1 -ResumeOnly (approve UAC if prompted)..." -ForegroundColor Cyan
+                            try {
+                                $pwshExe = Resolve-PwshExecutable
+                                Start-Process -FilePath $pwshExe -Verb RunAs `
+                                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$orchScript`"", '-ResumeOnly') | Out-Null
+                                $resumedOk = $false
+                                for ($w = 0; $w -lt 15; $w++) {
+                                    Start-Sleep -Seconds 1
+                                    if ((Get-ActiveRunInfo -Config $cfg).IsActive) { $resumedOk = $true; break }
+                                }
+                                if ($resumedOk) {
+                                    Write-Host "[$tsNow][OK] Tuning resumed in the new elevated window! You can monitor progress there or at http://localhost:$Port." -ForegroundColor Green
+                                    break
+                                }
+                            } catch {}
+                        }
+                    }
+                    Write-Host "Run is waiting to resume — open Run-Undervolty.bat and choose your profile to resume where it left off." -ForegroundColor Yellow
+                    break
+                }
+            }
+            else {
+                $inactivePolls = 0
+            }
+
+            # Pull latest live Tctl & Effective clock from logs\telemetry.csv if available
+            $telSuffix = ''
+            if (Test-Path -Path $cfg.Paths.TelemetryCsv) {
+                try {
+                    $lastTelLine = Get-Content -Path $cfg.Paths.TelemetryCsv -Tail 1 -ErrorAction SilentlyContinue
+                    if ($lastTelLine -and $lastTelLine -notlike 'TimestampUtc*') {
+                        $cols = $lastTelLine -split ','
+                        if ($cols.Count -ge 8) {
+                            $tC = $cols[$cols.Count - 5]
+                            $eMhz = $cols[$cols.Count - 3]
+                            $telSuffix = " | ${tC}C ${eMhz}MHz"
+                        }
+                    }
+                } catch {}
+            }
+
+            $stageKey = "$stCode|$($prUpd.ActiveStageLabel)"
+            if ($stageKey -ne $lastStagePrinted) {
+                if ($lastLineLen -gt 0) { Write-Host "" }
+                $lastStagePrinted = $stageKey
+                $stageStartedAt = [DateTime]::UtcNow
+                $lastLineLen = 0
+            }
+
+            $elapsedStageSec = [int][Math]::Max(0, ([DateTime]::UtcNow - $stageStartedAt).TotalSeconds)
+            $line = "[{0}] Status={1} | {2}% | ETA: {3} | {4} ({5}s{6})" -f $tsNow, $stCode, $prUpd.PercentComplete, $prUpd.EtaText, $prUpd.ActiveStageLabel, $elapsedStageSec, $telSuffix
+            $pad = if ($lastLineLen -gt $line.Length) { ' ' * ($lastLineLen - $line.Length) } else { '' }
+            Write-Host -NoNewline "`r$line$pad" -ForegroundColor Cyan
+            $lastLineLen = $line.Length
+
             if ($stCode -ne 'RUNNING') {
+                Write-Host ""
                 Write-Host "Run transitioned to '$stCode'! View full results at http://localhost:$Port or reports\FINAL_REPORT.md." -ForegroundColor Green
                 break
             }

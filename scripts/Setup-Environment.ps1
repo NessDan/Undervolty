@@ -430,6 +430,16 @@ if (-not $SkipStartupTask) {
         Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
     }
     $pwshPath = Resolve-PwshExecutable
+    if (Test-IsStoreMsixPwshPath -Path $pwshPath) {
+        $wingetCmd = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
+        if ($null -ne $wingetCmd) {
+            Write-Host "[6/8] Detected Microsoft Store MSIX PowerShell ($pwshPath) — installing machine-wide Win32 PowerShell 7 so SYSTEM crash-resume works behind lock screen..." -ForegroundColor Yellow
+            try {
+                & winget install --id Microsoft.PowerShell --source winget -e --accept-source-agreements --accept-package-agreements | Out-Null
+            } catch {}
+            $pwshPath = Resolve-PwshExecutable
+        }
+    }
     $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'
     $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
@@ -439,13 +449,23 @@ if (-not $SkipStartupTask) {
     $tBoot.Delay = 'PT15S'
     $tLogon = New-ScheduledTaskTrigger -AtLogOn
     $tLogon.Delay = 'PT5S'
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 0 -MultipleInstances IgnoreNew
 
-    Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
-        -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
-    Write-Host "[OK] Registered 'Undervolty-Resume' as NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable)." -ForegroundColor Green
+    if (Test-IsStoreMsixPwshPath -Path $pwshPath) {
+        # Fallback when only Store MSIX pwsh is present (offline): SYSTEM cannot execute per-user WindowsApps aliases; register AtLogOn Highest for current Admin user!
+        $currentUserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUserId -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
+            -Trigger @($tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+        Write-Host "[OK] Registered 'Undervolty-Resume' for '$currentUserId' (AtLogOn +5s elevated fallback for Store PowerShell)." -ForegroundColor Yellow
+    }
+    else {
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
+            -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+        Write-Host "[OK] Registered 'Undervolty-Resume' as NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable)." -ForegroundColor Green
+    }
 
     # Interactive user-session logon task so logging back in after a crash reboot automatically opens the Live Web Dashboard!
     $uiScript = Join-Path $root 'scripts\Open-DashboardOnLogon.ps1'

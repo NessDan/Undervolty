@@ -128,12 +128,34 @@ if ($status -eq 'COMPLETED' -or $status -like 'ABORTED*') {
     } catch {}
 }
 else {
-    # Active run in progress: open a clean terminal status monitor (with QR code) without hijacking the browser
+    # Active run in progress: verify whether background Undervolty-Resume (SYSTEM) actually started!
+    # Wait up to 12 seconds after logon for SYSTEM resume to acquire active_run.json; if still inactive,
+    # self-heal by launching Start-OverclockFinder.ps1 -ResumeOnly elevated directly in the desktop session!
     try {
         $pwshExe = Resolve-PwshExecutable
-        $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
-        if (Test-Path -Path $statusScript) {
-            Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch') | Out-Null
+        $runnerActive = $false
+        for ($chk = 0; $chk -lt 24; $chk++) {
+            $act = Get-ActiveRunInfo -Config $cfg
+            if ($act.IsActive) {
+                $runnerActive = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+
+        if ($runnerActive) {
+            $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
+            if (Test-Path -Path $statusScript) {
+                Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', $statusScript, '-Watch') | Out-Null
+            }
+        }
+        else {
+            # Self-healing fallback: background SYSTEM resume did not start (e.g. Microsoft Store WindowsApps pwsh or blocked ServiceAccount).
+            $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
+            if (Test-Path -Path $orchScript) {
+                Start-Process -FilePath $pwshExe -Verb RunAs `
+                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$orchScript`"", '-ResumeOnly') | Out-Null
+            }
         }
     } catch {}
 }

@@ -257,9 +257,24 @@ function Write-TelemetryRow {
     Add-Content -Path $csvPath -Value $row -Encoding utf8NoBOM
 }
 
+function Test-IsStoreMsixPwshPath {
+    param([string]$Path = '')
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    return ($Path -imatch '\\WindowsApps\\')
+}
+
 function Resolve-PwshExecutable {
-    $stdPath = 'C:\Program Files\PowerShell\7\pwsh.exe'
-    if (Test-Path -Path $stdPath) { return $stdPath }
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
+        'C:\Program Files\PowerShell\7\pwsh.exe',
+        (Join-Path $env:ProgramFiles 'PowerShell\7-preview\pwsh.exe'),
+        'C:\Program Files\PowerShell\7-preview\pwsh.exe'
+    )
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -Path $c)) {
+            return $c
+        }
+    }
     $cmd = Get-Command -Name 'pwsh' -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
         return $cmd.Source

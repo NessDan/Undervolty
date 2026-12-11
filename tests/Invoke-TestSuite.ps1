@@ -993,6 +993,34 @@ finally {
 
 Assert-True ($webScriptRaw -match 'getNextDeeperProfile' -and $webScriptRaw -match 'FullWeek Tune Complete' -and $webScriptRaw -match 'Saved Local Tune History') "Web Control Center auto-selects next deeper profile, locks launch after FullWeek, and renders Saved Local Tune History"
 
+# Verify Phase 3 OS-jitter immunity (exact Reddit 7800X3D Core 6 1.515% blip at ratio=0.9983 must NOT cap at -5!) & real stretch detection
+$redditX3dCurve = @(
+    [PSCustomObject]@{ co =   0; scoreOpsPerSec = 5861.393; stretchRatio = 0.9975 }
+    [PSCustomObject]@{ co =  -5; scoreOpsPerSec = 5873.512; stretchRatio = 0.9976 }
+    [PSCustomObject]@{ co = -10; scoreOpsPerSec = 5784.509; stretchRatio = 0.9983 }
+    [PSCustomObject]@{ co = -20; scoreOpsPerSec = 5865.100; stretchRatio = 0.9970 }
+    [PSCustomObject]@{ co = -39; scoreOpsPerSec = 5731.849; stretchRatio = 0.9869 }
+)
+$redditKnee = Select-ClockStretchKnee -CurvePoints $redditX3dCurve -RoughLimit -39 -MinStretchRatio 0.965 -PerfDropPct 1.5
+Assert-True ($redditKnee.KneeCo -eq -39 -and $null -eq $redditKnee.TriggeredAt) "Select-ClockStretchKnee ignores 1.515% unstretched OS jitter blip on 7800X3D (ratio=0.9983 -> knee=-39, not -5!)"
+
+$trueStretchCurve = @(
+    [PSCustomObject]@{ co =   0; scoreOpsPerSec = 5700.0; stretchRatio = 0.998 }
+    [PSCustomObject]@{ co = -20; scoreOpsPerSec = 5790.0; stretchRatio = 0.995 }
+    [PSCustomObject]@{ co = -28; scoreOpsPerSec = 5840.0; stretchRatio = 0.992 }
+    [PSCustomObject]@{ co = -32; scoreOpsPerSec = 5610.0; stretchRatio = 0.952 }
+    [PSCustomObject]@{ co = -36; scoreOpsPerSec = 5420.0; stretchRatio = 0.921 }
+)
+$trueKnee = Select-ClockStretchKnee -CurvePoints $trueStretchCurve -RoughLimit -36 -MinStretchRatio 0.965 -PerfDropPct 1.5
+Assert-True ($trueKnee.KneeCo -eq -28 -and $null -ne $trueKnee.TriggeredAt -and $trueKnee.TriggeredAt.Co -eq -32) "Select-ClockStretchKnee still catches genuine hardware clock stretching (ratio=0.952 at -32 -> caps knee at -28)"
+
+# Verify Microsoft Store WindowsApps pwsh detection & self-healing logon/watch scripts
+Assert-True ((Test-IsStoreMsixPwshPath -Path 'C:\Users\alice\AppData\Local\Microsoft\WindowsApps\pwsh.exe') -and (Test-IsStoreMsixPwshPath -Path 'C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\pwsh.exe') -and (-not (Test-IsStoreMsixPwshPath -Path 'C:\Program Files\PowerShell\7\pwsh.exe'))) "Test-IsStoreMsixPwshPath distinguishes Store WindowsApps MSIX pwsh from Win32 Program Files pwsh"
+
+$showStatusRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\Show-Status.ps1') -Raw
+$logonHelperRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\Open-DashboardOnLogon.ps1') -Raw
+Assert-True ($showStatusRaw -match 'inactivePolls' -and $showStatusRaw -match '-ResumeOnly' -and $logonHelperRaw -match 'runnerActive' -and $logonHelperRaw -match '-ResumeOnly') "Show-Status.ps1 -Watch and Open-DashboardOnLogon.ps1 self-heal orphaned RUNNING states instead of looping forever"
+
 # Verify real completed user state (if present) is cleanly readable by upgrade & telemetry preview helpers (strictly read-only!)
 if (Test-Path -Path $repoStatePath) {
     try {

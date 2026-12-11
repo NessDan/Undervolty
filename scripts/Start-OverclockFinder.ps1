@@ -538,6 +538,9 @@ function Ensure-UndervoltyReady {
     }
     $fwRule = Get-NetFirewallRule -Name 'Undervolty-LAN-Dashboard' -ErrorAction SilentlyContinue
     if ($null -eq $fwRule) { $missingReasons.Add('LAN web dashboard rule') }
+    if (Test-IsStoreMsixPwshPath -Path (Resolve-PwshExecutable)) {
+        $missingReasons.Add('machine-wide Win32 PowerShell 7 for SYSTEM crash-resume')
+    }
 
     if ($missingReasons.Count -eq 0) { return }
 
@@ -818,8 +821,20 @@ function Ensure-ResumeScheduledTask {
         if ($null -ne $legacyTask) {
             Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
         }
-        Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
-            -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+        $resumeModeDesc = ''
+        if (Test-IsStoreMsixPwshPath -Path $pwshPath) {
+            # Fallback for Store MSIX pwsh when Win32 pwsh is unavailable: SYSTEM cannot launch per-user WindowsApps aliases
+            $currentUserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $taskPrincipal = New-ScheduledTaskPrincipal -UserId $currentUserId -LogonType Interactive -RunLevel Highest
+            Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
+                -Trigger @($tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+            $resumeModeDesc = "$currentUserId (AtLogOn +5s elevated fallback for Store PowerShell; Profile=$Profile)"
+        }
+        else {
+            Register-ScheduledTask -TaskName 'Undervolty-Resume' -Action $taskAction `
+                -Trigger @($tBoot, $tLogon) -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+            $resumeModeDesc = "NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable; Profile=$Profile)"
+        }
 
         # Also arm interactive desktop logon dashboard opener so logging back in after a crash reboot shows live progress immediately
         $uiScript = Join-Path $PSScriptRoot 'Open-DashboardOnLogon.ps1'
@@ -839,7 +854,7 @@ function Ensure-ResumeScheduledTask {
         }
 
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_VERIFIED' -Level 'INFO' `
-            -Message "Crash-resume task 'Undervolty-Resume' armed as NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable; Profile=$Profile) + desktop logon UI notifier active."
+            -Message "Crash-resume task 'Undervolty-Resume' armed as $resumeModeDesc + self-healing logon UI notifier active."
     }
     catch {
         Write-RunEvent -Config $cfg -EventType 'RESUME_TASK_WARN' -Level 'WARN' `
@@ -2050,6 +2065,12 @@ function Invoke-Phase3ClockStretchMap {
         foreach ($existing in @(Get-Prop $cs 'perfCurve' @())) { $curve.Add($existing) }
         $doneCo = @($curve | ForEach-Object { [int](Get-Prop $_ 'co' 0) })
 
+        $runningPeak = 0.0
+        foreach ($ep in $curve) {
+            $eSc = [double](Get-Prop $ep 'scoreOpsPerSec' 0)
+            if ($eSc -gt $runningPeak) { $runningPeak = $eSc }
+        }
+
         foreach ($co in $orderedPts) {
             if ($doneCo -contains $co) { continue }
             if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase3_ClockStretchMap' }
@@ -2059,6 +2080,14 @@ function Invoke-Phase3ClockStretchMap {
             Set-SmuCoIsolate -Config $cfg -Core $k -Offset $co | Out-Null
 
             $mb = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec
+            # If APERF/MPERF shows NO clock stretching (ratio >= 0.980) yet single-core score dipped >$dropPct
+            # (common on flat-FMax X3D cores when Windows/browser steals ~60ms during a 4s probe), immediately confirm once!
+            if ($mb.Ok -and $mb.StretchRatio -ge 0.980 -and $runningPeak -gt 0 -and ((($runningPeak - $mb.ScoreOpsPerSec) / $runningPeak * 100.0) -gt $dropPct)) {
+                $mbConfirm = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec
+                if ($mbConfirm.Ok -and $mbConfirm.ScoreOpsPerSec -gt $mb.ScoreOpsPerSec) {
+                    $mb = $mbConfirm
+                }
+            }
             Reset-SmuCo -Config $cfg | Out-Null
             End-GuardedTest -State $State
 
@@ -2068,6 +2097,8 @@ function Invoke-Phase3ClockStretchMap {
                     -TargetCore $k -CandidateOffset $co -AttributedCore $k
                 break
             }
+
+            if ($mb.ScoreOpsPerSec -gt $runningPeak) { $runningPeak = [double]$mb.ScoreOpsPerSec }
 
             $pt = [ordered]@{
                 co             = $co
@@ -2085,24 +2116,13 @@ function Invoke-Phase3ClockStretchMap {
                 -Message "Core $k CO=${co}: $($mb.ScoreOpsPerSec) ops/s | Eff/Rep=$($mb.EffectiveMhz)/$($mb.ReportedMhz) MHz (ratio=$($mb.StretchRatio))"
         }
 
-        $sortedCurve = @(Get-Prop $cs 'perfCurve' @() | Sort-Object { [int](Get-Prop $_ 'co' 0) } -Descending)
-        $bestScore = 0.0
-        $kneeCo = $rough
-        foreach ($pt in $sortedCurve) {
-            $sc = [double](Get-Prop $pt 'scoreOpsPerSec' 0)
-            $sr = [double](Get-Prop $pt 'stretchRatio' 1.0)
-            $isStretched = ($sr -gt 0 -and $sr -lt $minRatio)
-            $isRegressed = ($bestScore -gt 0 -and (($bestScore - $sc) / $bestScore * 100.0) -gt $dropPct)
-
-            if ($isStretched -or $isRegressed) {
-                Write-RunEvent -Config $cfg -Phase 'Phase3_ClockStretchMap' -EventType 'CLOCK_STRETCH_DETECTED' -Level 'WARN' `
-                    -Message "Core $k clock stretching / throughput drop detected at CO=$($pt.co) (ratio=$sr, score=$sc vs peak $bestScore). Capping knee at CO=$kneeCo!"
-                break
-            }
-            if ($sc -ge $bestScore) {
-                $bestScore = $sc
-            }
-            $kneeCo = [int]$pt.co
+        $kneeEval = Select-ClockStretchKnee -CurvePoints @(Get-Prop $cs 'perfCurve' @()) `
+            -RoughLimit $rough -MinStretchRatio $minRatio -PerfDropPct $dropPct
+        $kneeCo = [int]$kneeEval.KneeCo
+        if ($null -ne $kneeEval.TriggeredAt) {
+            $tp = $kneeEval.TriggeredAt
+            Write-RunEvent -Config $cfg -Phase 'Phase3_ClockStretchMap' -EventType 'CLOCK_STRETCH_DETECTED' -Level 'WARN' `
+                -Message "Core $k clock stretching / throughput collapse detected at CO=$($tp.Co) (ratio=$($tp.Ratio), score=$($tp.Score) vs peak $($tp.PeakScore)). Capping knee at CO=$kneeCo!"
         }
 
         $cs['perfKnee'] = $kneeCo

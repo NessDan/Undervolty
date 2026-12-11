@@ -172,25 +172,79 @@ function Get-SmuSimulationState {
 function Invoke-SmuCtlRaw {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][string[]]$Arguments
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [int]$TimeoutSec = 0
     )
     $exe = $Config.Paths.SmuCtlExe
     if (-not (Test-Path $exe)) {
         throw "SmuCtl.exe not found at '$exe'. Run scripts/Setup-Environment.ps1 or build src/SmuCtl first."
     }
-    $output = & $exe @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $rawText = ($output | Out-String).Trim()
+
+    if ($TimeoutSec -le 0) {
+        $TimeoutSec = 30
+        if ($Arguments.Count -gt 0 -and $Arguments[0] -eq 'selftest') {
+            $TimeoutSec = 90
+        }
+        else {
+            for ($ai = 0; $ai -lt ($Arguments.Count - 1); $ai++) {
+                if ($Arguments[$ai] -eq '--duration-sec') {
+                    $durVal = 0
+                    if ([int]::TryParse([string]$Arguments[$ai + 1], [ref]$durVal) -and $durVal -gt 0) {
+                        $TimeoutSec = [Math]::Max(45, $durVal + 30)
+                    }
+                }
+            }
+        }
+    }
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    foreach ($arg in $Arguments) {
+        $psi.ArgumentList.Add([string]$arg)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit($TimeoutSec * 1000)
+
+    if (-not $exited) {
+        try { $proc.Kill($true) } catch {}
+        try { $proc.Dispose() } catch {}
+        $msg = "SmuCtl ($($Arguments -join ' ')) timed out after ${TimeoutSec}s and was terminated."
+        return [PSCustomObject]@{
+            ExitCode = 124
+            Json     = [PSCustomObject]@{ ok = $false; error = 'SMUCTL_TIMEOUT'; message = $msg }
+            Raw      = ''
+        }
+    }
+
+    $stdOut = if ($outTask.Wait(3000)) { $outTask.Result } else { '' }
+    $stdErr = if ($errTask.Wait(1500)) { $errTask.Result } else { '' }
+    $exitCode = [int]$proc.ExitCode
+    $proc.Dispose()
+
+    $rawText = $stdOut.Trim()
+    if ([string]::IsNullOrWhiteSpace($rawText) -and (-not [string]::IsNullOrWhiteSpace($stdErr))) {
+        $rawText = $stdErr.Trim()
+    }
 
     $parsed = $null
     try {
         $parsed = $rawText | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
+        $combinedMsg = if (-not [string]::IsNullOrWhiteSpace($stdErr)) { "$rawText`n$($stdErr.Trim())".Trim() } else { $rawText }
         $parsed = [PSCustomObject]@{
             ok      = ($exitCode -eq 0)
             error   = 'INVALID_JSON'
-            message = $rawText
+            message = $combinedMsg
         }
     }
     return [PSCustomObject]@{

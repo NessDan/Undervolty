@@ -442,8 +442,9 @@ if ($Install) {
     Write-SafeBootWrapper -TargetWrapperPath $wrapperPath -TargetApplyScript $applyScript `
         -TargetGuardPath $guardPath -TargetLogPath $logPath -WindowMinutes $GuardWindowMinutes -TargetMetaPath $metaPath
 
-    $pwshPath = (Get-Command pwsh).Source
-    $taskAction = New-ScheduledTaskAction -Execute $pwshPath `
+    $pwshPath = Resolve-PwshExecutable
+    $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
+    $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$wrapperPath`"" `
         -WorkingDirectory $repoRoot
     $taskTrigger = New-ScheduledTaskTrigger -AtStartup

@@ -206,6 +206,7 @@ function Wait-StressProcessWithWatchdog {
     $vcoreSamples = 0
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastHbRefreshUtc = [DateTime]::MinValue
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $status = 'PASS'
     $reason = ''
@@ -343,6 +344,14 @@ function Wait-StressProcessWithWatchdog {
             # Telemetry read failures must never crash the stress watchdog loop
         }
 
+        if ((-not (Test-SmuSimulationActive)) -and (([DateTime]::UtcNow - $lastHbRefreshUtc).TotalSeconds -ge 15) -and (Get-Command Set-ActiveRunHeartbeat -ErrorAction SilentlyContinue)) {
+            try {
+                $hbStage = if ($TestName) { "$Phase - $TestName" } else { $Phase }
+                Set-ActiveRunHeartbeat -Config $Config -ProfileName ([string](Get-Prop $Config 'ProfileName' '')) -Stage $hbStage
+                $lastHbRefreshUtc = [DateTime]::UtcNow
+            } catch {}
+        }
+
         $remainingMs = [int](($DurationSec - $sw.Elapsed.TotalSeconds) * 1000)
         $sleepMs = [Math]::Min($pollSec * 1000, [Math]::Max(200, $remainingMs))
         Start-Sleep -Milliseconds $sleepMs
@@ -379,5 +388,65 @@ function Wait-StressProcessWithWatchdog {
         AvgEffectiveMhz = if ($clockSamples -gt 0) { [Math]::Round($effectiveSum / $clockSamples, 1) } else { 0.0 }
         MinStretchRatio = [Math]::Round($stretchMin, 4)
         AvgVcoreV       = if ($vcoreSamples -gt 0) { [Math]::Round($vcoreSum / $vcoreSamples, 4) } else { 0.0 }
+    }
+}
+
+function Select-ClockStretchKnee {
+    param(
+        [Parameter(Mandatory)][object[]]$CurvePoints,
+        [Parameter(Mandatory)][int]$RoughLimit,
+        [double]$MinStretchRatio = 0.965,
+        [double]$PerfDropPct = 1.5
+    )
+    $sorted = @($CurvePoints | Sort-Object { [int](Get-Prop $_ 'co' 0) } -Descending)
+    $bestScore = 0.0
+    $kneeCo = $RoughLimit
+    $triggeredPt = $null
+    $unstretchedDropThresh = [Math]::Max(3.5, $PerfDropPct * 2.2)
+
+    for ($idx = 0; $idx -lt $sorted.Count; $idx++) {
+        $pt = $sorted[$idx]
+        $sc = [double](Get-Prop $pt 'scoreOpsPerSec' 0)
+        $sr = [double](Get-Prop $pt 'stretchRatio' 1.0)
+        $dropFromPeakPct = if ($bestScore -gt 0) { (($bestScore - $sc) / $bestScore) * 100.0 } else { 0.0 }
+
+        # 1. Hardware APERF/MPERF clock stretching (< 0.965), OR mild ratio sag (< 0.980) paired with throughput drop (> 1.5%)
+        $isHardwareStretched = ($sr -gt 0 -and $sr -lt $MinStretchRatio) -or ($sr -gt 0 -and $sr -lt 0.980 -and $dropFromPeakPct -gt $PerfDropPct)
+
+        # 2. Pure throughput regression when APERF/MPERF shows NO stretching (ratio >= 0.980):
+        #    Require >3.5% drop AND confirmation by the next more-negative point (if one exists) to ignore 1-sample OS jitter on flat-FMax X3D cores!
+        $isConfirmedThroughputCollapse = $false
+        if (-not $isHardwareStretched -and $dropFromPeakPct -gt $unstretchedDropThresh) {
+            if ($idx -eq ($sorted.Count - 1)) {
+                $isConfirmedThroughputCollapse = $true
+            } else {
+                $nextPt = $sorted[$idx + 1]
+                $nextSc = [double](Get-Prop $nextPt 'scoreOpsPerSec' 0)
+                $nextSr = [double](Get-Prop $nextPt 'stretchRatio' 1.0)
+                $nextDrop = if ($bestScore -gt 0) { (($bestScore - $nextSc) / $bestScore) * 100.0 } else { 0.0 }
+                if (($nextSr -gt 0 -and $nextSr -lt 0.980) -or ($nextDrop -gt $unstretchedDropThresh)) {
+                    $isConfirmedThroughputCollapse = $true
+                }
+            }
+        }
+
+        if ($isHardwareStretched -or $isConfirmedThroughputCollapse) {
+            $triggeredPt = [PSCustomObject]@{
+                Co        = [int](Get-Prop $pt 'co' 0)
+                Ratio     = $sr
+                Score     = $sc
+                PeakScore = $bestScore
+            }
+            break
+        }
+
+        if ($sc -ge $bestScore) { $bestScore = $sc }
+        $kneeCo = [int](Get-Prop $pt 'co' 0)
+    }
+
+    return [PSCustomObject]@{
+        KneeCo      = $kneeCo
+        PeakScore   = $bestScore
+        TriggeredAt = $triggeredPt
     }
 }
