@@ -1,0 +1,384 @@
+using System;
+using System.Collections.Generic;
+
+namespace Undervolty.App
+{
+    public sealed class HardwareInfo
+    {
+        public string CpuName { get; set; }
+        public string CodeName { get; set; }
+        public string Cpuid { get; set; }
+        public string ArchGeneration { get; set; }
+        public bool IsX3d { get; set; }
+        public int Ccds { get; set; }
+        public int PhysicalCores { get; set; }
+        public int LogicalThreads { get; set; }
+        public string MbVendor { get; set; }
+        public string MbName { get; set; }
+        public string BiosVersion { get; set; }
+        public string AgesaVersion { get; set; }
+        public double EffectiveMaxTempC { get; set; }
+        public int CoMax { get; set; }
+
+        public HardwareInfo()
+        {
+            CpuName = "AMD Ryzen AM5";
+            CodeName = "AM5";
+            Cpuid = string.Empty;
+            ArchGeneration = string.Empty;
+            Ccds = 1;
+            PhysicalCores = 0;
+            LogicalThreads = 0;
+            MbVendor = string.Empty;
+            MbName = "AM5 Motherboard";
+            BiosVersion = string.Empty;
+            AgesaVersion = string.Empty;
+            EffectiveMaxTempC = 92.0;
+            CoMax = 5;
+        }
+    }
+
+    public sealed class CoreRecord
+    {
+        public int LogicalCore { get; set; }
+        public int Ccd { get; set; }
+        public string CcdLabel { get; set; }
+        public int PhysicalSlot { get; set; }
+        public int CppcPerfRank { get; set; }
+        public int? RoughLimit { get; set; }
+        public int? PerfKnee { get; set; }
+        public int? DeepIsolatedLimit { get; set; }
+        public int? CombinedLimit { get; set; }
+        public int DiscoveredFinalCo { get; set; }
+        public int UserAdjustCo { get; set; }
+        public int FinalRecommendedCo { get; set; }
+        public int HardCrashes { get; set; }
+        public int SoftErrors { get; set; }
+
+        public CoreRecord()
+        {
+            CcdLabel = "CCD 0";
+        }
+    }
+
+    public sealed class PboEnvelopeInfo
+    {
+        public string Mode { get; set; }
+        public int? Ppt { get; set; }
+        public int? Tdc { get; set; }
+        public int? Edc { get; set; }
+        public int? FmaxMhz { get; set; }
+        public bool FmaxSteppedDown { get; set; }
+
+        public PboEnvelopeInfo()
+        {
+            Mode = "BIOS_Current";
+        }
+    }
+
+    public sealed class RunProgressInfo
+    {
+        public int PhaseIndex { get; set; }
+        public int TotalPhases { get; set; }
+        public double PercentComplete { get; set; }
+        public double? EstimatedRemainingMin { get; set; }
+        public string EtaText { get; set; }
+        public string ActiveStageLabel { get; set; }
+
+        public RunProgressInfo()
+        {
+            TotalPhases = 8;
+            EtaText = "Ready";
+            ActiveStageLabel = "Idle";
+        }
+    }
+
+    public sealed class SiliconLotteryInfo
+    {
+        public string Tier { get; set; }
+        public double? TopPercent { get; set; }
+        public double? Percentile { get; set; }
+
+        public SiliconLotteryInfo()
+        {
+            Tier = string.Empty;
+        }
+    }
+
+    public sealed class UndervoltyState
+    {
+        public bool HasState { get; set; }
+        public bool IsSampleShowcase { get; set; }
+        public string Status { get; set; }
+        public string ProfileName { get; set; }
+        public string UpgradedFromProfile { get; set; }
+        public string CurrentPhase { get; set; }
+        public string StartedUtc { get; set; }
+        public string UpdatedUtc { get; set; }
+        public string CompletedUtc { get; set; }
+        public string AttemptStartedUtc { get; set; }
+        public string AbortReason { get; set; }
+        public int SafetyBufferCo { get; set; }
+        public int UserSafetyAddCo { get; set; }
+        public double SoakHours { get; set; }
+        public HardwareInfo Hardware { get; set; }
+        public PboEnvelopeInfo PboEnvelope { get; set; }
+        public RunProgressInfo Progress { get; set; }
+        public SiliconLotteryInfo SiliconLottery { get; set; }
+        public List<CoreRecord> Cores { get; set; }
+        public bool HasBaselineAndPbo { get; set; }
+
+        public UndervoltyState()
+        {
+            Status = "IDLE";
+            ProfileName = string.Empty;
+            UpgradedFromProfile = string.Empty;
+            CurrentPhase = "Idle";
+            StartedUtc = string.Empty;
+            UpdatedUtc = string.Empty;
+            CompletedUtc = string.Empty;
+            AttemptStartedUtc = string.Empty;
+            AbortReason = string.Empty;
+            SafetyBufferCo = 2;
+            UserSafetyAddCo = 0;
+            Hardware = new HardwareInfo();
+            PboEnvelope = new PboEnvelopeInfo();
+            Progress = new RunProgressInfo();
+            SiliconLottery = new SiliconLotteryInfo();
+            Cores = new List<CoreRecord>();
+        }
+    }
+
+    public sealed class PostCrashAlert
+    {
+        public bool Exists { get; set; }
+        public bool Active { get; set; }
+        public bool Acknowledged { get; set; }
+        public string DetectedUtc { get; set; }
+        public string BootTimeUtc { get; set; }
+        public string CpuName { get; set; }
+        public string PreviousCoMap { get; set; }
+        public int PreviousSafetyAddCo { get; set; }
+        public int RecommendedSafetyAddCo { get; set; }
+        public int AttributedCore { get; set; }
+        public bool HasWhea { get; set; }
+        public int BugCheckCount { get; set; }
+        public int UnexpectedShutdownCount { get; set; }
+        public string Reason { get; set; }
+        public string ResolvedUtc { get; set; }
+
+        public PostCrashAlert()
+        {
+            DetectedUtc = string.Empty;
+            BootTimeUtc = string.Empty;
+            CpuName = string.Empty;
+            PreviousCoMap = string.Empty;
+            RecommendedSafetyAddCo = 2;
+            AttributedCore = -1;
+            Reason = string.Empty;
+            ResolvedUtc = string.Empty;
+        }
+    }
+
+    public sealed class BootAutoApplyMeta
+    {
+        public bool Exists { get; set; }
+        public bool Installed { get; set; }
+        public string Status { get; set; }
+        public string ProfileName { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public string CoMap { get; set; }
+        public string OwnerUserSid { get; set; }
+        public bool TrayStartupRegistered { get; set; }
+        public int UserSafetyAddCo { get; set; }
+        public string LastAppliedUtc { get; set; }
+        public string LastVerifiedStableUtc { get; set; }
+        public string LastGuardStatus { get; set; }
+        public string LastHandledCrashBootUtc { get; set; }
+
+        public BootAutoApplyMeta()
+        {
+            Status = "NOT_INSTALLED";
+            ProfileName = string.Empty;
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            CoMap = string.Empty;
+            OwnerUserSid = string.Empty;
+            LastAppliedUtc = string.Empty;
+            LastVerifiedStableUtc = string.Empty;
+            LastGuardStatus = string.Empty;
+            LastHandledCrashBootUtc = string.Empty;
+        }
+    }
+
+    public sealed class BootApplyGuard
+    {
+        public bool Exists { get; set; }
+        public string Status { get; set; }
+        public string AppliedUtc { get; set; }
+        public string TrippedUtc { get; set; }
+        public string DetectedUtc { get; set; }
+        public string Reason { get; set; }
+
+        public BootApplyGuard()
+        {
+            Status = "CLEAR";
+            AppliedUtc = string.Empty;
+            TrippedUtc = string.Empty;
+            DetectedUtc = string.Empty;
+            Reason = string.Empty;
+        }
+    }
+
+    public sealed class RunHistoryEntry
+    {
+        public string Id { get; set; }
+        public string CompletedUtc { get; set; }
+        public string ProfileName { get; set; }
+        public string UpgradedFromProfile { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public double AvgFinalCo { get; set; }
+        public string CoMap { get; set; }
+        public double SoakHours { get; set; }
+        public string SiliconTier { get; set; }
+        public double? SiliconTopPercent { get; set; }
+
+        public RunHistoryEntry()
+        {
+            Id = string.Empty;
+            CompletedUtc = string.Empty;
+            ProfileName = string.Empty;
+            UpgradedFromProfile = string.Empty;
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            CoMap = string.Empty;
+            SiliconTier = string.Empty;
+        }
+    }
+
+    public sealed class LogEventEntry
+    {
+        public string TimestampUtc { get; set; }
+        public string Level { get; set; }
+        public string Phase { get; set; }
+        public string EventType { get; set; }
+        public string Message { get; set; }
+
+        public LogEventEntry()
+        {
+            TimestampUtc = string.Empty;
+            Level = "INFO";
+            Phase = string.Empty;
+            EventType = string.Empty;
+            Message = string.Empty;
+        }
+    }
+
+    public sealed class BiosGuideInfo
+    {
+        public string Vendor { get; set; }
+        public string EntryKey { get; set; }
+        public string PboPath { get; set; }
+        public string CurveOptimizerPath { get; set; }
+        public string MenuNote { get; set; }
+        public string SaveKey { get; set; }
+
+        public BiosGuideInfo()
+        {
+            Vendor = "Generic AM5";
+            EntryKey = "Del or F2 -> Advanced Mode";
+            PboPath = "Advanced -> AMD Overclocking -> Precision Boost Overdrive";
+            CurveOptimizerPath = "Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer";
+            MenuNote = "Configure PBO and Curve Optimizer in one BIOS menu only.";
+            SaveKey = "F10";
+        }
+    }
+
+    public sealed class CpuIdentity
+    {
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public int LogicalThreads { get; set; }
+
+        public CpuIdentity()
+        {
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+        }
+    }
+
+    public sealed class CpuMatchResult
+    {
+        public bool Matches { get; set; }
+        public bool IsGameModeSubset { get; set; }
+        public string Reason { get; set; }
+
+        public CpuMatchResult()
+        {
+            Matches = true;
+            Reason = string.Empty;
+        }
+    }
+
+    public enum TrayHealthState
+    {
+        Idle,
+        ActiveStable,
+        Running,
+        PausedAtStock,
+        WarningCrashHold,
+        CpuChanged
+    }
+
+    public sealed class AppSnapshot
+    {
+        public string RepoRoot { get; set; }
+        public string StateDir { get; set; }
+        public UndervoltyState State { get; set; }
+        public PostCrashAlert CrashAlert { get; set; }
+        public BootAutoApplyMeta BootMeta { get; set; }
+        public BootApplyGuard BootGuard { get; set; }
+        public List<RunHistoryEntry> RunHistory { get; set; }
+        public List<LogEventEntry> RecentEvents { get; set; }
+        public BiosGuideInfo BiosGuide { get; set; }
+        public CpuIdentity LiveCpu { get; set; }
+        public CpuMatchResult CpuMatch { get; set; }
+        public bool IsRunActive { get; set; }
+        public string ActiveRunProfile { get; set; }
+        public string ActiveRunStage { get; set; }
+        public bool TrayRunRegistered { get; set; }
+        public bool TaskManagerStartupApproved { get; set; }
+        public bool StartupAutoApplyEffective { get; set; }
+        public TrayHealthState HealthState { get; set; }
+        public string HealthBadgeText { get; set; }
+        public string NextRecommendedProfile { get; set; }
+        public bool CanDeepenRecommended { get; set; }
+        public bool HasApplyScript { get; set; }
+
+        public AppSnapshot()
+        {
+            RepoRoot = string.Empty;
+            StateDir = string.Empty;
+            State = new UndervoltyState();
+            CrashAlert = new PostCrashAlert();
+            BootMeta = new BootAutoApplyMeta();
+            BootGuard = new BootApplyGuard();
+            RunHistory = new List<RunHistoryEntry>();
+            RecentEvents = new List<LogEventEntry>();
+            BiosGuide = new BiosGuideInfo();
+            LiveCpu = new CpuIdentity();
+            CpuMatch = new CpuMatchResult();
+            ActiveRunProfile = string.Empty;
+            ActiveRunStage = string.Empty;
+            TaskManagerStartupApproved = true;
+            HealthState = TrayHealthState.Idle;
+            HealthBadgeText = "IDLE";
+            NextRecommendedProfile = "Standard";
+        }
+    }
+}
