@@ -543,9 +543,11 @@ function Export-FinalArtifacts {
     $expCoresNum = [int]$coreCount
     $hasCppcRanks = @($coreRows | Where-Object { [int]$_.CppcRank -gt 0 }).Count -gt 0
     $expSiliconVec = if ($hasCppcRanks) {
-        ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.PhysicalSlot):$($_.CppcRank)" }) -join ','
+        ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot):$($_.CppcRank)" }) -join ','
     } else { '' }
     $expSiliconVecEsc = $expSiliconVec.Replace("'", "''")
+    $slotMapSpec = ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$($_.FinalCo)" }) -join ','
+    $slotMapSpecEsc = $slotMapSpec.Replace("'", "''")
 
     $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace('"', '`"')
     $applyScript = @"
@@ -554,30 +556,62 @@ function Export-FinalArtifacts {
 <#
 .SYNOPSIS
     Applies the winning per-core Curve Optimizer & PBO profile discovered by Undervolty via SmuCtl.
-    Includes a 4-Layer CPU-Swap Silicon Guard (CPU model, CPUID, physical core count, and factory-fused
-    per-core slot:CPPC vector) so swapping CPUs (e.g., RMA replacement) NEVER applies old CO offsets!
+    Includes a 4-Layer CPU-Swap Silicon Guard (CPU model, CPUID, physical core count / BIOS Game Mode
+    slot remapping, and factory-fused per-core ccd:slot:CPPC vector) so swapping CPUs (e.g., RMA
+    replacement) NEVER applies old CO offsets, while BIOS X3D/Turbo Game Mode seamlessly remaps
+    active CCD0 cores by physical slot!
     NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md,
     or install silent boot auto-apply with anti-bootloop protection via scripts\Install-BootOverclock.ps1 -Install.
 #>
 param(
     [switch]`$ForceCpuMismatch,
-    [switch]`$IgnoreSiliconVector
+    [switch]`$IgnoreSiliconVector,
+    [string]`$SmuCtlPathOverride = ''
 )
 Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
+
+function Get-SafeProp {
+    param(`$Obj, [string]`$Name, `$Default = `$null)
+    if (`$null -eq `$Obj) { return `$Default }
+    if (`$Obj -is [System.Collections.IDictionary]) {
+        if (`$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }
+        return `$Default
+    }
+    `$p = `$Obj.PSObject.Properties[`$Name]
+    if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }
+    return `$Default
+}
 
 `$expectedCpuName       = '$expCpuNameEsc'
 `$expectedCpuid         = '$expCpuidEsc'
 `$expectedPhysicalCores = $expCoresNum
 `$expectedSiliconVector = '$expSiliconVecEsc'
+`$tunedSlotMapSpec      = '$slotMapSpecEsc'
+
+`$tunedSlotMap = @{}
+foreach (`$entry in (`$tunedSlotMapSpec -split ',')) {
+    if (`$entry -match '^(\d+:\d+)=(-?\d+)$') {
+        `$tunedSlotMap[`$Matches[1]] = [int]`$Matches[2]
+    }
+}
 
 `$relSmuCtl = Join-Path (Split-Path -Path `$PSScriptRoot -Parent) 'bin\SmuCtl\SmuCtl.exe'
-`$smuCtl = if (Test-Path -Path `$relSmuCtl) { `$relSmuCtl } else { "$escapedFallbackSmu" }
+`$smuCtl = if (-not [string]::IsNullOrWhiteSpace(`$SmuCtlPathOverride)) {
+    `$SmuCtlPathOverride
+} elseif (Test-Path -Path `$relSmuCtl) {
+    `$relSmuCtl
+} else {
+    "$escapedFallbackSmu"
+}
 if (-not (Test-Path -Path `$smuCtl)) {
     throw "SmuCtl.exe not found at '`$relSmuCtl' or '$escapedFallbackSmu'."
 }
 
-# Hardware Silicon Identity Guard (prevents applying old CO map after a CPU upgrade or same-model RMA swap!)
+`$effectiveCoMap = "$mapStr"
+
+# Hardware Silicon Identity Guard (prevents applying old CO map after a CPU upgrade or same-model RMA swap,
+# while smartly remapping active physical slots when BIOS Game Mode / Downcore disables a CCD!)
 if (-not `$ForceCpuMismatch) {
     `$global:LASTEXITCODE = 0
     `$infoRaw = (& `$smuCtl info 2>&1 | Out-String)
@@ -586,9 +620,14 @@ if (-not `$ForceCpuMismatch) {
         throw "Failed to query live CPU identity via SmuCtl info before applying CO (exit `$infoExit): `$infoRaw"
     }
     `$liveInfo = `$infoRaw | ConvertFrom-Json
-    `$liveCpuName = if (`$liveInfo.cpu -and `$liveInfo.cpu.name) { ([string]`$liveInfo.cpu.name).Trim() } else { '' }
-    `$liveCpuid = if (`$liveInfo.cpu -and `$liveInfo.cpu.cpuid) { ([string]`$liveInfo.cpu.cpuid).Trim() } else { '' }
-    `$liveCores = if (`$liveInfo.topology -and `$liveInfo.topology.physicalCores) { [int]`$liveInfo.topology.physicalCores } else { 0 }
+    `$liveCpuObj  = Get-SafeProp `$liveInfo 'cpu' `$null
+    `$liveTopoObj = Get-SafeProp `$liveInfo 'topology' `$null
+    `$liveCpuName = ([string](Get-SafeProp `$liveCpuObj 'name' '')).Trim()
+    `$liveCpuid   = ([string](Get-SafeProp `$liveCpuObj 'cpuid' '')).Trim()
+    `$liveCores   = [int](Get-SafeProp `$liveTopoObj 'physicalCores' 0)
+    `$rawCores    = Get-SafeProp `$liveInfo 'cores' `$null
+    if (`$null -eq `$rawCores) { `$rawCores = Get-SafeProp `$liveTopoObj 'cores' `$null }
+    `$liveCoresArr = @(if (`$null -ne `$rawCores) { `$rawCores })
 
     `$mismatches = [System.Collections.Generic.List[string]]::new()
     if (-not [string]::IsNullOrWhiteSpace(`$expectedCpuName) -and -not [string]::IsNullOrWhiteSpace(`$liveCpuName) -and `$liveCpuName -ne `$expectedCpuName) {
@@ -597,36 +636,75 @@ if (-not `$ForceCpuMismatch) {
     if (-not [string]::IsNullOrWhiteSpace(`$expectedCpuid) -and -not [string]::IsNullOrWhiteSpace(`$liveCpuid) -and `$liveCpuid -ne `$expectedCpuid) {
         `$mismatches.Add("CPUID changed (expected '`$expectedCpuid', found '`$liveCpuid')")
     }
-    if (`$expectedPhysicalCores -gt 0 -and `$liveCores -gt 0 -and `$liveCores -ne `$expectedPhysicalCores) {
-        `$mismatches.Add("Physical core count changed (expected `$expectedPhysicalCores, found `$liveCores)")
-    }
-    if (`$mismatches.Count -eq 0 -and (-not `$IgnoreSiliconVector) -and (-not [string]::IsNullOrWhiteSpace(`$expectedSiliconVector))) {
-        `$liveCoresArr = if (`$liveInfo.topology -and `$liveInfo.topology.cores) { @(`$liveInfo.topology.cores) } else { @() }
-        `$liveHasCppc = @(`$liveCoresArr | Where-Object { [int]`$_.cppcPerfRank -gt 0 }).Count -gt 0
-        if (`$liveHasCppc) {
-            `$liveVec = (`$liveCoresArr | Sort-Object { [int]`$_.logicalCore } | ForEach-Object { "`$(`$_.logicalCore):`$(`$_.physicalSlot):`$(`$_.cppcPerfRank)" }) -join ','
-            if (`$liveVec -ne `$expectedSiliconVector) {
-                `$mismatches.Add("Per-core silicon slot/CPPC vector changed (expected '`$expectedSiliconVector', found '`$liveVec') — possible same-model RMA CPU swap")
+
+    if (`$mismatches.Count -eq 0) {
+        if (`$expectedPhysicalCores -gt 0 -and `$liveCores -gt `$expectedPhysicalCores) {
+            `$mismatches.Add("Active physical core count increased (tuned for `$expectedPhysicalCores cores, found `$liveCores — untuned cores present; re-run Undervolty with all cores enabled)")
+        }
+        elseif (`$expectedPhysicalCores -gt 0 -and `$liveCores -gt 0 -and `$liveCores -lt `$expectedPhysicalCores) {
+            # Same CPU model & CPUID with fewer active cores -> BIOS Game Mode / X3D Turbo Mode / Downcore Control!
+            `$remapped = [System.Collections.Generic.List[string]]::new()
+            `$unknownSlots = [System.Collections.Generic.List[string]]::new()
+            foreach (`$lc in (`$liveCoresArr | Sort-Object { [int](Get-SafeProp `$_ 'logicalCore' 0) })) {
+                `$lcIdx = [int](Get-SafeProp `$lc 'logicalCore' 0)
+                `$lcKey = "`$([int](Get-SafeProp `$lc 'ccd' 0)):`$([int](Get-SafeProp `$lc 'physicalSlot' `$lcIdx))"
+                if (`$tunedSlotMap.ContainsKey(`$lcKey)) {
+                    `$remapped.Add("`${lcIdx}:`$(`$tunedSlotMap[`$lcKey])")
+                } else {
+                    `$unknownSlots.Add(`$lcKey)
+                }
+            }
+            if (`$unknownSlots.Count -gt 0 -or `$remapped.Count -eq 0) {
+                `$mismatches.Add("Fewer active cores (`$liveCores vs `$expectedPhysicalCores) and active slot(s) '`$(`$unknownSlots -join ',')' were not present on the tuned CPU die")
+            } else {
+                `$effectiveCoMap = `$remapped -join ','
+                Write-Host "[INFO] BIOS Game Mode / Downcore detected (`$liveCores of `$expectedPhysicalCores cores active on `$liveCpuName) — remapped verified CO by physical slot: `$effectiveCoMap" -ForegroundColor Yellow
+            }
+        }
+        else {
+            # Exact core count match: verify physical die slot map + factory wafer-fused CPPC vector (catches same-model RMA swaps!)
+            if (`$tunedSlotMap.Count -gt 0 -and `$liveCoresArr.Count -gt 0) {
+                `$badSlots = [System.Collections.Generic.List[string]]::new()
+                foreach (`$lc in `$liveCoresArr) {
+                    `$lcIdx = [int](Get-SafeProp `$lc 'logicalCore' 0)
+                    `$lcKey = "`$([int](Get-SafeProp `$lc 'ccd' 0)):`$([int](Get-SafeProp `$lc 'physicalSlot' `$lcIdx))"
+                    if (-not `$tunedSlotMap.ContainsKey(`$lcKey)) { `$badSlots.Add(`$lcKey) }
+                }
+                if (`$badSlots.Count -gt 0) {
+                    `$mismatches.Add("Physical die slot harvesting map changed (unexpected active slot(s): `$(`$badSlots -join ',')) — different physical CPU die detected")
+                }
+            }
+            if (`$mismatches.Count -eq 0 -and (-not `$IgnoreSiliconVector) -and (-not [string]::IsNullOrWhiteSpace(`$expectedSiliconVector)) -and `$liveCoresArr.Count -gt 0) {
+                `$liveHasCppc = @(`$liveCoresArr | Where-Object { [int](Get-SafeProp `$_ 'cppcPerfRank' 0) -gt 0 }).Count -gt 0
+                if (`$liveHasCppc) {
+                    `$liveVec = (`$liveCoresArr | Sort-Object { [int](Get-SafeProp `$_ 'logicalCore' 0) } | ForEach-Object {
+                        "`$([int](Get-SafeProp `$_ 'ccd' 0)):`$([int](Get-SafeProp `$_ 'physicalSlot' 0)):`$([int](Get-SafeProp `$_ 'cppcPerfRank' 0))"
+                    }) -join ','
+                    if (`$liveVec -ne `$expectedSiliconVector) {
+                        `$mismatches.Add("Per-core silicon slot/CPPC vector changed (expected '`$expectedSiliconVector', found '`$liveVec') — possible same-model RMA CPU swap")
+                    }
+                }
             }
         }
     }
+
     if (`$mismatches.Count -gt 0) {
         `$msg = "[CPU_SWAP_DETECTED] Refusing to apply Curve Optimizer profile tuned for '`$expectedCpuName' onto '`$liveCpuName': " + (`$mismatches -join '; ') + ". Re-run Undervolty on the new CPU (or pass -ForceCpuMismatch / -IgnoreSiliconVector to override)."
-        Write-Error `$msg
+        Write-Error `$msg -ErrorAction Continue
         exit 42
     }
 }
 
-Write-Host "Applying winning PBO (Thermal Cap $([int]$effMaxTemp)C) & Per-Core Curve Optimizer profile..." -ForegroundColor Cyan
+Write-Host "Applying winning PBO (Thermal Cap $([int]$effMaxTemp)C) & Per-Core Curve Optimizer profile (`$effectiveCoMap)..." -ForegroundColor Cyan
 `$global:LASTEXITCODE = 0
 $pboCmd
 `$pboExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
 if (`$null -ne `$pboExit -and [int]`$pboExit -ne 0) { Write-Warning "set-pbo returned exit code `$pboExit (continuing to apply CO map)." }
 
 `$global:LASTEXITCODE = 0
-& `$smuCtl set-co --map "$mapStr"
+& `$smuCtl set-co --map `$effectiveCoMap
 `$coExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
-if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: $mapStr (exit `$coExit)" }
+if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: `$effectiveCoMap (exit `$coExit)" }
 Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
 "@
     Set-Content -Path $applyPath -Value $applyScript -Encoding utf8NoBOM

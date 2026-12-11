@@ -101,10 +101,11 @@ function Get-BootTargetSummaryFromRepo {
                 $hasCppc = $false
                 for ($i = 0; $i -lt $physCores; $i++) {
                     $c = Get-Prop $coresObj "$i" $null
+                    $ccd = [int](Get-Prop $c 'ccd' 0)
                     $slot = [int](Get-Prop $c 'physicalSlot' $i)
                     $rank = [int](Get-Prop $c 'cppcPerfRank' 0)
                     if ($rank -gt 0) { $hasCppc = $true }
-                    $vecParts += "${i}:${slot}:${rank}"
+                    $vecParts += "${ccd}:${slot}:${rank}"
                     $fin = Get-Prop $c 'finalRecommendedCo' $null
                     if ($null -ne $fin) { $coParts += "${i}:${fin}" }
                 }

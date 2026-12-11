@@ -916,8 +916,81 @@ try {
     Assert-True ($slMd -match 'Silicon Lottery Community Ranking' -and $slMd -match 'Diamond Silicon' -and $slMd -match 'Top 7%') "FINAL_REPORT.md renders Silicon Lottery Community Ranking tier & percentile"
     Assert-True ($slHtml -match 'siliconLotteryBanner' -and $slHtml -match 'Diamond Silicon' -and $slHtml -match 'sl-gauge') "dashboard.html embeds Silicon Lottery card & percentile gauge cleanly"
     Assert-True ($slHtml -match 'nextStepsBanner' -and $slHtml -match 'Option A: Windows Boot Auto-Apply' -and $slHtml -match 'biosCheatSheetQrSvg' -and $slHtml -match 'BIOS Cheat Sheet QR Code') "dashboard.html renders Run Complete Next-Steps hero card with embedded Phone BIOS Cheat-Sheet SVG QR"
-    $genApplyRaw = Get-Content -Path (Join-Path $simUpgRoot 'reports\Apply-FinalOverclock.ps1') -Raw
+    $genApplyPath = Join-Path $simUpgRoot 'reports\Apply-FinalOverclock.ps1'
+    $genApplyRaw = Get-Content -Path $genApplyPath -Raw
     Assert-True ($genApplyRaw -match 'CPU_SWAP_DETECTED' -and $genApplyRaw -match 'ForceCpuMismatch' -and $genApplyRaw -match 'IgnoreSiliconVector' -and $genApplyRaw -match 'expectedSiliconVector' -and $genApplyRaw -match 'exit 42') "Generated Apply-FinalOverclock.ps1 embeds 4-layer CPU-swap silicon guard with exit 42"
+
+    # End-to-end StrictMode execution tests of generated Apply-FinalOverclock.ps1 against exact top-level 'cores' SmuCtl info JSON!
+    $testApplyCopy = Join-Path $simUpgRoot 'reports\Apply-TestExec.ps1'
+    Set-Content -Path $testApplyCopy -Value ($genApplyRaw -replace '(?m)^#Requires -RunAsAdministrator\r?\n?', '') -Encoding utf8NoBOM
+    $mockLog = Join-Path $simUpgRoot 'mock_smu.log'
+    $mockJsonFile = Join-Path $simUpgRoot 'mock_info.json'
+    $mockSmuScript = Join-Path $simUpgRoot 'mock_smuctl.ps1'
+    Set-Content -Path $mockSmuScript -Value @"
+param([Parameter(ValueFromRemainingArguments=`$true)][string[]]`$Rest)
+if (`$Rest.Count -gt 0 -and `$Rest[0] -eq 'info') {
+    Get-Content -Path '$($mockJsonFile.Replace("'", "''"))' -Raw
+    exit 0
+}
+Add-Content -Path '$($mockLog.Replace("'", "''"))' -Value (`$Rest -join ' ') -Encoding utf8NoBOM
+Write-Output '{"ok":true}'
+exit 0
+"@ -Encoding utf8NoBOM
+
+    $stdHw = $stdState['hardware']
+    $stdCoresCount = [int]$stdHw['physicalCores']
+    $buildMockInfo = {
+        param([string]$cName, [string]$cId, [int]$nCores, [int]$cppcBump = 0)
+        $cArr = for ($ci = 0; $ci -lt $nCores; $ci++) {
+            $csObj = $stdState['cores']["$ci"]
+            [ordered]@{
+                logicalCore  = $ci
+                ccd          = [int](Get-Prop $csObj 'ccd' 0)
+                physicalSlot = [int](Get-Prop $csObj 'physicalSlot' $ci)
+                cppcPerfRank = ([int](Get-Prop $csObj 'cppcPerfRank' 180)) + $cppcBump
+            }
+        }
+        # Matches real SmuCtl.exe info schema: 'cores' at TOP LEVEL, NOT inside 'topology'!
+        return [ordered]@{
+            ok       = $true
+            cpu      = [ordered]@{ name = $cName; cpuid = $cId }
+            topology = [ordered]@{ physicalCores = $nCores; logicalThreads = ($nCores * 2) }
+            cores    = $cArr
+        }
+    }
+
+    # Case 1: Exact matching CPU -> exits 0 under StrictMode and invokes set-co with full core map
+    Remove-Item $mockLog -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $mockJsonFile -Data (& $buildMockInfo ([string]$stdHw['cpuName']) ([string]$stdHw['cpuid']) $stdCoresCount 0)
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $testApplyCopy -SmuCtlPathOverride $mockSmuScript 2>&1 | Out-Null
+    $c1Exit = $LASTEXITCODE
+    $c1Log = if (Test-Path $mockLog) { Get-Content $mockLog -Raw } else { '' }
+    Assert-True ($c1Exit -eq 0 -and $c1Log -match 'set-co --map 0:') "Apply-FinalOverclock.ps1 executes cleanly under StrictMode on matching CPU (top-level cores, exit=$c1Exit)"
+
+    # Case 2: BIOS Game Mode (half cores parked on same CPU/CPUID) -> exits 0 and remaps CO strictly to active slots!
+    $halfCores = [Math]::Max(2, [int]($stdCoresCount / 2))
+    Remove-Item $mockLog -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $mockJsonFile -Data (& $buildMockInfo ([string]$stdHw['cpuName']) ([string]$stdHw['cpuid']) $halfCores 0)
+    $c2Out = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testApplyCopy -SmuCtlPathOverride $mockSmuScript 2>&1 | Out-String)
+    $c2Exit = $LASTEXITCODE
+    $c2Log = if (Test-Path $mockLog) { Get-Content $mockLog -Raw } else { '' }
+    Assert-True ($c2Exit -eq 0 -and $c2Out -match 'BIOS Game Mode' -and $c2Log -match 'set-co --map 0:' -and $c2Log -notmatch "set-co --map .*${halfCores}:") "Apply-FinalOverclock.ps1 detects BIOS Game Mode ($halfCores/$stdCoresCount cores) and remaps CO strictly to active physical slots (exit=$c2Exit)"
+
+    # Case 3: Different CPU swapped in (e.g. 9950X3D) -> exits 42 CPU_SWAP_DETECTED and writes ZERO SMU commands!
+    Remove-Item $mockLog -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $mockJsonFile -Data (& $buildMockInfo 'AMD Ryzen 9 9950X3D 16-Core Processor' '0x00B40F40' 16 0)
+    $c3Out = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testApplyCopy -SmuCtlPathOverride $mockSmuScript 2>&1 | Out-String)
+    $c3Exit = $LASTEXITCODE
+    Assert-True ($c3Exit -eq 42 -and $c3Out -match 'CPU_SWAP_DETECTED' -and (-not (Test-Path $mockLog))) "Apply-FinalOverclock.ps1 blocks swapped CPU (9950X3D) with exit 42 and ZERO SMU writes (exit=$c3Exit)"
+
+    # Case 4: Same-model RMA die swap (different CPPC vector) -> exits 42, and succeeds with -IgnoreSiliconVector
+    Remove-Item $mockLog -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $mockJsonFile -Data (& $buildMockInfo ([string]$stdHw['cpuName']) ([string]$stdHw['cpuid']) $stdCoresCount 5)
+    $c4Out = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testApplyCopy -SmuCtlPathOverride $mockSmuScript 2>&1 | Out-String)
+    $c4Exit = $LASTEXITCODE
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $testApplyCopy -SmuCtlPathOverride $mockSmuScript -IgnoreSiliconVector 2>&1 | Out-Null
+    $c4OvExit = $LASTEXITCODE
+    Assert-True ($c4Exit -eq 42 -and $c4Out -match 'CPU_SWAP_DETECTED' -and $c4OvExit -eq 0) "Apply-FinalOverclock.ps1 catches same-model RMA CPPC swap (exit=$c4Exit) and respects -IgnoreSiliconVector (exit=$c4OvExit)"
 }
 finally {
     Remove-Item $simUpgRoot -Recurse -Force -ErrorAction SilentlyContinue
