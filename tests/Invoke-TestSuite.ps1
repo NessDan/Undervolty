@@ -63,12 +63,21 @@ $foundNames = @($psFiles | ForEach-Object { $_.Name })
 foreach ($req in $requiredScripts) {
     Assert-True ($foundNames -contains $req) "Required script exists: $req"
 }
+$badCStyleCmds = [System.Collections.Generic.List[string]]::new()
 foreach ($f in $psFiles) {
     $tokens = $null
     $errs = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errs)
     Assert-True ($errs.Count -eq 0) "Valid PowerShell syntax: $($f.Name)"
+    $cStyleNodes = @($ast.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.CommandAst] -and ($n.GetCommandName() -in @('/*', '//'))
+    }, $true))
+    foreach ($cn in $cStyleNodes) {
+        $badCStyleCmds.Add("$($f.Name):$($cn.Extent.StartLineNumber)")
+    }
 }
+Assert-True ($badCStyleCmds.Count -eq 0) "Zero invalid C-style /* or // comment commands in PowerShell AST (hits=$($badCStyleCmds -join ','))"
 
 # ==============================================================================
 # 2. Portability Audit (Zero Personal Paths Anywhere in Public Repo Files)
@@ -652,8 +661,8 @@ try {
         $bakFiles = @(Get-ChildItem -Path (Join-Path $simGuardDir 'state') -Filter 'state.json.bak.*' -File)
         Assert-True ($swExit -eq 0 -and $swState.profileName -eq 'Express' -and $swState.status -eq 'COMPLETED' -and [int]$swState.hardware.coMin -eq -40 -and $bakFiles.Count -ge 1) "Profile switch (FullWeek -> Express) auto-archives stale state and enforces coMin=-40 (exit=$swExit, profile=$($swState.profileName), coMin=$($swState.hardware.coMin), baks=$($bakFiles.Count))"
 
-        # DryRun logon opener on fresh COMPLETED state must return OPEN_FINISHED_ONCE
-        $logonOut2 = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $logonScript -RuntimeRootOverride $simGuardDir -DryRun | Out-String).Trim()
+        # DryRun logon opener on fresh COMPLETED state must return OPEN_FINISHED_ONCE (when tray is not active)
+        $logonOut2 = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $logonScript -RuntimeRootOverride $simGuardDir -IgnoreHostTrayCheck -DryRun | Out-String).Trim()
         Assert-True ($logonOut2 -eq 'OPEN_FINISHED_ONCE') "Open-DashboardOnLogon -DryRun triggers OPEN_FINISHED_ONCE on newly completed run (actual=$logonOut2)"
     }
     finally {
@@ -734,15 +743,15 @@ try {
     Set-Content -Path $genWrapper -Value $wrapperText -Encoding utf8NoBOM
 
     # Run A: Clean boot -> pure-PS apply succeeds under StrictMode and clears guard file
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper | Out-Null
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper -SkipSystemTaskCheck -SkipEventLogForensics | Out-Null
     $wrapCleanExit = $LASTEXITCODE
     $cleanLog = if (Test-Path $genLog) { Get-Content -Path $genLog -Raw } else { '' }
     Assert-True ($wrapCleanExit -eq 0 -and (Test-Path $dummyMarker) -and (-not (Test-Path $genGuard)) -and $cleanLog -match 'anti-bootloop guard cleared cleanly') "Invoke-BootProfileSafe.ps1 clean StrictMode run applied pure-PS script & cleared guard (exit=$wrapCleanExit)"
 
-    # Run B: Simulated crash (stale ARMED sentinel) -> must skip apply & mark guard TRIPPED!
+    # Run B: Simulated crash (stale ARMED sentinel) -> must skip apply, mark guard TRIPPED & write post_crash_alert.json!
     Remove-Item -Path $dummyMarker -Force -ErrorAction SilentlyContinue
     Save-JsonAtomic -Path $genGuard -Data @{ status = 'ARMED'; appliedUtc = [DateTime]::UtcNow.AddMinutes(-1).ToString('O') }
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper | Out-Null
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper -SkipSystemTaskCheck -SkipEventLogForensics | Out-Null
     $wrapTripExit = $LASTEXITCODE
     $trippedGuard = Get-Content -Path $genGuard -Raw | ConvertFrom-Json
     $tripLog = Get-Content -Path $genLog -Raw
@@ -752,7 +761,7 @@ try {
     Remove-Item -Path $genGuard -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $dummyMarker -Force -ErrorAction SilentlyContinue
     Set-Content -Path $dummyApply -Value "Write-Error '[CPU_SWAP_DETECTED] Expected Ryzen 5 8400F, found Ryzen 9 9950X3D'; exit 42" -Encoding utf8NoBOM
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper 2>&1 | Out-Null
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper -SkipSystemTaskCheck -SkipEventLogForensics 2>&1 | Out-Null
     $wrapSwapExit = $LASTEXITCODE
     $swapGuard = Get-Content -Path $genGuard -Raw | ConvertFrom-Json
     $swapMetaPath = Join-Path $simBootGuardDir 'boot_auto_apply.json'
@@ -1153,6 +1162,421 @@ finally {
 $batBytes = [System.IO.File]::ReadAllBytes((Join-Path $repoRoot 'Run-Undervolty.bat'))
 $nonAsciiCount = @($batBytes | Where-Object { $_ -gt 127 }).Count
 Assert-True ($nonAsciiCount -eq 0) "Run-Undervolty.bat is 100% pure 7-bit ASCII (non-ASCII bytes=$nonAsciiCount)"
+
+# ==============================================================================
+# 10e. CPU-Swap State Mismatch Protection, Zen 5 9950X3D FMax Guard & COMPLETED-Only Apply
+# ==============================================================================
+Write-Host "`n=== 10e. CPU-Swap Mismatch, Zen 5 9950X3D FMax Guard & COMPLETED-Only Apply ===" -ForegroundColor Cyan
+
+# 1. Get-LiveProcessorIdentity WMI ProcessorId -> CPUID derivation & SmuCtl override
+$mockWmi8400 = [PSCustomObject]@{
+    Name                      = 'AMD Ryzen 5 8400F 6-Core Processor             '
+    ProcessorId               = '178BFBFF00A70F52'
+    NumberOfCores             = 6
+    NumberOfLogicalProcessors = 12
+}
+$id8400 = Get-LiveProcessorIdentity -NoCache -MockWmiProcessor $mockWmi8400
+Assert-True ($id8400.CpuName -eq 'AMD Ryzen 5 8400F 6-Core Processor' -and $id8400.Cpuid -eq '0x00A70F52' -and $id8400.PhysicalCores -eq 6 -and (-not $id8400.IsX3d)) "Get-LiveProcessorIdentity trims WMI Name & derives exact CPUID 0x00A70F52 from ProcessorId"
+
+$mockSmu9950 = [PSCustomObject]@{
+    ok       = $true
+    cpu      = [PSCustomObject]@{ name = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40' }
+    topology = [PSCustomObject]@{ physicalCores = 16; logicalThreads = 32 }
+}
+$id9950 = Get-LiveProcessorIdentity -NoCache -MockWmiProcessor $mockWmi8400 -MockSmuInfo $mockSmu9950
+Assert-True ($id9950.CpuName -eq 'AMD Ryzen 9 9950X3D 16-Core Processor' -and $id9950.Cpuid -eq '0x00B40F40' -and $id9950.PhysicalCores -eq 16 -and $id9950.IsX3d) "Get-LiveProcessorIdentity SmuCtl override resolves 9950X3D 16C/32T X3D"
+
+# 2. Test-StateMatchesHardware matrix (exact match, BIOS Game Mode subset, CPU swap, core count increase)
+$saved8400State = @{
+    status = 'COMPLETED'; profileName = 'Express'; simulated = $false
+    hardware = @{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6 }
+    baseline = @{ allCoreBench = @{ totalScoreOpsPerSec = 30000 } }
+    pboEnvelope = @{ selectedName = 'BIOS_Current' }
+    cores = @{ '0' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 }; '1' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 }; '2' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 }; '3' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 }; '4' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 }; '5' = @{ roughLimit = -30; perfKnee = -30; finalRecommendedCo = -28 } }
+}
+$saved9950State = @{
+    status = 'COMPLETED'; profileName = 'Standard'; simulated = $false
+    hardware = @{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16 }
+}
+$id9950GameMode = [PSCustomObject]@{ CpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; Cpuid = '0x00B40F40'; PhysicalCores = 8; LogicalThreads = 16 }
+
+$mExact = Test-StateMatchesHardware -State $saved8400State -LiveIdentity $id8400
+$mSwap  = Test-StateMatchesHardware -State $saved8400State -LiveIdentity $id9950
+$mGm    = Test-StateMatchesHardware -State $saved9950State -LiveIdentity $id9950GameMode
+$mInc   = Test-StateMatchesHardware -State @{ simulated = $false; hardware = @{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 8 } } -LiveIdentity $id9950
+Assert-True ($mExact.Matches -and (-not $mExact.IsCpuMismatch) -and (-not $mExact.IsGameModeSubset)) "Test-StateMatchesHardware accepts exact matching CPU"
+Assert-True ((-not $mSwap.Matches) -and $mSwap.IsCpuMismatch) "Test-StateMatchesHardware flags 8400F -> 9950X3D CPU swap mismatch"
+Assert-True ($mGm.Matches -and (-not $mGm.IsCpuMismatch) -and $mGm.IsGameModeSubset) "Test-StateMatchesHardware allows BIOS Game Mode (8C < 16C) when CpuName & Cpuid match"
+Assert-True ((-not $mInc.Matches) -and $mInc.IsCpuMismatch) "Test-StateMatchesHardware flags core count increase (8C -> 16C) as mismatch"
+
+$upgMismatch = Test-CanUpgradeStateToProfile -State $saved8400State -TargetProfile 'Standard' -LiveIdentity $id9950
+$upgMatch    = Test-CanUpgradeStateToProfile -State $saved8400State -TargetProfile 'Standard' -LiveIdentity $id8400
+Assert-True ((-not $upgMismatch.CanUpgrade) -and $upgMismatch.Reason -match 'Hardware mismatch') "Test-CanUpgradeStateToProfile blocks deepening old 8400F state onto 9950X3D"
+Assert-True ($upgMatch.CanUpgrade) "Test-CanUpgradeStateToProfile allows deepening matching 8400F state"
+
+# 3. End-to-End CPU Swap Transition + Zen 5 Dual-CCD 9950X3D FMax Guard + Telemetry Rotation
+$simSwapDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-cpuswap-9950-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $simSwapDir 'state'), (Join-Path $simSwapDir 'logs'), (Join-Path $simSwapDir 'reports') | Out-Null
+    $old8400Full = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $false
+        startedUtc = '2026-12-09T01:00:00Z'; updatedUtc = '2026-12-09T09:00:00Z'; completedUtc = '2026-12-09T09:00:00Z'
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6; coMax = 5 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ ccd = 0; physicalSlot = 0; cppcPerfRank = 200; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ ccd = 0; physicalSlot = 1; cppcPerfRank = 196; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '2' = [ordered]@{ ccd = 0; physicalSlot = 2; cppcPerfRank = 192; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '3' = [ordered]@{ ccd = 0; physicalSlot = 3; cppcPerfRank = 188; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '4' = [ordered]@{ ccd = 0; physicalSlot = 5; cppcPerfRank = 184; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '5' = [ordered]@{ ccd = 0; physicalSlot = 7; cppcPerfRank = 180; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+        }
+        soak = [ordered]@{ cleanSecondsElapsed = 10800 }
+        siliconLottery = [ordered]@{ tier = 'Diamond Silicon'; topPercent = 7; percentile = 93 }
+    }
+    Save-JsonAtomic -Path (Join-Path $simSwapDir 'state\state.json') -Data $old8400Full
+    Save-JsonAtomic -Path (Join-Path $simSwapDir 'state\boot_auto_apply.json') -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6; coMap = '0:-36,1:-36,2:-36,3:-36,4:-36,5:-36'
+    })
+    Set-Content -Path (Join-Path $simSwapDir 'logs\telemetry.csv') -Value "TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV`n2026-12-09T02:00:00Z,Phase2_BinarySearch,OldRun,0,`"0:-36`",65.00,4800.0,4790.0,0.9980,1.1500" -Encoding utf8NoBOM
+
+    # Launch simulated Zen 5 Dual-CCD 9950X3D run over the 8400F state (without -Fresh — auto-detects swap!)
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Simulate `
+        -SimIsX3d -SimDualCcd -SimArchGeneration Zen5 -RuntimeRootOverride $simSwapDir | Out-Null
+    $swapRunExit = $LASTEXITCODE
+    $swapFiles = @(Get-ChildItem -Path (Join-Path $simSwapDir 'state') -Filter 'state.json.cpu-swap.*' -File -ErrorAction SilentlyContinue)
+    $rotCsvs   = @(Get-ChildItem -Path (Join-Path $simSwapDir 'logs') -Filter 'telemetry.csv.*.bak' -File -ErrorAction SilentlyContinue)
+    $histAfterSwap = Read-JsonShared -Path (Join-Path $simSwapDir 'state\run_history.json')
+    $bootAfterSwap = Read-JsonShared -Path (Join-Path $simSwapDir 'state\boot_auto_apply.json')
+    $new9950State  = Read-JsonShared -Path (Join-Path $simSwapDir 'state\state.json') -AsHashtable
+    $new9950Apply  = Get-Content -Path (Join-Path $simSwapDir 'reports\Apply-FinalOverclock.ps1') -Raw
+
+    Assert-True ($swapRunExit -eq 0 -and $swapFiles.Count -ge 1) "CPU swap auto-archived old 8400F state to state.json.cpu-swap.* and completed 9950X3D run (exit=$swapRunExit)"
+    Assert-True ($rotCsvs.Count -ge 1) "CPU swap rotated prior logs\telemetry.csv to telemetry.csv.*.bak"
+    Assert-True ($null -ne $histAfterSwap -and @($histAfterSwap).Count -ge 1 -and (@($histAfterSwap | Where-Object { $_.cpuName -match '8400F' }).Count -ge 1)) "CPU swap synced completed 8400F tune into state\run_history.json before archiving"
+    Assert-True ($null -ne $bootAfterSwap -and $bootAfterSwap.status -eq 'DISABLED_CPU_CHANGED' -and (-not $bootAfterSwap.installed)) "CPU swap marked stale boot_auto_apply.json as DISABLED_CPU_CHANGED"
+    Assert-True ($new9950State.hardware.archGeneration -eq 'Zen5' -and $new9950State.hardware.isX3d -eq $true -and [double]$new9950State.hardware.effectiveMaxTempC -eq 90.0) "Zen 5 Dual-CCD 9950X3D completed with archGeneration=Zen5, isX3d=true, effectiveMaxTempC=90C"
+    Assert-True ((-not [string]::IsNullOrWhiteSpace([string](Get-Prop $new9950State 'attemptStartedUtc' ''))) -and ([int](Get-Prop $new9950State 'userSafetyAddCo' -1) -eq 0) -and ($null -ne (Get-Prop $new9950State.cores.'0' 'discoveredFinalCo' $null))) "New state records attemptStartedUtc, userSafetyAddCo=0, and per-core discoveredFinalCo"
+    Assert-True (($new9950Apply -notmatch '--fmax') -and ($new9950Apply -match '--tctl 90')) "Zen 5 9950X3D Apply-FinalOverclock.ps1 NEVER emits --fmax and enforces --tctl 90"
+
+    # 4. Non-X3D FMax guard (omit when BIOS_Current or fmaxSteppedDown=false; emit when fmaxSteppedDown=true) + COMPLETED-Only overwrite!
+    $fCfg = Get-UndervoltConfig -ProfileName Standard
+    $fCfg.Paths.StateDir   = Join-Path $simSwapDir 'fmax_test\state'
+    $fCfg.Paths.ReportsDir = Join-Path $simSwapDir 'fmax_test\reports'
+    $fCfg.Paths.LogsDir    = Join-Path $simSwapDir 'fmax_test\logs'
+    $fCfg.Paths.WorkDir    = Join-Path $simSwapDir 'fmax_test\work'
+    Initialize-WorkingDirectories -Config $fCfg
+
+    $nonX3dState = @{
+        status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; userSafetyAddCo = 0; simulated = $false
+        startedUtc = [DateTime]::UtcNow.ToString('O'); completedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = @{ cpuName = 'AMD Ryzen 5 9600X'; cpuid = '0x00B40F40'; physicalCores = 1; ccds = 1; isX3d = $false; archGeneration = 'Zen5'; effectiveMaxTempC = 92.0; mbVendor = 'ASUS'; mbName = 'ROG STRIX B850-E' }
+        pboEnvelope = @{ selectedName = 'Tuned_105W'; ppt = 105; tdc = 85; edc = 155; fmaxMhz = 5450; fmaxSteppedDown = $false; scalar = 1 }
+        cores = @{ '0' = @{ logicalCore = 0; ccd = 0; physicalSlot = 0; cppcPerfRank = 200; discoveredFinalCo = -30; finalRecommendedCo = -30; hardCrashes = 0; softErrors = 0 } }
+    }
+    $artNoDrop = Export-FinalArtifacts -Config $fCfg -State $nonX3dState
+    $applyNoDrop = Get-Content -Path $artNoDrop.ApplyScript -Raw
+    Assert-True (($applyNoDrop -notmatch '--fmax') -and ($applyNoDrop -match '--ppt 105')) "Non-X3D with fmaxSteppedDown=false omits --fmax while preserving --ppt 105"
+
+    # Mid-run RUNNING status must NOT overwrite existing verified Apply-FinalOverclock.ps1!
+    Set-Content -Path $artNoDrop.ApplyScript -Value '# VERIFIED_SENTINEL_DO_NOT_OVERWRITE' -Encoding utf8NoBOM
+    $nonX3dState['status'] = 'RUNNING'
+    $artMidRun = Export-FinalArtifacts -Config $fCfg -State $nonX3dState
+    $applyAfterMidRun = Get-Content -Path $artNoDrop.ApplyScript -Raw
+    Assert-True ($null -eq $artMidRun.ApplyScript -and $applyAfterMidRun -match 'VERIFIED_SENTINEL_DO_NOT_OVERWRITE' -and (Test-Path $artMidRun.HtmlDashboard)) "Export-FinalArtifacts skips overwriting Apply-FinalOverclock.ps1 while status=RUNNING (still writes HTML & MD)"
+
+    # Non-X3D with fmaxSteppedDown=true on COMPLETED emits --fmax AND refreshes same-CPU boot_auto_apply.json!
+    Save-JsonAtomic -Path (Join-Path $fCfg.Paths.StateDir 'boot_auto_apply.json') -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 5 9600X'; cpuid = '0x00B40F40'; physicalCores = 1; profileName = 'Express'; coMap = '0:-20'; userSafetyAddCo = 0
+    })
+    $nonX3dState['status'] = 'COMPLETED'
+    $nonX3dState.pboEnvelope['fmaxSteppedDown'] = $true
+    $nonX3dState.pboEnvelope['fmaxMhz'] = 5350
+    $artDropped = Export-FinalArtifacts -Config $fCfg -State $nonX3dState
+    $applyDropped = Get-Content -Path $artDropped.ApplyScript -Raw
+    $refreshedMeta = Read-JsonShared -Path (Join-Path $fCfg.Paths.StateDir 'boot_auto_apply.json')
+    Assert-True (($applyDropped -match '--fmax 5350') -and $refreshedMeta.coMap -eq '0:-30' -and $refreshedMeta.profileName -eq 'Standard') "Non-X3D fmaxSteppedDown=true emits --fmax 5350 on COMPLETED and refreshes same-CPU boot_auto_apply.json"
+}
+finally {
+    Remove-Item $simSwapDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10f. Safety Margin Dial, Unified Boot Status, StartupApproved & Post-Crash Forensics
+# ==============================================================================
+Write-Host "`n=== 10f. Safety Margin Dial, Unified Boot Status, StartupApproved & Post-Crash Forensics ===" -ForegroundColor Cyan
+
+# 1. Resolve-EffectiveCoreCo exact shared contract math & 0-clamping
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo -36 -UserSafetyAddCo 2 -UserAdjustCo 0) -eq -34) "Resolve-EffectiveCoreCo(-36, +2, 0) == -34"
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo -2 -UserSafetyAddCo 5 -UserAdjustCo 0) -eq 0) "Resolve-EffectiveCoreCo(-2, +5, 0) clamps at 0 (never positive)"
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo -36 -UserSafetyAddCo 0 -UserAdjustCo -2) -eq -38) "Resolve-EffectiveCoreCo(-36, 0, -2) == -38"
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo 2 -UserSafetyAddCo 2 -UserAdjustCo 0) -eq 4) "Resolve-EffectiveCoreCo(+2, +2, 0) == +4"
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo -48 -UserSafetyAddCo 0 -UserAdjustCo -5) -eq -50) "Resolve-EffectiveCoreCo(-48, 0, -5) clamps at -50"
+
+# 2. StartupApproved\Run byte decoding contract
+Assert-True (Test-StartupApprovedEnabled -BytesOverride $null -UseBytesOverride) "StartupApproved missing bytes => Enabled"
+Assert-True (Test-StartupApprovedEnabled -BytesOverride ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -UseBytesOverride) "StartupApproved even byte (0x02) => Enabled"
+Assert-True (-not (Test-StartupApprovedEnabled -BytesOverride ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -UseBytesOverride)) "StartupApproved odd byte (0x03) => Disabled"
+
+# 3. Set-SafetyMarginDial + Install-BootOverclock CLI (-SetSafetyMargin, -DismissCrashAlert, -Status -Json)
+$simDialDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-dial-$PID"
+try {
+    $dCfg = Get-UndervoltConfig -ProfileName Standard
+    $dCfg.Paths.StateDir   = Join-Path $simDialDir 'state'
+    $dCfg.Paths.StateFile  = Join-Path $simDialDir 'state\state.json'
+    $dCfg.Paths.ReportsDir = Join-Path $simDialDir 'reports'
+    $dCfg.Paths.LogsDir    = Join-Path $simDialDir 'logs'
+    $dCfg.Paths.WorkDir    = Join-Path $simDialDir 'work'
+    Initialize-WorkingDirectories -Config $dCfg
+
+    # Legacy state.json WITHOUT discoveredFinalCo -> must backfill & preserve non-destructively!
+    Save-JsonAtomic -Path $dCfg.Paths.StateFile -Data ([ordered]@{
+        status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true
+        startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 9 9950X3D'; cpuid = '0x00B40F40'; physicalCores = 3; ccds = 1; isX3d = $true; archGeneration = 'Zen5'; coMax = 5; effectiveMaxTempC = 90.0 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; ccd = 0; physicalSlot = 0; cppcPerfRank = 200; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ logicalCore = 1; ccd = 0; physicalSlot = 1; cppcPerfRank = 190; finalRecommendedCo = -2; hardCrashes = 0; softErrors = 0 }
+            '2' = [ordered]@{ logicalCore = 2; ccd = 0; physicalSlot = 2; cppcPerfRank = 180; finalRecommendedCo = -28; hardCrashes = 0; softErrors = 0 }
+        }
+    })
+    Save-JsonAtomic -Path (Join-Path $dCfg.Paths.StateDir 'post_crash_alert.json') -Data ([ordered]@{
+        active = $true; acknowledged = $false; detectedUtc = [DateTime]::UtcNow.ToString('O'); bootTimeUtc = [DateTime]::UtcNow.ToString('O')
+        cpuName = 'AMD Ryzen 9 9950X3D'; previousCoMap = '0:-36,1:-2,2:-28'; previousSafetyAddCo = 0; recommendedSafetyAddCo = 2
+        attributedCore = 2; hasWhea = $true; bugCheckCount = 0; unexpectedShutdownCount = 1; reason = 'WHEA Core 2'
+    })
+    Save-JsonAtomic -Path (Join-Path $dCfg.Paths.StateDir 'boot_apply_guard.json') -Data ([ordered]@{ status = 'POST_CRASH_HOLD'; reason = 'WHEA Core 2' })
+    Save-JsonAtomic -Path (Join-Path $dCfg.Paths.StateDir 'boot_auto_apply.json') -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 9 9950X3D'; cpuid = '0x00B40F40'; physicalCores = 3; coMap = '0:-36,1:-2,2:-28'; userSafetyAddCo = 0
+    })
+
+    # Verify Get-BootAutoApplyStatus truthiness across all edge states!
+    $bsHold = Get-BootAutoApplyStatus -Config $dCfg -UseMockTask -MockTask ([PSCustomObject]@{ State = 'Ready' }) -MockIsAdmin $true -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -LiveIdentity $id9950
+    Assert-True ((-not $bsHold.isActive) -and $bsHold.effectiveState -eq 'POST_CRASH_HOLD' -and $bsHold.postCrashAlertActive) "Get-BootAutoApplyStatus reports POST_CRASH_HOLD (isActive=false) when crash alert is active"
+
+    # CLI -SetSafetyMargin 2 -CoreAdjustMap "2:3" -NoLiveApply -Json
+    $bootCli = Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'
+    $dialOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bootCli -SetSafetyMargin 2 -CoreAdjustMap '2:3' -NoLiveApply -Json -RuntimeRootOverride $simDialDir | Out-String).Trim()
+    $dialJson = $dialOut | ConvertFrom-Json
+    $stDialed = Read-JsonShared -Path $dCfg.Paths.StateFile -AsHashtable
+    $alertAfterDial = Read-JsonShared -Path (Join-Path $dCfg.Paths.StateDir 'post_crash_alert.json')
+    $metaAfterDial = Read-JsonShared -Path (Join-Path $dCfg.Paths.StateDir 'boot_auto_apply.json')
+    Assert-True ($LASTEXITCODE -eq 0 -and $dialJson.ok -and $dialJson.coMap -eq '0:-34,1:0,2:-23') "Install-BootOverclock -SetSafetyMargin 2 -CoreAdjustMap '2:3' computed 0:-34,1:0,2:-23 (actual=$($dialJson.coMap))"
+    Assert-True ([int]$stDialed.cores.'0'.discoveredFinalCo -eq -36 -and [int]$stDialed.cores.'1'.discoveredFinalCo -eq -2 -and [int]$stDialed.cores.'2'.discoveredFinalCo -eq -28) "Safety Dial preserved original discoveredFinalCo (-36, -2, -28) non-destructively"
+    Assert-True ((-not $alertAfterDial.active) -and $alertAfterDial.acknowledged -and (-not (Test-Path (Join-Path $dCfg.Paths.StateDir 'boot_apply_guard.json'))) -and $metaAfterDial.coMap -eq '0:-34,1:0,2:-23' -and [int]$metaAfterDial.userSafetyAddCo -eq 2) "Safety Dial acknowledged post_crash_alert.json, cleared POST_CRASH_HOLD guard & updated boot_auto_apply.json"
+
+    # Dialing back to 0 + ResetPerCoreAdjustments restores exact discovered limits!
+    $dialZeroOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bootCli -SetSafetyMargin 0 -ResetPerCoreAdjustments -NoLiveApply -Json -RuntimeRootOverride $simDialDir | Out-String).Trim()
+    $dialZeroJson = $dialZeroOut | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $dialZeroJson.coMap -eq '0:-36,1:-2,2:-28') "Dialing back to +0 with -ResetPerCoreAdjustments restores exact discovered CO (0:-36,1:-2,2:-28)"
+
+    # Elevated task State=Disabled must NEVER show green ACTIVE!
+    $id9950Fixture = [PSCustomObject]@{ CpuName = 'AMD Ryzen 9 9950X3D'; Cpuid = '0x00B40F40'; PhysicalCores = 3; LogicalThreads = 6 }
+    $bsDis = Get-BootAutoApplyStatus -Config $dCfg -UseMockTask -MockTask ([PSCustomObject]@{ State = 'Disabled' }) -MockIsAdmin $true -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -LiveIdentity $id9950Fixture
+    Assert-True ((-not $bsDis.isActive) -and $bsDis.effectiveState -eq 'DISABLED') "Get-BootAutoApplyStatus reports DISABLED (not green ACTIVE) when elevated task State==Disabled"
+
+    # Non-elevated hidden SYSTEM task with boot_auto_apply.json installed=true => ACTIVE; odd StartupApproved => PAUSED_TASK_MANAGER; mismatched CPU => CPU_CHANGED
+    $bsNonAdmin = Get-BootAutoApplyStatus -Config $dCfg -UseMockTask -MockTask $null -MockIsAdmin $false -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -LiveIdentity $id9950Fixture
+    $bsTmPaused = Get-BootAutoApplyStatus -Config $dCfg -UseMockTask -MockTask $null -MockIsAdmin $false -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -LiveIdentity $id9950Fixture
+    $bsCpuChanged = Get-BootAutoApplyStatus -Config $dCfg -UseMockTask -MockTask $null -MockIsAdmin $false -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -LiveIdentity $id8400
+    Assert-True ($bsNonAdmin.isActive -and $bsNonAdmin.effectiveState -eq 'ACTIVE') "Get-BootAutoApplyStatus reports ACTIVE non-elevated via boot_auto_apply.json when SYSTEM task is hidden"
+    Assert-True ((-not $bsTmPaused.isActive) -and $bsTmPaused.effectiveState -eq 'PAUSED_TASK_MANAGER') "Get-BootAutoApplyStatus reports PAUSED_TASK_MANAGER on odd StartupApproved byte"
+    Assert-True ((-not $bsCpuChanged.isActive) -and $bsCpuChanged.effectiveState -eq 'CPU_CHANGED' -and $bsCpuChanged.boundCpuMismatch) "Get-BootAutoApplyStatus reports CPU_CHANGED when bound CPU differs from live CPU"
+
+    # CLI -DismissCrashAlert & -Status -Json
+    Save-JsonAtomic -Path (Join-Path $dCfg.Paths.StateDir 'post_crash_alert.json') -Data ([ordered]@{ active = $true; acknowledged = $false; reason = 'test' })
+    Save-JsonAtomic -Path (Join-Path $dCfg.Paths.StateDir 'boot_apply_guard.json') -Data ([ordered]@{ status = 'POST_CRASH_HOLD'; reason = 'test' })
+    $disOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bootCli -DismissCrashAlert -Json -RuntimeRootOverride $simDialDir | Out-String).Trim() | ConvertFrom-Json
+    $stJsonOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bootCli -Status -Json -RuntimeRootOverride $simDialDir | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($disOut.ok -and $disOut.alertAcknowledged -and $disOut.guardCleared -and (-not $stJsonOut.postCrashAlertActive)) "Install-BootOverclock -DismissCrashAlert clears alert & POST_CRASH_HOLD; -Status -Json returns valid JSON"
+}
+finally {
+    Remove-Item $simDialDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 4. Invoke-BootProfileSafe.ps1 Active-Run Isolation, StartupApproved Odd-Byte Pause & Post-Crash Forensics (with post-boot-timestamp Kernel-Power 41 + Dual-CCD WHEA 18 + Deduplication!)
+$simForensicsDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-forensics-$PID"
+$tmpRegRelPath = "Software\UndervoltyTestTmp_$PID"
+$tmpRegFullPath = "HKCU:\$tmpRegRelPath"
+try {
+    New-Item -ItemType Directory -Force -Path $simForensicsDir | Out-Null
+    $bootAst2 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'), [ref]$null, [ref]$null)
+    $fnAst2 = $bootAst2.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-SafeBootWrapper' }, $true)
+    $fMarker  = Join-Path $simForensicsDir 'applied.marker'
+    $fApply   = Join-Path $simForensicsDir 'Dummy-Apply.ps1'
+    $fWrapper = Join-Path $simForensicsDir 'Invoke-BootProfileSafe.ps1'
+    $fGuard   = Join-Path $simForensicsDir 'boot_apply_guard.json'
+    $fMeta    = Join-Path $simForensicsDir 'boot_auto_apply.json'
+    $fAlert   = Join-Path $simForensicsDir 'post_crash_alert.json'
+    $fLog     = Join-Path $simForensicsDir 'boot_apply.log'
+    $fState   = Join-Path $simForensicsDir 'state.json'
+    $fMockF   = Join-Path $simForensicsDir 'mock_forensics.json'
+
+    Set-Content -Path $fApply -Value "Set-Content -Path '$($fMarker.Replace("'", "''"))' -Value 'APPLIED' -Encoding utf8NoBOM" -Encoding utf8NoBOM
+    $genSb2 = [scriptblock]::Create($fnAst2.Extent.Text + "`nWrite-SafeBootWrapper -TargetWrapperPath `$args[0] -TargetApplyScript `$args[1] -TargetGuardPath `$args[2] -TargetLogPath `$args[3] -WindowMinutes 1 -TargetMetaPath `$args[4]")
+    & $genSb2 $fWrapper $fApply $fGuard $fLog $fMeta
+    Set-Content -Path $fWrapper -Value ((Get-Content -Path $fWrapper -Raw) -replace '\$guardSec\s*=\s*60', '$guardSec = 0') -Encoding utf8NoBOM
+
+    # Run D: Active-Run Isolation (state.json status=RUNNING < 24h -> must exit 0 WITHOUT applying!)
+    Save-JsonAtomic -Path $fState -Data ([ordered]@{ status = 'RUNNING'; updatedUtc = [DateTime]::UtcNow.ToString('O'); hardware = [ordered]@{ threadsPerCore = 2; physicalCores = 12; apicToCoreMap = [ordered]@{ '18' = 7 } } })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $fWrapper -SkipSystemTaskCheck -SkipEventLogForensics | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0 -and (-not (Test-Path $fMarker))) "Invoke-BootProfileSafe.ps1 skips apply cleanly when state.json is RUNNING (<24h)"
+
+    # Mark state COMPLETED for subsequent checks
+    Save-JsonAtomic -Path $fState -Data ([ordered]@{ status = 'COMPLETED'; updatedUtc = [DateTime]::UtcNow.ToString('O'); hardware = [ordered]@{ threadsPerCore = 2; physicalCores = 12; apicToCoreMap = [ordered]@{ '18' = 7 } } })
+
+    # Run E: Task Manager StartupApproved\Run odd-byte pause
+    New-Item -Path $tmpRegFullPath -Force | Out-Null
+    Set-ItemProperty -Path $tmpRegFullPath -Name 'Undervolty' -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $fWrapper -SkipSystemTaskCheck -SkipEventLogForensics -StartupApprovedRegPathOverride $tmpRegFullPath | Out-Null
+    $tmLog = if (Test-Path $fLog) { Get-Content -Path $fLog -Raw } else { '' }
+    Assert-True ($LASTEXITCODE -eq 0 -and (-not (Test-Path $fMarker)) -and $tmLog -match 'Paused via Windows Task Manager Startup Apps toggle') "Invoke-BootProfileSafe.ps1 pauses at CO=0 when StartupApproved\Run has odd disabled byte"
+
+    # Run F1: Non-Kernel-Power Event ID 41 must NOT trigger false-positive POST_CRASH_HOLD!
+    $tApplied = [DateTime]::UtcNow.AddHours(-2)
+    $tBoot    = [DateTime]::UtcNow.AddMinutes(-2)
+    $tPostBootLog = $tBoot.AddSeconds(12) # Logged DURING startup of new boot (AFTER bootTimeUtc!)
+    Save-JsonAtomic -Path $fMeta -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 9 9950X3D'; coMap = '0:-30,7:-26'
+        userSafetyAddCo = 0; lastAppliedUtc = $tApplied.ToString('O'); lastHandledCrashBootUtc = ''
+    })
+    Save-JsonAtomic -Path $fMockF -Data ([ordered]@{
+        wheaEvents   = @()
+        systemEvents = @([ordered]@{ eventId = 41; provider = 'SomeNonCrashDriver'; timeUtc = $tPostBootLog.ToString('O') })
+    })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $fWrapper -SkipSystemTaskCheck -MockForensicsJsonPath $fMockF -BootTimeUtcOverride ($tBoot.ToString('O')) | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $fMarker) -and (-not (Test-Path $fAlert))) "Invoke-BootProfileSafe.ps1 ignores non-Kernel-Power Event ID 41 (no false-positive POST_CRASH_HOLD)"
+
+    # Run F2: Real post-boot-timestamp Kernel-Power 41 + Dual-CCD WHEA 18 (APIC=18 -> Core 7!) => POST_CRASH_HOLD + post_crash_alert.json!
+    Remove-Item -Path $fMarker -Force -ErrorAction SilentlyContinue
+    Save-JsonAtomic -Path $fMeta -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 9 9950X3D'; coMap = '0:-30,7:-26'
+        userSafetyAddCo = 0; lastAppliedUtc = $tApplied.ToString('O'); lastHandledCrashBootUtc = ''
+    })
+    Save-JsonAtomic -Path $fMockF -Data ([ordered]@{
+        wheaEvents   = @([ordered]@{ apicId = 18; timeUtc = $tPostBootLog.ToString('O') })
+        systemEvents = @([ordered]@{ eventId = 41; provider = 'Microsoft-Windows-Kernel-Power'; timeUtc = $tPostBootLog.ToString('O') })
+    })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $fWrapper -SkipSystemTaskCheck -MockForensicsJsonPath $fMockF -BootTimeUtcOverride ($tBoot.ToString('O')) | Out-Null
+    $pcAlertObj = Read-JsonShared -Path $fAlert
+    $pcGuardObj = Read-JsonShared -Path $fGuard
+    $pcMetaObj  = Read-JsonShared -Path $fMeta
+    Assert-True ($LASTEXITCODE -eq 0 -and (-not (Test-Path $fMarker)) -and $null -ne $pcAlertObj -and $pcAlertObj.active -and (-not $pcAlertObj.acknowledged) -and [int]$pcAlertObj.attributedCore -eq 7 -and $pcAlertObj.hasWhea -and [int]$pcAlertObj.unexpectedShutdownCount -eq 1 -and [int]$pcAlertObj.recommendedSafetyAddCo -eq 2) "Post-crash OS forensics catches post-boot-timestamp Kernel-Power 41 + Dual-CCD WHEA APIC=18 -> Core 7 and writes post_crash_alert.json"
+    Assert-True ($null -ne $pcGuardObj -and $pcGuardObj.status -eq 'POST_CRASH_HOLD' -and (Convert-IsoUtcString $pcMetaObj.lastHandledCrashBootUtc) -eq $tBoot.ToString('O')) "Post-crash forensics arms POST_CRASH_HOLD and records lastHandledCrashBootUtc for deduplication"
+
+    # Run F3: Deduplication on same bootTimeUtc after user clears POST_CRASH_HOLD -> applies cleanly!
+    Remove-Item -Path $fGuard, $fAlert -Force -ErrorAction SilentlyContinue
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $fWrapper -SkipSystemTaskCheck -MockForensicsJsonPath $fMockF -BootTimeUtcOverride ($tBoot.ToString('O')) | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $fMarker) -and (-not (Test-Path $fAlert))) "Post-crash forensics deduplicates via lastHandledCrashBootUtc and does not re-trigger on same boot"
+}
+finally {
+    Remove-Item -Path $simForensicsDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $tmpRegFullPath -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10g. Auditor P0/P1/P2 Regression Tests (UTC Timestamps, SMT-Off, Arrays, Locale CSV, Prebuilt SmuCtl)
+# ==============================================================================
+Write-Host "`n=== 10g. Auditor P0/P1/P2 Regressions (UTC, SMT-Off, Arrays, Locale CSV, Prebuilt Release) ===" -ForegroundColor Cyan
+
+# 1. ConvertFrom-UtcTimestamp preserves UTC Kind from PS7 ConvertFrom-Json [DateTime] (never shifts by local timezone!)
+$jsonUtcObj = '{"bootTimeUtc":"2026-12-11T03:00:00.0000000Z"}' | ConvertFrom-Json
+$parsedBoot = ConvertFrom-UtcTimestamp -Value $jsonUtcObj.bootTimeUtc
+Assert-True ($parsedBoot.Kind -eq [System.DateTimeKind]::Utc -and $parsedBoot.Hour -eq 3 -and $parsedBoot.Minute -eq 0 -and (Convert-IsoUtcString $jsonUtcObj.bootTimeUtc) -eq '2026-12-11T03:00:00.0000000Z') "ConvertFrom-UtcTimestamp preserves UTC 03:00Z from PS7 ConvertFrom-Json [DateTime] without local TZ drift"
+
+# 2. Save-JsonAtomic preserves 0-element and 1-element arrays as JSON arrays!
+$tmpArr1 = Join-Path ([System.IO.Path]::GetTempPath()) "uf-arr1-$PID.json"
+$tmpArr0 = Join-Path ([System.IO.Path]::GetTempPath()) "uf-arr0-$PID.json"
+try {
+    Save-JsonAtomic -Path $tmpArr1 -Data @([ordered]@{ id = 'single'; profileName = 'Express' })
+    Save-JsonAtomic -Path $tmpArr0 -Data @()
+    $rawArr1 = (Get-Content -Path $tmpArr1 -Raw).Trim()
+    $rawArr0 = (Get-Content -Path $tmpArr0 -Raw).Trim()
+    Assert-True ($rawArr1.StartsWith('[') -and $rawArr1.EndsWith(']') -and $rawArr0 -eq '[]') "Save-JsonAtomic serializes 1-element array as [{...}] and empty array as []"
+}
+finally {
+    Remove-Item -Path $tmpArr1, $tmpArr0 -Force -ErrorAction SilentlyContinue
+}
+
+# 3. SMT-Off Get-LogicalThreadsForCores returns an array (not scalar [int]!) under StrictMode
+$smtOffThreadsRes = Get-LogicalThreadsForCores -Cores @(2) -ThreadsPerCore 1 -UseSmt $false
+Assert-True (($smtOffThreadsRes -is [Array]) -and $smtOffThreadsRes.Count -eq 1 -and [int]$smtOffThreadsRes[0] -eq 2) "SMT-Off Get-LogicalThreadsForCores returns [int[]] array (Count=1, [0]=2) under StrictMode"
+
+# 4. Select-ClockStretchKnee handles empty CurvePoints without throwing under StrictMode
+$emptyKnee = Select-ClockStretchKnee -CurvePoints @() -RoughLimit -24
+Assert-True ($emptyKnee.KneeCo -eq -24 -and $null -eq $emptyKnee.TriggeredAt) "Select-ClockStretchKnee safely handles empty CurvePoints array (KneeCo=-24)"
+
+# 5. Non-US Locale (de-DE) Write-TelemetryRow + attemptStartedUtc filtering in Get-PhaseTemperatureSummary
+$simCsvDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-csv-$PID"
+$prevCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+try {
+    $csvCfg = Get-UndervoltConfig -ProfileName Express
+    $csvCfg.Paths.LogsDir = $simCsvDir
+    $csvCfg.Paths.TelemetryCsv = Join-Path $simCsvDir 'telemetry.csv'
+    New-Item -ItemType Directory -Force -Path $simCsvDir | Out-Null
+
+    # Seed an OLD row from a prior CPU/run before attemptStartedUtc
+    Set-Content -Path $csvCfg.Paths.TelemetryCsv -Value "TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV`n2026-12-01T00:00:00.0000000Z,Phase2_BinarySearch,OldCpu,0,`"0:-30`",99.50,4500.0,4490.0,0.9978,1.2500" -Encoding utf8NoBOM
+
+    $attemptStartIso = [DateTime]::UtcNow.AddSeconds(-2).ToString('O')
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE')
+    Write-TelemetryRow -Config $csvCfg -Phase 'Phase2_BinarySearch' -TestName 'NewCpu' -TargetCore '0' -CoMapStr '0:-24' -TctlC 72.5 -ReportedMhz 5200.5 -EffectiveMhz 5180.2 -StretchRatio 0.9961 -VcoreV 1.1825
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
+
+    $csvRaw = Get-Content -Path $csvCfg.Paths.TelemetryCsv -Raw
+    $phSum = Get-PhaseTemperatureSummary -Config $csvCfg -State @{ attemptStartedUtc = $attemptStartIso }
+    Assert-True ($csvRaw -match '72\.50,5200\.5,5180\.2,0\.9961,1\.1825' -and $phSum.Contains('Phase2_BinarySearch') -and [double]$phSum['Phase2_BinarySearch'].peakTempC -eq 72.5 -and [int]$phSum['Phase2_BinarySearch'].samples -eq 1) "Write-TelemetryRow writes InvariantCulture dots under de-DE and Get-PhaseTemperatureSummary filters rows by attemptStartedUtc (peak=72.5C, not stale 99.5C)"
+}
+finally {
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
+    Remove-Item -Path $simCsvDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 6. Phase 1 hard-crash candidate name extraction + Open-DashboardOnLogon tray guard & legacy marker tolerance
+$orchAstSrc = Get-Content -Path $orch -Raw
+Assert-True ($orchAstSrc -match "TestName -match '\^PBO-\(\.\+\)\$'" -and $orchAstSrc -match 'ConvertFrom-UtcTimestamp') "Start-OverclockFinder.ps1 extracts Phase 1 candidate name on crash and uses ConvertFrom-UtcTimestamp"
+
+$simLogonTrayDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-logontray-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $simLogonTrayDir 'state') | Out-Null
+    $finDt = [DateTime]::UtcNow.AddMinutes(-5)
+    Save-JsonAtomic -Path (Join-Path $simLogonTrayDir 'state\state.json') -Data ([ordered]@{
+        status = 'COMPLETED'; profileName = 'Standard'; updatedUtc = $finDt.ToString('O'); completedUtc = $finDt.ToString('O')
+    })
+    $traySkipOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Open-DashboardOnLogon.ps1') -RuntimeRootOverride $simLogonTrayDir -AssumeTrayAppActive -DryRun | Out-String).Trim()
+    Assert-True ($traySkipOut -eq 'SKIP_TRAY_APP_HANDLES_UI') "Open-DashboardOnLogon skips double-popping browser when Undervolty.exe tray is active ($traySkipOut)"
+
+    # Legacy US-format last_logon_shown.txt (MM/dd/yyyy HH:mm:ss) matches ISO completedUtc within 1.5s tolerance!
+    Set-Content -Path (Join-Path $simLogonTrayDir 'state\last_logon_shown.txt') -Value ($finDt.ToString('MM/dd/yyyy HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)) -Encoding utf8NoBOM
+    $legacyDedupOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Open-DashboardOnLogon.ps1') -RuntimeRootOverride $simLogonTrayDir -IgnoreHostTrayCheck -DryRun | Out-String).Trim()
+    Assert-True ($legacyDedupOut -eq 'SKIP_IDLE') "Open-DashboardOnLogon matches legacy MM/dd/yyyy last_logon_shown.txt cleanly ($legacyDedupOut)"
+}
+finally {
+    Remove-Item -Path $simLogonTrayDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 7. Setup-Environment.ps1 prebuilt SmuCtl-win-x64.zip extractor & Tune History CPU + Rank columns
+$simPrebuiltDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-prebuilt-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simPrebuiltDir | Out-Null
+    $setupAst2 = [System.Management.Automation.Language.Parser]::ParseFile($setupPath, [ref]$null, [ref]$null)
+    $pbFnAst = $setupAst2.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-PrebuiltSmuCtlRelease' }, $true)
+    Assert-True ($null -ne $pbFnAst -and $setupRaw -match 'Build-UndervoltyApp\.ps1') "Setup-Environment.ps1 checks prebuilt SmuCtl-win-x64.zip and builds Undervolty.exe when Build-UndervoltyApp.ps1 exists"
+    $mockRelSrc = Join-Path $simPrebuiltDir 'src_rel'
+    New-Item -ItemType Directory -Force -Path $mockRelSrc | Out-Null
+    Set-Content -Path (Join-Path $mockRelSrc 'SmuCtl.exe') -Value ('MOCK_PREBUILT_SMUCTL_BINARY_PAYLOAD' * 4) -Encoding ascii
+    $mockRelZip = Join-Path $simPrebuiltDir 'SmuCtl-win-x64.zip'
+    Compress-Archive -Path (Join-Path $mockRelSrc '*') -DestinationPath $mockRelZip -Force
+    $mockRelDest = Join-Path $simPrebuiltDir 'bin\SmuCtl'
+    $pbSb = [scriptblock]::Create($pbFnAst.Extent.Text + "`nInstall-PrebuiltSmuCtlRelease -DestinationDir `$args[0] -LocalZipOverride `$args[1]")
+    $pbOk = & $pbSb $mockRelDest $mockRelZip
+    Assert-True ($pbOk -and (Test-Path (Join-Path $mockRelDest 'SmuCtl.exe'))) "Install-PrebuiltSmuCtlRelease extracts SmuCtl-win-x64.zip cleanly into bin\SmuCtl"
+}
+finally {
+    Remove-Item -Path $simPrebuiltDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$repGenRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1') -Raw
+Assert-True ($repGenRaw -match '\| Completed \(UTC\) \| CPU \| Profile \|' -and $repGenRaw -match '\| Rank \|' -and $webScriptRaw -match '<th>CPU</th>' -and $webScriptRaw -match '<th>Rank</th>') "Saved Local Tune History includes CPU and Rank columns in both ReportGenerator.ps1 and Start-WebDashboard.ps1"
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
 $liveRunNow = Get-ActiveRunInfo -Config $cfg

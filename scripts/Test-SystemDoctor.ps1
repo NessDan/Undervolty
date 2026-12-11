@@ -280,9 +280,17 @@ try {
         }
     }
     else {
-        Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
-            -Detail 'Undervolty-Resume task is not registered yet (auto-registered during Setup or run start).' `
-            -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to register Zero-AutoLogon SYSTEM AtStartup recovery.'
+        $origSettingsMarker = Join-Path $cfg.Paths.StateDir 'original_system_settings.json'
+        if (-not $isAdmin -and (Test-Path -Path $origSettingsMarker)) {
+            Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
+                -Detail 'Setup completed (SYSTEM AtStartup tasks are hidden from non-elevated Task Scheduler queries — re-run elevated to inspect directly).' `
+                -Fix ''
+        }
+        else {
+            Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
+                -Detail 'Undervolty-Resume task is not registered yet (auto-registered during Setup or run start).' `
+                -Fix 'Run Setup-Environment.ps1 (Menu Option 1) to register Zero-AutoLogon SYSTEM AtStartup recovery.'
+        }
     }
 }
 catch {

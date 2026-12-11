@@ -116,23 +116,10 @@ function Get-StatusApiPayload {
         @($activeInfo.Pids)
     }
 
-    $bootTask = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
-    if ($null -eq $bootTask) {
-        $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
-    }
-    $bootMetaObj = $null
-    $bootMetaInstalled = $false
-    $bootMetaFile = Join-Path $cfg.Paths.StateDir 'boot_auto_apply.json'
-    if (Test-Path -Path $bootMetaFile) {
-        try {
-            $bmRaw = Read-TextShared -Path $bootMetaFile
-            if (-not [string]::IsNullOrWhiteSpace($bmRaw)) {
-                $bootMetaObj = $bmRaw | ConvertFrom-Json
-                $bootMetaInstalled = [bool](Get-Prop $bootMetaObj 'installed' $false)
-            }
-        } catch {}
-    }
-    $bootAutoEnabled = ($null -ne $bootTask -or $bootMetaInstalled)
+    $liveHw = Get-LiveProcessorIdentity
+    $bootStatus = Get-BootAutoApplyStatus -Config $cfg -LiveIdentity $liveHw
+    $bootAutoEnabled = [bool]$bootStatus.isActive
+    $bootMetaObj = $bootStatus.meta
     $runHistoryList = @(Get-CompletedRunHistory -Config $cfg)
 
     $lanUrlVal = if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($script:CachedLanIp)) {
@@ -145,35 +132,43 @@ function Get-StatusApiPayload {
         $initProf   = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
         $initStage  = if ($isRunActive -and $activeInfo.Stage) { $activeInfo.Stage } else { 'Ready to start' }
         return [ordered]@{
-            ok                    = $true
-            hasState              = $false
-            status                = $initStatus
-            currentPhase          = if ($isRunActive) { 'Initializing' } else { 'Idle' }
-            profileName           = $initProf
-            upgradedFromProfile   = ''
-            upgradableTargets     = @()
-            completedSourceProfile = ''
-            lanBound              = [bool]$script:LanBound
-            lanUrl                = $lanUrlVal
-            activeProcessRunning  = $isRunActive
-            activePids            = $activePidsList
-            staticReportAvailable = (Test-Path -Path $dashPath)
-            finalReportAvailable  = (Test-Path -Path $mdPath)
-            applyScriptAvailable  = (Test-Path -Path $applyPath)
-            bootAutoApplyEnabled  = $bootAutoEnabled
-            bootAutoApplyMeta     = $bootMetaObj
-            runHistory            = $runHistoryList
-            telemetryConsent      = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
-            siliconLottery        = $null
-            canSubmitTelemetry    = $false
-            publicStatsUrl        = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-            ramAdvisory           = Get-CachedRamAdvisory
-            biosGuide             = $null
-            biosCheatSheetText    = ''
-            biosCheatSheetQrUrl   = ''
-            biosCheatSheetQrSvg   = ''
-            timestampUtc          = [DateTime]::UtcNow.ToString('O')
-            progress              = [ordered]@{
+            ok                        = $true
+            hasState                  = $false
+            status                    = $initStatus
+            currentPhase              = if ($isRunActive) { 'Initializing' } else { 'Idle' }
+            profileName               = $initProf
+            upgradedFromProfile       = ''
+            upgradableTargets         = @()
+            completedSourceProfile    = ''
+            liveCpuName               = $liveHw.CpuName
+            livePhysicalCores         = $liveHw.PhysicalCores
+            liveLogicalThreads        = $liveHw.LogicalThreads
+            cpuMismatchWithSavedState = $false
+            cpuMismatchReason         = ''
+            userSafetyAddCo           = 0
+            lanBound                  = [bool]$script:LanBound
+            lanUrl                    = $lanUrlVal
+            activeProcessRunning      = $isRunActive
+            activePids                = $activePidsList
+            staticReportAvailable     = (Test-Path -Path $dashPath)
+            finalReportAvailable      = (Test-Path -Path $mdPath)
+            applyScriptAvailable      = (Test-Path -Path $applyPath)
+            bootAutoApplyEnabled      = $bootAutoEnabled
+            bootAutoApplyStatus       = $bootStatus
+            bootAutoApplyMeta         = $bootMetaObj
+            postCrashAlert            = $bootStatus.postCrashAlert
+            runHistory                = $runHistoryList
+            telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
+            siliconLottery            = $null
+            canSubmitTelemetry        = $false
+            publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
+            ramAdvisory               = Get-CachedRamAdvisory
+            biosGuide                 = $null
+            biosCheatSheetText        = ''
+            biosCheatSheetQrUrl       = ''
+            biosCheatSheetQrSvg       = ''
+            timestampUtc              = [DateTime]::UtcNow.ToString('O')
+            progress                  = [ordered]@{
                 phaseIndex            = 0
                 totalPhases           = 8
                 percentComplete       = 0
@@ -181,20 +176,22 @@ function Get-StatusApiPayload {
                 etaText               = if ($isRunActive) { 'Starting...' } else { 'Ready' }
                 activeStageLabel      = $initStage
             }
-            hardware              = $null
-            cores                 = @()
-            pboEnvelope           = $null
-            soak                  = $null
-            baseline              = $null
-            finalBench            = $null
-            crashHistory          = @()
-            abortReason           = ''
+            hardware                  = $null
+            cores                     = @()
+            pboEnvelope               = $null
+            soak                      = $null
+            baseline                  = $null
+            finalBench                = $null
+            crashHistory              = @()
+            abortReason               = ''
         }
     }
 
     $rawJson = Read-TextShared -Path $statePath
     $state = $rawJson | ConvertFrom-Json -AsHashtable
     $hw = Get-Prop $state 'hardware' $null
+    $hwMatch = Test-StateMatchesHardware -State $state -LiveIdentity $liveHw
+    $cpuMismatch = [bool]$hwMatch.IsCpuMismatch
     $cpuName = [string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')
     $isX3d = [bool](Get-Prop $hw 'isX3d' ($cpuName -match 'X3D'))
     $archGen = [string](Get-Prop $hw 'archGeneration' '')
@@ -220,6 +217,7 @@ function Get-StatusApiPayload {
     $bufRaw = Get-Prop $state 'safetyBufferCo' $null
     if ($null -eq $bufRaw) { $bufRaw = Get-Prop $cfg.Safety 'safetyBufferCo' 1 }
     $buf = [int]$bufRaw
+    $userSafetyAdd = [int](Get-Prop $state 'userSafetyAddCo' 0)
     $coMax = [int](Get-Prop $hw 'coMax' (Get-Prop $cfg.Safety 'coMax' 5))
 
     $coreList = [System.Collections.Generic.List[object]]::new()
@@ -240,6 +238,8 @@ function Get-StatusApiPayload {
                    elseif ($null -ne $deepLim) { [Math]::Min($coMax, [int]$deepLim + $buf) }
                    elseif ($null -ne $roughLim) { [int]$roughLim }
                    else { 0 }
+        $discFinal = [int](Get-Prop $cs 'discoveredFinalCo' $finalCo)
+        $userAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
 
         $coreList.Add([ordered]@{
             logicalCore       = $i
@@ -251,6 +251,8 @@ function Get-StatusApiPayload {
             perfKnee          = Get-Prop $cs 'perfKnee' $null
             deepIsolatedLimit = $deepLim
             combinedLimit     = $combLim
+            discoveredFinalCo = $discFinal
+            userAdjustCo      = $userAdj
             finalCo           = $finalCo
             biosSign          = if ($finalCo -le 0) { 'Negative' } else { 'Positive' }
             biosMagnitude     = [Math]::Abs($finalCo)
@@ -270,14 +272,14 @@ function Get-StatusApiPayload {
     $upgTargets = [System.Collections.Generic.List[string]]::new()
     $upgSrcProf = ''
     foreach ($candProf in @('Standard', 'Overnight', 'FullWeek')) {
-        $uc = Test-CanUpgradeStateToProfile -State $state -TargetProfile $candProf
+        $uc = Test-CanUpgradeStateToProfile -State $state -TargetProfile $candProf -LiveIdentity $liveHw
         if ($uc.CanUpgrade) {
             $upgTargets.Add($candProf)
             if ([string]::IsNullOrWhiteSpace($upgSrcProf)) { $upgSrcProf = $uc.SourceProfile }
         }
     }
     $stCodeNow = [string](Get-Prop $state 'status' 'RUNNING')
-    $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)))
+    $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)) -and (-not $cpuMismatch))
     $pboNow = Get-Prop $state 'pboEnvelope' $null
     $cheatText = ''
     $cheatQrUrl = ''
@@ -292,34 +294,43 @@ function Get-StatusApiPayload {
     }
 
     return [ordered]@{
-        ok                     = $true
-        hasState               = $true
-        status                 = $stCodeNow
-        currentPhase           = [string](Get-Prop $state 'currentPhase' '')
-        profileName            = [string](Get-Prop $state 'profileName' '')
-        upgradedFromProfile    = [string](Get-Prop $state 'upgradedFromProfile' '')
-        upgradableTargets      = $upgTargets.ToArray()
-        completedSourceProfile = $upgSrcProf
-        startedUtc             = [string](Get-Prop $state 'startedUtc' '')
-        updatedUtc             = [string](Get-Prop $state 'updatedUtc' '')
-        abortReason            = [string](Get-Prop $state 'abortReason' '')
-        safetyBufferCo         = $buf
-        lanBound               = [bool]$script:LanBound
-        lanUrl                 = $lanUrlVal
-        activeProcessRunning   = $isRunActive
-        activePids             = $activePidsList
-        staticReportAvailable  = (Test-Path -Path $dashPath)
-        finalReportAvailable   = (Test-Path -Path $mdPath)
-        applyScriptAvailable   = (Test-Path -Path $applyPath)
-        bootAutoApplyEnabled   = $bootAutoEnabled
-        bootAutoApplyMeta      = $bootMetaObj
-        runHistory             = $runHistoryList
-        telemetryConsent       = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
-        siliconLottery         = Get-Prop $state 'siliconLottery' $null
-        canSubmitTelemetry     = $canSubmitTelem
-        publicStatsUrl         = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-        ramAdvisory            = Get-CachedRamAdvisory
-        biosGuide              = [ordered]@{
+        ok                        = $true
+        hasState                  = $true
+        status                    = $stCodeNow
+        currentPhase              = [string](Get-Prop $state 'currentPhase' '')
+        profileName               = [string](Get-Prop $state 'profileName' '')
+        upgradedFromProfile       = [string](Get-Prop $state 'upgradedFromProfile' '')
+        upgradableTargets         = $upgTargets.ToArray()
+        completedSourceProfile    = $upgSrcProf
+        liveCpuName               = $liveHw.CpuName
+        livePhysicalCores         = $liveHw.PhysicalCores
+        liveLogicalThreads        = $liveHw.LogicalThreads
+        cpuMismatchWithSavedState = $cpuMismatch
+        cpuMismatchReason         = if ($cpuMismatch) { $hwMatch.Reason } else { '' }
+        startedUtc                = Convert-IsoUtcString (Get-Prop $state 'startedUtc' '')
+        attemptStartedUtc         = Convert-IsoUtcString (Get-Prop $state 'attemptStartedUtc' (Get-Prop $state 'startedUtc' ''))
+        updatedUtc                = Convert-IsoUtcString (Get-Prop $state 'updatedUtc' '')
+        abortReason               = [string](Get-Prop $state 'abortReason' '')
+        safetyBufferCo            = $buf
+        userSafetyAddCo           = $userSafetyAdd
+        lanBound                  = [bool]$script:LanBound
+        lanUrl                    = $lanUrlVal
+        activeProcessRunning      = $isRunActive
+        activePids                = $activePidsList
+        staticReportAvailable     = (Test-Path -Path $dashPath)
+        finalReportAvailable      = (Test-Path -Path $mdPath)
+        applyScriptAvailable      = (Test-Path -Path $applyPath)
+        bootAutoApplyEnabled      = $bootAutoEnabled
+        bootAutoApplyStatus       = $bootStatus
+        bootAutoApplyMeta         = $bootMetaObj
+        postCrashAlert            = $bootStatus.postCrashAlert
+        runHistory                = $runHistoryList
+        telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
+        siliconLottery            = Get-Prop $state 'siliconLottery' $null
+        canSubmitTelemetry        = $canSubmitTelem
+        publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
+        ramAdvisory               = Get-CachedRamAdvisory
+        biosGuide                 = [ordered]@{
             vendor             = $biosGuide.Vendor
             entryKey           = $biosGuide.EntryKey
             pboPath            = $biosGuide.PboPath
@@ -327,11 +338,11 @@ function Get-StatusApiPayload {
             menuNote           = $biosGuide.MenuNote
             saveKey            = $biosGuide.SaveKey
         }
-        biosCheatSheetText     = $cheatText
-        biosCheatSheetQrUrl    = $cheatQrUrl
-        biosCheatSheetQrSvg    = $cheatQrSvg
-        timestampUtc           = [DateTime]::UtcNow.ToString('O')
-        progress              = [ordered]@{
+        biosCheatSheetText        = $cheatText
+        biosCheatSheetQrUrl       = $cheatQrUrl
+        biosCheatSheetQrSvg       = $cheatQrSvg
+        timestampUtc              = [DateTime]::UtcNow.ToString('O')
+        progress                  = [ordered]@{
             phaseIndex            = $prog.PhaseIndex
             totalPhases           = $prog.TotalPhases
             percentComplete       = $prog.PercentComplete
@@ -339,7 +350,7 @@ function Get-StatusApiPayload {
             etaText               = $prog.EtaText
             activeStageLabel      = $prog.ActiveStageLabel
         }
-        hardware              = [ordered]@{
+        hardware                  = [ordered]@{
             cpuName           = $cpuName
             codeName          = [string](Get-Prop $hw 'codeName' '')
             archGeneration    = $archGen
@@ -355,13 +366,17 @@ function Get-StatusApiPayload {
             biosGuideVendor   = $biosGuide.Vendor
             biosGuidePath     = $biosGuide.PboPath
         }
-        cores                 = $coreList.ToArray()
-        pboEnvelope           = Get-Prop $state 'pboEnvelope' $null
-        soak                  = Get-Prop $state 'soak' $null
-        baseline              = Get-Prop $state 'baseline' $null
-        finalBench            = Get-Prop $state 'finalBench' $null
-        crashHistory          = $recentCrashes
+        cores                     = $coreList.ToArray()
+        pboEnvelope               = Get-Prop $state 'pboEnvelope' $null
+        soak                      = Get-Prop $state 'soak' $null
+        baseline                  = Get-Prop $state 'baseline' $null
+        finalBench                = Get-Prop $state 'finalBench' $null
+        crashHistory              = $recentCrashes
     }
+}
+
+function Get-DashboardSnapshot {
+    return (Get-StatusApiPayload)
 }
 
 function Get-EventsApiPayload {
@@ -401,13 +416,32 @@ function Get-TelemetryApiPayload {
     if ($lines.Count -le 1) {
         return [ordered]@{ ok = $true; count = 0; rows = @() }
     }
+
+    $cutoffUtc = [DateTime]::MinValue
+    if (Test-Path -Path $cfg.Paths.StateFile) {
+        $stTmp = Read-JsonShared -Path $cfg.Paths.StateFile
+        if ($null -ne $stTmp) {
+            $sinceVal = Get-Prop $stTmp 'attemptStartedUtc' (Get-Prop $stTmp 'startedUtc' $null)
+            $cutoffUtc = ConvertFrom-UtcTimestamp -Value $sinceVal
+        }
+    }
+
     $header = $lines[0]
     $dataLines = @($lines[1..($lines.Count - 1)])
-    if ($dataLines.Count -gt 120) {
-        $dataLines = @($dataLines[($dataLines.Count - 120)..($dataLines.Count - 1)])
+    if ($dataLines.Count -gt 240) {
+        $dataLines = @($dataLines[($dataLines.Count - 240)..($dataLines.Count - 1)])
     }
     $csvSubset = (@($header) + $dataLines) -join "`n"
     $rows = @($csvSubset | ConvertFrom-Csv)
+    if ($cutoffUtc -gt [DateTime]::MinValue -and $rows.Count -gt 0) {
+        $rows = @($rows | Where-Object {
+            $dt = ConvertFrom-UtcTimestamp -Value (Get-Prop $_ 'TimestampUtc' $null)
+            ($dt -eq [DateTime]::MinValue) -or ($dt -ge $cutoffUtc)
+        })
+    }
+    if ($rows.Count -gt 120) {
+        $rows = @($rows[($rows.Count - 120)..($rows.Count - 1)])
+    }
     return [ordered]@{
         ok    = $true
         count = $rows.Count
@@ -511,17 +545,25 @@ function Invoke-LaunchApi {
     $startFromCo = [bool](Get-Prop $req 'startFromCurrentCo' $false)
 
     $active = @(Get-ActiveOrchestratorProcesses)
-    if ($active.Count -gt 0) {
+    $activeRunCheck = Get-ActiveRunInfo -Config $cfg
+    if ($active.Count -gt 0 -or [bool]$activeRunCheck.IsActive) {
+        $pidsStr = if ($active.Count -gt 0) {
+            ($active | ForEach-Object { $_.ProcessId }) -join ', '
+        } elseif (@($activeRunCheck.Pids).Count -gt 0) {
+            ($activeRunCheck.Pids) -join ', '
+        } else {
+            'elevated/SYSTEM'
+        }
         return @{
             StatusCode = 409
             Payload    = [ordered]@{
                 ok    = $false
-                error = "An Undervolty run is already active (PID: $(($active | ForEach-Object { $_.ProcessId }) -join ', '))."
+                error = "An Undervolty run is already active (PID: $pidsStr)."
             }
         }
     }
 
-    $pwshPath = (Get-Command pwsh).Source
+    $pwshPath = Resolve-PwshExecutable
     $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
     $argsList = [System.Collections.Generic.List[string]]::new()
     $argsList.Add('-NoProfile')
@@ -693,25 +735,59 @@ function Invoke-BootProfileApi {
         return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Install-BootOverclock.ps1 not found.' } }
     }
 
-    $pwshPath = (Get-Command pwsh).Source
-    $flag = if ($action -eq 'install') { '-Install' } else { '-Uninstall' }
+    $pwshPath = Resolve-PwshExecutable
+    $currentSid = try { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { '' }
+    $argParts = [System.Collections.Generic.List[string]]::new()
+    $argParts.Add('-NoProfile')
+    $argParts.Add('-ExecutionPolicy')
+    $argParts.Add('Bypass')
+    $argParts.Add('-File')
+    $argParts.Add("`"$bootScript`"")
+    if ($action -eq 'install') {
+        $argParts.Add('-Install')
+        if (-not [string]::IsNullOrWhiteSpace($currentSid)) {
+            $argParts.Add('-OwnerUserSid')
+            $argParts.Add($currentSid)
+        }
+        if ([bool](Get-Prop $req 'registerTrayStartup' $false)) { $argParts.Add('-RegisterTrayStartup') }
+        if ([bool](Get-Prop $req 'applyImmediately' $false)) { $argParts.Add('-ApplyImmediately') }
+    }
+    else {
+        $argParts.Add('-Uninstall')
+        if ([bool](Get-Prop $req 'keepLiveSmu' $false)) { $argParts.Add('-KeepLiveSmu') }
+        if ([bool](Get-Prop $req 'removeTrayStartup' $false)) { $argParts.Add('-RemoveTrayStartup') }
+    }
+
     try {
-        Start-Process -FilePath $pwshPath -Verb RunAs -Wait -WindowStyle Hidden `
-            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bootScript`" $flag" | Out-Null
-        $tNow = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
-        $enabled = ($null -ne $tNow)
-        $msg = if ($action -eq 'install') {
-            if ($enabled) { 'Boot Auto-Apply ENABLED! Your verified per-core CO & thermal cap will apply silently on every Windows startup (3-min anti-bootloop guard armed).' }
-            else { 'Elevated setup exited without registering Undervolty-ApplyBootProfile (UAC may have been cancelled).' }
+        $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+        $proc = if ($isAdm) {
+            Start-Process -FilePath $pwshPath -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
         } else {
-            if (-not $enabled) { 'Boot Auto-Apply DISABLED & removed cleanly.' }
-            else { 'Task still present (UAC may have been cancelled).' }
+            Start-Process -FilePath $pwshPath -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
+        }
+        $procExit = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
+        $afterSt = Get-BootAutoApplyStatus -Config $cfg
+
+        $okRes = if ($action -eq 'install') {
+            ($procExit -eq 0 -and ($afterSt.installed -or $afterSt.isActive))
+        } else {
+            ($procExit -eq 0 -and (-not $afterSt.installed))
+        }
+        $msg = if ($action -eq 'install') {
+            if ($okRes) { "Boot Auto-Apply ENABLED ($($afterSt.statusLabel))! Your verified per-core CO & thermal cap will apply silently on Windows startup with post-crash & 3m anti-bootloop protection." }
+            else { "Elevated setup exited (code $procExit) without activating Undervolty-ApplyBootProfile ($($afterSt.detail))." }
+        } else {
+            if ($okRes) { 'Boot Auto-Apply DISABLED & removed cleanly (live SMU CO reset to stock 0).' }
+            else { "Removal exited (code $procExit); task status is $($afterSt.statusLabel)." }
         }
         return @{
             StatusCode = 200
             Payload    = [ordered]@{
-                ok                   = ($action -eq 'install' -and $enabled) -or ($action -eq 'uninstall' -and (-not $enabled))
-                bootAutoApplyEnabled = $enabled
+                ok                   = $okRes
+                bootAutoApplyEnabled = [bool]$afterSt.isActive
+                bootAutoApplyStatus  = $afterSt
                 message              = $msg
             }
         }
@@ -724,6 +800,148 @@ function Invoke-BootProfileApi {
                 error = "Failed to run Install-BootOverclock.ps1 (UAC may have been cancelled): $($_.Exception.Message)"
             }
         }
+    }
+}
+
+function Invoke-SafetyDialApi {
+    param([Parameter(Mandatory)][string]$BodyText)
+    try { $req = $BodyText | ConvertFrom-Json -ErrorAction Stop }
+    catch { return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid JSON request body.' } } }
+
+    $action = ([string](Get-Prop $req 'action' 'set')).Trim().ToLowerInvariant()
+    if ($action -notin @('set', 'pause-stock', 'dismiss-crash')) {
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid safety-dial action '$action'. Allowed: set, pause-stock, dismiss-crash." } }
+    }
+
+    $bootScript = Join-Path $PSScriptRoot 'Install-BootOverclock.ps1'
+    if (-not (Test-Path -Path $bootScript)) {
+        return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Install-BootOverclock.ps1 not found.' } }
+    }
+
+    $noLive = [bool](Get-Prop $req 'noLiveApply' $false)
+    $reArm = [bool](Get-Prop $req 'reArmBoot' $true)
+
+    if ($action -eq 'set') {
+        $rawAdd = Get-Prop $req 'userSafetyAddCo' $null
+        if ($null -eq $rawAdd) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'userSafetyAddCo (integer 0..15) is required.' } }
+        }
+        $addVal = 0
+        if (-not [int]::TryParse([string]$rawAdd, [ref]$addVal) -or $addVal -lt 0 -or $addVal -gt 15) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "userSafetyAddCo must be an integer between 0 and 15 (got '$rawAdd')." } }
+        }
+        $coreAdjMap = ([string](Get-Prop $req 'coreAdjustMap' '')).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($coreAdjMap) -and $coreAdjMap -notmatch '^\d+:-?\d+(,\d+:-?\d+)*$') {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid coreAdjustMap format '$coreAdjMap'. Expected e.g. '3:2' or '0:1,3:2'." } }
+        }
+        $resetPerCore = [bool](Get-Prop $req 'resetPerCoreAdjustments' $false)
+
+        if ($noLive) {
+            try {
+                $dialRes = Set-SafetyMarginDial -Config $cfg -UserSafetyAddCo $addVal -CoreAdjustMap $coreAdjMap -ResetPerCoreAdjustments:$resetPerCore
+                Export-FinalArtifacts -Config $cfg -State $dialRes.State | Out-Null
+                [void](Set-PostCrashAlertAcknowledged -StateDirPath $cfg.Paths.StateDir)
+                $guardFile = Join-Path $cfg.Paths.StateDir 'boot_apply_guard.json'
+                if (Test-Path -Path $guardFile) { Remove-Item -Path $guardFile -Force -ErrorAction SilentlyContinue }
+                return @{
+                    StatusCode = 200
+                    Payload    = [ordered]@{
+                        ok              = $true
+                        userSafetyAddCo = $addVal
+                        coMap           = $dialRes.CoMap
+                        appliedLive     = $false
+                        message         = "Safety Margin Dial updated to +$addVal (CO Map: $($dialRes.CoMap))."
+                    }
+                }
+            }
+            catch {
+                return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = $_.Exception.Message } }
+            }
+        }
+
+        $argParts = [System.Collections.Generic.List[string]]::new()
+        $argParts.Add('-NoProfile'); $argParts.Add('-ExecutionPolicy'); $argParts.Add('Bypass')
+        $argParts.Add('-File'); $argParts.Add("`"$bootScript`"")
+        $argParts.Add('-SetSafetyMargin'); $argParts.Add("$addVal")
+        if (-not [string]::IsNullOrWhiteSpace($coreAdjMap)) { $argParts.Add('-CoreAdjustMap'); $argParts.Add("`"$coreAdjMap`"") }
+        if ($resetPerCore) { $argParts.Add('-ResetPerCoreAdjustments') }
+        if ($reArm) { $argParts.Add('-ReArmBoot') }
+
+        try {
+            $pwshPath = Resolve-PwshExecutable
+            $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            $proc = if ($isAdm) {
+                Start-Process -FilePath $pwshPath -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
+            } else {
+                Start-Process -FilePath $pwshPath -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
+            }
+            if ($null -eq $proc -or $proc.ExitCode -ne 0) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Safety Margin Dial update failed (exit $(if ($proc) { $proc.ExitCode } else { 'unknown' }))." } }
+            }
+            return @{
+                StatusCode = 200
+                Payload    = [ordered]@{
+                    ok              = $true
+                    userSafetyAddCo = $addVal
+                    appliedLive     = $true
+                    message         = "Safety Margin Dial set to +$addVal and applied live to Ryzen SMU!"
+                }
+            }
+        }
+        catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevated Safety Dial update cancelled or failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    if ($action -eq 'pause-stock') {
+        $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$bootScript`" -PauseAtStockNow"
+        try {
+            $pwshPath = Resolve-PwshExecutable
+            $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            $proc = if ($isAdm) {
+                Start-Process -FilePath $pwshPath -Wait -PassThru -WindowStyle Hidden -ArgumentList $argStr
+            } else {
+                Start-Process -FilePath $pwshPath -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argStr
+            }
+            if ($null -eq $proc -or $proc.ExitCode -ne 0) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Failed to pause at stock CO=0.' } }
+            }
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'Live SMU Curve Optimizer reset to stock CO=0 (your saved tune is safely preserved).' } }
+        }
+        catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Pause at stock cancelled or failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    # action == 'dismiss-crash'
+    $reApply = [bool](Get-Prop $req 'reApplyAfterDismiss' $false)
+    if (-not $reApply -and (-not $reArm -or $noLive)) {
+        [void](Set-PostCrashAlertAcknowledged -StateDirPath $cfg.Paths.StateDir)
+        $guardFile = Join-Path $cfg.Paths.StateDir 'boot_apply_guard.json'
+        if (Test-Path -Path $guardFile) { Remove-Item -Path $guardFile -Force -ErrorAction SilentlyContinue }
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'Post-crash alert dismissed and safety hold cleared.' } }
+    }
+    $argParts = [System.Collections.Generic.List[string]]::new()
+    $argParts.Add('-NoProfile'); $argParts.Add('-ExecutionPolicy'); $argParts.Add('Bypass')
+    $argParts.Add('-File'); $argParts.Add("`"$bootScript`"")
+    $argParts.Add('-DismissCrashAlert')
+    if ($reArm) { $argParts.Add('-ReArmBoot') }
+    if ($reApply) { $argParts.Add('-ReApplyAfterDismiss') }
+    try {
+        $pwshPath = Resolve-PwshExecutable
+        $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $proc = if ($isAdm) {
+            Start-Process -FilePath $pwshPath -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
+        } else {
+            Start-Process -FilePath $pwshPath -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
+        }
+        if ($null -eq $proc -or $proc.ExitCode -ne 0) {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Failed to dismiss crash alert.' } }
+        }
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = $(if ($reApply) { 'Crash alert cleared and previous CO profile re-applied live!' } else { 'Post-crash alert dismissed and safety hold cleared.' }) } }
+    }
+    catch {
+        return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Dismiss action cancelled or failed: $($_.Exception.Message)" } }
     }
 }
 
@@ -841,6 +1059,13 @@ $script:SpaHtml = @'
   .ram-strip.OK { border-color: rgba(52,211,153,.35); color: #a7f3d0; }
   .ram-strip.TIP { border-color: rgba(56,189,248,.4); color: #bae6fd; }
   .ram-strip.WARN { border-color: rgba(251,191,36,.45); color: #fde68a; background: rgba(251,191,36,.07); }
+  .alert-cpuswap { background: linear-gradient(135deg, rgba(56,189,248,.16), rgba(34,211,238,.10)); border: 1px solid rgba(56,189,248,.55); color: #e0f2fe; border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; display: none; }
+  .alert-postcrash { background: linear-gradient(135deg, rgba(248,113,113,.18), rgba(251,191,36,.12)); border: 1px solid rgba(248,113,113,.55); color: #fee2e2; border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; display: none; }
+  .dial-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin: 10px 0 6px; }
+  .dial-pill { cursor: pointer; border: 1px solid var(--border); background: #0f172a; color: var(--text); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 700; transition: all .15s; }
+  .dial-pill:hover { border-color: var(--accent); background: #1e2c44; }
+  .dial-pill.active { border-color: var(--green); background: rgba(52,211,153,.18); color: #a7f3d0; }
+  .dial-pill.stock { border-color: rgba(251,191,36,.45); color: #fde68a; }
 </style>
 </head>
 <body>
@@ -863,6 +1088,8 @@ $script:SpaHtml = @'
     </div>
   </div>
 
+  <div class="alert-cpuswap" id="cpuMismatchBox"></div>
+  <div class="alert-postcrash" id="postCrashBox"></div>
   <div class="alert-abort" id="abortBox"></div>
 
   <div class="card progress-box">
@@ -893,6 +1120,19 @@ $script:SpaHtml = @'
         <div class="actions">
           <button class="btn primary" id="bootInstallBtn" onclick="toggleBootProfile('install')">Enable Auto-Apply on Windows Boot</button>
           <button class="btn danger" id="bootUninstallBtn" onclick="toggleBootProfile('uninstall')" style="display:none;">Disable Boot Auto-Apply</button>
+        </div>
+        <div class="subtitle" id="bootGuardDetail" style="margin-top:8px;"></div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div style="font-size:12.5px;font-weight:700;color:#e2e8f0;">Non-Destructive Safety Margin Dial <span class="badge" id="safetyDialBadge" style="margin-left:6px;">+0 Exact</span></div>
+          <div class="subtitle" style="margin-top:2px;">Add +1 to +5 extra stability headroom across all cores instantly (clamps at CO=0; preserves discovered limits).</div>
+          <div class="dial-row" id="safetyDialPills">
+            <button class="dial-pill" data-add="0" onclick="applySafetyDial(0)">+0 Exact</button>
+            <button class="dial-pill" data-add="1" onclick="applySafetyDial(1)">+1</button>
+            <button class="dial-pill" data-add="2" onclick="applySafetyDial(2)">+2 Safer</button>
+            <button class="dial-pill" data-add="3" onclick="applySafetyDial(3)">+3</button>
+            <button class="dial-pill" data-add="5" onclick="applySafetyDial(5)">+5</button>
+            <button class="dial-pill stock" onclick="pauseAtStockNow()">Pause at Stock (0)</button>
+          </div>
         </div>
         <div class="toast" id="bootToast"></div>
       </div>
@@ -1015,8 +1255,8 @@ $script:SpaHtml = @'
     <table id="historyTable">
       <thead>
         <tr>
-          <th>Completed (UTC)</th><th>Profile</th><th class="num">Soak</th>
-          <th class="num">Avg CO</th><th>Per-Core CO Map</th>
+          <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
+          <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
           <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
         </tr>
       </thead>
@@ -1055,6 +1295,10 @@ let pollingActive = true;
 let pollTimer = null;
 let effectiveMaxTempC = 92;
 let latestBiosCheatSheet = '';
+let cpuMismatchActive = false;
+let liveCpuNameStr = '';
+let latestUserSafetyAdd = 0;
+let latestCoresSnapshot = [];
 
 function getNextDeeperProfile(prof) {
   if (prof === 'Express') return 'Standard';
@@ -1086,6 +1330,67 @@ async function toggleBootProfile(action) {
     btn.disabled = false;
     btn.textContent = prev;
   }
+}
+
+async function applySafetyDial(addVal, coreAdjustMap) {
+  const toastEl = document.getElementById('bootToast');
+  try {
+    const bodyObj = { action: 'set', userSafetyAddCo: Number(addVal), reArmBoot: true };
+    if (coreAdjustMap) bodyObj.coreAdjustMap = coreAdjustMap;
+    const res = await fetch('/api/safety-dial', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify(bodyObj)
+    });
+    const data = await res.json();
+    const msg = data.message || data.error || 'Updated.';
+    if (toastEl) { toastEl.textContent = msg; toastEl.className = 'toast ' + (data.ok ? 'ok' : 'err'); }
+    showToast(msg, !!data.ok);
+    await refreshAll();
+  } catch (err) {
+    if (toastEl) { toastEl.textContent = 'Safety Dial failed: ' + err.message; toastEl.className = 'toast err'; }
+    showToast('Safety Dial failed: ' + err.message, false);
+  }
+}
+
+async function pauseAtStockNow() {
+  const toastEl = document.getElementById('bootToast');
+  try {
+    const res = await fetch('/api/safety-dial', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ action: 'pause-stock' })
+    });
+    const data = await res.json();
+    const msg = data.message || data.error || 'Paused at stock CO=0.';
+    if (toastEl) { toastEl.textContent = msg; toastEl.className = 'toast ' + (data.ok ? 'ok' : 'err'); }
+    showToast(msg, !!data.ok);
+    await refreshAll();
+  } catch (err) {
+    showToast('Pause at stock failed: ' + err.message, false);
+  }
+}
+
+async function dismissCrashAlert(reApply) {
+  try {
+    const res = await fetch('/api/safety-dial', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ action: 'dismiss-crash', reArmBoot: true, reApplyAfterDismiss: !!reApply })
+    });
+    const data = await res.json();
+    showToast(data.message || data.error || 'Updated.', !!data.ok);
+    await refreshAll();
+  } catch (err) {
+    showToast('Crash alert recovery failed: ' + err.message, false);
+  }
+}
+
+async function bumpSingleCoreAndReapply(coreIdx) {
+  const target = (latestCoresSnapshot || []).find(c => Number(c.logicalCore) === Number(coreIdx));
+  const curAdj = target ? Number(target.userAdjustCo || 0) : 0;
+  const nextAdj = Math.min(15, curAdj + 2);
+  await applySafetyDial(latestUserSafetyAdd, `${coreIdx}:${nextAdj}`);
 }
 
 async function copyBiosCheatSheet() {
@@ -1130,6 +1435,11 @@ function updateUpgradeToggleUi() {
       lb.textContent = (latestRunStatus === 'COMPLETED' && latestCompletedProfile === 'FullWeek')
         ? "FullWeek Tune Complete — Pick a Profile & Check 'Start Fresh' to Re-Run"
         : 'Select a Tuning Profile Above';
+    } else if (cpuMismatchActive) {
+      lb.disabled = false;
+      lb.style.opacity = '1';
+      lb.style.cursor = 'pointer';
+      lb.textContent = 'Start Fresh ' + selectedProfile + ' Run for ' + (liveCpuNameStr || 'New CPU');
     } else if (latestRunStatus === 'COMPLETED' && !canUpg && !freshChk.checked) {
       lb.disabled = true;
       lb.style.opacity = '0.55';
@@ -1368,13 +1678,62 @@ async function loadStatus() {
   latestCompletedProfile = (st === 'COMPLETED' ? activeProf : '');
   upgradableTargets = Array.isArray(d.upgradableTargets) ? d.upgradableTargets : [];
   completedSourceProfile = d.completedSourceProfile || '';
-  const nextDeeperProf = (st === 'COMPLETED') ? getNextDeeperProfile(activeProf) : '';
+  cpuMismatchActive = !!d.cpuMismatchWithSavedState;
+  liveCpuNameStr = d.liveCpuName || '';
+  latestUserSafetyAdd = Number(d.userSafetyAddCo || 0);
+  latestCoresSnapshot = Array.isArray(d.cores) ? d.cores : [];
+  const nextDeeperProf = (st === 'COMPLETED' && !cpuMismatchActive) ? getNextDeeperProfile(activeProf) : '';
+
+  const cpuBox = document.getElementById('cpuMismatchBox');
+  if (cpuBox) {
+    if (cpuMismatchActive) {
+      cpuBox.style.display = 'block';
+      const oldCpuName = d.hardware?.cpuName || 'Previous CPU';
+      cpuBox.innerHTML = `<div style="font-size:15px;font-weight:800;color:#38bdf8;margin-bottom:4px;">New CPU Detected &mdash; Ready for Fresh Tune</div>
+        <div style="font-size:13px;color:#e0f2fe;">Installed CPU: <strong>${esc(liveCpuNameStr || 'New AM5 CPU')}</strong> &bull; Saved state belongs to: <strong>${esc(oldCpuName)}</strong></div>
+        <div style="font-size:12px;color:#bae6fd;margin-top:4px;">Your previous CPU's completed tune is safely preserved in <strong>Saved Local Tune History</strong>. Starting a fresh run will archive the old state automatically and tune your new CPU cleanly from CO=0.</div>`;
+    } else {
+      cpuBox.style.display = 'none';
+    }
+  }
+
+  const pcBox = document.getElementById('postCrashBox');
+  const bSt = d.bootAutoApplyStatus || null;
+  const pca = d.postCrashAlert || null;
+  const showPostCrash = !!((pca && pca.active && !pca.acknowledged) || (bSt && (bSt.effectiveState === 'POST_CRASH_HOLD' || bSt.effectiveState === 'TRIPPED')));
+  if (pcBox) {
+    if (showPostCrash) {
+      pcBox.style.display = 'block';
+      const recAdd = pca?.recommendedSafetyAddCo ?? Math.min(15, latestUserSafetyAdd + 2);
+      const attrCore = (pca && pca.attributedCore !== undefined && pca.attributedCore !== null) ? Number(pca.attributedCore) : -1;
+      const reasonTxt = (pca && pca.reason) || (bSt && bSt.detail) || 'Unexpected OS crash detected after Curve Optimizer was applied; holding safely at stock CO=0.';
+      const coreBtnHtml = (isLocalHost && attrCore >= 0)
+        ? `<button class="btn primary" onclick="bumpSingleCoreAndReapply(${attrCore})">Take Core ${attrCore} Up +2 Only &amp; Re-Apply</button>`
+        : '';
+      const actionsHtml = isLocalHost
+        ? `<div class="actions" style="margin-top:10px;">
+            <button class="btn primary" onclick="applySafetyDial(${recAdd})">Take All Cores Up +2 (+${recAdd}) &amp; Re-Apply</button>
+            ${coreBtnHtml}
+            <button class="btn" onclick="dismissCrashAlert(true)">Re-Apply Previous CO (Unrelated Crash)</button>
+            <button class="btn danger" onclick="pauseAtStockNow()">Stay at Stock CO=0</button>
+          </div>`
+        : `<div style="font-size:12px;color:#fde68a;margin-top:6px;">Open Undervolty on the host PC to choose a recovery action.</div>`;
+      pcBox.innerHTML = `<div style="font-size:15px;font-weight:800;color:#fca5a5;margin-bottom:4px;">Post-Crash Startup Protection Active &mdash; Holding Safely at Stock CO=0</div>
+        <div style="font-size:13px;color:#fee2e2;">${esc(reasonTxt)}</div>${actionsHtml}`;
+    } else {
+      pcBox.style.display = 'none';
+    }
+  }
 
   if (isRunningNow && activeProf) {
     userPickedProfile = false;
     selectProfile(activeProf, true);
   } else if (!userPickedProfile) {
-    if (st === 'COMPLETED') {
+    if (cpuMismatchActive) {
+      const freshChk = document.getElementById('optFresh');
+      if (freshChk) freshChk.checked = true;
+      selectProfile('Standard', true);
+    } else if (st === 'COMPLETED') {
       // Auto-select the next step up (Express->Standard->Overnight->FullWeek), or deselect all after FullWeek!
       selectProfile(nextDeeperProf, true);
     } else {
@@ -1388,8 +1747,8 @@ async function loadStatus() {
     const pName = el.dataset.profile;
     const isThisLive = (isRunningNow && pName === activeProf);
     el.classList.toggle('is-live', isThisLive);
-    el.classList.toggle('is-done', !isRunningNow && st === 'COMPLETED' && pName === activeProf);
-    el.classList.toggle('is-next', !isRunningNow && st === 'COMPLETED' && !!nextDeeperProf && pName === nextDeeperProf);
+    el.classList.toggle('is-done', !isRunningNow && !cpuMismatchActive && st === 'COMPLETED' && pName === activeProf);
+    el.classList.toggle('is-next', !isRunningNow && !cpuMismatchActive && st === 'COMPLETED' && !!nextDeeperProf && pName === nextDeeperProf);
     el.classList.toggle('dimmed', (isRunningNow && !isThisLive) || (!isLocalHost && !isThisLive && pName !== selectedProfile));
   });
 
@@ -1461,6 +1820,7 @@ async function loadStatus() {
       <div style="font-size:12px;color:#94a3b8;margin-top:5px;">${esc(sl.summary || '')}</div>`;
     slBtn.textContent = 'Refresh Silicon Lottery Rank';
     slBtn.style.display = (isLocalHost && d.canSubmitTelemetry) ? 'inline-flex' : 'none';
+    slBtn.onclick = () => submitTelemetry(true);
   } else {
     slBody.innerHTML = 'Opt in to share 100% anonymous CPU tuning stats (model, per-core CO, stage temps &mdash; zero usernames, hostnames, serials, or IPs) and unlock your live <strong>Silicon Lottery Percentile</strong> against the AM5 community.';
     if (!isLocalHost) {
@@ -1515,24 +1875,39 @@ async function loadStatus() {
     ramStrip.style.display = 'none';
   }
 
-  // Render prominent "Run Complete — Next Steps" Hero Card when status === COMPLETED
+  // Render prominent "Run Complete — Next Steps" Hero Card when status === COMPLETED and hardware matches
   const nextCard = document.getElementById('nextStepsCard');
   const cores = d.cores || [];
-  if (nextCard && st === 'COMPLETED' && cores.length > 0) {
+  if (nextCard && st === 'COMPLETED' && cores.length > 0 && !cpuMismatchActive) {
     nextCard.style.display = 'block';
-    document.getElementById('nextStepsProfileBadge').textContent = (d.profileName || 'Completed') + ' Verified (+' + (d.safetyBufferCo ?? 1) + ' buf)';
+    const dialTag = latestUserSafetyAdd > 0 ? (` + Dial +${latestUserSafetyAdd}`) : '';
+    document.getElementById('nextStepsProfileBadge').textContent = (d.profileName || 'Completed') + ' Verified (+' + (d.safetyBufferCo ?? 1) + ' buf' + dialTag + ')';
     const bootBadge = document.getElementById('bootAutoBadge');
     const bootInst = document.getElementById('bootInstallBtn');
     const bootUninst = document.getElementById('bootUninstallBtn');
-    bootBadge.className = 'badge ' + (d.bootAutoApplyEnabled ? 'ok' : '');
-    bootBadge.textContent = d.bootAutoApplyEnabled ? 'ACTIVE ON EVERY BOOT' : 'Not Installed';
+    const bootDetailEl = document.getElementById('bootGuardDetail');
+    const sevClass = (bSt && bSt.severity && bSt.severity !== 'muted') ? bSt.severity : (d.bootAutoApplyEnabled ? 'ok' : '');
+    bootBadge.className = 'badge ' + sevClass;
+    bootBadge.textContent = (bSt && bSt.statusLabel) ? bSt.statusLabel : (d.bootAutoApplyEnabled ? 'ACTIVE ON EVERY BOOT' : 'Not Installed');
+    if (bootDetailEl) { bootDetailEl.textContent = (bSt && bSt.detail) ? bSt.detail : ''; }
     if (!isLocalHost) {
       bootInst.style.display = 'none';
       bootUninst.style.display = 'none';
     } else {
-      bootInst.style.display = d.bootAutoApplyEnabled ? 'none' : 'inline-flex';
-      bootUninst.style.display = d.bootAutoApplyEnabled ? 'inline-flex' : 'none';
+      const canInstallOrReenable = (!bSt || !bSt.isActive);
+      bootInst.style.display = canInstallOrReenable ? 'inline-flex' : 'none';
+      bootInst.textContent = (bSt && bSt.installed && !bSt.isActive) ? 'Re-Enable / Repair Boot Auto-Apply' : 'Enable Auto-Apply on Windows Boot';
+      bootUninst.style.display = (bSt && bSt.installed) ? 'inline-flex' : 'none';
     }
+    const dialBadge = document.getElementById('safetyDialBadge');
+    if (dialBadge) {
+      dialBadge.textContent = latestUserSafetyAdd > 0 ? (`+${latestUserSafetyAdd} Safer`) : '+0 Exact';
+      dialBadge.className = 'badge ' + (latestUserSafetyAdd > 0 ? 'ok' : '');
+    }
+    document.querySelectorAll('#safetyDialPills .dial-pill[data-add]').forEach(el => {
+      el.classList.toggle('active', Number(el.dataset.add) === latestUserSafetyAdd);
+      el.disabled = !isLocalHost;
+    });
 
     const bg = d.biosGuide || {};
     const pbo = d.pboEnvelope || {};
@@ -1574,7 +1949,7 @@ async function loadStatus() {
     { l: 'Average Final CO', v: avgCo, s: cores.length ? `Range: ${Math.min(...cores.map(c=>c.finalCo))} to ${Math.max(...cores.map(c=>c.finalCo))}` : 'Start a run to discover' },
     { l: 'PBO Envelope', v: pboTxt, s: d.pboEnvelope?.selectedName || 'Phase 1 sweep' },
     { l: 'All-Core MicroBench', v: acFin ? Math.round(acFin).toLocaleString() + ' ops/s' : 'Pending', s: d.finalBench ? 'Final verified' : (d.baseline ? 'Baseline CO=0' : 'Awaiting Phase 0') },
-    { l: 'Soak & Safety', v: soakHrs + 'h', s: `${(d.crashHistory||[]).length} events • Boot Auto-Apply: ${d.bootAutoApplyEnabled ? 'ON' : 'OFF'}` }
+    { l: 'Soak & Safety', v: soakHrs + 'h', s: `${(d.crashHistory||[]).length} events • Boot: ${(bSt && bSt.statusLabel) ? bSt.statusLabel : (d.bootAutoApplyEnabled ? 'ON' : 'OFF')}` }
   ];
   document.getElementById('kpiGrid').innerHTML = kpis.map(k =>
     `<div class="card"><div class="kpi-lbl">${esc(k.l)}</div><div class="kpi-val">${esc(k.v)}</div><div class="kpi-sub">${esc(k.s)}</div></div>`
@@ -1586,6 +1961,9 @@ async function loadStatus() {
       const ccdHtml = String(c.ccdLabel||'').includes('V-Cache')
         ? `<span class="badge vcache">${esc(c.ccdLabel)}</span>`
         : `<span class="mono" style="color:var(--muted)">${esc(c.ccdLabel)}</span>`;
+      const adjTag = (c.discoveredFinalCo !== undefined && c.discoveredFinalCo !== c.finalCo)
+        ? ` <span style="color:var(--muted);font-size:11px;">(disc ${fmtCo(c.discoveredFinalCo)})</span>`
+        : '';
       return `<tr>
         <td><strong>Core ${c.logicalCore}</strong></td>
         <td>${ccdHtml}</td>
@@ -1595,11 +1973,13 @@ async function loadStatus() {
         <td class="num mono">${fmtCo(c.perfKnee)}</td>
         <td class="num mono">${fmtCo(c.deepIsolatedLimit)}</td>
         <td class="num mono">${fmtCo(c.combinedLimit)}</td>
-        <td class="num"><span class="co-pill mono">${fmtCo(c.finalCo)}</span></td>
+        <td class="num"><span class="co-pill mono">${fmtCo(c.finalCo)}</span>${adjTag}</td>
         <td class="mono">${esc(c.biosSign)} ${c.biosMagnitude}</td>
         <td class="num">${c.hardCrashes} / ${c.softErrors}</td>
       </tr>`;
     }).join('');
+  } else {
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:18px;">No active or saved run state yet.</td></tr>';
   }
 
   const histCard = document.getElementById('historyCard');
@@ -1608,17 +1988,23 @@ async function loadStatus() {
     histCard.style.display = 'block';
     document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
       const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+      const cpuLbl = esc(h.cpuName || '—');
       const profLbl = h.upgradedFromProfile
         ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>`
         : esc(h.profileName || '');
+      const rankLbl = (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && h.siliconTier)
+        ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(h.siliconTier)})</span>`
+        : (h.siliconTier ? `<span class="badge">${esc(h.siliconTier)}</span>` : '—');
       const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
       const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
       return `<tr>
         <td class="mono">${esc(dt)}</td>
+        <td style="font-size:12px;">${cpuLbl}</td>
         <td><strong>${profLbl}</strong></td>
         <td class="num">${esc(h.soakHours ?? 0)}h</td>
         <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
         <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+        <td>${rankLbl}</td>
         <td class="num mono">${acVal}</td>
         <td class="num mono">${ycVal}</td>
         <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
@@ -1642,6 +2028,11 @@ async function loadTelemetry() {
     document.getElementById('clkLatest').textContent = `Eff ${(parseFloat(last.EffectiveMhz)||0).toFixed(0)} / Rep ${(parseFloat(last.ReportedMhz)||0).toFixed(0)} MHz`;
     renderSparkline('tempChart', temps, { color: '#f97316', unit: '°C', refLine: effectiveMaxTempC, refLabel: 'Cap ' + effectiveMaxTempC + '°C', minV: 30 });
     renderSparkline('clkChart', effs, { color: '#38bdf8', values2: reps, color2: '#a78bfa', unit: '' });
+  } else {
+    document.getElementById('tempLatest').textContent = '—';
+    document.getElementById('clkLatest').textContent = '—';
+    document.getElementById('tempChart').innerHTML = '<div class="subtitle" style="padding:28px 0;text-align:center;">No telemetry samples for this run yet.</div>';
+    document.getElementById('clkChart').innerHTML = '<div class="subtitle" style="padding:28px 0;text-align:center;">No telemetry samples for this run yet.</div>';
   }
 }
 
@@ -1831,7 +2222,22 @@ function Invoke-HandleRequest {
             $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
             $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
             $result = Invoke-BootProfileApi -BodyText $bodyText
-            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 6 -Compress)
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
+            return
+        }
+        if ($method -eq 'POST' -and $path -eq '/api/safety-dial') {
+            if (-not (Test-IsLoopbackClient -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Safety Margin Dial can only be changed from the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
+            if (-not (Test-PostCsrfSafe -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
+                return
+            }
+            $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+            $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $result = Invoke-SafetyDialApi -BodyText $bodyText
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
             return
         }
         if ($method -eq 'POST' -and $path -eq '/api/stop') {
@@ -1952,6 +2358,21 @@ if ($SelfTest) {
             throw "SelfTest POST /api/boot-profile invalid action expected HTTP 400, got $($rBootBadAct.StatusCode)"
         }
 
+        $rDialNoCsrf = & $invokeTest 'POST' '/api/safety-dial' '{"action":"set","userSafetyAddCo":2,"noLiveApply":true}' @{}
+        if ($rDialNoCsrf.StatusCode -ne 403) {
+            throw "SelfTest POST /api/safety-dial without CSRF expected HTTP 403, got $($rDialNoCsrf.StatusCode)"
+        }
+
+        $rDialBadVal = & $invokeTest 'POST' '/api/safety-dial' '{"action":"set","userSafetyAddCo":99,"noLiveApply":true}' @{ 'X-Undervolty-UI' = '1' }
+        if ($rDialBadVal.StatusCode -ne 400) {
+            throw "SelfTest POST /api/safety-dial out-of-range margin expected HTTP 400, got $($rDialBadVal.StatusCode)"
+        }
+
+        $rDialBadMap = & $invokeTest 'POST' '/api/safety-dial' '{"action":"set","userSafetyAddCo":2,"coreAdjustMap":"bad;cmd","noLiveApply":true}' @{ 'X-Undervolty-UI' = '1' }
+        if ($rDialBadMap.StatusCode -ne 400) {
+            throw "SelfTest POST /api/safety-dial invalid coreAdjustMap expected HTTP 400, got $($rDialBadMap.StatusCode)"
+        }
+
         $rDoc = & $invokeTest 'GET' '/api/doctor'
         $jDoc = $rDoc.Body | ConvertFrom-Json
         $docChecks = @(Get-Prop $jDoc 'checks' @())
@@ -1989,23 +2410,47 @@ if ($SelfTest) {
             throw "SelfTest POST /api/launch invalid profile expected HTTP 400, got $($rBadLaunch.StatusCode)"
         }
 
-        # Stop check: Verify POST /api/stop writes stop.requested into an isolated temp state dir (zero repo pollution!)
+        # Stop & Safety Dial check: isolated temp state dir (zero repo pollution!)
         $origStateDir = $cfg.Paths.StateDir
+        $origStateFile = $cfg.Paths.StateFile
+        $origReportsDir = $cfg.Paths.ReportsDir
         $tmpStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "uf-webstop-selftest-$PID"
         try {
             $cfg.Paths.StateDir = $tmpStopDir
+            $cfg.Paths.StateFile = Join-Path $tmpStopDir 'state.json'
+            $cfg.Paths.ReportsDir = Join-Path $tmpStopDir 'reports'
+            New-Item -ItemType Directory -Force -Path $tmpStopDir, $cfg.Paths.ReportsDir | Out-Null
+
             $rStop = & $invokeTest 'POST' '/api/stop' '' @{ 'X-Undervolty-UI' = '1' }
             $jStop = $rStop.Body | ConvertFrom-Json
             if ($rStop.StatusCode -ne 200 -or -not (Get-Prop $jStop 'stopRequested' $false) -or -not (Test-Path (Join-Path $tmpStopDir 'stop.requested'))) {
                 throw "SelfTest POST /api/stop failed to write stop.requested (HTTP $($rStop.StatusCode))"
             }
+
+            # Verify POST /api/safety-dial (noLiveApply) updates state.json preserving discoveredFinalCo & clamping at 0!
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true
+                startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 9 9950X3D'; cpuid = '0x00B40F40'; physicalCores = 2; isX3d = $true; archGeneration = 'Zen5'; coMax = 5; effectiveMaxTempC = 90.0 }
+                cores = [ordered]@{
+                    '0' = [ordered]@{ logicalCore = 0; ccd = 0; physicalSlot = 0; cppcPerfRank = 200; finalRecommendedCo = -30; hardCrashes = 0; softErrors = 0 }
+                    '1' = [ordered]@{ logicalCore = 1; ccd = 0; physicalSlot = 1; cppcPerfRank = 190; finalRecommendedCo = -1; hardCrashes = 0; softErrors = 0 }
+                }
+            })
+            $rDialOk = & $invokeTest 'POST' '/api/safety-dial' '{"action":"set","userSafetyAddCo":3,"coreAdjustMap":"0:2","noLiveApply":true}' @{ 'X-Undervolty-UI' = '1' }
+            $jDialOk = $rDialOk.Body | ConvertFrom-Json
+            if ($rDialOk.StatusCode -ne 200 -or (-not (Get-Prop $jDialOk 'ok' $false)) -or [string](Get-Prop $jDialOk 'coMap' '') -ne '0:-25,1:0') {
+                throw "SelfTest POST /api/safety-dial expected coMap='0:-25,1:0', got HTTP $($rDialOk.StatusCode) body=$($rDialOk.Body)"
+            }
         }
         finally {
             $cfg.Paths.StateDir = $origStateDir
+            $cfg.Paths.StateFile = $origStateFile
+            $cfg.Paths.ReportsDir = $origReportsDir
             Remove-Item -Path $tmpStopDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
-        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, CSP/XFO, /api/status, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch 400 allowlist, POST /api/stop sentinel)." -ForegroundColor Green
+        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, CSP/XFO, /api/status, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch 400 allowlist, POST /api/safety-dial, POST /api/stop sentinel)." -ForegroundColor Green
         exit 0
     }
     finally {

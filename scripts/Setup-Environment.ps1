@@ -195,6 +195,62 @@ function Install-ZenStatesCoreSource {
     throw "Failed to download ZenStates-Core source ($shaLower) via GitHub HTTPS ZIP or git. Check your internet connection and re-run setup."
 }
 
+function Install-PrebuiltSmuCtlRelease {
+    param(
+        [Parameter(Mandatory)][string]$DestinationDir,
+        [string]$ReleaseUrl = 'https://github.com/NessDan/Undervolty/releases/latest/download/SmuCtl-win-x64.zip',
+        [string]$LocalZipOverride = ''
+    )
+    $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-smuctl-rel-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+    try {
+        $zipFile = ''
+        $minBytes = 100000
+        if (-not [string]::IsNullOrWhiteSpace($LocalZipOverride)) {
+            $zipFile = $LocalZipOverride
+            $minBytes = 16
+        }
+        else {
+            $dlZip = Join-Path $stageRoot 'SmuCtl-win-x64.zip'
+            Write-Host "[2/8] Checking prebuilt GitHub Release SmuCtl-win-x64.zip (skips .NET SDK download when available)..." -ForegroundColor Yellow
+            $dlOk = $false
+            try {
+                Invoke-WebRequest -Uri $ReleaseUrl -OutFile $dlZip -UseBasicParsing -TimeoutSec 25 -ErrorAction Stop
+                if ((Test-Path -Path $dlZip) -and (Get-Item -Path $dlZip).Length -gt $minBytes) { $dlOk = $true }
+            }
+            catch {
+                $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+                if (Test-Path -Path $curlExe) {
+                    try {
+                        & $curlExe -fsSL --max-time 25 -o $dlZip $ReleaseUrl 2>$null
+                        if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $dlZip) -and (Get-Item -Path $dlZip).Length -gt $minBytes) { $dlOk = $true }
+                    } catch {}
+                }
+            }
+            if ($dlOk) { $zipFile = $dlZip }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($zipFile) -and (Test-Path -Path $zipFile)) {
+            $extDir = Join-Path $stageRoot 'extracted'
+            Expand-Archive -Path $zipFile -DestinationPath $extDir -Force
+            $foundExe = Get-ChildItem -Path $extDir -Filter 'SmuCtl.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $foundExe) {
+                New-Item -ItemType Directory -Force -Path $DestinationDir | Out-Null
+                Copy-Item -Path (Join-Path $foundExe.Directory.FullName '*') -Destination $DestinationDir -Recurse -Force
+                $destExe = Join-Path $DestinationDir 'SmuCtl.exe'
+                if ((Test-Path -Path $destExe) -and (Get-Item -Path $destExe).Length -ge $minBytes) {
+                    return $true
+                }
+            }
+        }
+    }
+    catch {}
+    finally {
+        Remove-Item -Path $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $false
+}
+
 function Resolve-DotnetSdkTfm {
     $dotnetDir = Join-Path $env:ProgramFiles 'dotnet'
     $dotnetExe = Join-Path $dotnetDir 'dotnet.exe'
@@ -271,25 +327,67 @@ if ($prebuiltSmuCtl -and (-not $ForceRebuild) -and ($prebuiltUpToDate -or [strin
     Write-Host "[2/8] Using existing SmuCtl.exe at $($cfg.Paths.SmuCtlExe) (up-to-date; pass -ForceRebuild to rebuild from source)." -ForegroundColor Green
 }
 else {
-    if ([string]::IsNullOrWhiteSpace($targetTfm)) {
-        $winget = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
-        if ($null -ne $winget) {
-            Write-Host "[2/8] .NET SDK not found — auto-installing Microsoft .NET 10 SDK via winget..." -ForegroundColor Yellow
-            & winget install --id Microsoft.DotNet.SDK.10 -e --accept-source-agreements --accept-package-agreements
-            $targetTfm = Resolve-DotnetSdkTfm
+    $downloadedPrebuilt = $false
+    if ((-not $ForceRebuild) -and [string]::IsNullOrWhiteSpace($targetTfm)) {
+        $downloadedPrebuilt = Install-PrebuiltSmuCtlRelease -DestinationDir (Join-Path $root 'bin\SmuCtl')
+        if ($downloadedPrebuilt) {
+            Write-Host "[OK] Installed prebuilt SmuCtl.exe from GitHub Release (zero .NET SDK install required!)." -ForegroundColor Green
         }
     }
-    if ([string]::IsNullOrWhiteSpace($targetTfm)) {
-        throw ".NET 8/9/10 SDK is required to build SmuCtl.exe from source (not found in PATH / 'dotnet --list-sdks'). Install it with: winget install --id Microsoft.DotNet.SDK.10 -e"
+
+    if (-not $downloadedPrebuilt) {
+        if ([string]::IsNullOrWhiteSpace($targetTfm)) {
+            $winget = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
+            if ($null -ne $winget) {
+                Write-Host "[2/8] .NET SDK not found — auto-installing Microsoft .NET 10 SDK via winget..." -ForegroundColor Yellow
+                & winget install --id Microsoft.DotNet.SDK.10 -e --accept-source-agreements --accept-package-agreements
+                $targetTfm = Resolve-DotnetSdkTfm
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($targetTfm)) {
+            throw ".NET 8/9/10 SDK is required to build SmuCtl.exe from source (not found in PATH / 'dotnet --list-sdks'). Install it with: winget install --id Microsoft.DotNet.SDK.10 -e"
+        }
+        if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
+            Install-ZenStatesCoreSource -DestinationDir $zsSrcDir -CommitSha $zsPinCommit
+        }
+        Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
+        Write-Host "[2/8] Building SmuCtl.exe ($targetTfm Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
+        & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release "-p:SmuCtlTfm=$targetTfm" -o (Join-Path $root 'bin\SmuCtl') --nologo
+        if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
+        Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
     }
-    if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj'))) {
-        Install-ZenStatesCoreSource -DestinationDir $zsSrcDir -CommitSha $zsPinCommit
+}
+
+# 2b. Build zero-install native Windows Desktop & System Tray App (bin\Undervolty\Undervolty.exe) if Build-UndervoltyApp.ps1 exists
+$buildAppScript = Join-Path $root 'scripts\Build-UndervoltyApp.ps1'
+if (Test-Path -Path $buildAppScript) {
+    $appExePath = Join-Path $root 'bin\Undervolty\Undervolty.exe'
+    $needAppBuild = $ForceRebuild -or (-not (Test-Path -Path $appExePath))
+    if (-not $needAppBuild) {
+        try {
+            $appExeUtc = (Get-Item -Path $appExePath).LastWriteTimeUtc
+            $appSrcDir = Join-Path $root 'src\UndervoltyApp'
+            if (Test-Path -Path $appSrcDir) {
+                $newestAppSrc = Get-ChildItem -Path $appSrcDir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+                if ($null -ne $newestAppSrc -and $newestAppSrc.LastWriteTimeUtc -gt $appExeUtc) { $needAppBuild = $true }
+            }
+        } catch {}
     }
-    Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
-    Write-Host "[2/8] Building SmuCtl.exe ($targetTfm Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
-    & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release "-p:SmuCtlTfm=$targetTfm" -o (Join-Path $root 'bin\SmuCtl') --nologo
-    if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
-    Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
+    if ($needAppBuild) {
+        try {
+            Write-Host "[2b/8] Building native Undervolty Desktop & System Tray App (bin\Undervolty\Undervolty.exe)..." -ForegroundColor Yellow
+            & $buildAppScript
+            if (Test-Path -Path $appExePath) {
+                Write-Host "[OK] Built $appExePath" -ForegroundColor Green
+            }
+        }
+        catch {
+            Write-Warning "Optional Undervolty Desktop App build failed ($($_.Exception.Message)); CLI and Web Control Center remain fully functional."
+        }
+    }
+    else {
+        Write-Host "[2b/8] Native Undervolty.exe already up-to-date ($appExePath)." -ForegroundColor Green
+    }
 }
 
 # 3. Stage y-cruncher & Prime95 into vendor\ (with automatic 7-Zip / 7zr.exe handling)
@@ -303,7 +401,8 @@ if ($needYc) {
         -ConfiguredFallback ([string](Get-Prop $cfg.Raw.tools 'fallbackYCruncherDir' ''))
     if ($fallbackYc) {
         Write-Host "[3/8] Staging y-cruncher from local CoreCycler installation ($fallbackYc)..." -ForegroundColor Yellow
-        Copy-Item -Path $fallbackYc -Destination $vendorYc -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $vendorYc | Out-Null
+        Copy-Item -Path (Join-Path $fallbackYc '*') -Destination $vendorYc -Recurse -Force
         $needYc = $false
     }
 }
@@ -312,7 +411,8 @@ if ($needP95) {
         -ConfiguredFallback ([string](Get-Prop $cfg.Raw.tools 'fallbackPrime95Dir' ''))
     if ($fallbackP95) {
         Write-Host "[3/8] Staging Prime95 from local CoreCycler installation ($fallbackP95)..." -ForegroundColor Yellow
-        Copy-Item -Path $fallbackP95 -Destination $vendorP95 -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $vendorP95 | Out-Null
+        Copy-Item -Path (Join-Path $fallbackP95 '*') -Destination $vendorP95 -Recurse -Force
         $needP95 = $false
     }
 }
@@ -332,12 +432,14 @@ if ($needYc -or $needP95) {
     if ($needYc) {
         $ycHit = Get-ChildItem -Path $extractRoot -Filter 'y-cruncher.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -eq $ycHit) { throw "Could not locate y-cruncher.exe inside extracted archive '$extractRoot'." }
-        Copy-Item -Path $ycHit.Directory.FullName -Destination $vendorYc -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $vendorYc | Out-Null
+        Copy-Item -Path (Join-Path $ycHit.Directory.FullName '*') -Destination $vendorYc -Recurse -Force
     }
     if ($needP95) {
         $p95Hit = Get-ChildItem -Path $extractRoot -Filter 'prime95.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -eq $p95Hit) { throw "Could not locate prime95.exe inside extracted archive '$extractRoot'." }
-        Copy-Item -Path $p95Hit.Directory.FullName -Destination $vendorP95 -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $vendorP95 | Out-Null
+        Copy-Item -Path (Join-Path $p95Hit.Directory.FullName '*') -Destination $vendorP95 -Recurse -Force
     }
 }
 Write-Host "[OK] Stress binaries staged under vendor\." -ForegroundColor Green

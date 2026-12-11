@@ -100,7 +100,7 @@ function Get-WheaEventsSince {
     catch {
         # No matching WHEA events throws an exception in Get-WinEvent on some builds; safe to ignore
     }
-    return $results.ToArray()
+    return ,$results.ToArray()
 }
 
 function Get-CrashForensicsSince {
@@ -132,12 +132,12 @@ function Get-CrashForensicsSince {
             if ($ev.Id -eq 1001 -and $ev.ProviderName -match 'BugCheck|WER') {
                 $bugchecks.Add($summary)
             }
-            elseif ($ev.Id -in @(41, 6008)) {
+            elseif (($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or ($ev.Id -eq 6008 -and $ev.ProviderName -eq 'EventLog')) {
                 $unexpectedShutdowns.Add($summary)
             }
         }
     }
-    catch { /* no events */ }
+    catch { <# no events #> }
 
     $attributedCore = -1
     $wheaWithCore = $whea | Where-Object { $_.LogicalCore -ge 0 } | Select-Object -First 1
@@ -393,12 +393,19 @@ function Wait-StressProcessWithWatchdog {
 
 function Select-ClockStretchKnee {
     param(
-        [Parameter(Mandatory)][object[]]$CurvePoints,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$CurvePoints,
         [Parameter(Mandatory)][int]$RoughLimit,
         [double]$MinStretchRatio = 0.965,
         [double]$PerfDropPct = 1.5
     )
-    $sorted = @($CurvePoints | Sort-Object { [int](Get-Prop $_ 'co' 0) } -Descending)
+    $sorted = @($CurvePoints | Where-Object { $null -ne $_ } | Sort-Object { [int](Get-Prop $_ 'co' 0) } -Descending)
+    if ($sorted.Count -eq 0) {
+        return [PSCustomObject]@{
+            KneeCo      = $RoughLimit
+            PeakScore   = 0.0
+            TriggeredAt = $null
+        }
+    }
     $bestScore = 0.0
     $kneeCo = $RoughLimit
     $triggeredPt = $null

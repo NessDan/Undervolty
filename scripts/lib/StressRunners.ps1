@@ -36,7 +36,7 @@ function Get-LogicalThreadsForCores {
             $threads.Add($c * $ThreadsPerCore)
         }
     }
-    return $threads.ToArray()
+    return ,$threads.ToArray()
 }
 
 function Invoke-SimulatedStressOutcome {
@@ -210,7 +210,7 @@ function Invoke-YCruncherStress {
     $stderrLog = Join-Path $workDir 'stderr.log'
     Remove-Item $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
 
-    $logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
+    $logicalThreads = @(Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt)
     $effectiveTests = @($Tests)
     $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 8))
     if ($effectiveTests.Count -gt $maxTestsForDuration) {
@@ -326,7 +326,7 @@ function Invoke-Prime95Stress {
     $resultsFile = Join-Path $workDir 'results.txt'
     Remove-Item $resultsFile -Force -ErrorAction SilentlyContinue
 
-    $logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
+    $logicalThreads = @(Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt)
     $threadCount = $logicalThreads.Count
     $mask = Get-AffinityMaskForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
     $maskHex = '0x{0:X}' -f $mask
@@ -456,7 +456,9 @@ function Invoke-PulseStress {
             -ExpectNaturalExit
     }
     finally {
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
         $stdout = if ($stdoutTask.Wait(2000)) { $stdoutTask.Result } else { '' }
+        $null = $stderrTask.Wait(1000)
         $proc.Dispose()
     }
 
@@ -469,7 +471,7 @@ function Invoke-PulseStress {
                 $result.Reason = "Pulse checksum mismatch: $(Get-Prop $j 'firstError' 'unknown')"
             }
         }
-        catch { /* ignore non-json tail */ }
+        catch { <# ignore non-json tail #> }
     }
 
     return $result
@@ -517,39 +519,62 @@ function Invoke-PerCoreMicroBench {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
 
-    # Wait 1.5s for boost steady-state, then take mid-load telemetry samples
-    Start-Sleep -Milliseconds 1500
     $repVals = [System.Collections.Generic.List[double]]::new()
     $effVals = [System.Collections.Generic.List[double]]::new()
     $srVals = [System.Collections.Generic.List[double]]::new()
     $tempVals = [System.Collections.Generic.List[double]]::new()
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+    $timeoutSec = [Math]::Max(45, $DurationSec + 30)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $outText = ''
+    $exitCode = -1
 
-    while (-not $proc.HasExited) {
-        try {
-            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
-            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            if ($null -ne $lat) {
-                $tVal = Get-MaxDieTempC -TelemetryLatest $lat
-                if ($null -ne $tVal) { $tempVals.Add([double]$tVal) }
-                $cTel = @(Get-Prop $lat 'cores' @()) | Where-Object { [int](Get-Prop $_ 'logicalCore' -1) -eq $Core } | Select-Object -First 1
-                if ($null -ne $cTel) {
-                    $repVal = Get-Prop $cTel 'reportedClockMhz'
-                    $effVal = Get-Prop $cTel 'activeClockMhz'
-                    $srVal  = Get-Prop $cTel 'stretchRatio'
-                    if ($null -ne $repVal) { $repVals.Add([double]$repVal) }
-                    if ($null -ne $effVal) { $effVals.Add([double]$effVal) }
-                    if ($null -ne $srVal)  { $srVals.Add([double]$srVal) }
+    try {
+        # Wait up to 1.5s for boost steady-state while watching for early exit / stop.requested
+        for ($w = 0; $w -lt 6 -and (-not $proc.HasExited); $w++) {
+            if (Test-Path -Path $stopSentinel) { break }
+            Start-Sleep -Milliseconds 250
+        }
+
+        while (-not $proc.HasExited) {
+            if ((Test-Path -Path $stopSentinel) -or ($sw.Elapsed.TotalSeconds -ge $timeoutSec)) {
+                Stop-ProcessTreeSafe -Process $proc
+                break
+            }
+            try {
+                $tel = Get-SmuTelemetry -Config $Config -IntervalMs 400
+                $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+                if ($null -ne $lat) {
+                    $tVal = Get-MaxDieTempC -TelemetryLatest $lat
+                    if ($null -ne $tVal) { $tempVals.Add([double]$tVal) }
+                    $cTel = @(Get-Prop $lat 'cores' @()) | Where-Object { [int](Get-Prop $_ 'logicalCore' -1) -eq $Core } | Select-Object -First 1
+                    if ($null -ne $cTel) {
+                        $repVal = Get-Prop $cTel 'reportedClockMhz'
+                        $effVal = Get-Prop $cTel 'activeClockMhz'
+                        $srVal  = Get-Prop $cTel 'stretchRatio'
+                        if ($null -ne $repVal) { $repVals.Add([double]$repVal) }
+                        if ($null -ne $effVal) { $effVals.Add([double]$effVal) }
+                        if ($null -ne $srVal)  { $srVals.Add([double]$srVal) }
+                    }
                 }
             }
+            catch { <# best-effort telemetry during microbench #> }
+            Start-Sleep -Milliseconds 250
         }
-        catch { /* best-effort telemetry during microbench */ }
-        Start-Sleep -Milliseconds 250
-    }
 
-    $outText = if ($outTask.Wait(3000)) { $outTask.Result } else { '' }
-    $exitCode = $proc.ExitCode
-    $proc.Dispose()
+        if ($proc.HasExited) {
+            $outText = if ($outTask.Wait(3000)) { $outTask.Result } else { '' }
+            $null = $errTask.Wait(1000)
+            $exitCode = $proc.ExitCode
+        }
+    }
+    finally {
+        $sw.Stop()
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $proc.Dispose()
+    }
 
     $j = $null
     try { $j = $outText | ConvertFrom-Json } catch {}
@@ -599,25 +624,47 @@ function Invoke-AllCoreMicroBench {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+    $timeoutSec = [Math]::Max(45, $DurationSec + 30)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $outText = ''
+    $exitCode = -1
 
-    Start-Sleep -Milliseconds 1000
-    while (-not $proc.HasExited) {
-        try {
-            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 350
-            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
-            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
-                $peakTemp = [double]$tVal
-            }
+    try {
+        for ($w = 0; $w -lt 4 -and (-not $proc.HasExited); $w++) {
+            if (Test-Path -Path $stopSentinel) { break }
+            Start-Sleep -Milliseconds 250
         }
-        catch { /* best-effort telemetry during all-core microbench */ }
-        Start-Sleep -Milliseconds 250
-    }
+        while (-not $proc.HasExited) {
+            if ((Test-Path -Path $stopSentinel) -or ($sw.Elapsed.TotalSeconds -ge $timeoutSec)) {
+                Stop-ProcessTreeSafe -Process $proc
+                break
+            }
+            try {
+                $tel = Get-SmuTelemetry -Config $Config -IntervalMs 350
+                $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+                $tVal = Get-MaxDieTempC -TelemetryLatest $lat
+                if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                    $peakTemp = [double]$tVal
+                }
+            }
+            catch { <# best-effort telemetry during all-core microbench #> }
+            Start-Sleep -Milliseconds 250
+        }
 
-    $outText = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
-    $exitCode = $proc.ExitCode
-    $proc.Dispose()
+        if ($proc.HasExited) {
+            $outText = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+            $null = $errTask.Wait(1000)
+            $exitCode = $proc.ExitCode
+        }
+    }
+    finally {
+        $sw.Stop()
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $proc.Dispose()
+    }
 
     $j = $null
     try { $j = $outText | ConvertFrom-Json } catch {}
@@ -695,21 +742,41 @@ function Invoke-YCruncherBench {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
-    while (-not $proc.HasExited) {
-        try {
-            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
-            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
-            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
-                $peakTemp = [double]$tVal
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+    $timeoutSec = 300
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $out = ''
+    $code = -1
+
+    try {
+        while (-not $proc.HasExited) {
+            if ((Test-Path -Path $stopSentinel) -or ($sw.Elapsed.TotalSeconds -ge $timeoutSec)) {
+                Stop-ProcessTreeSafe -Process $proc
+                break
             }
-        } catch {}
-        Start-Sleep -Milliseconds 300
+            try {
+                $tel = Get-SmuTelemetry -Config $Config -IntervalMs 300
+                $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+                $tVal = Get-MaxDieTempC -TelemetryLatest $lat
+                if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                    $peakTemp = [double]$tVal
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 300
+        }
+        if ($proc.HasExited) {
+            $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+            $null = $errTask.Wait(1000)
+            $code = $proc.ExitCode
+        }
     }
-    $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
-    $code = $proc.ExitCode
-    $proc.Dispose()
+    finally {
+        $sw.Stop()
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $proc.Dispose()
+    }
     Remove-Item (Join-Path $workDir 'Pi - *.txt') -Force -ErrorAction SilentlyContinue
 
     $compSec = 0.0
