@@ -1616,7 +1616,8 @@ try {
     $pkgCgCount = if ($wxsXml) { $wxsXml.Wix.Package.SelectNodes("*[local-name()='ComponentGroup']").Count } else { -1 }
     $fragCgCount = if ($wxsXml) { $wxsXml.Wix.SelectNodes("*[local-name()='Fragment']/*[local-name()='ComponentGroup']").Count } else { -1 }
     $iconId = if ($wxsXml) { [string]$wxsXml.Wix.Package.Icon.Id } else { '' }
-    Assert-True ($pkgCgCount -eq 0 -and $fragCgCount -eq 2 -and $iconId -eq 'UndervoltyIcon.exe') "WiX v5 Undervolty.wxs places ComponentGroups inside Fragment (not Package) and uses ICE50 .exe Icon Id (pkgCg=$pkgCgCount, fragCg=$fragCgCount, icon=$iconId)"
+    $noDupArpNoModify = ($wxsRaw -notmatch 'Id="ARPNOMODIFY"')
+    Assert-True ($pkgCgCount -eq 0 -and $fragCgCount -eq 2 -and $iconId -eq 'UndervoltyIcon.exe' -and $noDupArpNoModify) "WiX v5 Undervolty.wxs places ComponentGroups inside Fragment (not Package), uses ICE50 .exe Icon Id, and avoids duplicate ARPNOMODIFY (pkgCg=$pkgCgCount, fragCg=$fragCgCount, icon=$iconId)"
 
     $appBinExe = Join-Path $repoRoot 'bin\Undervolty\Undervolty.exe'
     if (Test-Path -Path $appBinExe) {

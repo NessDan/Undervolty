@@ -318,7 +318,6 @@ try {
     <Property Id="ARPPRODUCTICON" Value="UndervoltyIcon.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/NessDan/Undervolty" />
     <Property Id="ARPHELPLINK" Value="https://github.com/NessDan/Undervolty/issues" />
-    <Property Id="ARPNOMODIFY" Value="1" />
 
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$escLicRtf" />
