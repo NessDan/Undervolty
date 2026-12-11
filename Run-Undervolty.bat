@@ -34,12 +34,12 @@ if not exist "%UV_APP_EXE%" (
     if exist "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" (
         if exist "%UV_ROOT%\src\UndervoltyApp\Program.cs" (
             if not exist "%UV_ROOT%\bin\Undervolty" mkdir "%UV_ROOT%\bin\Undervolty" >nul 2>&1
-            set "UV_ICON_FLAG="
             if exist "%UV_ROOT%\src\UndervoltyApp\Undervolty.ico" (
                 copy /y "%UV_ROOT%\src\UndervoltyApp\Undervolty.ico" "%UV_ROOT%\bin\Undervolty\Undervolty.ico" >nul 2>&1
-                set "UV_ICON_FLAG=/win32icon:%UV_ROOT%\bin\Undervolty\Undervolty.ico"
+                "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ "/win32manifest:%UV_ROOT%\src\UndervoltyApp\app.manifest" "/win32icon:%UV_ROOT%\bin\Undervolty\Undervolty.ico" "/out:%UV_APP_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_ROOT%\src\UndervoltyApp\*.cs" >nul 2>&1
+            ) else (
+                "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ "/win32manifest:%UV_ROOT%\src\UndervoltyApp\app.manifest" "/out:%UV_APP_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_ROOT%\src\UndervoltyApp\*.cs" >nul 2>&1
             )
-            "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ "/win32manifest:%UV_ROOT%\src\UndervoltyApp\app.manifest" %UV_ICON_FLAG% "/out:%UV_APP_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_ROOT%\src\UndervoltyApp\*.cs" >nul 2>&1
         )
     )
 )

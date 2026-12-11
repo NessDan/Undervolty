@@ -28,12 +28,12 @@ if "%NEED_BUILD%"=="1" (
         exit /b 1
     )
     if not exist "%UV_BIN%" mkdir "%UV_BIN%" >nul 2>&1
-    set "ICON_ARG="
     if exist "%UV_SRC_ICO%" (
         copy /y "%UV_SRC_ICO%" "%UV_ICO%" >nul 2>&1
-        set "ICON_ARG=/win32icon:%UV_ICO%"
+        "%UV_CSC%" /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/win32manifest:%UV_MANIFEST%" "/win32icon:%UV_ICO%" "/out:%UV_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_SRC%\*.cs"
+    ) else (
+        "%UV_CSC%" /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/win32manifest:%UV_MANIFEST%" "/out:%UV_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_SRC%\*.cs"
     )
-    "%UV_CSC%" /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ "/win32manifest:%UV_MANIFEST%" %ICON_ARG% "/out:%UV_EXE%" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Web.Extensions.dll "%UV_SRC%\*.cs"
     if errorlevel 1 (
         echo [ERROR] Failed to compile Undervolty.exe.
         pause

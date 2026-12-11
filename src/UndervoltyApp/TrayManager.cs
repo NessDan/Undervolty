@@ -212,25 +212,36 @@ namespace Undervolty.App
             RefreshSnapshotLightweight();
             if (_latestSnapshot != null && _latestSnapshot.StartupAutoApplyEffective)
             {
-                StateService.UnregisterUserTrayStartup();
-                RunQuickElevated("-Uninstall -RemoveTrayStartup");
+                RunQuickElevated(
+                    "-Uninstall -RemoveTrayStartup",
+                    delegate { StateService.UnregisterUserTrayStartup(); });
             }
             else
             {
                 string exePath = StateService.ResolveExePath(_repoRoot);
-                StateService.RegisterUserTrayStartup(_repoRoot, exePath);
                 string sid = StateService.GetCurrentUserSid();
                 string sidArg = string.IsNullOrEmpty(sid) ? string.Empty : string.Format(" -OwnerUserSid \"{0}\"", sid);
-                RunQuickElevated("-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately");
+                RunQuickElevated(
+                    "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately",
+                    delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); });
             }
         }
 
         private void RunQuickElevated(string args)
         {
+            RunQuickElevated(args, null);
+        }
+
+        private void RunQuickElevated(string args, Action onElevatedSuccess)
+        {
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string err;
-                StateService.LaunchElevatedBootOverclock(_repoRoot, args, true, out err);
+                bool ok = StateService.LaunchElevatedBootOverclock(_repoRoot, args, true, out err);
+                if (ok && onElevatedSuccess != null)
+                {
+                    try { onElevatedSuccess(); } catch { }
+                }
                 try
                 {
                     if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)

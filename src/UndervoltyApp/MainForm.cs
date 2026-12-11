@@ -351,17 +351,21 @@ namespace Undervolty.App
             if (_snapshot == null) return;
             if (_snapshot.StartupAutoApplyEffective)
             {
-                StateService.UnregisterUserTrayStartup();
-                RunElevatedActionAsync("-Uninstall -RemoveTrayStartup", "Disabling Startup & Tray Auto-Apply...");
+                RunElevatedActionAsync(
+                    "-Uninstall -RemoveTrayStartup",
+                    "Disabling Startup & Tray Auto-Apply...",
+                    delegate { StateService.UnregisterUserTrayStartup(); });
             }
             else
             {
                 string exePath = StateService.ResolveExePath(_repoRoot);
-                StateService.RegisterUserTrayStartup(_repoRoot, exePath);
                 string sid = StateService.GetCurrentUserSid();
                 string sidArg = string.IsNullOrEmpty(sid) ? string.Empty : string.Format(" -OwnerUserSid \"{0}\"", sid);
                 string args = "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately";
-                RunElevatedActionAsync(args, "Enabling Startup & Tray Auto-Apply (UAC)...");
+                RunElevatedActionAsync(
+                    args,
+                    "Enabling Startup & Tray Auto-Apply (UAC)...",
+                    delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); });
             }
         }
 
@@ -1080,8 +1084,18 @@ namespace Undervolty.App
             if (_snapshot == null) return;
             _headerPanel.Invalidate();
 
-            // Nav context text
-            if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
+            // Nav context text (check Crash Hold & CPU Changed before Active)
+            if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Post-Crash Hold (CO=0)";
+                _lblNavContext.ForeColor = DarkTheme.AccentRed;
+            }
+            else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Paused (New CPU Detected)";
+                _lblNavContext.ForeColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
             {
                 _lblNavContext.Text = "Task Manager Startup: Disabled (CO=0 on boot)";
                 _lblNavContext.ForeColor = DarkTheme.AccentAmber;
@@ -1571,11 +1585,20 @@ namespace Undervolty.App
 
         private void RunElevatedActionAsync(string scriptArgs, string busyMsg)
         {
+            RunElevatedActionAsync(scriptArgs, busyMsg, null);
+        }
+
+        private void RunElevatedActionAsync(string scriptArgs, string busyMsg, Action onElevatedSuccess)
+        {
             SetStatusMessage(busyMsg, DarkTheme.AccentCyan);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string err;
                 bool ok = StateService.LaunchElevatedBootOverclock(_repoRoot, scriptArgs, true, out err);
+                if (ok && onElevatedSuccess != null)
+                {
+                    try { onElevatedSuccess(); } catch { }
+                }
                 try
                 {
                     if (!IsDisposed && IsHandleCreated)
