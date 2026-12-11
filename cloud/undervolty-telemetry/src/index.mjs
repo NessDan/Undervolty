@@ -37,10 +37,24 @@ function sanitizeStr(val, maxLen = 120) {
   return s;
 }
 
-function clampNum(val, min, max, isInt = false) {
+function toFiniteNum(val) {
   if (val === null || val === undefined || val === '') return null;
   const n = Number(val);
-  if (!Number.isFinite(n)) return null;
+  return Number.isFinite(n) ? n : null;
+}
+
+function finiteNums(rows, getter) {
+  const out = [];
+  for (const r of rows) {
+    const n = toFiniteNum(getter(r));
+    if (n !== null) out.push(n);
+  }
+  return out;
+}
+
+function clampNum(val, min, max, isInt = false) {
+  const n = toFiniteNum(val);
+  if (n === null) return null;
   const clamped = Math.max(min, Math.min(max, n));
   return isInt ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
 }
@@ -176,10 +190,11 @@ async function computeSiliconLottery(db, payload) {
   const exactChips = pickBestRowPerChip(exactRes.results || []);
 
   // Ensure dry-run payload itself is reflected cleanly without distorting counts
-  const exactLiveCount = exactChips.length;
+  const exactVals = finiteNums(exactChips, (r) => r.avg_final_co).sort((a, b) => a - b);
+  const exactLiveCount = exactVals.length;
 
   if (exactLiveCount >= 5) {
-    const vals = exactChips.map((r) => Number(r.avg_final_co)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+    const vals = exactVals;
     const n = vals.length;
     // More negative CO = stronger undervolt -> chips with v > yourAvgCo are worse than you
     let worse = 0;
@@ -229,7 +244,7 @@ async function computeSiliconLottery(db, payload) {
   let effectiveMean = prior.mean;
   const effectiveSd = prior.sd;
   if (famChips.length > 0) {
-    const famVals = famChips.map((r) => Number(r.avg_final_co)).filter((n) => Number.isFinite(n));
+    const famVals = finiteNums(famChips, (r) => r.avg_final_co);
     if (famVals.length > 0) {
       const famMean = famVals.reduce((a, b) => a + b, 0) / famVals.length;
       const weight = Math.min(0.35, famVals.length / 12.0);
@@ -536,17 +551,17 @@ async function handleGetStats(env, url) {
 
   const cpus = Array.from(byCpu.values()).map((g) => {
     const dedup = pickBestRowPerChip(g.completedRows);
-    const cos = dedup.map((r) => Number(r.avg_final_co)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
-    const spreads = dedup.map((r) => Number(r.co_spread)).filter((n) => Number.isFinite(n));
-    const acGains = dedup.map((r) => Number(r.allcore_gain_pct)).filter((n) => Number.isFinite(n));
-    const ycGains = dedup.map((r) => Number(r.yc_gain_pct)).filter((n) => Number.isFinite(n));
-    const cbGains = dedup.map((r) => Number(r.cb_gain_pct)).filter((n) => Number.isFinite(n));
-    const tempDeltas = dedup.map((r) => Number(r.temp_delta_c)).filter((n) => Number.isFinite(n));
-    const bestCppcs = dedup.map((r) => Number(r.best_cppc_core_co)).filter((n) => Number.isFinite(n));
-    const worstCppcs = dedup.map((r) => Number(r.worst_cppc_core_co)).filter((n) => Number.isFinite(n));
-    const ccd0Cos = dedup.map((r) => Number(r.ccd0_avg_co)).filter((n) => Number.isFinite(n));
-    const ccd1Cos = dedup.map((r) => Number(r.ccd1_avg_co)).filter((n) => Number.isFinite(n));
-    const soaks = dedup.map((r) => Number(r.soak_hours)).filter((n) => Number.isFinite(n));
+    const cos = finiteNums(dedup, (r) => r.avg_final_co).sort((a, b) => a - b);
+    const spreads = finiteNums(dedup, (r) => r.co_spread);
+    const acGains = finiteNums(dedup, (r) => r.allcore_gain_pct);
+    const ycGains = finiteNums(dedup, (r) => r.yc_gain_pct);
+    const cbGains = finiteNums(dedup, (r) => r.cb_gain_pct);
+    const tempDeltas = finiteNums(dedup, (r) => r.temp_delta_c);
+    const bestCppcs = finiteNums(dedup, (r) => r.best_cppc_core_co);
+    const worstCppcs = finiteNums(dedup, (r) => r.worst_cppc_core_co);
+    const ccd0Cos = finiteNums(dedup, (r) => r.ccd0_avg_co);
+    const ccd1Cos = finiteNums(dedup, (r) => r.ccd1_avg_co);
+    const soaks = finiteNums(dedup, (r) => r.soak_hours);
 
     return {
       cpuName: g.cpuName,
@@ -576,11 +591,11 @@ async function handleGetStats(env, url) {
   }).sort((a, b) => b.uniqueChips - a.uniqueChips || a.cpuName.localeCompare(b.cpuName));
 
   // Global summary aggregates across current filter
-  const allCompletedCos = uniqueCompleted.map((r) => Number(r.avg_final_co)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
-  const allSpreads = uniqueCompleted.map((r) => Number(r.co_spread)).filter((n) => Number.isFinite(n));
-  const allAcGains = uniqueCompleted.map((r) => Number(r.allcore_gain_pct)).filter((n) => Number.isFinite(n));
-  const allYcGains = uniqueCompleted.map((r) => Number(r.yc_gain_pct)).filter((n) => Number.isFinite(n));
-  const allTempDeltas = uniqueCompleted.map((r) => Number(r.temp_delta_c)).filter((n) => Number.isFinite(n));
+  const allCompletedCos = finiteNums(uniqueCompleted, (r) => r.avg_final_co).sort((a, b) => a - b);
+  const allSpreads = finiteNums(uniqueCompleted, (r) => r.co_spread);
+  const allAcGains = finiteNums(uniqueCompleted, (r) => r.allcore_gain_pct);
+  const allYcGains = finiteNums(uniqueCompleted, (r) => r.yc_gain_pct);
+  const allTempDeltas = finiteNums(uniqueCompleted, (r) => r.temp_delta_c);
   const ramPassAll = rows.filter((r) => Boolean(r.phase0_ram_gate_passed)).length;
   const stretchAll = rows.filter((r) => Number(r.stretch_knees_capped || 0) > 0).length;
   const deepenedRuns = rows.filter((r) => Boolean(r.upgraded_from)).length;
@@ -610,8 +625,8 @@ async function handleGetStats(env, url) {
     if (r.profile_name && Object.prototype.hasOwnProperty.call(profileDistribution, r.profile_name)) {
       profileDistribution[r.profile_name]++;
     }
-    const mts = Number(r.ram_mts);
-    if (Number.isFinite(mts) && mts >= 2400) {
+    const mts = toFiniteNum(r.ram_mts);
+    if (mts !== null && mts >= 2400) {
       const bucketMts = Math.round(mts / 200) * 200;
       if (!ramAcc.has(bucketMts)) ramAcc.set(bucketMts, { ramMts: bucketMts, runs: 0, pass: 0 });
       const entry = ramAcc.get(bucketMts);

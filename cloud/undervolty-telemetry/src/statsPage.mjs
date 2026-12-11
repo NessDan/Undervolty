@@ -309,7 +309,7 @@ let filteredStats = null;
 let activeArch = 'all';
 let selectedCpu = new URLSearchParams(window.location.search).get('cpu') || '';
 
-const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const fmtCo = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : (Number(v) > 0 ? '+' + Number(v).toFixed(1) : Number(v).toFixed(1));
 const fmtPct = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : ((Number(v) >= 0 ? '+' : '') + Number(v).toFixed(1) + '%');
 const fmtTempDelta = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '—' : ((Number(v) > 0 ? '+' : '') + Number(v).toFixed(1) + '°C');
@@ -637,7 +637,7 @@ function renderLeaderboard() {
       : '—';
     const perfVal = c.avgAllCoreGainPct !== null ? fmtPct(c.avgAllCoreGainPct) : fmtPct(c.avgYcGainPct);
 
-    return '<tr class="clickable' + (isSel ? ' selected' : '') + '" onclick="pickCpuRow(' + JSON.stringify(c.cpuName).replace(/"/g, '&quot;') + ')">' +
+    return '<tr class="clickable' + (isSel ? ' selected' : '') + '" data-cpu="' + esc(c.cpuName) + '" onclick="pickCpuRow(this.getAttribute(\\'data-cpu\\'))">' +
       '<td><strong>' + esc(c.cpuName) + '</strong></td>' +
       '<td>' + archTag + '</td>' +
       '<td class="num mono">' + c.completedChips + ' (' + c.totalRuns + ')</td>' +
@@ -657,13 +657,13 @@ function renderLeaderboard() {
 async function loadStats(forceAll) {
   try {
     if (!allStats || forceAll) {
-      const rAll = await fetch('/api/v1/stats');
+      const rAll = await fetch('/api/v1/stats', { cache: forceAll ? 'no-cache' : 'default' });
       allStats = await rAll.json();
       populateCpuDropdown(allStats.cpus || []);
       populateCalculatorCohorts(allStats.cpus || []);
     }
     if (selectedCpu) {
-      const rCpu = await fetch('/api/v1/stats?cpu=' + encodeURIComponent(selectedCpu));
+      const rCpu = await fetch('/api/v1/stats?cpu=' + encodeURIComponent(selectedCpu), { cache: forceAll ? 'no-cache' : 'default' });
       filteredStats = await rCpu.json();
     } else {
       filteredStats = allStats;

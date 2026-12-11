@@ -61,6 +61,61 @@ internal static class Program
         public ushort Reserved2;
     }
 
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(
+        IntPtr hJob,
+        int jobObjectInfoClass,
+        ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo,
+        uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
     private sealed record CoreDescriptor(
         int LogicalCore,
         int PhysicalSlot,
@@ -83,12 +138,24 @@ internal static class Program
         var opts = ParseOptions(args.Skip(1).ToArray());
 
         // Commands that do NOT need PawnIO / Administrator privileges
-        if (cmd == "pulse")
-            return RunPulse(opts);
-        if (cmd == "bench")
-            return RunMicroBench(opts);
-        if (cmd == "run-pinned")
-            return RunPinnedChild(args.Skip(1).ToArray());
+        if (cmd is "pulse" or "bench" or "run-pinned")
+        {
+            try
+            {
+                return cmd switch
+                {
+                    "pulse" => RunPulse(opts),
+                    "bench" => RunMicroBench(opts),
+                    "run-pinned" => RunPinnedChild(args.Skip(1).ToArray()),
+                    _ => UnknownCommand(cmd)
+                };
+            }
+            catch (Exception ex)
+            {
+                EmitError("EXCEPTION", $"{ex.GetType().Name}: {ex.Message}", new { stackTrace = ex.StackTrace });
+                return 12;
+            }
+        }
 
         if (!IsAdministrator())
         {
@@ -203,18 +270,41 @@ Commands (no Administrator required):
     private static bool IsApuType(SMU smu) =>
         smu.SMU_TYPE >= SMU.SmuType.TYPE_APU0 && smu.SMU_TYPE <= SMU.SmuType.TYPE_APU2;
 
+    private static bool IsZen4CodeName(Cpu.CodeName codeName) =>
+        codeName is Cpu.CodeName.Raphael
+            or Cpu.CodeName.Phoenix
+            or Cpu.CodeName.Phoenix2
+            or Cpu.CodeName.HawkPoint
+            or Cpu.CodeName.DragonRange
+            or Cpu.CodeName.Genoa
+            or Cpu.CodeName.Bergamo
+            or Cpu.CodeName.StormPeak;
+
+    private static string GetArchGeneration(Cpu cpu)
+    {
+        if (cpu.info.family >= Cpu.Family.FAMILY_1AH)
+            return "Zen5";
+        if (cpu.info.family == Cpu.Family.FAMILY_19H)
+        {
+            bool isZen3 = cpu.smu.SMU_TYPE is SMU.SmuType.TYPE_CPU3 or SMU.SmuType.TYPE_APU1 ||
+                cpu.info.codeName is Cpu.CodeName.Vermeer
+                    or Cpu.CodeName.Cezanne
+                    or Cpu.CodeName.Chagall
+                    or Cpu.CodeName.Milan
+                    or Cpu.CodeName.Rembrandt;
+            if (isZen3)
+                return "Zen3";
+            bool isZen4 = IsZen4CodeName(cpu.info.codeName) ||
+                cpu.smu.SMU_TYPE is SMU.SmuType.TYPE_CPU4 or SMU.SmuType.TYPE_APU2;
+            return isZen4 ? "Zen4" : "Zen3";
+        }
+        return cpu.info.family == Cpu.Family.FAMILY_17H ? "Zen2" : "Zen";
+    }
+
     private static (int min, int max) GetCoRange(Cpu cpu)
     {
         // Zen 4 (Raphael, Phoenix, HawkPoint, DragonRange, Genoa) and Zen 5 (FAMILY_1AH) support -50..+50
-        bool zen4OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH ||
-            cpu.info.codeName is Cpu.CodeName.Raphael
-                or Cpu.CodeName.Phoenix
-                or Cpu.CodeName.Phoenix2
-                or Cpu.CodeName.HawkPoint
-                or Cpu.CodeName.DragonRange
-                or Cpu.CodeName.Genoa
-                or Cpu.CodeName.Bergamo
-                or Cpu.CodeName.StormPeak;
+        bool zen4OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH || IsZen4CodeName(cpu.info.codeName);
         return zen4OrNewer ? (-50, 50) : (-30, 30);
     }
 
@@ -732,7 +822,7 @@ Commands (no Administrator required):
         string cpuNameTrimmed = cpu.info.cpuName?.Trim() ?? string.Empty;
         bool isX3d = cpuNameTrimmed.Contains("X3D", StringComparison.OrdinalIgnoreCase);
         bool isZen5OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH;
-        string archGeneration = isZen5OrNewer ? "Zen5" : "Zen4";
+        string archGeneration = GetArchGeneration(cpu);
         double recommendedMaxTempC = isX3d
             ? (isZen5OrNewer ? 90.0 : 87.0)
             : 92.0;
@@ -1205,7 +1295,16 @@ Commands (no Administrator required):
             var ccd0 = SafeCall(() => cpu.GetSingleCcdTemperature(0));
             float? ccd1 = hasCcd1 ? SafeCall(() => cpu.GetSingleCcdTemperature(1)) : null;
             var hwVid = SafeCall(() => cpu.GetCurrentHwVid());
-            double? vcoreVidV = hwVid > 0 ? Math.Round(1.55 - hwVid * 0.00625, 4) : null;
+            bool isSvi3 = cpu.smu.SMU_TYPE == SMU.SmuType.TYPE_APU2 ||
+                (cpu.info.family > Cpu.Family.FAMILY_17H &&
+                 cpu.smu.SMU_TYPE > SMU.SmuType.TYPE_CPU3 &&
+                 cpu.smu.SMU_TYPE != SMU.SmuType.TYPE_APU0 &&
+                 cpu.smu.SMU_TYPE != SMU.SmuType.TYPE_APU1);
+            double? vcoreVidV = hwVid > 0
+                ? (isSvi3
+                    ? Utils.VidToVoltageSVI3((uint)hwVid)
+                    : Math.Round(Utils.VidToVoltage((uint)hwVid), 4))
+                : null;
 
             var coreMetrics = new List<object>();
             foreach (var c in cores)
@@ -1345,6 +1444,7 @@ Commands (no Administrator required):
         // Proves bitmask routing works accurately across fused-slot gaps (e.g. slots 0,1,3,4,5,6 on 8400F)!
         if (safeWrite && coReadOk && cores.Count > 0)
         {
+            var (coMin, _) = GetCoRange(cpu);
             var perCoreRoundtrips = new List<object>();
             bool allRoundtripsOk = true;
 
@@ -1352,7 +1452,7 @@ Commands (no Administrator required):
             {
                 var target = cores[probeIdx];
                 int orig = initialCo[probeIdx].offset!.Value;
-                int probe = orig > -49 ? orig - 1 : orig + 1;
+                int probe = orig > coMin ? orig - 1 : orig + 1;
 
                 bool w1 = WriteCoreCo(cpu, target, probe);
                 Thread.Sleep(15);
@@ -1831,14 +1931,51 @@ Commands (no Administrator required):
         foreach (string a in childArgs)
             psi.ArgumentList.Add(a);
 
-        using var proc = Process.Start(psi);
-        if (proc == null)
+        IntPtr jobHandle = CreateKillOnCloseJob();
+        try
         {
-            EmitError("LAUNCH_FAILED", $"Failed to start '{exePath}'.");
-            return 15;
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                EmitError("LAUNCH_FAILED", $"Failed to start '{exePath}'.");
+                return 15;
+            }
+            if (jobHandle != IntPtr.Zero)
+            {
+                try { AssignProcessToJobObject(jobHandle, proc.Handle); }
+                catch { /* best-effort if child exited immediately */ }
+            }
+            proc.WaitForExit();
+            return proc.ExitCode;
         }
-        proc.WaitForExit();
-        return proc.ExitCode;
+        finally
+        {
+            if (jobHandle != IntPtr.Zero)
+                CloseHandle(jobHandle);
+        }
+    }
+
+    private static IntPtr CreateKillOnCloseJob()
+    {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+            {
+                LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            }
+        };
+
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
+        {
+            CloseHandle(job);
+            return IntPtr.Zero;
+        }
+
+        return job;
     }
 
     private static T SafeCall<T>(Func<T> fn)
