@@ -48,13 +48,21 @@ if (-not $isAdmin) {
 $cfg = Get-UndervoltConfig -ProfileName $Profile
 Initialize-WorkingDirectories -Config $cfg
 $root = $cfg.RepoRoot
+$vendorRoot = $cfg.Paths.VendorDir
 
 function Resolve-SevenZipExecutable {
-    param([Parameter(Mandatory)][string]$RepoRoot)
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [string]$VendorRoot = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($VendorRoot)) {
+        $VendorRoot = Join-Path $RepoRoot 'vendor'
+    }
 
     $candidates = @(
         'C:\Program Files\7-Zip\7z.exe',
         'C:\Program Files (x86)\7-Zip\7z.exe',
+        (Join-Path $VendorRoot '7zip\7zr.exe'),
         (Join-Path $RepoRoot 'vendor\7zip\7zr.exe')
     )
     foreach ($c in $candidates) {
@@ -69,7 +77,7 @@ function Resolve-SevenZipExecutable {
     }
 
     # Auto-download standalone official 7zr.exe into vendor\7zip\7zr.exe (zero manual install required!)
-    $localDir = Join-Path $RepoRoot 'vendor\7zip'
+    $localDir = Join-Path $VendorRoot '7zip'
     $localExe = Join-Path $localDir '7zr.exe'
     New-Item -ItemType Directory -Force -Path $localDir | Out-Null
     try {
@@ -287,7 +295,7 @@ if (-not $SkipPawnIO) {
             if ($LASTEXITCODE -eq 0) { $installed = $true }
         }
         if (-not $installed) {
-            $tmpDir = Join-Path $root 'vendor\PawnIO'
+            $tmpDir = Join-Path $vendorRoot 'PawnIO'
             New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
             $setupExe = Join-Path $tmpDir 'PawnIO_setup.exe'
             Write-Host "Downloading PawnIO_setup.exe from GitHub..." -ForegroundColor Yellow
@@ -299,7 +307,10 @@ if (-not $SkipPawnIO) {
 }
 
 # 2. Build SmuCtl.exe from source (or reuse up-to-date prebuilt binary cleanly)
-$zsSrcDir = Join-Path $root 'vendor\ZenStates-Core-src'
+$zsSrcDir = Join-Path $vendorRoot 'ZenStates-Core-src'
+if (-not (Test-Path (Join-Path $zsSrcDir 'ZenStates-Core.csproj')) -and (Test-Path (Join-Path $root 'vendor\ZenStates-Core-src\ZenStates-Core.csproj'))) {
+    $zsSrcDir = Join-Path $root 'vendor\ZenStates-Core-src'
+}
 $zsPinCommit = '869b7e82572337e5a673e92230edc92bddf0e44b'
 $prebuiltSmuCtl = Test-Path -Path $cfg.Paths.SmuCtlExe
 $targetTfm = Resolve-DotnetSdkTfm
@@ -391,10 +402,10 @@ if (Test-Path -Path $buildAppScript) {
 }
 
 # 3. Stage y-cruncher & Prime95 into vendor\ (with automatic 7-Zip / 7zr.exe handling)
-$vendorYc = Join-Path $root 'vendor\y-cruncher'
-$vendorP95 = Join-Path $root 'vendor\prime95'
-$needYc = -not (Test-Path (Join-Path $vendorYc 'y-cruncher.exe'))
-$needP95 = -not (Test-Path (Join-Path $vendorP95 'prime95.exe'))
+$vendorYc = Join-Path $vendorRoot 'y-cruncher'
+$vendorP95 = Join-Path $vendorRoot 'prime95'
+$needYc = -not (Test-Path (Join-Path $vendorYc 'y-cruncher.exe')) -and -not (Test-Path (Join-Path $root 'vendor\y-cruncher\y-cruncher.exe'))
+$needP95 = -not (Test-Path (Join-Path $vendorP95 'prime95.exe')) -and -not (Test-Path (Join-Path $root 'vendor\prime95\prime95.exe'))
 
 if ($needYc) {
     $fallbackYc = Find-LocalCoreCyclerProgramDir -SubFolder 'y-cruncher' -ExeName 'y-cruncher.exe' `
@@ -418,13 +429,13 @@ if ($needP95) {
 }
 if ($needYc -or $needP95) {
     Write-Host "[3/8] Downloading CoreCycler v0.11.0.3 (includes y-cruncher & Prime95)..." -ForegroundColor Yellow
-    $ccDir = Join-Path $root 'vendor\CoreCycler'
+    $ccDir = Join-Path $vendorRoot 'CoreCycler'
     New-Item -ItemType Directory -Force -Path $ccDir | Out-Null
     $ccArchive = Join-Path $ccDir 'CoreCycler-v0.11.0.3.7z'
     if (-not (Test-Path $ccArchive)) {
         Invoke-WebRequest -Uri 'https://github.com/sp00n/CoreCycler/releases/download/v0.11.0.3/CoreCycler-v0.11.0.3.7z' -OutFile $ccArchive
     }
-    $sevenZ = Resolve-SevenZipExecutable -RepoRoot $root
+    $sevenZ = Resolve-SevenZipExecutable -RepoRoot $root -VendorRoot $vendorRoot
     $extractRoot = Join-Path $ccDir 'extracted'
     Write-Host "Extracting CoreCycler archive with '$sevenZ'..." -ForegroundColor Yellow
     & $sevenZ x $ccArchive "-o$extractRoot" -y | Out-Null

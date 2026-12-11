@@ -5,6 +5,48 @@ function Get-RepoRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 }
 
+function Get-InstallManifest {
+    param([string]$RepoRoot = '')
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $RepoRoot = Get-RepoRoot
+    }
+    $manifestPath = Join-Path $RepoRoot 'install_manifest.json'
+    if (-not (Test-Path -Path $manifestPath)) {
+        return $null
+    }
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $fs = [System.IO.FileStream]::new($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        $raw = try {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+            try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            return ($raw | ConvertFrom-Json)
+        }
+    } catch {}
+    return $null
+}
+
+function Get-DataRoot {
+    param([string]$RepoRoot = '')
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $RepoRoot = Get-RepoRoot
+    }
+    $envOverride = [string]$env:UNDERVOLTY_DATA_ROOT
+    if (-not [string]::IsNullOrWhiteSpace($envOverride)) {
+        return $envOverride.TrimEnd('\', '/')
+    }
+    $manifest = Get-InstallManifest -RepoRoot $RepoRoot
+    if ($null -ne $manifest) {
+        $dataDir = ([string](Get-Prop $manifest 'dataDir' '')).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($dataDir)) {
+            return $dataDir.TrimEnd('\', '/')
+        }
+    }
+    return $RepoRoot.TrimEnd('\', '/')
+}
+
 function Get-Prop {
     param(
         $Obj,
@@ -63,6 +105,10 @@ function Get-UndervoltConfig {
     }
 
     $root = Get-RepoRoot
+    $dataRoot = Get-DataRoot -RepoRoot $root
+    $isInstalledMode = Test-Path -Path (Join-Path $root 'install_manifest.json')
+    $vendorRoot = Join-Path $dataRoot 'vendor'
+
     $resolveTool = {
         param([string]$relOrAbs)
         if ([string]::IsNullOrWhiteSpace($relOrAbs)) { return $null }
@@ -70,10 +116,21 @@ function Get-UndervoltConfig {
         return (Join-Path $root $relOrAbs)
     }
 
+    $resolveVendorTool = {
+        param([string]$relOrAbs, [string]$expectedExe)
+        if ([string]::IsNullOrWhiteSpace($relOrAbs)) { return $null }
+        if ([System.IO.Path]::IsPathRooted($relOrAbs)) { return $relOrAbs }
+        $inData = Join-Path $dataRoot $relOrAbs
+        if (Test-Path (Join-Path $inData $expectedExe)) { return $inData }
+        $inRepo = Join-Path $root $relOrAbs
+        if (Test-Path (Join-Path $inRepo $expectedExe)) { return $inRepo }
+        return $inData
+    }
+
     $smuCtl = & $resolveTool ([string](Get-Prop $raw.tools 'smuCtlPath' 'bin\SmuCtl\SmuCtl.exe'))
 
-    # Resolve y-cruncher: vendor\y-cruncher -> configured fallback -> dynamic Downloads\CoreCycler* scan
-    $ycDir = & $resolveTool ([string](Get-Prop $raw.tools 'yCruncherDir' 'vendor\y-cruncher'))
+    # Resolve y-cruncher: dataRoot\vendor -> repoRoot\vendor -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    $ycDir = & $resolveVendorTool ([string](Get-Prop $raw.tools 'yCruncherDir' 'vendor\y-cruncher')) 'y-cruncher.exe'
     if (-not (Test-Path (Join-Path $ycDir 'y-cruncher.exe'))) {
         $fbYc = [string](Get-Prop $raw.tools 'fallbackYCruncherDir' '')
         if (-not [string]::IsNullOrWhiteSpace($fbYc) -and (Test-Path (Join-Path $fbYc 'y-cruncher.exe'))) {
@@ -85,8 +142,8 @@ function Get-UndervoltConfig {
         }
     }
 
-    # Resolve Prime95: vendor\prime95 -> configured fallback -> dynamic Downloads\CoreCycler* scan
-    $p95Dir = & $resolveTool ([string](Get-Prop $raw.tools 'prime95Dir' 'vendor\prime95'))
+    # Resolve Prime95: dataRoot\vendor -> repoRoot\vendor -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    $p95Dir = & $resolveVendorTool ([string](Get-Prop $raw.tools 'prime95Dir' 'vendor\prime95')) 'prime95.exe'
     if (-not (Test-Path (Join-Path $p95Dir 'prime95.exe'))) {
         $fbP95 = [string](Get-Prop $raw.tools 'fallbackPrime95Dir' '')
         if (-not [string]::IsNullOrWhiteSpace($fbP95) -and (Test-Path (Join-Path $fbP95 'prime95.exe'))) {
@@ -113,6 +170,8 @@ function Get-UndervoltConfig {
 
     return [PSCustomObject]@{
         RepoRoot                = $root
+        DataRoot                = $dataRoot
+        IsInstalledMode         = $isInstalledMode
         ConfigPath              = $ConfigPath
         ProfileName             = $ProfileName
         EffectiveSafetyBufferCo = $effectiveSafetyBufferCo
@@ -124,21 +183,22 @@ function Get-UndervoltConfig {
         Profile                 = $prof
         Paths                   = [PSCustomObject]@{
             SmuCtlExe                = $smuCtl
+            VendorDir                = $vendorRoot
             YCruncherDir             = $ycDir
             YCruncherExe             = Join-Path $ycDir 'y-cruncher.exe'
             YCruncherBin             = Join-Path $ycDir 'Binaries'
             Prime95Dir               = $p95Dir
             Prime95Exe               = Join-Path $p95Dir 'prime95.exe'
             CinebenchExe             = [string](Get-Prop $raw.tools 'cinebenchExe' '')
-            StateDir                 = Join-Path $root 'state'
-            StateFile                = Join-Path $root 'state\state.json'
-            TelemetryConsentFile     = Join-Path $root 'state\telemetry_consent.json'
-            LogsDir                  = Join-Path $root 'logs'
-            EventsLog                = Join-Path $root 'logs\events.jsonl'
-            TelemetryCsv             = Join-Path $root 'logs\telemetry.csv'
-            TelemetryLastPayloadFile = Join-Path $root 'logs\telemetry_last_payload.json'
-            WorkDir                  = Join-Path $root 'work'
-            ReportsDir               = Join-Path $root 'reports'
+            StateDir                 = Join-Path $dataRoot 'state'
+            StateFile                = Join-Path $dataRoot 'state\state.json'
+            TelemetryConsentFile     = Join-Path $dataRoot 'state\telemetry_consent.json'
+            LogsDir                  = Join-Path $dataRoot 'logs'
+            EventsLog                = Join-Path $dataRoot 'logs\events.jsonl'
+            TelemetryCsv             = Join-Path $dataRoot 'logs\telemetry.csv'
+            TelemetryLastPayloadFile = Join-Path $dataRoot 'logs\telemetry_last_payload.json'
+            WorkDir                  = Join-Path $dataRoot 'work'
+            ReportsDir               = Join-Path $dataRoot 'reports'
         }
     }
 }

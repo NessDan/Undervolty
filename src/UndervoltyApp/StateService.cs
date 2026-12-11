@@ -115,6 +115,294 @@ namespace Undervolty.App
             return Environment.CurrentDirectory.TrimEnd('\\', '/');
         }
 
+        public static string ResolveDataRoot(string repoRoot)
+        {
+            string envData = Environment.GetEnvironmentVariable("UNDERVOLTY_DATA_ROOT");
+            if (!string.IsNullOrEmpty(envData))
+            {
+                return envData.Trim().TrimEnd('\\', '/');
+            }
+            if (!string.IsNullOrEmpty(repoRoot))
+            {
+                string manifestPath = Path.Combine(repoRoot, "install_manifest.json");
+                IDictionary<string, object> manifest = ParseJsonObject(ReadTextShared(manifestPath));
+                if (manifest != null)
+                {
+                    string dataDir = GetString(manifest, "dataDir", string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(dataDir))
+                    {
+                        return dataDir.TrimEnd('\\', '/');
+                    }
+                }
+            }
+            return string.IsNullOrEmpty(repoRoot)
+                ? Environment.CurrentDirectory.TrimEnd('\\', '/')
+                : repoRoot.TrimEnd('\\', '/');
+        }
+
+        public static bool IsTransientDownloadOrTempFolder(string repoRoot)
+        {
+            if (string.IsNullOrEmpty(repoRoot))
+            {
+                return false;
+            }
+            string cleanRoot = repoRoot.TrimEnd('\\', '/');
+            if (File.Exists(Path.Combine(cleanRoot, "install_manifest.json")))
+            {
+                return false;
+            }
+            if (Directory.Exists(Path.Combine(cleanRoot, ".git")))
+            {
+                return false;
+            }
+
+            string norm = cleanRoot.ToLowerInvariant();
+            string userProfile = (Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? string.Empty).TrimEnd('\\', '/').ToLowerInvariant();
+            string tempPath = (Path.GetTempPath() ?? string.Empty).TrimEnd('\\', '/').ToLowerInvariant();
+            string desktopPath = (Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory) ?? string.Empty).TrimEnd('\\', '/').ToLowerInvariant();
+
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                string dlPrefix = userProfile + "\\downloads";
+                if (norm.Equals(dlPrefix) || norm.StartsWith(dlPrefix + "\\"))
+                {
+                    return true;
+                }
+            }
+            if (!string.IsNullOrEmpty(tempPath) && (norm.Equals(tempPath) || norm.StartsWith(tempPath + "\\")))
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(desktopPath) && (norm.Equals(desktopPath) || norm.StartsWith(desktopPath + "\\")))
+            {
+                return true;
+            }
+            if (norm.IndexOf("\\downloads\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                norm.IndexOf("\\inetcache\\", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static bool InstallAppToLocalPrograms(string sourceRepoRoot, out string installedExePath, out string errorMessage)
+        {
+            installedExePath = string.Empty;
+            errorMessage = string.Empty;
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(localApp))
+                {
+                    errorMessage = "Could not resolve LocalAppData directory.";
+                    return false;
+                }
+
+                string appDir = Path.Combine(Path.Combine(localApp, "Programs"), "Undervolty");
+                string dataDir = Path.Combine(localApp, "Undervolty");
+                Directory.CreateDirectory(appDir);
+                Directory.CreateDirectory(dataDir);
+                Directory.CreateDirectory(Path.Combine(dataDir, "state"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "reports"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "logs"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "work"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "vendor"));
+
+                string[] copyDirs = new string[] { "bin", "scripts", "config", "docs" };
+                for (int i = 0; i < copyDirs.Length; i++)
+                {
+                    string srcSub = Path.Combine(sourceRepoRoot, copyDirs[i]);
+                    if (Directory.Exists(srcSub))
+                    {
+                        CopyDirectoryRecursive(srcSub, Path.Combine(appDir, copyDirs[i]), true);
+                    }
+                }
+
+                string[] copyFiles = new string[] { "Undervolty.bat", "Run-Undervolty.bat", "README.md", "LICENSE", "Undervolty-Uninstall.exe" };
+                for (int i = 0; i < copyFiles.Length; i++)
+                {
+                    string srcFile = Path.Combine(sourceRepoRoot, copyFiles[i]);
+                    if (File.Exists(srcFile))
+                    {
+                        File.Copy(srcFile, Path.Combine(appDir, copyFiles[i]), true);
+                    }
+                }
+
+                // Non-destructively migrate any existing tunes/reports/vendor tools into persistent DataDir
+                string[] dataDirs = new string[] { "state", "reports", "vendor" };
+                for (int i = 0; i < dataDirs.Length; i++)
+                {
+                    string srcData = Path.Combine(sourceRepoRoot, dataDirs[i]);
+                    if (Directory.Exists(srcData))
+                    {
+                        CopyDirectoryRecursive(srcData, Path.Combine(dataDir, dataDirs[i]), false);
+                    }
+                }
+
+                installedExePath = Path.Combine(Path.Combine(appDir, "bin"), Path.Combine("Undervolty", "Undervolty.exe"));
+                if (!File.Exists(installedExePath))
+                {
+                    errorMessage = "Installed Undervolty.exe was not found after copying files.";
+                    return false;
+                }
+
+                Dictionary<string, object> manifest = new Dictionary<string, object>();
+                manifest["installMode"] = "installed";
+                manifest["version"] = "2.4.0";
+                manifest["appDir"] = appDir;
+                manifest["dataDir"] = dataDir;
+                manifest["installedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                WriteTextAtomic(Path.Combine(appDir, "install_manifest.json"), CreateSerializer().Serialize(manifest));
+
+                EnsureAppLocatorRegistry(appDir, installedExePath);
+                try
+                {
+                    using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppLocatorRegKeyPath))
+                    {
+                        if (key != null)
+                        {
+                            key.SetValue("DataRoot", dataDir, RegistryValueKind.String);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                CreateStartMenuShortcut(appDir, installedExePath);
+
+                // Register in Windows Settings -> Installed Apps (Add/Remove Programs)
+                try
+                {
+                    using (RegistryKey uKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Undervolty"))
+                    {
+                        if (uKey != null)
+                        {
+                            string icoPath = Path.Combine(Path.GetDirectoryName(installedExePath) ?? appDir, "Undervolty.ico");
+                            string uninstallExe = Path.Combine(appDir, "Undervolty-Uninstall.exe");
+                            string uninstallTarget = File.Exists(uninstallExe) ? uninstallExe : installedExePath;
+                            uKey.SetValue("DisplayName", "Undervolty - AMD Ryzen AM5 Curve Optimizer", RegistryValueKind.String);
+                            uKey.SetValue("DisplayVersion", "2.4.0", RegistryValueKind.String);
+                            uKey.SetValue("Publisher", "Undervolty Open Source", RegistryValueKind.String);
+                            uKey.SetValue("DisplayIcon", File.Exists(icoPath) ? icoPath : (installedExePath + ",0"), RegistryValueKind.String);
+                            uKey.SetValue("InstallLocation", appDir, RegistryValueKind.String);
+                            uKey.SetValue("UninstallString", string.Format("\"{0}\" --uninstall", uninstallTarget), RegistryValueKind.String);
+                            uKey.SetValue("QuietUninstallString", string.Format("\"{0}\" --uninstall --silent", uninstallTarget), RegistryValueKind.String);
+                            uKey.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                            uKey.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                // If HKCU\...\Run\Undervolty is already registered, retarget it to the installed path
+                bool runReg;
+                bool approved;
+                GetTrayStartupStatus(out runReg, out approved);
+                if (runReg)
+                {
+                    RegisterUserTrayStartup(appDir, installedExePath);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        private static void CopyDirectoryRecursive(string sourceDir, string destDir, bool overwriteExisting)
+        {
+            Directory.CreateDirectory(destDir);
+            string[] files = Directory.GetFiles(sourceDir);
+            for (int i = 0; i < files.Length; i++)
+            {
+                string name = Path.GetFileName(files[i]);
+                if (string.IsNullOrEmpty(name)) continue;
+                string dst = Path.Combine(destDir, name);
+                if (overwriteExisting || !File.Exists(dst))
+                {
+                    File.Copy(files[i], dst, overwriteExisting);
+                }
+            }
+            string[] subDirs = Directory.GetDirectories(sourceDir);
+            for (int i = 0; i < subDirs.Length; i++)
+            {
+                string name = Path.GetFileName(subDirs[i]);
+                if (string.IsNullOrEmpty(name)) continue;
+                CopyDirectoryRecursive(subDirs[i], Path.Combine(destDir, name), overwriteExisting);
+            }
+        }
+
+        public static int RunSelfUninstall(string repoRoot, bool silent, bool wipeData)
+        {
+            string dataRoot = ResolveDataRoot(repoRoot);
+            if (!silent)
+            {
+                System.Windows.Forms.DialogResult dr = System.Windows.Forms.MessageBox.Show(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Uninstall Undervolty from:\n{0}\n\nYour saved Curve Optimizer profiles in:\n{1}\nwill be preserved unless you delete that folder manually.",
+                        repoRoot,
+                        dataRoot),
+                    "Uninstall Undervolty",
+                    System.Windows.Forms.MessageBoxButtons.YesNo,
+                    System.Windows.Forms.MessageBoxIcon.Question);
+                if (dr != System.Windows.Forms.DialogResult.Yes)
+                {
+                    return 0;
+                }
+            }
+
+            try { UnregisterUserTrayStartup(); } catch { }
+            try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Undervolty", false); } catch { }
+            try { Registry.CurrentUser.DeleteSubKeyTree(AppLocatorRegKeyPath, false); } catch { }
+
+            try
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string startLnk = Path.Combine(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Undervolty.lnk");
+                if (File.Exists(startLnk)) File.Delete(startLnk);
+            }
+            catch { }
+
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string deskLnk = Path.Combine(desktop, "Undervolty.lnk");
+                if (File.Exists(deskLnk)) File.Delete(deskLnk);
+            }
+            catch { }
+
+            if (wipeData && !string.IsNullOrEmpty(dataRoot) &&
+                !string.Equals(dataRoot.TrimEnd('\\'), repoRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(dataRoot))
+            {
+                try { Directory.Delete(dataRoot, true); } catch { }
+            }
+
+            if (File.Exists(Path.Combine(repoRoot, "install_manifest.json")))
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = "cmd.exe";
+                    psi.Arguments = string.Format("/c ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{0}\"", repoRoot.TrimEnd('\\'));
+                    psi.CreateNoWindow = true;
+                    psi.UseShellExecute = false;
+                    psi.WindowStyle = ProcessWindowStyle.Hidden;
+                    Process.Start(psi);
+                }
+                catch { }
+            }
+
+            return 0;
+        }
+
         public static string ResolveExePath(string repoRoot)
         {
             try
@@ -613,11 +901,16 @@ namespace Undervolty.App
         {
             AppSnapshot snap = new AppSnapshot();
             snap.RepoRoot = string.IsNullOrEmpty(repoRoot) ? ResolveRepoRoot() : repoRoot;
+            snap.DataRoot = ResolveDataRoot(snap.RepoRoot);
+            snap.IsInstalled = File.Exists(Path.Combine(snap.RepoRoot, "install_manifest.json"));
+            snap.IsRunningFromTransientFolder = IsTransientDownloadOrTempFolder(snap.RepoRoot);
             snap.StateDir = string.IsNullOrEmpty(stateDirOverride)
-                ? Path.Combine(snap.RepoRoot, "state")
+                ? Path.Combine(snap.DataRoot, "state")
                 : stateDirOverride;
-            string logsDir = Path.Combine(snap.RepoRoot, "logs");
-            string reportsDir = Path.Combine(snap.RepoRoot, "reports");
+            snap.LogsDir = Path.Combine(snap.DataRoot, "logs");
+            snap.ReportsDir = Path.Combine(snap.DataRoot, "reports");
+            string logsDir = snap.LogsDir;
+            string reportsDir = snap.ReportsDir;
 
             snap.LiveCpu = GetLiveCpuIdentity();
             snap.HasApplyScript = File.Exists(Path.Combine(reportsDir, "Apply-FinalOverclock.ps1"));
@@ -1389,9 +1682,10 @@ namespace Undervolty.App
                         }
                     }
 
+                    string dataRoot = ResolveDataRoot(repoRoot);
                     string target = ready
                         ? string.Format(CultureInfo.InvariantCulture, "http://localhost:{0}/", port)
-                        : Path.Combine(repoRoot, "reports", "dashboard.html");
+                        : Path.Combine(dataRoot, "reports", "dashboard.html");
 
                     if (ready || File.Exists(target))
                     {

@@ -51,6 +51,9 @@ namespace Undervolty.App
         private PillButton _tabBtn2;
         private PillButton _btnQuickWeb;
         private Label _lblNavContext;
+        private DoubleBufferedPanel _transientInstallBanner;
+        private Label _lblTransientBanner;
+        private PillButton _btnInstallToPc;
 
         // Tab containers
         private DoubleBufferedPanel _tab0Panel;
@@ -410,6 +413,46 @@ namespace Undervolty.App
             _btnQuickWeb.Size = new Size(136, 34);
             _btnQuickWeb.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
             _rootPanel.Controls.Add(_btnQuickWeb);
+
+            // 2b. Optional "Running from Downloads/Temp" 1-Click Install Banner (hidden unless running from transient folder)
+            _transientInstallBanner = new DoubleBufferedPanel();
+            _transientInstallBanner.Location = new Point(20, 120);
+            _transientInstallBanner.Size = new Size(1040, 42);
+            _transientInstallBanner.Visible = false;
+            _transientInstallBanner.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                Graphics g = pe.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Rectangle r = new Rectangle(0, 0, _transientInstallBanner.Width - 1, _transientInstallBanner.Height - 1);
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(16, 36, 56)))
+                using (Pen bd = new Pen(Color.FromArgb(150, DarkTheme.AccentCyan), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bg, r, 8);
+                    DarkTheme.DrawRoundedRect(g, bd, r, 8);
+                }
+            };
+            _rootPanel.Controls.Add(_transientInstallBanner);
+
+            _lblTransientBanner = new Label();
+            _lblTransientBanner.UseMnemonic = false;
+            _lblTransientBanner.Text = "Running from Downloads/Temp — install Undervolty to your PC so cleaning Downloads never deletes your saved CO profile.";
+            _lblTransientBanner.Font = _smallFont;
+            _lblTransientBanner.ForeColor = DarkTheme.TextPrimary;
+            _lblTransientBanner.BackColor = Color.Transparent;
+            _lblTransientBanner.TextAlign = ContentAlignment.MiddleLeft;
+            _lblTransientBanner.Location = new Point(14, 6);
+            _lblTransientBanner.Size = new Size(828, 30);
+            _transientInstallBanner.Controls.Add(_lblTransientBanner);
+
+            _btnInstallToPc = new PillButton();
+            _btnInstallToPc.Text = "Install to PC (1-Click)";
+            _btnInstallToPc.Font = _smallFont;
+            _btnInstallToPc.IsPrimary = true;
+            _btnInstallToPc.AccentColor = DarkTheme.AccentCyan;
+            _btnInstallToPc.Location = new Point(850, 6);
+            _btnInstallToPc.Size = new Size(176, 30);
+            _btnInstallToPc.Click += OnInstallToPcClicked;
+            _transientInstallBanner.Controls.Add(_btnInstallToPc);
 
             // 3. Tab Content Containers (20, 122, 1040, 582)
             _tab0Panel = new DoubleBufferedPanel();
@@ -1112,6 +1155,7 @@ namespace Undervolty.App
             }
 
             // Tab 0 Hero Cards + Matrix
+            UpdateTransientBannerLayout();
             UpdateCurvePreviewUi();
 
             // Startup toggle button & Crash button
@@ -1538,9 +1582,70 @@ namespace Undervolty.App
                 _btnCopyQrUrl.Enabled = false;
             }
 
-            string dashPath = Path.Combine(_repoRoot, "reports", "dashboard.html");
+            string dashPath = Path.Combine(_snapshot != null && !string.IsNullOrEmpty(_snapshot.ReportsDir) ? _snapshot.ReportsDir : Path.Combine(_repoRoot, "reports"), "dashboard.html");
             _btnOpenOfflineReport.Enabled = File.Exists(dashPath);
             _historyControl.SetEntries(_snapshot.RunHistory);
+        }
+
+        private void UpdateTransientBannerLayout()
+        {
+            if (_transientInstallBanner == null || _snapshot == null) return;
+            bool show = _snapshot.IsRunningFromTransientFolder && !_allowSampleFallback;
+            if (_transientInstallBanner.Visible == show) return;
+
+            _transientInstallBanner.Visible = show;
+            int tabY = show ? 170 : 122;
+            _tab0Panel.Location = new Point(20, tabY);
+            _tab1Panel.Location = new Point(20, tabY);
+            _tab2Panel.Location = new Point(20, tabY);
+            int targetH = show ? 768 : 720;
+            _rootPanel.Size = new Size(1080, targetH);
+            ClientSize = new Size(1080, targetH);
+        }
+
+        private void OnInstallToPcClicked(object sender, EventArgs e)
+        {
+            string installedExe;
+            string err;
+            _btnInstallToPc.Enabled = false;
+            _btnInstallToPc.Text = "Installing...";
+            try
+            {
+                if (StateService.InstallAppToLocalPrograms(_repoRoot, out installedExe, out err))
+                {
+                    MessageBox.Show(
+                        "Undervolty is now installed to your PC (Start Menu & Windows Installed Apps)!\n\nYour saved CO profiles live permanently in %LOCALAPPDATA%\\Undervolty so cleaning Downloads will never lose them.",
+                        "Undervolty Installed",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    try
+                    {
+                        System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                        psi.FileName = installedExe;
+                        psi.Arguments = "--open";
+                        psi.WorkingDirectory = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(installedExe))) ?? _repoRoot;
+                        psi.UseShellExecute = true;
+                        System.Diagnostics.Process.Start(psi);
+                    }
+                    catch
+                    {
+                    }
+                    _isExitRequested = true;
+                    Application.Exit();
+                }
+                else
+                {
+                    SetStatusMessage("Install failed: " + err, DarkTheme.AccentRed);
+                    _btnInstallToPc.Enabled = true;
+                    _btnInstallToPc.Text = "Install to PC (1-Click)";
+                }
+            }
+            catch (Exception ex)
+            {
+                SetStatusMessage("Install failed: " + ex.Message, DarkTheme.AccentRed);
+                _btnInstallToPc.Enabled = true;
+                _btnInstallToPc.Text = "Install to PC (1-Click)";
+            }
         }
 
         private void OnCopyBiosClicked(object sender, EventArgs e)
@@ -1565,7 +1670,10 @@ namespace Undervolty.App
 
         private void OnOpenOfflineReportClicked(object sender, EventArgs e)
         {
-            string dashPath = Path.Combine(_repoRoot, "reports", "dashboard.html");
+            string repDir = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.ReportsDir))
+                ? _snapshot.ReportsDir
+                : Path.Combine(StateService.ResolveDataRoot(_repoRoot), "reports");
+            string dashPath = Path.Combine(repDir, "dashboard.html");
             if (File.Exists(dashPath))
             {
                 try

@@ -8,11 +8,11 @@
 **ASUS • MSI • Gigabyte • ASRock • A620 / Locked OEM Boards**
 
 <p>
+  <a href="https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.exe"><img src="https://img.shields.io/badge/Download-Undervolty--Setup.exe-22C55E?style=for-the-badge&logo=windows&logoColor=white" alt="Download Undervolty-Setup.exe" /></a>
   <img src="https://img.shields.io/badge/Platform-AMD%20AM5%20Zen%204%20%26%20Zen%205-ED1C24?style=for-the-badge&logo=amd&logoColor=white" alt="AMD AM5 Zen 4 & Zen 5" />
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
-  <img src="https://img.shields.io/badge/Desktop%20%26%20Tray-Zero%20.NET%20Download-38BDF8?style=for-the-badge&logo=windows&logoColor=white" alt="Zero-Install Native Windows App" />
+  <img src="https://img.shields.io/badge/Desktop%20%26%20Tray-Zero%20.NET%20Download-38BDF8?style=for-the-badge" alt="Zero-Install Native Windows App" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
-  <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
   <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 
@@ -152,10 +152,19 @@ Follow [`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md) fo
 - Keep **BIOS Curve Optimizer = `Disabled` / `0`** for fresh discovery so any hard crash boots straight back to stock voltage.
 - Keep **Global C-state Control = `Enabled`** so idle-transient crashes are caught during testing.
 
-### 2. Launch — Zero Manual Setup Required!
-Clone the repo and either:
-- Double-click **`Undervolty.bat`** to open the **Native Dark Desktop & System Tray Control Center** (zero `.NET` download — auto-compiles `bin\Undervolty\Undervolty.exe` in `< 1s`), **or**
-- Double-click **`Run-Undervolty.bat`** and pick **`A`** for the Native Desktop App or pick your tuning speed directly:
+### 2. Install & Launch — Zero Manual Setup Required!
+
+**Option A — 1-Click Windows Installer *(Recommended)*:**
+1. Download **[`Undervolty-Setup.exe`](https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.exe)** from [GitHub Releases](https://github.com/NessDan/Undervolty/releases/latest) *(bundles prebuilt `Undervolty.exe` + self-contained `SmuCtl.exe` — **0 MB `.NET` download** required!)*.
+2. Double-click **`Undervolty-Setup.exe`** — installs cleanly to `%LOCALAPPDATA%\Programs\Undervolty` (zero UAC to install!), adds **Start Menu** & **Desktop** shortcuts, registers a clean uninstaller in **Windows Settings → Installed Apps**, and stores your discovered CO profiles & tune history permanently in **`%LOCALAPPDATA%\Undervolty`** so updates or cleaning your `Downloads` folder never lose your tunes!
+
+**Option B — 1-Line PowerShell Installer *(SHA-256 Verified)*:**
+```powershell
+irm https://raw.githubusercontent.com/NessDan/Undervolty/main/install.ps1 | iex
+```
+
+**Option C — Portable ZIP or Source Clone:**
+Download **`Undervolty-Portable-win-x64.zip`** from [Releases](https://github.com/NessDan/Undervolty/releases/latest) (or `git clone`) and double-click **`Undervolty.bat`** (auto-compiles `Undervolty.exe` in `< 1s` using Windows' built-in compiler; if launched from `Downloads`, offers a 1-click **"Install to PC"** button) or **`Run-Undervolty.bat`**:
 - **`A)` Native Desktop & System Tray App** — Interactive Safety Margin Dial, Dual-CCD curve matrix, Phone BIOS QR, and Task Manager Startup toggle
 - **`1)` `Express` (~30 min)** — Fast per-core undervolt + PBO tune (`+2` safety buffer)
 - **`2)` `Standard` (~2.5 hrs, Recommended)** — Daily-driver validation (`+2` safety buffer)

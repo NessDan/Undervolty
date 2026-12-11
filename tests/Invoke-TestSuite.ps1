@@ -1578,6 +1578,45 @@ finally {
 $repGenRaw = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1') -Raw
 Assert-True ($repGenRaw -match '\| Completed \(UTC\) \| CPU \| Profile \|' -and $repGenRaw -match '\| Rank \|' -and $webScriptRaw -match '<th>CPU</th>' -and $webScriptRaw -match '<th>Rank</th>') "Saved Local Tune History includes CPU and Rank columns in both ReportGenerator.ps1 and Start-WebDashboard.ps1"
 
+# 8. Persistent DataRoot (install_manifest.json), Native App SelfTest & Undervolty-Setup.exe Installer Verification
+$simInstRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-inst-test-$PID"
+try {
+    $simAppDir  = Join-Path $simInstRoot 'App'
+    $simDataDir = Join-Path $simInstRoot 'Data'
+    New-Item -ItemType Directory -Force -Path $simAppDir, $simDataDir | Out-Null
+
+    Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -eq $simAppDir) "Get-DataRoot defaults to RepoRoot when install_manifest.json is absent"
+    Save-JsonAtomic -Path (Join-Path $simAppDir 'install_manifest.json') -Data ([ordered]@{
+        installMode  = 'installed'
+        version      = '2.4.0'
+        appDir       = $simAppDir
+        dataDir      = $simDataDir
+        installedUtc = [DateTime]::UtcNow.ToString('O')
+    })
+    Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -eq $simDataDir) "Get-DataRoot resolves persistent DataDir from install_manifest.json (SYSTEM-safe across Session 0)"
+
+    $instBuildScript = Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1'
+    Assert-True (Test-Path -Path $instBuildScript) "scripts\Build-UndervoltyInstaller.ps1 exists"
+    $webInstScript = Join-Path $repoRoot 'install.ps1'
+    Assert-True (Test-Path -Path $webInstScript) "install.ps1 1-line web installer exists"
+
+    $distTestOut = Join-Path $simInstRoot 'dist_out'
+    & $instBuildScript -Version '2.4.0' -OutputDir $distTestOut -Quiet
+    $instBuildExit = $LASTEXITCODE
+    Assert-True ($instBuildExit -eq 0 -and (Test-Path (Join-Path $distTestOut 'Undervolty-Setup.exe')) -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 builds Undervolty-Setup.exe, Portable ZIP, SHA256SUMS.txt and passes isolated --selftest"
+
+    $appBinExe = Join-Path $repoRoot 'bin\Undervolty\Undervolty.exe'
+    if (Test-Path -Path $appBinExe) {
+        $appStFile = Join-Path $simInstRoot 'app_st.json'
+        $ap = Start-Process -FilePath $appBinExe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $appStFile
+        $apJson = if (Test-Path $appStFile) { Get-Content -Path $appStFile -Raw | ConvertFrom-Json } else { $null }
+        Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 35) "Undervolty.exe --selftest passes all native app + DataRoot + Downloads guard checks ($($apJson.testsPassed) passed)"
+    }
+}
+finally {
+    Remove-Item -Path $simInstRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
 $liveRunNow = Get-ActiveRunInfo -Config $cfg
 if ($liveRunNow.IsActive) {

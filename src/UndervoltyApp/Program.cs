@@ -24,6 +24,9 @@ namespace Undervolty.App
 
             bool selfTest = false;
             bool startTray = false;
+            bool runUninstall = false;
+            bool silentFlag = false;
+            bool wipeDataFlag = false;
             string screenshotPath = null;
             string generateIcoPath = null;
             string stateDirOverride = null;
@@ -43,6 +46,18 @@ namespace Undervolty.App
                 else if (string.Equals(a, "--open", StringComparison.OrdinalIgnoreCase))
                 {
                     startTray = false;
+                }
+                else if (string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase))
+                {
+                    runUninstall = true;
+                }
+                else if (string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase))
+                {
+                    silentFlag = true;
+                }
+                else if (string.Equals(a, "--wipe-data", StringComparison.OrdinalIgnoreCase))
+                {
+                    wipeDataFlag = true;
                 }
                 else if (string.Equals(a, "--screenshot", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
@@ -79,6 +94,11 @@ namespace Undervolty.App
             }
 
             string repoRoot = StateService.ResolveRepoRoot();
+
+            if (runUninstall)
+            {
+                return StateService.RunSelfUninstall(repoRoot, silentFlag, wipeDataFlag);
+            }
 
             if (!string.IsNullOrEmpty(screenshotPath))
             {

@@ -16,7 +16,8 @@ param(
     [switch]$UseDotnet,
     [switch]$Force,
     [string]$OutputDir = '',
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$NoRestartTray
 )
 
 Set-StrictMode -Version Latest
@@ -61,6 +62,26 @@ if (-not $Force -and (Test-Path -Path $exePath) -and (Test-Path -Path $outIcoPat
 }
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+
+# If a running Undervolty.exe is locking the target output path, stop it cleanly before compiling and restart --tray after
+$relaunchTrayAfterBuild = $false
+try {
+    $normTarget = [System.IO.Path]::GetFullPath($exePath)
+    $runningProcs = @(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue)
+    foreach ($rp in $runningProcs) {
+        try {
+            $rpPath = $rp.MainModule.FileName
+            if (-not [string]::IsNullOrWhiteSpace($rpPath) -and ([System.IO.Path]::GetFullPath($rpPath) -ieq $normTarget)) {
+                $relaunchTrayAfterBuild = $true
+                Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    if ($relaunchTrayAfterBuild) {
+        Start-Sleep -Milliseconds 350
+    }
+} catch {}
+
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
 if ($UseDotnet) {
@@ -149,5 +170,10 @@ if (-not $Quiet) {
     $exeLen = (Get-Item -Path $exePath).Length
     $sizeKb = [Math]::Round($exeLen / 1024.0, 1)
     Write-Host ("[OK] Built Undervolty.exe ({0} KB) in {1} ms -> {2}" -f $sizeKb, $sw.ElapsedMilliseconds, $exePath) -ForegroundColor Green
+}
+if ($relaunchTrayAfterBuild -and (-not $NoRestartTray)) {
+    try {
+        Start-Process -FilePath $exePath -ArgumentList '--tray' -WorkingDirectory $repoRoot | Out-Null
+    } catch {}
 }
 exit 0

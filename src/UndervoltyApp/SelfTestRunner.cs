@@ -234,6 +234,26 @@ namespace Undervolty.App
                     dlg.CreateControl();
                     check(dlg.Controls.Count >= 6, "crash_recovery_dialog_construct");
                 }
+
+                // Verify install_manifest.json DataRoot separation & transient Downloads detection
+                string instAppDir = Path.Combine(tempRoot, "installed_app");
+                string instDataDir = Path.Combine(tempRoot, "installed_data");
+                Directory.CreateDirectory(instAppDir);
+                Directory.CreateDirectory(instDataDir);
+                string manifestJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"installMode\":\"installed\",\"version\":\"2.4.0\",\"appDir\":\"{0}\",\"dataDir\":\"{1}\"}}",
+                    instAppDir.Replace("\\", "\\\\"),
+                    instDataDir.Replace("\\", "\\\\"));
+                StateService.WriteTextAtomic(Path.Combine(instAppDir, "install_manifest.json"), manifestJson);
+                check(string.Equals(StateService.ResolveDataRoot(instAppDir), instDataDir, StringComparison.OrdinalIgnoreCase), "install_manifest_data_root");
+                check(!StateService.IsTransientDownloadOrTempFolder(instAppDir), "installed_app_not_transient");
+
+                string tempUninstalledDir = Path.Combine(tempRoot, "extracted_uninstalled");
+                Directory.CreateDirectory(tempUninstalledDir);
+                check(StateService.IsTransientDownloadOrTempFolder(tempUninstalledDir), "temp_folder_detected_transient");
+                Directory.CreateDirectory(Path.Combine(tempUninstalledDir, ".git"));
+                check(!StateService.IsTransientDownloadOrTempFolder(tempUninstalledDir), "git_repo_not_transient");
             }
             catch (Exception ex)
             {

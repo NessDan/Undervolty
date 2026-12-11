@@ -338,7 +338,12 @@ namespace Undervolty.App
     public sealed class AppSnapshot
     {
         public string RepoRoot { get; set; }
+        public string DataRoot { get; set; }
         public string StateDir { get; set; }
+        public string ReportsDir { get; set; }
+        public string LogsDir { get; set; }
+        public bool IsInstalled { get; set; }
+        public bool IsRunningFromTransientFolder { get; set; }
         public UndervoltyState State { get; set; }
         public PostCrashAlert CrashAlert { get; set; }
         public BootAutoApplyMeta BootMeta { get; set; }
@@ -363,7 +368,10 @@ namespace Undervolty.App
         public AppSnapshot()
         {
             RepoRoot = string.Empty;
+            DataRoot = string.Empty;
             StateDir = string.Empty;
+            ReportsDir = string.Empty;
+            LogsDir = string.Empty;
             State = new UndervoltyState();
             CrashAlert = new PostCrashAlert();
             BootMeta = new BootAutoApplyMeta();

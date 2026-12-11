@@ -32,10 +32,11 @@ if (-not $isAdmin -and ($Enable -or $Disable)) {
     throw "Configure-AutoLogon.ps1 -Enable/-Disable requires Administrator privileges."
 }
 
-$repoRoot = Get-RepoRoot
-$sysDir = Join-Path $repoRoot 'vendor\sysinternals'
+$cfg = Get-UndervoltConfig
+$repoRoot = $cfg.RepoRoot
+$sysDir = Join-Path $cfg.Paths.VendorDir 'sysinternals'
 $exe = Join-Path $sysDir 'Autologon64.exe'
-$stateDir = Join-Path $repoRoot 'state'
+$stateDir = $cfg.Paths.StateDir
 $origPath = Join-Path $stateDir 'original_system_settings.json'
 
 $winlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
