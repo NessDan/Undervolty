@@ -265,11 +265,7 @@ namespace Undervolty.App
             AppSnapshot snap = _latestSnapshot;
             if (snap == null) return;
 
-            bool crashHold = (snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged) ||
-                             string.Equals(snap.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(snap.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
-
-            if (crashHold)
+            if (StateService.ShouldAutoShowCrashDialog(snap))
             {
                 try
                 {

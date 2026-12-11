@@ -41,6 +41,7 @@ namespace Undervolty.App
                 string stateFile = Path.Combine(tempRoot, "state.json");
                 string sampleStateJson =
                     "{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"safetyBufferCo\":2,\"userSafetyAddCo\":2," +
+                    "\"pboEnvelope\":{\"selectedName\":\"High_200W\",\"ppt\":200,\"tdc\":150,\"edc\":210}," +
                     "\"hardware\":{\"cpuName\":\"AMD Ryzen 9 9950X3D\",\"cpuid\":\"00B40F40\",\"physicalCores\":2,\"ccds\":2,\"isX3d\":true,\"mbVendor\":\"ASUS\",\"effectiveMaxTempC\":90}," +
                     "\"cores\":{\"0\":{\"ccd\":0,\"cppcPerfRank\":1,\"discoveredFinalCo\":-30,\"userAdjustCo\":1,\"finalRecommendedCo\":-27}," +
                     "\"1\":{\"ccd\":1,\"cppcPerfRank\":2,\"finalRecommendedCo\":-1}}}";
@@ -49,6 +50,7 @@ namespace Undervolty.App
                 check(
                     parsedState.HasState &&
                     parsedState.UserSafetyAddCo == 2 &&
+                    parsedState.PboEnvelope.Mode == "High_200W" &&
                     parsedState.Cores.Count == 2 &&
                     parsedState.Cores[0].DiscoveredFinalCo == -30 &&
                     parsedState.Cores[0].FinalRecommendedCo == -27 &&
@@ -71,6 +73,29 @@ namespace Undervolty.App
                     parsedAlert.HasWhea &&
                     parsedAlert.RecommendedSafetyAddCo == 2,
                     "json_post_crash_alert_parse");
+
+                // 2b. Auto-popup suppression after acknowledged Stay-at-Stock while POST_CRASH_HOLD persists
+                AppSnapshot activeHoldSnap = new AppSnapshot
+                {
+                    CrashAlert = new PostCrashAlert { Exists = true, Active = true, Acknowledged = false },
+                    BootGuard = new BootApplyGuard { Exists = true, Status = "POST_CRASH_HOLD" }
+                };
+                AppSnapshot ackHoldSnap = new AppSnapshot
+                {
+                    CrashAlert = new PostCrashAlert { Exists = true, Active = false, Acknowledged = true },
+                    BootGuard = new BootApplyGuard { Exists = true, Status = "POST_CRASH_HOLD" }
+                };
+                AppSnapshot guardOnlySnap = new AppSnapshot
+                {
+                    CrashAlert = new PostCrashAlert { Exists = false },
+                    BootGuard = new BootApplyGuard { Exists = true, Status = "TRIPPED" }
+                };
+                check(
+                    StateService.ShouldAutoShowCrashDialog(activeHoldSnap) &&
+                    !StateService.ShouldAutoShowCrashDialog(ackHoldSnap) &&
+                    StateService.IsCrashHoldActive(ackHoldSnap) &&
+                    StateService.ShouldAutoShowCrashDialog(guardOnlySnap),
+                    "crash_alert_ack_suppression");
 
                 // 3. StartupApproved\Run odd-byte decoder
                 check(StateService.IsStartupApprovedEnabled(null), "startup_approved_null_enabled");

@@ -254,14 +254,14 @@ namespace Undervolty.App
             _tab2Panel.Visible = (_activeTab == 2);
         }
 
-        public void ShowCrashDialogIfNeeded(bool forceEvenIfHidden)
+        public void ShowCrashDialogIfNeeded(bool forceManual)
         {
             if (_snapshot == null) return;
-            bool needsModal = (_snapshot.CrashAlert.Active && !_snapshot.CrashAlert.Acknowledged) ||
-                              string.Equals(_snapshot.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(_snapshot.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
-            if (!needsModal) return;
-            if (!forceEvenIfHidden && !Visible) return;
+            bool shouldShow = forceManual
+                ? StateService.IsCrashHoldActive(_snapshot)
+                : StateService.ShouldAutoShowCrashDialog(_snapshot);
+            if (!shouldShow) return;
+            if (!forceManual && !Visible) return;
 
             PostCrashAlert alert = _snapshot.CrashAlert.Exists ? _snapshot.CrashAlert : new PostCrashAlert
             {
@@ -1127,9 +1127,7 @@ namespace Undervolty.App
             }
             _btnToggleStartup.Enabled = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
 
-            bool showCrashBtn = (_snapshot.CrashAlert.Active && !_snapshot.CrashAlert.Acknowledged) ||
-                                string.Equals(_snapshot.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(_snapshot.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
+            bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
             _btnReviewCrash.Visible = showCrashBtn;
             _lblFooterStatus.Location = showCrashBtn ? new Point(710, 532) : new Point(534, 532);
             _lblFooterStatus.Size = showCrashBtn ? new Size(330, 42) : new Size(506, 42);

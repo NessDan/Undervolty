@@ -779,6 +779,36 @@ namespace Undervolty.App
             return 0;
         }
 
+        public static bool ShouldAutoShowCrashDialog(AppSnapshot snap)
+        {
+            if (snap == null) return false;
+            if (snap.CrashAlert != null && snap.CrashAlert.Exists)
+            {
+                return snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged;
+            }
+            if (snap.BootGuard != null && snap.BootGuard.Exists)
+            {
+                return string.Equals(snap.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(snap.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+
+        public static bool IsCrashHoldActive(AppSnapshot snap)
+        {
+            if (snap == null) return false;
+            if (snap.CrashAlert != null && snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged)
+            {
+                return true;
+            }
+            if (snap.BootGuard != null && snap.BootGuard.Exists)
+            {
+                return string.Equals(snap.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(snap.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+
         private static void ComputeHealthState(AppSnapshot snap)
         {
             bool guardTripped = string.Equals(snap.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
@@ -874,7 +904,7 @@ namespace Undervolty.App
             st.HasBaselineAndPbo = (pbo != null && baseline != null);
             if (pbo != null)
             {
-                st.PboEnvelope.Mode = GetString(pbo, "mode", GetString(pbo, "name", "BIOS_Current"));
+                st.PboEnvelope.Mode = GetString(pbo, "selectedName", GetString(pbo, "mode", GetString(pbo, "name", "BIOS_Current")));
                 st.PboEnvelope.Ppt = GetNullableInt(pbo, "ppt");
                 st.PboEnvelope.Tdc = GetNullableInt(pbo, "tdc");
                 st.PboEnvelope.Edc = GetNullableInt(pbo, "edc");
