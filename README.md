@@ -10,14 +10,15 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-AMD%20AM5%20Zen%204%20%26%20Zen%205-ED1C24?style=for-the-badge&logo=amd&logoColor=white" alt="AMD AM5 Zen 4 & Zen 5" />
   <img src="https://img.shields.io/badge/3D%20V--Cache-7000X3D%20%26%209000X3D%20Safe-F59E0B?style=for-the-badge" alt="X3D Safe" />
+  <img src="https://img.shields.io/badge/Desktop%20%26%20Tray-Zero%20.NET%20Download-38BDF8?style=for-the-badge&logo=windows&logoColor=white" alt="Zero-Install Native Windows App" />
   <img src="https://img.shields.io/badge/Express%20Tune-~30%20Minutes-10B981?style=for-the-badge" alt="30-Minute Express Mode" />
   <img src="https://img.shields.io/badge/OS-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/Tests-202%20Passing-38BDF8?style=for-the-badge" alt="202 Tests Passing" />
   <a href="https://undervolty-api.undervolty.workers.dev/stats"><img src="https://img.shields.io/badge/Live%20AM5%20Stats-Silicon%20Lottery-A855F7?style=for-the-badge" alt="Live AM5 Community Stats" /></a>
 </p>
 
 <p>
   <a href="https://undervolty-api.undervolty.workers.dev/stats">Live Community Stats</a> •
+  <a href="#-native-windows-desktop--system-tray-app">Native Desktop &amp; Tray App</a> •
   <a href="#-verified-real-hardware-results-4233-hour-soak">Real Hardware Proof</a> •
   <a href="#-why-undervolty">Why Not All-Core -20?</a> •
   <a href="#-catching-silent-clock-stretching--x3d-protection">Clock-Stretch &amp; X3D</a> •
@@ -34,6 +35,23 @@
 <sub><em>Live Web Control Center (<code>http://localhost:8484</code> &amp; same-LAN phone monitoring <code>http://&lt;LAN-IP&gt;:8484</code>) — Dual-CCD <code>V-Cache</code> vs <code>Freq</code> tracking, live Tctl &amp; clock sparklines, per-core BIOS table, 100/100 Pre-Flight Doctor, and zero-AutoLogon <code>SYSTEM</code> recovery.</em></sub>
 
 </div>
+
+---
+
+## 🖥️ Native Windows Desktop & System Tray App (`Undervolty.exe`)
+
+Need a fast, set-and-forget daily-driver control center without opening a browser or keeping a terminal alive? Double-click **`Undervolty.bat`** (or choose **`A`** inside **`Run-Undervolty.bat`**) to launch **`Undervolty.exe`** — a lightweight, zero-install native Windows desktop & System Tray app:
+
+<div align="center">
+  <img src="docs/assets/native-tray-app.png" alt="Undervolty.exe Native Dark Windows Desktop and System Tray Control Center" width="100%" />
+  <sub><em>Native dark Windows Desktop &amp; System Tray Control Center (<code>Undervolty.exe</code>) — Dual-CCD <code>CCD0 V-Cache</code> / <code>CCD1 Freq</code> per-core matrix, interactive Safety Margin Dial, Task Manager Startup Guard, offline Phone BIOS QR code, and Saved Local Tune History.</em></sub>
+</div>
+
+- **Zero .NET Download on Windows 10/11 (`< 200 KB` binary, `< 0.3s` build):** Targets Windows' built-in **.NET Framework 4.8 (`net48`, x64)** and compiles automatically on first launch via `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` with **0 MB external runtime downloads** (no `.NET` SDK or `pwsh` required just to build/launch the tray UI!).
+- **Featherweight Daily Footprint (`~10–20 MB` RAM, `0.0%` idle CPU):** Closing the window hides cleanly to the Windows System Tray, pauses all UI refresh timers (`0.0%` CPU), and trims working memory. Single-instance IPC focuses the existing window when re-launched.
+- **Native Windows Task Manager Startup Integration:** Registers `Undervolty --tray` under `HKCU\...\Run` and respects Windows **Task Manager → Startup Apps** (`StartupApproved\Run`) natively — disabling Undervolty in Task Manager automatically pauses boot-time Curve Optimizer at stock `CO = 0` without deleting your tune!
+- **Non-Destructive Safety Margin Dial (`+0 / +1 / +2 / +3 / +5 / Stock 0`) & Per-Core Nudge:** If a new game or BIOS update ever feels borderline, dial all cores uniformly safer (`+1`, `+2`, `+3`, `+5`) or nudge an individual core with `-` / `+` right from the Control Center or System Tray menu — your raw `discoveredFinalCo` stays preserved and negative cores clamp safely at `0`.
+- **Post-Crash Startup Protection:** If Windows ever experiences an unexpected BSOD / WHEA crash after a boot profile was applied, the next startup holds safely at stock `CO = 0` and pops a crisp **Crash Recovery Dialog** with 1-click **`Take All Cores Up +2 & Re-Apply`**, **`Take Core X Up +2 Only & Re-Apply`** (when WHEA attributes a specific core), **`Re-Apply Previous CO`**, or **`Stay at Stock CO = 0`**.
 
 ---
 
@@ -135,7 +153,10 @@ Follow [`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md) fo
 - Keep **Global C-state Control = `Enabled`** so idle-transient crashes are caught during testing.
 
 ### 2. Launch — Zero Manual Setup Required!
-Clone the repo, double-click **`Run-Undervolty.bat`**, and pick your speed:
+Clone the repo and either:
+- Double-click **`Undervolty.bat`** to open the **Native Dark Desktop & System Tray Control Center** (zero `.NET` download — auto-compiles `bin\Undervolty\Undervolty.exe` in `< 1s`), **or**
+- Double-click **`Run-Undervolty.bat`** and pick **`A`** for the Native Desktop App or pick your tuning speed directly:
+- **`A)` Native Desktop & System Tray App** — Interactive Safety Margin Dial, Dual-CCD curve matrix, Phone BIOS QR, and Task Manager Startup toggle
 - **`1)` `Express` (~30 min)** — Fast per-core undervolt + PBO tune (`+2` safety buffer)
 - **`2)` `Standard` (~2.5 hrs, Recommended)** — Daily-driver validation (`+2` safety buffer)
 - **`3)` `Overnight` (~8–10 hrs)** — Deep multi-workload validation (`+1` buffer)
@@ -228,16 +249,28 @@ All thresholds, PBO sweeps, and stress durations are configurable in [`config/co
 
 ```text
 Undervolty/
-├── Run-Undervolty.bat                # Interactive menu launcher (Setup, Web UI, Profiles, Doctor, Boot Profile)
+├── Undervolty.bat                    # Zero-install launcher: auto-builds (<1s via built-in csc.exe) & opens Undervolty.exe
+├── Run-Undervolty.bat                # Interactive CLI menu launcher (Native App, Profiles, Web UI, Doctor, Boot Profile)
+├── .github/workflows/release.yml     # Automated Windows x64 Release CI (SmuCtl-win-x64.zip + Undervolty-win-x64.zip)
 ├── config/config.json                # Safety guardrails, PBO candidates, profiles & opt-in telemetry endpoint
 ├── cloud/undervolty-telemetry/       # Open-source Cloudflare Workers + D1 anonymous analytics & Silicon Lottery API
 ├── docs/
 │   ├── BIOS_PREFLIGHT_CHECKLIST.md   # Universal AM5 BIOS checklist (ASUS, MSI, Gigabyte, ASRock, X3D & DDR5 tips)
-│   └── assets/                       # High-DPI UI, report, and CLI screenshots
-├── src/SmuCtl/                       # Native .NET 10 C# CLI wrapping ZenStates-Core + PawnIO
-│   ├── SmuCtl.csproj                 #   - Zen 4 & Zen 5 AM5 SMU bridge (6C–16C, single/dual-CCD, SMT On/Off)
-│   └── Program.cs                    #   - CO read/write, x2APIC IDs, CCD0/CCD1 temps, APERF/MPERF, pulse & bench
+│   └── assets/                       # High-DPI UI, tray app, report, and CLI screenshots
+├── src/
+│   ├── UndervoltyApp/                # Zero-install .NET Framework 4.8 (net48, C# 5) Native Desktop & System Tray App
+│   │   ├── UndervoltyApp.csproj      #   - Builds with built-in csc.exe (<1s, 0 downloads) OR dotnet build
+│   │   ├── app.manifest              #   - asInvoker (zero-UAC Task Manager Startup) + PerMonitorV2 DPI
+│   │   ├── MainForm.cs               #   - Dark Control Center (Active Curve & Safety Dial, Tune & Deepen, BIOS/QR/History)
+│   │   ├── TrayManager.cs            #   - Live-colored bolt tray icon, dark menu, single-instance IPC, 0% idle CPU
+│   │   ├── CrashRecoveryDialog.cs    #   - Post-crash recovery modal (+2 all cores / +2 blamed core / re-apply / stock 0)
+│   │   ├── QrMatrix.cs               #   - Pure C# ISO 18004 Byte-Mode ECC-L V1-V6 QR encoder + GDI+ renderer
+│   │   └── StateService.cs           #   - Shared-read JSON/state loader, WMI CPU-swap guard & StartupApproved\Run check
+│   └── SmuCtl/                       # Native .NET 10 C# CLI wrapping ZenStates-Core + PawnIO
+│       ├── SmuCtl.csproj             #   - Zen 4 & Zen 5 AM5 SMU bridge (6C–16C, single/dual-CCD, SMT On/Off)
+│       └── Program.cs                #   - CO read/write, x2APIC IDs, CCD0/CCD1 temps, APERF/MPERF, pulse & bench
 ├── scripts/
+│   ├── Build-UndervoltyApp.ps1       # Fast (<1s) csc.exe or -UseDotnet builder for bin\Undervolty\Undervolty.exe + .ico
 │   ├── Setup-Environment.ps1         # Auto-bootstrapped setup (PawnIO, auto-7zr, SmuCtl, LAN firewall, SYSTEM tasks)
 │   ├── Test-SystemDoctor.ps1         # AM5 Pre-Flight System Doctor (interactive CLI & -Json API mode)
 │   ├── Start-WebDashboard.ps1        # Local + Private-LAN (port 8484) Live Web Control Center SPA + JSON API

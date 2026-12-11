@@ -1,0 +1,1711 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace Undervolty.App
+{
+    public sealed class MainForm : Form
+    {
+        private readonly string _repoRoot;
+        private readonly string _stateDirOverride;
+        private readonly bool _allowSampleFallback;
+        private readonly bool _hideOnClose;
+
+        private AppSnapshot _snapshot;
+        private int _activeTab;
+        private int _pendingSafetyAddCo;
+        private bool _previewStockZero;
+        private readonly Dictionary<int, int> _pendingCoreAdjust;
+        private string _selectedTuneProfile;
+        private bool _deepenMode;
+        private bool _includeCinebench;
+        private bool _isExitRequested;
+        private string _statusMessage;
+        private Color _statusMessageColor;
+
+        private readonly System.Windows.Forms.Timer _refreshTimer;
+        private Icon _ownedWindowIcon;
+        private Bitmap _headerBoltBmp;
+
+        // Cached fonts (disposed cleanly)
+        private readonly Font _brandTitleFont;
+        private readonly Font _brandSubFont;
+        private readonly Font _badgeFont;
+        private readonly Font _sectionTitleFont;
+        private readonly Font _bodyFont;
+        private readonly Font _smallFont;
+        private readonly Font _monoFont;
+        private readonly Font _btnFont;
+
+        // Top nav controls
+        private DoubleBufferedPanel _rootPanel;
+        private DoubleBufferedPanel _headerPanel;
+        private PillButton _tabBtn0;
+        private PillButton _tabBtn1;
+        private PillButton _tabBtn2;
+        private PillButton _btnQuickWeb;
+        private Label _lblNavContext;
+
+        // Tab containers
+        private DoubleBufferedPanel _tab0Panel;
+        private DoubleBufferedPanel _tab1Panel;
+        private DoubleBufferedPanel _tab2Panel;
+
+        // Tab 0 controls
+        private HeroMetricCard _heroCoAvg;
+        private HeroMetricCard _heroStartup;
+        private HeroMetricCard _heroThermal;
+        private HeroMetricCard _heroProfile;
+        private DoubleBufferedPanel _dialCard;
+        private PillButton[] _dialButtons;
+        private PillButton _btnDialStock;
+        private PillButton _btnResetNudges;
+        private CoreMatrixControl _coreMatrix;
+        private PillButton _btnApplyCurve;
+        private PillButton _btnToggleStartup;
+        private PillButton _btnReviewCrash;
+        private Label _lblFooterStatus;
+
+        // Tab 1 controls
+        private DoubleBufferedPanel _tuneBannerPanel;
+        private Label _lblTuneBanner;
+        private SpeedProfileCard[] _speedCards;
+        private DoubleBufferedPanel _tuneOptionsCard;
+        private PillButton _btnModeDeepen;
+        private PillButton _btnModeFresh;
+        private PillButton _btnToggleCinebench;
+        private PillButton _btnLaunchTune;
+        private PillButton _btnStopRun;
+        private PillButton _btnOpenWebCharts;
+        private DoubleBufferedPanel _liveProgressCard;
+        private ListBox _eventsListBox;
+
+        // Tab 2 controls
+        private DoubleBufferedPanel _biosGuideCard;
+        private Label _lblBiosVendor;
+        private Label _lblBiosBoard;
+        private Label _lblBiosPboPath;
+        private Label _lblBiosCoPath;
+        private Label _lblBiosSummary;
+        private Label _lblBiosNote;
+        private PillButton _btnCopyBios;
+        private PillButton _btnOpenOfflineReport;
+        private DoubleBufferedPanel _qrCard;
+        private QrDisplayControl _qrDisplay;
+        private Label _lblQrCaption;
+        private PillButton _btnCopyQrUrl;
+        private string _currentQrPayload;
+        private TuneHistoryControl _historyControl;
+
+        public event EventHandler<AppSnapshot> SnapshotRefreshed;
+
+        public AppSnapshot CurrentSnapshot
+        {
+            get { return _snapshot; }
+        }
+
+        public MainForm(string repoRoot, string stateDirOverride, bool allowSampleFallback, bool hideOnClose)
+        {
+            _repoRoot = repoRoot;
+            _stateDirOverride = stateDirOverride;
+            _allowSampleFallback = allowSampleFallback;
+            _hideOnClose = hideOnClose;
+            _pendingCoreAdjust = new Dictionary<int, int>();
+            _selectedTuneProfile = "Standard";
+            _statusMessage = "Changes require UAC once to apply to Ryzen SMU & Startup Guard.";
+            _statusMessageColor = DarkTheme.TextSecondary;
+            _currentQrPayload = string.Empty;
+
+            _brandTitleFont = DarkTheme.CreateFont(19f, FontStyle.Bold);
+            _brandSubFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
+            _badgeFont = DarkTheme.CreateFont(11f, FontStyle.Bold);
+            _sectionTitleFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
+            _bodyFont = DarkTheme.CreateFont(12f, FontStyle.Regular);
+            _smallFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Regular);
+            _btnFont = DarkTheme.CreateFont(12f, FontStyle.Bold);
+
+            Text = "Undervolty — AMD AM5 Curve Optimizer Control Center";
+            BackColor = DarkTheme.BgCanvas;
+            ForeColor = DarkTheme.TextPrimary;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(1080, 720);
+            MinimumSize = new Size(1080, 720);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            DoubleBuffered = true;
+
+            _ownedWindowIcon = DarkTheme.CreateBoltIcon(32, DarkTheme.AccentCyan, false);
+            Icon = _ownedWindowIcon;
+            _headerBoltBmp = DarkTheme.RenderBoltBitmap(34, DarkTheme.AccentCyan, false);
+
+            BuildUi();
+
+            _refreshTimer = new System.Windows.Forms.Timer();
+            _refreshTimer.Interval = 2500;
+            _refreshTimer.Tick += delegate
+            {
+                if (Visible && WindowState != FormWindowState.Minimized)
+                {
+                    RefreshData(false);
+                }
+            };
+
+            RefreshData(true);
+            SelectTab(0);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeMethods.ApplyDarkTitleBarAndRoundedCorners(Handle);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateTimerActiveState();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            UpdateTimerActiveState();
+        }
+
+        private void UpdateTimerActiveState()
+        {
+            if (_refreshTimer == null) return;
+            bool shouldRun = Visible && WindowState != FormWindowState.Minimized && !_allowSampleFallback;
+            if (shouldRun && !_refreshTimer.Enabled)
+            {
+                _refreshTimer.Start();
+            }
+            else if (!shouldRun && _refreshTimer.Enabled)
+            {
+                _refreshTimer.Stop();
+            }
+        }
+
+        public bool IsRefreshTimerRunning()
+        {
+            return _refreshTimer != null && _refreshTimer.Enabled;
+        }
+
+        public void ForceExit()
+        {
+            _isExitRequested = true;
+            if (_refreshTimer != null) _refreshTimer.Stop();
+            Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_hideOnClose && !_isExitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (_refreshTimer != null) _refreshTimer.Stop();
+                Hide();
+                NativeMethods.TrimWorkingSet();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public void BringToFrontAndFocus()
+        {
+            if (!Visible)
+            {
+                Show();
+            }
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+            if (NativeMethods.IsIconic(Handle))
+            {
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_RESTORE);
+            }
+            Activate();
+            NativeMethods.SetForegroundWindow(Handle);
+            RefreshData(false);
+            UpdateTimerActiveState();
+        }
+
+        public void SelectTab(int tabIndex)
+        {
+            if (tabIndex < 0) tabIndex = 0;
+            if (tabIndex > 2) tabIndex = 2;
+            _activeTab = tabIndex;
+
+            _tabBtn0.Selected = (_activeTab == 0);
+            _tabBtn1.Selected = (_activeTab == 1);
+            _tabBtn2.Selected = (_activeTab == 2);
+
+            _tab0Panel.Visible = (_activeTab == 0);
+            _tab1Panel.Visible = (_activeTab == 1);
+            _tab2Panel.Visible = (_activeTab == 2);
+        }
+
+        public void ShowCrashDialogIfNeeded(bool forceManual)
+        {
+            if (_snapshot == null) return;
+            bool shouldShow = forceManual
+                ? StateService.IsCrashHoldActive(_snapshot)
+                : StateService.ShouldAutoShowCrashDialog(_snapshot);
+            if (!shouldShow) return;
+            if (!forceManual && !Visible) return;
+
+            PostCrashAlert alert = _snapshot.CrashAlert.Exists ? _snapshot.CrashAlert : new PostCrashAlert
+            {
+                Active = true,
+                CpuName = _snapshot.State.Hardware.CpuName,
+                PreviousSafetyAddCo = _snapshot.State.UserSafetyAddCo,
+                RecommendedSafetyAddCo = Math.Min(15, _snapshot.State.UserSafetyAddCo + 2),
+                Reason = string.IsNullOrEmpty(_snapshot.BootGuard.Reason)
+                    ? "Anti-bootloop startup guard tripped during previous boot."
+                    : _snapshot.BootGuard.Reason
+            };
+
+            using (CrashRecoveryDialog dlg = new CrashRecoveryDialog(alert))
+            {
+                dlg.ShowDialog(Visible ? (IWin32Window)this : null);
+                HandleCrashRecoveryAction(alert, dlg.SelectedAction);
+            }
+        }
+
+        public void HandleCrashRecoveryAction(PostCrashAlert alert, CrashRecoveryAction action)
+        {
+            if (action == CrashRecoveryAction.None) return;
+
+            if (action == CrashRecoveryAction.StayAtStock)
+            {
+                RunElevatedActionAsync("-PauseAtStockNow", "Holding at stock CO=0 and dismissing crash alert...");
+                return;
+            }
+
+            if (action == CrashRecoveryAction.ReApplyPreviousUnrelated)
+            {
+                string args = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "-SetSafetyMargin {0} -ReArmBoot",
+                    StateService.ClampSafetyMargin(alert.PreviousSafetyAddCo));
+                RunElevatedActionAsync(args, "Re-applying previous Curve Optimizer profile...");
+                return;
+            }
+
+            if (action == CrashRecoveryAction.RaiseAllPlus2AndReApply)
+            {
+                int nextMargin = StateService.ClampSafetyMargin(Math.Max(alert.RecommendedSafetyAddCo, alert.PreviousSafetyAddCo + 2));
+                string args = string.Format(CultureInfo.InvariantCulture, "-SetSafetyMargin {0} -ReArmBoot", nextMargin);
+                RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Applying +{0} safety margin & re-arming boot guard...", nextMargin));
+                return;
+            }
+
+            if (action == CrashRecoveryAction.RaiseAttributedCorePlus2AndReApply && alert.AttributedCore >= 0)
+            {
+                int currentAdj = 0;
+                if (_snapshot != null && _snapshot.State != null)
+                {
+                    for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+                    {
+                        if (_snapshot.State.Cores[i].LogicalCore == alert.AttributedCore)
+                        {
+                            currentAdj = _snapshot.State.Cores[i].UserAdjustCo;
+                            break;
+                        }
+                    }
+                }
+                int newCoreAdj = StateService.ClampCoreAdjust(currentAdj + 2);
+                string args = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "-SetSafetyMargin {0} -CoreAdjustMap \"{1}:{2}\" -ReArmBoot",
+                    StateService.ClampSafetyMargin(alert.PreviousSafetyAddCo),
+                    alert.AttributedCore,
+                    newCoreAdj);
+                RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Raising Core {0} by +2 and re-applying...", alert.AttributedCore));
+            }
+        }
+
+        public void ApplySafetyMarginFromTray(int margin)
+        {
+            int clamped = StateService.ClampSafetyMargin(margin);
+            string args = string.Format(CultureInfo.InvariantCulture, "-SetSafetyMargin {0} -ReArmBoot", clamped);
+            RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Applying +{0} CO safety margin...", clamped));
+        }
+
+        public void PauseAtStockFromTray()
+        {
+            RunElevatedActionAsync("-PauseAtStockNow", "Resetting live silicon to stock CO = 0...");
+        }
+
+        public void ToggleStartupAutoApply()
+        {
+            if (_snapshot == null) return;
+            if (_snapshot.StartupAutoApplyEffective)
+            {
+                RunElevatedActionAsync(
+                    "-Uninstall -RemoveTrayStartup",
+                    "Disabling Startup & Tray Auto-Apply...",
+                    delegate { StateService.UnregisterUserTrayStartup(); });
+            }
+            else
+            {
+                string exePath = StateService.ResolveExePath(_repoRoot);
+                string sid = StateService.GetCurrentUserSid();
+                string sidArg = string.IsNullOrEmpty(sid) ? string.Empty : string.Format(" -OwnerUserSid \"{0}\"", sid);
+                string args = "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately";
+                RunElevatedActionAsync(
+                    args,
+                    "Enabling Startup & Tray Auto-Apply (UAC)...",
+                    delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); });
+            }
+        }
+
+        private void BuildUi()
+        {
+            _rootPanel = new DoubleBufferedPanel();
+            _rootPanel.Location = new Point(0, 0);
+            _rootPanel.Size = new Size(1080, 720);
+            _rootPanel.BackColor = DarkTheme.BgCanvas;
+            Controls.Add(_rootPanel);
+
+            // 1. Top Header Bar (0..64)
+            _headerPanel = new DoubleBufferedPanel();
+            _headerPanel.Location = new Point(0, 0);
+            _headerPanel.Size = new Size(1080, 64);
+            _headerPanel.BackColor = Color.FromArgb(14, 20, 32);
+            _headerPanel.Paint += PaintHeaderPanel;
+            _rootPanel.Controls.Add(_headerPanel);
+
+            // 2. Segmented Tab Bar (74..112)
+            _tabBtn0 = CreateNavTab("Active Curve & Safety", 20, 74, 200, 0);
+            _tabBtn1 = CreateNavTab("Tune & Deepen", 228, 74, 154, 1);
+            _tabBtn2 = CreateNavTab("BIOS, Phone QR & History", 390, 74, 212, 2);
+            _rootPanel.Controls.Add(_tabBtn0);
+            _rootPanel.Controls.Add(_tabBtn1);
+            _rootPanel.Controls.Add(_tabBtn2);
+
+            _lblNavContext = new Label();
+            _lblNavContext.UseMnemonic = false;
+            _lblNavContext.Font = _smallFont;
+            _lblNavContext.ForeColor = DarkTheme.TextSecondary;
+            _lblNavContext.TextAlign = ContentAlignment.MiddleRight;
+            _lblNavContext.Location = new Point(610, 78);
+            _lblNavContext.Size = new Size(305, 30);
+            _rootPanel.Controls.Add(_lblNavContext);
+
+            _btnQuickWeb = new PillButton();
+            _btnQuickWeb.Text = "Web Charts & LAN";
+            _btnQuickWeb.Font = _smallFont;
+            _btnQuickWeb.AccentColor = DarkTheme.AccentCyan;
+            _btnQuickWeb.Location = new Point(924, 76);
+            _btnQuickWeb.Size = new Size(136, 34);
+            _btnQuickWeb.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
+            _rootPanel.Controls.Add(_btnQuickWeb);
+
+            // 3. Tab Content Containers (20, 122, 1040, 582)
+            _tab0Panel = new DoubleBufferedPanel();
+            _tab0Panel.Location = new Point(20, 122);
+            _tab0Panel.Size = new Size(1040, 582);
+            _rootPanel.Controls.Add(_tab0Panel);
+
+            _tab1Panel = new DoubleBufferedPanel();
+            _tab1Panel.Location = new Point(20, 122);
+            _tab1Panel.Size = new Size(1040, 582);
+            _tab1Panel.Visible = false;
+            _rootPanel.Controls.Add(_tab1Panel);
+
+            _tab2Panel = new DoubleBufferedPanel();
+            _tab2Panel.Location = new Point(20, 122);
+            _tab2Panel.Size = new Size(1040, 582);
+            _tab2Panel.Visible = false;
+            _rootPanel.Controls.Add(_tab2Panel);
+
+            BuildTab0();
+            BuildTab1();
+            BuildTab2();
+        }
+
+        private PillButton CreateNavTab(string text, int x, int y, int w, int tabIndex)
+        {
+            PillButton btn = new PillButton();
+            btn.Text = text;
+            btn.Font = _btnFont;
+            btn.AccentColor = DarkTheme.AccentCyan;
+            btn.CornerRadius = 8;
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(w, 36);
+            btn.Click += delegate { SelectTab(tabIndex); };
+            return btn;
+        }
+
+        private void PaintHeaderPanel(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            if (_headerBoltBmp != null)
+            {
+                g.DrawImage(_headerBoltBmp, 20, 15, 34, 34);
+            }
+
+            TextRenderer.DrawText(g, "Undervolty", _brandTitleFont, new Rectangle(64, 11, 160, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "AMD AM5 Curve Optimizer & Startup Guard", _brandSubFont, new Rectangle(65, 37, 290, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            // Bottom subtle divider
+            using (Pen div = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(div, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
+            }
+
+            if (_snapshot == null) return;
+
+            // Right-side Health Badge Pill
+            Color badgeCol = DarkTheme.GetStateAccentColor(_snapshot.HealthState);
+            string badgeTxt = _snapshot.HealthBadgeText ?? "READY";
+            Size badgeSize = TextRenderer.MeasureText(g, badgeTxt, _badgeFont, new Size(260, 28), TextFormatFlags.NoPrefix);
+            int bw = Math.Max(110, badgeSize.Width + 28);
+            Rectangle badgeRect = new Rectangle(_headerPanel.Width - 20 - bw, 17, bw, 30);
+
+            using (SolidBrush bb = new SolidBrush(Color.FromArgb(36, badgeCol)))
+            using (Pen bp = new Pen(Color.FromArgb(160, badgeCol), 1))
+            using (SolidBrush dot = new SolidBrush(badgeCol))
+            {
+                DarkTheme.FillRoundedRect(g, bb, badgeRect, 15);
+                DarkTheme.DrawRoundedRect(g, bp, badgeRect, 15);
+                g.FillEllipse(dot, badgeRect.X + 10, badgeRect.Y + 11, 8, 8);
+            }
+            TextRenderer.DrawText(g, badgeTxt, _badgeFont, new Rectangle(badgeRect.X + 20, badgeRect.Y, badgeRect.Width - 24, badgeRect.Height), badgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            // CPU Identity Pill to the left of health badge
+            string cpuName = _snapshot.State.HasState
+                ? _snapshot.State.Hardware.CpuName
+                : _snapshot.LiveCpu.CpuName;
+            if (string.IsNullOrEmpty(cpuName)) cpuName = "AMD Ryzen AM5";
+            cpuName = cpuName.Replace(" Processor", string.Empty);
+            string cpuSummary = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}  •  {1}C{2}",
+                cpuName,
+                _snapshot.State.Hardware.PhysicalCores > 0 ? _snapshot.State.Hardware.PhysicalCores : _snapshot.LiveCpu.PhysicalCores,
+                _snapshot.State.Hardware.Ccds > 1 ? " Dual-CCD" : string.Empty);
+            Size cpuSize = TextRenderer.MeasureText(g, cpuSummary, _bodyFont, new Size(440, 28), TextFormatFlags.NoPrefix);
+            int cw = Math.Min(430, cpuSize.Width + 24);
+            Rectangle cpuRect = new Rectangle(badgeRect.X - 12 - cw, 17, cw, 30);
+
+            using (SolidBrush cb = new SolidBrush(DarkTheme.BgCard))
+            using (Pen cp = new Pen(DarkTheme.BorderBright, 1))
+            {
+                DarkTheme.FillRoundedRect(g, cb, cpuRect, 15);
+                DarkTheme.DrawRoundedRect(g, cp, cpuRect, 15);
+            }
+            TextRenderer.DrawText(g, cpuSummary, _bodyFont, cpuRect, DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void BuildTab0()
+        {
+            // 4 Hero Metric Cards (y = 0..84)
+            _heroCoAvg = CreateHeroCard(0, 0, 249, 84, "ACTIVE CURVE AVG", DarkTheme.AccentCyan);
+            _heroStartup = CreateHeroCard(263, 0, 249, 84, "STARTUP & SAFETY GUARD", DarkTheme.AccentGreen);
+            _heroThermal = CreateHeroCard(526, 0, 249, 84, "THERMAL CAP & PBO", DarkTheme.AccentPurple);
+            _heroProfile = CreateHeroCard(789, 0, 251, 84, "VERIFIED PROFILE", DarkTheme.AccentAmber);
+
+            _tab0Panel.Controls.Add(_heroCoAvg);
+            _tab0Panel.Controls.Add(_heroStartup);
+            _tab0Panel.Controls.Add(_heroThermal);
+            _tab0Panel.Controls.Add(_heroProfile);
+
+            // Safety Margin Dial Card (y = 96..166)
+            _dialCard = new DoubleBufferedPanel();
+            _dialCard.Location = new Point(0, 96);
+            _dialCard.Size = new Size(1040, 70);
+            _dialCard.Paint += PaintDialCard;
+            _tab0Panel.Controls.Add(_dialCard);
+
+            int[] dialVals = new int[] { 0, 1, 2, 3, 5 };
+            string[] dialLabels = new string[] { "+0 Exact", "+1", "+2 Safer", "+3", "+5" };
+            int[] dialWidths = new int[] { 88, 60, 90, 60, 60 };
+            _dialButtons = new PillButton[dialVals.Length];
+
+            int dx = 370;
+            for (int i = 0; i < dialVals.Length; i++)
+            {
+                int val = dialVals[i];
+                PillButton btn = new PillButton();
+                btn.Text = dialLabels[i];
+                btn.Font = _btnFont;
+                btn.AccentColor = DarkTheme.AccentCyan;
+                btn.Location = new Point(dx, 17);
+                btn.Size = new Size(dialWidths[i], 36);
+                btn.Click += delegate
+                {
+                    _previewStockZero = false;
+                    _pendingSafetyAddCo = val;
+                    UpdateCurvePreviewUi();
+                };
+                _dialButtons[i] = btn;
+                _dialCard.Controls.Add(btn);
+                dx += dialWidths[i] + 8;
+            }
+
+            _btnDialStock = new PillButton();
+            _btnDialStock.Text = "Stock 0 (Pause)";
+            _btnDialStock.Font = _btnFont;
+            _btnDialStock.AccentColor = DarkTheme.AccentAmber;
+            _btnDialStock.Location = new Point(dx + 4, 17);
+            _btnDialStock.Size = new Size(134, 36);
+            _btnDialStock.Click += delegate
+            {
+                _previewStockZero = true;
+                UpdateCurvePreviewUi();
+            };
+            _dialCard.Controls.Add(_btnDialStock);
+            dx += 146;
+
+            _btnResetNudges = new PillButton();
+            _btnResetNudges.Text = "Reset Nudges";
+            _btnResetNudges.Font = _smallFont;
+            _btnResetNudges.AccentColor = DarkTheme.TextSecondary;
+            _btnResetNudges.Location = new Point(dx + 2, 17);
+            _btnResetNudges.Size = new Size(108, 36);
+            _btnResetNudges.Click += delegate
+            {
+                _previewStockZero = false;
+                _pendingCoreAdjust.Clear();
+                if (_snapshot != null && _snapshot.State != null)
+                {
+                    for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+                    {
+                        _pendingCoreAdjust[_snapshot.State.Cores[i].LogicalCore] = 0;
+                    }
+                }
+                UpdateCurvePreviewUi();
+            };
+            _dialCard.Controls.Add(_btnResetNudges);
+
+            // Per-Core Curve Matrix (y = 178..518)
+            _coreMatrix = new CoreMatrixControl();
+            _coreMatrix.Location = new Point(0, 178);
+            _coreMatrix.Size = new Size(1040, 340);
+            _coreMatrix.CoreNudged += OnCoreNudged;
+            _tab0Panel.Controls.Add(_coreMatrix);
+
+            // Footer Action Bar (y = 530..576)
+            _btnApplyCurve = new PillButton();
+            _btnApplyCurve.Text = "Apply to Silicon & Startup";
+            _btnApplyCurve.Font = _btnFont;
+            _btnApplyCurve.IsPrimary = true;
+            _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
+            _btnApplyCurve.Location = new Point(0, 532);
+            _btnApplyCurve.Size = new Size(232, 42);
+            _btnApplyCurve.Click += OnApplyCurveClicked;
+            _tab0Panel.Controls.Add(_btnApplyCurve);
+
+            _btnToggleStartup = new PillButton();
+            _btnToggleStartup.Text = "Enable Startup & Tray Auto-Apply";
+            _btnToggleStartup.Font = _btnFont;
+            _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
+            _btnToggleStartup.Location = new Point(244, 532);
+            _btnToggleStartup.Size = new Size(276, 42);
+            _btnToggleStartup.Click += delegate { ToggleStartupAutoApply(); };
+            _tab0Panel.Controls.Add(_btnToggleStartup);
+
+            _btnReviewCrash = new PillButton();
+            _btnReviewCrash.Text = "Resolve Crash Hold";
+            _btnReviewCrash.Font = _btnFont;
+            _btnReviewCrash.IsPrimary = true;
+            _btnReviewCrash.AccentColor = DarkTheme.AccentAmber;
+            _btnReviewCrash.Location = new Point(532, 532);
+            _btnReviewCrash.Size = new Size(168, 42);
+            _btnReviewCrash.Visible = false;
+            _btnReviewCrash.Click += delegate { ShowCrashDialogIfNeeded(true); };
+            _tab0Panel.Controls.Add(_btnReviewCrash);
+
+            _lblFooterStatus = new Label();
+            _lblFooterStatus.UseMnemonic = false;
+            _lblFooterStatus.Font = _smallFont;
+            _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
+            _lblFooterStatus.TextAlign = ContentAlignment.MiddleRight;
+            _lblFooterStatus.Location = new Point(534, 532);
+            _lblFooterStatus.Size = new Size(506, 42);
+            _tab0Panel.Controls.Add(_lblFooterStatus);
+        }
+
+        private HeroMetricCard CreateHeroCard(int x, int y, int w, int h, string label, Color accent)
+        {
+            HeroMetricCard c = new HeroMetricCard();
+            c.Location = new Point(x, y);
+            c.Size = new Size(w, h);
+            c.LabelText = label;
+            c.AccentColor = accent;
+            return c;
+        }
+
+        private void PaintDialCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle r = new Rectangle(0, 0, _dialCard.Width - 1, _dialCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+            }
+
+            TextRenderer.DrawText(g, "Safety Margin Dial", _sectionTitleFont, new Rectangle(16, 12, 340, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Shift all cores uniformly toward CO=0 without re-tuning", _smallFont, new Rectangle(16, 36, 345, 20), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private void BuildTab1()
+        {
+            // Smart Context / CPU Mismatch Banner (y = 0..54)
+            _tuneBannerPanel = new DoubleBufferedPanel();
+            _tuneBannerPanel.Location = new Point(0, 0);
+            _tuneBannerPanel.Size = new Size(1040, 54);
+            _tuneBannerPanel.Paint += PaintTuneBanner;
+            _tab1Panel.Controls.Add(_tuneBannerPanel);
+
+            _lblTuneBanner = new Label();
+            _lblTuneBanner.UseMnemonic = false;
+            _lblTuneBanner.Font = _bodyFont;
+            _lblTuneBanner.ForeColor = DarkTheme.TextPrimary;
+            _lblTuneBanner.BackColor = Color.Transparent;
+            _lblTuneBanner.Location = new Point(18, 6);
+            _lblTuneBanner.Size = new Size(1004, 42);
+            _lblTuneBanner.TextAlign = ContentAlignment.MiddleLeft;
+            _tuneBannerPanel.Controls.Add(_lblTuneBanner);
+
+            // 4 Speed Profile Cards (y = 66..234)
+            string[,] defs = new string[,]
+            {
+                { "Express",   "~25-35 min (6-8C)", "+2 CO Safety Buffer", "Fast per-core discovery & PBO tune. Ideal first pass or new CPU check." },
+                { "Standard",  "~1.8-2.5 hrs",      "+2 CO Safety Buffer", "Recommended daily-driver stability with deep 5-stage per-core gauntlet." },
+                { "Overnight", "~8-10 hrs",         "+1 CO Enthusiast",    "Deep multi-workload validation while you sleep with 3h soak." },
+                { "FullWeek",  "~5-6 days",         "+1 CO Maximum",       "Ultimate 42h thermal & idle soak plus Cinebench 2024 verification." }
+            };
+
+            _speedCards = new SpeedProfileCard[4];
+            for (int i = 0; i < 4; i++)
+            {
+                string key = defs[i, 0];
+                SpeedProfileCard card = new SpeedProfileCard();
+                card.ProfileKey = key;
+                card.DurationText = defs[i, 1];
+                card.BufferText = defs[i, 2];
+                card.DescriptionText = defs[i, 3];
+                card.Location = new Point(i * 263, 66);
+                card.Size = new Size(i == 3 ? 251 : 249, 168);
+                card.Click += delegate { SelectTuneProfile(key); };
+                _speedCards[i] = card;
+                _tab1Panel.Controls.Add(card);
+            }
+
+            // Options & Launch Card (y = 246..328)
+            _tuneOptionsCard = new DoubleBufferedPanel();
+            _tuneOptionsCard.Location = new Point(0, 246);
+            _tuneOptionsCard.Size = new Size(1040, 82);
+            _tuneOptionsCard.Paint += PaintRoundedCardPanel;
+            _tab1Panel.Controls.Add(_tuneOptionsCard);
+
+            _btnModeDeepen = new PillButton();
+            _btnModeDeepen.Text = "Deepen Existing (Skip Ph 0-3)";
+            _btnModeDeepen.Font = _smallFont;
+            _btnModeDeepen.AccentColor = DarkTheme.AccentGreen;
+            _btnModeDeepen.Location = new Point(16, 22);
+            _btnModeDeepen.Size = new Size(204, 38);
+            _btnModeDeepen.Click += delegate
+            {
+                if (_btnModeDeepen.Enabled)
+                {
+                    _deepenMode = true;
+                    SyncTuneModeButtons();
+                }
+            };
+            _tuneOptionsCard.Controls.Add(_btnModeDeepen);
+
+            _btnModeFresh = new PillButton();
+            _btnModeFresh.Text = "Start Fresh (CO = 0)";
+            _btnModeFresh.Font = _smallFont;
+            _btnModeFresh.AccentColor = DarkTheme.AccentCyan;
+            _btnModeFresh.Location = new Point(228, 22);
+            _btnModeFresh.Size = new Size(150, 38);
+            _btnModeFresh.Click += delegate
+            {
+                _deepenMode = false;
+                SyncTuneModeButtons();
+            };
+            _tuneOptionsCard.Controls.Add(_btnModeFresh);
+
+            _btnToggleCinebench = new PillButton();
+            _btnToggleCinebench.Text = "Cinebench 2024: Off";
+            _btnToggleCinebench.Font = _smallFont;
+            _btnToggleCinebench.AccentColor = DarkTheme.AccentPurple;
+            _btnToggleCinebench.Location = new Point(386, 22);
+            _btnToggleCinebench.Size = new Size(150, 38);
+            _btnToggleCinebench.Click += delegate
+            {
+                _includeCinebench = !_includeCinebench;
+                SyncTuneModeButtons();
+            };
+            _tuneOptionsCard.Controls.Add(_btnToggleCinebench);
+
+            _btnLaunchTune = new PillButton();
+            _btnLaunchTune.Text = "Launch Tuning Run";
+            _btnLaunchTune.Font = _btnFont;
+            _btnLaunchTune.IsPrimary = true;
+            _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+            _btnLaunchTune.Location = new Point(564, 21);
+            _btnLaunchTune.Size = new Size(166, 40);
+            _btnLaunchTune.Click += OnLaunchTuneClicked;
+            _tuneOptionsCard.Controls.Add(_btnLaunchTune);
+
+            _btnStopRun = new PillButton();
+            _btnStopRun.Text = "Stop Active Run";
+            _btnStopRun.Font = _btnFont;
+            _btnStopRun.AccentColor = DarkTheme.AccentRed;
+            _btnStopRun.Location = new Point(738, 21);
+            _btnStopRun.Size = new Size(138, 40);
+            _btnStopRun.Click += OnStopRunClicked;
+            _tuneOptionsCard.Controls.Add(_btnStopRun);
+
+            _btnOpenWebCharts = new PillButton();
+            _btnOpenWebCharts.Text = "Open Web Charts";
+            _btnOpenWebCharts.Font = _btnFont;
+            _btnOpenWebCharts.AccentColor = DarkTheme.AccentCyan;
+            _btnOpenWebCharts.Location = new Point(884, 21);
+            _btnOpenWebCharts.Size = new Size(140, 40);
+            _btnOpenWebCharts.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
+            _tuneOptionsCard.Controls.Add(_btnOpenWebCharts);
+
+            // Live Progress & Recent Events Card (y = 340..576)
+            _liveProgressCard = new DoubleBufferedPanel();
+            _liveProgressCard.Location = new Point(0, 340);
+            _liveProgressCard.Size = new Size(1040, 236);
+            _liveProgressCard.Paint += PaintLiveProgressCard;
+            _tab1Panel.Controls.Add(_liveProgressCard);
+
+            _eventsListBox = new ListBox();
+            _eventsListBox.Location = new Point(16, 76);
+            _eventsListBox.Size = new Size(1008, 146);
+            _eventsListBox.BackColor = DarkTheme.BgInput;
+            _eventsListBox.ForeColor = DarkTheme.TextSecondary;
+            _eventsListBox.BorderStyle = BorderStyle.None;
+            _eventsListBox.Font = _monoFont;
+            _eventsListBox.DrawMode = DrawMode.OwnerDrawFixed;
+            _eventsListBox.ItemHeight = 22;
+            _eventsListBox.DrawItem += DrawEventItem;
+            _liveProgressCard.Controls.Add(_eventsListBox);
+        }
+
+        private void PaintRoundedCardPanel(object sender, PaintEventArgs e)
+        {
+            Control c = (Control)sender;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, c.Width - 1, c.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(e.Graphics, bg, r, 10);
+                DarkTheme.DrawRoundedRect(e.Graphics, bp, r, 10);
+            }
+        }
+
+        private void PaintTuneBanner(object sender, PaintEventArgs e)
+        {
+            Color accent = DarkTheme.AccentCyan;
+            if (_snapshot != null)
+            {
+                if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches) accent = DarkTheme.AccentAmber;
+                else if (_snapshot.CanDeepenRecommended) accent = DarkTheme.AccentGreen;
+            }
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, _tuneBannerPanel.Width - 1, _tuneBannerPanel.Height - 1);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(26, accent)))
+            using (Pen bp = new Pen(Color.FromArgb(140, accent), 1))
+            {
+                DarkTheme.FillRoundedRect(e.Graphics, bg, r, 10);
+                DarkTheme.DrawRoundedRect(e.Graphics, bp, r, 10);
+            }
+        }
+
+        private void PaintLiveProgressCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle r = new Rectangle(0, 0, _liveProgressCard.Width - 1, _liveProgressCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+            }
+
+            double pct = 0.0;
+            string stageText = "Ready to start tuning";
+            string rightMeta = "Idle";
+            if (_snapshot != null && _snapshot.State.HasState)
+            {
+                pct = Math.Max(0.0, Math.Min(100.0, _snapshot.State.Progress.PercentComplete));
+                stageText = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Run Progress  •  {0} ({1})",
+                    string.IsNullOrEmpty(_snapshot.State.ProfileName) ? "Custom" : _snapshot.State.ProfileName,
+                    _snapshot.State.Progress.ActiveStageLabel);
+                rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%   •   ETA: {1}", pct, _snapshot.State.Progress.EtaText);
+            }
+
+            TextRenderer.DrawText(g, stageText, _sectionTitleFont, new Rectangle(16, 12, 680, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, rightMeta, _badgeFont, new Rectangle(700, 12, 324, 22), DarkTheme.AccentCyan, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            Rectangle barTrack = new Rectangle(16, 42, 1008, 12);
+            using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
+            {
+                DarkTheme.FillRoundedRect(g, tb, barTrack, 6);
+            }
+            int fillW = (int)Math.Round(barTrack.Width * (pct / 100.0));
+            if (fillW > 6)
+            {
+                Rectangle fillRect = new Rectangle(barTrack.X, barTrack.Y, fillW, barTrack.Height);
+                using (LinearGradientBrush lgb = new LinearGradientBrush(fillRect, DarkTheme.AccentCyan, DarkTheme.AccentGreen, LinearGradientMode.Horizontal))
+                {
+                    DarkTheme.FillRoundedRect(g, lgb, fillRect, 6);
+                }
+            }
+
+            TextRenderer.DrawText(g, "Recent Events", _smallFont, new Rectangle(16, 56, 200, 18), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private void DrawEventItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= _eventsListBox.Items.Count) return;
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgInput))
+            {
+                e.Graphics.FillRectangle(bg, e.Bounds);
+            }
+            string txt = _eventsListBox.Items[e.Index].ToString();
+            Color col = DarkTheme.TextSecondary;
+            if (txt.IndexOf("[SUCCESS]", StringComparison.OrdinalIgnoreCase) >= 0) col = DarkTheme.AccentGreen;
+            else if (txt.IndexOf("[WARN]", StringComparison.OrdinalIgnoreCase) >= 0) col = DarkTheme.AccentAmber;
+            else if (txt.IndexOf("[ERROR]", StringComparison.OrdinalIgnoreCase) >= 0) col = DarkTheme.AccentRed;
+            else if (txt.IndexOf("[INFO]", StringComparison.OrdinalIgnoreCase) >= 0) col = DarkTheme.TextPrimary;
+
+            TextRenderer.DrawText(e.Graphics, txt, _monoFont, e.Bounds, col, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void BuildTab2()
+        {
+            // Top-Left: Vendor BIOS Guide Card (0..640, height 278)
+            _biosGuideCard = new DoubleBufferedPanel();
+            _biosGuideCard.Location = new Point(0, 0);
+            _biosGuideCard.Size = new Size(640, 278);
+            _biosGuideCard.Paint += PaintRoundedCardPanel;
+            _tab2Panel.Controls.Add(_biosGuideCard);
+
+            Label biosHdr = new Label();
+            biosHdr.Text = "Permanent UEFI BIOS Entry Guide";
+            biosHdr.Font = _sectionTitleFont;
+            biosHdr.ForeColor = DarkTheme.TextPrimary;
+            biosHdr.BackColor = Color.Transparent;
+            biosHdr.Location = new Point(16, 12);
+            biosHdr.Size = new Size(255, 24);
+            _biosGuideCard.Controls.Add(biosHdr);
+
+            _lblBiosVendor = new Label();
+            _lblBiosVendor.UseMnemonic = false;
+            _lblBiosVendor.Font = _badgeFont;
+            _lblBiosVendor.ForeColor = DarkTheme.AccentCyan;
+            _lblBiosVendor.BackColor = Color.Transparent;
+            _lblBiosVendor.TextAlign = ContentAlignment.MiddleRight;
+            _lblBiosVendor.Location = new Point(272, 12);
+            _lblBiosVendor.Size = new Size(352, 24);
+            _biosGuideCard.Controls.Add(_lblBiosVendor);
+
+            _lblBiosBoard = new Label();
+            _lblBiosBoard.Font = _smallFont;
+            _lblBiosBoard.ForeColor = DarkTheme.TextSecondary;
+            _lblBiosBoard.BackColor = Color.Transparent;
+            _lblBiosBoard.Location = new Point(16, 38);
+            _lblBiosBoard.Size = new Size(608, 20);
+            _biosGuideCard.Controls.Add(_lblBiosBoard);
+
+            _lblBiosPboPath = CreateBiosPathBox(_biosGuideCard, 16, 64, 608, 34);
+            _lblBiosCoPath = CreateBiosPathBox(_biosGuideCard, 16, 104, 608, 34);
+
+            _lblBiosSummary = new Label();
+            _lblBiosSummary.Font = _monoFont;
+            _lblBiosSummary.ForeColor = DarkTheme.AccentGreen;
+            _lblBiosSummary.BackColor = DarkTheme.BgInput;
+            _lblBiosSummary.Location = new Point(16, 146);
+            _lblBiosSummary.Size = new Size(608, 46);
+            _lblBiosSummary.Padding = new Padding(8, 6, 8, 6);
+            _biosGuideCard.Controls.Add(_lblBiosSummary);
+
+            _lblBiosNote = new Label();
+            _lblBiosNote.Font = _smallFont;
+            _lblBiosNote.ForeColor = DarkTheme.TextMuted;
+            _lblBiosNote.BackColor = Color.Transparent;
+            _lblBiosNote.Location = new Point(16, 198);
+            _lblBiosNote.Size = new Size(608, 24);
+            _biosGuideCard.Controls.Add(_lblBiosNote);
+
+            _btnCopyBios = new PillButton();
+            _btnCopyBios.Text = "Copy BIOS Values";
+            _btnCopyBios.Font = _btnFont;
+            _btnCopyBios.IsPrimary = true;
+            _btnCopyBios.AccentColor = DarkTheme.AccentCyan;
+            _btnCopyBios.Location = new Point(16, 226);
+            _btnCopyBios.Size = new Size(176, 38);
+            _btnCopyBios.Click += OnCopyBiosClicked;
+            _biosGuideCard.Controls.Add(_btnCopyBios);
+
+            _btnOpenOfflineReport = new PillButton();
+            _btnOpenOfflineReport.Text = "Open Offline HTML Report";
+            _btnOpenOfflineReport.Font = _btnFont;
+            _btnOpenOfflineReport.AccentColor = DarkTheme.AccentGreen;
+            _btnOpenOfflineReport.Location = new Point(204, 226);
+            _btnOpenOfflineReport.Size = new Size(210, 38);
+            _btnOpenOfflineReport.Click += OnOpenOfflineReportClicked;
+            _biosGuideCard.Controls.Add(_btnOpenOfflineReport);
+
+            // Top-Right: Phone BIOS QR Code Card (656..1040, height 278)
+            _qrCard = new DoubleBufferedPanel();
+            _qrCard.Location = new Point(656, 0);
+            _qrCard.Size = new Size(384, 278);
+            _qrCard.Paint += PaintRoundedCardPanel;
+            _tab2Panel.Controls.Add(_qrCard);
+
+            Label qrTitle = new Label();
+            qrTitle.Text = "Phone BIOS Cheat-Sheet QR";
+            qrTitle.Font = _sectionTitleFont;
+            qrTitle.ForeColor = DarkTheme.TextPrimary;
+            qrTitle.BackColor = Color.Transparent;
+            qrTitle.TextAlign = ContentAlignment.MiddleCenter;
+            qrTitle.Location = new Point(12, 10);
+            qrTitle.Size = new Size(360, 24);
+            _qrCard.Controls.Add(qrTitle);
+
+            _qrDisplay = new QrDisplayControl();
+            _qrDisplay.Location = new Point(106, 38);
+            _qrDisplay.Size = new Size(172, 172);
+            _qrCard.Controls.Add(_qrDisplay);
+
+            _lblQrCaption = new Label();
+            _lblQrCaption.Text = "Scan on phone to view exact per-core CO inside UEFI BIOS";
+            _lblQrCaption.Font = _smallFont;
+            _lblQrCaption.ForeColor = DarkTheme.TextSecondary;
+            _lblQrCaption.BackColor = Color.Transparent;
+            _lblQrCaption.TextAlign = ContentAlignment.MiddleCenter;
+            _lblQrCaption.Location = new Point(14, 214);
+            _lblQrCaption.Size = new Size(356, 22);
+            _qrCard.Controls.Add(_lblQrCaption);
+
+            _btnCopyQrUrl = new PillButton();
+            _btnCopyQrUrl.Text = "Copy Phone Cheat-Sheet Link";
+            _btnCopyQrUrl.Font = _smallFont;
+            _btnCopyQrUrl.AccentColor = DarkTheme.AccentCyan;
+            _btnCopyQrUrl.Location = new Point(82, 238);
+            _btnCopyQrUrl.Size = new Size(220, 30);
+            _btnCopyQrUrl.Click += delegate
+            {
+                if (!string.IsNullOrEmpty(_currentQrPayload))
+                {
+                    CopyToClipboardSafe(_currentQrPayload);
+                    SetStatusMessage("Copied Phone BIOS Cheat-Sheet URL to clipboard.", DarkTheme.AccentGreen);
+                }
+            };
+            _qrCard.Controls.Add(_btnCopyQrUrl);
+
+            // Bottom: Saved Local Tune History (y = 290..576)
+            _historyControl = new TuneHistoryControl();
+            _historyControl.Location = new Point(0, 290);
+            _historyControl.Size = new Size(1040, 286);
+            _historyControl.CopyBiosClicked += OnCopyHistoryBiosClicked;
+            _tab2Panel.Controls.Add(_historyControl);
+        }
+
+        private Label CreateBiosPathBox(Control parent, int x, int y, int w, int h)
+        {
+            Label lbl = new Label();
+            lbl.Font = _monoFont;
+            lbl.ForeColor = DarkTheme.TextPrimary;
+            lbl.BackColor = DarkTheme.BgInput;
+            lbl.Location = new Point(x, y);
+            lbl.Size = new Size(w, h);
+            lbl.Padding = new Padding(8, 0, 8, 0);
+            lbl.TextAlign = ContentAlignment.MiddleLeft;
+            lbl.AutoEllipsis = true;
+            parent.Controls.Add(lbl);
+            return lbl;
+        }
+
+        public void RefreshData(bool resetPendingEdits)
+        {
+            _snapshot = StateService.LoadSnapshot(_repoRoot, _stateDirOverride, _allowSampleFallback);
+
+            if (resetPendingEdits)
+            {
+                _pendingSafetyAddCo = _snapshot.State.UserSafetyAddCo;
+                _previewStockZero = false;
+                _pendingCoreAdjust.Clear();
+                for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+                {
+                    CoreRecord c = _snapshot.State.Cores[i];
+                    _pendingCoreAdjust[c.LogicalCore] = c.UserAdjustCo;
+                }
+                _selectedTuneProfile = _snapshot.NextRecommendedProfile;
+                _deepenMode = _snapshot.CanDeepenRecommended && _snapshot.CpuMatch.Matches;
+            }
+
+            BindSnapshotToUi();
+
+            EventHandler<AppSnapshot> handler = SnapshotRefreshed;
+            if (handler != null)
+            {
+                handler(this, _snapshot);
+            }
+        }
+
+        private void BindSnapshotToUi()
+        {
+            if (_snapshot == null) return;
+            _headerPanel.Invalidate();
+
+            // Nav context text (check Crash Hold & CPU Changed before Active)
+            if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Post-Crash Hold (CO=0)";
+                _lblNavContext.ForeColor = DarkTheme.AccentRed;
+            }
+            else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Paused (New CPU Detected)";
+                _lblNavContext.ForeColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
+            {
+                _lblNavContext.Text = "Task Manager Startup: Disabled (CO=0 on boot)";
+                _lblNavContext.ForeColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.StartupAutoApplyEffective)
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Active (Task Manager Enabled)";
+                _lblNavContext.ForeColor = DarkTheme.AccentGreen;
+            }
+            else
+            {
+                _lblNavContext.Text = "Startup Auto-Apply: Not Installed";
+                _lblNavContext.ForeColor = DarkTheme.TextSecondary;
+            }
+
+            // Tab 0 Hero Cards + Matrix
+            UpdateCurvePreviewUi();
+
+            // Startup toggle button & Crash button
+            if (_snapshot.StartupAutoApplyEffective)
+            {
+                _btnToggleStartup.Text = "Disable Startup & Tray Auto-Apply";
+                _btnToggleStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else
+            {
+                _btnToggleStartup.Text = "Enable Startup & Tray Auto-Apply";
+                _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
+            }
+            _btnToggleStartup.Enabled = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
+
+            bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
+            _btnReviewCrash.Visible = showCrashBtn;
+            _lblFooterStatus.Location = showCrashBtn ? new Point(710, 532) : new Point(534, 532);
+            _lblFooterStatus.Size = showCrashBtn ? new Size(330, 42) : new Size(506, 42);
+            _lblFooterStatus.Text = _statusMessage;
+            _lblFooterStatus.ForeColor = _statusMessageColor;
+
+            // Tab 1 Tune & Deepen
+            BindTab1();
+
+            // Tab 2 BIOS, QR, History
+            BindTab2();
+        }
+
+        private void UpdateCurvePreviewUi()
+        {
+            if (_snapshot == null) return;
+            UndervoltyState st = _snapshot.State;
+
+            int[] dialVals = new int[] { 0, 1, 2, 3, 5 };
+            for (int i = 0; i < _dialButtons.Length; i++)
+            {
+                _dialButtons[i].Selected = (!_previewStockZero && _pendingSafetyAddCo == dialVals[i]);
+            }
+            _btnDialStock.Selected = _previewStockZero;
+
+            // Hero Card 1: Active Curve Avg
+            if (st.Cores.Count > 0)
+            {
+                double effSum = 0.0;
+                double baseSum = 0.0;
+                for (int i = 0; i < st.Cores.Count; i++)
+                {
+                    CoreRecord c = st.Cores[i];
+                    int adj = _pendingCoreAdjust.ContainsKey(c.LogicalCore) ? _pendingCoreAdjust[c.LogicalCore] : c.UserAdjustCo;
+                    int eff = _previewStockZero ? 0 : StateService.ResolveEffectiveCo(c.DiscoveredFinalCo, _pendingSafetyAddCo, adj);
+                    effSum += eff;
+                    baseSum += c.DiscoveredFinalCo;
+                }
+                double effAvg = effSum / st.Cores.Count;
+                double baseAvg = baseSum / st.Cores.Count;
+                _heroCoAvg.ValueText = _previewStockZero
+                    ? "Stock CO = 0"
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F1} CO", effAvg);
+                _heroCoAvg.SubText = _previewStockZero
+                    ? "Preview: Pausing all cores at stock voltage"
+                    : string.Format(CultureInfo.InvariantCulture, "Base {0:F1}  •  Safety +{1}  •  {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
+                _heroCoAvg.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            }
+            else
+            {
+                _heroCoAvg.ValueText = "No Tune";
+                _heroCoAvg.SubText = "Run Express (~30m) or Standard first";
+                _heroCoAvg.AccentColor = DarkTheme.TextMuted;
+            }
+
+            // Hero Card 2: Startup & Safety Guard
+            if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
+            {
+                _heroStartup.ValueText = "Crash Hold";
+                _heroStartup.SubText = "Held safely at CO=0 — review recovery";
+                _heroStartup.AccentColor = DarkTheme.AccentRed;
+            }
+            else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
+            {
+                _heroStartup.ValueText = "CPU Changed";
+                _heroStartup.SubText = "Boot apply auto-disabled for new CPU";
+                _heroStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
+            {
+                _heroStartup.ValueText = "TM Paused";
+                _heroStartup.SubText = "Disabled in Windows Task Manager Startup";
+                _heroStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.StartupAutoApplyEffective)
+            {
+                _heroStartup.ValueText = "Guarded";
+                string ver = !string.IsNullOrEmpty(_snapshot.BootMeta.LastVerifiedStableUtc)
+                    ? "Verified: " + StateService.FormatShortUtc(_snapshot.BootMeta.LastVerifiedStableUtc)
+                    : "3m Anti-Bootloop & Post-Crash Guard";
+                _heroStartup.SubText = ver;
+                _heroStartup.AccentColor = DarkTheme.AccentGreen;
+            }
+            else
+            {
+                _heroStartup.ValueText = "Manual";
+                _heroStartup.SubText = "Enable Startup Auto-Apply or enter in BIOS";
+                _heroStartup.AccentColor = DarkTheme.TextSecondary;
+            }
+
+            // Hero Card 3: Thermal Cap & PBO
+            _heroThermal.ValueText = string.Format(CultureInfo.InvariantCulture, "{0:F0}°C Cap", st.Hardware.EffectiveMaxTempC);
+            if (st.PboEnvelope.Ppt.HasValue && st.PboEnvelope.Ppt.Value > 0)
+            {
+                _heroThermal.SubText = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}  •  {1}W / {2}A / {3}A",
+                    st.PboEnvelope.Mode,
+                    st.PboEnvelope.Ppt.Value,
+                    st.PboEnvelope.Tdc.HasValue ? st.PboEnvelope.Tdc.Value : 0,
+                    st.PboEnvelope.Edc.HasValue ? st.PboEnvelope.Edc.Value : 0);
+            }
+            else
+            {
+                _heroThermal.SubText = string.Format(CultureInfo.InvariantCulture, "PBO: {0}  •  {1}", st.PboEnvelope.Mode, st.Hardware.IsX3d ? "3D V-Cache Guard" : "AM5 Watchdog");
+            }
+
+            // Hero Card 4: Verified Profile & Rank
+            _heroProfile.ValueText = string.IsNullOrEmpty(st.ProfileName) ? "Ready" : st.ProfileName;
+            if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
+            {
+                _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
+            }
+            else if (st.HasState)
+            {
+                _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "Status: {0}  •  Soak: {1:F2}h", st.Status, st.SoakHours);
+            }
+            else
+            {
+                _heroProfile.SubText = "Start in Tune & Deepen tab";
+            }
+
+            _heroCoAvg.Invalidate();
+            _heroStartup.Invalidate();
+            _heroThermal.Invalidate();
+            _heroProfile.Invalidate();
+
+            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, _previewStockZero);
+
+            bool hasPending = HasPendingCurveChanges();
+            _btnApplyCurve.Text = _previewStockZero
+                ? "Pause Live Silicon at CO = 0"
+                : (hasPending ? "Apply Changes to Silicon & Startup*" : "Apply to Silicon & Startup");
+            _btnApplyCurve.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            _btnApplyCurve.Enabled = st.Cores.Count > 0;
+        }
+
+        private bool HasPendingCurveChanges()
+        {
+            if (_snapshot == null || _snapshot.State == null) return false;
+            if (_previewStockZero) return true;
+            if (_pendingSafetyAddCo != _snapshot.State.UserSafetyAddCo) return true;
+            for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+            {
+                CoreRecord c = _snapshot.State.Cores[i];
+                int adj;
+                if (_pendingCoreAdjust.TryGetValue(c.LogicalCore, out adj) && adj != c.UserAdjustCo)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void OnCoreNudged(object sender, CoreNudgeEventArgs e)
+        {
+            _previewStockZero = false;
+            int current = 0;
+            if (!_pendingCoreAdjust.TryGetValue(e.LogicalCore, out current))
+            {
+                if (_snapshot != null && _snapshot.State != null)
+                {
+                    for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+                    {
+                        if (_snapshot.State.Cores[i].LogicalCore == e.LogicalCore)
+                        {
+                            current = _snapshot.State.Cores[i].UserAdjustCo;
+                            break;
+                        }
+                    }
+                }
+            }
+            _pendingCoreAdjust[e.LogicalCore] = StateService.ClampCoreAdjust(current + e.Delta);
+            UpdateCurvePreviewUi();
+        }
+
+        private void OnApplyCurveClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || !_snapshot.State.HasState) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetStatusMessage("Sample preview active — run a tune first to apply to hardware.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            if (_previewStockZero)
+            {
+                RunElevatedActionAsync("-PauseAtStockNow", "Pausing live silicon at stock CO = 0...");
+                return;
+            }
+
+            StringBuilder adjMap = new StringBuilder();
+            for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+            {
+                CoreRecord c = _snapshot.State.Cores[i];
+                int adj = _pendingCoreAdjust.ContainsKey(c.LogicalCore) ? _pendingCoreAdjust[c.LogicalCore] : c.UserAdjustCo;
+                if (adjMap.Length > 0) adjMap.Append(',');
+                adjMap.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", c.LogicalCore, adj);
+            }
+
+            string args = string.Format(
+                CultureInfo.InvariantCulture,
+                "-SetSafetyMargin {0} -CoreAdjustMap \"{1}\" -ReArmBoot",
+                _pendingSafetyAddCo,
+                adjMap.ToString());
+            RunElevatedActionAsync(args, "Applying Curve Optimizer margin & re-arming boot guard...");
+        }
+
+        private void BindTab1()
+        {
+            if (_snapshot == null) return;
+            bool cpuMismatch = _snapshot.State.HasState && !_snapshot.CpuMatch.Matches;
+
+            if (cpuMismatch)
+            {
+                _lblTuneBanner.Text = "NEW CPU DETECTED: " + _snapshot.CpuMatch.Reason + " Deepen is disabled; launch a Fresh tune for this processor.";
+                _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.IsRunActive)
+            {
+                _lblTuneBanner.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ACTIVE RUN IN PROGRESS ({0} — {1}). Click 'Stop Active Run' anytime to safely reset CO=0 and pause.",
+                    string.IsNullOrEmpty(_snapshot.ActiveRunProfile) ? _snapshot.State.ProfileName : _snapshot.ActiveRunProfile,
+                    _snapshot.ActiveRunStage);
+                _lblTuneBanner.ForeColor = DarkTheme.AccentCyan;
+            }
+            else if (_snapshot.CanDeepenRecommended)
+            {
+                _lblTuneBanner.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Completed {0} tune detected — select {1} with 'Deepen Existing' to skip Phases 0-3 and pick up straight at Phase 4!",
+                    _snapshot.State.ProfileName,
+                    _snapshot.NextRecommendedProfile);
+                _lblTuneBanner.ForeColor = DarkTheme.AccentGreen;
+            }
+            else
+            {
+                string liveCpu = string.IsNullOrEmpty(_snapshot.LiveCpu.CpuName) ? _snapshot.State.Hardware.CpuName : _snapshot.LiveCpu.CpuName;
+                _lblTuneBanner.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Detected CPU: {0} ({1}C / {2}T). First run automatically sets up PawnIO, SmuCtl, y-cruncher, and Prime95.",
+                    liveCpu,
+                    _snapshot.LiveCpu.PhysicalCores > 0 ? _snapshot.LiveCpu.PhysicalCores : _snapshot.State.Hardware.PhysicalCores,
+                    _snapshot.LiveCpu.LogicalThreads > 0 ? _snapshot.LiveCpu.LogicalThreads : _snapshot.State.Hardware.LogicalThreads);
+                _lblTuneBanner.ForeColor = DarkTheme.TextPrimary;
+            }
+            _tuneBannerPanel.Invalidate();
+
+            // Update 4 speed cards
+            for (int i = 0; i < _speedCards.Length; i++)
+            {
+                SpeedProfileCard card = _speedCards[i];
+                card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
+                card.BadgeText = string.Empty;
+                if (!cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
+                {
+                    card.BadgeText = "NEXT: DEEPEN PHASE 4";
+                    card.BadgeColor = DarkTheme.AccentGreen;
+                }
+                else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
+                {
+                    card.BadgeText = "RECOMMENDED";
+                    card.BadgeColor = DarkTheme.AccentCyan;
+                }
+                card.Invalidate();
+            }
+
+            if (cpuMismatch)
+            {
+                _deepenMode = false;
+            }
+            SyncTuneModeButtons();
+
+            _btnLaunchTune.Enabled = !_snapshot.IsRunActive;
+            _btnStopRun.Enabled = _snapshot.IsRunActive;
+            _liveProgressCard.Invalidate();
+
+            // Recent events list
+            _eventsListBox.BeginUpdate();
+            _eventsListBox.Items.Clear();
+            if (_snapshot.RecentEvents.Count == 0)
+            {
+                _eventsListBox.Items.Add("[INFO] No run events logged yet. Launch a tuning profile above to begin.");
+            }
+            else
+            {
+                for (int i = 0; i < _snapshot.RecentEvents.Count; i++)
+                {
+                    LogEventEntry ev = _snapshot.RecentEvents[i];
+                    string ts = StateService.FormatShortUtc(ev.TimestampUtc);
+                    string phaseTag = string.IsNullOrEmpty(ev.Phase) ? string.Empty : ("[" + ev.Phase + "] ");
+                    _eventsListBox.Items.Add(string.Format(CultureInfo.InvariantCulture, "{0} [{1}] {2}{3}", ts, ev.Level, phaseTag, ev.Message));
+                }
+            }
+            _eventsListBox.EndUpdate();
+        }
+
+        private void SelectTuneProfile(string profileKey)
+        {
+            _selectedTuneProfile = profileKey;
+            bool canDeepenThis = CanDeepenSelectedProfile();
+            _deepenMode = canDeepenThis;
+            if (string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase))
+            {
+                _includeCinebench = true;
+            }
+            BindTab1();
+        }
+
+        private bool CanDeepenSelectedProfile()
+        {
+            if (_snapshot == null || !_snapshot.State.HasState || !_snapshot.CpuMatch.Matches) return false;
+            if (!string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!_snapshot.State.HasBaselineAndPbo) return false;
+            int srcRank = StateService.GetProfileRank(_snapshot.State.ProfileName);
+            int dstRank = StateService.GetProfileRank(_selectedTuneProfile);
+            return srcRank >= 1 && dstRank > srcRank;
+        }
+
+        private void SyncTuneModeButtons()
+        {
+            bool canDeepen = CanDeepenSelectedProfile();
+            _btnModeDeepen.Enabled = canDeepen;
+            if (!canDeepen)
+            {
+                _deepenMode = false;
+            }
+            _btnModeDeepen.Selected = _deepenMode && canDeepen;
+            _btnModeFresh.Selected = !_deepenMode;
+            _btnToggleCinebench.Selected = _includeCinebench;
+            _btnToggleCinebench.Text = _includeCinebench ? "Cinebench 2024: On" : "Cinebench 2024: Off";
+        }
+
+        private void OnLaunchTuneClicked(object sender, EventArgs e)
+        {
+            string err;
+            bool forceFresh = !_deepenMode;
+            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, _deepenMode, forceFresh, _includeCinebench, out err);
+            if (ok)
+            {
+                SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "Launched elevated {0} tuning run.", _selectedTuneProfile), DarkTheme.AccentCyan);
+            }
+            else
+            {
+                SetStatusMessage(err, DarkTheme.AccentAmber);
+            }
+        }
+
+        private void OnStopRunClicked(object sender, EventArgs e)
+        {
+            try
+            {
+                StateService.RequestGracefulStop(_snapshot.StateDir);
+                SetStatusMessage("Stop signal written (state\\stop.requested) — active run will reset CO=0 and exit cleanly.", DarkTheme.AccentAmber);
+            }
+            catch (Exception ex)
+            {
+                SetStatusMessage("Failed to request stop: " + ex.Message, DarkTheme.AccentRed);
+            }
+        }
+
+        private void BindTab2()
+        {
+            if (_snapshot == null) return;
+            UndervoltyState st = _snapshot.State;
+            BiosGuideInfo guide = _snapshot.BiosGuide;
+
+            _lblBiosVendor.Text = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}  •  Save: {2}", guide.Vendor, guide.EntryKey, guide.SaveKey);
+            _lblBiosBoard.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "Motherboard: {0}  (BIOS: {1})  |  Thermal Cap: {2:F0}°C",
+                st.Hardware.MbName,
+                string.IsNullOrEmpty(st.Hardware.BiosVersion) ? "Auto" : st.Hardware.BiosVersion,
+                st.Hardware.EffectiveMaxTempC);
+            _lblBiosPboPath.Text = "PBO:  " + guide.PboPath;
+            _lblBiosCoPath.Text = "CO:   " + guide.CurveOptimizerPath;
+            _lblBiosNote.Text = "Note: " + guide.MenuNote;
+
+            if (st.Cores.Count > 0)
+            {
+                int[] offsets = new int[st.Cores.Count];
+                StringBuilder compact = new StringBuilder();
+                for (int i = 0; i < st.Cores.Count; i++)
+                {
+                    CoreRecord c = st.Cores[i];
+                    offsets[i] = c.FinalRecommendedCo;
+                    if (i > 0) compact.Append("  ");
+                    compact.AppendFormat(CultureInfo.InvariantCulture, "C{0}:{1}", c.LogicalCore, StateService.FormatSigned(c.FinalRecommendedCo));
+                }
+                _lblBiosSummary.Text = compact.ToString();
+
+                _currentQrPayload = QrMatrix.BuildBiosCheatSheetUrl(
+                    guide.Vendor,
+                    offsets,
+                    st.PboEnvelope.Ppt,
+                    (int)Math.Round(st.Hardware.EffectiveMaxTempC));
+                _qrDisplay.SetPayload(_currentQrPayload);
+                _btnCopyBios.Enabled = true;
+                _btnCopyQrUrl.Enabled = true;
+            }
+            else
+            {
+                _lblBiosSummary.Text = "No per-core Curve Optimizer values yet — complete a tuning run first.";
+                _currentQrPayload = string.Empty;
+                _qrDisplay.SetPayload(string.Empty);
+                _btnCopyBios.Enabled = false;
+                _btnCopyQrUrl.Enabled = false;
+            }
+
+            string dashPath = Path.Combine(_repoRoot, "reports", "dashboard.html");
+            _btnOpenOfflineReport.Enabled = File.Exists(dashPath);
+            _historyControl.SetEntries(_snapshot.RunHistory);
+        }
+
+        private void OnCopyBiosClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _snapshot.State.Cores.Count == 0) return;
+            string text = StateService.BuildBiosCopyText(_snapshot.State, _snapshot.BiosGuide);
+            CopyToClipboardSafe(text);
+            SetStatusMessage("Copied per-core UEFI BIOS entry guide to clipboard.", DarkTheme.AccentGreen);
+        }
+
+        private void OnCopyHistoryBiosClicked(object sender, HistoryCopyEventArgs e)
+        {
+            if (e == null || e.Entry == null) return;
+            StringBuilder sb = new StringBuilder();
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Undervolty Archived Tune — {0} ({1})\r\n", e.Entry.CpuName, e.Entry.ProfileName);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Date: {0}  |  Avg CO: {1:F1}  |  Soak: {2:F2}h\r\n",
+                StateService.FormatShortUtc(e.Entry.CompletedUtc), e.Entry.AvgFinalCo, e.Entry.SoakHours);
+            sb.AppendLine("Per-Core CO Map: " + e.Entry.CoMap);
+            CopyToClipboardSafe(sb.ToString());
+            SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "Copied {0} BIOS values ({1:F1} avg CO) to clipboard.", e.Entry.ProfileName, e.Entry.AvgFinalCo), DarkTheme.AccentGreen);
+        }
+
+        private void OnOpenOfflineReportClicked(object sender, EventArgs e)
+        {
+            string dashPath = Path.Combine(_repoRoot, "reports", "dashboard.html");
+            if (File.Exists(dashPath))
+            {
+                try
+                {
+                    System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                    psi.FileName = dashPath;
+                    psi.UseShellExecute = true;
+                    System.Diagnostics.Process.Start(psi);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void RunElevatedActionAsync(string scriptArgs, string busyMsg)
+        {
+            RunElevatedActionAsync(scriptArgs, busyMsg, null);
+        }
+
+        private void RunElevatedActionAsync(string scriptArgs, string busyMsg, Action onElevatedSuccess)
+        {
+            SetStatusMessage(busyMsg, DarkTheme.AccentCyan);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StateService.LaunchElevatedBootOverclock(_repoRoot, scriptArgs, true, out err);
+                if (ok && onElevatedSuccess != null)
+                {
+                    try { onElevatedSuccess(); } catch { }
+                }
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (ok)
+                            {
+                                SetStatusMessage("Applied successfully to Ryzen SMU & Startup Guard.", DarkTheme.AccentGreen);
+                                RefreshData(true);
+                            }
+                            else
+                            {
+                                SetStatusMessage(string.IsNullOrEmpty(err) ? "Action did not complete." : err, DarkTheme.AccentAmber);
+                                RefreshData(false);
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void SetStatusMessage(string msg, Color color)
+        {
+            _statusMessage = msg;
+            _statusMessageColor = color;
+            if (_lblFooterStatus != null)
+            {
+                _lblFooterStatus.Text = msg;
+                _lblFooterStatus.ForeColor = color;
+            }
+        }
+
+        private static void CopyToClipboardSafe(string text)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(text))
+                {
+                    Clipboard.SetText(text);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public Bitmap RenderFullScreenshotBitmap()
+        {
+            bool wasVisible = Visible;
+            FormStartPosition prevStart = StartPosition;
+            Point prevLoc = Location;
+            bool prevTaskbar = ShowInTaskbar;
+            double prevOpacity = Opacity;
+
+            try
+            {
+                if (!wasVisible)
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Location = new Point(-32000, -32000);
+                    ShowInTaskbar = false;
+                    Opacity = 0.0;
+                    Show();
+                    Application.DoEvents();
+                }
+
+                _rootPanel.PerformLayout();
+                Bitmap bmp = new Bitmap(_rootPanel.Width, _rootPanel.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                _rootPanel.DrawToBitmap(bmp, new Rectangle(0, 0, _rootPanel.Width, _rootPanel.Height));
+                return bmp;
+            }
+            finally
+            {
+                if (!wasVisible)
+                {
+                    Hide();
+                    Opacity = prevOpacity;
+                    ShowInTaskbar = prevTaskbar;
+                    StartPosition = prevStart;
+                    Location = prevLoc;
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_refreshTimer != null)
+                {
+                    _refreshTimer.Stop();
+                    _refreshTimer.Dispose();
+                }
+                if (_ownedWindowIcon != null) _ownedWindowIcon.Dispose();
+                if (_headerBoltBmp != null) _headerBoltBmp.Dispose();
+                _brandTitleFont.Dispose();
+                _brandSubFont.Dispose();
+                _badgeFont.Dispose();
+                _sectionTitleFont.Dispose();
+                _bodyFont.Dispose();
+                _smallFont.Dispose();
+                _monoFont.Dispose();
+                _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}

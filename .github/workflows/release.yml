@@ -1,0 +1,106 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Fetch pinned ZenStates-Core source
+        shell: pwsh
+        run: |
+          $sha = '869b7e82572337e5a673e92230edc92bddf0e44b'
+          $dest = Join-Path $PWD 'vendor\ZenStates-Core-src'
+          $zip = Join-Path $env:RUNNER_TEMP "ZenStates-Core-$sha.zip"
+          $ext = Join-Path $env:RUNNER_TEMP 'zs-ext'
+          Invoke-WebRequest -Uri "https://github.com/irusanov/ZenStates-Core/archive/$sha.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $ext -Force
+          $csproj = Get-ChildItem -Path $ext -Filter 'ZenStates-Core.csproj' -Recurse -File | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+          Move-Item -Path $csproj.Directory.FullName -Destination $dest -Force
+
+      - name: Publish self-contained trimmed SmuCtl (win-x64)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $PWD 'dist\SmuCtl'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          dotnet publish src/SmuCtl/SmuCtl.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:PublishTrimmed=true `
+            -p:TrimMode=partial `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $outDir `
+            --nologo
+          & (Join-Path $outDir 'SmuCtl.exe') --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "SmuCtl --help verification failed." }
+          Compress-Archive -Path (Join-Path $outDir '*') -DestinationPath (Join-Path $PWD 'dist\SmuCtl-win-x64.zip') -Force
+
+      - name: Build & verify zero-install Undervolty Desktop/Tray App (net48 win-x64)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-UndervoltyApp.ps1 -Force
+          dotnet build src/UndervoltyApp/UndervoltyApp.csproj -c Release --nologo
+          $stOut = Join-Path $env:RUNNER_TEMP 'undervolty_selftest.json'
+          $p = Start-Process -FilePath (Join-Path $PWD 'bin\Undervolty\Undervolty.exe') -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stOut
+          $raw = Get-Content -Path $stOut -Raw
+          Write-Host "SelfTest Output: $raw"
+          if ($p.ExitCode -ne 0) { throw "Undervolty.exe --selftest failed with exit code $($p.ExitCode)" }
+          $parsed = $raw | ConvertFrom-Json
+          if (-not $parsed.ok) { throw "Undervolty.exe --selftest returned ok=false" }
+          $appOut = Join-Path $PWD 'dist\Undervolty'
+          New-Item -ItemType Directory -Force -Path $appOut | Out-Null
+          Copy-Item -Path (Join-Path $PWD 'bin\Undervolty\Undervolty.exe') -Destination $appOut -Force
+          Copy-Item -Path (Join-Path $PWD 'bin\Undervolty\Undervolty.ico') -Destination $appOut -Force
+          Compress-Archive -Path (Join-Path $appOut '*') -DestinationPath (Join-Path $PWD 'dist\Undervolty-win-x64.zip') -Force
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $zips = @(
+            (Join-Path $PWD 'dist\SmuCtl-win-x64.zip'),
+            (Join-Path $PWD 'dist\Undervolty-win-x64.zip')
+          )
+          $lines = foreach ($z in $zips) {
+            $h = (Get-FileHash -Path $z -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $z)"
+          }
+          Set-Content -Path (Join-Path $PWD 'dist\SHA256SUMS.txt') -Value ($lines -join "`n") -Encoding utf8NoBOM
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: undervolty-windows-x64
+          path: |
+            dist/SmuCtl-win-x64.zip
+            dist/Undervolty-win-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/SmuCtl-win-x64.zip
+            dist/Undervolty-win-x64.zip
+            dist/SHA256SUMS.txt
