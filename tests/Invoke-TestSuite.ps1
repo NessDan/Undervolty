@@ -747,6 +747,17 @@ try {
     $trippedGuard = Get-Content -Path $genGuard -Raw | ConvertFrom-Json
     $tripLog = Get-Content -Path $genLog -Raw
     Assert-True ($wrapTripExit -eq 0 -and (-not (Test-Path $dummyMarker)) -and $trippedGuard.status -eq 'TRIPPED' -and $tripLog -match 'ANTI-BOOTLOOP GUARD TRIGGERED') "Invoke-BootProfileSafe.ps1 ARMED -> TRIPPED anti-bootloop guard skipped apply safely (exit=$wrapTripExit)"
+
+    # Run C: Simulated CPU swap (apply script exits 42 CPU_SWAP_DETECTED) -> must NOT retry, skip apply, mark CPU_CHANGED!
+    Remove-Item -Path $genGuard -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $dummyMarker -Force -ErrorAction SilentlyContinue
+    Set-Content -Path $dummyApply -Value "Write-Error '[CPU_SWAP_DETECTED] Expected Ryzen 5 8400F, found Ryzen 9 9950X3D'; exit 42" -Encoding utf8NoBOM
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapper 2>&1 | Out-Null
+    $wrapSwapExit = $LASTEXITCODE
+    $swapGuard = Get-Content -Path $genGuard -Raw | ConvertFrom-Json
+    $swapMetaPath = Join-Path $simBootGuardDir 'boot_auto_apply.json'
+    $swapMeta = if (Test-Path $swapMetaPath) { Get-Content -Path $swapMetaPath -Raw | ConvertFrom-Json } else { $null }
+    Assert-True ($wrapSwapExit -eq 0 -and (-not (Test-Path $dummyMarker)) -and $swapGuard.status -eq 'CPU_CHANGED' -and $null -ne $swapMeta -and $swapMeta.status -eq 'DISABLED_CPU_CHANGED') "Invoke-BootProfileSafe.ps1 CPU swap exit 42 immediately aborts without retry and records CPU_CHANGED"
 }
 finally {
     Remove-Item $simBootGuardDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -905,6 +916,8 @@ try {
     Assert-True ($slMd -match 'Silicon Lottery Community Ranking' -and $slMd -match 'Diamond Silicon' -and $slMd -match 'Top 7%') "FINAL_REPORT.md renders Silicon Lottery Community Ranking tier & percentile"
     Assert-True ($slHtml -match 'siliconLotteryBanner' -and $slHtml -match 'Diamond Silicon' -and $slHtml -match 'sl-gauge') "dashboard.html embeds Silicon Lottery card & percentile gauge cleanly"
     Assert-True ($slHtml -match 'nextStepsBanner' -and $slHtml -match 'Option A: Windows Boot Auto-Apply' -and $slHtml -match 'biosCheatSheetQrSvg' -and $slHtml -match 'BIOS Cheat Sheet QR Code') "dashboard.html renders Run Complete Next-Steps hero card with embedded Phone BIOS Cheat-Sheet SVG QR"
+    $genApplyRaw = Get-Content -Path (Join-Path $simUpgRoot 'reports\Apply-FinalOverclock.ps1') -Raw
+    Assert-True ($genApplyRaw -match 'CPU_SWAP_DETECTED' -and $genApplyRaw -match 'ForceCpuMismatch' -and $genApplyRaw -match 'IgnoreSiliconVector' -and $genApplyRaw -match 'expectedSiliconVector' -and $genApplyRaw -match 'exit 42') "Generated Apply-FinalOverclock.ps1 embeds 4-layer CPU-swap silicon guard with exit 42"
 }
 finally {
     Remove-Item $simUpgRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -937,6 +950,48 @@ Assert-True (([System.Text.Encoding]::UTF8.GetByteCount($qr6Text) -le 106) -and 
 $qr16Text = Get-BiosCheatSheetQrPayload -Vendor 'Gigabyte' -CoreOffsets @(-28,-30,-26,-32,-29,-31,-27,-30,-25,-28,-24,-29,-26,-30,-27,-28) -PboPpt 200 -ThermalCapC 90
 $qr16Svg = Get-QrCodeSvg -Text $qr16Text
 Assert-True (([System.Text.Encoding]::UTF8.GetByteCount($qr16Text) -le 106) -and $qr16Svg -match '<svg ') "16-core Dual-CCD Phone BIOS Cheat-Sheet QR payload fits V1-V5 (bytes=$([System.Text.Encoding]::UTF8.GetByteCount($qr16Text))) and renders crisp SVG"
+
+$qr6Url = Get-BiosCheatSheetQrUrl -Vendor 'ASUS' -CoreOffsets @(-36, -36, -36, -36, -36, -36) -PboPpt $null -ThermalCapC 92
+$qr6UrlSvg = Get-QrCodeSvg -Text $qr6Url
+Assert-True ($qr6Url -match '^https://undervolty-api\.undervolty\.workers\.dev/b\?v=A&t=92&c=-36x6$' -and ([System.Text.Encoding]::UTF8.GetByteCount($qr6Url) -le 104) -and $qr6UrlSvg -match '<svg ') "6-core Mobile HTTPS BIOS QR URL packs uniformly (-36x6, bytes=$([System.Text.Encoding]::UTF8.GetByteCount($qr6Url))) and renders crisp SVG"
+
+$qr16Url = Get-BiosCheatSheetQrUrl -Vendor 'Gigabyte' -CoreOffsets @(-28,-30,-26,-32,-29,-31,-27,-30,-25,-28,-24,-29,-26,-30,-27,-28) -PboPpt 200 -ThermalCapC 90
+$qr16UrlSvg = Get-QrCodeSvg -Text $qr16Url
+Assert-True ($qr16Url -match '^https://undervolty-api\.undervolty\.workers\.dev/b\?v=G&t=90&p=200&h=[0-9a-f]{32}$' -and ([System.Text.Encoding]::UTF8.GetByteCount($qr16Url) -le 104) -and $qr16UrlSvg -match '<svg ') "16-core Dual-CCD Mobile HTTPS BIOS QR URL hex-packs cleanly (bytes=$([System.Text.Encoding]::UTF8.GetByteCount($qr16Url))) <= 104B"
+
+# Verify Saved Local Tune History backfill & Web Control Center next-step / post-FullWeek guards
+$simHistDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-hist-test-$PID"
+try {
+    $hCfg = Get-UndervoltConfig -ProfileName Standard
+    $hCfg.Paths.StateDir   = Join-Path $simHistDir 'state'
+    $hCfg.Paths.StateFile  = Join-Path $simHistDir 'state\state.json'
+    $hCfg.Paths.ReportsDir = Join-Path $simHistDir 'reports'
+    New-Item -ItemType Directory -Force -Path $hCfg.Paths.StateDir, $hCfg.Paths.ReportsDir | Out-Null
+
+    $mkHistState = {
+        param([string]$prof, [string]$ts, [int]$coVal)
+        return [ordered]@{
+            status = 'COMPLETED'; simulated = $false; profileName = $prof; safetyBufferCo = 1
+            startedUtc = $ts; updatedUtc = $ts; completedUtc = $ts
+            hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'; physicalCores = 2; coMax = 5 }
+            cores = [ordered]@{
+                '0' = [ordered]@{ physicalSlot = 0; cppcPerfRank = 208; finalRecommendedCo = $coVal; hardCrashes = 0; softErrors = 0 }
+                '1' = [ordered]@{ physicalSlot = 1; cppcPerfRank = 196; finalRecommendedCo = $coVal; hardCrashes = 0; softErrors = 0 }
+            }
+            soak = [ordered]@{ cleanSecondsElapsed = 1800 }
+            finalBench = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 34500.0 }; ycruncherMulti = [ordered]@{ computeTimeSec = 6.01 } }
+        }
+    }
+    Save-JsonAtomic -Path (Join-Path $hCfg.Paths.StateDir 'state.json.pre-upgrade.Express.20261210-180000') -Data (& $mkHistState 'Express' '2026-12-10T11:49:14Z' -35)
+    Save-JsonAtomic -Path $hCfg.Paths.StateFile -Data (& $mkHistState 'Overnight' '2026-12-11T04:33:53Z' -36)
+    $histSynced = @(Sync-CompletedRunHistory -Config $hCfg)
+    Assert-True ($histSynced.Count -eq 2 -and $histSynced[0].profileName -eq 'Overnight' -and $histSynced[1].profileName -eq 'Express' -and (Test-Path (Join-Path $hCfg.Paths.StateDir 'run_history.json'))) "Sync-CompletedRunHistory backfills Express & Overnight into state\run_history.json newest-first"
+}
+finally {
+    Remove-Item $simHistDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Assert-True ($webScriptRaw -match 'getNextDeeperProfile' -and $webScriptRaw -match 'FullWeek Tune Complete' -and $webScriptRaw -match 'Saved Local Tune History') "Web Control Center auto-selects next deeper profile, locks launch after FullWeek, and renders Saved Local Tune History"
 
 # Verify real completed user state (if present) is cleanly readable by upgrade & telemetry preview helpers (strictly read-only!)
 if (Test-Path -Path $repoStatePath) {

@@ -804,3 +804,203 @@ function Open-CompletedResultsInBrowser {
         return $false
     }
 }
+
+function Convert-IsoUtcString {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime().ToString('O') }
+    $s = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+    try {
+        return ([DateTime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime().ToString('O')
+    } catch { return $s }
+}
+
+function Build-RunHistoryEntry {
+    param(
+        [Parameter(Mandatory)]$State,
+        [string]$ArchivedApplyScript = ''
+    )
+    if ([string](Get-Prop $State 'status' '') -ne 'COMPLETED') { return $null }
+    if ([bool](Get-Prop $State 'simulated' $false)) { return $null }
+
+    $hw = Get-Prop $State 'hardware' $null
+    $cpuName = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
+    $cpuid = ([string](Get-Prop $hw 'cpuid' '')).Trim()
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $coresObj = Get-Prop $State 'cores' $null
+    $buf = [int](Get-Prop $State 'safetyBufferCo' 1)
+    $coMax = [int](Get-Prop $hw 'coMax' 5)
+
+    $coNums = [System.Collections.Generic.List[int]]::new()
+    $coPairs = [System.Collections.Generic.List[string]]::new()
+    $totHard = 0
+    $totSoft = 0
+    if ($null -ne $coresObj -and $physCores -gt 0) {
+        for ($i = 0; $i -lt $physCores; $i++) {
+            $cs = Get-Prop $coresObj "$i" $null
+            $finRec = Get-Prop $cs 'finalRecommendedCo' $null
+            $combLim = Get-Prop $cs 'combinedLimit' $null
+            $deepLim = Get-Prop $cs 'deepIsolatedLimit' $null
+            $roughLim = Get-Prop $cs 'roughLimit' $null
+            $finalCo = if ($null -ne $finRec) { [int]$finRec }
+                       elseif ($null -ne $combLim) { [Math]::Min($coMax, [int]$combLim + $buf) }
+                       elseif ($null -ne $deepLim) { [Math]::Min($coMax, [int]$deepLim + $buf) }
+                       elseif ($null -ne $roughLim) { [int]$roughLim }
+                       else { 0 }
+            $coNums.Add($finalCo)
+            $coPairs.Add("${i}:${finalCo}")
+            $totHard += [int](Get-Prop $cs 'hardCrashes' 0)
+            $totSoft += [int](Get-Prop $cs 'softErrors' 0)
+        }
+    }
+    if ($coNums.Count -eq 0) { return $null }
+
+    $avgCo = [Math]::Round((($coNums | Measure-Object -Average).Average), 1)
+    $startedIso = Convert-IsoUtcString (Get-Prop $State 'startedUtc' '')
+    $completedIso = Convert-IsoUtcString (Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))
+    $profName = [string](Get-Prop $State 'profileName' 'Standard')
+    $upgFrom = [string](Get-Prop $State 'upgradedFromProfile' '')
+
+    $soakObj = Get-Prop $State 'soak' $null
+    $soakHrs = [Math]::Round(([double](Get-Prop $soakObj 'cleanSecondsElapsed' 0.0)) / 3600.0, 2)
+    $finBench = Get-Prop $State 'finalBench' $null
+    $acOps = Get-Prop (Get-Prop $finBench 'allCoreBench' $null) 'totalScoreOpsPerSec' $null
+    $yc250 = Get-Prop (Get-Prop $finBench 'ycruncherMulti' $null) 'computeTimeSec' $null
+    $slObj = Get-Prop $State 'siliconLottery' $null
+
+    $keyTs = if ($completedIso.Length -ge 19) { $completedIso.Substring(0, 19) } else { $completedIso }
+    $entryKey = "$profName|$keyTs|$($coPairs -join ',')"
+
+    return [ordered]@{
+        id                  = $entryKey
+        completedUtc        = $completedIso
+        startedUtc          = $startedIso
+        profileName         = $profName
+        upgradedFromProfile = $upgFrom
+        cpuName             = $cpuName
+        cpuid               = $cpuid
+        physicalCores       = $physCores
+        safetyBufferCo      = $buf
+        avgFinalCo          = $avgCo
+        coMap               = ($coPairs -join ',')
+        soakHours           = $soakHrs
+        allCoreOpsPerSec    = if ($null -ne $acOps) { [Math]::Round([double]$acOps, 1) } else { $null }
+        yc250mSec           = if ($null -ne $yc250) { [Math]::Round([double]$yc250, 3) } else { $null }
+        hardCrashes         = $totHard
+        softErrors          = $totSoft
+        siliconTier         = [string](Get-Prop $slObj 'tier' '')
+        siliconTopPercent   = Get-Prop $slObj 'topPercent' $null
+        archivedApplyScript = $ArchivedApplyScript
+    }
+}
+
+function Get-CompletedRunHistory {
+    param([Parameter(Mandatory)]$Config)
+    $histPath = Join-Path $Config.Paths.StateDir 'run_history.json'
+    if (-not (Test-Path -Path $histPath)) {
+        return @(Sync-CompletedRunHistory -Config $Config)
+    }
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $fs = [System.IO.FileStream]::new($histPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        $raw = try {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+            try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed) { return @($parsed) }
+        }
+    } catch {}
+    return @()
+}
+
+function Sync-CompletedRunHistory {
+    param(
+        [Parameter(Mandatory)]$Config,
+        $CurrentState = $null,
+        $Artifacts = $null
+    )
+    $stateDir = $Config.Paths.StateDir
+    $histPath = Join-Path $stateDir 'run_history.json'
+    $byId = [ordered]@{}
+
+    # Load existing saved history entries first
+    if (Test-Path -Path $histPath) {
+        try {
+            $existingRaw = Get-Content -Path $histPath -Raw -ErrorAction Stop
+            if (-not [string]::IsNullOrWhiteSpace($existingRaw)) {
+                foreach ($item in @($existingRaw | ConvertFrom-Json)) {
+                    $eid = [string](Get-Prop $item 'id' '')
+                    if (-not [string]::IsNullOrWhiteSpace($eid)) {
+                        $ht = [ordered]@{}
+                        foreach ($p in $item.PSObject.Properties) { $ht[$p.Name] = $p.Value }
+                        $byId[$eid] = $ht
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # Backfill from any completed real state snapshots in stateDir (state.json, pre-upgrade.*, bak.*)
+    if (Test-Path -Path $stateDir) {
+        $snapFiles = @(Get-ChildItem -Path $stateDir -Filter 'state.json*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc)
+        foreach ($sf in $snapFiles) {
+            try {
+                $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+                $fs = [System.IO.FileStream]::new($sf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+                $rawSnap = try {
+                    $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                    try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+                } finally { $fs.Dispose() }
+                if ([string]::IsNullOrWhiteSpace($rawSnap)) { continue }
+                $stObj = $rawSnap | ConvertFrom-Json -AsHashtable
+                $entry = Build-RunHistoryEntry -State $stObj
+                if ($null -ne $entry) {
+                    if ($byId.Contains($entry.id) -and (-not [string]::IsNullOrWhiteSpace([string]$byId[$entry.id]['archivedApplyScript']))) {
+                        $entry['archivedApplyScript'] = $byId[$entry.id]['archivedApplyScript']
+                    }
+                    $byId[$entry.id] = $entry
+                }
+            } catch {}
+        }
+    }
+
+    # Archive reports & upsert current completed run if provided
+    if ($null -ne $CurrentState -and [string](Get-Prop $CurrentState 'status' '') -eq 'COMPLETED' -and (-not [bool](Get-Prop $CurrentState 'simulated' $false))) {
+        $archApply = ''
+        if ($null -ne $Artifacts) {
+            try {
+                $tsSlug = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+                $profSlug = ([string](Get-Prop $CurrentState 'profileName' 'Run')) -replace '[^A-Za-z0-9_-]', ''
+                $histRunDir = Join-Path $Config.Paths.ReportsDir "history\${tsSlug}-${profSlug}"
+                New-Item -ItemType Directory -Force -Path $histRunDir | Out-Null
+                foreach ($propName in @('MarkdownReport', 'ApplyScript', 'CoreCyclerIni')) {
+                    $srcFile = [string](Get-Prop $Artifacts $propName '')
+                    if (-not [string]::IsNullOrWhiteSpace($srcFile) -and (Test-Path -Path $srcFile)) {
+                        Copy-Item -Path $srcFile -Destination (Join-Path $histRunDir (Split-Path -Leaf $srcFile)) -Force
+                    }
+                }
+                $archCandidate = Join-Path $histRunDir 'Apply-FinalOverclock.ps1'
+                if (Test-Path -Path $archCandidate) { $archApply = $archCandidate }
+            } catch {}
+        }
+        $curEntry = Build-RunHistoryEntry -State $CurrentState -ArchivedApplyScript $archApply
+        if ($null -ne $curEntry) {
+            if ([string]::IsNullOrWhiteSpace($curEntry['archivedApplyScript']) -and $byId.Contains($curEntry.id)) {
+                $curEntry['archivedApplyScript'] = $byId[$curEntry.id]['archivedApplyScript']
+            }
+            $byId[$curEntry.id] = $curEntry
+        }
+    }
+
+    $sorted = @($byId.Values | Sort-Object { [string](Get-Prop $_ 'completedUtc' '') } -Descending)
+    if ($sorted.Count -gt 0 -or (Test-Path -Path $histPath)) {
+        try {
+            New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+            Save-JsonAtomic -Path $histPath -Data $sorted
+        } catch {}
+    }
+    return $sorted
+}

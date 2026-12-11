@@ -2,6 +2,7 @@
 // Zero client IP logging, zero PII storage, strict schema validation & sanitization.
 
 import { renderPublicStatsHtml } from './statsPage.mjs';
+import { renderBiosCheatSheetHtml } from './biosPage.mjs';
 
 const ALLOWED_PROFILES = new Set(['Express', 'Standard', 'Overnight', 'FullWeek', 'Quick']);
 const PROFILE_DEPTH = { Express: 1, Quick: 2, Standard: 2, Overnight: 3, FullWeek: 4 };
@@ -708,12 +709,24 @@ export default {
           },
         });
       }
+      if (method === 'GET' && (path === '/b' || path === '/bios')) {
+        return new Response(renderBiosCheatSheetHtml(url), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+          },
+        });
+      }
       if (method === 'GET' && path === '/health') {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '2.2.0',
-          endpoints: ['GET /', 'GET /stats', 'GET /health', 'GET /api/v1/stats', 'POST /api/v1/telemetry'],
+          version: '2.3.0',
+          endpoints: ['GET /', 'GET /stats', 'GET /b', 'GET /bios', 'GET /health', 'GET /api/v1/stats', 'POST /api/v1/telemetry'],
         });
       }
       if (method === 'POST' && path === '/api/v1/telemetry') {

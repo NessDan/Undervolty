@@ -2652,6 +2652,11 @@ function Invoke-Phase7FinalReport {
     }
 
     $artifacts = Export-FinalArtifacts -Config $cfg -State $State
+    if (-not $Simulate -and (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue)) {
+        try {
+            Sync-CompletedRunHistory -Config $cfg -CurrentState $State -Artifacts $artifacts | Out-Null
+        } catch {}
+    }
 
     # Cleanly disable startup Scheduled Task if it exists (non-fatal)
     if (-not $Simulate) {

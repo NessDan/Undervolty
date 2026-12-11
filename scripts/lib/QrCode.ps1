@@ -409,3 +409,37 @@ function Get-BiosCheatSheetQrPayload {
     }
     return $text
 }
+
+function Get-BiosCheatSheetQrUrl {
+    param(
+        [string]$Vendor = 'AM5',
+        [Parameter(Mandatory)][int[]]$CoreOffsets,
+        $PboPpt = $null,
+        [int]$ThermalCapC = 92,
+        [string]$BaseUrl = 'https://undervolty-api.undervolty.workers.dev/b'
+    )
+    $vCode = switch -Regex ($Vendor) {
+        'ASUS'     { 'A'; break }
+        'MSI'      { 'M'; break }
+        'Gigabyte' { 'G'; break }
+        'ASRock'   { 'R'; break }
+        default    { 'X' }
+    }
+    $n = $CoreOffsets.Count
+    $distinct = @($CoreOffsets | Select-Object -Unique)
+    $coParam = if ($n -gt 0 -and $distinct.Count -eq 1) {
+        "c=$($CoreOffsets[0])x$n"
+    } else {
+        $hexPairs = ($CoreOffsets | ForEach-Object {
+            $clamped = [Math]::Max(-60, [Math]::Min(20, [int]$_))
+            ([int]($clamped + 128)).ToString('x2')
+        }) -join ''
+        "h=$hexPairs"
+    }
+    $pPart = if ($null -ne $PboPpt -and [int]$PboPpt -gt 0) { "&p=$([int]$PboPpt)" } else { '' }
+    $url = "${BaseUrl}?v=${vCode}&t=${ThermalCapC}${pPart}&${coParam}"
+    if ([System.Text.Encoding]::UTF8.GetByteCount($url) -le 104) {
+        return $url
+    }
+    return (Get-BiosCheatSheetQrPayload -Vendor $Vendor -CoreOffsets $CoreOffsets -PboPpt $PboPpt -ThermalCapC $ThermalCapC)
+}

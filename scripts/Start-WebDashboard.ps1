@@ -120,6 +120,20 @@ function Get-StatusApiPayload {
     if ($null -eq $bootTask) {
         $bootTask = Get-ScheduledTask -TaskName 'UndervoltFinder-ApplyBootProfile' -ErrorAction SilentlyContinue
     }
+    $bootMetaObj = $null
+    $bootMetaInstalled = $false
+    $bootMetaFile = Join-Path $cfg.Paths.StateDir 'boot_auto_apply.json'
+    if (Test-Path -Path $bootMetaFile) {
+        try {
+            $bmRaw = Read-TextShared -Path $bootMetaFile
+            if (-not [string]::IsNullOrWhiteSpace($bmRaw)) {
+                $bootMetaObj = $bmRaw | ConvertFrom-Json
+                $bootMetaInstalled = [bool](Get-Prop $bootMetaObj 'installed' $false)
+            }
+        } catch {}
+    }
+    $bootAutoEnabled = ($null -ne $bootTask -or $bootMetaInstalled)
+    $runHistoryList = @(Get-CompletedRunHistory -Config $cfg)
 
     $lanUrlVal = if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($script:CachedLanIp)) {
         "http://$($script:CachedLanIp):$($script:ListenPort)"
@@ -146,7 +160,9 @@ function Get-StatusApiPayload {
             staticReportAvailable = (Test-Path -Path $dashPath)
             finalReportAvailable  = (Test-Path -Path $mdPath)
             applyScriptAvailable  = (Test-Path -Path $applyPath)
-            bootAutoApplyEnabled  = ($null -ne $bootTask)
+            bootAutoApplyEnabled  = $bootAutoEnabled
+            bootAutoApplyMeta     = $bootMetaObj
+            runHistory            = $runHistoryList
             telemetryConsent      = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
             siliconLottery        = $null
             canSubmitTelemetry    = $false
@@ -154,6 +170,7 @@ function Get-StatusApiPayload {
             ramAdvisory           = Get-CachedRamAdvisory
             biosGuide             = $null
             biosCheatSheetText    = ''
+            biosCheatSheetQrUrl   = ''
             biosCheatSheetQrSvg   = ''
             timestampUtc          = [DateTime]::UtcNow.ToString('O')
             progress              = [ordered]@{
@@ -263,12 +280,14 @@ function Get-StatusApiPayload {
     $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)))
     $pboNow = Get-Prop $state 'pboEnvelope' $null
     $cheatText = ''
+    $cheatQrUrl = ''
     $cheatQrSvg = ''
     if ($coreList.Count -gt 0) {
         try {
             $coArr = [int[]]@($coreList | ForEach-Object { [int]$_['finalCo'] })
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
-            $cheatQrSvg = Get-QrCodeSvg -Text $cheatText -QuietZone 2
+            $cheatQrUrl = Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            $cheatQrSvg = Get-QrCodeSvg -Text $cheatQrUrl -QuietZone 2
         } catch {}
     }
 
@@ -292,7 +311,9 @@ function Get-StatusApiPayload {
         staticReportAvailable  = (Test-Path -Path $dashPath)
         finalReportAvailable   = (Test-Path -Path $mdPath)
         applyScriptAvailable   = (Test-Path -Path $applyPath)
-        bootAutoApplyEnabled   = ($null -ne $bootTask)
+        bootAutoApplyEnabled   = $bootAutoEnabled
+        bootAutoApplyMeta      = $bootMetaObj
+        runHistory             = $runHistoryList
         telemetryConsent       = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
         siliconLottery         = Get-Prop $state 'siliconLottery' $null
         canSubmitTelemetry     = $canSubmitTelem
@@ -307,6 +328,7 @@ function Get-StatusApiPayload {
             saveKey            = $biosGuide.SaveKey
         }
         biosCheatSheetText     = $cheatText
+        biosCheatSheetQrUrl    = $cheatQrUrl
         biosCheatSheetQrSvg    = $cheatQrSvg
         timestampUtc           = [DateTime]::UtcNow.ToString('O')
         progress              = [ordered]@{
@@ -793,6 +815,10 @@ $script:SpaHtml = @'
   .alert-abort { background: rgba(248,113,113,.13); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 13px 16px; margin-bottom: 16px; display: none; }
   .prof-live-tag { display: none; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: .04em; background: rgba(52,211,153,.18); color: var(--green); border: 1px solid rgba(52,211,153,.45); vertical-align: middle; }
   .prof-opt.is-live .prof-live-tag { display: inline-block; }
+  .prof-done-tag { display: none; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(148,163,184,.16); color: #cbd5e1; border: 1px solid rgba(148,163,184,.35); vertical-align: middle; }
+  .prof-next-tag { display: none; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; background: rgba(56,189,248,.16); color: var(--accent); border: 1px solid rgba(56,189,248,.45); vertical-align: middle; }
+  .prof-opt.is-done .prof-done-tag { display: inline-block; }
+  .prof-opt.is-next .prof-next-tag { display: inline-block; }
   .prof-opt.dimmed { opacity: 0.48; pointer-events: none; }
   .sl-panel { background: linear-gradient(135deg, rgba(56,189,248,.09), rgba(251,191,36,.10)); border: 1px solid rgba(251,191,36,.38); margin-bottom: 18px; }
   .sl-gauge { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #94a3b8 0%, #38bdf8 45%, #fbbf24 78%, #34d399 100%); margin: 10px 0 8px; }
@@ -883,7 +909,7 @@ $script:SpaHtml = @'
           </div>
           <div class="bios-qr-box" id="biosQrWrap" style="display:none;">
             <div id="biosQrSvgBox"></div>
-            <div class="bios-qr-cap"><strong>Scan with Phone</strong><br/>Keep your CO numbers on screen while inside BIOS!</div>
+            <div class="bios-qr-cap"><strong>Scan with Phone</strong><br/>Opens interactive iOS/Android BIOS checklist!</div>
           </div>
         </div>
       </div>
@@ -900,22 +926,22 @@ $script:SpaHtml = @'
     <div class="ram-strip" id="ramAdvisoryStrip"></div>
     <div class="profiles" id="profileCards">
       <div class="prof-opt" data-profile="Express" onclick="selectProfile('Express')">
-        <div class="prof-name">Express <span class="prof-live-tag">RUNNING NOW</span></div>
+        <div class="prof-name">Express <span class="prof-live-tag">RUNNING NOW</span><span class="prof-done-tag">Completed</span><span class="prof-next-tag">Next Step</span></div>
         <div class="prof-time">~30 minutes</div>
         <div class="prof-desc">Fast CO + PBO discovery (+2 buffer)</div>
       </div>
       <div class="prof-opt" data-profile="Standard" onclick="selectProfile('Standard')">
-        <div class="prof-name">Standard (Recommended) <span class="prof-live-tag">RUNNING NOW</span></div>
+        <div class="prof-name">Standard (Recommended) <span class="prof-live-tag">RUNNING NOW</span><span class="prof-done-tag">Completed</span><span class="prof-next-tag">Next Step</span></div>
         <div class="prof-time">~2 - 2.5 hours</div>
         <div class="prof-desc">Daily-driver validation (+2 buffer)</div>
       </div>
       <div class="prof-opt" data-profile="Overnight" onclick="selectProfile('Overnight')">
-        <div class="prof-name">Overnight <span class="prof-live-tag">RUNNING NOW</span></div>
+        <div class="prof-name">Overnight <span class="prof-live-tag">RUNNING NOW</span><span class="prof-done-tag">Completed</span><span class="prof-next-tag">Next Step</span></div>
         <div class="prof-time">~8 - 10 hours</div>
         <div class="prof-desc">Deep multi-workload (+1 buffer)</div>
       </div>
       <div class="prof-opt" data-profile="FullWeek" onclick="selectProfile('FullWeek')">
-        <div class="prof-name">FullWeek <span class="prof-live-tag">RUNNING NOW</span></div>
+        <div class="prof-name">FullWeek <span class="prof-live-tag">RUNNING NOW</span><span class="prof-done-tag">Completed</span><span class="prof-next-tag">Next Step</span></div>
         <div class="prof-time">~5 - 6 days</div>
         <div class="prof-desc">Enthusiast 42h soak + Cinebench</div>
       </div>
@@ -981,6 +1007,23 @@ $script:SpaHtml = @'
     </table>
   </div>
 
+  <div class="card" id="historyCard" style="margin-bottom:18px;overflow-x:auto;display:none;">
+    <h2>
+      <span>Saved Local Tune History</span>
+      <span class="subtitle">Archived permanently in <code>state\run_history.json</code> (never lost when starting fresh)</span>
+    </h2>
+    <table id="historyTable">
+      <thead>
+        <tr>
+          <th>Completed (UTC)</th><th>Profile</th><th class="num">Soak</th>
+          <th class="num">Avg CO</th><th>Per-Core CO Map</th>
+          <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
   <div class="grid-2">
     <div class="card">
       <h2>
@@ -1003,12 +1046,22 @@ $script:SpaHtml = @'
 let selectedProfile = 'Standard';
 let userPickedProfile = false;
 let currentRunActive = false;
+let isHostBrowser = true;
+let latestRunStatus = 'IDLE';
+let latestCompletedProfile = '';
 let upgradableTargets = [];
 let completedSourceProfile = '';
 let pollingActive = true;
 let pollTimer = null;
 let effectiveMaxTempC = 92;
 let latestBiosCheatSheet = '';
+
+function getNextDeeperProfile(prof) {
+  if (prof === 'Express') return 'Standard';
+  if (prof === 'Standard' || prof === 'Quick') return 'Overnight';
+  if (prof === 'Overnight') return 'FullWeek';
+  return '';
+}
 
 async function toggleBootProfile(action) {
   const toastEl = document.getElementById('bootToast');
@@ -1049,7 +1102,7 @@ const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').repl
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
 
 function updateUpgradeToggleUi() {
-  const canUpg = (!currentRunActive && upgradableTargets.includes(selectedProfile) && !!completedSourceProfile);
+  const canUpg = (!currentRunActive && !!selectedProfile && upgradableTargets.includes(selectedProfile) && !!completedSourceProfile);
   const wrap = document.getElementById('optUpgradeWrap');
   const chk = document.getElementById('optUpgrade');
   const freshChk = document.getElementById('optFresh');
@@ -1067,12 +1120,39 @@ function updateUpgradeToggleUi() {
     chk.checked = false;
     refineWrap.style.display = 'inline-flex';
   }
-  if (!currentRunActive) {
+  if (!currentRunActive && isHostBrowser) {
     const lb = document.getElementById('launchBtn');
-    if (lb && !lb.disabled) {
-      lb.textContent = (canUpg && chk.checked)
-        ? ('Deepen ' + completedSourceProfile + ' -> ' + selectedProfile + ' (Skip Phases 0-3)')
-        : ('Launch Elevated Run (' + selectedProfile + ')');
+    if (!lb) return;
+    if (!selectedProfile) {
+      lb.disabled = true;
+      lb.style.opacity = '0.5';
+      lb.style.cursor = 'not-allowed';
+      lb.textContent = (latestRunStatus === 'COMPLETED' && latestCompletedProfile === 'FullWeek')
+        ? "FullWeek Tune Complete — Pick a Profile & Check 'Start Fresh' to Re-Run"
+        : 'Select a Tuning Profile Above';
+    } else if (latestRunStatus === 'COMPLETED' && !canUpg && !freshChk.checked) {
+      lb.disabled = true;
+      lb.style.opacity = '0.55';
+      lb.style.cursor = 'not-allowed';
+      const nextStep = getNextDeeperProfile(latestCompletedProfile);
+      lb.textContent = nextStep
+        ? (`Already Completed (${latestCompletedProfile}) — Pick ${nextStep} to Deepen or Check 'Start Fresh'`)
+        : (`Already Completed (${latestCompletedProfile}) — Check 'Start Fresh' to Re-Run`);
+    } else if (canUpg && chk.checked) {
+      lb.disabled = false;
+      lb.style.opacity = '1';
+      lb.style.cursor = 'pointer';
+      lb.textContent = 'Deepen ' + completedSourceProfile + ' -> ' + selectedProfile + ' (Skip Phases 0-3)';
+    } else if (latestRunStatus === 'COMPLETED' && freshChk.checked) {
+      lb.disabled = false;
+      lb.style.opacity = '1';
+      lb.style.cursor = 'pointer';
+      lb.textContent = 'Start Fresh Run (' + selectedProfile + ') — Current Tune Saved in History';
+    } else {
+      lb.disabled = false;
+      lb.style.opacity = '1';
+      lb.style.cursor = 'pointer';
+      lb.textContent = 'Launch Elevated Run (' + selectedProfile + ')';
     }
   }
 }
@@ -1180,10 +1260,18 @@ function togglePolling() {
 }
 
 async function launchRun() {
-  const canUpg = (upgradableTargets.includes(selectedProfile) && document.getElementById('optUpgrade').checked && !document.getElementById('optFresh').checked);
+  if (!selectedProfile) return;
+  const isFresh = document.getElementById('optFresh').checked;
+  const canUpg = (upgradableTargets.includes(selectedProfile) && document.getElementById('optUpgrade').checked && !isFresh);
+  if (latestRunStatus === 'COMPLETED' && !canUpg) {
+    if (!isFresh) return;
+    if (!confirm(`Start a brand-new ${selectedProfile} run from CO=0?\n\nYour completed ${latestCompletedProfile} tune is safely preserved in Saved Local Tune History (state\\run_history.json).`)) {
+      return;
+    }
+  }
   const payload = {
     profile: selectedProfile,
-    fresh: document.getElementById('optFresh').checked,
+    fresh: isFresh,
     upgradeFromPrevious: canUpg,
     includeCinebench: document.getElementById('optCb').checked,
     startFromCurrentCo: canUpg ? false : document.getElementById('optRefine').checked
@@ -1272,25 +1360,37 @@ async function loadStatus() {
     lanEl.style.display = 'none';
   }
   const isLocalHost = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost' || window.location.hostname === '::1');
+  isHostBrowser = isLocalHost;
   const isRunningNow = !!(d.activeProcessRunning || st === 'RUNNING');
   const activeProf = d.profileName || '';
   currentRunActive = isRunningNow;
+  latestRunStatus = st;
+  latestCompletedProfile = (st === 'COMPLETED' ? activeProf : '');
   upgradableTargets = Array.isArray(d.upgradableTargets) ? d.upgradableTargets : [];
   completedSourceProfile = d.completedSourceProfile || '';
+  const nextDeeperProf = (st === 'COMPLETED') ? getNextDeeperProfile(activeProf) : '';
 
   if (isRunningNow && activeProf) {
     userPickedProfile = false;
     selectProfile(activeProf, true);
   } else if (!userPickedProfile) {
-    selectProfile(activeProf || 'Standard', true);
+    if (st === 'COMPLETED') {
+      // Auto-select the next step up (Express->Standard->Overnight->FullWeek), or deselect all after FullWeek!
+      selectProfile(nextDeeperProf, true);
+    } else {
+      selectProfile(activeProf || 'Standard', true);
+    }
   } else {
     updateUpgradeToggleUi();
   }
 
   document.querySelectorAll('.prof-opt').forEach(el => {
-    const isThisLive = (isRunningNow && el.dataset.profile === activeProf);
+    const pName = el.dataset.profile;
+    const isThisLive = (isRunningNow && pName === activeProf);
     el.classList.toggle('is-live', isThisLive);
-    el.classList.toggle('dimmed', (isRunningNow && !isThisLive) || (!isLocalHost && !isThisLive && el.dataset.profile !== selectedProfile));
+    el.classList.toggle('is-done', !isRunningNow && st === 'COMPLETED' && pName === activeProf);
+    el.classList.toggle('is-next', !isRunningNow && st === 'COMPLETED' && !!nextDeeperProf && pName === nextDeeperProf);
+    el.classList.toggle('dimmed', (isRunningNow && !isThisLive) || (!isLocalHost && !isThisLive && pName !== selectedProfile));
   });
 
   const ctrlTitle = document.getElementById('controlTitle');
@@ -1454,7 +1554,12 @@ async function loadStatus() {
     const qrWrap = document.getElementById('biosQrWrap');
     if (d.biosCheatSheetQrSvg) {
       qrWrap.style.display = 'block';
-      document.getElementById('biosQrSvgBox').innerHTML = d.biosCheatSheetQrSvg;
+      const qrBox = document.getElementById('biosQrSvgBox');
+      if (d.biosCheatSheetQrUrl && d.biosCheatSheetQrUrl.startsWith('http')) {
+        qrBox.innerHTML = `<a href="${esc(d.biosCheatSheetQrUrl)}" target="_blank" rel="noopener noreferrer" style="display:block;">${d.biosCheatSheetQrSvg}</a>`;
+      } else {
+        qrBox.innerHTML = d.biosCheatSheetQrSvg;
+      }
     } else {
       qrWrap.style.display = 'none';
     }
@@ -1495,6 +1600,32 @@ async function loadStatus() {
         <td class="num">${c.hardCrashes} / ${c.softErrors}</td>
       </tr>`;
     }).join('');
+  }
+
+  const histCard = document.getElementById('historyCard');
+  const histRows = Array.isArray(d.runHistory) ? d.runHistory : [];
+  if (histCard && histRows.length > 0) {
+    histCard.style.display = 'block';
+    document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
+      const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+      const profLbl = h.upgradedFromProfile
+        ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>`
+        : esc(h.profileName || '');
+      const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
+      const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
+      return `<tr>
+        <td class="mono">${esc(dt)}</td>
+        <td><strong>${profLbl}</strong></td>
+        <td class="num">${esc(h.soakHours ?? 0)}h</td>
+        <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
+        <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+        <td class="num mono">${acVal}</td>
+        <td class="num mono">${ycVal}</td>
+        <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
+      </tr>`;
+    }).join('');
+  } else if (histCard) {
+    histCard.style.display = 'none';
   }
 }
 

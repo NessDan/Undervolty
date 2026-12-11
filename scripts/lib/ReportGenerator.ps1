@@ -493,11 +493,35 @@ function Export-FinalArtifacts {
     [void]$md.AppendLine("8. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
     [void]$md.AppendLine("")
     [void]$md.AppendLine("> [!TIP]")
-    [void]$md.AppendLine("> **Locked A620 / OEM Motherboards without BIOS Curve Optimizer:** You can auto-apply ``reports\Apply-FinalOverclock.ps1`` silently on every Windows boot (with a 3-minute anti-bootloop safety guard) by running ``pwsh .\scripts\Install-BootOverclock.ps1 -Install`` (or Menu Option 8).")
+    [void]$md.AppendLine("> **Locked A620 / OEM Motherboards without BIOS Curve Optimizer:** You can auto-apply ``reports\Apply-FinalOverclock.ps1`` silently on every Windows boot (with a 3-minute anti-bootloop safety guard and CPU-swap silicon protection) by running ``pwsh .\scripts\Install-BootOverclock.ps1 -Install`` (or Menu Option ``B``).")
+
+    $runHistoryList = @()
+    if (-not [bool](Get-Prop $State 'simulated' $false) -and (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue)) {
+        try { $runHistoryList = @(Sync-CompletedRunHistory -Config $Config -CurrentState $State) } catch {}
+    }
+    if ($runHistoryList.Count -gt 0) {
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("## 5. Saved Local Tune History (``state\run_history.json``)")
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("| Completed (UTC) | Profile | Soak | Avg CO | Per-Core CO Map | All-Core (ops/s) | yC-250m | Crashes/Err |")
+        [void]$md.AppendLine("|---|---|---:|---:|---|---:|---:|---:|")
+        foreach ($h in $runHistoryList) {
+            $hTs = ([string](Get-Prop $h 'completedUtc' '')).Replace('T', ' ')
+            if ($hTs.Length -gt 19) { $hTs = $hTs.Substring(0, 19) }
+            $hProf = [string](Get-Prop $h 'profileName' '')
+            $hFrom = [string](Get-Prop $h 'upgradedFromProfile' '')
+            $hProfDisp = if ($hFrom) { "$hProf *(from $hFrom)*" } else { $hProf }
+            $hAc = Get-Prop $h 'allCoreOpsPerSec' $null
+            $hYc = Get-Prop $h 'yc250mSec' $null
+            $hAcStr = if ($null -ne $hAc) { ([Math]::Round([double]$hAc, 0)).ToString('N0') } else { '—' }
+            $hYcStr = if ($null -ne $hYc) { "$([Math]::Round([double]$hYc, 3))s" } else { '—' }
+            [void]$md.AppendLine("| $hTs | $hProfDisp | $(Get-Prop $h 'soakHours' 0)h | **$(Get-Prop $h 'avgFinalCo' 0)** | ``$(Get-Prop $h 'coMap' '')`` | $hAcStr | $hYcStr | $(Get-Prop $h 'hardCrashes' 0) / $(Get-Prop $h 'softErrors' 0) |")
+        }
+    }
 
     Set-Content -Path $mdPath -Value $md.ToString() -Encoding utf8NoBOM
 
-    # --- 2. One-click Software Apply Script ---
+    # --- 2. One-click Software Apply Script (with 4-Layer CPU-Swap Silicon Guard!) ---
     $mapStr = ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.FinalCo)" }) -join ','
     $pboArgs = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $pbo) {
@@ -514,6 +538,15 @@ function Export-FinalArtifacts {
     $pboArgs.Add("--tctl $([int]$effMaxTemp)")
     $pboCmd = "& `$smuCtl set-pbo $($pboArgs -join ' ')"
 
+    $expCpuNameEsc = ($cpuName.Trim()).Replace("'", "''")
+    $expCpuidEsc = (([string](Get-Prop $hw 'cpuid' '')).Trim()).Replace("'", "''")
+    $expCoresNum = [int]$coreCount
+    $hasCppcRanks = @($coreRows | Where-Object { [int]$_.CppcRank -gt 0 }).Count -gt 0
+    $expSiliconVec = if ($hasCppcRanks) {
+        ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.PhysicalSlot):$($_.CppcRank)" }) -join ','
+    } else { '' }
+    $expSiliconVecEsc = $expSiliconVec.Replace("'", "''")
+
     $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace('"', '`"')
     $applyScript = @"
 #Requires -Version 7.0
@@ -521,16 +554,67 @@ function Export-FinalArtifacts {
 <#
 .SYNOPSIS
     Applies the winning per-core Curve Optimizer & PBO profile discovered by Undervolty via SmuCtl.
+    Includes a 4-Layer CPU-Swap Silicon Guard (CPU model, CPUID, physical core count, and factory-fused
+    per-core slot:CPPC vector) so swapping CPUs (e.g., RMA replacement) NEVER applies old CO offsets!
     NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md,
     or install silent boot auto-apply with anti-bootloop protection via scripts\Install-BootOverclock.ps1 -Install.
 #>
+param(
+    [switch]`$ForceCpuMismatch,
+    [switch]`$IgnoreSiliconVector
+)
 Set-StrictMode -Version Latest
 `$ErrorActionPreference = 'Stop'
+
+`$expectedCpuName       = '$expCpuNameEsc'
+`$expectedCpuid         = '$expCpuidEsc'
+`$expectedPhysicalCores = $expCoresNum
+`$expectedSiliconVector = '$expSiliconVecEsc'
 
 `$relSmuCtl = Join-Path (Split-Path -Path `$PSScriptRoot -Parent) 'bin\SmuCtl\SmuCtl.exe'
 `$smuCtl = if (Test-Path -Path `$relSmuCtl) { `$relSmuCtl } else { "$escapedFallbackSmu" }
 if (-not (Test-Path -Path `$smuCtl)) {
     throw "SmuCtl.exe not found at '`$relSmuCtl' or '$escapedFallbackSmu'."
+}
+
+# Hardware Silicon Identity Guard (prevents applying old CO map after a CPU upgrade or same-model RMA swap!)
+if (-not `$ForceCpuMismatch) {
+    `$global:LASTEXITCODE = 0
+    `$infoRaw = (& `$smuCtl info 2>&1 | Out-String)
+    `$infoExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+    if (`$null -ne `$infoExit -and [int]`$infoExit -ne 0) {
+        throw "Failed to query live CPU identity via SmuCtl info before applying CO (exit `$infoExit): `$infoRaw"
+    }
+    `$liveInfo = `$infoRaw | ConvertFrom-Json
+    `$liveCpuName = if (`$liveInfo.cpu -and `$liveInfo.cpu.name) { ([string]`$liveInfo.cpu.name).Trim() } else { '' }
+    `$liveCpuid = if (`$liveInfo.cpu -and `$liveInfo.cpu.cpuid) { ([string]`$liveInfo.cpu.cpuid).Trim() } else { '' }
+    `$liveCores = if (`$liveInfo.topology -and `$liveInfo.topology.physicalCores) { [int]`$liveInfo.topology.physicalCores } else { 0 }
+
+    `$mismatches = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace(`$expectedCpuName) -and -not [string]::IsNullOrWhiteSpace(`$liveCpuName) -and `$liveCpuName -ne `$expectedCpuName) {
+        `$mismatches.Add("CPU model changed (expected '`$expectedCpuName', found '`$liveCpuName')")
+    }
+    if (-not [string]::IsNullOrWhiteSpace(`$expectedCpuid) -and -not [string]::IsNullOrWhiteSpace(`$liveCpuid) -and `$liveCpuid -ne `$expectedCpuid) {
+        `$mismatches.Add("CPUID changed (expected '`$expectedCpuid', found '`$liveCpuid')")
+    }
+    if (`$expectedPhysicalCores -gt 0 -and `$liveCores -gt 0 -and `$liveCores -ne `$expectedPhysicalCores) {
+        `$mismatches.Add("Physical core count changed (expected `$expectedPhysicalCores, found `$liveCores)")
+    }
+    if (`$mismatches.Count -eq 0 -and (-not `$IgnoreSiliconVector) -and (-not [string]::IsNullOrWhiteSpace(`$expectedSiliconVector))) {
+        `$liveCoresArr = if (`$liveInfo.topology -and `$liveInfo.topology.cores) { @(`$liveInfo.topology.cores) } else { @() }
+        `$liveHasCppc = @(`$liveCoresArr | Where-Object { [int]`$_.cppcPerfRank -gt 0 }).Count -gt 0
+        if (`$liveHasCppc) {
+            `$liveVec = (`$liveCoresArr | Sort-Object { [int]`$_.logicalCore } | ForEach-Object { "`$(`$_.logicalCore):`$(`$_.physicalSlot):`$(`$_.cppcPerfRank)" }) -join ','
+            if (`$liveVec -ne `$expectedSiliconVector) {
+                `$mismatches.Add("Per-core silicon slot/CPPC vector changed (expected '`$expectedSiliconVector', found '`$liveVec') — possible same-model RMA CPU swap")
+            }
+        }
+    }
+    if (`$mismatches.Count -gt 0) {
+        `$msg = "[CPU_SWAP_DETECTED] Refusing to apply Curve Optimizer profile tuned for '`$expectedCpuName' onto '`$liveCpuName': " + (`$mismatches -join '; ') + ". Re-run Undervolty on the new CPU (or pass -ForceCpuMismatch / -IgnoreSiliconVector to override)."
+        Write-Error `$msg
+        exit 42
+    }
 }
 
 Write-Host "Applying winning PBO (Thermal Cap $([int]$effMaxTemp)C) & Per-Core Curve Optimizer profile..." -ForegroundColor Cyan
@@ -560,25 +644,31 @@ startValues = $ccValues
 
     # --- 4. Self-Contained Interactive HTML Dashboard ---
     $cheatText = ''
+    $cheatQrUrl = ''
     $cheatQrSvg = ''
-    if ($coreRows.Count -gt 0 -and (Get-Command Get-BiosCheatSheetQrPayload -ErrorAction SilentlyContinue)) {
+    if ($coreRows.Count -gt 0 -and (Get-Command Get-QrCodeSvg -ErrorAction SilentlyContinue)) {
         try {
             $coArr = [int[]]@($coreRows | ForEach-Object { [int]$_.FinalCo })
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
-            $cheatQrSvg = Get-QrCodeSvg -Text $cheatText -QuietZone 2
+            $cheatQrUrl = if (Get-Command Get-BiosCheatSheetQrUrl -ErrorAction SilentlyContinue) {
+                Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            } else { $cheatText }
+            $cheatQrSvg = Get-QrCodeSvg -Text $cheatQrUrl -QuietZone 2
         } catch {}
     }
 
     $stateJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $State -Depth 12
     $rowsJsonEmbedded = ConvertTo-SafeEmbeddedJson -InputObject $coreRows -Depth 6
     $metaObj = [ordered]@{
-        isX3d             = $isX3d
-        archGeneration    = $archGen
-        ccds              = $ccds
-        effectiveMaxTempC = $effMaxTemp
-        safetyBufferCo    = $buf
-        biosCheatSheetText = $cheatText
+        isX3d               = $isX3d
+        archGeneration      = $archGen
+        ccds                = $ccds
+        effectiveMaxTempC   = $effMaxTemp
+        safetyBufferCo      = $buf
+        biosCheatSheetText  = $cheatText
+        biosCheatSheetQrUrl = $cheatQrUrl
         biosCheatSheetQrSvg = $cheatQrSvg
+        runHistory          = @($runHistoryList)
         progress          = [ordered]@{
             phaseIndex            = $progressInfo.PhaseIndex
             totalPhases           = $progressInfo.TotalPhases
@@ -765,6 +855,20 @@ startValues = $ccValues
     </div>
   </div>
 
+  <div class="card" id="historyCard" style="margin-bottom:22px;display:none;">
+    <h2>Saved Local Tune History (<code>state\run_history.json</code>)</h2>
+    <table id="historyTable">
+      <thead>
+        <tr>
+          <th>Completed (UTC)</th><th>Profile</th><th class="num">Soak</th>
+          <th class="num">Avg CO</th><th>Per-Core CO Map</th>
+          <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
   <div class="card">
     <h2>Permanent BIOS Guide (__VENDOR__ &mdash; __MB_NAME__)</h2>
     <div class="bios-box" id="biosGuideBox"></div>
@@ -801,7 +905,7 @@ if (STATE.status === 'COMPLETED' && ROWS.length > 0) {
     : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
   const chips0 = ROWS.map(r => `<span class="co-chip">C${r.LogicalCore}: ${r.BiosSign === 'Negative' ? 'Neg' : 'Pos'} ${r.BiosMagnitude}</span>`).join('');
   const qrHtml0 = META.biosCheatSheetQrSvg
-    ? `<div class="qr-box">${META.biosCheatSheetQrSvg}<div class="qr-cap"><strong>Scan with Phone</strong><br/>Keep CO values on screen inside BIOS!</div></div>`
+    ? `<div class="qr-box">${META.biosCheatSheetQrUrl && META.biosCheatSheetQrUrl.startsWith('http') ? `<a href="${esc(META.biosCheatSheetQrUrl)}" target="_blank" rel="noopener noreferrer" style="display:block;">${META.biosCheatSheetQrSvg}</a>` : META.biosCheatSheetQrSvg}<div class="qr-cap"><strong>Scan with Phone</strong><br/>Opens iOS/Android BIOS checklist!</div></div>`
     : '';
   document.getElementById('nextStepsBanner').innerHTML = `
     <div class="next-card">
@@ -1033,6 +1137,29 @@ const cList = (STATE.crashHistory || []).slice(-12).reverse();
 document.querySelector('#crashTable tbody').innerHTML = cList.length
   ? cList.map(c => `<tr><td class="mono">${esc((c.timestampUtc||'').replace('T',' ').slice(0,19))}</td><td>${esc(c.phase||'')}</td><td class="mono">Core ${esc(c.core ?? 'All')} / ${fmtCo(c.offset)}</td><td>${esc(c.reason||c.type||'')}</td></tr>`).join('')
   : '<tr><td colspan="4" style="color:var(--muted);text-align:center;padding:18px;">No crashes or WHEA errors recorded.</td></tr>';
+
+// 6b. Saved Local Tune History Table
+const histRows = Array.isArray(META.runHistory) ? META.runHistory : [];
+if (histRows.length > 0) {
+  const hc = document.getElementById('historyCard');
+  if (hc) hc.style.display = 'block';
+  document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
+    const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+    const profLbl = h.upgradedFromProfile ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>` : esc(h.profileName || '');
+    const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
+    const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
+    return `<tr>
+      <td class="mono">${esc(dt)}</td>
+      <td><strong>${profLbl}</strong></td>
+      <td class="num">${esc(h.soakHours ?? 0)}h</td>
+      <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
+      <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+      <td class="num mono">${acVal}</td>
+      <td class="num mono">${ycVal}</td>
+      <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
+    </tr>`;
+  }).join('');
+}
 
 // 7. Vendor BIOS Guide Box
 const bg = META.biosGuide || {};
