@@ -1609,9 +1609,14 @@ try {
     $instBuildExit = $LASTEXITCODE
     $wxsOut = Join-Path $distTestOut 'Undervolty.wxs'
     $wxsRaw = if (Test-Path $wxsOut) { Get-Content -Path $wxsOut -Raw } else { '' }
+    $wxsXml = $null
     $wxsXmlOk = $false
-    if ($wxsRaw) { try { $null = [xml]$wxsRaw; $wxsXmlOk = $true } catch {} }
+    if ($wxsRaw) { try { $wxsXml = [xml]$wxsRaw; $wxsXmlOk = $true } catch {} }
     Assert-True ($instBuildExit -eq 0 -and $wxsXmlOk -and $wxsRaw -match 'Scope="perUser"' -and $wxsRaw -match 'UpgradeCode="8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40"' -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 generates valid ICE-clean WiX v5 Undervolty.wxs, Portable ZIP, and SHA256SUMS.txt"
+    $pkgCgCount = if ($wxsXml) { $wxsXml.Wix.Package.SelectNodes("*[local-name()='ComponentGroup']").Count } else { -1 }
+    $fragCgCount = if ($wxsXml) { $wxsXml.Wix.SelectNodes("*[local-name()='Fragment']/*[local-name()='ComponentGroup']").Count } else { -1 }
+    $iconId = if ($wxsXml) { [string]$wxsXml.Wix.Package.Icon.Id } else { '' }
+    Assert-True ($pkgCgCount -eq 0 -and $fragCgCount -eq 2 -and $iconId -eq 'UndervoltyIcon.exe') "WiX v5 Undervolty.wxs places ComponentGroups inside Fragment (not Package) and uses ICE50 .exe Icon Id (pkgCg=$pkgCgCount, fragCg=$fragCgCount, icon=$iconId)"
 
     $appBinExe = Join-Path $repoRoot 'bin\Undervolty\Undervolty.exe'
     if (Test-Path -Path $appBinExe) {

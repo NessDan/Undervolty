@@ -314,8 +314,8 @@ try {
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <Icon Id="UndervoltyIcon.ico" SourceFile="$escIco" />
-    <Property Id="ARPPRODUCTICON" Value="UndervoltyIcon.ico" />
+    <Icon Id="UndervoltyIcon.exe" SourceFile="$escIco" />
+    <Property Id="ARPPRODUCTICON" Value="UndervoltyIcon.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/NessDan/Undervolty" />
     <Property Id="ARPHELPLINK" Value="https://github.com/NessDan/Undervolty/issues" />
     <Property Id="ARPNOMODIFY" Value="1" />
@@ -323,6 +323,13 @@ try {
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$escLicRtf" />
 
+    <Feature Id="MainFeature" Title="Undervolty" Level="1">
+      <ComponentGroupRef Id="AppPayloadComponents" />
+      <ComponentGroupRef Id="AppIntegrationComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="LocalProgramsDir" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="Undervolty">
@@ -335,12 +342,9 @@ $nestedDirsXml        </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="DesktopFolder" />
+  </Fragment>
 
-    <Feature Id="MainFeature" Title="Undervolty" Level="1">
-      <ComponentGroupRef Id="AppPayloadComponents" />
-      <ComponentGroupRef Id="AppIntegrationComponents" />
-    </Feature>
-
+  <Fragment>
     <ComponentGroup Id="AppPayloadComponents">
 $($compSb.ToString())    </ComponentGroup>
 
@@ -363,7 +367,7 @@ $($rmFolderSb.ToString())      </Component>
                   Description="Undervolty AMD AM5 Curve Optimizer Control Center"
                   Target="[INSTALLFOLDER]bin\Undervolty\Undervolty.exe"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="UndervoltyIcon.ico" />
+                  Icon="UndervoltyIcon.exe" />
         <RemoveFolder Id="RmAppProgramMenuDir" Directory="AppProgramMenuDir" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\Undervolty\Components" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -374,11 +378,11 @@ $($rmFolderSb.ToString())      </Component>
                   Description="Undervolty AMD AM5 Curve Optimizer Control Center"
                   Target="[INSTALLFOLDER]bin\Undervolty\Undervolty.exe"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="UndervoltyIcon.ico" />
+                  Icon="UndervoltyIcon.exe" />
         <RegistryValue Root="HKCU" Key="Software\Undervolty\Components" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
-  </Package>
+  </Fragment>
 </Wix>
 "@
 
@@ -387,7 +391,7 @@ $($rmFolderSb.ToString())      </Component>
     # Validate generated WiX XML is well-formed
     $null = [xml](Get-Content -Path $wxsPath -Raw)
 
-    # 5. Compile dist\Undervolty-Setup.msi if WiX v5 is installed
+    # 5. Compile dist\Undervolty-Setup.msi via WiX v5 (WixToolset.Sdk/5.0.2) when -RequireMsi is set or wix.exe is installed
     $msiPath = Join-Path $OutputDir 'Undervolty-Setup.msi'
     if (Test-Path -Path $msiPath) { Remove-Item -Path $msiPath -Force }
     $artifacts = [System.Collections.Generic.List[string]]::new()
@@ -400,15 +404,58 @@ $($rmFolderSb.ToString())      </Component>
         }
     }
 
-    if ($null -ne $wixCmd) {
+    if ($RequireMsi -or ($null -ne $wixCmd)) {
+        $wixProjDir = Join-Path $stageRoot 'wixproj'
+        New-Item -ItemType Directory -Force -Path $wixProjDir | Out-Null
+        Copy-Item -Path $wxsPath -Destination (Join-Path $wixProjDir 'Undervolty.wxs') -Force
+        $smuNugetCfg = Join-Path $repoRoot 'src\SmuCtl\nuget.config'
+        if (Test-Path -Path $smuNugetCfg) {
+            Copy-Item -Path $smuNugetCfg -Destination (Join-Path $wixProjDir 'nuget.config') -Force
+        }
+        $wixProjXml = @"
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup>
+    <OutputType>Package</OutputType>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <OutputName>Undervolty-Setup</OutputName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
+  </ItemGroup>
+</Project>
+"@
+        $wixProjPath = Join-Path $wixProjDir 'Undervolty.wixproj'
+        Set-Content -Path $wixProjPath -Value $wixProjXml -Encoding utf8NoBOM
+
         if (-not $Quiet) {
-            Write-Host "[5/5] Compiling Undervolty-Setup.msi via WiX v5 ($($wixCmd.Source))..." -ForegroundColor Cyan
+            Write-Host "[5/5] Compiling Undervolty-Setup.msi via WixToolset.Sdk/5.0.2 (dotnet build)..." -ForegroundColor Cyan
         }
-        $wixOut = (& $wixCmd.Source build $wxsPath -ext WixToolset.UI.wixext -arch x64 -o $msiPath 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or (-not (Test-Path -Path $msiPath))) {
-            if ($wixOut) { Write-Host $wixOut -ForegroundColor Red }
-            throw "wix build failed with exit code $LASTEXITCODE"
+        $wixBuildLines = @(& dotnet build $wixProjPath -c Release --nologo 2>&1 | ForEach-Object { $_.ToString() })
+        $wixBuildExit = $LASTEXITCODE
+        if ($wixBuildExit -ne 0) {
+            foreach ($line in $wixBuildLines) {
+                Write-Host $line
+            }
+            if ($env:GITHUB_ACTIONS -eq 'true') {
+                $errLines = @($wixBuildLines | Where-Object { $_ -match '(?i)\berror\b|WIX\d+|ICE\d+|MSB\d+' } | Select-Object -First 15)
+                if ($errLines.Count -eq 0) {
+                    $errLines = @($wixBuildLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 10)
+                }
+                foreach ($el in $errLines) {
+                    Write-Host "::error::$el"
+                }
+            }
+            throw "WixToolset.Sdk MSI build failed with exit code $wixBuildExit"
         }
+
+        $builtMsi = Get-ChildItem -Path (Join-Path $wixProjDir 'bin') -Filter 'Undervolty-Setup.msi' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $builtMsi) {
+            if ($env:GITHUB_ACTIONS -eq 'true') {
+                Write-Host "::error::WixToolset.Sdk build succeeded but Undervolty-Setup.msi was not found under $wixProjDir\bin"
+            }
+            throw "WixToolset.Sdk build succeeded but Undervolty-Setup.msi was not found under $wixProjDir\bin"
+        }
+        Copy-Item -Path $builtMsi.FullName -Destination $msiPath -Force
 
         $prodCode = Read-MsiProperty -MsiPath $msiPath -PropertyName 'ProductCode'
         $upgCode  = Read-MsiProperty -MsiPath $msiPath -PropertyName 'UpgradeCode'
@@ -430,11 +477,8 @@ $($rmFolderSb.ToString())      </Component>
             Write-Host "[OK] Built Undervolty-Setup.msi (ProductCode=$prodCode, UpgradeCode=$upgCode)" -ForegroundColor Green
         }
     }
-    elseif ($RequireMsi) {
-        throw "WiX v5 (`wix.exe`) is required when -RequireMsi is specified. Install via: dotnet tool install --global wix --version 5.0.2 && wix extension add --global WixToolset.UI.wixext/5.0.2"
-    }
     elseif (-not $Quiet) {
-        Write-Host "[5/5] WiX v5 (wix.exe) not installed locally — validated Undervolty.wxs XML cleanly (CI builds Undervolty-Setup.msi on release tags)." -ForegroundColor Yellow
+        Write-Host "[5/5] WiX v5 build skipped in offline local mode — validated Undervolty.wxs XML cleanly (pass -RequireMsi or run CI on release tags to build Undervolty-Setup.msi)." -ForegroundColor Yellow
     }
 
     $artifacts.Add($portableZip)
