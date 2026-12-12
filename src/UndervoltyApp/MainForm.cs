@@ -118,6 +118,11 @@ namespace Undervolty.App
         private PillButton _btnOpenWebCharts;
         private DoubleBufferedPanel _liveProgressCard;
         private ListBox _eventsListBox;
+        private DoubleBufferedPanel _lanQrCard;
+        private QrDisplayControl _lanQrDisplay;
+        private Label _lblLanQrUrl;
+        private PillButton _btnCopyLanQrUrl;
+        private string _currentLanQrUrl;
 
         // Tab 2 controls
         private DoubleBufferedPanel _biosGuideCard;
@@ -143,6 +148,11 @@ namespace Undervolty.App
             get { return _snapshot; }
         }
 
+        public bool HasLanQrMatrix
+        {
+            get { return _lanQrDisplay != null && _lanQrDisplay.HasMatrix; }
+        }
+
         public MainForm(string repoRoot, string stateDirOverride, bool allowSampleFallback, bool hideOnClose)
         {
             _repoRoot = repoRoot;
@@ -158,6 +168,7 @@ namespace Undervolty.App
             _detectedPortableFolders = new List<PortableFolderCandidate>();
             _fetchedCloudProfiles = new List<CloudVaultProfile>();
             _currentQrPayload = string.Empty;
+            _currentLanQrUrl = null;
 
             _brandTitleFont = DarkTheme.CreateFont(19f, FontStyle.Bold);
             _brandSubFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
@@ -209,6 +220,7 @@ namespace Undervolty.App
         {
             base.OnVisibleChanged(e);
             UpdateTimerActiveState();
+            MaybeEnsureLanDashboardForTab1();
         }
 
         protected override void OnResize(EventArgs e)
@@ -291,6 +303,18 @@ namespace Undervolty.App
             _tab1Panel.Visible = (_activeTab == 1);
             _tab2Panel.Visible = (_activeTab == 2);
             _tab3Panel.Visible = (_activeTab == 3);
+
+            MaybeEnsureLanDashboardForTab1();
+        }
+
+        private void MaybeEnsureLanDashboardForTab1()
+        {
+            if (_activeTab == 1 && Visible && Opacity > 0.5 &&
+                string.IsNullOrEmpty(_stateDirOverride) &&
+                (_snapshot == null || _snapshot.State == null || !_snapshot.State.IsSampleShowcase))
+            {
+                StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
+            }
         }
 
         public void ApplyProfileVaultShowcaseForScreenshot()
@@ -975,16 +999,16 @@ namespace Undervolty.App
             _btnOpenWebCharts.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
             _tuneOptionsCard.Controls.Add(_btnOpenWebCharts);
 
-            // Live Progress & Recent Events Card (y = 340..576)
+            // Live Progress & Recent Events Card (left, x = 0..766, y = 340..576)
             _liveProgressCard = new DoubleBufferedPanel();
             _liveProgressCard.Location = new Point(0, 340);
-            _liveProgressCard.Size = new Size(1040, 236);
+            _liveProgressCard.Size = new Size(766, 236);
             _liveProgressCard.Paint += PaintLiveProgressCard;
             _tab1Panel.Controls.Add(_liveProgressCard);
 
             _eventsListBox = new ListBox();
             _eventsListBox.Location = new Point(16, 76);
-            _eventsListBox.Size = new Size(1008, 146);
+            _eventsListBox.Size = new Size(734, 146);
             _eventsListBox.BackColor = DarkTheme.BgInput;
             _eventsListBox.ForeColor = DarkTheme.TextSecondary;
             _eventsListBox.BorderStyle = BorderStyle.None;
@@ -993,6 +1017,98 @@ namespace Undervolty.App
             _eventsListBox.ItemHeight = 22;
             _eventsListBox.DrawItem += DrawEventItem;
             _liveProgressCard.Controls.Add(_eventsListBox);
+
+            // Phone Live Monitor LAN QR Card (right, x = 780..1040, y = 340..576)
+            _lanQrCard = new DoubleBufferedPanel();
+            _lanQrCard.Location = new Point(780, 340);
+            _lanQrCard.Size = new Size(260, 236);
+            _lanQrCard.Paint += PaintLanQrCard;
+            _tab1Panel.Controls.Add(_lanQrCard);
+
+            _lanQrDisplay = new QrDisplayControl();
+            _lanQrDisplay.EmptyText = "Connect PC to Wi-Fi / LAN\nto show Phone Monitor QR";
+            _lanQrDisplay.Location = new Point(66, 35);
+            _lanQrDisplay.Size = new Size(128, 128);
+            _lanQrDisplay.Cursor = Cursors.Hand;
+            _lanQrDisplay.Click += delegate { CopyLanMonitorUrl(); };
+            _lanQrCard.Controls.Add(_lanQrDisplay);
+
+            _lblLanQrUrl = new Label();
+            _lblLanQrUrl.UseMnemonic = false;
+            _lblLanQrUrl.AutoEllipsis = true;
+            _lblLanQrUrl.Font = _monoFont;
+            _lblLanQrUrl.ForeColor = DarkTheme.AccentCyan;
+            _lblLanQrUrl.BackColor = Color.Transparent;
+            _lblLanQrUrl.TextAlign = ContentAlignment.MiddleCenter;
+            _lblLanQrUrl.Location = new Point(8, 166);
+            _lblLanQrUrl.Size = new Size(244, 22);
+            _lanQrCard.Controls.Add(_lblLanQrUrl);
+
+            _btnCopyLanQrUrl = new PillButton();
+            _btnCopyLanQrUrl.Text = "Copy Phone Link";
+            _btnCopyLanQrUrl.Font = _smallFont;
+            _btnCopyLanQrUrl.AccentColor = DarkTheme.AccentCyan;
+            _btnCopyLanQrUrl.Location = new Point(38, 193);
+            _btnCopyLanQrUrl.Size = new Size(184, 30);
+            _btnCopyLanQrUrl.Click += delegate { CopyLanMonitorUrl(); };
+            _lanQrCard.Controls.Add(_btnCopyLanQrUrl);
+        }
+
+        private void CopyLanMonitorUrl()
+        {
+            if (!string.IsNullOrEmpty(_currentLanQrUrl))
+            {
+                CopyToClipboardSafe(_currentLanQrUrl);
+                SetStatusMessage("Copied Phone Live Monitor link (" + _currentLanQrUrl + ") to clipboard.", DarkTheme.AccentGreen);
+            }
+        }
+
+        private void PaintLanQrCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            bool isRunActive = _snapshot != null && _snapshot.IsRunActive;
+            bool hasUrl = !string.IsNullOrEmpty(_currentLanQrUrl);
+
+            Rectangle r = new Rectangle(0, 0, _lanQrCard.Width - 1, _lanQrCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(isRunActive ? Color.FromArgb(145, DarkTheme.AccentCyan) : DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+            }
+
+            TextRenderer.DrawText(
+                g,
+                "Phone Live Monitor",
+                _sectionTitleFont,
+                new Rectangle(12, 8, 174, 24),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            Color pillCol = isRunActive
+                ? DarkTheme.AccentGreen
+                : (hasUrl ? DarkTheme.AccentCyan : DarkTheme.TextMuted);
+            string pillText = isRunActive
+                ? "LIVE"
+                : (hasUrl ? "WI-FI" : "OFFLINE");
+
+            Rectangle pillRect = new Rectangle(190, 10, 58, 20);
+            using (SolidBrush pb = new SolidBrush(Color.FromArgb(32, pillCol)))
+            using (Pen pp = new Pen(Color.FromArgb(145, pillCol), 1))
+            {
+                DarkTheme.FillRoundedRect(g, pb, pillRect, 10);
+                DarkTheme.DrawRoundedRect(g, pp, pillRect, 10);
+            }
+            TextRenderer.DrawText(
+                g,
+                pillText,
+                _badgeFont,
+                pillRect,
+                pillCol,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         private void PaintRoundedCardPanel(object sender, PaintEventArgs e)
@@ -1054,10 +1170,14 @@ namespace Undervolty.App
                 rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%   •   ETA: {1}", pct, _snapshot.State.Progress.EtaText);
             }
 
-            TextRenderer.DrawText(g, stageText, _sectionTitleFont, new Rectangle(16, 12, 680, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, rightMeta, _badgeFont, new Rectangle(700, 12, 324, 22), DarkTheme.AccentCyan, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            int innerW = Math.Max(200, _liveProgressCard.Width - 32);
+            int rightW = 224;
+            int leftW = Math.Max(120, innerW - rightW - 8);
 
-            Rectangle barTrack = new Rectangle(16, 42, 1008, 12);
+            TextRenderer.DrawText(g, stageText, _sectionTitleFont, new Rectangle(16, 12, leftW, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, rightMeta, _badgeFont, new Rectangle(16 + leftW + 8, 12, rightW, 22), DarkTheme.AccentCyan, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            Rectangle barTrack = new Rectangle(16, 42, innerW, 12);
             using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
             {
                 DarkTheme.FillRoundedRect(g, tb, barTrack, 6);
@@ -1796,6 +1916,29 @@ namespace Undervolty.App
             _btnStopRun.Enabled = _snapshot.IsRunActive;
             _liveProgressCard.Invalidate();
 
+            string lanIp = (_snapshot.State != null && _snapshot.State.IsSampleShowcase)
+                ? "192.168.1.66"
+                : StateService.ResolveLocalLanIPv4();
+            string lanUrl = StateService.BuildLanDashboardUrl(lanIp, 8484);
+            if (_currentLanQrUrl == null || !string.Equals(_currentLanQrUrl, lanUrl, StringComparison.Ordinal))
+            {
+                _currentLanQrUrl = lanUrl;
+                _lanQrDisplay.SetPayload(lanUrl);
+            }
+            if (!string.IsNullOrEmpty(lanUrl))
+            {
+                _lblLanQrUrl.Text = lanUrl;
+                _lblLanQrUrl.ForeColor = _snapshot.IsRunActive ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
+                _btnCopyLanQrUrl.Enabled = true;
+            }
+            else
+            {
+                _lblLanQrUrl.Text = "No Wi-Fi / LAN IPv4";
+                _lblLanQrUrl.ForeColor = DarkTheme.TextMuted;
+                _btnCopyLanQrUrl.Enabled = false;
+            }
+            _lanQrCard.Invalidate();
+
             // Recent events list
             _eventsListBox.BeginUpdate();
             _eventsListBox.Items.Clear();
@@ -1856,6 +1999,7 @@ namespace Undervolty.App
             bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, _deepenMode, forceFresh, _includeCinebench, out err);
             if (ok)
             {
+                StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
                 SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "Launched elevated {0} tuning run.", _selectedTuneProfile), DarkTheme.AccentCyan);
             }
             else

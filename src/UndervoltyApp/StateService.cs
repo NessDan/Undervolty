@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -31,8 +32,12 @@ namespace Undervolty.App
         private static readonly Regex ProfileSlugRegex = new Regex("^[a-z0-9][a-z0-9\\-]{0,62}$", RegexOptions.Compiled);
         private static readonly object CpuCacheLock = new object();
         private static readonly object BoardIdCacheLock = new object();
+        private static readonly object LanIpCacheLock = new object();
         private static CpuIdentity _cachedLiveCpu;
         private static string _cachedBoardId;
+        private static string _cachedLanIp;
+        private static ulong _cachedLanIpTick;
+        private static int _bgWebLaunchInFlight;
 
         public static JavaScriptSerializer CreateSerializer()
         {
@@ -1561,6 +1566,180 @@ namespace Undervolty.App
                 }
                 catch
                 {
+                }
+            });
+        }
+
+        public static string BuildLanDashboardUrl(string lanIp, int port)
+        {
+            if (string.IsNullOrEmpty(lanIp))
+            {
+                return string.Empty;
+            }
+            string trimmed = lanIp.Trim();
+            if (trimmed.Length == 0)
+            {
+                return string.Empty;
+            }
+            return string.Format(CultureInfo.InvariantCulture, "http://{0}:{1}", trimmed, port);
+        }
+
+        private static bool IsUsableLanIPv4(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return false;
+            if (ip.StartsWith("127.", StringComparison.Ordinal)) return false;
+            if (ip.StartsWith("169.254.", StringComparison.Ordinal)) return false;
+            if (ip.StartsWith("0.", StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        public static string ResolveLocalLanIPv4()
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            lock (LanIpCacheLock)
+            {
+                if (_cachedLanIp != null && (now - _cachedLanIpTick) < 15000UL)
+                {
+                    return _cachedLanIp;
+                }
+            }
+
+            string resolved = string.Empty;
+
+            // Fast pure routing-table UDP lookup (sends zero packets on the wire)
+            try
+            {
+                using (Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                {
+                    sock.Connect("1.1.1.1", 53);
+                    IPEndPoint ep = sock.LocalEndPoint as IPEndPoint;
+                    if (ep != null && ep.Address != null)
+                    {
+                        string ip = ep.Address.ToString();
+                        if (IsUsableLanIPv4(ip))
+                        {
+                            resolved = ip;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Fallback: enumerate active non-loopback/non-tunnel interfaces with an IPv4 default gateway
+            if (string.IsNullOrEmpty(resolved))
+            {
+                try
+                {
+                    NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                    for (int i = 0; i < nics.Length && string.IsNullOrEmpty(resolved); i++)
+                    {
+                        NetworkInterface nic = nics[i];
+                        if (nic == null || nic.OperationalStatus != OperationalStatus.Up) continue;
+                        if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                            nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        {
+                            continue;
+                        }
+
+                        IPInterfaceProperties props = nic.GetIPProperties();
+                        if (props == null) continue;
+
+                        bool hasIpv4Gateway = false;
+                        GatewayIPAddressInformationCollection gateways = props.GatewayAddresses;
+                        if (gateways != null)
+                        {
+                            for (int g = 0; g < gateways.Count; g++)
+                            {
+                                GatewayIPAddressInformation gw = gateways[g];
+                                if (gw != null && gw.Address != null &&
+                                    gw.Address.AddressFamily == AddressFamily.InterNetwork &&
+                                    !IPAddress.Any.Equals(gw.Address))
+                                {
+                                    hasIpv4Gateway = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasIpv4Gateway) continue;
+
+                        UnicastIPAddressInformationCollection unicasts = props.UnicastAddresses;
+                        if (unicasts != null)
+                        {
+                            for (int u = 0; u < unicasts.Count; u++)
+                            {
+                                UnicastIPAddressInformation ua = unicasts[u];
+                                if (ua != null && ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                                {
+                                    string ip = ua.Address.ToString();
+                                    if (IsUsableLanIPv4(ip))
+                                    {
+                                        resolved = ip;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            lock (LanIpCacheLock)
+            {
+                _cachedLanIp = resolved;
+                _cachedLanIpTick = now;
+            }
+            return resolved;
+        }
+
+        public static void EnsureWebDashboardRunningAsync(string repoRoot, int port)
+        {
+            if (string.IsNullOrEmpty(repoRoot))
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _bgWebLaunchInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (IsLocalPortOpen(port, 180))
+                    {
+                        return;
+                    }
+                    string webScript = Path.Combine(repoRoot, "scripts", "Start-WebDashboard.ps1");
+                    if (!File.Exists(webScript))
+                    {
+                        return;
+                    }
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = ResolvePwshExecutable();
+                    psi.Arguments = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -Port {1} -NoBrowser",
+                        webScript,
+                        port);
+                    psi.WorkingDirectory = repoRoot;
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    using (Process wp = Process.Start(psi))
+                    {
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _bgWebLaunchInFlight, 0);
                 }
             });
         }

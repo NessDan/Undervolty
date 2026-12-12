@@ -575,10 +575,20 @@ function Ensure-BackgroundWebDashboard {
                     }
                 }
                 if ($newestScriptUtc -gt [DateTime]::MinValue) {
+                    $needLanUpgrade = $false
+                    if (-not [string]::IsNullOrWhiteSpace((Get-LocalLanIPv4))) {
+                        try {
+                            $stResp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/status" -TimeoutSec 1 -ErrorAction SilentlyContinue
+                            if ($null -ne $stResp -and -not [bool](Get-Prop $stResp 'lanBound' $true)) {
+                                $needLanUpgrade = $true
+                            }
+                        } catch {}
+                    }
                     $staleWebProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
                         Where-Object {
                             $cmd = [string](Get-Prop $_ 'CommandLine' '')
                             if ($cmd -notlike '*Start-WebDashboard.ps1*') { return $false }
+                            if ($needLanUpgrade) { return $true }
                             $cd = Get-Prop $_ 'CreationDate' $null
                             if ($null -eq $cd) { return $false }
                             try { return (([DateTime]$cd).ToUniversalTime() -lt $newestScriptUtc) } catch { return $false }

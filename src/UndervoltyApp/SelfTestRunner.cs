@@ -458,6 +458,25 @@ namespace Undervolty.App
                     impDlg.CreateControl();
                     check(spDlg.Controls.Count >= 6 && impDlg.Controls.Count >= 4, "profile_dialogs_construct");
                 }
+
+                // 13. Tune & Deepen Phone Live Monitor LAN QR URL & Tab 1 Render
+                check(
+                    string.Equals(StateService.BuildLanDashboardUrl("192.168.1.66", 8484), "http://192.168.1.66:8484", StringComparison.Ordinal) &&
+                    string.Equals(StateService.BuildLanDashboardUrl("  ", 8484), string.Empty, StringComparison.Ordinal) &&
+                    string.Equals(StateService.BuildLanDashboardUrl(null, 8484), string.Empty, StringComparison.Ordinal),
+                    "lan_dashboard_url_builder");
+
+                bool[,] lanQrMod = QrMatrix.Encode("http://192.168.1.66:8484");
+                check(lanQrMod != null && lanQrMod.GetLength(0) == 25 && lanQrMod.GetLength(1) == 25, "lan_dashboard_qr_v2_matrix");
+
+                using (MainForm tab1Form = new MainForm(tempRoot, Path.Combine(tempRoot, "empty_tab1_state"), true, true))
+                {
+                    tab1Form.SelectTab(1);
+                    using (Bitmap tab1Bmp = tab1Form.RenderFullScreenshotBitmap())
+                    {
+                        check(tab1Form.HasLanQrMatrix && tab1Bmp != null && tab1Bmp.Width >= 1040 && tab1Bmp.Height >= 680, "tab1_phone_monitor_qr_renders");
+                    }
+                }
             }
             catch (Exception ex)
             {

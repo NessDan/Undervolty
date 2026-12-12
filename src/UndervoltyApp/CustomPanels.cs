@@ -608,6 +608,18 @@ namespace Undervolty.App
     {
         private bool[,] _matrix;
         private readonly Font _emptyFont;
+        private string _emptyText = "Complete a tune to generate\nPhone BIOS QR Code";
+
+        public string EmptyText
+        {
+            get { return _emptyText; }
+            set { _emptyText = value ?? string.Empty; Invalidate(); }
+        }
+
+        public bool HasMatrix
+        {
+            get { return _matrix != null; }
+        }
 
         public QrDisplayControl()
         {
@@ -649,7 +661,7 @@ namespace Undervolty.App
                     DarkTheme.FillRoundedRect(g, b, r, 8);
                     DarkTheme.DrawRoundedRect(g, p, r, 8);
                 }
-                TextRenderer.DrawText(g, "Complete a tune to generate\nPhone BIOS QR Code", _emptyFont, ClientRectangle, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, _emptyText, _emptyFont, ClientRectangle, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                 return;
             }
 

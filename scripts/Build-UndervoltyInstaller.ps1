@@ -20,7 +20,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.5.0',
+    [string]$Version = '2.5.1',
     [string]$OutputDir = '',
     [switch]$SelfContainedSmuCtl,
     [switch]$RequireMsi,
@@ -39,7 +39,7 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputDir)) {
 }
 
 $upgradeCodeGuid = '8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40'
-$msiVersion = if ($Version -match '^(\d+\.\d+\.\d+)\.(\d+)$') { $Version } elseif ($Version -match '^(\d+\.\d+\.\d+)$') { "$Version.0" } else { '2.5.0.0' }
+$msiVersion = if ($Version -match '^(\d+\.\d+\.\d+)\.(\d+)$') { $Version } elseif ($Version -match '^(\d+\.\d+\.\d+)$') { "$Version.0" } else { '2.5.1.0' }
 
 function New-DeterministicGuid {
     param([Parameter(Mandatory)][string]$Seed)
