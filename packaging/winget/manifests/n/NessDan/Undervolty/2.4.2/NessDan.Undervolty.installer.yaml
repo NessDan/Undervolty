@@ -1,8 +1,8 @@
-# Created for NessDan.Undervolty v2.4.1
+# Created for NessDan.Undervolty v2.4.2
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: NessDan.Undervolty
-PackageVersion: 2.4.1
+PackageVersion: 2.4.2
 Platform:
 - Windows.Desktop
 MinimumOSVersion: 10.0.17763.0
@@ -16,14 +16,14 @@ UpgradeBehavior: install
 AppsAndFeaturesEntries:
 - DisplayName: Undervolty
   Publisher: Daniel Kaspo
-  DisplayVersion: 2.4.1.0
-  ProductCode: '{224B8060-DED4-481A-93C5-0819733CAFBE}'
+  DisplayVersion: 2.4.2.0
+  ProductCode: '{B53E0224-02BA-4222-B7D9-D53D5BAEE9E3}'
   UpgradeCode: '{8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40}'
   InstallerType: wix
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/NessDan/Undervolty/releases/download/v2.4.1/Undervolty-Setup.msi
-  InstallerSha256: 719D2F85E3345076AB153E88F1EB96D8E8A29734CBC04E77B8EF656B7DEF5433
-  ProductCode: '{224B8060-DED4-481A-93C5-0819733CAFBE}'
+  InstallerUrl: https://github.com/NessDan/Undervolty/releases/download/v2.4.2/Undervolty-Setup.msi
+  InstallerSha256: 0B3A53C70C5759435A6783B5347F9F899F126590A89467D283BFB6C53241C2C4
+  ProductCode: '{B53E0224-02BA-4222-B7D9-D53D5BAEE9E3}'
 ManifestType: installer
 ManifestVersion: 1.28.0
