@@ -1,5 +1,5 @@
 # Created for NessDan.Undervolty v2.4.1
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: NessDan.Undervolty
 PackageVersion: 2.4.1
@@ -26,4 +26,4 @@ Installers:
   InstallerSha256: 719D2F85E3345076AB153E88F1EB96D8E8A29734CBC04E77B8EF656B7DEF5433
   ProductCode: '{224B8060-DED4-481A-93C5-0819733CAFBE}'
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0

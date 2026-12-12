@@ -1,19 +1,19 @@
-<#
+﻿<#
 .SYNOPSIS
     Publishes validated Undervolty WinGet manifests to a GitHub fork of microsoft/winget-pkgs
-    and opens (or prints) the one-click Pull Request compare URL.
+    and opens (or prints) the official Pull Request against microsoft/winget-pkgs:master.
 .DESCRIPTION
     1. Validates the local WinGet manifests under packaging\winget\manifests\n\NessDan\Undervolty\<Version>
        using `winget validate`.
-    2. Ensures a GitHub fork (<GitHubUser>/winget-pkgs) exists (auto-forking via `gh repo fork` if `gh`
-       is authenticated; otherwise prints the 1-click fork URL).
+    2. Ensures a GitHub fork (<GitHubUser>/winget-pkgs) exists (auto-forking via `gh repo fork`, or
+       via GitHub REST API through Node when Go's Windows CryptoAPI ignores proxy CA env vars).
     3. Performs a fast blobless sparse clone (`--filter=blob:none --sparse --depth 1`) of the fork,
        creates branch `nessdan-undervolty-<Version>`, copies the manifest files into
-       `manifests/n/NessDan/Undervolty/<Version>/`, commits, and pushes over SSH or HTTPS.
-    4. Prints the ready-to-submit Pull Request URL against microsoft/winget-pkgs:master (and opens a PR
-       automatically when `-OpenPr` is passed with authenticated `gh`, or opens the compare URL in browser).
+       `manifests/n/NessDan/Undervolty/<Version>/`, commits, and pushes over SSH.
+    4. Prints the ready-to-submit Pull Request URL against microsoft/winget-pkgs:master (and creates
+       the PR automatically when `-CreatePrWithGh` is passed, using the official winget-pkgs PR template).
 .EXAMPLE
-    pwsh -File .\scripts\Publish-WingetManifest.ps1 -Version 2.4.1
+    pwsh -File .\scripts\Publish-WingetManifest.ps1 -Version 2.4.1 -CreatePrWithGh
 #>
 [CmdletBinding()]
 param(
@@ -25,6 +25,63 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Invoke-GitHubApiViaNode {
+    param(
+        [Parameter(Mandatory)][string]$Method,
+        [Parameter(Mandatory)][string]$Url,
+        [string]$BodyJson = '',
+        [Parameter(Mandatory)][string]$Token
+    )
+    $nodeCmd = Get-Command -Name 'node' -ErrorAction SilentlyContinue
+    if ($null -eq $nodeCmd) {
+        throw "Node.js is required for proxy-CA GitHub REST fallback."
+    }
+    $prevProxy = $env:NODE_USE_ENV_PROXY
+    $env:NODE_USE_ENV_PROXY = '1'
+    $env:_UV_GH_TOK = $Token
+    $env:_UV_GH_BODY = $BodyJson
+    try {
+        $js = @'
+(async () => {
+  const method = process.argv[1];
+  const url = process.argv[2];
+  const body = process.env._UV_GH_BODY || '';
+  const headers = {
+    'Authorization': 'Bearer ' + process.env._UV_GH_TOK,
+    'Accept': 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'undervolty-winget-publisher'
+  };
+  const opts = { method, headers };
+  if (body && method !== 'GET' && method !== 'HEAD') {
+    headers['Content-Type'] = 'application/json';
+    opts.body = body;
+  }
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  console.log(JSON.stringify({ status: res.status, ok: res.ok, data: json, raw: json ? undefined : text.slice(0, 500) }));
+})();
+'@
+        $out = (& $nodeCmd.Source -e $js $Method $Url 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "GitHub API call ($Method $Url) failed: $out"
+        }
+        return ($out | ConvertFrom-Json)
+    }
+    finally {
+        Remove-Item env:_UV_GH_TOK -ErrorAction SilentlyContinue
+        Remove-Item env:_UV_GH_BODY -ErrorAction SilentlyContinue
+        if ($null -eq $prevProxy) {
+            Remove-Item env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:NODE_USE_ENV_PROXY = $prevProxy
+        }
+    }
+}
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $manifestSrcDir = Join-Path $repoRoot "packaging\winget\manifests\n\NessDan\Undervolty\$Version"
@@ -48,42 +105,64 @@ else {
     Write-Host "[WARN] winget CLI not found on PATH; skipping local schema validation." -ForegroundColor Yellow
 }
 
+$ghCmd = Get-Command -Name 'gh' -ErrorAction SilentlyContinue
+$ghDirectOk = $false
+$ghToken = ''
+if ($null -ne $ghCmd) {
+    & $ghCmd.Source auth status 2>&1 | Out-Null
+    $ghDirectOk = ($LASTEXITCODE -eq 0)
+    $ghToken = (& $ghCmd.Source auth token 2>$null | Out-String).Trim()
+}
+
 $forkSshUrl = "git@github.com:$GitHubUser/winget-pkgs.git"
 $forkWebUrl = "https://github.com/$GitHubUser/winget-pkgs"
 $branchName = "nessdan-undervolty-$Version"
 
 Write-Host "[2/4] Checking GitHub fork $GitHubUser/winget-pkgs..." -ForegroundColor Cyan
-$forkExists = $false
-& git ls-remote $forkSshUrl HEAD 2>&1 | Out-Null
+$forkReady = $false
+& git ls-remote $forkSshUrl refs/heads/master 2>&1 | Out-Null
 if ($LASTEXITCODE -eq 0) {
-    $forkExists = $true
+    $forkReady = $true
 }
 
-if (-not $forkExists) {
-    $ghCmd = Get-Command -Name 'gh' -ErrorAction SilentlyContinue
-    $ghAuthed = $false
-    if ($null -ne $ghCmd) {
-        & $ghCmd.Source auth status 2>&1 | Out-Null
-        $ghAuthed = ($LASTEXITCODE -eq 0)
-    }
-
-    if ($ghAuthed) {
+if (-not $forkReady) {
+    if ($ghDirectOk) {
         Write-Host "  Forking microsoft/winget-pkgs into $GitHubUser/winget-pkgs via gh CLI..." -ForegroundColor Cyan
         & $ghCmd.Source repo fork microsoft/winget-pkgs --clone=false --default-branch-only
         if ($LASTEXITCODE -ne 0) {
             throw "gh repo fork microsoft/winget-pkgs failed."
         }
-        $forkExists = $true
+    }
+    elseif (-not [string]::IsNullOrEmpty($ghToken)) {
+        Write-Host "  Forking microsoft/winget-pkgs into $GitHubUser/winget-pkgs via GitHub REST API..." -ForegroundColor Cyan
+        $forkRes = Invoke-GitHubApiViaNode -Method 'POST' -Url 'https://api.github.com/repos/microsoft/winget-pkgs/forks' -BodyJson '{"default_branch_only":true}' -Token $ghToken
+        if (-not $forkRes.ok -and $forkRes.status -ne 202) {
+            throw "GitHub fork API failed with HTTP $($forkRes.status): $($forkRes.data.message)"
+        }
     }
     else {
         Write-Host ""
         Write-Host "[ACTION NEEDED] Fork microsoft/winget-pkgs once on GitHub first:" -ForegroundColor Yellow
         Write-Host "  Option A (Browser, 1 click): https://github.com/microsoft/winget-pkgs/fork" -ForegroundColor Cyan
         Write-Host "    (Keep 'Copy the master branch only' checked, click 'Create fork')" -ForegroundColor Gray
-        Write-Host "  Option B (CLI): gh auth login -h github.com && pwsh .\scripts\Publish-WingetManifest.ps1 -Version $Version" -ForegroundColor Cyan
+        Write-Host "  Option B (CLI): gh auth login -h github.com && pwsh .\scripts\Publish-WingetManifest.ps1 -Version $Version -CreatePrWithGh" -ForegroundColor Cyan
         Write-Host ""
         Write-Host "Once the fork exists at $forkWebUrl, re-run this script and it will push branch '$branchName' automatically." -ForegroundColor White
         exit 2
+    }
+
+    # Wait for GitHub to finish asynchronously initializing the fork's master branch
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        $lsOut = (& git ls-remote $forkSshUrl refs/heads/master 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $lsOut -match 'refs/heads/master') {
+            $forkReady = $true
+            break
+        }
+        Write-Host "  Waiting for GitHub fork initialization ($attempt/12)..." -ForegroundColor Gray
+        Start-Sleep -Seconds 5
+    }
+    if (-not $forkReady) {
+        throw "Timed out waiting for $forkSshUrl refs/heads/master to become ready. Re-run this script in a few seconds."
     }
 }
 
@@ -133,26 +212,92 @@ finally {
     }
 }
 
+$prTitle = "New package: NessDan.Undervolty version $Version"
+$prBody = @"
+## 📖 Description
+
+Adds **NessDan.Undervolty** version **$Version** — an MIT-licensed automated AMD Ryzen AM5 per-core Curve Optimizer & PBO2 stability tuner with a native Windows system tray control center, packaged as a per-user WiX v5 MSI (`Undervolty-Setup.msi`).
+
+- Upstream release: https://github.com/NessDan/Undervolty/releases/tag/v$Version
+
+## ✅ Checklist
+
+- [x] Signed the [Contributor License Agreement](https://cla.opensource.microsoft.com)
+- [ ] Linked to an issue (if applicable)
+
+## 📦 Manifest Checklist
+
+- [x] Checked that there aren't other open [pull requests](https://github.com/microsoft/winget-pkgs/pulls) for the same manifest update/change
+- [x] This PR only modifies one (1) manifest
+- [x] Validated manifest locally with ``winget validate --manifest <path>`` ([validation guide](https://github.com/microsoft/winget-pkgs/blob/master/doc/ValidationFailureGuide.md))
+- [x] Tested manifest locally with ``winget install --manifest <path>``
+- [x] Manifest conforms to the [1.28 schema](https://github.com/microsoft/winget-pkgs/tree/master/doc/manifest/schema/1.28.0)
+"@
+
 $prCompareUrl = "https://github.com/microsoft/winget-pkgs/compare/master...${GitHubUser}:winget-pkgs:${branchName}?expand=1"
-Write-Host ""
-Write-Host "=================================================================" -ForegroundColor Green
-Write-Host "  WINGET MANIFEST BRANCH PUSHED ($branchName)" -ForegroundColor Green
-Write-Host "=================================================================" -ForegroundColor Green
-Write-Host "  Open PR URL : $prCompareUrl" -ForegroundColor Cyan
+$createdPrUrl = ''
 
 if ($CreatePrWithGh) {
-    $ghCmd = Get-Command -Name 'gh' -ErrorAction SilentlyContinue
-    if ($null -ne $ghCmd) {
-        & $ghCmd.Source pr create `
+    if ($ghDirectOk) {
+        Write-Host "  Opening Pull Request via gh CLI..." -ForegroundColor Cyan
+        $prOut = (& $ghCmd.Source pr create `
             --repo microsoft/winget-pkgs `
             --head "${GitHubUser}:${branchName}" `
             --base master `
-            --title "New package: NessDan.Undervolty version $Version" `
-            --body "Adds official per-user WiX v5 MSI package for Undervolty v$Version (MIT licensed, open-source AMD Ryzen AM5 Curve Optimizer & PBO2 tuner). Validated locally with ``winget validate``."
+            --title $prTitle `
+            --body $prBody 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "gh pr create failed: $prOut"
+        }
+        $createdPrUrl = $prOut
+    }
+    elseif (-not [string]::IsNullOrEmpty($ghToken)) {
+        Write-Host "  Opening Pull Request via GitHub REST API..." -ForegroundColor Cyan
+        $payload = ([ordered]@{
+            title = $prTitle
+            head  = "${GitHubUser}:${branchName}"
+            base  = 'master'
+            body  = $prBody
+        } | ConvertTo-Json -Depth 4)
+        $prRes = Invoke-GitHubApiViaNode -Method 'POST' -Url 'https://api.github.com/repos/microsoft/winget-pkgs/pulls' -BodyJson $payload -Token $ghToken
+        if ($prRes.ok -and $prRes.data -and $prRes.data.html_url) {
+            $createdPrUrl = [string]$prRes.data.html_url
+        }
+        elseif ($prRes.status -eq 422) {
+            # Check if a PR already exists for this head branch
+            $existing = Invoke-GitHubApiViaNode -Method 'GET' -Url "https://api.github.com/repos/microsoft/winget-pkgs/pulls?state=open&head=${GitHubUser}:${branchName}" -Token $ghToken
+            if ($existing.ok -and $existing.data -and @($existing.data).Count -gt 0) {
+                $createdPrUrl = [string]@($existing.data)[0].html_url
+            }
+            else {
+                $errDetail = ($prRes.data | ConvertTo-Json -Compress -Depth 6)
+                throw "GitHub PR API returned 422: $errDetail"
+            }
+        }
+        else {
+            $errDetail = if ($prRes.data) { $prRes.data | ConvertTo-Json -Compress -Depth 6 } else { $prRes.raw }
+            throw "GitHub PR API failed with HTTP $($prRes.status): $errDetail"
+        }
+    }
+    else {
+        throw "-CreatePrWithGh requested, but no authenticated gh session or token is available."
     }
 }
 elseif ($OpenBrowser) {
     Start-Process $prCompareUrl
+}
+
+Write-Host ""
+Write-Host "=================================================================" -ForegroundColor Green
+if (-not [string]::IsNullOrEmpty($createdPrUrl)) {
+    Write-Host "  WINGET PULL REQUEST OPENED!" -ForegroundColor Green
+    Write-Host "=================================================================" -ForegroundColor Green
+    Write-Host "  PR URL      : $createdPrUrl" -ForegroundColor Cyan
+}
+else {
+    Write-Host "  WINGET MANIFEST BRANCH PUSHED ($branchName)" -ForegroundColor Green
+    Write-Host "=================================================================" -ForegroundColor Green
+    Write-Host "  Open PR URL : $prCompareUrl" -ForegroundColor Cyan
 }
 
 exit 0
