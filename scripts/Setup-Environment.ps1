@@ -76,19 +76,25 @@ function Resolve-SevenZipExecutable {
         }
     }
 
-    # Auto-download standalone official 7zr.exe into vendor\7zip\7zr.exe (zero manual install required!)
+    # Auto-download standalone official 7zr.exe into vendor\7zip\7zr.exe (atomic .part download + size check)
     $localDir = Join-Path $VendorRoot '7zip'
     $localExe = Join-Path $localDir '7zr.exe'
+    $localPart = "$localExe.part"
     New-Item -ItemType Directory -Force -Path $localDir | Out-Null
     try {
         Write-Host "7-Zip not found — auto-downloading official standalone 7zr.exe..." -ForegroundColor Yellow
-        Invoke-WebRequest -Uri 'https://www.7-zip.org/a/7zr.exe' -OutFile $localExe -UseBasicParsing
-        if (Test-Path -Path $localExe) {
+        Remove-Item -Path $localPart -Force -ErrorAction SilentlyContinue
+        Invoke-WebRequest -Uri 'https://www.7-zip.org/a/7zr.exe' -OutFile $localPart -UseBasicParsing
+        if ((Test-Path -Path $localPart) -and (Get-Item -Path $localPart).Length -ge 50000) {
+            Move-Item -Path $localPart -Destination $localExe -Force
             Write-Host "[OK] Downloaded standalone 7zr.exe to $localExe" -ForegroundColor Green
             return $localExe
         }
+        Remove-Item -Path $localPart -Force -ErrorAction SilentlyContinue
+        Write-Warning "Downloaded 7zr.exe was smaller than expected (possible proxy/antivirus block); trying winget 7zip.7zip..."
     }
     catch {
+        Remove-Item -Path $localPart -Force -ErrorAction SilentlyContinue
         Write-Warning "Direct download of 7zr.exe failed ($($_.Exception.Message)); trying winget 7zip.7zip..."
     }
 
@@ -282,9 +288,18 @@ Write-Host "=== Undervolty AM5 Environment Setup (Profile: $Profile) ===" -Foreg
 
 # 1. Install PawnIO signed kernel driver
 if (-not $SkipPawnIO) {
-    $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue
+    $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($pawnSvc) {
-        Write-Host "[1/8] PawnIO driver already installed (State=$($pawnSvc.State))." -ForegroundColor Green
+        if ($pawnSvc.State -ne 'Running') {
+            Write-Host "[1/8] PawnIO driver is installed (State=$($pawnSvc.State)) — starting service..." -ForegroundColor Yellow
+            try { Start-Service -Name 'PawnIO' -ErrorAction Stop } catch { & sc.exe start PawnIO 2>&1 | Out-Null }
+            $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        if ($pawnSvc -and $pawnSvc.State -eq 'Running') {
+            Write-Host "[1/8] PawnIO driver installed and running (State=Running)." -ForegroundColor Green
+        } else {
+            Write-Warning "PawnIO driver is installed but State=$(if ($pawnSvc) { $pawnSvc.State } else { 'Unknown' }). A reboot may be required before SMU access succeeds."
+        }
     }
     else {
         Write-Host "[1/8] Installing PawnIO signed driver..." -ForegroundColor Yellow
@@ -298,11 +313,28 @@ if (-not $SkipPawnIO) {
             $tmpDir = Join-Path $vendorRoot 'PawnIO'
             New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
             $setupExe = Join-Path $tmpDir 'PawnIO_setup.exe'
+            $setupPart = "$setupExe.part"
             Write-Host "Downloading PawnIO_setup.exe from GitHub..." -ForegroundColor Yellow
-            Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $setupExe
-            Start-Process -FilePath $setupExe -ArgumentList '-install', '-silent' -Wait
+            Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
+            Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $setupPart -UseBasicParsing
+            if (-not (Test-Path -Path $setupPart) -or (Get-Item -Path $setupPart).Length -lt 50000) {
+                Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
+                throw "Downloaded PawnIO_setup.exe was incomplete or blocked by antivirus. Download PawnIO manually from https://github.com/namazso/PawnIO.Setup/releases and re-run setup."
+            }
+            Move-Item -Path $setupPart -Destination $setupExe -Force
+            $pawnProc = Start-Process -FilePath $setupExe -ArgumentList '-install', '-silent' -Wait -PassThru
+            if ($null -ne $pawnProc -and $pawnProc.ExitCode -ne 0) {
+                Write-Warning "PawnIO_setup.exe exited with code $($pawnProc.ExitCode)."
+            }
         }
-        Write-Host "[OK] PawnIO installation finished." -ForegroundColor Green
+        $pawnVerify = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $pawnVerify) {
+            throw "PawnIO driver was not registered after installation (antivirus or SmartScreen may have blocked PawnIO_setup.exe). Install PawnIO manually and re-run setup."
+        }
+        if ($pawnVerify.State -ne 'Running') {
+            try { Start-Service -Name 'PawnIO' -ErrorAction SilentlyContinue } catch {}
+        }
+        Write-Host "[OK] PawnIO driver verified (State=$($pawnVerify.State))." -ForegroundColor Green
     }
 }
 
@@ -338,8 +370,9 @@ if ($prebuiltSmuCtl -and (-not $ForceRebuild) -and ($prebuiltUpToDate -or [strin
     Write-Host "[2/8] Using existing SmuCtl.exe at $($cfg.Paths.SmuCtlExe) (up-to-date; pass -ForceRebuild to rebuild from source)." -ForegroundColor Green
 }
 else {
+    $smuCsproj = Join-Path $root 'src\SmuCtl\SmuCtl.csproj'
     $downloadedPrebuilt = $false
-    if ((-not $ForceRebuild) -and [string]::IsNullOrWhiteSpace($targetTfm)) {
+    if ((-not $ForceRebuild) -and ([string]::IsNullOrWhiteSpace($targetTfm) -or (-not (Test-Path -Path $smuCsproj)))) {
         $downloadedPrebuilt = Install-PrebuiltSmuCtlRelease -DestinationDir (Join-Path $root 'bin\SmuCtl')
         if ($downloadedPrebuilt) {
             Write-Host "[OK] Installed prebuilt SmuCtl.exe from GitHub Release (zero .NET SDK install required!)." -ForegroundColor Green
@@ -347,6 +380,9 @@ else {
     }
 
     if (-not $downloadedPrebuilt) {
+        if (-not (Test-Path -Path $smuCsproj)) {
+            throw "SmuCtl.exe is missing (Windows Defender or antivirus may have quarantined '$($cfg.Paths.SmuCtlExe)') and prebuilt release download failed. Add an exclusion for '$root' and reinstall Undervolty or restore SmuCtl.exe from quarantine."
+        }
         if ([string]::IsNullOrWhiteSpace($targetTfm)) {
             $winget = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
             if ($null -ne $winget) {
@@ -363,7 +399,8 @@ else {
         }
         Copy-Item (Join-Path $root 'src\SmuCtl\nuget.config') (Join-Path $zsSrcDir 'nuget.config') -Force
         Write-Host "[2/8] Building SmuCtl.exe ($targetTfm Release + native net8.0-windows ZenStates-Core)..." -ForegroundColor Yellow
-        & dotnet build (Join-Path $root 'src\SmuCtl\SmuCtl.csproj') -c Release "-p:SmuCtlTfm=$targetTfm" -o (Join-Path $root 'bin\SmuCtl') --nologo
+        $zsProjPath = Join-Path $zsSrcDir 'ZenStates-Core.csproj'
+        & dotnet build $smuCsproj -c Release "-p:SmuCtlTfm=$targetTfm" "-p:ZenStatesCoreProj=$zsProjPath" -o (Join-Path $root 'bin\SmuCtl') --nologo
         if ($LASTEXITCODE -ne 0) { throw "Failed to build SmuCtl.csproj" }
         Write-Host "[OK] Built $($cfg.Paths.SmuCtlExe)" -ForegroundColor Green
     }
@@ -432,25 +469,45 @@ if ($needYc -or $needP95) {
     $ccDir = Join-Path $vendorRoot 'CoreCycler'
     New-Item -ItemType Directory -Force -Path $ccDir | Out-Null
     $ccArchive = Join-Path $ccDir 'CoreCycler-v0.11.0.3.7z'
-    if (-not (Test-Path $ccArchive)) {
-        Invoke-WebRequest -Uri 'https://github.com/sp00n/CoreCycler/releases/download/v0.11.0.3/CoreCycler-v0.11.0.3.7z' -OutFile $ccArchive
+    $ccPart = "$ccArchive.part"
+    if (-not (Test-Path $ccArchive) -or (Get-Item -Path $ccArchive).Length -lt 1000000) {
+        Remove-Item -Path $ccArchive, $ccPart -Force -ErrorAction SilentlyContinue
+        Invoke-WebRequest -Uri 'https://github.com/sp00n/CoreCycler/releases/download/v0.11.0.3/CoreCycler-v0.11.0.3.7z' -OutFile $ccPart -UseBasicParsing
+        if (-not (Test-Path -Path $ccPart) -or (Get-Item -Path $ccPart).Length -lt 1000000) {
+            Remove-Item -Path $ccPart -Force -ErrorAction SilentlyContinue
+            throw "CoreCycler archive download was incomplete or blocked. Check your internet connection / Windows Defender exclusions for '$vendorRoot' and re-run setup."
+        }
+        Move-Item -Path $ccPart -Destination $ccArchive -Force
     }
     $sevenZ = Resolve-SevenZipExecutable -RepoRoot $root -VendorRoot $vendorRoot
     $extractRoot = Join-Path $ccDir 'extracted'
     Write-Host "Extracting CoreCycler archive with '$sevenZ'..." -ForegroundColor Yellow
     & $sevenZ x $ccArchive "-o$extractRoot" -y | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction of $ccArchive failed (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -Path $ccArchive -Force -ErrorAction SilentlyContinue
+        throw "7-Zip extraction of $ccArchive failed (exit $LASTEXITCODE); removed corrupt archive. Re-run setup or add a Windows Defender exclusion for '$vendorRoot'."
+    }
     if ($needYc) {
         $ycHit = Get-ChildItem -Path $extractRoot -Filter 'y-cruncher.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $ycHit) { throw "Could not locate y-cruncher.exe inside extracted archive '$extractRoot'." }
+        if ($null -eq $ycHit) {
+            throw "Could not locate y-cruncher.exe inside extracted archive '$extractRoot' (Windows Defender or antivirus may have quarantined it). Add a folder exclusion for '$vendorRoot' and re-run setup."
+        }
         New-Item -ItemType Directory -Force -Path $vendorYc | Out-Null
         Copy-Item -Path (Join-Path $ycHit.Directory.FullName '*') -Destination $vendorYc -Recurse -Force
+        if (-not (Test-Path -Path (Join-Path $vendorYc 'y-cruncher.exe'))) {
+            throw "y-cruncher.exe disappeared after staging into '$vendorYc' (likely quarantined by Windows Defender). Add an exclusion for '$vendorRoot' and re-run setup."
+        }
     }
     if ($needP95) {
         $p95Hit = Get-ChildItem -Path $extractRoot -Filter 'prime95.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $p95Hit) { throw "Could not locate prime95.exe inside extracted archive '$extractRoot'." }
+        if ($null -eq $p95Hit) {
+            throw "Could not locate prime95.exe inside extracted archive '$extractRoot' (Windows Defender or antivirus may have quarantined it). Add a folder exclusion for '$vendorRoot' and re-run setup."
+        }
         New-Item -ItemType Directory -Force -Path $vendorP95 | Out-Null
         Copy-Item -Path (Join-Path $p95Hit.Directory.FullName '*') -Destination $vendorP95 -Recurse -Force
+        if (-not (Test-Path -Path (Join-Path $vendorP95 'prime95.exe'))) {
+            throw "prime95.exe disappeared after staging into '$vendorP95' (likely quarantined by Windows Defender). Add an exclusion for '$vendorRoot' and re-run setup."
+        }
     }
 }
 Write-Host "[OK] Stress binaries staged under vendor\." -ForegroundColor Green
@@ -478,14 +535,14 @@ Write-Host "[5/8] Configuring unattended power, S3 sleep protection, BSOD auto-r
 $origPath = Join-Path $cfg.Paths.StateDir 'original_system_settings.json'
 $activeSchemeLine = (& powercfg /getactivescheme) | Out-String
 $activeGuid = if ($activeSchemeLine -match '([0-9a-fA-F\-]{36})') { $Matches[1] } else { '381b4222-f694-41f0-9685-ff5bb260df2e' }
-$osRec = Get-CimInstance -ClassName Win32_OSRecoveryConfiguration
+$osRec = Get-CimInstance -ClassName Win32_OSRecoveryConfiguration -ErrorAction SilentlyContinue | Select-Object -First 1
 
 if (-not (Test-Path $origPath)) {
     $origSettings = [ordered]@{
         savedUtc         = [DateTime]::UtcNow.ToString('O')
         powerSchemeGuid  = $activeGuid
-        autoReboot       = $osRec.AutoReboot
-        debugInfoType    = $osRec.DebugInfoType
+        autoReboot       = if ($null -ne $osRec) { [bool](Get-Prop $osRec 'AutoReboot' $true) } else { $true }
+        debugInfoType    = if ($null -ne $osRec) { [int](Get-Prop $osRec 'DebugInfoType' 3) } else { 3 }
     }
     Save-JsonAtomic -Path $origPath -Data $origSettings
 }
@@ -496,7 +553,9 @@ if (-not (Test-Path $origPath)) {
 & powercfg /change disk-timeout-ac 0
 
 # Ensure Windows automatically reboots on BSOD & writes small minidump for crash forensics
-Set-CimInstance -InputObject $osRec -Property @{ AutoReboot = $true; DebugInfoType = 3 } -ErrorAction SilentlyContinue
+if ($null -ne $osRec) {
+    Set-CimInstance -InputObject $osRec -Property @{ AutoReboot = $true; DebugInfoType = 3 } -ErrorAction SilentlyContinue
+}
 
 # Pause Windows Update automatic reboots for 8 days (cleanly reversible via Restore-SystemSettings.ps1)
 $uxKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'

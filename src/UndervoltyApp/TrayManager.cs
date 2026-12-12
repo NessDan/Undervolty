@@ -24,6 +24,7 @@ namespace Undervolty.App
         private ToolStripMenuItem _hdrCoItem;
         private ToolStripMenuItem _openItem;
         private ToolStripMenuItem _safetyMenu;
+        private ToolStripMenuItem _switchProfileMenu;
         private ToolStripMenuItem[] _marginItems;
         private ToolStripMenuItem _pauseStockItem;
         private ToolStripMenuItem _startupToggleItem;
@@ -151,6 +152,9 @@ namespace Undervolty.App
             _pauseStockItem.Click += delegate { PauseAtStockQuick(); };
             _safetyMenu.DropDownItems.Add(_pauseStockItem);
 
+            _switchProfileMenu = new ToolStripMenuItem("Switch Saved Profile");
+            _switchProfileMenu.ForeColor = DarkTheme.TextPrimary;
+
             _startupToggleItem = new ToolStripMenuItem("Startup Auto-Apply");
             _startupToggleItem.ForeColor = DarkTheme.TextPrimary;
             _startupToggleItem.Click += delegate { ToggleStartupQuick(); };
@@ -175,6 +179,7 @@ namespace Undervolty.App
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_openItem);
             _menu.Items.Add(_safetyMenu);
+            _menu.Items.Add(_switchProfileMenu);
             _menu.Items.Add(_startupToggleItem);
             _menu.Items.Add(_webItem);
             _menu.Items.Add(new ToolStripSeparator());
@@ -290,13 +295,154 @@ namespace Undervolty.App
 
         public void OpenMainWindow()
         {
+            OpenMainWindowToTab(-1);
+        }
+
+        public void OpenMainWindowToTab(int tabIndex)
+        {
             if (_uiMarshaler.IsDisposed) return;
             if (_uiMarshaler.InvokeRequired)
             {
-                _uiMarshaler.BeginInvoke((Action)OpenMainWindow);
+                _uiMarshaler.BeginInvoke((Action)delegate { OpenMainWindowToTab(tabIndex); });
                 return;
             }
-            EnsureMainForm().BringToFrontAndFocus();
+            MainForm form = EnsureMainForm();
+            if (tabIndex >= 0 && tabIndex <= 3)
+            {
+                form.SelectTab(tabIndex);
+            }
+            form.BringToFrontAndFocus();
+        }
+
+        private void SwitchSavedProfileQuick(string profileId, string profileName)
+        {
+            AppSnapshot snap = _latestSnapshot ?? StateService.LoadSnapshot(_repoRoot, _stateDirOverride, false);
+            string stateDir = snap.StateDir;
+            string profilesDir = snap.ProfilesDir;
+            CpuIdentity liveCpu = snap.LiveCpu;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool loaded = StateService.ActivateSavedProfile(_repoRoot, stateDir, profilesDir, profileId, 0, false, liveCpu, true, out err);
+                bool applied = false;
+                string uacErr = string.Empty;
+                if (loaded)
+                {
+                    UndervoltyState loadedSt = StateService.LoadStateFile(System.IO.Path.Combine(stateDir, "state.json"));
+                    int effectiveMargin = StateService.ClampSafetyMargin(loadedSt.UserSafetyAddCo);
+                    string bootArgs = string.Format(CultureInfo.InvariantCulture, "-SetSafetyMargin {0} -ReArmBoot", effectiveMargin);
+                    applied = StateService.LaunchElevatedBootOverclock(_repoRoot, bootArgs, true, out uacErr);
+                }
+
+                try
+                {
+                    if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)
+                    {
+                        _uiMarshaler.BeginInvoke((Action)delegate
+                        {
+                            if (_mainForm != null && !_mainForm.IsDisposed)
+                            {
+                                _mainForm.RefreshData(true);
+                                _latestSnapshot = _mainForm.CurrentSnapshot;
+                            }
+                            else
+                            {
+                                RefreshSnapshotLightweight();
+                            }
+                            SyncMenuFromSnapshot(_latestSnapshot);
+                            UpdateTrayIcon(_latestSnapshot);
+
+                            try
+                            {
+                                if (loaded && applied)
+                                {
+                                    _notifyIcon.ShowBalloonTip(
+                                        4500,
+                                        "Undervolty Profile Switched",
+                                        string.Format(CultureInfo.InvariantCulture, "Activated and applied '{0}' to Ryzen SMU & Startup Guard.", profileName),
+                                        ToolTipIcon.Info);
+                                }
+                                else if (loaded)
+                                {
+                                    _notifyIcon.ShowBalloonTip(
+                                        5000,
+                                        "Undervolty Profile Loaded",
+                                        string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' into state & reports (hardware apply skipped: {1}).", profileName, string.IsNullOrEmpty(uacErr) ? "cancelled" : uacErr),
+                                        ToolTipIcon.Info);
+                                }
+                                else
+                                {
+                                    _notifyIcon.ShowBalloonTip(
+                                        5500,
+                                        "Undervolty Profile Switch Blocked",
+                                        string.IsNullOrEmpty(err) ? "Could not activate profile." : err,
+                                        ToolTipIcon.Warning);
+                                }
+                            }
+                            catch
+                            {
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void RebuildSwitchProfileSubmenu(AppSnapshot snap)
+        {
+            if (_switchProfileMenu == null) return;
+            while (_switchProfileMenu.DropDownItems.Count > 0)
+            {
+                ToolStripItem old = _switchProfileMenu.DropDownItems[0];
+                _switchProfileMenu.DropDownItems.RemoveAt(0);
+                old.Dispose();
+            }
+
+            int added = 0;
+            if (snap != null && snap.SavedProfiles != null)
+            {
+                for (int i = 0; i < snap.SavedProfiles.Count && added < 15; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (!p.MatchesLiveCpu) continue;
+
+                    string displayName = p.Name ?? p.Id;
+                    if (displayName.Length > 32) displayName = displayName.Substring(0, 29) + "...";
+                    string label = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}  ({1:F1} CO, {2:F1} MHz)",
+                        displayName.Replace("&", "&&"),
+                        p.AvgCo,
+                        p.BclkMhz);
+
+                    string capturedId = p.Id;
+                    string capturedName = p.Name ?? p.Id;
+                    ToolStripMenuItem item = new ToolStripMenuItem(label);
+                    item.ForeColor = p.IsActiveMatch ? DarkTheme.AccentGreen : DarkTheme.TextPrimary;
+                    item.Checked = p.IsActiveMatch;
+                    item.Click += delegate { SwitchSavedProfileQuick(capturedId, capturedName); };
+                    _switchProfileMenu.DropDownItems.Add(item);
+                    added++;
+                }
+            }
+
+            if (added == 0)
+            {
+                ToolStripMenuItem emptyItem = new ToolStripMenuItem("No saved profiles for this CPU yet");
+                emptyItem.Enabled = false;
+                emptyItem.ForeColor = DarkTheme.TextMuted;
+                _switchProfileMenu.DropDownItems.Add(emptyItem);
+            }
+
+            _switchProfileMenu.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem manageItem = new ToolStripMenuItem("Manage Profiles && Cloud...");
+            manageItem.ForeColor = DarkTheme.AccentCyan;
+            manageItem.Click += delegate { OpenMainWindowToTab(2); };
+            _switchProfileMenu.DropDownItems.Add(manageItem);
         }
 
         private void OnSnapshotRefreshed(object sender, AppSnapshot snap)
@@ -339,6 +485,7 @@ namespace Undervolty.App
                 _marginItems[i].Enabled = snap.State.HasState;
             }
             _pauseStockItem.Enabled = snap.State.HasState;
+            RebuildSwitchProfileSubmenu(snap);
 
             _startupToggleItem.Checked = snap.StartupAutoApplyEffective;
             _startupToggleItem.Text = snap.StartupAutoApplyEffective

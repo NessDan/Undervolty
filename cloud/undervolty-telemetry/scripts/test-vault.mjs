@@ -1,0 +1,629 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+import worker from '../src/index.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+
+/**
+ * Lightweight Cloudflare D1 adapter backed by real in-memory SQLite (node:sqlite)
+ * so every SQL statement, constraint, index, and batch() call is exercised verbatim.
+ */
+function createMockD1({ withBatch = true } = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(schemaSql);
+
+  class PreparedStatement {
+    constructor(sql, params = []) {
+      this.sql = sql;
+      this.params = params;
+    }
+    bind(...params) {
+      return new PreparedStatement(this.sql, params);
+    }
+    async all() {
+      const stmt = sqlite.prepare(this.sql);
+      const rows = stmt.all(...this.params);
+      return { success: true, results: rows, meta: { changes: 0 } };
+    }
+    async run() {
+      const stmt = sqlite.prepare(this.sql);
+      const info = stmt.run(...this.params);
+      return {
+        success: true,
+        results: [],
+        meta: {
+          changes: Number(info.changes ?? 0),
+          last_row_id: Number(info.lastInsertRowid ?? 0),
+        },
+      };
+    }
+    async first(col) {
+      const { results } = await this.all();
+      if (!results.length) return null;
+      return col ? results[0][col] : results[0];
+    }
+  }
+
+  const db = {
+    _sqlite: sqlite,
+    prepare(sql) {
+      return new PreparedStatement(sql);
+    },
+  };
+
+  if (withBatch) {
+    db.batch = async (stmts) => {
+      sqlite.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) {
+          const trimmed = s.sql.trim().toUpperCase();
+          if (trimmed.startsWith('SELECT')) {
+            out.push(await s.all());
+          } else {
+            out.push(await s.run());
+          }
+        }
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    };
+  }
+
+  return db;
+}
+
+async function reqJson(env, method, route, bodyObj, extraHeaders = {}) {
+  const init = {
+    method,
+    headers: { 'Content-Type': 'application/json', ...extraHeaders },
+  };
+  if (bodyObj !== undefined) {
+    init.body = typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj);
+  }
+  const req = new Request(`https://undervolty-api.undervolty.workers.dev${route}`, init);
+  const res = await worker.fetch(req, env);
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, headers: res.headers, json, text };
+}
+
+const HASH_A = 'e19963d9c0087aa4fedbcd0519e06e37e13c52f92fd2d0349cdf707074231c4c';
+const HASH_B = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+function sampleSavePayload(overrides = {}) {
+  return {
+    vaultHash: HASH_A,
+    profileSlug: 'daily-bclk-100',
+    profileLabel: 'BCLK2 100.0 — Daily -36',
+    notes: 'PBO Motherboard, Scalar 1X, CO -36 all core',
+    bclkMhz: 100.0,
+    tuningProfile: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    cpuid: '00A70F52',
+    physicalCores: 6,
+    ccds: 1,
+    isX3d: false,
+    siliconVector: 'v1:6c:ccd1:00A70F52',
+    avgFinalCo: -36.0,
+    coSummary: '0:-36,1:-36,2:-36,3:-36,4:-36,5:-36',
+    pboMode: 'Motherboard',
+    pboPpt: 120,
+    pboTdc: 85,
+    pboEdc: 130,
+    pboFmaxMhz: 4750,
+    allCoreOpsPerSec: 4713.308,
+    peakTempC: 78.4,
+    lotteryTier: 'Diamond Silicon',
+    lotteryPercentile: 95,
+    mbVendor: 'ASUS',
+    mbName: 'ROG STRIX B650E-F GAMING WIFI',
+    effectiveMaxTempC: 89.0,
+    userSafetyAddCo: 0,
+    safetyBufferCo: 2,
+    cores: [
+      { logicalCore: 0, physicalSlot: 0, ccd: 0, cppcPerfRank: 196, discoveredFinalCo: -36, userAdjustCo: 0, finalRecommendedCo: -36 },
+      { logicalCore: 1, physicalSlot: 1, ccd: 0, cppcPerfRank: 191, discoveredFinalCo: -36, userAdjustCo: 0, finalRecommendedCo: -36 },
+    ],
+    ...overrides,
+  };
+}
+
+const tests = [];
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+test('GET /health returns version 2.5.0 with all 3 vault endpoints', async () => {
+  const env = { DB: createMockD1() };
+  const r = await reqJson(env, 'GET', '/health');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.version, '2.5.0');
+  assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
+  assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
+  assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
+});
+
+test('OPTIONS preflight and GET rejection on vault routes', async () => {
+  const env = { DB: createMockD1() };
+  const opt = await reqJson(env, 'OPTIONS', '/api/v1/vault/save');
+  assert.equal(opt.status, 204);
+  assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+
+  const getLookup = await reqJson(env, 'GET', '/api/v1/vault/lookup');
+  assert.equal(getLookup.status, 404);
+});
+
+test('Empty lookup returns count 0 and Cache-Control: no-store', async () => {
+  const env = { DB: createMockD1() };
+  const r = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(r.json, { ok: true, count: 0, profiles: [] });
+});
+
+test('Save + lookup roundtrip strips unallowlisted fields and preserves exact schema', async () => {
+  const env = { DB: createMockD1() };
+  const saveRes = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    evilBlob: 'SHOULD_NOT_STORE',
+    username: 'secret-user',
+    clientIp: '1.2.3.4',
+    cores: [
+      {
+        logicalCore: 0,
+        physicalSlot: 0,
+        ccd: 0,
+        cppcPerfRank: 196,
+        discoveredFinalCo: -36,
+        userAdjustCo: 2,
+        finalRecommendedCo: -34,
+        injectedKey: 'nope',
+      },
+    ],
+  }));
+  assert.equal(saveRes.status, 200);
+  assert.equal(saveRes.headers.get('cache-control'), 'no-store');
+  assert.equal(saveRes.json.ok, true);
+  assert.equal(saveRes.json.saved, true);
+  assert.equal(saveRes.json.profileSlug, 'daily-bclk-100');
+  assert.equal(saveRes.json.totalProfiles, 1);
+  assert.match(saveRes.json.updatedUtc, /^\d{4}-\d{2}-\d{2}T/);
+
+  const lookRes = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(lookRes.status, 200);
+  assert.equal(lookRes.headers.get('cache-control'), 'no-store');
+  assert.equal(lookRes.json.ok, true);
+  assert.equal(lookRes.json.count, 1);
+  const p = lookRes.json.profiles[0];
+  assert.equal(p.profileSlug, 'daily-bclk-100');
+  assert.equal(p.profileLabel, 'BCLK2 100.0 — Daily -36');
+  assert.equal(p.bclkMhz, 100);
+  assert.equal(p.tuningProfile, 'Overnight');
+  assert.equal(p.cpuName, 'AMD Ryzen 5 8400F 6-Core Processor');
+  assert.equal(p.cpuid, '00A70F52');
+  assert.equal(p.physicalCores, 6);
+  assert.equal(p.ccds, 1);
+  assert.equal(p.isX3d, false);
+  assert.equal(p.avgFinalCo, -36);
+  assert.equal(p.pboPpt, 120);
+  assert.equal(p.pboTdc, 85);
+  assert.equal(p.pboEdc, 130);
+  assert.equal(p.pboFmaxMhz, 4750);
+  assert.equal(p.allCoreOpsPerSec, 4713.308);
+  assert.equal(p.peakTempC, 78.4);
+  assert.equal(p.lotteryTier, 'Diamond Silicon');
+  assert.equal(p.lotteryPercentile, 95);
+  assert.equal(p.vaultHash, undefined);
+  assert.equal(p.evilBlob, undefined);
+
+  // Verify strict allowlist on stored payload JSON
+  const allowedPayloadKeys = [
+    'bclkMhz', 'cores', 'effectiveMaxTempC', 'mbName', 'mbVendor',
+    'pboEdc', 'pboFmaxMhz', 'pboMode', 'pboPpt', 'pboTdc', 'safetyBufferCo', 'userSafetyAddCo',
+  ];
+  assert.deepEqual(Object.keys(p.payload).sort(), allowedPayloadKeys);
+  assert.equal(p.payload.mbVendor, 'ASUS');
+  assert.equal(p.payload.mbName, 'ROG STRIX B650E-F GAMING WIFI');
+  assert.equal(p.payload.effectiveMaxTempC, 89);
+  assert.equal(p.payload.safetyBufferCo, 2);
+  assert.equal(p.payload.cores.length, 1);
+  assert.deepEqual(Object.keys(p.payload.cores[0]).sort(), [
+    'ccd', 'cppcPerfRank', 'discoveredFinalCo', 'finalRecommendedCo', 'logicalCore', 'physicalSlot', 'userAdjustCo',
+  ]);
+});
+
+test('Upsert updates existing (vault_hash, profile_slug) without duplicating', async () => {
+  const env = { DB: createMockD1() };
+  const first = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    profileLabel: 'Initial Label',
+    bclkMhz: 100.0,
+    avgFinalCo: -30,
+  }));
+  assert.equal(first.status, 200);
+  assert.equal(first.json.totalProfiles, 1);
+
+  const second = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    profileLabel: 'Updated BCLK 105.5',
+    bclkMhz: 105.5,
+    avgFinalCo: -34.5,
+    isX3d: true,
+  }));
+  assert.equal(second.status, 200);
+  assert.equal(second.json.totalProfiles, 1);
+
+  const look = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(look.json.count, 1);
+  assert.equal(look.json.profiles[0].profileLabel, 'Updated BCLK 105.5');
+  assert.equal(look.json.profiles[0].bclkMhz, 105.5);
+  assert.equal(look.json.profiles[0].avgFinalCo, -34.5);
+  assert.equal(look.json.profiles[0].isX3d, true);
+});
+
+test('Path redaction strips Windows, forward-slash, UNC, and Unix home paths without corrupting URLs', async () => {
+  const env = { DB: createMockD1() };
+  const r = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    profileLabel: 'Daily (C:\\Users\\Jürgen\\state.json)',
+    notes: 'From D:/Undervolty/run.json and \\\\NAS\\share\\file.json and /home/alice/cfg and /Users/bob/t and https://example.com/ok',
+    mbVendor: 'C:\\Users\\Evil\\Vendor',
+    mbName: '/Users/bob/Board',
+  }));
+  assert.equal(r.status, 200);
+
+  const look = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  const p = look.json.profiles[0];
+  assert.equal(p.profileLabel, 'Daily ([redacted])');
+  assert.ok(!p.notes.includes('Jürgen'));
+  assert.ok(!p.notes.includes('D:/Undervolty'));
+  assert.ok(!p.notes.includes('\\\\NAS'));
+  assert.ok(!p.notes.includes('/home/alice'));
+  assert.ok(!p.notes.includes('/Users/bob'));
+  assert.ok(p.notes.includes('https://example.com/ok'), `URL should survive intact, got: ${p.notes}`);
+  assert.equal(p.payload.mbVendor, '[redacted]');
+  assert.equal(p.payload.mbName, '[redacted]');
+});
+
+test('Numeric clamping and 64-core cap work across all numeric fields', async () => {
+  const env = { DB: createMockD1() };
+  const bigCores = Array.from({ length: 70 }, (_, i) => ({
+    logicalCore: i,
+    physicalSlot: i + 100,
+    ccd: 99,
+    cppcPerfRank: 5000,
+    discoveredFinalCo: -99,
+    userAdjustCo: 42,
+    finalRecommendedCo: -80,
+  }));
+  bigCores.push(null, 'bad-entry', [1, 2, 3]);
+
+  const r = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    physicalCores: 64,
+    ccds: 99,
+    bclkMhz: 150,
+    avgFinalCo: -99,
+    pboPpt: 9999,
+    pboTdc: -50,
+    pboEdc: 900,
+    pboFmaxMhz: 9999,
+    allCoreOpsPerSec: 9e11,
+    peakTempC: 250,
+    lotteryPercentile: 105,
+    userSafetyAddCo: 99,
+    safetyBufferCo: -5,
+    effectiveMaxTempC: 20,
+    cores: bigCores,
+  }));
+  assert.equal(r.status, 200);
+
+  const look = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  const p = look.json.profiles[0];
+  assert.equal(p.physicalCores, 64);
+  assert.equal(p.ccds, 8);
+  assert.equal(p.bclkMhz, 120);
+  assert.equal(p.avgFinalCo, -60);
+  assert.equal(p.pboPpt, 500);
+  assert.equal(p.pboTdc, 0);
+  assert.equal(p.pboEdc, 500);
+  assert.equal(p.pboFmaxMhz, 7500);
+  assert.equal(p.allCoreOpsPerSec, 1e8);
+  assert.equal(p.peakTempC, 130);
+  assert.equal(p.lotteryPercentile, 99);
+  assert.equal(p.payload.userSafetyAddCo, 15);
+  assert.equal(p.payload.safetyBufferCo, 0);
+  assert.equal(p.payload.effectiveMaxTempC, 50);
+  assert.equal(p.payload.cores.length, 64);
+  assert.equal(p.payload.cores[0].physicalSlot, 63);
+  assert.equal(p.payload.cores[0].ccd, 7);
+  assert.equal(p.payload.cores[0].cppcPerfRank, 1024);
+  assert.equal(p.payload.cores[0].discoveredFinalCo, -50);
+  assert.equal(p.payload.cores[0].userAdjustCo, 15);
+  assert.equal(p.payload.cores[0].finalRecommendedCo, -50);
+});
+
+test('Zero/non-positive optional fields become null (not clamped to min) and out-of-range physicalCores returns 400', async () => {
+  const env = { DB: createMockD1() };
+
+  // physicalCores outside 2..64 must return 400 in both vault/save and telemetry
+  for (const badCores of [0, 1, -4, 65, 128]) {
+    const rv = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ physicalCores: badCores }));
+    assert.equal(rv.status, 400, `vault/save expected 400 for physicalCores=${badCores}`);
+    const rt = await reqJson(env, 'POST', '/api/v1/telemetry', {
+      chipHash: 'abcdef0123456789abcdef0123456789',
+      profileName: 'Overnight',
+      cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+      physicalCores: badCores,
+      avgFinalCo: -30,
+      status: 'COMPLETED',
+    });
+    assert.equal(rt.status, 400, `telemetry expected 400 for physicalCores=${badCores}`);
+  }
+
+  // Vault: zero/negative bclkMhz, lotteryPercentile, effectiveMaxTempC -> null (NOT 95 / 1 / 50!)
+  // Also verify userAdjustCo = +14 is preserved intact (not clipped to +10)
+  const rVault = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    bclkMhz: 0,
+    lotteryPercentile: 0,
+    effectiveMaxTempC: 0,
+    cores: [
+      { logicalCore: 0, physicalSlot: 0, ccd: 0, cppcPerfRank: 196, discoveredFinalCo: -25, userAdjustCo: 14, finalRecommendedCo: -11 },
+    ],
+  }));
+  assert.equal(rVault.status, 200);
+  const look = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  const p = look.json.profiles[0];
+  assert.equal(p.bclkMhz, null);
+  assert.equal(p.lotteryPercentile, null);
+  assert.equal(p.payload.bclkMhz, null);
+  assert.equal(p.payload.effectiveMaxTempC, null);
+  assert.equal(p.payload.cores[0].userAdjustCo, 14);
+
+  // Telemetry: zero ramGb/ramDimms/ramMts/pboPpt/pboTdc/pboEdc/pboFmaxMhz -> null (does not pollute DDR5-2400 chart!)
+  const rTel = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: 'abcdef0123456789abcdef0123456789',
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    physicalCores: 6,
+    logicalThreads: 0,
+    avgFinalCo: -30,
+    ramGb: 0,
+    ramDimms: 0,
+    ramMts: 0,
+    pboPpt: 0,
+    pboTdc: 0,
+    pboEdc: 0,
+    pboFmaxMhz: 0,
+    status: 'COMPLETED',
+  });
+  assert.equal(rTel.status, 200);
+  const row = env.DB._sqlite.prepare('SELECT logical_threads, ram_gb, ram_dimms, ram_mts, pbo_ppt, pbo_tdc, pbo_edc, pbo_fmax_mhz FROM submissions LIMIT 1').get();
+  assert.equal(row.logical_threads, null);
+  assert.equal(row.ram_gb, null);
+  assert.equal(row.ram_dimms, null);
+  assert.equal(row.ram_mts, null);
+  assert.equal(row.pbo_ppt, null);
+  assert.equal(row.pbo_tdc, null);
+  assert.equal(row.pbo_edc, null);
+  assert.equal(row.pbo_fmax_mhz, null);
+
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.status, 200);
+  assert.deepEqual(stats.json.ramSpeedDistribution, []);
+});
+
+test('15-profile cap prunes oldest profiles per vault_hash and isolates other vaults', async () => {
+  const env = { DB: createMockD1() };
+
+  // Save 1 profile in vault B to verify complete isolation
+  const bSave = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    vaultHash: HASH_B,
+    profileSlug: 'other-rig',
+    profileLabel: 'Other Rig',
+  }));
+  assert.equal(bSave.status, 200);
+
+  // Save 18 distinct profiles into vault A with strictly ordered timestamps
+  for (let i = 1; i <= 18; i++) {
+    const slug = `profile-${String(i).padStart(2, '0')}`;
+    const res = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+      vaultHash: HASH_A,
+      profileSlug: slug,
+      profileLabel: `Profile ${i}`,
+    }));
+    assert.equal(res.status, 200);
+    assert.equal(res.json.totalProfiles, Math.min(i, 15));
+    // Stamp deterministic monotonically increasing updated_utc so oldest pruning is exact
+    env.DB._sqlite
+      .prepare('UPDATE profile_vault SET updated_utc = ?1 WHERE vault_hash = ?2 AND profile_slug = ?3')
+      .run(`2026-12-12T08:00:${String(i).padStart(2, '0')}.000Z`, HASH_A, slug);
+  }
+
+  const lookA = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(lookA.json.count, 15);
+  const slugs = lookA.json.profiles.map((p) => p.profileSlug);
+  assert.equal(slugs[0], 'profile-18');
+  assert.equal(slugs[14], 'profile-04');
+  assert.ok(!slugs.includes('profile-01'));
+  assert.ok(!slugs.includes('profile-02'));
+  assert.ok(!slugs.includes('profile-03'));
+
+  // Updating oldest surviving slug (profile-04) keeps it at the top and preserves 15 count
+  const updOldest = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({
+    vaultHash: HASH_A,
+    profileSlug: 'profile-04',
+    profileLabel: 'Profile 4 Refreshed',
+  }));
+  assert.equal(updOldest.status, 200);
+  assert.equal(updOldest.json.totalProfiles, 15);
+  const lookAfterUpd = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(lookAfterUpd.json.profiles[0].profileSlug, 'profile-04');
+
+  // Vault B untouched
+  const lookB = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_B });
+  assert.equal(lookB.json.count, 1);
+  assert.equal(lookB.json.profiles[0].profileSlug, 'other-rig');
+});
+
+test('Delete single profile and deleteAll work accurately without touching other vaults', async () => {
+  const env = { DB: createMockD1() };
+  await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ vaultHash: HASH_A, profileSlug: 'p1', profileLabel: 'P1' }));
+  await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ vaultHash: HASH_A, profileSlug: 'p2', profileLabel: 'P2' }));
+  await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ vaultHash: HASH_A, profileSlug: 'p3', profileLabel: 'P3' }));
+  await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ vaultHash: HASH_B, profileSlug: 'p1', profileLabel: 'B1' }));
+
+  // Single delete
+  const d1 = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: HASH_A, profileSlug: 'p2' });
+  assert.equal(d1.status, 200);
+  assert.equal(d1.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(d1.json, { ok: true, deleted: 1 });
+
+  // Deleting same slug again returns 0
+  const d1Again = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: HASH_A, profileSlug: 'p2' });
+  assert.equal(d1Again.status, 200);
+  assert.deepEqual(d1Again.json, { ok: true, deleted: 0 });
+
+  // String "true" for deleteAll without profileSlug must fail with 400 (never wipe!)
+  const badDelAll = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: HASH_A, deleteAll: 'true' });
+  assert.equal(badDelAll.status, 400);
+
+  // Real deleteAll: true deletes remaining 2 profiles for HASH_A
+  const dAll = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: HASH_A, deleteAll: true });
+  assert.equal(dAll.status, 200);
+  assert.deepEqual(dAll.json, { ok: true, deleted: 2 });
+
+  const lookA = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(lookA.json.count, 0);
+
+  // HASH_B must be 100% untouched
+  const lookB = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_B });
+  assert.equal(lookB.json.count, 1);
+  assert.equal(lookB.json.profiles[0].profileSlug, 'p1');
+});
+
+test('Malformed inputs, size limit (24576 B), bad slugs/hashes, and non-object JSON rejected cleanly', async () => {
+  const env = { DB: createMockD1() };
+
+  // Oversized by raw byte length (> 24576 bytes)
+  const bigNotes = 'a'.repeat(25000);
+  const tooBig = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ notes: bigNotes }));
+  assert.equal(tooBig.status, 413);
+
+  // Oversized by UTF-8 multibyte length even when string.length < 24576
+  const multibyteNotes = 'ü'.repeat(13000); // 13000 chars = 26000 UTF-8 bytes
+  const tooBigUtf8 = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ notes: multibyteNotes }));
+  assert.equal(tooBigUtf8.status, 413);
+
+  // Oversized Content-Length header
+  const bigHdr = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload(), { 'Content-Length': '24577' });
+  assert.equal(bigHdr.status, 413);
+
+  // Exact 24576-byte body boundary succeeds, 24577 fails
+  const baseJson = JSON.stringify(sampleSavePayload({ pad: '' }));
+  const padNeeded = 24576 - Buffer.byteLength(baseJson, 'utf8');
+  assert.ok(padNeeded > 0);
+  const exactOk = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ pad: 'x'.repeat(padNeeded) }));
+  assert.equal(exactOk.status, 200);
+  const oneOver = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ pad: 'x'.repeat(padNeeded + 1) }));
+  assert.equal(oneOver.status, 413);
+
+  // Invalid JSON & non-object JSON
+  for (const route of ['/api/v1/vault/save', '/api/v1/vault/lookup', '/api/v1/vault/delete', '/api/v1/telemetry']) {
+    for (const bad of ['', '{broken', 'null', '[]', '123', '"hi"']) {
+      const res = await reqJson(env, 'POST', route, bad);
+      assert.equal(res.status, 400, `Expected 400 for ${route} body=${bad}, got ${res.status}`);
+    }
+  }
+
+  // Bad vaultHash variants
+  for (const badHash of ['', 'abc', HASH_A.toUpperCase(), HASH_A.slice(0, 63), `${HASH_A}0`, `' OR 1=1 --`, `${HASH_A.slice(0, 63)}g`]) {
+    const r1 = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ vaultHash: badHash }));
+    assert.equal(r1.status, 400, `Expected 400 save for badHash=${badHash}`);
+    const r2 = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: badHash });
+    assert.equal(r2.status, 400, `Expected 400 lookup for badHash=${badHash}`);
+    const r3 = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: badHash, deleteAll: true });
+    assert.equal(r3.status, 400, `Expected 400 delete for badHash=${badHash}`);
+  }
+
+  // Bad profileSlug variants
+  for (const badSlug of ['', '-leading', 'UpperCase', '../etc/passwd', 'has space', 'a'.repeat(64), 'bad_underscore']) {
+    const r1 = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ profileSlug: badSlug }));
+    assert.equal(r1.status, 400, `Expected 400 save for badSlug=${badSlug}`);
+    const r2 = await reqJson(env, 'POST', '/api/v1/vault/delete', { vaultHash: HASH_A, profileSlug: badSlug });
+    assert.equal(r2.status, 400, `Expected 400 delete for badSlug=${badSlug}`);
+  }
+
+  // Missing required fields or non-numeric types
+  assert.equal((await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ profileLabel: '   ' }))).status, 400);
+  assert.equal((await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ cpuName: '' }))).status, 400);
+  assert.equal((await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ physicalCores: true }))).status, 400);
+  assert.equal((await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ avgFinalCo: null }))).status, 400);
+  assert.equal((await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload({ coSummary: '', cores: [] }))).status, 400);
+});
+
+test('Derives coSummary from cores and defaults tuningProfile to Custom when omitted', async () => {
+  const env = { DB: createMockD1() };
+  const payload = sampleSavePayload();
+  delete payload.coSummary;
+  delete payload.tuningProfile;
+  const r = await reqJson(env, 'POST', '/api/v1/vault/save', payload);
+  assert.equal(r.status, 200);
+  const look = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(look.json.profiles[0].coSummary, '0:-36,1:-36');
+  assert.equal(look.json.profiles[0].tuningProfile, 'Custom');
+});
+
+test('Sequential D1 fallback (without batch()) works identically and existing telemetry stays untouched', async () => {
+  const env = { DB: createMockD1({ withBatch: false }) };
+  const r = await reqJson(env, 'POST', '/api/v1/vault/save', sampleSavePayload());
+  assert.equal(r.status, 200);
+  assert.equal(r.json.totalProfiles, 1);
+
+  // Verify existing telemetry stats endpoint does not mix profile_vault rows
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.status, 200);
+  assert.equal(stats.json.totals.totalRuns, 0);
+
+  // Submit a telemetry row and ensure submissions table still works identically
+  const tel = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: 'abcdef0123456789abcdef0123456789',
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    physicalCores: 6,
+    avgFinalCo: -36,
+    status: 'COMPLETED',
+  });
+  assert.equal(tel.status, 200);
+  assert.equal(tel.json.ok, true);
+  assert.equal(tel.json.recorded, true);
+  assert.ok(tel.json.siliconLottery.percentile >= 1);
+});
+
+let passed = 0;
+let failed = 0;
+for (const t of tests) {
+  try {
+    await t.fn();
+    console.log(`PASS  ${t.name}`);
+    passed++;
+  } catch (err) {
+    console.error(`FAIL  ${t.name}`);
+    console.error(err);
+    failed++;
+  }
+}
+
+console.log(`\nCloud Profile Vault offline tests: ${passed} passed, ${failed} failed.`);
+if (failed > 0) process.exit(1);

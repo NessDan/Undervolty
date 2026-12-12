@@ -5,9 +5,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -23,9 +25,14 @@ namespace Undervolty.App
         private const string StartupApprovedRegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
         private const string AppLocatorRegKeyPath = @"Software\Undervolty";
         private const string RunValueName = "Undervolty";
+        private const string CloudVaultBaseUrl = "https://undervolty-api.undervolty.workers.dev/api/v1/vault/";
+        private const int MaxCloudSaveBytes = 24576;
 
+        private static readonly Regex ProfileSlugRegex = new Regex("^[a-z0-9][a-z0-9\\-]{0,62}$", RegexOptions.Compiled);
         private static readonly object CpuCacheLock = new object();
+        private static readonly object BoardIdCacheLock = new object();
         private static CpuIdentity _cachedLiveCpu;
+        private static string _cachedBoardId;
 
         public static JavaScriptSerializer CreateSerializer()
         {
@@ -626,7 +633,12 @@ namespace Undervolty.App
             {
                 Directory.CreateDirectory(dir);
             }
-            string tmp = string.Format("{0}.tmp.{1}", path, Process.GetCurrentProcess().Id);
+            string tmp = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}.tmp.{1}.{2}",
+                path,
+                Process.GetCurrentProcess().Id,
+                Guid.NewGuid().ToString("N").Substring(0, 8));
             byte[] bytes = new UTF8Encoding(false).GetBytes(content ?? string.Empty);
 
             using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -714,6 +726,7 @@ namespace Undervolty.App
             snap.StateDir = string.IsNullOrEmpty(stateDirOverride)
                 ? Path.Combine(snap.DataRoot, "state")
                 : stateDirOverride;
+            snap.ProfilesDir = ResolveProfilesDir(snap.DataRoot, stateDirOverride);
             snap.LogsDir = Path.Combine(snap.DataRoot, "logs");
             snap.ReportsDir = Path.Combine(snap.DataRoot, "reports");
             string logsDir = snap.LogsDir;
@@ -721,6 +734,11 @@ namespace Undervolty.App
 
             snap.LiveCpu = GetLiveCpuIdentity();
             snap.HasApplyScript = File.Exists(Path.Combine(reportsDir, "Apply-FinalOverclock.ps1"));
+            snap.TelemetryConsent = LoadTelemetryConsent(snap.StateDir);
+            string liveVaultHash = ComputeCloudVaultHash();
+            snap.CloudVaultHashPrefix = (!string.IsNullOrEmpty(liveVaultHash) && liveVaultHash.Length >= 8)
+                ? liveVaultHash.Substring(0, 8)
+                : string.Empty;
 
             bool runReg;
             bool approved;
@@ -735,6 +753,7 @@ namespace Undervolty.App
             snap.BootGuard = LoadBootGuard(Path.Combine(snap.StateDir, "boot_apply_guard.json"));
             snap.RunHistory = LoadRunHistory(Path.Combine(snap.StateDir, "run_history.json"));
             snap.RecentEvents = LoadRecentEvents(Path.Combine(logsDir, "events.jsonl"), 40);
+            snap.SavedProfiles = LoadSavedProfiles(snap.ProfilesDir, snap.LiveCpu);
 
             // Detect active run via cross-elevation active_run.json heartbeat
             DetectActiveRun(snap);
@@ -747,6 +766,7 @@ namespace Undervolty.App
             {
                 snap.CpuMatch = CompareCpuIdentity(snap.State.Hardware, snap.LiveCpu);
                 snap.BiosGuide = ResolveVendorBiosGuide(snap.State.Hardware.MbVendor, snap.State.Hardware.MbName);
+                MarkActiveSavedProfile(snap);
             }
             else
             {
@@ -779,7 +799,7 @@ namespace Undervolty.App
                 DateTime hbDt;
                 if (!string.IsNullOrEmpty(hbUpd) && TryParseUtcTimestamp(hbUpd, out hbDt))
                 {
-                    DateTime approxBoot = DateTime.UtcNow.AddMilliseconds(-(Environment.TickCount & Int32.MaxValue));
+                    DateTime approxBoot = DateTime.UtcNow.AddMilliseconds(-(double)NativeMethods.GetTickCount64());
                     if (hbDt < approxBoot.AddSeconds(-5))
                     {
                         staleFromPrevBoot = true;
@@ -977,6 +997,8 @@ namespace Undervolty.App
             st.AbortReason = GetString(root, "abortReason", string.Empty);
             st.SafetyBufferCo = GetInt(root, "safetyBufferCo", 2);
             st.UserSafetyAddCo = ClampSafetyMargin(GetInt(root, "userSafetyAddCo", 0));
+            st.ActiveProfileId = GetString(root, "activeProfileId", string.Empty);
+            st.ActiveProfileName = GetString(root, "activeProfileName", string.Empty);
 
             IDictionary<string, object> hw = GetDict(root, "hardware");
             if (hw != null)
@@ -1025,6 +1047,27 @@ namespace Undervolty.App
                 st.SiliconLottery.Tier = GetString(sl, "tier", string.Empty);
                 st.SiliconLottery.TopPercent = GetNullableDouble(sl, "topPercent");
                 st.SiliconLottery.Percentile = GetNullableDouble(sl, "percentile");
+            }
+
+            IDictionary<string, object> fb = GetDict(root, "finalBench");
+            if (fb != null)
+            {
+                IDictionary<string, object> acb = GetDict(fb, "allCoreBench");
+                if (acb != null)
+                {
+                    double? ops = GetNullableDouble(acb, "totalScoreOpsPerSec");
+                    if (ops.HasValue && ops.Value > 0.0) st.AllCoreOpsPerSec = ops.Value;
+                    double? acTemp = GetNullableDouble(acb, "peakTempC");
+                    if (acTemp.HasValue && acTemp.Value > 0.0) st.PeakTempC = acTemp.Value;
+                }
+                IDictionary<string, object> ycm = GetDict(fb, "ycruncherMulti");
+                if (ycm != null)
+                {
+                    double? sec = GetNullableDouble(ycm, "computeTimeSec");
+                    if (sec.HasValue && sec.Value > 0.0) st.YcMultiSec = sec.Value;
+                    double? ycTemp = GetNullableDouble(ycm, "peakTempC");
+                    if (ycTemp.HasValue && ycTemp.Value > 0.0) st.PeakTempC = ycTemp.Value;
+                }
             }
 
             IDictionary<string, object> prog = GetDict(root, "progress");
@@ -1137,6 +1180,9 @@ namespace Undervolty.App
                     }
                     st.Cores.Add(cr);
                 }
+
+                st.CoSummary = BuildCoSummaryFromCores(st.Cores);
+                st.SiliconVector = BuildSiliconVectorFromCores(st.Cores);
             }
 
             return st;
@@ -1413,6 +1459,11 @@ namespace Undervolty.App
                 errorMsg = "Start-OverclockFinder.ps1 was not found in scripts\\.";
                 return false;
             }
+            if (GetProfileRank(profileName) <= 0)
+            {
+                errorMsg = "Invalid tuning profile name.";
+                return false;
+            }
 
             StringBuilder args = new StringBuilder();
             args.AppendFormat("-NoProfile -ExecutionPolicy Bypass -NoExit -File \"{0}\" -Profile {1} -SkipBootGrace", scriptPath, profileName);
@@ -1438,7 +1489,9 @@ namespace Undervolty.App
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
                 psi.WindowStyle = ProcessWindowStyle.Normal;
-                Process.Start(psi);
+                using (Process p = Process.Start(psi))
+                {
+                }
                 return true;
             }
             catch (System.ComponentModel.Win32Exception wex)
@@ -1475,7 +1528,9 @@ namespace Undervolty.App
                             psi.WorkingDirectory = repoRoot;
                             psi.UseShellExecute = false;
                             psi.CreateNoWindow = true;
-                            Process.Start(psi);
+                            using (Process wp = Process.Start(psi))
+                            {
+                            }
 
                             for (int i = 0; i < 12; i++)
                             {
@@ -1499,7 +1554,9 @@ namespace Undervolty.App
                         ProcessStartInfo openPsi = new ProcessStartInfo();
                         openPsi.FileName = target;
                         openPsi.UseShellExecute = true;
-                        Process.Start(openPsi);
+                        using (Process op = Process.Start(openPsi))
+                        {
+                        }
                     }
                 }
                 catch
@@ -1593,20 +1650,1892 @@ namespace Undervolty.App
             return string.Format(CultureInfo.InvariantCulture, "~{0}h {1}m", hrs, rem);
         }
 
+        public static string ResolveProfilesDir(string dataRoot, string stateDirOverride)
+        {
+            if (!string.IsNullOrEmpty(stateDirOverride))
+            {
+                string trimmed = stateDirOverride.TrimEnd('\\', '/');
+                string leaf = Path.GetFileName(trimmed);
+                if (string.Equals(leaf, "state", StringComparison.OrdinalIgnoreCase))
+                {
+                    string parent = Path.GetDirectoryName(trimmed);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        return Path.Combine(parent, "profiles");
+                    }
+                }
+                return Path.Combine(trimmed, "profiles");
+            }
+            string root = string.IsNullOrEmpty(dataRoot) ? Environment.CurrentDirectory : dataRoot;
+            return Path.Combine(root.TrimEnd('\\', '/'), "profiles");
+        }
+
+        public static bool IsValidProfileSlug(string slug)
+        {
+            if (string.IsNullOrEmpty(slug)) return false;
+            return ProfileSlugRegex.IsMatch(slug);
+        }
+
+        public static string SanitizeProfileSlug(string input)
+        {
+            string raw = (input ?? string.Empty).Trim().ToLowerInvariant();
+            StringBuilder sb = new StringBuilder();
+            bool prevDash = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+                {
+                    sb.Append(ch);
+                    prevDash = false;
+                }
+                else
+                {
+                    if (sb.Length > 0 && !prevDash)
+                    {
+                        sb.Append('-');
+                        prevDash = true;
+                    }
+                }
+            }
+            string slug = sb.ToString().Trim('-');
+            if (slug.Length > 63)
+            {
+                slug = slug.Substring(0, 63).TrimEnd('-');
+            }
+            if (string.IsNullOrEmpty(slug) || !IsValidProfileSlug(slug))
+            {
+                slug = "profile-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            }
+            return slug;
+        }
+
+        private static string ResolveSafeProfilePath(string profilesDir, string profileId)
+        {
+            if (string.IsNullOrEmpty(profilesDir) || !IsValidProfileSlug(profileId))
+            {
+                return null;
+            }
+            try
+            {
+                string baseDir = Path.GetFullPath(profilesDir).TrimEnd('\\', '/');
+                string candidate = Path.GetFullPath(Path.Combine(baseDir, profileId + ".json"));
+                string prefix = baseDir + Path.DirectorySeparatorChar;
+                if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                return candidate;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string BuildCoSummaryFromCores(List<CoreRecord> cores)
+        {
+            if (cores == null || cores.Count == 0) return string.Empty;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < cores.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", cores[i].LogicalCore, cores[i].FinalRecommendedCo);
+            }
+            return sb.ToString();
+        }
+
+        public static string BuildSiliconVectorFromCores(List<CoreRecord> cores)
+        {
+            if (cores == null || cores.Count == 0) return string.Empty;
+            bool hasCppc = false;
+            for (int i = 0; i < cores.Count; i++)
+            {
+                if (cores[i].CppcPerfRank > 0)
+                {
+                    hasCppc = true;
+                    break;
+                }
+            }
+            if (!hasCppc) return string.Empty;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < cores.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}:{2}", cores[i].Ccd, cores[i].PhysicalSlot, cores[i].CppcPerfRank);
+            }
+            return sb.ToString();
+        }
+
+        public static bool IsInvalidBoardId(string candidate)
+        {
+            if (string.IsNullOrEmpty(candidate)) return true;
+            string u = candidate.Trim().ToUpperInvariant();
+            if (u.Length == 0) return true;
+            if (u == "00000000-0000-0000-0000-000000000000") return true;
+            if (u == "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF") return true;
+            if (u == "03000200-0400-0500-0006-000700080009") return true;
+            if (u.IndexOf("DEFAULT", StringComparison.Ordinal) >= 0) return true;
+            if (u.IndexOf("TO BE FILLED", StringComparison.Ordinal) >= 0) return true;
+            if (u.IndexOf("NONE", StringComparison.Ordinal) >= 0) return true;
+            if (u.IndexOf("NOT SPECIFIED", StringComparison.Ordinal) >= 0) return true;
+            return false;
+        }
+
+        public static string GetLiveBoardId()
+        {
+            lock (BoardIdCacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedBoardId))
+                {
+                    return _cachedBoardId;
+                }
+
+                string resolved = string.Empty;
+                try
+                {
+                    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT UUID FROM Win32_ComputerSystemProduct"))
+                    using (ManagementObjectCollection results = searcher.Get())
+                    {
+                        foreach (ManagementBaseObject mo in results)
+                        {
+                            using (mo)
+                            {
+                                object uuidObj = mo["UUID"];
+                                string uuid = uuidObj != null ? uuidObj.ToString().Trim().ToUpperInvariant() : string.Empty;
+                                if (!IsInvalidBoardId(uuid))
+                                {
+                                    resolved = uuid;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                if (string.IsNullOrEmpty(resolved))
+                {
+                    try
+                    {
+                        using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Manufacturer, Product, SerialNumber FROM Win32_BaseBoard"))
+                        using (ManagementObjectCollection results = searcher.Get())
+                        {
+                            foreach (ManagementBaseObject mo in results)
+                            {
+                                using (mo)
+                                {
+                                    string mfg = mo["Manufacturer"] != null ? mo["Manufacturer"].ToString().Trim().ToUpperInvariant() : string.Empty;
+                                    string prod = mo["Product"] != null ? mo["Product"].ToString().Trim().ToUpperInvariant() : string.Empty;
+                                    string ser = mo["SerialNumber"] != null ? mo["SerialNumber"].ToString().Trim().ToUpperInvariant() : string.Empty;
+                                    if (!string.IsNullOrEmpty(mfg) || !string.IsNullOrEmpty(prod) || !string.IsNullOrEmpty(ser))
+                                    {
+                                        resolved = "BB:" + mfg + ":" + prod + ":" + ser;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (string.IsNullOrEmpty(resolved))
+                {
+                    try
+                    {
+                        using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                        using (RegistryKey key = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography", false))
+                        {
+                            if (key != null)
+                            {
+                                string mg = key.GetValue("MachineGuid") as string;
+                                if (!string.IsNullOrEmpty(mg))
+                                {
+                                    resolved = "MG:" + mg.Trim().ToUpperInvariant();
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (string.IsNullOrEmpty(resolved))
+                {
+                    resolved = "MG:AM5-LOCAL-FALLBACK";
+                }
+
+                _cachedBoardId = resolved;
+                return resolved;
+            }
+        }
+
+        public static string NormalizeCpuid8(string cpuid)
+        {
+            string cleaned = NormalizeHexId(cpuid);
+            if (cleaned.Length > 8)
+            {
+                cleaned = cleaned.Substring(cleaned.Length - 8);
+            }
+            return cleaned;
+        }
+
+        public static string ComputeCloudVaultHash()
+        {
+            CpuIdentity live = GetLiveCpuIdentity();
+            return ComputeCloudVaultHash(GetLiveBoardId(), live.Cpuid, live.CpuName);
+        }
+
+        public static string ComputeCloudVaultHash(string boardId, string cpuid, string cpuName)
+        {
+            string boardNorm = (boardId ?? string.Empty).Trim().ToUpperInvariant();
+            string cpuid8 = NormalizeCpuid8(cpuid);
+            string cpuNorm = NormalizeWhitespace(cpuName).ToUpperInvariant();
+            string material = "Undervolty-CloudVault-v1|" + boardNorm + "|" + cpuid8 + "|" + cpuNorm;
+
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(material);
+                byte[] digest = sha.ComputeHash(bytes);
+                StringBuilder sb = new StringBuilder(64);
+                for (int i = 0; i < digest.Length; i++)
+                {
+                    sb.Append(digest[i].ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return sb.ToString();
+            }
+        }
+
+        public static TelemetryConsentInfo LoadTelemetryConsent(string stateDir)
+        {
+            TelemetryConsentInfo info = new TelemetryConsentInfo();
+            if (string.IsNullOrEmpty(stateDir)) return info;
+            string path = Path.Combine(stateDir, "telemetry_consent.json");
+            IDictionary<string, object> d = ParseJsonObject(ReadTextShared(path));
+            if (d == null) return info;
+
+            info.HasDecision = true;
+            info.OptedIn = GetBool(d, "optedIn", false);
+            info.DecidedUtc = GetString(d, "decidedUtc", string.Empty);
+            info.Source = GetString(d, "source", string.Empty);
+            return info;
+        }
+
+        public static TelemetryConsentInfo SaveTelemetryConsent(string stateDir, bool optedIn, string source)
+        {
+            TelemetryConsentInfo info = new TelemetryConsentInfo();
+            info.HasDecision = true;
+            info.OptedIn = optedIn;
+            info.DecidedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            info.Source = string.IsNullOrEmpty(source) ? "TrayApp" : source;
+
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                Dictionary<string, object> data = new Dictionary<string, object>();
+                data["optedIn"] = info.OptedIn;
+                data["decidedUtc"] = info.DecidedUtc;
+                data["source"] = info.Source;
+                string json = CreateSerializer().Serialize(data);
+                WriteTextAtomic(Path.Combine(stateDir, "telemetry_consent.json"), json);
+            }
+            return info;
+        }
+
+        public static List<SavedProfileEntry> LoadSavedProfiles(string profilesDir, CpuIdentity liveCpu)
+        {
+            List<SavedProfileEntry> list = new List<SavedProfileEntry>();
+            if (string.IsNullOrEmpty(profilesDir) || !Directory.Exists(profilesDir))
+            {
+                return list;
+            }
+
+            try
+            {
+                string[] files = Directory.GetFiles(profilesDir, "*.json", SearchOption.TopDirectoryOnly);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string file = files[i];
+                    string fname = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(fname) || fname.IndexOf(".tmp.", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        continue;
+                    }
+                    IDictionary<string, object> d = ParseJsonObject(ReadTextShared(file));
+                    if (d == null) continue;
+
+                    SavedProfileEntry entry = ParseSavedProfileDict(d, file, liveCpu);
+                    if (entry != null)
+                    {
+                        list.Add(entry);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            list.Sort(delegate(SavedProfileEntry a, SavedProfileEntry b)
+            {
+                DateTime ta;
+                DateTime tb;
+                bool ha = TryParseUtcTimestamp(a.SavedUtc, out ta);
+                bool hb = TryParseUtcTimestamp(b.SavedUtc, out tb);
+                if (ha && hb)
+                {
+                    int cmp = tb.CompareTo(ta);
+                    if (cmp != 0) return cmp;
+                }
+                else if (hb) return 1;
+                else if (ha) return -1;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+
+            return list;
+        }
+
+        private static SavedProfileEntry ParseSavedProfileDict(IDictionary<string, object> d, string filePath, CpuIdentity liveCpu)
+        {
+            if (d == null) return null;
+            IDictionary<string, object> rawState = GetDict(d, "state");
+            string id = GetString(d, "id", string.Empty);
+            if (string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(filePath))
+            {
+                id = SanitizeProfileSlug(Path.GetFileNameWithoutExtension(filePath));
+            }
+            if (!IsValidProfileSlug(id))
+            {
+                id = SanitizeProfileSlug(id);
+            }
+
+            SavedProfileEntry p = new SavedProfileEntry();
+            p.SchemaVersion = GetInt(d, "schemaVersion", 1);
+            p.Id = id;
+            p.Name = GetString(d, "name", id);
+            p.Notes = GetString(d, "notes", string.Empty);
+            double bclk = GetDouble(d, "bclkMhz", 100.0);
+            p.BclkMhz = (bclk >= 95.0 && bclk <= 120.0) ? Math.Round(bclk, 2) : 100.0;
+            p.SavedUtc = GetString(d, "savedUtc", string.Empty);
+            p.CloudSyncedUtc = GetString(d, "cloudSyncedUtc", string.Empty);
+            p.CpuName = GetString(d, "cpuName", string.Empty);
+            p.Cpuid = GetString(d, "cpuid", string.Empty);
+            p.PhysicalCores = GetInt(d, "physicalCores", 0);
+            p.Ccds = Math.Max(1, GetInt(d, "ccds", 1));
+            p.IsX3d = GetBool(d, "isX3d", p.CpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0);
+            p.SiliconVector = GetString(d, "siliconVector", string.Empty);
+            p.TuningProfile = GetString(d, "tuningProfile", "Custom");
+            p.AvgCo = GetDouble(d, "avgCo", 0.0);
+            p.MinCo = GetInt(d, "minCo", 0);
+            p.MaxCo = GetInt(d, "maxCo", 0);
+            p.CoSummary = GetString(d, "coSummary", string.Empty);
+            p.PboMode = GetString(d, "pboMode", "BIOS_Current");
+            p.PboPpt = GetNullableInt(d, "pboPpt");
+            p.PboTdc = GetNullableInt(d, "pboTdc");
+            p.PboEdc = GetNullableInt(d, "pboEdc");
+            p.FmaxMhz = GetNullableInt(d, "fmaxMhz");
+            p.AllCoreOpsPerSec = GetNullableDouble(d, "allCoreOpsPerSec");
+            p.YcMultiSec = GetNullableDouble(d, "ycMultiSec");
+            p.PeakTempC = GetNullableDouble(d, "peakTempC");
+            p.LotteryTier = GetString(d, "lotteryTier", string.Empty);
+            p.LotteryPercentile = GetNullableInt(d, "lotteryPercentile");
+            p.FilePath = filePath ?? string.Empty;
+            p.RawState = rawState;
+
+            if (string.IsNullOrEmpty(p.CpuName) && rawState != null)
+            {
+                IDictionary<string, object> hw = GetDict(rawState, "hardware");
+                if (hw != null)
+                {
+                    p.CpuName = GetString(hw, "cpuName", "AMD Ryzen AM5");
+                    if (string.IsNullOrEmpty(p.Cpuid)) p.Cpuid = GetString(hw, "cpuid", string.Empty);
+                    if (p.PhysicalCores <= 0) p.PhysicalCores = GetInt(hw, "physicalCores", 0);
+                }
+            }
+
+            HardwareInfo hwInfo = new HardwareInfo
+            {
+                CpuName = p.CpuName,
+                Cpuid = p.Cpuid,
+                PhysicalCores = p.PhysicalCores
+            };
+            CpuMatchResult match = CompareCpuIdentity(hwInfo, liveCpu);
+            p.MatchesLiveCpu = match.Matches;
+            p.CpuMatchReason = match.Reason;
+            return p;
+        }
+
+        private static void MarkActiveSavedProfile(AppSnapshot snap)
+        {
+            if (snap == null || !snap.State.HasState || snap.SavedProfiles == null || snap.SavedProfiles.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < snap.SavedProfiles.Count; i++)
+            {
+                snap.SavedProfiles[i].IsActiveMatch = false;
+            }
+
+            SavedProfileEntry matched = null;
+            if (!string.IsNullOrEmpty(snap.State.ActiveProfileId))
+            {
+                for (int i = 0; i < snap.SavedProfiles.Count; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (string.Equals(p.Id, snap.State.ActiveProfileId, StringComparison.OrdinalIgnoreCase) && p.MatchesLiveCpu)
+                    {
+                        matched = p;
+                        break;
+                    }
+                }
+            }
+
+            if (matched == null && !string.IsNullOrEmpty(snap.State.CoSummary))
+            {
+                for (int i = 0; i < snap.SavedProfiles.Count; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (p.MatchesLiveCpu &&
+                        string.Equals(p.CoSummary, snap.State.CoSummary, StringComparison.Ordinal) &&
+                        string.Equals(p.TuningProfile, snap.State.ProfileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = p;
+                        break;
+                    }
+                }
+            }
+
+            if (matched == null && !string.IsNullOrEmpty(snap.State.CoSummary))
+            {
+                for (int i = 0; i < snap.SavedProfiles.Count; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (p.MatchesLiveCpu && string.Equals(p.CoSummary, snap.State.CoSummary, StringComparison.Ordinal))
+                    {
+                        matched = p;
+                        break;
+                    }
+                }
+            }
+
+            if (matched != null)
+            {
+                matched.IsActiveMatch = true;
+                snap.ActiveSavedProfileId = matched.Id;
+                snap.ActiveSavedProfileName = matched.Name;
+                snap.ActiveSavedProfileBclk = matched.BclkMhz;
+            }
+        }
+
+        private static Dictionary<string, object> BuildSavedProfileDocument(
+            IDictionary<string, object> rawState,
+            string id,
+            string name,
+            string notes,
+            double bclkMhz,
+            string savedUtc,
+            string cloudSyncedUtc)
+        {
+            IDictionary<string, object> hw = GetDict(rawState, "hardware");
+            IDictionary<string, object> pbo = GetDict(rawState, "pboEnvelope");
+            IDictionary<string, object> fb = GetDict(rawState, "finalBench");
+            IDictionary<string, object> sl = GetDict(rawState, "siliconLottery");
+            IDictionary<string, object> coresDict = GetDict(rawState, "cores");
+
+            string cpuName = hw != null ? NormalizeWhitespace(GetString(hw, "cpuName", "AMD Ryzen AM5")) : "AMD Ryzen AM5";
+            string cpuid = hw != null ? GetString(hw, "cpuid", string.Empty).Trim() : string.Empty;
+            int physCores = hw != null ? GetInt(hw, "physicalCores", 0) : 0;
+            if (physCores <= 0 && coresDict != null) physCores = coresDict.Count;
+            int ccds = hw != null ? GetInt(hw, "ccds", 0) : 0;
+            bool isX3d = hw != null
+                ? GetBool(hw, "isX3d", cpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0)
+                : (cpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0);
+            int coMax = hw != null ? GetInt(hw, "coMax", 5) : 5;
+            int safetyBuf = GetInt(rawState, "safetyBufferCo", 2);
+            int userSafetyAdd = ClampSafetyMargin(GetInt(rawState, "userSafetyAddCo", 0));
+
+            List<CoreRecord> coreList = new List<CoreRecord>();
+            HashSet<int> ccdSet = new HashSet<int>();
+            if (coresDict != null)
+            {
+                for (int i = 0; i < physCores; i++)
+                {
+                    IDictionary<string, object> cd = GetDict(coresDict, i.ToString(CultureInfo.InvariantCulture));
+                    if (cd == null) continue;
+                    CoreRecord cr = new CoreRecord();
+                    cr.LogicalCore = i;
+                    cr.Ccd = GetInt(cd, "ccd", 0);
+                    cr.PhysicalSlot = GetInt(cd, "physicalSlot", i);
+                    cr.CppcPerfRank = GetInt(cd, "cppcPerfRank", 0);
+                    ccdSet.Add(cr.Ccd);
+
+                    int? discVal = GetNullableInt(cd, "discoveredFinalCo");
+                    int? finRec = GetNullableInt(cd, "finalRecommendedCo");
+                    int? combVal = GetNullableInt(cd, "combinedLimit");
+                    int? deepVal = GetNullableInt(cd, "deepIsolatedLimit");
+                    int? roughVal = GetNullableInt(cd, "roughLimit");
+                    int userAdj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
+
+                    int discovered;
+                    if (discVal.HasValue) discovered = discVal.Value;
+                    else if (finRec.HasValue) discovered = finRec.Value;
+                    else if (combVal.HasValue) discovered = Math.Min(coMax, combVal.Value + safetyBuf);
+                    else if (deepVal.HasValue) discovered = Math.Min(coMax, deepVal.Value + safetyBuf);
+                    else if (roughVal.HasValue) discovered = roughVal.Value;
+                    else discovered = 0;
+
+                    cr.DiscoveredFinalCo = discovered;
+                    cr.UserAdjustCo = userAdj;
+                    cr.FinalRecommendedCo = ResolveEffectiveCo(discovered, userSafetyAdd, userAdj);
+                    coreList.Add(cr);
+                }
+            }
+
+            if (ccds <= 0) ccds = Math.Max(1, ccdSet.Count);
+            if (physCores <= 0) physCores = coreList.Count;
+
+            double sumCo = 0.0;
+            int minCo = 0;
+            int maxCo = 0;
+            if (coreList.Count > 0)
+            {
+                minCo = coreList[0].FinalRecommendedCo;
+                maxCo = coreList[0].FinalRecommendedCo;
+                for (int i = 0; i < coreList.Count; i++)
+                {
+                    int v = coreList[i].FinalRecommendedCo;
+                    sumCo += v;
+                    if (v < minCo) minCo = v;
+                    if (v > maxCo) maxCo = v;
+                }
+            }
+            double avgCo = coreList.Count > 0 ? Math.Round(sumCo / coreList.Count, 2) : 0.0;
+
+            string pboMode = pbo != null ? GetString(pbo, "selectedName", GetString(pbo, "mode", GetString(pbo, "name", "BIOS_Current"))) : "BIOS_Current";
+            int? pboPpt = pbo != null ? GetNullableInt(pbo, "ppt") : null;
+            int? pboTdc = pbo != null ? GetNullableInt(pbo, "tdc") : null;
+            int? pboEdc = pbo != null ? GetNullableInt(pbo, "edc") : null;
+            int? fmaxMhz = pbo != null ? GetNullableInt(pbo, "fmaxMhz") : null;
+            if (!fmaxMhz.HasValue && hw != null)
+            {
+                fmaxMhz = GetNullableInt(hw, "initialFmaxMhz");
+            }
+
+            double? allCoreOps = null;
+            double? ycMultiSec = null;
+            double? peakTempC = null;
+            if (fb != null)
+            {
+                IDictionary<string, object> acb = GetDict(fb, "allCoreBench");
+                if (acb != null)
+                {
+                    double? o = GetNullableDouble(acb, "totalScoreOpsPerSec");
+                    if (o.HasValue && o.Value > 0.0) allCoreOps = Math.Round(o.Value, 3);
+                    double? t = GetNullableDouble(acb, "peakTempC");
+                    if (t.HasValue && t.Value > 0.0) peakTempC = Math.Round(t.Value, 2);
+                }
+                IDictionary<string, object> ycm = GetDict(fb, "ycruncherMulti");
+                if (ycm != null)
+                {
+                    double? s = GetNullableDouble(ycm, "computeTimeSec");
+                    if (s.HasValue && s.Value > 0.0) ycMultiSec = Math.Round(s.Value, 3);
+                    double? t = GetNullableDouble(ycm, "peakTempC");
+                    if (t.HasValue && t.Value > 0.0) peakTempC = Math.Round(t.Value, 2);
+                }
+            }
+
+            string lotteryTier = sl != null ? GetString(sl, "tier", string.Empty) : string.Empty;
+            double? lotteryPctDbl = sl != null ? GetNullableDouble(sl, "percentile") : null;
+            int? lotteryPercentile = lotteryPctDbl.HasValue ? (int?)Math.Max(1, Math.Min(99, (int)Math.Round(lotteryPctDbl.Value))) : null;
+
+            double cleanBclk = (bclkMhz >= 95.0 && bclkMhz <= 120.0) ? Math.Round(bclkMhz, 2) : 100.0;
+            string cleanName = (name ?? string.Empty).Trim();
+            if (cleanName.Length > 100) cleanName = cleanName.Substring(0, 100).Trim();
+            if (string.IsNullOrEmpty(cleanName)) cleanName = id;
+            string cleanNotes = (notes ?? string.Empty).Trim();
+            if (cleanNotes.Length > 300) cleanNotes = cleanNotes.Substring(0, 300).Trim();
+
+            Dictionary<string, object> doc = new Dictionary<string, object>();
+            doc["schemaVersion"] = 1;
+            doc["id"] = id;
+            doc["name"] = cleanName;
+            doc["notes"] = cleanNotes;
+            doc["bclkMhz"] = cleanBclk;
+            doc["savedUtc"] = string.IsNullOrEmpty(savedUtc) ? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) : savedUtc;
+            doc["cloudSyncedUtc"] = cloudSyncedUtc ?? string.Empty;
+            doc["cpuName"] = cpuName;
+            doc["cpuid"] = cpuid;
+            doc["physicalCores"] = physCores;
+            doc["ccds"] = ccds;
+            doc["isX3d"] = isX3d;
+            doc["siliconVector"] = BuildSiliconVectorFromCores(coreList);
+            doc["tuningProfile"] = GetString(rawState, "profileName", "Custom");
+            doc["avgCo"] = avgCo;
+            doc["minCo"] = minCo;
+            doc["maxCo"] = maxCo;
+            doc["coSummary"] = BuildCoSummaryFromCores(coreList);
+            doc["pboMode"] = pboMode;
+            doc["pboPpt"] = pboPpt.HasValue ? (object)pboPpt.Value : null;
+            doc["pboTdc"] = pboTdc.HasValue ? (object)pboTdc.Value : null;
+            doc["pboEdc"] = pboEdc.HasValue ? (object)pboEdc.Value : null;
+            doc["fmaxMhz"] = fmaxMhz.HasValue ? (object)fmaxMhz.Value : null;
+            doc["allCoreOpsPerSec"] = allCoreOps.HasValue ? (object)allCoreOps.Value : null;
+            doc["ycMultiSec"] = ycMultiSec.HasValue ? (object)ycMultiSec.Value : null;
+            doc["peakTempC"] = peakTempC.HasValue ? (object)peakTempC.Value : null;
+            doc["lotteryTier"] = lotteryTier;
+            doc["lotteryPercentile"] = lotteryPercentile.HasValue ? (object)lotteryPercentile.Value : null;
+            doc["state"] = rawState;
+            return doc;
+        }
+
+        public static SavedProfileEntry SaveCurrentAsNamedProfile(
+            string stateDir,
+            string profilesDir,
+            string name,
+            string notes,
+            double bclkMhz,
+            string slugOverride,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string statePath = Path.Combine(stateDir, "state.json");
+            IDictionary<string, object> rawState = ParseJsonObject(ReadTextShared(statePath));
+            if (rawState == null)
+            {
+                errorMsg = "No active state.json found to save as a named profile.";
+                return null;
+            }
+            IDictionary<string, object> coresDict = GetDict(rawState, "cores");
+            if (coresDict == null || coresDict.Count == 0)
+            {
+                errorMsg = "Active state.json has no per-core Curve Optimizer data to save.";
+                return null;
+            }
+
+            string slug = SanitizeProfileSlug(string.IsNullOrEmpty(slugOverride) ? name : slugOverride);
+            string targetPath = ResolveSafeProfilePath(profilesDir, slug);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                errorMsg = "Invalid profile name/slug.";
+                return null;
+            }
+
+            // Always reset cloudSyncedUtc on local overwrite until explicitly synced to Cloud Vault
+            Dictionary<string, object> doc = BuildSavedProfileDocument(
+                rawState,
+                slug,
+                name,
+                notes,
+                bclkMhz,
+                DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                string.Empty);
+
+            try
+            {
+                WriteTextAtomic(targetPath, CreateSerializer().Serialize(doc));
+                return ParseSavedProfileDict(doc, targetPath, GetLiveCpuIdentity());
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to save profile: " + ex.Message;
+                return null;
+            }
+        }
+
+        public static bool ActivateSavedProfile(
+            string repoRoot,
+            string stateDir,
+            string profilesDir,
+            string profileId,
+            int addSafetyMargin,
+            bool forceCpuMismatch,
+            CpuIdentity liveCpu,
+            out string errorMsg)
+        {
+            return ActivateSavedProfile(repoRoot, stateDir, profilesDir, profileId, addSafetyMargin, forceCpuMismatch, liveCpu, true, out errorMsg);
+        }
+
+        public static bool ActivateSavedProfile(
+            string repoRoot,
+            string stateDir,
+            string profilesDir,
+            string profileId,
+            int addSafetyMargin,
+            bool forceCpuMismatch,
+            CpuIdentity liveCpu,
+            bool invokePowerShellSync,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (!IsValidProfileSlug(profileId))
+            {
+                errorMsg = "Invalid profile identifier.";
+                return false;
+            }
+
+            string profilePath = ResolveSafeProfilePath(profilesDir, profileId);
+            if (string.IsNullOrEmpty(profilePath) || !File.Exists(profilePath))
+            {
+                errorMsg = "Saved profile file was not found.";
+                return false;
+            }
+
+            IDictionary<string, object> profileDoc = ParseJsonObject(ReadTextShared(profilePath));
+            if (profileDoc == null)
+            {
+                errorMsg = "Saved profile JSON could not be parsed.";
+                return false;
+            }
+
+            IDictionary<string, object> rawState = GetDict(profileDoc, "state");
+            if (rawState == null || GetDict(rawState, "cores") == null)
+            {
+                errorMsg = "Saved profile does not contain a valid state core map.";
+                return false;
+            }
+
+            SavedProfileEntry meta = ParseSavedProfileDict(profileDoc, profilePath, liveCpu ?? GetLiveCpuIdentity());
+            if (!forceCpuMismatch && meta != null && !meta.MatchesLiveCpu)
+            {
+                errorMsg = string.IsNullOrEmpty(meta.CpuMatchReason)
+                    ? "Saved profile is for a different CPU and cannot be activated on this processor."
+                    : meta.CpuMatchReason;
+                return false;
+            }
+
+            int clampedMargin = Math.Max(0, Math.Min(10, addSafetyMargin));
+
+            try
+            {
+                // Deep-copy state dict via serializer roundtrip before mutating
+                JavaScriptSerializer ser = CreateSerializer();
+                IDictionary<string, object> stateCopy = ser.DeserializeObject(ser.Serialize(rawState)) as IDictionary<string, object>;
+                if (stateCopy == null)
+                {
+                    errorMsg = "Failed to clone profile state.";
+                    return false;
+                }
+
+                int baseAdd = ClampSafetyMargin(GetInt(stateCopy, "userSafetyAddCo", 0));
+                int targetMargin = ClampSafetyMargin(baseAdd + clampedMargin);
+                string nowIso = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+
+                stateCopy["status"] = "COMPLETED";
+                stateCopy["userSafetyAddCo"] = targetMargin;
+                stateCopy["activeProfileId"] = profileId;
+                stateCopy["activeProfileName"] = meta != null ? meta.Name : profileId;
+                stateCopy["bclkMhz"] = meta != null ? meta.BclkMhz : 100.0;
+                stateCopy["notes"] = meta != null ? meta.Notes : string.Empty;
+                stateCopy["updatedUtc"] = nowIso;
+
+                IDictionary<string, object> coresDict = GetDict(stateCopy, "cores");
+                if (coresDict != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in coresDict)
+                    {
+                        IDictionary<string, object> cd = kv.Value as IDictionary<string, object>;
+                        if (cd == null) continue;
+                        int? discVal = GetNullableInt(cd, "discoveredFinalCo");
+                        int? finRec = GetNullableInt(cd, "finalRecommendedCo");
+                        int discovered = discVal.HasValue ? discVal.Value : (finRec.HasValue ? finRec.Value : 0);
+                        int userAdj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
+                        cd["discoveredFinalCo"] = discovered;
+                        cd["userAdjustCo"] = userAdj;
+                        cd["finalRecommendedCo"] = ResolveEffectiveCo(discovered, targetMargin, userAdj);
+                    }
+                }
+
+                string statePath = Path.Combine(stateDir, "state.json");
+                WriteTextAtomic(statePath, ser.Serialize(stateCopy));
+
+                // Clear stale crash-hold / post-crash alert from a previous profile so tray doesn't nag after profile switch
+                ClearStaleCrashHoldAfterProfileSwitch(stateDir, nowIso);
+
+                if (invokePowerShellSync && !string.IsNullOrEmpty(repoRoot))
+                {
+                    TryInvokeManageProfilesLoad(repoRoot, stateDir, profileId, clampedMargin, forceCpuMismatch);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to activate profile: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static void ClearStaleCrashHoldAfterProfileSwitch(string stateDir, string nowIso)
+        {
+            if (string.IsNullOrEmpty(stateDir)) return;
+            try
+            {
+                string guardPath = Path.Combine(stateDir, "boot_apply_guard.json");
+                IDictionary<string, object> g = ParseJsonObject(ReadTextShared(guardPath));
+                if (g != null)
+                {
+                    string st = GetString(g, "status", string.Empty);
+                    if (string.Equals(st, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(st, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase))
+                    {
+                        g["status"] = "CLEAR";
+                        g["clearedUtc"] = nowIso;
+                        g["reason"] = "Cleared after switching saved profile.";
+                        WriteTextAtomic(guardPath, CreateSerializer().Serialize(g));
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string alertPath = Path.Combine(stateDir, "post_crash_alert.json");
+                IDictionary<string, object> a = ParseJsonObject(ReadTextShared(alertPath));
+                if (a != null && (GetBool(a, "active", false) || !GetBool(a, "acknowledged", false)))
+                {
+                    a["active"] = false;
+                    a["acknowledged"] = true;
+                    a["resolvedUtc"] = nowIso;
+                    WriteTextAtomic(alertPath, CreateSerializer().Serialize(a));
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ClearLocalCloudSyncTimestampsForLiveCpu(string profilesDir, CpuIdentity liveCpu)
+        {
+            if (string.IsNullOrEmpty(profilesDir) || !Directory.Exists(profilesDir)) return;
+            CpuIdentity targetCpu = liveCpu ?? GetLiveCpuIdentity();
+            try
+            {
+                string[] files = Directory.GetFiles(profilesDir, "*.json", SearchOption.TopDirectoryOnly);
+                JavaScriptSerializer ser = CreateSerializer();
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string file = files[i];
+                    string fname = Path.GetFileName(file);
+                    if (string.IsNullOrEmpty(fname) || fname.IndexOf(".tmp.", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+                    IDictionary<string, object> doc = ParseJsonObject(ReadTextShared(file));
+                    if (doc == null) continue;
+                    string syncUtc = GetString(doc, "cloudSyncedUtc", string.Empty);
+                    if (string.IsNullOrEmpty(syncUtc)) continue;
+
+                    SavedProfileEntry parsed = ParseSavedProfileDict(doc, file, targetCpu);
+                    if (parsed != null && parsed.MatchesLiveCpu)
+                    {
+                        doc["cloudSyncedUtc"] = string.Empty;
+                        WriteTextAtomic(file, ser.Serialize(doc));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryInvokeManageProfilesLoad(string repoRoot, string stateDir, string profileId, int addSafetyMargin, bool forceCpuMismatch)
+        {
+            if (!IsValidProfileSlug(profileId)) return;
+            try
+            {
+                string scriptPath = Path.Combine(repoRoot, "scripts", "Manage-Profiles.ps1");
+                if (!File.Exists(scriptPath)) return;
+
+                StringBuilder args = new StringBuilder();
+                args.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -Load -Id \"{1}\" -AddSafetyMargin {2}",
+                    scriptPath,
+                    profileId,
+                    Math.Max(0, Math.Min(10, addSafetyMargin)));
+
+                if (forceCpuMismatch)
+                {
+                    args.Append(" -ForceCpuMismatch");
+                }
+
+                string runtimeRoot = ResolveRuntimeRootForStateDir(repoRoot, stateDir);
+                if (!string.IsNullOrEmpty(runtimeRoot))
+                {
+                    args.AppendFormat(CultureInfo.InvariantCulture, " -RuntimeRootOverride \"{0}\"", runtimeRoot);
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolvePwshExecutable();
+                psi.Arguments = args.ToString();
+                psi.WorkingDirectory = repoRoot;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(20000);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static string ResolveRuntimeRootForStateDir(string repoRoot, string stateDir)
+        {
+            if (string.IsNullOrEmpty(stateDir)) return string.Empty;
+            string trimmed = stateDir.TrimEnd('\\', '/');
+            string leaf = Path.GetFileName(trimmed);
+            if (string.Equals(leaf, "state", StringComparison.OrdinalIgnoreCase))
+            {
+                string parent = Path.GetDirectoryName(trimmed);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    string defaultDataRoot = ResolveDataRoot(repoRoot);
+                    if (!string.Equals(parent.TrimEnd('\\', '/'), defaultDataRoot.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return parent.TrimEnd('\\', '/');
+                    }
+                }
+            }
+            return string.Empty;
+        }
+
+        public static bool DeleteSavedProfile(string profilesDir, string profileId, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string targetPath = ResolveSafeProfilePath(profilesDir, profileId);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                errorMsg = "Invalid profile identifier.";
+                return false;
+            }
+            if (!File.Exists(targetPath))
+            {
+                errorMsg = "Profile file does not exist.";
+                return false;
+            }
+            try
+            {
+                File.Delete(targetPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to delete profile: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool ExportSavedProfile(string profilesDir, string profileId, string destinationPath, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string sourcePath = ResolveSafeProfilePath(profilesDir, profileId);
+            if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+            {
+                errorMsg = "Saved profile not found.";
+                return false;
+            }
+            if (string.IsNullOrEmpty(destinationPath))
+            {
+                errorMsg = "Destination path is required.";
+                return false;
+            }
+            try
+            {
+                string raw = ReadTextShared(sourcePath);
+                if (string.IsNullOrEmpty(raw))
+                {
+                    errorMsg = "Saved profile file is empty.";
+                    return false;
+                }
+                WriteTextAtomic(destinationPath, raw);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Export failed: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static SavedProfileEntry ImportProfileFromFileOrFolder(
+            string sourcePath,
+            string profilesDir,
+            string customNameOverride,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (string.IsNullOrEmpty(sourcePath))
+            {
+                errorMsg = "Please choose a profile file or Undervolty folder to import.";
+                return null;
+            }
+
+            string resolvedFile = null;
+            string folderHintName = string.Empty;
+
+            if (Directory.Exists(sourcePath))
+            {
+                folderHintName = Path.GetFileName(sourcePath.TrimEnd('\\', '/')) ?? string.Empty;
+                string c1 = Path.Combine(sourcePath, "state", "state.json");
+                string c2 = Path.Combine(sourcePath, "state.json");
+                if (File.Exists(c1)) resolvedFile = c1;
+                else if (File.Exists(c2)) resolvedFile = c2;
+                else
+                {
+                    try
+                    {
+                        string[] subDirs = Directory.GetDirectories(sourcePath);
+                        for (int i = 0; i < subDirs.Length; i++)
+                        {
+                            string nested = Path.Combine(subDirs[i], "state", "state.json");
+                            if (File.Exists(nested))
+                            {
+                                resolvedFile = nested;
+                                break;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (string.IsNullOrEmpty(resolvedFile))
+                {
+                    errorMsg = "Selected folder does not contain state\\state.json.";
+                    return null;
+                }
+            }
+            else if (File.Exists(sourcePath))
+            {
+                resolvedFile = sourcePath;
+            }
+            else
+            {
+                errorMsg = "Selected file or folder does not exist.";
+                return null;
+            }
+
+            IDictionary<string, object> parsed = ParseJsonObject(ReadTextShared(resolvedFile));
+            if (parsed == null)
+            {
+                errorMsg = "Could not parse JSON from selected file.";
+                return null;
+            }
+
+            IDictionary<string, object> rawState = GetDict(parsed, "state");
+            string importedName = customNameOverride ?? string.Empty;
+            string importedNotes = string.Empty;
+            double importedBclk = 100.0;
+            string importedSlug = string.Empty;
+            string importedSavedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            string importedCloudSync = string.Empty;
+
+            if (rawState != null && GetDict(rawState, "cores") != null)
+            {
+                // .uvprofile.json or saved profile file
+                if (string.IsNullOrEmpty(importedName))
+                {
+                    importedName = GetString(parsed, "name", string.Empty);
+                }
+                importedNotes = GetString(parsed, "notes", string.Empty);
+                importedBclk = GetDouble(parsed, "bclkMhz", 100.0);
+                importedSlug = GetString(parsed, "id", string.Empty);
+                string su = GetString(parsed, "savedUtc", string.Empty);
+                if (!string.IsNullOrEmpty(su)) importedSavedUtc = su;
+                importedCloudSync = GetString(parsed, "cloudSyncedUtc", string.Empty);
+            }
+            else if (GetDict(parsed, "cores") != null)
+            {
+                // Raw state.json
+                rawState = parsed;
+                string profName = GetString(rawState, "profileName", "Imported");
+                if (string.IsNullOrEmpty(importedName))
+                {
+                    if (!string.IsNullOrEmpty(folderHintName))
+                    {
+                        importedName = string.Format(CultureInfo.InvariantCulture, "Imported ({0}) — {1}", folderHintName, profName);
+                    }
+                    else
+                    {
+                        importedName = string.Format(CultureInfo.InvariantCulture, "Imported Tune — {0}", profName);
+                    }
+                }
+                importedNotes = "Imported from portable state.json";
+                string upd = GetString(rawState, "completedUtc", GetString(rawState, "updatedUtc", string.Empty));
+                if (!string.IsNullOrEmpty(upd)) importedSavedUtc = upd;
+            }
+            else
+            {
+                errorMsg = "File is neither a valid .uvprofile.json nor a state.json with per-core CO data.";
+                return null;
+            }
+
+            IDictionary<string, object> coresCheck = GetDict(rawState, "cores");
+            if (coresCheck == null || coresCheck.Count == 0)
+            {
+                errorMsg = "Imported state has zero cores.";
+                return null;
+            }
+
+            string finalSlug = (!string.IsNullOrEmpty(customNameOverride) || !IsValidProfileSlug(importedSlug))
+                ? SanitizeProfileSlug(string.IsNullOrEmpty(importedName) ? importedSlug : importedName)
+                : importedSlug;
+
+            string targetPath = ResolveSafeProfilePath(profilesDir, finalSlug);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                errorMsg = "Could not build a safe filename for the imported profile.";
+                return null;
+            }
+
+            Dictionary<string, object> doc = BuildSavedProfileDocument(
+                rawState,
+                finalSlug,
+                importedName,
+                importedNotes,
+                importedBclk,
+                importedSavedUtc,
+                importedCloudSync);
+
+            try
+            {
+                WriteTextAtomic(targetPath, CreateSerializer().Serialize(doc));
+                return ParseSavedProfileDict(doc, targetPath, GetLiveCpuIdentity());
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to write imported profile: " + ex.Message;
+                return null;
+            }
+        }
+
+        public static List<PortableFolderCandidate> DetectImportablePortableFolders(string currentDataRoot, string currentRepoRoot)
+        {
+            List<PortableFolderCandidate> results = new List<PortableFolderCandidate>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string normCurData = string.Empty;
+            string normCurRepo = string.Empty;
+            try { if (!string.IsNullOrEmpty(currentDataRoot)) normCurData = Path.GetFullPath(currentDataRoot).TrimEnd('\\', '/'); } catch { }
+            try { if (!string.IsNullOrEmpty(currentRepoRoot)) normCurRepo = Path.GetFullPath(currentRepoRoot).TrimEnd('\\', '/'); } catch { }
+
+            List<string> candidateDirs = new List<string>();
+            try
+            {
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+                AddMatchingSubDirs(candidateDirs, Path.Combine(userProfile, "Downloads"), "Undervolty*", true);
+                AddMatchingSubDirs(candidateDirs, desktop, "Undervolty*", true);
+                AddMatchingSubDirs(candidateDirs, documents, "Undervolty*", false);
+                if (!string.IsNullOrEmpty(documents))
+                {
+                    candidateDirs.Add(Path.Combine(documents, "Code", "undervolt-finder"));
+                }
+                if (!string.IsNullOrEmpty(localAppData))
+                {
+                    candidateDirs.Add(Path.Combine(localAppData, "Undervolty"));
+                }
+            }
+            catch
+            {
+            }
+
+            for (int i = 0; i < candidateDirs.Count && results.Count < 10; i++)
+            {
+                string dir = candidateDirs[i];
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+
+                string normDir;
+                try { normDir = Path.GetFullPath(dir).TrimEnd('\\', '/'); }
+                catch { continue; }
+
+                if (string.Equals(normDir, normCurData, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(normDir, normCurRepo, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!seen.Add(normDir)) continue;
+
+                string stPath = Path.Combine(normDir, "state", "state.json");
+                if (!File.Exists(stPath)) continue;
+
+                UndervoltyState st = LoadStateFile(stPath);
+                if (!st.HasState || st.Cores.Count == 0) continue;
+
+                double sum = 0.0;
+                for (int c = 0; c < st.Cores.Count; c++) sum += st.Cores[c].FinalRecommendedCo;
+
+                PortableFolderCandidate cand = new PortableFolderCandidate();
+                cand.FolderPath = normDir;
+                cand.StateFilePath = stPath;
+                cand.CpuName = st.Hardware.CpuName;
+                cand.ProfileName = string.IsNullOrEmpty(st.ProfileName) ? "Custom" : st.ProfileName;
+                cand.AvgCo = Math.Round(sum / st.Cores.Count, 1);
+                cand.UpdatedUtc = !string.IsNullOrEmpty(st.CompletedUtc) ? st.CompletedUtc : st.UpdatedUtc;
+                results.Add(cand);
+            }
+
+            results.Sort(delegate(PortableFolderCandidate a, PortableFolderCandidate b)
+            {
+                DateTime ta;
+                DateTime tb;
+                bool ha = TryParseUtcTimestamp(a.UpdatedUtc, out ta);
+                bool hb = TryParseUtcTimestamp(b.UpdatedUtc, out tb);
+                if (ha && hb) return tb.CompareTo(ta);
+                if (hb) return 1;
+                if (ha) return -1;
+                return string.Compare(a.FolderPath, b.FolderPath, StringComparison.OrdinalIgnoreCase);
+            });
+
+            return results;
+        }
+
+        private static void AddMatchingSubDirs(List<string> target, string parentDir, string pattern, bool checkOneNestedLevel)
+        {
+            if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir)) return;
+            try
+            {
+                string[] dirs = Directory.GetDirectories(parentDir, pattern, SearchOption.TopDirectoryOnly);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    target.Add(dirs[i]);
+                    if (checkOneNestedLevel)
+                    {
+                        try
+                        {
+                            string[] nested = Directory.GetDirectories(dirs[i]);
+                            for (int j = 0; j < nested.Length && j < 4; j++)
+                            {
+                                target.Add(nested[j]);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static string StripLocalPathsForCloud(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            string cleaned = text;
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile) && userProfile.Length >= 4)
+            {
+                cleaned = Regex.Replace(cleaned, Regex.Escape(userProfile), "[path]", RegexOptions.IgnoreCase);
+                string fwdProfile = userProfile.Replace('\\', '/');
+                cleaned = Regex.Replace(cleaned, Regex.Escape(fwdProfile), "[path]", RegexOptions.IgnoreCase);
+            }
+            cleaned = Regex.Replace(cleaned, @"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\""'<>|)]+", "[path]");
+            cleaned = Regex.Replace(cleaned, @"(?<![A-Za-z0-9_])\\\\[^\s\""'<>|)]+", "[path]");
+            cleaned = Regex.Replace(cleaned, @"(/Users/|/home/)[^\s\""'<>|)]+", "[path]");
+            return cleaned.Trim();
+        }
+
+        private static void ConfigureHttpProxy(HttpWebRequest req)
+        {
+            try
+            {
+                string envProxy = Environment.GetEnvironmentVariable("HTTPS_PROXY");
+                if (string.IsNullOrEmpty(envProxy)) envProxy = Environment.GetEnvironmentVariable("https_proxy");
+                if (string.IsNullOrEmpty(envProxy)) envProxy = Environment.GetEnvironmentVariable("HTTP_PROXY");
+                if (string.IsNullOrEmpty(envProxy)) envProxy = Environment.GetEnvironmentVariable("http_proxy");
+
+                if (!string.IsNullOrEmpty(envProxy))
+                {
+                    Uri proxyUri;
+                    if (Uri.TryCreate(envProxy.Trim(), UriKind.Absolute, out proxyUri))
+                    {
+                        req.Proxy = new WebProxy(proxyUri, true);
+                        return;
+                    }
+                }
+                IWebProxy sysProxy = WebRequest.GetSystemWebProxy();
+                if (sysProxy != null)
+                {
+                    sysProxy.Credentials = CredentialCache.DefaultCredentials;
+                    req.Proxy = sysProxy;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static IDictionary<string, object> PostCloudVaultJson(
+            string endpointSuffix,
+            IDictionary<string, object> payload,
+            int timeoutMs,
+            out int httpStatus,
+            out string errorMsg)
+        {
+            httpStatus = 0;
+            errorMsg = string.Empty;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            }
+            catch
+            {
+            }
+
+            string json = CreateSerializer().Serialize(payload);
+            byte[] bodyBytes = new UTF8Encoding(false).GetBytes(json);
+            if (string.Equals(endpointSuffix, "save", StringComparison.OrdinalIgnoreCase) && bodyBytes.Length > MaxCloudSaveBytes)
+            {
+                errorMsg = "Profile payload exceeds 24 KB Cloud Vault limit.";
+                return null;
+            }
+
+            string url = CloudVaultBaseUrl + endpointSuffix;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Accept = "application/json";
+                req.UserAgent = "Undervolty/2.5.0";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.ContentLength = bodyBytes.Length;
+                ConfigureHttpProxy(req);
+
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    httpStatus = (int)resp.StatusCode;
+                    using (Stream respStream = resp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(respStream, Encoding.UTF8))
+                    {
+                        string respBody = sr.ReadToEnd();
+                        IDictionary<string, object> parsed = ParseJsonObject(respBody);
+                        if (parsed == null)
+                        {
+                            errorMsg = "Unexpected response from Cloud Vault.";
+                        }
+                        return parsed;
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response != null)
+                {
+                    try
+                    {
+                        using (HttpWebResponse errResp = (HttpWebResponse)wex.Response)
+                        {
+                            httpStatus = (int)errResp.StatusCode;
+                            using (Stream es = errResp.GetResponseStream())
+                            using (StreamReader sr = new StreamReader(es, Encoding.UTF8))
+                            {
+                                string body = sr.ReadToEnd();
+                                IDictionary<string, object> errObj = ParseJsonObject(body);
+                                string srvMsg = errObj != null ? GetString(errObj, "error", string.Empty) : string.Empty;
+                                errorMsg = !string.IsNullOrEmpty(srvMsg)
+                                    ? string.Format(CultureInfo.InvariantCulture, "Cloud Vault HTTP {0}: {1}", httpStatus, srvMsg)
+                                    : string.Format(CultureInfo.InvariantCulture, "Cloud Vault HTTP {0}.", httpStatus);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        errorMsg = "Cloud Vault request failed: " + wex.Message;
+                    }
+                }
+                else
+                {
+                    errorMsg = "Could not reach Cloud Vault (offline or firewall): " + wex.Message;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Cloud Vault error: " + ex.Message;
+                return null;
+            }
+        }
+
+        public static Dictionary<string, object> BuildCloudVaultSavePayload(SavedProfileEntry profile, string vaultHash)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            if (profile == null) return payload;
+
+            IDictionary<string, object> rawState = profile.RawState;
+            IDictionary<string, object> hw = rawState != null ? GetDict(rawState, "hardware") : null;
+            IDictionary<string, object> coresDict = rawState != null ? GetDict(rawState, "cores") : null;
+
+            string mbVendor = hw != null ? StripLocalPathsForCloud(GetString(hw, "mbVendor", string.Empty)) : string.Empty;
+            string mbName = hw != null ? StripLocalPathsForCloud(GetString(hw, "mbName", string.Empty)) : string.Empty;
+            double effMaxTemp = hw != null ? GetDouble(hw, "effectiveMaxTempC", 92.0) : 92.0;
+            if (effMaxTemp < 50.0 || effMaxTemp > 115.0) effMaxTemp = 92.0;
+            int userSafetyAdd = rawState != null ? ClampSafetyMargin(GetInt(rawState, "userSafetyAddCo", 0)) : 0;
+            int safetyBuf = rawState != null ? Math.Max(0, Math.Min(15, GetInt(rawState, "safetyBufferCo", 2))) : 2;
+
+            List<object> coreArr = new List<object>();
+            if (coresDict != null)
+            {
+                int count = Math.Min(64, profile.PhysicalCores > 0 ? profile.PhysicalCores : coresDict.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    IDictionary<string, object> cd = GetDict(coresDict, i.ToString(CultureInfo.InvariantCulture));
+                    if (cd == null) continue;
+                    int disc = GetInt(cd, "discoveredFinalCo", GetInt(cd, "finalRecommendedCo", 0));
+                    int adj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
+                    int fin = ResolveEffectiveCo(disc, userSafetyAdd, adj);
+                    Dictionary<string, object> cObj = new Dictionary<string, object>();
+                    cObj["logicalCore"] = i;
+                    cObj["physicalSlot"] = GetInt(cd, "physicalSlot", i);
+                    cObj["ccd"] = GetInt(cd, "ccd", 0);
+                    cObj["cppcPerfRank"] = GetInt(cd, "cppcPerfRank", 0);
+                    cObj["discoveredFinalCo"] = Math.Max(-50, Math.Min(10, disc));
+                    cObj["userAdjustCo"] = Math.Max(-50, Math.Min(15, adj));
+                    cObj["finalRecommendedCo"] = Math.Max(-50, Math.Min(10, fin));
+                    coreArr.Add(cObj);
+                }
+            }
+
+            payload["vaultHash"] = (vaultHash ?? string.Empty).Trim().ToLowerInvariant();
+            payload["profileSlug"] = SanitizeProfileSlug(profile.Id);
+            payload["profileLabel"] = StripLocalPathsForCloud(profile.Name);
+            payload["notes"] = StripLocalPathsForCloud(profile.Notes);
+            payload["bclkMhz"] = Math.Max(95.0, Math.Min(120.0, profile.BclkMhz > 0 ? profile.BclkMhz : 100.0));
+            payload["tuningProfile"] = string.IsNullOrEmpty(profile.TuningProfile) ? "Custom" : profile.TuningProfile;
+            payload["cpuName"] = StripLocalPathsForCloud(profile.CpuName);
+            payload["cpuid"] = NormalizeCpuid8(profile.Cpuid);
+            payload["physicalCores"] = Math.Max(2, Math.Min(64, profile.PhysicalCores > 0 ? profile.PhysicalCores : coreArr.Count));
+            payload["ccds"] = Math.Max(1, Math.Min(8, profile.Ccds));
+            payload["isX3d"] = profile.IsX3d;
+            payload["siliconVector"] = profile.SiliconVector ?? string.Empty;
+            payload["avgFinalCo"] = Math.Max(-60.0, Math.Min(15.0, profile.AvgCo));
+            payload["coSummary"] = profile.CoSummary ?? string.Empty;
+            payload["pboMode"] = string.IsNullOrEmpty(profile.PboMode) ? "BIOS_Current" : profile.PboMode;
+            if (profile.PboPpt.HasValue) payload["pboPpt"] = Math.Max(0, Math.Min(500, profile.PboPpt.Value));
+            if (profile.PboTdc.HasValue) payload["pboTdc"] = Math.Max(0, Math.Min(400, profile.PboTdc.Value));
+            if (profile.PboEdc.HasValue) payload["pboEdc"] = Math.Max(0, Math.Min(500, profile.PboEdc.Value));
+            if (profile.FmaxMhz.HasValue) payload["pboFmaxMhz"] = Math.Max(0, Math.Min(7500, profile.FmaxMhz.Value));
+            if (profile.AllCoreOpsPerSec.HasValue) payload["allCoreOpsPerSec"] = profile.AllCoreOpsPerSec.Value;
+            if (profile.PeakTempC.HasValue) payload["peakTempC"] = Math.Max(0.0, Math.Min(130.0, profile.PeakTempC.Value));
+            if (!string.IsNullOrEmpty(profile.LotteryTier)) payload["lotteryTier"] = profile.LotteryTier;
+            if (profile.LotteryPercentile.HasValue) payload["lotteryPercentile"] = Math.Max(1, Math.Min(99, profile.LotteryPercentile.Value));
+            payload["mbVendor"] = mbVendor;
+            payload["mbName"] = mbName;
+            payload["effectiveMaxTempC"] = effMaxTemp;
+            payload["userSafetyAddCo"] = userSafetyAdd;
+            payload["safetyBufferCo"] = safetyBuf;
+            payload["cores"] = coreArr.ToArray();
+            return payload;
+        }
+
+        public static CloudVaultOperationResult SaveProfileToCloudVault(SavedProfileEntry profile, string vaultHash, string profilesDir)
+        {
+            CloudVaultOperationResult res = new CloudVaultOperationResult();
+            if (profile == null)
+            {
+                res.Error = "No profile provided.";
+                return res;
+            }
+            if (string.IsNullOrEmpty(vaultHash) || vaultHash.Length != 64)
+            {
+                res.Error = "Invalid Cloud Vault hardware hash.";
+                return res;
+            }
+
+            Dictionary<string, object> payload = BuildCloudVaultSavePayload(profile, vaultHash);
+            int status;
+            string err;
+            IDictionary<string, object> resp = PostCloudVaultJson("save", payload, 12000, out status, out err);
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                res.Ok = false;
+                res.Error = string.IsNullOrEmpty(err) ? "Cloud Vault save failed." : err;
+                return res;
+            }
+
+            res.Ok = true;
+            res.UpdatedUtc = GetString(resp, "updatedUtc", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            res.AffectedCount = GetInt(resp, "totalProfiles", 1);
+
+            // Stamp cloudSyncedUtc into local profile file atomically
+            if (!string.IsNullOrEmpty(profilesDir) && IsValidProfileSlug(profile.Id))
+            {
+                string path = ResolveSafeProfilePath(profilesDir, profile.Id);
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    try
+                    {
+                        IDictionary<string, object> doc = ParseJsonObject(ReadTextShared(path));
+                        if (doc != null)
+                        {
+                            doc["cloudSyncedUtc"] = res.UpdatedUtc;
+                            WriteTextAtomic(path, CreateSerializer().Serialize(doc));
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            return res;
+        }
+
+        public static CloudVaultLookupResult LookupCloudVaultProfiles(string vaultHash)
+        {
+            CloudVaultLookupResult res = new CloudVaultLookupResult();
+            if (string.IsNullOrEmpty(vaultHash) || vaultHash.Length != 64)
+            {
+                res.Error = "Invalid Cloud Vault hardware hash.";
+                return res;
+            }
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["vaultHash"] = vaultHash.Trim().ToLowerInvariant();
+
+            int status;
+            string err;
+            IDictionary<string, object> resp = PostCloudVaultJson("lookup", payload, 12000, out status, out err);
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                res.Ok = false;
+                res.Error = string.IsNullOrEmpty(err) ? "Cloud Vault lookup failed." : err;
+                return res;
+            }
+
+            res.Ok = true;
+            object profilesObj;
+            if (TryGetValueIgnoreCase(resp, "profiles", out profilesObj))
+            {
+                object[] arr = profilesObj as object[];
+                if (arr != null)
+                {
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        IDictionary<string, object> item = arr[i] as IDictionary<string, object>;
+                        if (item == null) continue;
+                        CloudVaultProfile cp = ParseCloudVaultProfile(item);
+                        if (cp != null) res.Profiles.Add(cp);
+                    }
+                }
+            }
+            return res;
+        }
+
+        public static CloudVaultProfile ParseCloudVaultProfile(IDictionary<string, object> d)
+        {
+            if (d == null) return null;
+            CloudVaultProfile cp = new CloudVaultProfile();
+            cp.ProfileSlug = SanitizeProfileSlug(GetString(d, "profileSlug", string.Empty));
+            cp.ProfileLabel = GetString(d, "profileLabel", cp.ProfileSlug);
+            cp.Notes = GetString(d, "notes", string.Empty);
+            cp.BclkMhz = GetNullableDouble(d, "bclkMhz");
+            cp.TuningProfile = GetString(d, "tuningProfile", "Custom");
+            cp.CpuName = GetString(d, "cpuName", "AMD Ryzen AM5");
+            cp.Cpuid = GetString(d, "cpuid", string.Empty);
+            cp.PhysicalCores = GetInt(d, "physicalCores", 0);
+            cp.Ccds = Math.Max(1, GetInt(d, "ccds", 1));
+            cp.IsX3d = GetBool(d, "isX3d", cp.CpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0);
+            cp.SiliconVector = GetString(d, "siliconVector", string.Empty);
+            cp.AvgFinalCo = GetDouble(d, "avgFinalCo", 0.0);
+            cp.CoSummary = GetString(d, "coSummary", string.Empty);
+            cp.PboMode = GetString(d, "pboMode", "BIOS_Current");
+            cp.PboPpt = GetNullableInt(d, "pboPpt");
+            cp.PboTdc = GetNullableInt(d, "pboTdc");
+            cp.PboEdc = GetNullableInt(d, "pboEdc");
+            cp.PboFmaxMhz = GetNullableInt(d, "pboFmaxMhz");
+            cp.AllCoreOpsPerSec = GetNullableDouble(d, "allCoreOpsPerSec");
+            cp.PeakTempC = GetNullableDouble(d, "peakTempC");
+            cp.LotteryTier = GetString(d, "lotteryTier", string.Empty);
+            cp.LotteryPercentile = GetNullableInt(d, "lotteryPercentile");
+            cp.UpdatedUtc = GetString(d, "updatedUtc", string.Empty);
+            cp.Payload = GetDict(d, "payload");
+            return cp;
+        }
+
+        public static CloudVaultOperationResult DeleteCloudVaultProfiles(string vaultHash, string profileSlug, bool deleteAll)
+        {
+            CloudVaultOperationResult res = new CloudVaultOperationResult();
+            if (string.IsNullOrEmpty(vaultHash) || vaultHash.Length != 64)
+            {
+                res.Error = "Invalid Cloud Vault hardware hash.";
+                return res;
+            }
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["vaultHash"] = vaultHash.Trim().ToLowerInvariant();
+            if (deleteAll)
+            {
+                payload["deleteAll"] = true;
+            }
+            else
+            {
+                if (!IsValidProfileSlug(profileSlug))
+                {
+                    res.Error = "Invalid profile slug for cloud deletion.";
+                    return res;
+                }
+                payload["profileSlug"] = profileSlug;
+            }
+
+            int status;
+            string err;
+            IDictionary<string, object> resp = PostCloudVaultJson("delete", payload, 12000, out status, out err);
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                res.Ok = false;
+                res.Error = string.IsNullOrEmpty(err) ? "Cloud Vault delete failed." : err;
+                return res;
+            }
+
+            res.Ok = true;
+            res.AffectedCount = GetInt(resp, "deleted", 0);
+            return res;
+        }
+
+        public static Dictionary<string, object> ReconstructStateFromCloudVaultProfile(CloudVaultProfile cp)
+        {
+            IDictionary<string, object> pl = cp.Payload;
+            string mbVendor = pl != null ? GetString(pl, "mbVendor", string.Empty) : string.Empty;
+            string mbName = pl != null ? GetString(pl, "mbName", "AM5 Motherboard") : "AM5 Motherboard";
+            double effTemp = pl != null ? GetDouble(pl, "effectiveMaxTempC", 92.0) : 92.0;
+            int userSafetyAdd = pl != null ? ClampSafetyMargin(GetInt(pl, "userSafetyAddCo", 0)) : 0;
+            int safetyBuf = pl != null ? Math.Max(0, Math.Min(15, GetInt(pl, "safetyBufferCo", 2))) : 2;
+            string pboMode = pl != null ? GetString(pl, "pboMode", cp.PboMode) : cp.PboMode;
+            int? ppt = pl != null ? (GetNullableInt(pl, "pboPpt") ?? cp.PboPpt) : cp.PboPpt;
+            int? tdc = pl != null ? (GetNullableInt(pl, "pboTdc") ?? cp.PboTdc) : cp.PboTdc;
+            int? edc = pl != null ? (GetNullableInt(pl, "pboEdc") ?? cp.PboEdc) : cp.PboEdc;
+            int? fmax = pl != null ? (GetNullableInt(pl, "pboFmaxMhz") ?? cp.PboFmaxMhz) : cp.PboFmaxMhz;
+
+            Dictionary<string, object> coresDict = new Dictionary<string, object>();
+            object coresObj;
+            if (pl != null && TryGetValueIgnoreCase(pl, "cores", out coresObj) && coresObj is object[])
+            {
+                object[] arr = (object[])coresObj;
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    IDictionary<string, object> cd = arr[i] as IDictionary<string, object>;
+                    if (cd == null) continue;
+                    int lc = GetInt(cd, "logicalCore", i);
+                    int disc = GetInt(cd, "discoveredFinalCo", GetInt(cd, "finalRecommendedCo", 0));
+                    int adj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
+                    int fin = ResolveEffectiveCo(disc, userSafetyAdd, adj);
+                    Dictionary<string, object> cMap = new Dictionary<string, object>();
+                    cMap["logicalCore"] = lc;
+                    cMap["physicalSlot"] = GetInt(cd, "physicalSlot", lc);
+                    cMap["ccd"] = GetInt(cd, "ccd", 0);
+                    cMap["cppcPerfRank"] = GetInt(cd, "cppcPerfRank", 0);
+                    cMap["discoveredFinalCo"] = disc;
+                    cMap["userAdjustCo"] = adj;
+                    cMap["finalRecommendedCo"] = fin;
+                    coresDict[lc.ToString(CultureInfo.InvariantCulture)] = cMap;
+                }
+            }
+
+            // Fallback: reconstruct per-core map from coSummary ("0:-36,1:-36,...") if payload.cores was empty
+            if (coresDict.Count == 0 && !string.IsNullOrEmpty(cp.CoSummary))
+            {
+                string[] parts = cp.CoSummary.Split(',');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string[] kv = parts[i].Trim().Split(':');
+                    if (kv.Length != 2) continue;
+                    int lc;
+                    int co;
+                    if (int.TryParse(kv[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out lc) &&
+                        int.TryParse(kv[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out co))
+                    {
+                        Dictionary<string, object> cMap = new Dictionary<string, object>();
+                        cMap["logicalCore"] = lc;
+                        cMap["physicalSlot"] = lc;
+                        cMap["ccd"] = (cp.Ccds > 1 && cp.PhysicalCores > 0 && lc >= (cp.PhysicalCores / cp.Ccds)) ? 1 : 0;
+                        cMap["cppcPerfRank"] = 0;
+                        cMap["discoveredFinalCo"] = co;
+                        cMap["userAdjustCo"] = 0;
+                        cMap["finalRecommendedCo"] = ResolveEffectiveCo(co, userSafetyAdd, 0);
+                        coresDict[lc.ToString(CultureInfo.InvariantCulture)] = cMap;
+                    }
+                }
+            }
+
+            int physCores = cp.PhysicalCores > 0 ? cp.PhysicalCores : coresDict.Count;
+            string utcStamp = string.IsNullOrEmpty(cp.UpdatedUtc)
+                ? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                : cp.UpdatedUtc;
+
+            Dictionary<string, object> hw = new Dictionary<string, object>();
+            hw["cpuName"] = string.IsNullOrEmpty(cp.CpuName) ? "AMD Ryzen AM5" : cp.CpuName;
+            hw["cpuid"] = cp.Cpuid ?? string.Empty;
+            hw["physicalCores"] = physCores;
+            hw["logicalThreads"] = physCores * 2;
+            hw["ccds"] = Math.Max(1, cp.Ccds);
+            hw["isX3d"] = cp.IsX3d;
+            hw["mbVendor"] = mbVendor;
+            hw["mbName"] = mbName;
+            hw["effectiveMaxTempC"] = effTemp;
+            hw["coMax"] = 5;
+
+            Dictionary<string, object> pbo = new Dictionary<string, object>();
+            pbo["selectedName"] = string.IsNullOrEmpty(pboMode) ? "BIOS_Current" : pboMode;
+            pbo["ppt"] = ppt.HasValue ? (object)ppt.Value : null;
+            pbo["tdc"] = tdc.HasValue ? (object)tdc.Value : null;
+            pbo["edc"] = edc.HasValue ? (object)edc.Value : null;
+            pbo["fmaxMhz"] = fmax.HasValue ? (object)fmax.Value : null;
+
+            Dictionary<string, object> prog = new Dictionary<string, object>();
+            prog["phaseIndex"] = 8;
+            prog["totalPhases"] = 8;
+            prog["percentComplete"] = 100.0;
+            prog["activeStageLabel"] = "Restored from Cloud Vault";
+
+            Dictionary<string, object> state = new Dictionary<string, object>();
+            state["schemaVersion"] = 2;
+            state["status"] = "COMPLETED";
+            state["simulated"] = false;
+            state["profileName"] = string.IsNullOrEmpty(cp.TuningProfile) ? "Standard" : cp.TuningProfile;
+            state["currentPhase"] = "Phase7_FinalBenchmarkAndReport";
+            state["completedUtc"] = utcStamp;
+            state["updatedUtc"] = utcStamp;
+            state["safetyBufferCo"] = safetyBuf;
+            state["userSafetyAddCo"] = userSafetyAdd;
+            state["activeProfileId"] = cp.ProfileSlug;
+            state["activeProfileName"] = cp.ProfileLabel;
+            state["hardware"] = hw;
+            state["pboEnvelope"] = pbo;
+            state["progress"] = prog;
+            state["cores"] = coresDict;
+
+            if (cp.AllCoreOpsPerSec.HasValue || cp.PeakTempC.HasValue)
+            {
+                Dictionary<string, object> acb = new Dictionary<string, object>();
+                if (cp.AllCoreOpsPerSec.HasValue) acb["totalScoreOpsPerSec"] = cp.AllCoreOpsPerSec.Value;
+                if (cp.PeakTempC.HasValue) acb["peakTempC"] = cp.PeakTempC.Value;
+                Dictionary<string, object> fb = new Dictionary<string, object>();
+                fb["allCoreBench"] = acb;
+                state["finalBench"] = fb;
+            }
+
+            if (!string.IsNullOrEmpty(cp.LotteryTier) || cp.LotteryPercentile.HasValue)
+            {
+                Dictionary<string, object> sl = new Dictionary<string, object>();
+                sl["tier"] = cp.LotteryTier ?? string.Empty;
+                if (cp.LotteryPercentile.HasValue)
+                {
+                    sl["percentile"] = cp.LotteryPercentile.Value;
+                    sl["topPercent"] = Math.Max(1, 100 - cp.LotteryPercentile.Value);
+                }
+                state["siliconLottery"] = sl;
+            }
+
+            return state;
+        }
+
+        public static SavedProfileEntry RestoreCloudVaultProfile(
+            CloudVaultProfile cloudProf,
+            string repoRoot,
+            string stateDir,
+            string profilesDir,
+            bool activateNow,
+            int addSafetyMargin,
+            CpuIdentity liveCpu,
+            bool invokePowerShellSync,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (cloudProf == null)
+            {
+                errorMsg = "No cloud profile selected.";
+                return null;
+            }
+
+            Dictionary<string, object> stateDict = ReconstructStateFromCloudVaultProfile(cloudProf);
+            IDictionary<string, object> coresDict = GetDict(stateDict, "cores");
+            if (coresDict == null || coresDict.Count == 0)
+            {
+                errorMsg = "Cloud backup does not contain valid per-core offsets.";
+                return null;
+            }
+
+            string slug = SanitizeProfileSlug(cloudProf.ProfileSlug);
+            string targetPath = ResolveSafeProfilePath(profilesDir, slug);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                errorMsg = "Invalid cloud profile slug.";
+                return null;
+            }
+
+            double bclk = cloudProf.BclkMhz.HasValue ? cloudProf.BclkMhz.Value : 100.0;
+            Dictionary<string, object> doc = BuildSavedProfileDocument(
+                stateDict,
+                slug,
+                string.IsNullOrEmpty(cloudProf.ProfileLabel) ? slug : cloudProf.ProfileLabel,
+                cloudProf.Notes,
+                bclk,
+                cloudProf.UpdatedUtc,
+                cloudProf.UpdatedUtc);
+
+            try
+            {
+                WriteTextAtomic(targetPath, CreateSerializer().Serialize(doc));
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to save restored cloud profile locally: " + ex.Message;
+                return null;
+            }
+
+            SavedProfileEntry restored = ParseSavedProfileDict(doc, targetPath, liveCpu ?? GetLiveCpuIdentity());
+            if (activateNow)
+            {
+                string actErr;
+                if (!ActivateSavedProfile(repoRoot, stateDir, profilesDir, slug, addSafetyMargin, false, liveCpu, invokePowerShellSync, out actErr))
+                {
+                    errorMsg = "Saved locally, but activation was blocked: " + actErr;
+                    return restored;
+                }
+            }
+            return restored;
+        }
+
         public static void ApplySampleShowcase(AppSnapshot snap)
         {
             UndervoltyState st = new UndervoltyState();
             st.HasState = true;
             st.IsSampleShowcase = true;
             st.Status = "COMPLETED";
-            st.ProfileName = "Standard";
-            st.UpgradedFromProfile = "Express";
+            st.ProfileName = "Overnight";
+            st.UpgradedFromProfile = "Standard";
             st.CurrentPhase = "Phase7_FinalBenchmarkAndReport";
-            st.CompletedUtc = DateTime.UtcNow.AddHours(-2).ToString("O");
+            st.CompletedUtc = DateTime.UtcNow.AddHours(-2).ToString("O", CultureInfo.InvariantCulture);
             st.UpdatedUtc = st.CompletedUtc;
-            st.SafetyBufferCo = 2;
+            st.SafetyBufferCo = 1;
             st.UserSafetyAddCo = 1;
-            st.SoakHours = 0.50;
+            st.SoakHours = 3.00;
+            st.AllCoreOpsPerSec = 78420.0;
+            st.PeakTempC = 86.4;
+            st.ActiveProfileId = "9950x3d-overnight-vcache";
+            st.ActiveProfileName = "9950X3D — Overnight V-Cache";
             st.HasBaselineAndPbo = true;
 
             st.Hardware.CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor";
@@ -1628,7 +3557,7 @@ namespace Undervolty.App
             st.PboEnvelope.Tdc = 150;
             st.PboEnvelope.Edc = 210;
 
-            st.Progress.PhaseIndex = 7;
+            st.Progress.PhaseIndex = 8;
             st.Progress.TotalPhases = 8;
             st.Progress.PercentComplete = 100.0;
             st.Progress.EtaText = "Completed";
@@ -1655,6 +3584,8 @@ namespace Undervolty.App
                 cr.FinalRecommendedCo = ResolveEffectiveCo(discovered[i], st.UserSafetyAddCo, adj[i]);
                 st.Cores.Add(cr);
             }
+            st.CoSummary = BuildCoSummaryFromCores(st.Cores);
+            st.SiliconVector = BuildSiliconVectorFromCores(st.Cores);
 
             snap.State = st;
             snap.LiveCpu = new CpuIdentity
@@ -1670,41 +3601,49 @@ namespace Undervolty.App
             snap.BootMeta.Exists = true;
             snap.BootMeta.Installed = true;
             snap.BootMeta.Status = "ACTIVE";
-            snap.BootMeta.ProfileName = "Standard";
+            snap.BootMeta.ProfileName = "Overnight";
             snap.BootMeta.CpuName = st.Hardware.CpuName;
             snap.BootMeta.UserSafetyAddCo = st.UserSafetyAddCo;
-            snap.BootMeta.LastVerifiedStableUtc = DateTime.UtcNow.AddMinutes(-24).ToString("O");
+            snap.BootMeta.LastVerifiedStableUtc = DateTime.UtcNow.AddMinutes(-24).ToString("O", CultureInfo.InvariantCulture);
             snap.BootMeta.LastGuardStatus = "VERIFIED_STABLE";
             snap.TrayRunRegistered = true;
             snap.TaskManagerStartupApproved = true;
             snap.StartupAutoApplyEffective = true;
+            snap.ActiveSavedProfileId = "9950x3d-overnight-vcache";
+            snap.ActiveSavedProfileName = "9950X3D — Overnight V-Cache";
+            snap.ActiveSavedProfileBclk = 100.0;
+            snap.TelemetryConsent = new TelemetryConsentInfo { HasDecision = true, OptedIn = true, Source = "Showcase" };
+            snap.CloudVaultHashPrefix = "e19963d9";
+            snap.IsCloudShowcaseSynced = true;
+
+            PopulateSampleVaultProfiles(snap, false);
 
             snap.RunHistory = new List<RunHistoryEntry>
             {
                 new RunHistoryEntry
                 {
                     Id = "sample-1",
-                    CompletedUtc = DateTime.UtcNow.AddHours(-2).ToString("O"),
-                    ProfileName = "Standard",
-                    UpgradedFromProfile = "Express",
+                    CompletedUtc = DateTime.UtcNow.AddHours(-2).ToString("O", CultureInfo.InvariantCulture),
+                    ProfileName = "Overnight",
+                    UpgradedFromProfile = "Standard",
                     CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
                     PhysicalCores = 16,
                     AvgFinalCo = -27.1,
                     CoMap = "0:-27,1:-31,2:-29,3:-33,4:-28,5:-30,6:-32,7:-25,8:-23,9:-25,10:-27,11:-21,12:-24,13:-28,14:-26,15:-22",
-                    SoakHours = 0.5,
+                    SoakHours = 3.0,
                     SiliconTier = "Gold",
                     SiliconTopPercent = 12.0
                 },
                 new RunHistoryEntry
                 {
                     Id = "sample-2",
-                    CompletedUtc = DateTime.UtcNow.AddDays(-2).ToString("O"),
-                    ProfileName = "Express",
+                    CompletedUtc = DateTime.UtcNow.AddDays(-2).ToString("O", CultureInfo.InvariantCulture),
+                    ProfileName = "Standard",
                     CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
                     PhysicalCores = 16,
                     AvgFinalCo = -28.0,
                     CoMap = "0:-28,1:-32,2:-30,3:-34,4:-29,5:-31,6:-33,7:-27,8:-24,9:-26,10:-28,11:-22,12:-25,13:-29,14:-27,15:-23",
-                    SoakHours = 0.08,
+                    SoakHours = 0.50,
                     SiliconTier = "Gold",
                     SiliconTopPercent = 14.0
                 }
@@ -1712,10 +3651,283 @@ namespace Undervolty.App
 
             snap.RecentEvents = new List<LogEventEntry>
             {
-                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-2).ToString("O"), Level = "SUCCESS", Phase = "Phase7", Message = "Final verification passed — 0 WHEA errors across 16 cores (CCD0 V-Cache & CCD1 Freq)." },
-                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-2).AddMinutes(-15).ToString("O"), Level = "INFO", Phase = "Phase6", Message = "30m idle + thermal cycle soak completed cleanly (max die 86.4C < 90.0C cap)." },
-                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-3).ToString("O"), Level = "INFO", Phase = "Phase4", Message = "Deepened from Express tune — skipped Phases 0-3 and preserved PBO High_200W." }
+                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-2).ToString("O", CultureInfo.InvariantCulture), Level = "SUCCESS", Phase = "Phase7", Message = "Final verification passed — 0 WHEA errors across 16 cores (CCD0 V-Cache & CCD1 Freq)." },
+                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-2).AddMinutes(-15).ToString("O", CultureInfo.InvariantCulture), Level = "INFO", Phase = "Phase6", Message = "3.0h idle + thermal cycle soak completed cleanly (max die 86.4C < 90.0C cap)." },
+                new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-3).ToString("O", CultureInfo.InvariantCulture), Level = "INFO", Phase = "Phase4", Message = "Deepened from Standard tune — skipped Phases 0-3 and preserved PBO High_200W." }
             };
+        }
+
+        /// <summary>
+        /// Builds the clean, anonymized Profile Vault &amp; Cloud showcase snapshot for Tab 2 screenshots.
+        /// </summary>
+        public static void ApplyProfileVaultShowcase(AppSnapshot snap)
+        {
+            ApplySampleShowcase(snap);
+
+            UndervoltyState st = snap.State;
+            st.ProfileName = "Overnight";
+            st.UserSafetyAddCo = 0;
+            st.AllCoreOpsPerSec = 34547.0;
+            st.PeakTempC = 61.5;
+            st.Hardware.CpuName = "AMD Ryzen 5 8400F 6-Core Processor";
+            st.Hardware.CodeName = "Phoenix";
+            st.Hardware.Cpuid = "00A70F52";
+            st.Hardware.ArchGeneration = "Zen4";
+            st.Hardware.IsX3d = false;
+            st.Hardware.Ccds = 1;
+            st.Hardware.PhysicalCores = 6;
+            st.Hardware.LogicalThreads = 12;
+            st.Hardware.MbVendor = "ASUSTeK COMPUTER INC.";
+            st.Hardware.MbName = "ROG STRIX B650E-E GAMING WIFI";
+            st.Hardware.EffectiveMaxTempC = 92.0;
+            st.SiliconLottery.Tier = "Diamond Silicon";
+            st.SiliconLottery.TopPercent = 5.0;
+            st.SiliconLottery.Percentile = 95.0;
+            st.ActiveProfileId = "bclk2-100-0-daily-36";
+            st.ActiveProfileName = "BCLK2 100.0 — Daily -36";
+
+            st.Cores.Clear();
+            for (int i = 0; i < 6; i++)
+            {
+                CoreRecord cr = new CoreRecord();
+                cr.LogicalCore = i;
+                cr.Ccd = 0;
+                cr.CcdLabel = "CCD0";
+                cr.PhysicalSlot = i;
+                cr.CppcPerfRank = 208;
+                cr.DiscoveredFinalCo = -36;
+                cr.UserAdjustCo = 0;
+                cr.FinalRecommendedCo = -36;
+                st.Cores.Add(cr);
+            }
+            st.CoSummary = BuildCoSummaryFromCores(st.Cores);
+
+            snap.LiveCpu = new CpuIdentity
+            {
+                CpuName = st.Hardware.CpuName,
+                Cpuid = st.Hardware.Cpuid,
+                PhysicalCores = 6,
+                LogicalThreads = 12
+            };
+            snap.ActiveSavedProfileId = "bclk2-100-0-daily-36";
+            snap.ActiveSavedProfileName = "BCLK2 100.0 — Daily -36";
+            snap.ActiveSavedProfileBclk = 100.0;
+            snap.BootMeta.CpuName = st.Hardware.CpuName;
+            snap.BootMeta.ProfileName = "Overnight";
+            snap.BootMeta.UserSafetyAddCo = 0;
+
+            PopulateSampleVaultProfiles(snap, true);
+        }
+
+        private static void PopulateSampleVaultProfiles(AppSnapshot snap, bool bclkShowcaseActive)
+        {
+            string utc1 = DateTime.UtcNow.AddHours(-1).ToString("O", CultureInfo.InvariantCulture);
+            string utc2 = DateTime.UtcNow.AddHours(-6).ToString("O", CultureInfo.InvariantCulture);
+            string utc3 = DateTime.UtcNow.AddDays(-2).ToString("O", CultureInfo.InvariantCulture);
+            string utc4 = DateTime.UtcNow.AddDays(-5).ToString("O", CultureInfo.InvariantCulture);
+
+            SavedProfileEntry pBclk105 = new SavedProfileEntry
+            {
+                Id = "bclk2-105-5-5-22-ghz-max",
+                Name = "BCLK2 105.5 — 5.22 GHz Max",
+                Notes = "BCLK2 = 105.5 MHz, PBO +200, Scalar 1x, EXPO 6000",
+                BclkMhz = 105.5,
+                SavedUtc = utc1,
+                CloudSyncedUtc = utc1,
+                CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                Cpuid = "00A70F52",
+                PhysicalCores = 6,
+                Ccds = 1,
+                IsX3d = false,
+                TuningProfile = "Overnight",
+                AvgCo = -33.5,
+                MinCo = -35,
+                MaxCo = -32,
+                CoSummary = "0:-34,1:-35,2:-33,3:-34,4:-33,5:-32",
+                PboMode = "High_160W",
+                PboPpt = 160,
+                PboTdc = 120,
+                PboEdc = 190,
+                FmaxMhz = 5220,
+                AllCoreOpsPerSec = 36240.0,
+                YcMultiSec = 5.712,
+                PeakTempC = 64.8,
+                LotteryTier = "Diamond Silicon",
+                LotteryPercentile = 95,
+                MatchesLiveCpu = bclkShowcaseActive,
+                IsActiveMatch = false
+            };
+
+            SavedProfileEntry pBclk100 = new SavedProfileEntry
+            {
+                Id = "bclk2-100-0-daily-36",
+                Name = "BCLK2 100.0 — Daily -36",
+                Notes = "Stock 100.0 MHz BCLK, Quiet Daily Driver (3h Soak)",
+                BclkMhz = 100.0,
+                SavedUtc = utc2,
+                CloudSyncedUtc = utc2,
+                CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                Cpuid = "00A70F52",
+                PhysicalCores = 6,
+                Ccds = 1,
+                IsX3d = false,
+                TuningProfile = "Overnight",
+                AvgCo = -36.0,
+                MinCo = -36,
+                MaxCo = -36,
+                CoSummary = "0:-36,1:-36,2:-36,3:-36,4:-36,5:-36",
+                PboMode = "BIOS_Current",
+                FmaxMhz = 4950,
+                AllCoreOpsPerSec = 34547.0,
+                YcMultiSec = 6.013,
+                PeakTempC = 61.5,
+                LotteryTier = "Diamond Silicon",
+                LotteryPercentile = 95,
+                MatchesLiveCpu = bclkShowcaseActive,
+                IsActiveMatch = bclkShowcaseActive
+            };
+
+            SavedProfileEntry p9950 = new SavedProfileEntry
+            {
+                Id = "9950x3d-overnight-vcache",
+                Name = "9950X3D — Overnight V-Cache",
+                Notes = "Dual-CCD X3D: CCD0 -30.5 avg, CCD1 -25.5 avg, High_200W",
+                BclkMhz = 100.0,
+                SavedUtc = utc3,
+                CloudSyncedUtc = bclkShowcaseActive ? string.Empty : utc3,
+                CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
+                Cpuid = "00B40F40",
+                PhysicalCores = 16,
+                Ccds = 2,
+                IsX3d = true,
+                TuningProfile = "Overnight",
+                AvgCo = -27.1,
+                MinCo = -33,
+                MaxCo = -21,
+                CoSummary = "0:-27,1:-31,2:-29,3:-33,4:-28,5:-30,6:-32,7:-25,8:-23,9:-25,10:-27,11:-21,12:-24,13:-28,14:-26,15:-22",
+                PboMode = "High_200W",
+                PboPpt = 200,
+                PboTdc = 150,
+                PboEdc = 210,
+                AllCoreOpsPerSec = 78420.0,
+                PeakTempC = 86.4,
+                LotteryTier = "Gold Silicon",
+                LotteryPercentile = 88,
+                MatchesLiveCpu = !bclkShowcaseActive,
+                IsActiveMatch = !bclkShowcaseActive
+            };
+
+            SavedProfileEntry pExpress = new SavedProfileEntry
+            {
+                Id = "stock-bclk-standard-baseline",
+                Name = "Stock BCLK — Standard Baseline",
+                Notes = "Initial 2.5h Standard run before Overnight deepening",
+                BclkMhz = 100.0,
+                SavedUtc = utc4,
+                CloudSyncedUtc = bclkShowcaseActive ? utc4 : string.Empty,
+                CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                Cpuid = "00A70F52",
+                PhysicalCores = 6,
+                Ccds = 1,
+                IsX3d = false,
+                TuningProfile = "Standard",
+                AvgCo = -35.0,
+                MinCo = -35,
+                MaxCo = -35,
+                CoSummary = "0:-35,1:-35,2:-35,3:-35,4:-35,5:-35",
+                PboMode = "BIOS_Current",
+                FmaxMhz = 4950,
+                AllCoreOpsPerSec = 34210.0,
+                PeakTempC = 60.2,
+                LotteryTier = "Diamond Silicon",
+                LotteryPercentile = 92,
+                MatchesLiveCpu = bclkShowcaseActive,
+                IsActiveMatch = false
+            };
+
+            snap.SavedProfiles = new List<SavedProfileEntry> { pBclk105, pBclk100, p9950, pExpress };
+
+            if (bclkShowcaseActive)
+            {
+                snap.CloudProfiles = new List<CloudVaultProfile>
+                {
+                    new CloudVaultProfile
+                    {
+                        ProfileSlug = pBclk105.Id,
+                        ProfileLabel = pBclk105.Name,
+                        Notes = pBclk105.Notes,
+                        BclkMhz = pBclk105.BclkMhz,
+                        TuningProfile = pBclk105.TuningProfile,
+                        CpuName = pBclk105.CpuName,
+                        Cpuid = pBclk105.Cpuid,
+                        PhysicalCores = pBclk105.PhysicalCores,
+                        Ccds = pBclk105.Ccds,
+                        AvgFinalCo = pBclk105.AvgCo,
+                        CoSummary = pBclk105.CoSummary,
+                        AllCoreOpsPerSec = pBclk105.AllCoreOpsPerSec,
+                        PeakTempC = pBclk105.PeakTempC,
+                        UpdatedUtc = utc1
+                    },
+                    new CloudVaultProfile
+                    {
+                        ProfileSlug = pBclk100.Id,
+                        ProfileLabel = pBclk100.Name,
+                        Notes = pBclk100.Notes,
+                        BclkMhz = pBclk100.BclkMhz,
+                        TuningProfile = pBclk100.TuningProfile,
+                        CpuName = pBclk100.CpuName,
+                        Cpuid = pBclk100.Cpuid,
+                        PhysicalCores = pBclk100.PhysicalCores,
+                        Ccds = pBclk100.Ccds,
+                        AvgFinalCo = pBclk100.AvgCo,
+                        CoSummary = pBclk100.CoSummary,
+                        AllCoreOpsPerSec = pBclk100.AllCoreOpsPerSec,
+                        PeakTempC = pBclk100.PeakTempC,
+                        UpdatedUtc = utc2
+                    },
+                    new CloudVaultProfile
+                    {
+                        ProfileSlug = pExpress.Id,
+                        ProfileLabel = pExpress.Name,
+                        Notes = pExpress.Notes,
+                        BclkMhz = pExpress.BclkMhz,
+                        TuningProfile = pExpress.TuningProfile,
+                        CpuName = pExpress.CpuName,
+                        Cpuid = pExpress.Cpuid,
+                        PhysicalCores = pExpress.PhysicalCores,
+                        Ccds = pExpress.Ccds,
+                        AvgFinalCo = pExpress.AvgCo,
+                        CoSummary = pExpress.CoSummary,
+                        AllCoreOpsPerSec = pExpress.AllCoreOpsPerSec,
+                        PeakTempC = pExpress.PeakTempC,
+                        UpdatedUtc = utc4
+                    }
+                };
+            }
+            else
+            {
+                snap.CloudProfiles = new List<CloudVaultProfile>
+                {
+                    new CloudVaultProfile
+                    {
+                        ProfileSlug = p9950.Id,
+                        ProfileLabel = p9950.Name,
+                        Notes = p9950.Notes,
+                        BclkMhz = p9950.BclkMhz,
+                        TuningProfile = p9950.TuningProfile,
+                        CpuName = p9950.CpuName,
+                        Cpuid = p9950.Cpuid,
+                        PhysicalCores = p9950.PhysicalCores,
+                        Ccds = p9950.Ccds,
+                        IsX3d = true,
+                        AvgFinalCo = p9950.AvgCo,
+                        CoSummary = p9950.CoSummary,
+                        AllCoreOpsPerSec = p9950.AllCoreOpsPerSec,
+                        PeakTempC = p9950.PeakTempC,
+                        UpdatedUtc = utc3
+                    }
+                };
+            }
         }
 
         // Dictionary extraction helpers (case-insensitive fallback)

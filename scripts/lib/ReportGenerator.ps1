@@ -22,7 +22,7 @@ function Format-PctDelta {
         (($Final - $Base) / $Base) * 100.0
     }
     $sign = if ($pct -ge 0) { '+' } else { '' }
-    return ('{0}{1:F2}%' -f $sign, $pct)
+    return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}{1:F2}%', $sign, $pct)
 }
 
 function Format-DurationMinutes {
@@ -356,7 +356,7 @@ function Export-FinalArtifacts {
 
     $fmtTemp = {
         param([double]$t)
-        if ($t -gt 0) { return ('{0:F1}°C' -f $t) }
+        if ($t -gt 0) { return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}°C', $t) }
         return '—'
     }
 
@@ -457,8 +457,8 @@ function Export-FinalArtifacts {
     [void]$md.AppendLine("|---|---:|---:|---:|---:|---:|")
 
     if ($acBase -gt 0 -or $acFin -gt 0) {
-        $acBaseFmt = if ($acBase -gt 0) { ('{0:N0}' -f $acBase) } else { '—' }
-        $acFinFmt = if ($acFin -gt 0) { ('{0:N0}' -f $acFin) } else { '—' }
+        $acBaseFmt = if ($acBase -gt 0) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:N0}', $acBase) } else { '—' }
+        $acFinFmt = if ($acFin -gt 0) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:N0}', $acFin) } else { '—' }
         [void]$md.AppendLine("| Built-in All-Core MicroBench (ops/s) | $acBaseFmt | $acFinFmt | **$(Format-PctDelta -Base $acBase -Final $acFin)** | $(& $fmtTemp $acBaseT) | $(& $fmtTemp $acFinT) |")
     }
     if ($cbMcBase -gt 0 -or $cbMcFin -gt 0) {
@@ -491,7 +491,12 @@ function Export-FinalArtifacts {
     $pboScalarVal = Get-Prop $pbo 'scalar' 1
     $pboFmaxVal = Get-Prop $pbo 'fmaxMhz' (Get-Prop $hw 'initialFmaxMhz' 'Auto')
     [void]$md.AppendLine("4. Set **Precision Boost Overdrive Scalar Ctrl** = ``Auto`` (or ``Manual -> ${pboScalarVal}X``).")
-    [void]$md.AppendLine("5. Set **CPU Boost Clock Override** = ``Enabled (Positive)`` -> keep the same boost override used during this run (target FMax ``${pboFmaxVal} MHz``).")
+    $is7000X3d = $isX3d -and ($archGen -eq 'Zen4' -or $cpuName -match '7\d{3}X3D')
+    if ($is7000X3d) {
+        [void]$md.AppendLine("5. Set **CPU Boost Clock Override** = ``Auto`` *(locked on Ryzen 7000X3D V-Cache CPUs)*.")
+    } else {
+        [void]$md.AppendLine("5. Set **CPU Boost Clock Override** = ``Enabled (Positive)`` -> keep the same boost override used during this run (target FMax ``${pboFmaxVal} MHz``).")
+    }
     [void]$md.AppendLine("6. Set **Platform Thermal Throttle Ctrl** = ``Manual`` -> ``$([int]$effMaxTemp)`` °C$(if ($isX3d) { ' *(X3D V-Cache safe cap)*' } else { ' (or Auto)' }).")
     [void]$md.AppendLine("7. Open **$($biosGuide.CurveOptimizerPath)** -> set **Curve Optimizer** = ``Per Core``:")
     foreach ($r in $coreRows) {
@@ -528,7 +533,7 @@ function Export-FinalArtifacts {
                         else { '—' }
             $hAc = Get-Prop $h 'allCoreOpsPerSec' $null
             $hYc = Get-Prop $h 'yc250mSec' $null
-            $hAcStr = if ($null -ne $hAc) { ([Math]::Round([double]$hAc, 0)).ToString('N0') } else { '—' }
+            $hAcStr = if ($null -ne $hAc) { ([Math]::Round([double]$hAc, 0)).ToString('N0', [System.Globalization.CultureInfo]::InvariantCulture) } else { '—' }
             $hYcStr = if ($null -ne $hYc) { "$([Math]::Round([double]$hYc, 3))s" } else { '—' }
             [void]$md.AppendLine("| $hTs | $hCpu | $hProfDisp | $(Get-Prop $h 'soakHours' 0)h | **$(Get-Prop $h 'avgFinalCo' 0)** | ``$(Get-Prop $h 'coMap' '')`` | $hRankStr | $hAcStr | $hYcStr | $(Get-Prop $h 'hardCrashes' 0) / $(Get-Prop $h 'softErrors' 0) |")
         }

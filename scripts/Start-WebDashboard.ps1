@@ -36,18 +36,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\QrCode.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
+. (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
 
-$cfg = Get-UndervoltConfig
-if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
-    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
-    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
-    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
-}
+$cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
 $script:DoctorCache = $null
 $script:DoctorCacheUtc = [DateTime]::MinValue
@@ -188,7 +179,74 @@ function Get-StatusApiPayload {
     }
 
     $rawJson = Read-TextShared -Path $statePath
-    $state = $rawJson | ConvertFrom-Json -AsHashtable
+    $state = $null
+    if (-not [string]::IsNullOrWhiteSpace($rawJson)) {
+        try { $state = $rawJson | ConvertFrom-Json -AsHashtable } catch { $state = $null }
+    }
+    if ($null -eq $state) {
+        # Brief retry in case an atomic state swap was mid-move on Windows NTFS
+        Start-Sleep -Milliseconds 40
+        $rawJson = Read-TextShared -Path $statePath
+        if (-not [string]::IsNullOrWhiteSpace($rawJson)) {
+            try { $state = $rawJson | ConvertFrom-Json -AsHashtable } catch { $state = $null }
+        }
+    }
+    if ($null -eq $state) {
+        return [ordered]@{
+            ok                        = $true
+            hasState                  = $false
+            status                    = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
+            currentPhase              = if ($isRunActive) { 'Updating' } else { 'Idle' }
+            profileName               = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
+            upgradedFromProfile       = ''
+            upgradableTargets         = @()
+            completedSourceProfile    = ''
+            liveCpuName               = $liveHw.CpuName
+            livePhysicalCores         = $liveHw.PhysicalCores
+            liveLogicalThreads        = $liveHw.LogicalThreads
+            cpuMismatchWithSavedState = $false
+            cpuMismatchReason         = ''
+            userSafetyAddCo           = 0
+            lanBound                  = [bool]$script:LanBound
+            lanUrl                    = $lanUrlVal
+            activeProcessRunning      = $isRunActive
+            activePids                = $activePidsList
+            staticReportAvailable     = (Test-Path -Path $dashPath)
+            finalReportAvailable      = (Test-Path -Path $mdPath)
+            applyScriptAvailable      = (Test-Path -Path $applyPath)
+            bootAutoApplyEnabled      = $bootAutoEnabled
+            bootAutoApplyStatus       = $bootStatus
+            bootAutoApplyMeta         = $bootMetaObj
+            postCrashAlert            = $bootStatus.postCrashAlert
+            runHistory                = $runHistoryList
+            telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
+            siliconLottery            = $null
+            canSubmitTelemetry        = $false
+            publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
+            ramAdvisory               = Get-CachedRamAdvisory
+            biosGuide                 = $null
+            biosCheatSheetText        = ''
+            biosCheatSheetQrUrl       = ''
+            biosCheatSheetQrSvg       = ''
+            timestampUtc              = [DateTime]::UtcNow.ToString('O')
+            progress                  = [ordered]@{
+                phaseIndex            = 0
+                totalPhases           = 8
+                percentComplete       = 0
+                estimatedRemainingMin = $null
+                etaText               = if ($isRunActive) { 'Updating...' } else { 'Ready' }
+                activeStageLabel      = if ($isRunActive) { 'Syncing state...' } else { 'Ready to start' }
+            }
+            hardware                  = $null
+            cores                     = @()
+            pboEnvelope               = $null
+            soak                      = $null
+            baseline                  = $null
+            finalBench                = $null
+            crashHistory              = @()
+            abortReason               = ''
+        }
+    }
     $hw = Get-Prop $state 'hardware' $null
     $hwMatch = Test-StateMatchesHardware -State $state -LiveIdentity $liveHw
     $cpuMismatch = [bool]$hwMatch.IsCpuMismatch
@@ -2187,6 +2245,33 @@ function Invoke-HandleRequest {
             $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
             $result = Invoke-TelemetrySubmitApi -BodyText $bodyText
             Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
+            return
+        }
+        if ($method -eq 'GET' -and $path -eq '/api/profiles') {
+            $savedProfs = @(Get-SavedProfiles -Config $cfg)
+            $liveHwP = Get-LiveProcessorIdentity
+            $profOut = [System.Collections.Generic.List[object]]::new()
+            foreach ($sp in $savedProfs) {
+                $spState = Get-Prop $sp 'state' $null
+                $spMatch = if ($null -ne $spState) { Test-StateMatchesHardware -State $spState -LiveIdentity $liveHwP } else { $null }
+                $profOut.Add([ordered]@{
+                    id               = [string](Get-Prop $sp 'id' '')
+                    name             = [string](Get-Prop $sp 'name' '')
+                    notes            = [string](Get-Prop $sp 'notes' '')
+                    bclkMhz          = ConvertTo-SafeBclkMhz -Value (Get-Prop $sp 'bclkMhz' 100.0)
+                    savedUtc         = Convert-IsoUtcString (Get-Prop $sp 'savedUtc' '')
+                    cloudSyncedUtc   = $( $csRaw = Get-Prop $sp 'cloudSyncedUtc' $null; if ($null -ne $csRaw -and (-not [string]::IsNullOrWhiteSpace([string]$csRaw))) { Convert-IsoUtcString $csRaw } else { $null } )
+                    cpuName          = [string](Get-Prop $sp 'cpuName' '')
+                    tuningProfile    = [string](Get-Prop $sp 'tuningProfile' '')
+                    avgCo            = [double](Get-Prop $sp 'avgCo' 0.0)
+                    coSummary        = [string](Get-Prop $sp 'coSummary' '')
+                    allCoreOpsPerSec = Get-Prop $sp 'allCoreOpsPerSec' $null
+                    peakTempC        = Get-Prop $sp 'peakTempC' $null
+                    matchesLiveCpu   = if ($null -ne $spMatch) { [bool]$spMatch.Matches } else { $false }
+                })
+            }
+            $profPayload = [ordered]@{ ok = $true; count = $profOut.Count; profiles = $profOut.ToArray() }
+            Send-HttpResponse -Response $res -StatusCode 200 -Body ($profPayload | ConvertTo-Json -Depth 6 -Compress)
             return
         }
         if ($method -eq 'GET' -and $path -eq '/api/doctor') {

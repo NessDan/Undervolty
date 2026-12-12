@@ -2,8 +2,14 @@
 Set-StrictMode -Version Latest
 
 function Get-SystemBootTimeUtc {
-    $os = Get-CimInstance -ClassName Win32_OperatingSystem
-    return $os.LastBootUpTime.ToUniversalTime()
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $os) {
+            $bt = Get-Prop $os 'LastBootUpTime' $null
+            if ($null -ne $bt) { return ([DateTime]$bt).ToUniversalTime() }
+        }
+    } catch {}
+    return [DateTime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64)
 }
 
 function Get-MaxDieTempC {
@@ -49,6 +55,52 @@ function Convert-ApicIdToLogicalCore {
     return -1
 }
 
+function ConvertFrom-WheaEventXml {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$XmlText = '',
+        [AllowEmptyString()][AllowNull()][string]$FallbackMessage = ''
+    )
+    $apicId = -1
+    $errorType = ''
+    $errorSource = ''
+
+    if (-not [string]::IsNullOrWhiteSpace($XmlText)) {
+        try {
+            $xml = [System.Xml.XmlDocument]::new()
+            $xml.LoadXml($XmlText)
+            $dataNodes = $xml.SelectNodes('//*[local-name()="Data"]')
+            if ($null -ne $dataNodes) {
+                foreach ($node in $dataNodes) {
+                    if ($null -eq $node -or (-not ($node -is [System.Xml.XmlElement]))) { continue }
+                    $attrName = [string]$node.GetAttribute('Name')
+                    if ([string]::IsNullOrWhiteSpace($attrName)) { continue }
+                    $textVal = ([string]$node.InnerText).Trim()
+                    switch ($attrName) {
+                        'ApicId'      { if ($textVal -match '^\d+$') { $apicId = [int]$textVal } }
+                        'ErrorType'   { $errorType = $textVal }
+                        'ErrorSource' { $errorSource = $textVal }
+                    }
+                }
+            }
+        }
+        catch {
+            # Malformed XML falls through cleanly to message regex fallback below
+        }
+    }
+
+    if ($apicId -lt 0 -and (-not [string]::IsNullOrWhiteSpace($FallbackMessage))) {
+        if ($FallbackMessage -match 'APIC[\s\-]*ID\s*[:=]\s*(\d+)') {
+            $apicId = [int]$Matches[1]
+        }
+    }
+
+    return [PSCustomObject]@{
+        ApicId      = $apicId
+        ErrorType   = $errorType
+        ErrorSource = $errorSource
+    }
+}
+
 function Get-WheaEventsSince {
     param(
         [Parameter(Mandatory)][DateTime]$SinceUtc,
@@ -63,37 +115,29 @@ function Get-WheaEventsSince {
             ProviderName = 'Microsoft-Windows-WHEA-Logger'
             StartTime    = $SinceUtc.ToLocalTime()
         }
-        $events = Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue
+        $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
         foreach ($ev in $events) {
             if ($ev.Id -notin @(18, 19, 20, 46, 47)) { continue }
-            $apicId = -1
-            $errorType = ''
-            $errorSource = ''
+            $rawMsg = ''
             try {
-                [xml]$xml = $ev.ToXml()
-                foreach ($d in $xml.Event.EventData.Data) {
-                    switch ($d.Name) {
-                        'ApicId'      { if ($d.'#text' -match '^\d+$') { $apicId = [int]$d.'#text' } }
-                        'ErrorType'   { $errorType = $d.'#text' }
-                        'ErrorSource' { $errorSource = $d.'#text' }
-                    }
-                }
-            }
-            catch {
-                if ($ev.Message -match 'Processor APIC ID:\s*(\d+)') {
-                    $apicId = [int]$Matches[1]
-                }
-            }
-            $coreIdx = Convert-ApicIdToLogicalCore -ApicId $apicId `
+                $mVal = Get-Prop $ev 'Message' $null
+                if ($null -ne $mVal) { $rawMsg = [string]$mVal }
+            } catch {}
+            $xmlRaw = ''
+            try { $xmlRaw = [string]$ev.ToXml() } catch {}
+            $parsed = ConvertFrom-WheaEventXml -XmlText $xmlRaw -FallbackMessage $rawMsg
+            $coreIdx = Convert-ApicIdToLogicalCore -ApicId $parsed.ApicId `
                 -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap
+            $tc = Get-Prop $ev 'TimeCreated' $null
+            $timeUtcStr = if ($null -ne $tc) { ([DateTime]$tc).ToUniversalTime().ToString('O') } else { [DateTime]::UtcNow.ToString('O') }
             $results.Add([PSCustomObject]@{
-                TimeUtc     = $ev.TimeCreated.ToUniversalTime().ToString('O')
-                EventId     = $ev.Id
-                ApicId      = $apicId
+                TimeUtc     = $timeUtcStr
+                EventId     = [int]$ev.Id
+                ApicId      = $parsed.ApicId
                 LogicalCore = $coreIdx
-                ErrorType   = $errorType
-                ErrorSource = $errorSource
-                Message     = ($ev.Message -replace '\r?\n', ' ').Trim()
+                ErrorType   = $parsed.ErrorType
+                ErrorSource = $parsed.ErrorSource
+                Message     = ($rawMsg -replace '\r?\n', ' ').Trim()
             })
         }
     }
@@ -116,23 +160,31 @@ function Get-CrashForensicsSince {
     $unexpectedShutdowns = [System.Collections.Generic.List[object]]::new()
 
     try {
-        $sysEvents = Get-WinEvent -FilterHashtable @{
+        $sysEvents = @(Get-WinEvent -FilterHashtable @{
             LogName   = 'System'
             Id        = @(41, 6008, 1001)
             StartTime = $SinceUtc.ToLocalTime()
-        } -ErrorAction SilentlyContinue
+        } -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
 
         foreach ($ev in $sysEvents) {
+            $rawMsg = ''
+            try {
+                $mVal = Get-Prop $ev 'Message' $null
+                if ($null -ne $mVal) { $rawMsg = [string]$mVal }
+            } catch {}
+            $tc = Get-Prop $ev 'TimeCreated' $null
+            $timeUtcStr = if ($null -ne $tc) { ([DateTime]$tc).ToUniversalTime().ToString('O') } else { [DateTime]::UtcNow.ToString('O') }
+            $provName = [string](Get-Prop $ev 'ProviderName' '')
             $summary = [PSCustomObject]@{
-                TimeUtc  = $ev.TimeCreated.ToUniversalTime().ToString('O')
-                EventId  = $ev.Id
-                Provider = $ev.ProviderName
-                Message  = ($ev.Message -replace '\r?\n', ' ').Trim()
+                TimeUtc  = $timeUtcStr
+                EventId  = [int]$ev.Id
+                Provider = $provName
+                Message  = ($rawMsg -replace '\r?\n', ' ').Trim()
             }
-            if ($ev.Id -eq 1001 -and $ev.ProviderName -match 'BugCheck|WER') {
+            if ($ev.Id -eq 1001 -and $provName -match 'BugCheck|WER') {
                 $bugchecks.Add($summary)
             }
-            elseif (($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or ($ev.Id -eq 6008 -and $ev.ProviderName -eq 'EventLog')) {
+            elseif (($ev.Id -eq 41 -and $provName -eq 'Microsoft-Windows-Kernel-Power') -or ($ev.Id -eq 6008 -and $provName -eq 'EventLog')) {
                 $unexpectedShutdowns.Add($summary)
             }
         }

@@ -11,8 +11,9 @@ vendor/
 # Per-machine installer manifest (generated only by Undervolty-Setup.exe)
 install_manifest.json
 
-# Runtime state, logs, working scratch files, and generated reports
+# Runtime state, profiles, logs, working scratch files, and generated reports
 state/
+profiles/
 logs/
 work/
 reports/

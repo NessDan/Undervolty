@@ -25,6 +25,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $repoRoot 'scripts\lib\StressRunners.ps1')
 . (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1')
 . (Join-Path $repoRoot 'scripts\lib\Telemetry.ps1')
+. (Join-Path $repoRoot 'scripts\lib\ProfileVault.ps1')
 
 $script:Passed = 0
 $script:Failed = 0
@@ -53,6 +54,7 @@ $requiredScripts = @(
     'Open-DashboardOnLogon.ps1',
     'Show-MenuBanner.ps1',
     'Submit-Telemetry.ps1',
+    'Manage-Profiles.ps1',
     'Start-OverclockFinder.ps1',
     'Setup-Environment.ps1',
     'Configure-AutoLogon.ps1',
@@ -1123,7 +1125,9 @@ $pinMatch = [regex]::Match($setupRaw, '\$zsPinCommit\s*=\s*''([0-9a-fA-F]+)''')
 Assert-True ($pinMatch.Success -and $pinMatch.Groups[1].Value -match '^[0-9a-f]{40}$') "Setup-Environment.ps1 pins a full 40-character ZenStates-Core SHA (got '$($pinMatch.Groups[1].Value)')"
 
 $csprojRaw = Get-Content -Path (Join-Path $repoRoot 'src\SmuCtl\SmuCtl.csproj') -Raw
-Assert-True ($csprojRaw -match '<SmuCtlTfm' -and $csprojRaw -match 'net10\.0-windows' -and $csprojRaw -match 'net9\.0-windows' -and $csprojRaw -match 'net8\.0-windows') "SmuCtl.csproj supports configurable SmuCtlTfm across .NET 8 / 9 / 10 SDKs"
+$smuProgRaw = Get-Content -Path (Join-Path $repoRoot 'src\SmuCtl\Program.cs') -Raw
+Assert-True ($csprojRaw -match '<SmuCtlTfm' -and $csprojRaw -match 'net10\.0-windows' -and $csprojRaw -match '<ZenStatesCoreProj' -and $csprojRaw -match '\$\(ZenStatesCoreProj\)' -and $csprojRaw -notmatch 'System\.Diagnostics\.PerformanceCounter') "SmuCtl.csproj parameterizes SmuCtlTfm & ZenStatesCoreProj and drops removed PerformanceCounter package"
+Assert-True ($smuProgRaw -match 'PdhAddEnglishCounterW' -and $smuProgRaw -match 'pdh\.dll' -and $smuProgRaw -notmatch 'new PerformanceCounter\(') "SmuCtl Program.cs uses locale-independent Win32 PdhAddEnglishCounterW instead of PerformanceCounter"
 
 $simZsDir = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-zs-test-$PID"
 try {
@@ -1594,7 +1598,7 @@ try {
     Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -eq $simAppDir) "Get-DataRoot defaults to RepoRoot when install_manifest.json is absent"
     Save-JsonAtomic -Path (Join-Path $simAppDir 'install_manifest.json') -Data ([ordered]@{
         installMode  = 'msi-peruser'
-        version      = '2.4.1'
+        version      = '2.5.0'
         dataDir      = '..\..\Undervolty'
     })
     Assert-True ((Get-DataRoot -RepoRoot $simAppDir) -ieq $simDataDir) "Get-DataRoot resolves relative '..\..\Undervolty' from MSI install_manifest.json (SYSTEM-safe across Session 0)"
@@ -1605,14 +1609,14 @@ try {
     Assert-True ((Test-Path -Path $webInstScript) -and ((Get-Content -Path $webInstScript -Raw) -match 'Undervolty-Setup\.msi')) "install.ps1 1-line web installer targets Undervolty-Setup.msi"
 
     $distTestOut = Join-Path $simInstRoot 'dist_out'
-    & $instBuildScript -Version '2.4.1' -OutputDir $distTestOut -Quiet
+    & $instBuildScript -Version '2.5.0' -OutputDir $distTestOut -Quiet
     $instBuildExit = $LASTEXITCODE
     $wxsOut = Join-Path $distTestOut 'Undervolty.wxs'
     $wxsRaw = if (Test-Path $wxsOut) { Get-Content -Path $wxsOut -Raw } else { '' }
     $wxsXml = $null
     $wxsXmlOk = $false
     if ($wxsRaw) { try { $wxsXml = [xml]$wxsRaw; $wxsXmlOk = $true } catch {} }
-    Assert-True ($instBuildExit -eq 0 -and $wxsXmlOk -and $wxsRaw -match 'Scope="perUser"' -and $wxsRaw -match 'UpgradeCode="8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40"' -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 generates valid ICE-clean WiX v5 Undervolty.wxs, Portable ZIP, and SHA256SUMS.txt"
+    Assert-True ($instBuildExit -eq 0 -and $wxsXmlOk -and $wxsRaw -match 'Version="2\.5\.0\.0"' -and $wxsRaw -match 'Scope="perUser"' -and $wxsRaw -match 'UpgradeCode="8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40"' -and $wxsRaw -match 'Manage-Profiles\.ps1' -and $wxsRaw -match 'ProfileVault\.ps1' -and $wxsRaw -match 'profile-vault-and-cloud\.png' -and (Test-Path (Join-Path $distTestOut 'Undervolty-Portable-win-x64.zip')) -and (Test-Path (Join-Path $distTestOut 'SHA256SUMS.txt'))) "Build-UndervoltyInstaller.ps1 (2.5.0) generates valid ICE-clean WiX v5 Undervolty.wxs with ProfileVault & v2.5.0 assets, Portable ZIP, and SHA256SUMS.txt"
     $pkgCgCount = if ($wxsXml) { $wxsXml.Wix.Package.SelectNodes("*[local-name()='ComponentGroup']").Count } else { -1 }
     $fragCgCount = if ($wxsXml) { $wxsXml.Wix.SelectNodes("*[local-name()='Fragment']/*[local-name()='ComponentGroup']").Count } else { -1 }
     $iconId = if ($wxsXml) { [string]$wxsXml.Wix.Package.Icon.Id } else { '' }
@@ -1624,7 +1628,8 @@ try {
         $appStFile = Join-Path $simInstRoot 'app_st.json'
         $ap = Start-Process -FilePath $appBinExe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $appStFile
         $apJson = if (Test-Path $appStFile) { Get-Content -Path $appStFile -Raw | ConvertFrom-Json } else { $null }
-        Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 36) "Undervolty.exe --selftest passes all native app + relative DataRoot + Downloads guard checks ($($apJson.testsPassed) passed)"
+        $apChecks = if ($null -ne $apJson -and $null -ne $apJson.checks) { @($apJson.checks) } else { @() }
+        Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 56 -and [int]$apJson.testsFailed -eq 0 -and ($apChecks -contains 'cloud_vault_hash_vector_wmi16') -and ($apChecks -contains 'cloud_vault_hash_vector_hex0x')) "Undervolty.exe --selftest passes all native app, Profile Vault, DataRoot & CloudVaultHash checks ($($apJson.testsPassed) passed, 0 failed)"
     }
 
     # 9. Real-Hardware Watchdog & Multi-Core Logical Thread Array Regression Checks (v2.4.2)
@@ -1654,6 +1659,191 @@ try {
         $wdProc.Dispose()
     }
     Assert-True ($wdRes.Passed -and $wdRes.Status -eq 'PASS') "Real non-simulated Wait-StressProcessWithWatchdog passes under StrictMode (Status=$($wdRes.Status), Reason=$($wdRes.Reason))"
+
+    # 10. v2.5.0 Cross-Language Cloud Vault Hash Parity, Profile Vault E2E, MSI DataRoot & Auditor Regressions
+    # 10a. Cross-language CloudVaultHash parity (PowerShell Telemetry.ps1 matches C# Undervolty.exe --selftest exact SHA-256)
+    $expectedVaultVector = 'e19963d9c0087aa4fedbcd0519e06e37e13c52f92fd2d0349cdf707074231c4c'
+    $psHashWmi16 = Get-CloudVaultHash -BoardIdOverride '11223344-5566-7788-99aa-bbccddeeff00' -CpuidOverride '178BFBFF00A70F52' -CpuNameOverride '  AMD Ryzen 5   8400F 6-Core Processor '
+    $psHashHex0x = Get-CloudVaultHash -BoardIdOverride '11223344-5566-7788-99aa-bbccddeeff00' -CpuidOverride '0x00A70F52' -CpuNameOverride '  AMD Ryzen 5   8400F 6-Core Processor '
+    Assert-True ($psHashWmi16 -ceq $expectedVaultVector -and $psHashHex0x -ceq $expectedVaultVector) "Telemetry.ps1::Get-CloudVaultHash matches exact C# test vector e19963d9... for both 178BFBFF00A70F52 and 0x00A70F52"
+
+    # 10b. Manage-Profiles.ps1 & ProfileVault.ps1 full isolated lifecycle (Save, List, Load, +2 Safety, CPU-mismatch block, Export/Import, Auto-Save before -Fresh)
+    $simVaultDir = Join-Path $simInstRoot 'profile_vault_e2e'
+    $manageScript = Join-Path $repoRoot 'scripts\Manage-Profiles.ps1'
+    $liveHostId = Get-LiveProcessorIdentity -NoCache
+    $hostCpuName = if ($null -ne $liveHostId -and (-not [string]::IsNullOrWhiteSpace($liveHostId.CpuName))) { $liveHostId.CpuName } else { 'AMD Ryzen 5 8400F 6-Core Processor' }
+    $hostCpuid = if ($null -ne $liveHostId -and (-not [string]::IsNullOrWhiteSpace($liveHostId.Cpuid))) { $liveHostId.Cpuid } else { '0x00A70F52' }
+    $hostCoresCount = if ($null -ne $liveHostId -and $liveHostId.PhysicalCores -ge 2) { [int]$liveHostId.PhysicalCores } else { 6 }
+
+    $vCores = [ordered]@{}
+    for ($ci = 0; $ci -lt $hostCoresCount; $ci++) {
+        $coSeed = if ($ci -eq 0) { -28 } elseif ($ci -eq 1) { -1 } else { -36 }
+        $vCores["$ci"] = [ordered]@{
+            logicalCore = $ci; ccd = 0; physicalSlot = $ci; cppcPerfRank = (200 - $ci * 4)
+            discoveredFinalCo = $coSeed; userAdjustCo = 0; finalRecommendedCo = $coSeed
+            roughLimit = ($coSeed - 2); perfKnee = $coSeed; deepIsolatedLimit = $coSeed; combinedLimit = $coSeed
+            hardCrashes = 0; softErrors = 0
+        }
+    }
+    $vaultSeedState = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0; simulated = $false
+        startedUtc = '2026-12-11T01:00:00Z'; updatedUtc = '2026-12-11T05:00:00Z'; completedUtc = '2026-12-11T05:00:00Z'
+        hardware = [ordered]@{
+            cpuName = $hostCpuName; cpuid = $hostCpuid; physicalCores = $hostCoresCount; threadsPerCore = 2; ccds = 1
+            isX3d = ($hostCpuName -imatch 'X3D'); archGeneration = 'Zen4'; coMax = 5; effectiveMaxTempC = 92.0
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'High_160W'; ppt = 160; tdc = 120; edc = 180; fmaxMhz = 5225; scalar = 1 }
+        cores = $vCores
+        finalBench = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 36240.0; peakTempC = 64.8 }; ycruncherMulti = [ordered]@{ computeTimeSec = 5.91; peakTempC = 64.8 } }
+        soak = [ordered]@{ cleanSecondsElapsed = 7200 }
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $simVaultDir 'state') | Out-Null
+    Save-JsonAtomic -Path (Join-Path $simVaultDir 'state\state.json') -Data $vaultSeedState
+
+    $svJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Save -Name 'BCLK2 105.5 Max' -Notes 'BCLK2 105.5 MHz test' -BclkMhz 105.5 -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $svJson.ok -and $svJson.id -eq 'bclk2-105-5-max' -and [double]$svJson.bclkMhz -eq 105.5 -and (Test-Path (Join-Path $simVaultDir 'profiles\bclk2-105-5-max.json'))) "Manage-Profiles.ps1 -Save writes named profile JSON with BCLK2=105.5 (id=$($svJson.id))"
+
+    $lsJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -List -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $lsJson.ok -and [int]$lsJson.count -eq 1 -and @($lsJson.profiles)[0].id -eq 'bclk2-105-5-max' -and [bool]@($lsJson.profiles)[0].matchesLiveCpu) "Manage-Profiles.ps1 -List returns saved profile with matchesLiveCpu=true"
+
+    $ldJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Load -Id 'bclk2-105-5-max' -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $ldJson.ok -and [int]$ldJson.userSafetyAddCo -eq 0 -and (Test-Path (Join-Path $simVaultDir 'reports\Apply-FinalOverclock.ps1')) -and (Test-Path (Join-Path $simVaultDir 'reports\dashboard.html'))) "Manage-Profiles.ps1 -Load activates profile and regenerates Apply-FinalOverclock.ps1 & dashboard.html"
+
+    $ldSafeJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Load -Id 'bclk2-105-5-max' -AddSafetyMargin 2 -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    $stAfterSafe = Read-JsonShared -Path (Join-Path $simVaultDir 'state\state.json') -AsHashtable
+    Assert-True ($LASTEXITCODE -eq 0 -and $ldSafeJson.ok -and [int]$ldSafeJson.userSafetyAddCo -eq 2 -and [int]$stAfterSafe.cores.'0'.finalRecommendedCo -eq -26 -and [int]$stAfterSafe.cores.'0'.discoveredFinalCo -eq -28 -and [int]$stAfterSafe.cores.'1'.finalRecommendedCo -eq 0 -and [int]$stAfterSafe.cores.'1'.discoveredFinalCo -eq -1) "Manage-Profiles.ps1 -Load -AddSafetyMargin 2 shifts CO +2 clamped at 0 while preserving discoveredFinalCo (-28 -> -26, -1 -> 0)"
+
+    # CPU-mismatch block when loading an incompatible CPU profile without -ForceCpuMismatch
+    $otherCpuName = if ($hostCpuName -imatch '9950X3D') { 'AMD Ryzen 5 8400F 6-Core Processor' } else { 'AMD Ryzen 9 9950X3D 16-Core Processor' }
+    $otherCpuid = if ($hostCpuName -imatch '9950X3D') { '0x00A70F52' } else { '0x00B40F40' }
+    $otherState = ConvertTo-OrderedHashtableRecursive -InputObject $vaultSeedState
+    $otherState.hardware['cpuName'] = $otherCpuName
+    $otherState.hardware['cpuid'] = $otherCpuid
+    $vCfgIso = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $simVaultDir
+    $otherSaved = Save-NamedProfile -Config $vCfgIso -State $otherState -Name 'Other CPU Tune'
+    $mismatchOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Load -Id $otherSaved['id'] -RuntimeRootOverride $simVaultDir 2>&1 | Out-String)
+    $mismatchExit = $LASTEXITCODE
+    Assert-True ($mismatchExit -ne 0 -and $mismatchOut -match 'CPU mismatch') "Manage-Profiles.ps1 -Load blocks mismatched CPU profile without -ForceCpuMismatch (exit=$mismatchExit)"
+
+    # Export -> Import .uvprofile.json AND Import portable folder
+    $expOutDir = Join-Path $simVaultDir 'exports'
+    New-Item -ItemType Directory -Force -Path $expOutDir | Out-Null
+    $expJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Export -Id 'bclk2-105-5-max' -Path $expOutDir -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $expJson.ok -and $expJson.path -like '*.uvprofile.json' -and (Test-Path $expJson.path)) "Manage-Profiles.ps1 -Export writes portable .uvprofile.json cleanly"
+
+    $impUvJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Import -Path $expJson.path -Name 'Imported UVProfile' -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $impUvJson.ok -and $impUvJson.id -eq 'imported-uvprofile' -and [double]$impUvJson.bclkMhz -eq 105.5) "Manage-Profiles.ps1 -Import loads .uvprofile.json with preserved BCLK2"
+
+    $portSrcDir = Join-Path $simVaultDir 'Undervolty-Portable-Old'
+    New-Item -ItemType Directory -Force -Path (Join-Path $portSrcDir 'state') | Out-Null
+    Save-JsonAtomic -Path (Join-Path $portSrcDir 'state\state.json') -Data $vaultSeedState
+    $impPortJson = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $manageScript -Import -Path $portSrcDir -Name 'Imported Portable Tune' -RuntimeRootOverride $simVaultDir -Json | Out-String).Trim() | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $impPortJson.ok -and $impPortJson.id -eq 'imported-portable-tune') "Manage-Profiles.ps1 -Import ingests portable Undervolty folder (state\state.json)"
+
+    # Auto-save before -Fresh (both direct deduplication and real Start-OverclockFinder -Fresh E2E!)
+    $autoFreshDir = Join-Path $simInstRoot 'auto_save_fresh'
+    New-Item -ItemType Directory -Force -Path (Join-Path $autoFreshDir 'state') | Out-Null
+    $freshSeed8400 = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $false
+        startedUtc = '2026-12-10T01:00:00Z'; updatedUtc = '2026-12-10T04:00:00Z'; completedUtc = '2026-12-10T04:00:00Z'
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6; ccds = 1; coMax = 5 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ ccd = 0; physicalSlot = 0; cppcPerfRank = 200; finalRecommendedCo = -34; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ ccd = 0; physicalSlot = 1; cppcPerfRank = 196; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '2' = [ordered]@{ ccd = 0; physicalSlot = 2; cppcPerfRank = 192; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '3' = [ordered]@{ ccd = 0; physicalSlot = 3; cppcPerfRank = 188; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '4' = [ordered]@{ ccd = 0; physicalSlot = 5; cppcPerfRank = 184; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+            '5' = [ordered]@{ ccd = 0; physicalSlot = 7; cppcPerfRank = 180; finalRecommendedCo = -36; hardCrashes = 0; softErrors = 0 }
+        }
+    }
+    Save-JsonAtomic -Path (Join-Path $autoFreshDir 'state\state.json') -Data $freshSeed8400
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate -RuntimeRootOverride $autoFreshDir | Out-Null
+    $afExit = $LASTEXITCODE
+    $afProfiles = @(Get-ChildItem -Path (Join-Path $autoFreshDir 'profiles') -Filter 'auto-saved-*.json' -File -ErrorAction SilentlyContinue)
+    $afEvents = @(Get-Content -Path (Join-Path $autoFreshDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $afCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $autoFreshDir
+    $dedupSecond = Save-AutoProfileBeforeOverwrite -Config $afCfg -State $freshSeed8400
+    Assert-True ($afExit -eq 0 -and $afProfiles.Count -eq 1 -and @($afEvents | Where-Object { $_.eventType -eq 'PROFILE_AUTO_SAVED' }).Count -ge 1 -and $null -eq $dedupSecond) "Start-OverclockFinder -Fresh auto-saves prior completed tune into profiles\auto-saved-*.json (PROFILE_AUTO_SAVED) and deduplicates repeats"
+
+    # 10c. MSI DataRoot isolation (ProfilesDir, WorkDir, VendorDir under DataRoot when install_manifest.json exists, SmuCtlExe stays in RepoRoot)
+    $msiTestRepo = Join-Path $simInstRoot 'MsiIso\Programs\Undervolty'
+    $msiTestData = Join-Path $simInstRoot 'MsiIso\Undervolty'
+    New-Item -ItemType Directory -Force -Path (Join-Path $msiTestRepo 'config'), $msiTestData | Out-Null
+    Copy-Item -Path (Join-Path $repoRoot 'config\config.json') -Destination (Join-Path $msiTestRepo 'config\config.json') -Force
+    Save-JsonAtomic -Path (Join-Path $msiTestRepo 'install_manifest.json') -Data ([ordered]@{
+        installMode = 'msi-peruser'; version = '2.5.0'; dataDir = '..\..\Undervolty'
+    })
+    $prevEnvDataRoot = $env:UNDERVOLTY_DATA_ROOT
+    try {
+        Remove-Item Env:UNDERVOLTY_DATA_ROOT -ErrorAction SilentlyContinue
+        $msiCfg = Get-UndervoltConfig -ProfileName Standard -RepoRootOverride $msiTestRepo
+        Assert-True ($msiCfg.IsInstalledMode -and ($msiCfg.DataRoot -ieq $msiTestData) -and ($msiCfg.Paths.ProfilesDir -ieq (Join-Path $msiTestData 'profiles')) -and ($msiCfg.Paths.WorkDir -ieq (Join-Path $msiTestData 'work')) -and ($msiCfg.Paths.VendorDir -ieq (Join-Path $msiTestData 'vendor')) -and ($msiCfg.Paths.SmuCtlExe -ieq (Join-Path $msiTestRepo 'bin\SmuCtl\SmuCtl.exe'))) "MSI install_manifest.json isolates ProfilesDir, WorkDir & VendorDir under DataRoot while keeping SmuCtlExe under RepoRoot"
+    }
+    finally {
+        if ($null -ne $prevEnvDataRoot) { $env:UNDERVOLTY_DATA_ROOT = $prevEnvDataRoot }
+    }
+
+    # 10d. Auditor Regressions: Short Username PII Guard (Max/Tom/Pro/ASUS), Watchdog malformed XML + German APIC, THERMAL_LIMIT mitigation, install.ps1 TLS 1.2 + tray stop, README polish
+    $prevUserName = $env:USERNAME
+    $shortUserOk = $true
+    $shortUserBlocksPath = $true
+    try {
+        $benignJson = '{"coMax":5,"cpuName":"AMD Ryzen 5 Pro 8500G","mbVendor":"ASUSTeK COMPUTER INC.","notes":"custom automated daily tune"}'
+        foreach ($shortName in @('Max', 'Tom', 'Pro', 'ASUS')) {
+            $env:USERNAME = $shortName
+            try { Assert-TelemetryPayloadHasNoPii -JsonText $benignJson } catch { $shortUserOk = $false }
+            $leakedBlocked = $false
+            try { Assert-TelemetryPayloadHasNoPii -JsonText ('{"leak":"C:\\Users\\' + $shortName + '\\Desktop\\tune.json"}') } catch { $leakedBlocked = $true }
+            if (-not $leakedBlocked) { $shortUserBlocksPath = $false }
+        }
+        $uncBlocked = $false
+        try { Assert-TelemetryPayloadHasNoPii -JsonText '{"leak":"\\\\FILESERVER\\Share\\state.json"}' } catch { $uncBlocked = $true }
+        Assert-True ($shortUserOk -and $shortUserBlocksPath -and $uncBlocked) "Assert-TelemetryPayloadHasNoPii allows short usernames (Max/Tom/Pro/ASUS) in normal hardware JSON while blocking local & UNC paths"
+    }
+    finally {
+        $env:USERNAME = $prevUserName
+    }
+
+    $wheaGoodXml = ConvertFrom-WheaEventXml -XmlText '<Event><EventData><Data Name="ApicId">18</Data><Data Name="ErrorType">Cache Hierarchy Error</Data></EventData></Event>'
+    $wheaGermanFallback = ConvertFrom-WheaEventXml -XmlText '<Event><broken-xml' -FallbackMessage 'Schwerwiegender Hardwarefehler. Prozessor-APIC-ID: 18'
+    $wheaEnglishFallback = ConvertFrom-WheaEventXml -XmlText '' -FallbackMessage 'Fatal hardware error. Processor APIC ID: 10'
+    Assert-True ($wheaGoodXml.ApicId -eq 18 -and $wheaGoodXml.ErrorType -eq 'Cache Hierarchy Error' -and $wheaGermanFallback.ApicId -eq 18 -and $wheaEnglishFallback.ApicId -eq 10) "Watchdog ConvertFrom-WheaEventXml parses valid XML, survives malformed XML with German Prozessor-APIC-ID: 18 fallback, and parses English APIC ID"
+
+    # THERMAL_LIMIT mitigation: never raises CO; steps down PPT in Phases 2/4/5/6 and aborts with ABORTED_THERMAL_LIMIT in Phase 0
+    $orchAstAll = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $thermMitAst = $orchAstAll.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ThermalLimitMitigation' }, $true)
+    Assert-True ($null -ne $thermMitAst -and $orchAstSrc -match "status'\]\s*=\s*'ABORTED_THERMAL_LIMIT'" -and $orchAstSrc -match 'if \(\$ErrorType -eq ''THERMAL_LIMIT''\)' -and $orchAstSrc -match 'Stop-RunForThermalLimit') "Start-OverclockFinder.ps1 routes Phase 0 THERMAL_LIMIT to ABORTED_THERMAL_LIMIT and Phases 2/4/5/6 to Invoke-ThermalLimitMitigation"
+    $thermTestScript = @"
+Set-StrictMode -Version Latest
+`$Simulate = `$true
+`$cfg = `$args[0]
+`$script:AppliedPpt = 0
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; return `$Default }
+function Get-EffectiveMaxTempC { param([hashtable]`$State) return 90.0 }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message) }
+function Save-State { param([hashtable]`$State) }
+function Set-SmuPbo { param(`$Config, [int]`$Ppt, [int]`$Tctl) `$script:AppliedPpt = `$Ppt; return `$true }
+$($thermMitAst.Extent.Text)
+`$st = @{ hardware = @{ ccds = 1 }; pboEnvelope = @{ selectedName = 'High_140W'; ppt = 140 }; cores = @{ '0' = @{ deepCandidate = -28 } }; thermalMitigations = 0 }
+`$ok = Invoke-ThermalLimitMitigation -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'Die reached 90.5C'
+return [PSCustomObject]@{ Ok = `$ok; NewPpt = `$st.pboEnvelope.ppt; AppliedPpt = `$script:AppliedPpt; MitCount = `$st.thermalMitigations; CoreCo = `$st.cores.'0'.deepCandidate }
+"@
+    $thermRes = & ([scriptblock]::Create($thermTestScript)) $cfg
+    Assert-True ($thermRes.Ok -and $thermRes.NewPpt -eq 125 -and $thermRes.AppliedPpt -eq 125 -and $thermRes.MitCount -eq 1 -and $thermRes.CoreCo -eq -28) "Invoke-ThermalLimitMitigation lowers PPT (140W -> 125W) without ever raising core CO (-28 preserved)"
+
+    # install.ps1 AST + TLS 1.2 + tray stop before MSI upgrade
+    $instErrs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($webInstScript, [ref]$null, [ref]$instErrs)
+    $webInstRaw = Get-Content -Path $webInstScript -Raw
+    Assert-True ($instErrs.Count -eq 0 -and $webInstRaw -match 'SecurityProtocolType\]::Tls12' -and $webInstRaw -match "\`$ProgressPreference\s*=\s*'SilentlyContinue'" -and $webInstRaw -match "Stop-Process -Name 'Undervolty'") "install.ps1 passes AST syntax, enables TLS 1.2 + silent progress, and stops running Undervolty tray before MSI upgrade"
+
+    # README.md end-user polish & leak check (zero Zero .NET Download, csc.exe, net48, StartupApproved, personal paths; references both v2.5.0 screenshots)
+    $readmeRaw = Get-Content -Path (Join-Path $repoRoot 'README.md') -Raw
+    $readmeLineCount = @(Get-Content -Path (Join-Path $repoRoot 'README.md')).Count
+    $readmeClean = ($readmeRaw -notmatch 'Zero \.NET Download') -and ($readmeRaw -notmatch 'csc\.exe') -and ($readmeRaw -notmatch '\.NET Framework 4\.8|\bnet48\b') -and ($readmeRaw -notmatch 'StartupApproved') -and ($readmeRaw -notmatch $personalRegex)
+    $readmeHasShots = ($readmeRaw -match 'docs/assets/native-tray-app\.png') -and ($readmeRaw -match 'docs/assets/profile-vault-and-cloud\.png') -and (Test-Path (Join-Path $repoRoot 'docs\assets\native-tray-app.png')) -and (Test-Path (Join-Path $repoRoot 'docs\assets\profile-vault-and-cloud.png'))
+    Assert-True ($readmeClean -and $readmeHasShots -and $readmeLineCount -ge 120 -and $readmeLineCount -le 210) "README.md ($readmeLineCount lines) is clean of internal/dotnet48/csc.exe/personal leaks and links both verified v2.5.0 screenshots"
 }
 finally {
     Remove-Item -Path $simInstRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -1678,6 +1868,8 @@ if (-not $SkipLiveBench) {
     $liveYc = Invoke-YCruncherBench -Config $cfg -Digits 25m -SingleCore -Core 0
     Assert-True ($liveYc.Ok -and $liveYc.ComputeTimeSec -gt 0.5) "Live y-cruncher 25m 1T benchmark succeeded ($($liveYc.ComputeTimeSec)s)"
 
+    $repoActiveRunPath = Join-Path $cfg.Paths.StateDir 'active_run.json'
+    $repoActiveRunBeforeLive = Test-Path -Path $repoActiveRunPath
     $liveStressIso = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-livestress-$PID"
     try {
         $liveStressCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $liveStressIso
@@ -1692,6 +1884,7 @@ if (-not $SkipLiveBench) {
     finally {
         Remove-Item -Path $liveStressIso -Recurse -Force -ErrorAction SilentlyContinue
     }
+    Assert-True ((Test-Path -Path $repoActiveRunPath) -eq $repoActiveRunBeforeLive) "Live Section 11 stress watchdog did not pollute repo state\active_run.json"
 }
 
 Write-Host "`n=========================================================" -ForegroundColor Cyan

@@ -121,6 +121,13 @@ namespace Undervolty.App
         public int SafetyBufferCo { get; set; }
         public int UserSafetyAddCo { get; set; }
         public double SoakHours { get; set; }
+        public double? AllCoreOpsPerSec { get; set; }
+        public double? YcMultiSec { get; set; }
+        public double? PeakTempC { get; set; }
+        public string SiliconVector { get; set; }
+        public string CoSummary { get; set; }
+        public string ActiveProfileId { get; set; }
+        public string ActiveProfileName { get; set; }
         public HardwareInfo Hardware { get; set; }
         public PboEnvelopeInfo PboEnvelope { get; set; }
         public RunProgressInfo Progress { get; set; }
@@ -141,6 +148,10 @@ namespace Undervolty.App
             AbortReason = string.Empty;
             SafetyBufferCo = 2;
             UserSafetyAddCo = 0;
+            SiliconVector = string.Empty;
+            CoSummary = string.Empty;
+            ActiveProfileId = string.Empty;
+            ActiveProfileName = string.Empty;
             Hardware = new HardwareInfo();
             PboEnvelope = new PboEnvelopeInfo();
             Progress = new RunProgressInfo();
@@ -335,11 +346,177 @@ namespace Undervolty.App
         CpuChanged
     }
 
+    public sealed class SavedProfileEntry
+    {
+        public int SchemaVersion { get; set; }
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Notes { get; set; }
+        public double BclkMhz { get; set; }
+        public string SavedUtc { get; set; }
+        public string CloudSyncedUtc { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public int Ccds { get; set; }
+        public bool IsX3d { get; set; }
+        public string SiliconVector { get; set; }
+        public string TuningProfile { get; set; }
+        public double AvgCo { get; set; }
+        public int MinCo { get; set; }
+        public int MaxCo { get; set; }
+        public string CoSummary { get; set; }
+        public string PboMode { get; set; }
+        public int? PboPpt { get; set; }
+        public int? PboTdc { get; set; }
+        public int? PboEdc { get; set; }
+        public int? FmaxMhz { get; set; }
+        public double? AllCoreOpsPerSec { get; set; }
+        public double? YcMultiSec { get; set; }
+        public double? PeakTempC { get; set; }
+        public string LotteryTier { get; set; }
+        public int? LotteryPercentile { get; set; }
+
+        // Runtime-only metadata (not persisted)
+        public string FilePath { get; set; }
+        public bool MatchesLiveCpu { get; set; }
+        public string CpuMatchReason { get; set; }
+        public bool IsActiveMatch { get; set; }
+        public IDictionary<string, object> RawState { get; set; }
+
+        public SavedProfileEntry()
+        {
+            SchemaVersion = 1;
+            Id = string.Empty;
+            Name = string.Empty;
+            Notes = string.Empty;
+            BclkMhz = 100.0;
+            SavedUtc = string.Empty;
+            CloudSyncedUtc = string.Empty;
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            Ccds = 1;
+            SiliconVector = string.Empty;
+            TuningProfile = "Custom";
+            CoSummary = string.Empty;
+            PboMode = "BIOS_Current";
+            LotteryTier = string.Empty;
+            FilePath = string.Empty;
+            MatchesLiveCpu = true;
+            CpuMatchReason = string.Empty;
+        }
+    }
+
+    public sealed class CloudVaultProfile
+    {
+        public string ProfileSlug { get; set; }
+        public string ProfileLabel { get; set; }
+        public string Notes { get; set; }
+        public double? BclkMhz { get; set; }
+        public string TuningProfile { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public int Ccds { get; set; }
+        public bool IsX3d { get; set; }
+        public string SiliconVector { get; set; }
+        public double AvgFinalCo { get; set; }
+        public string CoSummary { get; set; }
+        public string PboMode { get; set; }
+        public int? PboPpt { get; set; }
+        public int? PboTdc { get; set; }
+        public int? PboEdc { get; set; }
+        public int? PboFmaxMhz { get; set; }
+        public double? AllCoreOpsPerSec { get; set; }
+        public double? PeakTempC { get; set; }
+        public string LotteryTier { get; set; }
+        public int? LotteryPercentile { get; set; }
+        public string UpdatedUtc { get; set; }
+        public IDictionary<string, object> Payload { get; set; }
+
+        public CloudVaultProfile()
+        {
+            ProfileSlug = string.Empty;
+            ProfileLabel = string.Empty;
+            Notes = string.Empty;
+            TuningProfile = "Custom";
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            Ccds = 1;
+            SiliconVector = string.Empty;
+            CoSummary = string.Empty;
+            PboMode = "BIOS_Current";
+            LotteryTier = string.Empty;
+            UpdatedUtc = string.Empty;
+        }
+    }
+
+    public sealed class CloudVaultLookupResult
+    {
+        public bool Ok { get; set; }
+        public string Error { get; set; }
+        public List<CloudVaultProfile> Profiles { get; set; }
+
+        public CloudVaultLookupResult()
+        {
+            Error = string.Empty;
+            Profiles = new List<CloudVaultProfile>();
+        }
+    }
+
+    public sealed class CloudVaultOperationResult
+    {
+        public bool Ok { get; set; }
+        public string Error { get; set; }
+        public string UpdatedUtc { get; set; }
+        public int AffectedCount { get; set; }
+
+        public CloudVaultOperationResult()
+        {
+            Error = string.Empty;
+            UpdatedUtc = string.Empty;
+        }
+    }
+
+    public sealed class TelemetryConsentInfo
+    {
+        public bool HasDecision { get; set; }
+        public bool OptedIn { get; set; }
+        public string DecidedUtc { get; set; }
+        public string Source { get; set; }
+
+        public TelemetryConsentInfo()
+        {
+            DecidedUtc = string.Empty;
+            Source = string.Empty;
+        }
+    }
+
+    public sealed class PortableFolderCandidate
+    {
+        public string FolderPath { get; set; }
+        public string StateFilePath { get; set; }
+        public string CpuName { get; set; }
+        public string ProfileName { get; set; }
+        public double AvgCo { get; set; }
+        public string UpdatedUtc { get; set; }
+
+        public PortableFolderCandidate()
+        {
+            FolderPath = string.Empty;
+            StateFilePath = string.Empty;
+            CpuName = string.Empty;
+            ProfileName = string.Empty;
+            UpdatedUtc = string.Empty;
+        }
+    }
+
     public sealed class AppSnapshot
     {
         public string RepoRoot { get; set; }
         public string DataRoot { get; set; }
         public string StateDir { get; set; }
+        public string ProfilesDir { get; set; }
         public string ReportsDir { get; set; }
         public string LogsDir { get; set; }
         public bool IsInstalled { get; set; }
@@ -364,12 +541,21 @@ namespace Undervolty.App
         public string NextRecommendedProfile { get; set; }
         public bool CanDeepenRecommended { get; set; }
         public bool HasApplyScript { get; set; }
+        public List<SavedProfileEntry> SavedProfiles { get; set; }
+        public string ActiveSavedProfileId { get; set; }
+        public string ActiveSavedProfileName { get; set; }
+        public double? ActiveSavedProfileBclk { get; set; }
+        public TelemetryConsentInfo TelemetryConsent { get; set; }
+        public string CloudVaultHashPrefix { get; set; }
+        public List<CloudVaultProfile> CloudProfiles { get; set; }
+        public bool IsCloudShowcaseSynced { get; set; }
 
         public AppSnapshot()
         {
             RepoRoot = string.Empty;
             DataRoot = string.Empty;
             StateDir = string.Empty;
+            ProfilesDir = string.Empty;
             ReportsDir = string.Empty;
             LogsDir = string.Empty;
             State = new UndervoltyState();
@@ -387,6 +573,12 @@ namespace Undervolty.App
             HealthState = TrayHealthState.Idle;
             HealthBadgeText = "IDLE";
             NextRecommendedProfile = "Standard";
+            SavedProfiles = new List<SavedProfileEntry>();
+            ActiveSavedProfileId = string.Empty;
+            ActiveSavedProfileName = string.Empty;
+            TelemetryConsent = new TelemetryConsentInfo();
+            CloudVaultHashPrefix = string.Empty;
+            CloudProfiles = new List<CloudVaultProfile>();
         }
     }
 }

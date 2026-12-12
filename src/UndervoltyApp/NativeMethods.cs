@@ -53,6 +53,9 @@ namespace Undervolty.App
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 
+        [DllImport("kernel32.dll")]
+        internal static extern ulong GetTickCount64();
+
         internal static void TrimWorkingSet()
         {
             try

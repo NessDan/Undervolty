@@ -113,6 +113,7 @@ namespace Undervolty.App
         private bool _isX3d;
         private bool _stockOverridePreview;
         private int _hoverHitIndex;
+        private string _activeProfileLabel;
 
         public event EventHandler<CoreNudgeEventArgs> CoreNudged;
 
@@ -134,12 +135,18 @@ namespace Undervolty.App
 
         public void SetData(List<CoreRecord> cores, int pendingSafetyAddCo, Dictionary<int, int> pendingCoreAdjust, bool isDualCcd, bool isX3d, bool stockOverridePreview)
         {
+            SetData(cores, pendingSafetyAddCo, pendingCoreAdjust, isDualCcd, isX3d, stockOverridePreview, string.Empty);
+        }
+
+        public void SetData(List<CoreRecord> cores, int pendingSafetyAddCo, Dictionary<int, int> pendingCoreAdjust, bool isDualCcd, bool isX3d, bool stockOverridePreview, string activeProfileLabel)
+        {
             _cores = cores ?? new List<CoreRecord>();
             _pendingSafetyAddCo = pendingSafetyAddCo;
             _pendingCoreAdjust = pendingCoreAdjust ?? new Dictionary<int, int>();
             _isDualCcd = isDualCcd || _cores.Count > 8;
             _isX3d = isX3d;
             _stockOverridePreview = stockOverridePreview;
+            _activeProfileLabel = activeProfileLabel ?? string.Empty;
             _hoverHitIndex = -1;
             Invalidate();
         }
@@ -230,7 +237,7 @@ namespace Undervolty.App
             }
 
             // Header bar inside card
-            Rectangle titleRect = new Rectangle(16, 10, 260, 24);
+            Rectangle titleRect = new Rectangle(16, 10, 178, 24);
             TextRenderer.DrawText(g, "Per-Core Curve Matrix", _titleFont, titleRect, DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             if (_cores.Count == 0)
@@ -238,7 +245,7 @@ namespace Undervolty.App
                 Rectangle emptyRect = new Rectangle(20, 70, Width - 40, Height - 100);
                 TextRenderer.DrawText(
                     g,
-                    "No per-core Curve Optimizer tune saved yet.\nSwitch to 'Tune & Deepen' to run a 30-minute Express or 2.5-hour Standard discovery.",
+                    "No per-core Curve Optimizer tune saved yet.\nRestore from Cloud Vault / Portable Folder above, or switch to 'Tune & Deepen' to run an Express or Standard discovery.",
                     _cellFont,
                     emptyRect,
                     DarkTheme.TextSecondary,
@@ -248,11 +255,29 @@ namespace Undervolty.App
 
             // Summary pills next to title
             string summaryText = BuildCcdSummaryText();
-            Rectangle sumRect = new Rectangle(210, 11, 520, 22);
+            int sumWidth = string.IsNullOrEmpty(_activeProfileLabel) ? 520 : 254;
+            Rectangle sumRect = new Rectangle(196, 11, sumWidth, 22);
             TextRenderer.DrawText(g, summaryText, _badgeFont, sumRect, DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            Rectangle hintRect = new Rectangle(Width - 320, 11, 304, 22);
-            TextRenderer.DrawText(g, "Use - / + to nudge individual cores", _cellFont, hintRect, DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            if (!string.IsNullOrEmpty(_activeProfileLabel))
+            {
+                string pillText = "Saved: " + _activeProfileLabel;
+                Size measured = TextRenderer.MeasureText(g, pillText, _badgeFont, new Size(332, 22), TextFormatFlags.NoPrefix);
+                int pillW = Math.Min(336, Math.Max(120, measured.Width + 24));
+                Rectangle pillRect = new Rectangle(456, 10, pillW, 24);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentGreen)))
+                using (Pen pp = new Pen(Color.FromArgb(145, DarkTheme.AccentGreen), 1))
+                using (SolidBrush dot = new SolidBrush(DarkTheme.AccentGreen))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRect, 12);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRect, 12);
+                    g.FillEllipse(dot, pillRect.X + 8, pillRect.Y + 9, 6, 6);
+                }
+                TextRenderer.DrawText(g, pillText, _badgeFont, new Rectangle(pillRect.X + 18, pillRect.Y, pillRect.Width - 24, pillRect.Height), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            Rectangle hintRect = new Rectangle(Width - 244, 11, 228, 22);
+            TextRenderer.DrawText(g, "Use - / + to nudge cores", _cellFont, hintRect, DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             using (Pen divPen = new Pen(DarkTheme.Border, 1))
             {
@@ -295,7 +320,7 @@ namespace Undervolty.App
             string c1Name = _isX3d ? "CCD1 Freq" : "CCD1";
             double avg0 = cnt0 > 0 ? sum0 / cnt0 : 0.0;
             double avg1 = cnt1 > 0 ? sum1 / cnt1 : 0.0;
-            return string.Format(CultureInfo.InvariantCulture, "{0} avg {1:F1}   |   {2} avg {3:F1}", c0Name, avg0, c1Name, avg1);
+            return string.Format(CultureInfo.InvariantCulture, "{0} {1:F1}  •  {2} {3:F1}", c0Name, avg0, c1Name, avg1);
         }
 
         private void DrawCoreTable(Graphics g, List<CoreRecord> list, int startIndex, int count, Rectangle area, bool compact)
@@ -866,6 +891,741 @@ namespace Undervolty.App
                 _headerFont.Dispose();
                 _cellFont.Dispose();
                 _monoFont.Dispose();
+                _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public enum SavedProfileRowAction
+    {
+        Load,
+        LoadSafePlus2,
+        Delete
+    }
+
+    public sealed class SavedProfileActionEventArgs : EventArgs
+    {
+        public SavedProfileEntry Profile { get; private set; }
+        public SavedProfileRowAction Action { get; private set; }
+
+        public SavedProfileActionEventArgs(SavedProfileEntry profile, SavedProfileRowAction action)
+        {
+            Profile = profile;
+            Action = action;
+        }
+    }
+
+    public sealed class ProfileVaultControl : Control
+    {
+        private struct ActionHit
+        {
+            public Rectangle Rect;
+            public SavedProfileEntry Profile;
+            public SavedProfileRowAction Action;
+            public bool Enabled;
+        }
+
+        private struct RowHit
+        {
+            public Rectangle Rect;
+            public int Index;
+        }
+
+        private readonly Font _titleFont;
+        private readonly Font _headerFont;
+        private readonly Font _nameFont;
+        private readonly Font _subFont;
+        private readonly Font _monoFont;
+        private readonly Font _badgeFont;
+        private readonly Font _btnFont;
+
+        private readonly List<ActionHit> _actionHits;
+        private readonly List<RowHit> _rowHits;
+        private List<SavedProfileEntry> _profiles;
+        private double? _activeAllCoreOps;
+        private double? _activeAvgCo;
+        private int _selectedIndex;
+        private int _scrollOffset;
+        private int _hoverActionIndex;
+
+        public event EventHandler<SavedProfileActionEventArgs> ProfileActionClicked;
+        public event EventHandler<SavedProfileEntry> SelectedProfileChanged;
+
+        public SavedProfileEntry SelectedProfile
+        {
+            get
+            {
+                if (_profiles != null && _selectedIndex >= 0 && _selectedIndex < _profiles.Count)
+                {
+                    return _profiles[_selectedIndex];
+                }
+                return null;
+            }
+        }
+
+        public ProfileVaultControl()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _titleFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
+            _headerFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _nameFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
+            _subFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _monoFont = DarkTheme.CreateMonoFont(12f, FontStyle.Bold);
+            _badgeFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
+            _btnFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _actionHits = new List<ActionHit>();
+            _rowHits = new List<RowHit>();
+            _profiles = new List<SavedProfileEntry>();
+            _selectedIndex = -1;
+            _hoverActionIndex = -1;
+        }
+
+        public void SetProfiles(List<SavedProfileEntry> profiles, double? activeAllCoreOps, double? activeAvgCo)
+        {
+            string prevId = SelectedProfile != null ? SelectedProfile.Id : string.Empty;
+            _profiles = profiles ?? new List<SavedProfileEntry>();
+            _activeAllCoreOps = activeAllCoreOps;
+            _activeAvgCo = activeAvgCo;
+            _hoverActionIndex = -1;
+
+            int newSel = -1;
+            if (!string.IsNullOrEmpty(prevId))
+            {
+                for (int i = 0; i < _profiles.Count; i++)
+                {
+                    if (string.Equals(_profiles[i].Id, prevId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        newSel = i;
+                        break;
+                    }
+                }
+            }
+            if (newSel < 0 && _profiles.Count > 0)
+            {
+                newSel = 0;
+            }
+            _selectedIndex = newSel;
+
+            int maxVis = GetMaxVisibleRows();
+            int maxScroll = Math.Max(0, _profiles.Count - maxVis);
+            if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
+            if (_scrollOffset < 0) _scrollOffset = 0;
+
+            Invalidate();
+        }
+
+        private int GetMaxVisibleRows()
+        {
+            return Math.Max(1, (Height - 76) / 48);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int maxVis = GetMaxVisibleRows();
+            if (_profiles.Count > maxVis)
+            {
+                int delta = e.Delta > 0 ? -1 : 1;
+                int next = Math.Max(0, Math.Min(_profiles.Count - maxVis, _scrollOffset + delta));
+                if (next != _scrollOffset)
+                {
+                    _scrollOffset = next;
+                    Invalidate();
+                }
+            }
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int found = -1;
+            for (int i = 0; i < _actionHits.Count; i++)
+            {
+                if (_actionHits[i].Enabled && _actionHits[i].Rect.Contains(e.Location))
+                {
+                    found = i;
+                    break;
+                }
+            }
+            if (found != _hoverActionIndex)
+            {
+                _hoverActionIndex = found;
+                Cursor = found >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (_hoverActionIndex != -1)
+            {
+                _hoverActionIndex = -1;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                for (int i = 0; i < _actionHits.Count; i++)
+                {
+                    if (_actionHits[i].Rect.Contains(e.Location))
+                    {
+                        if (_actionHits[i].Enabled)
+                        {
+                            EventHandler<SavedProfileActionEventArgs> handler = ProfileActionClicked;
+                            if (handler != null)
+                            {
+                                handler(this, new SavedProfileActionEventArgs(_actionHits[i].Profile, _actionHits[i].Action));
+                            }
+                        }
+                        return;
+                    }
+                }
+
+                for (int i = 0; i < _rowHits.Count; i++)
+                {
+                    if (_rowHits[i].Rect.Contains(e.Location))
+                    {
+                        if (_selectedIndex != _rowHits[i].Index)
+                        {
+                            _selectedIndex = _rowHits[i].Index;
+                            Invalidate();
+                            EventHandler<SavedProfileEntry> selHandler = SelectedProfileChanged;
+                            if (selHandler != null)
+                            {
+                                selHandler(this, SelectedProfile);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            base.OnMouseClick(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            _actionHits.Clear();
+            _rowHits.Clear();
+
+            Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen border = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 10);
+                DarkTheme.DrawRoundedRect(g, border, card, 10);
+            }
+
+            string title = string.Format(CultureInfo.InvariantCulture, "Saved Profiles Vault ({0})", _profiles.Count);
+            TextRenderer.DrawText(g, title, _titleFont, new Rectangle(16, 10, 210, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            if (_activeAllCoreOps.HasValue && _activeAllCoreOps.Value > 0.0)
+            {
+                string baseTxt = _activeAvgCo.HasValue
+                    ? string.Format(CultureInfo.InvariantCulture, "Active Baseline: {0:N0} ops/s  •  Avg {1:F1} CO", _activeAllCoreOps.Value, _activeAvgCo.Value)
+                    : string.Format(CultureInfo.InvariantCulture, "Active Baseline: {0:N0} ops/s", _activeAllCoreOps.Value);
+                TextRenderer.DrawText(g, baseTxt, _badgeFont, new Rectangle(232, 11, 410, 22), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            string hintTxt = _profiles.Count > GetMaxVisibleRows()
+                ? string.Format(CultureInfo.InvariantCulture, "Showing {0}-{1} of {2} (scroll)  •  Click row to select", _scrollOffset + 1, Math.Min(_profiles.Count, _scrollOffset + GetMaxVisibleRows()), _profiles.Count)
+                : "Click a row to select for Export  •  Use Load / +2 Safe to switch";
+            TextRenderer.DrawText(g, hintTxt, _subFont, new Rectangle(Width - 400, 11, 384, 22), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            using (Pen div = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(div, 14, 38, Width - 14, 38);
+            }
+
+            // Column layout (total 1040px wide, usable 14..1026)
+            int xProf = 18, wProf = 278;
+            int xCpu = 300, wCpu = 94;
+            int xDepth = 398, wDepth = 84;
+            int xAvg = 486, wAvg = 68;
+            int xOps = 558, wOps = 142;
+            int xTemp = 704, wTemp = 62;
+            int xCloud = 770, wCloud = 78;
+            int xAct = 852, wAct = 172;
+
+            Rectangle hdrBar = new Rectangle(14, 44, Width - 28, 24);
+            using (SolidBrush hb = new SolidBrush(DarkTheme.BgInput))
+            {
+                DarkTheme.FillRoundedRect(g, hb, hdrBar, 5);
+            }
+
+            DrawCol(g, "PROFILE & BCLK / NOTES", xProf, 44, wProf, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.Left);
+            DrawCol(g, "CPU MATCH", xCpu, 44, wCpu, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+            DrawCol(g, "DEPTH", xDepth, 44, wDepth, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.Left);
+            DrawCol(g, "AVG CO", xAvg, 44, wAvg, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+            DrawCol(g, "ALL-CORE OPS/S", xOps, 44, wOps, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.Left);
+            DrawCol(g, "PEAK °C", xTemp, 44, wTemp, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+            DrawCol(g, "CLOUD", xCloud, 44, wCloud, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+            DrawCol(g, "ACTIONS", xAct, 44, wAct, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+
+            if (_profiles.Count == 0)
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "No named profiles saved yet.\nClick 'Save Current as Profile...' to snapshot your active tune with BCLK / BIOS notes, or 'Import File / Folder...' to bring in a portable tune.",
+                    _subFont,
+                    new Rectangle(30, 86, Width - 60, Height - 100),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            int rowH = 48;
+            int maxVis = GetMaxVisibleRows();
+            int endIdx = Math.Min(_profiles.Count, _scrollOffset + maxVis);
+
+            for (int idx = _scrollOffset; idx < endIdx; idx++)
+            {
+                SavedProfileEntry p = _profiles[idx];
+                int visRow = idx - _scrollOffset;
+                int ry = 72 + (visRow * rowH);
+                Rectangle rowRect = new Rectangle(14, ry, Width - 28, rowH - 3);
+                _rowHits.Add(new RowHit { Rect = rowRect, Index = idx });
+
+                bool isSelected = (idx == _selectedIndex);
+                if (isSelected)
+                {
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentCyan)))
+                    using (Pen sp = new Pen(Color.FromArgb(120, DarkTheme.AccentCyan), 1))
+                    {
+                        DarkTheme.FillRoundedRect(g, sb, rowRect, 6);
+                        DarkTheme.DrawRoundedRect(g, sp, rowRect, 6);
+                    }
+                    using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
+                    {
+                        DarkTheme.FillRoundedRect(g, bar, new Rectangle(rowRect.X + 1, rowRect.Y + 6, 3, rowRect.Height - 12), 2);
+                    }
+                }
+                else if (visRow % 2 == 1)
+                {
+                    using (SolidBrush alt = new SolidBrush(Color.FromArgb(12, 255, 255, 255)))
+                    {
+                        DarkTheme.FillRoundedRect(g, alt, rowRect, 5);
+                    }
+                }
+
+                // Col 1: Name + ACTIVE badge (top), BCLK pill + Notes (bottom)
+                int nameW = p.IsActiveMatch ? wProf - 60 : wProf - 6;
+                DrawCol(g, p.Name, xProf + 2, ry + 3, nameW, 20, _nameFont, DarkTheme.TextPrimary, TextFormatFlags.Left);
+                if (p.IsActiveMatch)
+                {
+                    Rectangle actBadge = new Rectangle(xProf + wProf - 54, ry + 5, 50, 17);
+                    using (SolidBrush ab = new SolidBrush(Color.FromArgb(40, DarkTheme.AccentGreen)))
+                    using (Pen ap = new Pen(Color.FromArgb(160, DarkTheme.AccentGreen), 1))
+                    {
+                        DarkTheme.FillRoundedRect(g, ab, actBadge, 4);
+                        DarkTheme.DrawRoundedRect(g, ap, actBadge, 4);
+                    }
+                    TextRenderer.DrawText(g, "ACTIVE", _badgeFont, actBadge, DarkTheme.AccentGreen, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                }
+
+                bool nonStdBclk = Math.Abs(p.BclkMhz - 100.0) >= 0.05;
+                Color bclkCol = nonStdBclk ? DarkTheme.AccentPurple : DarkTheme.AccentCyan;
+                string bclkTxt = string.Format(CultureInfo.InvariantCulture, "{0:F1} MHz", p.BclkMhz);
+                Rectangle bclkPill = new Rectangle(xProf + 2, ry + 24, 64, 17);
+                using (SolidBrush bpb = new SolidBrush(Color.FromArgb(32, bclkCol)))
+                {
+                    DarkTheme.FillRoundedRect(g, bpb, bclkPill, 4);
+                }
+                TextRenderer.DrawText(g, bclkTxt, _badgeFont, bclkPill, bclkCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                string noteLine = !string.IsNullOrEmpty(p.Notes)
+                    ? p.Notes
+                    : string.Format(CultureInfo.InvariantCulture, "{0} • {1}C", (p.CpuName ?? "AM5").Replace("AMD ", string.Empty).Replace(" Processor", string.Empty), p.PhysicalCores);
+                DrawCol(g, noteLine, xProf + 72, ry + 23, wProf - 76, 18, _subFont, DarkTheme.TextSecondary, TextFormatFlags.Left);
+
+                // Col 2: CPU match badge
+                Color cpuBadgeCol = p.MatchesLiveCpu ? DarkTheme.AccentGreen : DarkTheme.AccentAmber;
+                string cpuBadgeTxt = p.MatchesLiveCpu ? "This CPU" : "Other CPU";
+                Rectangle cpuPill = new Rectangle(xCpu + 8, ry + 12, wCpu - 16, 22);
+                using (SolidBrush cpb = new SolidBrush(Color.FromArgb(30, cpuBadgeCol)))
+                using (Pen cpp = new Pen(Color.FromArgb(120, cpuBadgeCol), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, cpb, cpuPill, 5);
+                    DarkTheme.DrawRoundedRect(g, cpp, cpuPill, 5);
+                }
+                TextRenderer.DrawText(g, cpuBadgeTxt, _badgeFont, cpuPill, cpuBadgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                // Col 3: Depth
+                Color depthCol = string.Equals(p.TuningProfile, "Overnight", StringComparison.OrdinalIgnoreCase) || string.Equals(p.TuningProfile, "FullWeek", StringComparison.OrdinalIgnoreCase)
+                    ? DarkTheme.AccentPurple
+                    : DarkTheme.AccentCyan;
+                DrawCol(g, string.IsNullOrEmpty(p.TuningProfile) ? "Custom" : p.TuningProfile, xDepth, ry + 6, wDepth - 4, 20, _nameFont, depthCol, TextFormatFlags.Left);
+                string pboSub = !string.IsNullOrEmpty(p.PboMode) ? p.PboMode : "BIOS";
+                DrawCol(g, pboSub, xDepth, ry + 24, wDepth - 4, 17, _subFont, DarkTheme.TextMuted, TextFormatFlags.Left);
+
+                // Col 4: Avg CO
+                string avgTxt = string.Format(CultureInfo.InvariantCulture, "{0:F1}", p.AvgCo);
+                DrawCol(g, avgTxt, xAvg, ry + 4, wAvg, 22, _monoFont, DarkTheme.AccentGreen, TextFormatFlags.HorizontalCenter);
+                string rangeTxt = string.Format(CultureInfo.InvariantCulture, "{0}..{1}", p.MinCo, p.MaxCo);
+                DrawCol(g, rangeTxt, xAvg, ry + 25, wAvg, 16, _subFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+
+                // Col 5: All-Core ops/s + % vs Active delta
+                if (p.AllCoreOpsPerSec.HasValue && p.AllCoreOpsPerSec.Value > 0.0)
+                {
+                    string opsTxt = string.Format(CultureInfo.InvariantCulture, "{0:N0} ops/s", p.AllCoreOpsPerSec.Value);
+                    DrawCol(g, opsTxt, xOps, ry + 5, wOps - 4, 20, _monoFont, DarkTheme.TextPrimary, TextFormatFlags.Left);
+
+                    string deltaTxt;
+                    Color deltaCol;
+                    if (p.IsActiveMatch)
+                    {
+                        deltaTxt = "Active Baseline";
+                        deltaCol = DarkTheme.TextMuted;
+                    }
+                    else if (!p.MatchesLiveCpu)
+                    {
+                        deltaTxt = "Different CPU";
+                        deltaCol = DarkTheme.TextMuted;
+                    }
+                    else if (_activeAllCoreOps.HasValue && _activeAllCoreOps.Value > 0.0)
+                    {
+                        double pct = ((p.AllCoreOpsPerSec.Value - _activeAllCoreOps.Value) / _activeAllCoreOps.Value) * 100.0;
+                        if (pct >= 0.05)
+                        {
+                            deltaTxt = string.Format(CultureInfo.InvariantCulture, "+{0:F1}% vs Active", pct);
+                            deltaCol = DarkTheme.AccentGreen;
+                        }
+                        else if (pct <= -0.05)
+                        {
+                            deltaTxt = string.Format(CultureInfo.InvariantCulture, "{0:F1}% vs Active", pct);
+                            deltaCol = DarkTheme.AccentAmber;
+                        }
+                        else
+                        {
+                            deltaTxt = "0.0% vs Active";
+                            deltaCol = DarkTheme.TextMuted;
+                        }
+                    }
+                    else
+                    {
+                        deltaTxt = p.YcMultiSec.HasValue ? string.Format(CultureInfo.InvariantCulture, "yC {0:F2}s", p.YcMultiSec.Value) : "Saved bench";
+                        deltaCol = DarkTheme.TextSecondary;
+                    }
+                    DrawCol(g, deltaTxt, xOps, ry + 24, wOps - 4, 17, _badgeFont, deltaCol, TextFormatFlags.Left);
+                }
+                else
+                {
+                    DrawCol(g, "—", xOps, ry + 12, wOps - 4, 22, _subFont, DarkTheme.TextMuted, TextFormatFlags.Left);
+                }
+
+                // Col 6: Peak Temp
+                string tempTxt = p.PeakTempC.HasValue && p.PeakTempC.Value > 0.0
+                    ? string.Format(CultureInfo.InvariantCulture, "{0:F1}°C", p.PeakTempC.Value)
+                    : "—";
+                Color tempCol = (p.PeakTempC.HasValue && p.PeakTempC.Value >= 88.0) ? DarkTheme.AccentAmber : DarkTheme.TextPrimary;
+                DrawCol(g, tempTxt, xTemp, ry + 12, wTemp, 22, _subFont, tempCol, TextFormatFlags.HorizontalCenter);
+
+                // Col 7: Cloud Sync status
+                bool cloudSynced = !string.IsNullOrEmpty(p.CloudSyncedUtc);
+                Color cloudCol = cloudSynced ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                Rectangle cloudPill = new Rectangle(xCloud + 8, ry + 12, wCloud - 16, 22);
+                using (SolidBrush clb = new SolidBrush(Color.FromArgb(cloudSynced ? 32 : 18, cloudCol)))
+                {
+                    DarkTheme.FillRoundedRect(g, clb, cloudPill, 5);
+                }
+                TextRenderer.DrawText(g, cloudSynced ? "Synced" : "Local", _badgeFont, cloudPill, cloudCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                // Col 8: 1-click Load, +2 Safe, Del buttons
+                int btnY = ry + 10;
+                int btnH = 26;
+                Rectangle rLoad = new Rectangle(xAct, btnY, 48, btnH);
+                Rectangle rSafe = new Rectangle(xAct + 53, btnY, 64, btnH);
+                Rectangle rDel = new Rectangle(xAct + 122, btnY, 46, btnH);
+
+                DrawRowButton(g, rLoad, "Load", DarkTheme.AccentCyan, p, SavedProfileRowAction.Load, p.MatchesLiveCpu);
+                DrawRowButton(g, rSafe, "+2 Safe", DarkTheme.AccentGreen, p, SavedProfileRowAction.LoadSafePlus2, p.MatchesLiveCpu);
+                DrawRowButton(g, rDel, "Del", DarkTheme.AccentRed, p, SavedProfileRowAction.Delete, true);
+            }
+        }
+
+        private void DrawRowButton(Graphics g, Rectangle rect, string label, Color accent, SavedProfileEntry profile, SavedProfileRowAction action, bool enabled)
+        {
+            int hitIdx = _actionHits.Count;
+            _actionHits.Add(new ActionHit { Rect = rect, Profile = profile, Action = action, Enabled = enabled });
+            bool hov = enabled && (_hoverActionIndex == hitIdx);
+
+            Color bgCol = !enabled
+                ? Color.FromArgb(16, 22, 33)
+                : (hov ? accent : DarkTheme.BgElevated);
+            Color bdCol = !enabled
+                ? DarkTheme.Border
+                : (hov ? accent : Color.FromArgb(120, accent));
+            Color txtCol = !enabled
+                ? DarkTheme.TextMuted
+                : (hov ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
+
+            using (SolidBrush bb = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(bdCol, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bb, rect, 5);
+                DarkTheme.DrawRoundedRect(g, bp, rect, 5);
+            }
+            TextRenderer.DrawText(g, label, _btnFont, rect, txtCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+
+        private static void DrawCol(Graphics g, string text, int x, int y, int w, int h, Font font, Color color, TextFormatFlags align)
+        {
+            TextRenderer.DrawText(g, text ?? string.Empty, font, new Rectangle(x, y, w, h), color, align | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _titleFont.Dispose();
+                _headerFont.Dispose();
+                _nameFont.Dispose();
+                _subFont.Dispose();
+                _monoFont.Dispose();
+                _badgeFont.Dispose();
+                _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public sealed class CloudRestoreEventArgs : EventArgs
+    {
+        public CloudVaultProfile Profile { get; private set; }
+        public int AddSafetyMargin { get; private set; }
+
+        public CloudRestoreEventArgs(CloudVaultProfile profile, int addSafetyMargin)
+        {
+            Profile = profile;
+            AddSafetyMargin = addSafetyMargin;
+        }
+    }
+
+    public sealed class CloudBackupsListControl : Control
+    {
+        private struct RestoreHit
+        {
+            public Rectangle Rect;
+            public CloudVaultProfile Profile;
+            public int SafetyMargin;
+        }
+
+        private readonly Font _hdrFont;
+        private readonly Font _nameFont;
+        private readonly Font _subFont;
+        private readonly Font _btnFont;
+        private readonly List<RestoreHit> _hits;
+        private List<CloudVaultProfile> _profiles;
+        private string _emptyText;
+        private int _scrollOffset;
+        private int _hoverHit;
+
+        public event EventHandler<CloudRestoreEventArgs> RestoreClicked;
+
+        public CloudBackupsListControl()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _hdrFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _nameFont = DarkTheme.CreateFont(11.5f, FontStyle.Bold);
+            _subFont = DarkTheme.CreateFont(10.5f, FontStyle.Regular);
+            _btnFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
+            _hits = new List<RestoreHit>();
+            _profiles = new List<CloudVaultProfile>();
+            _emptyText = "Click 'Check / Restore Cloud Backups' to look up anonymous backups for this Motherboard + CPU.";
+            _hoverHit = -1;
+        }
+
+        public void SetCloudProfiles(List<CloudVaultProfile> profiles, string emptyMessage)
+        {
+            _profiles = profiles ?? new List<CloudVaultProfile>();
+            if (!string.IsNullOrEmpty(emptyMessage))
+            {
+                _emptyText = emptyMessage;
+            }
+            int maxScroll = Math.Max(0, _profiles.Count - GetMaxVisible());
+            if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
+            if (_scrollOffset < 0) _scrollOffset = 0;
+            _hoverHit = -1;
+            Invalidate();
+        }
+
+        private int GetMaxVisible()
+        {
+            return Math.Max(1, (Height - 30) / 38);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int maxVis = GetMaxVisible();
+            if (_profiles.Count > maxVis)
+            {
+                int delta = e.Delta > 0 ? -1 : 1;
+                int next = Math.Max(0, Math.Min(_profiles.Count - maxVis, _scrollOffset + delta));
+                if (next != _scrollOffset)
+                {
+                    _scrollOffset = next;
+                    Invalidate();
+                }
+            }
+            base.OnMouseWheel(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int found = -1;
+            for (int i = 0; i < _hits.Count; i++)
+            {
+                if (_hits[i].Rect.Contains(e.Location))
+                {
+                    found = i;
+                    break;
+                }
+            }
+            if (found != _hoverHit)
+            {
+                _hoverHit = found;
+                Cursor = found >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (_hoverHit != -1)
+            {
+                _hoverHit = -1;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                for (int i = 0; i < _hits.Count; i++)
+                {
+                    if (_hits[i].Rect.Contains(e.Location))
+                    {
+                        EventHandler<CloudRestoreEventArgs> handler = RestoreClicked;
+                        if (handler != null)
+                        {
+                            handler(this, new CloudRestoreEventArgs(_hits[i].Profile, _hits[i].SafetyMargin));
+                        }
+                        return;
+                    }
+                }
+            }
+            base.OnMouseClick(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            _hits.Clear();
+
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgInput))
+            using (Pen bd = new Pen(DarkTheme.BorderBright, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, box, 8);
+                DarkTheme.DrawRoundedRect(g, bd, box, 8);
+            }
+
+            string hdr = _profiles.Count > 0
+                ? string.Format(CultureInfo.InvariantCulture, "CLOUD BACKUPS FOR THIS HARDWARE ({0})", _profiles.Count)
+                : "CLOUD BACKUPS FOR THIS HARDWARE";
+            TextRenderer.DrawText(g, hdr, _hdrFont, new Rectangle(12, 6, Width - 24, 18), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            using (Pen div = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(div, 10, 26, Width - 10, 26);
+            }
+
+            if (_profiles.Count == 0)
+            {
+                TextRenderer.DrawText(
+                    g,
+                    _emptyText,
+                    _subFont,
+                    new Rectangle(16, 34, Width - 32, Height - 44),
+                    DarkTheme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            int rowH = 38;
+            int maxVis = GetMaxVisible();
+            int endIdx = Math.Min(_profiles.Count, _scrollOffset + maxVis);
+
+            for (int i = _scrollOffset; i < endIdx; i++)
+            {
+                CloudVaultProfile cp = _profiles[i];
+                int vr = i - _scrollOffset;
+                int ry = 30 + (vr * rowH);
+
+                if (vr % 2 == 1)
+                {
+                    using (SolidBrush alt = new SolidBrush(Color.FromArgb(14, 255, 255, 255)))
+                    {
+                        DarkTheme.FillRoundedRect(g, alt, new Rectangle(8, ry, Width - 16, rowH - 2), 4);
+                    }
+                }
+
+                int textW = Width - 154;
+                TextRenderer.DrawText(g, cp.ProfileLabel, _nameFont, new Rectangle(12, ry + 2, textW, 17), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                string meta = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}  •  Avg {1:F1} CO  •  {2:F1} MHz",
+                    cp.TuningProfile,
+                    cp.AvgFinalCo,
+                    cp.BclkMhz.HasValue ? cp.BclkMhz.Value : 100.0);
+                TextRenderer.DrawText(g, meta, _subFont, new Rectangle(12, ry + 18, textW, 16), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                Rectangle r0 = new Rectangle(Width - 134, ry + 6, 58, 24);
+                Rectangle r2 = new Rectangle(Width - 70, ry + 6, 60, 24);
+                DrawMiniBtn(g, r0, "Restore", DarkTheme.AccentCyan, cp, 0);
+                DrawMiniBtn(g, r2, "+2 Safe", DarkTheme.AccentGreen, cp, 2);
+            }
+        }
+
+        private void DrawMiniBtn(Graphics g, Rectangle rect, string label, Color accent, CloudVaultProfile profile, int margin)
+        {
+            int idx = _hits.Count;
+            _hits.Add(new RestoreHit { Rect = rect, Profile = profile, SafetyMargin = margin });
+            bool hov = (_hoverHit == idx);
+
+            using (SolidBrush bb = new SolidBrush(hov ? accent : DarkTheme.BgElevated))
+            using (Pen bp = new Pen(hov ? accent : Color.FromArgb(130, accent), 1))
+            {
+                DarkTheme.FillRoundedRect(g, bb, rect, 4);
+                DarkTheme.DrawRoundedRect(g, bp, rect, 4);
+            }
+            TextRenderer.DrawText(g, label, _btnFont, rect, hov ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _hdrFont.Dispose();
+                _nameFont.Dispose();
+                _subFont.Dispose();
                 _btnFont.Dispose();
             }
             base.Dispose(disposing);

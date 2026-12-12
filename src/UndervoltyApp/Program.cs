@@ -25,6 +25,7 @@ namespace Undervolty.App
             bool selfTest = false;
             bool startTray = false;
             string screenshotPath = null;
+            string exportScreenshotsDir = null;
             string generateIcoPath = null;
             string stateDirOverride = null;
             int screenshotTab = 0;
@@ -48,12 +49,16 @@ namespace Undervolty.App
                 {
                     screenshotPath = args[++i];
                 }
+                else if (string.Equals(a, "--export-screenshots", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    exportScreenshotsDir = args[++i];
+                }
                 else if (string.Equals(a, "--tab", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     int parsedTab;
                     if (int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTab))
                     {
-                        screenshotTab = Math.Max(0, Math.Min(2, parsedTab));
+                        screenshotTab = Math.Max(0, Math.Min(3, parsedTab));
                     }
                 }
                 else if (string.Equals(a, "--state-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
@@ -79,6 +84,12 @@ namespace Undervolty.App
             }
 
             string repoRoot = StateService.ResolveRepoRoot();
+
+            if (!string.IsNullOrEmpty(exportScreenshotsDir))
+            {
+                NativeMethods.AttachToParentConsoleIfInteractive();
+                return RunExportShowcaseScreenshots(repoRoot, exportScreenshotsDir);
+            }
 
             if (!string.IsNullOrEmpty(screenshotPath))
             {
@@ -135,6 +146,60 @@ namespace Undervolty.App
         }
 
         private static volatile bool volatileStop;
+
+        private static int RunExportShowcaseScreenshots(string repoRoot, string outputDir)
+        {
+            string tempEmptyDir = Path.Combine(Path.GetTempPath(), "undervolty_showcase_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string fullOutDir = Path.GetFullPath(outputDir);
+                if (!Directory.Exists(fullOutDir))
+                {
+                    Directory.CreateDirectory(fullOutDir);
+                }
+                Directory.CreateDirectory(tempEmptyDir);
+
+                string shot0Path = Path.Combine(fullOutDir, "native-tray-app.png");
+                string shot2Path = Path.Combine(fullOutDir, "profile-vault-and-cloud.png");
+
+                using (MainForm form = new MainForm(repoRoot, tempEmptyDir, true, true))
+                {
+                    form.SelectTab(0);
+                    using (Bitmap bmp0 = form.RenderFullScreenshotBitmap())
+                    {
+                        bmp0.Save(shot0Path, ImageFormat.Png);
+                    }
+
+                    form.ApplyProfileVaultShowcaseForScreenshot();
+                    using (Bitmap bmp2 = form.RenderFullScreenshotBitmap())
+                    {
+                        bmp2.Save(shot2Path, ImageFormat.Png);
+                    }
+                }
+
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved screenshot: {0}", shot0Path));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved screenshot: {0}", shot2Path));
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("Showcase screenshot export failed: " + ex.Message);
+                return 1;
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempEmptyDir))
+                    {
+                        Directory.Delete(tempEmptyDir, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
 
         private static int RunScreenshotMode(string repoRoot, string stateDirOverride, string pngPath, int tabIndex)
         {

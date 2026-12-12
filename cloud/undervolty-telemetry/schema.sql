@@ -68,3 +68,38 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE INDEX IF NOT EXISTS idx_submissions_cpu_status ON submissions(cpu_name, status);
 CREATE INDEX IF NOT EXISTS idx_submissions_arch_status ON submissions(arch_gen, is_x3d, status);
 CREATE INDEX IF NOT EXISTS idx_submissions_utc ON submissions(submitted_utc DESC);
+
+-- Opt-in Cloud Profile Vault (zero PII, zero client IP logging)
+-- vault_hash is a non-reversible local SHA-256 of Motherboard + CPU identity so profiles survive Windows reinstalls.
+
+CREATE TABLE IF NOT EXISTS profile_vault (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  vault_hash TEXT NOT NULL,
+  profile_slug TEXT NOT NULL,
+  profile_label TEXT NOT NULL,
+  notes TEXT,
+  bclk_mhz REAL,
+  tuning_profile TEXT NOT NULL,
+  cpu_name TEXT NOT NULL,
+  cpuid TEXT,
+  physical_cores INTEGER NOT NULL,
+  ccds INTEGER NOT NULL DEFAULT 1,
+  is_x3d INTEGER NOT NULL DEFAULT 0,
+  silicon_vector TEXT,
+  avg_final_co REAL NOT NULL,
+  co_summary TEXT NOT NULL,
+  pbo_mode TEXT,
+  pbo_ppt INTEGER,
+  pbo_tdc INTEGER,
+  pbo_edc INTEGER,
+  pbo_fmax_mhz INTEGER,
+  allcore_ops REAL,
+  peak_temp_c REAL,
+  lottery_tier TEXT,
+  lottery_percentile INTEGER,
+  profile_payload_json TEXT NOT NULL,
+  updated_utc TEXT NOT NULL,
+  UNIQUE(vault_hash, profile_slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_vault_hash ON profile_vault(vault_hash, updated_utc DESC);

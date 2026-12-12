@@ -186,13 +186,13 @@ namespace Undervolty.App
                 byte[] icoBytes = File.ReadAllBytes(icoPath);
                 check(icoBytes.Length > 2048 && icoBytes[0] == 0 && icoBytes[2] == 1 && icoBytes[4] == 5, "multisize_ico_writer");
 
-                // 7. Offscreen MainForm layout render across all 3 tabs + paused timer check + CrashRecoveryDialog
+                // 7. Offscreen MainForm layout render across all 4 tabs + paused timer check + CrashRecoveryDialog
                 string emptyStateDir = Path.Combine(tempRoot, "empty_state");
                 Directory.CreateDirectory(emptyStateDir);
                 using (MainForm form = new MainForm(StateService.ResolveRepoRoot(), emptyStateDir, true, true))
                 {
                     check(!form.IsRefreshTimerRunning(), "timer_paused_when_hidden");
-                    for (int t = 0; t < 3; t++)
+                    for (int t = 0; t < 4; t++)
                     {
                         form.SelectTab(t);
                         using (Bitmap shot = form.RenderFullScreenshotBitmap())
@@ -214,6 +214,12 @@ namespace Undervolty.App
                                 nonBgPixels > 20,
                                 "offscreen_mainform_tab" + t.ToString(CultureInfo.InvariantCulture));
                         }
+                    }
+
+                    form.ApplyProfileVaultShowcaseForScreenshot();
+                    using (Bitmap vaultShot = form.RenderFullScreenshotBitmap())
+                    {
+                        check(vaultShot.Width == 1080 && vaultShot.Height == 720, "offscreen_profile_vault_showcase");
                     }
                 }
 
@@ -263,6 +269,195 @@ namespace Undervolty.App
                 check(StateService.IsTransientDownloadOrTempFolder(tempUninstalledDir), "temp_folder_detected_transient");
                 Directory.CreateDirectory(Path.Combine(tempUninstalledDir, ".git"));
                 check(!StateService.IsTransientDownloadOrTempFolder(tempUninstalledDir), "git_repo_not_transient");
+
+                // 8. Deterministic CloudVaultHash mandatory test vectors & BoardId placeholder rejection
+                const string expectedVaultHash = "e19963d9c0087aa4fedbcd0519e06e37e13c52f92fd2d0349cdf707074231c4c";
+                string hWmi = StateService.ComputeCloudVaultHash("11223344-5566-7788-99aa-bbccddeeff00", "178BFBFF00A70F52", "  AMD Ryzen 5   8400F 6-Core Processor ");
+                string hHex = StateService.ComputeCloudVaultHash("11223344-5566-7788-99aa-bbccddeeff00", "0x00A70F52", "  AMD Ryzen 5   8400F 6-Core Processor ");
+                check(string.Equals(hWmi, expectedVaultHash, StringComparison.Ordinal), "cloud_vault_hash_vector_wmi16");
+                check(string.Equals(hHex, expectedVaultHash, StringComparison.Ordinal), "cloud_vault_hash_vector_hex0x");
+                check(
+                    StateService.IsInvalidBoardId("") &&
+                    StateService.IsInvalidBoardId("00000000-0000-0000-0000-000000000000") &&
+                    StateService.IsInvalidBoardId("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF") &&
+                    StateService.IsInvalidBoardId("03000200-0400-0500-0006-000700080009") &&
+                    StateService.IsInvalidBoardId("Default string") &&
+                    StateService.IsInvalidBoardId("To Be Filled By O.E.M.") &&
+                    StateService.IsInvalidBoardId("None") &&
+                    StateService.IsInvalidBoardId("Not Specified") &&
+                    !StateService.IsInvalidBoardId("11223344-5566-7788-99AA-BBCCDDEEFF00"),
+                    "cloud_vault_invalid_board_ids");
+
+                // 9. Profile slug sanitization & path traversal defense
+                string slug1 = StateService.SanitizeProfileSlug("BCLK2 105.5 — 5.22 GHz Max!");
+                check(StateService.IsValidProfileSlug(slug1) && slug1 == "bclk2-105-5-5-22-ghz-max", "profile_slug_sanitize");
+                string travErr;
+                check(
+                    !StateService.IsValidProfileSlug("../evil") &&
+                    !StateService.IsValidProfileSlug("a\\b") &&
+                    !StateService.DeleteSavedProfile(tempRoot, "../evil", out travErr),
+                    "profile_slug_path_traversal_blocked");
+
+                // 10. Local Profile Vault full lifecycle (save, load+corrupt skip, activate +2, CPU mismatch guard, export, import file/state/folder, delete)
+                string vaultStateDir = Path.Combine(tempRoot, "vault_test", "state");
+                string vaultProfilesDir = Path.Combine(tempRoot, "vault_test", "profiles");
+                Directory.CreateDirectory(vaultStateDir);
+                Directory.CreateDirectory(vaultProfilesDir);
+
+                string richStateJson =
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"userSafetyAddCo\":0," +
+                    "\"pboEnvelope\":{\"selectedName\":\"High_160W\",\"ppt\":160,\"tdc\":120,\"edc\":190,\"fmaxMhz\":5220}," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"00A70F52\",\"physicalCores\":2,\"ccds\":1,\"isX3d\":false,\"mbVendor\":\"ASUS\",\"mbName\":\"ROG B650E\",\"effectiveMaxTempC\":92}," +
+                    "\"finalBench\":{\"allCoreBench\":{\"totalScoreOpsPerSec\":36240.5,\"peakTempC\":64.8},\"ycruncherMulti\":{\"computeTimeSec\":5.712,\"peakTempC\":64.8}}," +
+                    "\"siliconLottery\":{\"tier\":\"Diamond Silicon\",\"percentile\":95,\"topPercent\":5}," +
+                    "\"cores\":{\"0\":{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":-34,\"userAdjustCo\":0,\"finalRecommendedCo\":-34}," +
+                    "\"1\":{\"logicalCore\":1,\"physicalSlot\":1,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":-1,\"userAdjustCo\":0,\"finalRecommendedCo\":-1}}}";
+                StateService.WriteTextAtomic(Path.Combine(vaultStateDir, "state.json"), richStateJson);
+
+                string pvErr;
+                SavedProfileEntry savedProf = StateService.SaveCurrentAsNamedProfile(
+                    vaultStateDir,
+                    vaultProfilesDir,
+                    "BCLK2 105.5 — 5.22 GHz Max",
+                    "BCLK2 = 105.5 MHz, PBO +200",
+                    105.5,
+                    null,
+                    out pvErr);
+                check(
+                    savedProf != null &&
+                    savedProf.SchemaVersion == 1 &&
+                    Math.Abs(savedProf.BclkMhz - 105.5) < 0.01 &&
+                    savedProf.CoSummary == "0:-34,1:-1" &&
+                    savedProf.SiliconVector == "0:0:208,0:1:208" &&
+                    savedProf.AllCoreOpsPerSec.HasValue && Math.Abs(savedProf.AllCoreOpsPerSec.Value - 36240.5) < 0.1 &&
+                    savedProf.PeakTempC.HasValue && Math.Abs(savedProf.PeakTempC.Value - 64.8) < 0.1 &&
+                    savedProf.LotteryPercentile == 95,
+                    "profile_vault_save_schema");
+
+                // Write a corrupt JSON file beside valid profile to ensure LoadSavedProfiles skips it cleanly
+                StateService.WriteTextAtomic(Path.Combine(vaultProfilesDir, "corrupt.json"), "{broken json!!!");
+                CpuIdentity matchCpu8400 = new CpuIdentity { CpuName = "AMD Ryzen 5 8400F 6-Core Processor", Cpuid = "178BFBFF00A70F52", PhysicalCores = 2 };
+                CpuIdentity wrongCpu9950 = new CpuIdentity { CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor", Cpuid = "178BFBFF00B40F40", PhysicalCores = 16 };
+                List<SavedProfileEntry> loadedProfs = StateService.LoadSavedProfiles(vaultProfilesDir, matchCpu8400);
+                check(loadedProfs.Count == 1 && loadedProfs[0].MatchesLiveCpu, "profile_vault_load_and_corrupt_skip");
+
+                // Activate with +2 safety margin on top of saved margin (verifies additive margin, -34 -> -32, -1 -> 0 clamping, and clearing stale crash hold!)
+                StateService.WriteTextAtomic(Path.Combine(vaultStateDir, "boot_apply_guard.json"), "{\"status\":\"POST_CRASH_HOLD\",\"reason\":\"old\"}");
+                StateService.WriteTextAtomic(Path.Combine(vaultStateDir, "post_crash_alert.json"), "{\"active\":true,\"acknowledged\":false,\"reason\":\"old\"}");
+                bool actOk = StateService.ActivateSavedProfile(string.Empty, vaultStateDir, vaultProfilesDir, savedProf.Id, 2, false, matchCpu8400, false, out pvErr);
+                UndervoltyState actState = StateService.LoadStateFile(Path.Combine(vaultStateDir, "state.json"));
+                BootApplyGuard clearedGuard = StateService.LoadBootGuard(Path.Combine(vaultStateDir, "boot_apply_guard.json"));
+                PostCrashAlert clearedAlert = StateService.LoadPostCrashAlert(Path.Combine(vaultStateDir, "post_crash_alert.json"));
+                check(
+                    actOk &&
+                    actState.UserSafetyAddCo == 2 &&
+                    actState.Cores.Count == 2 &&
+                    actState.Cores[0].FinalRecommendedCo == -32 &&
+                    actState.Cores[1].FinalRecommendedCo == 0 &&
+                    string.Equals(clearedGuard.Status, "CLEAR", StringComparison.OrdinalIgnoreCase) &&
+                    !clearedAlert.Active && clearedAlert.Acknowledged,
+                    "profile_vault_activate_plus2");
+
+                // Save active (+2) profile and activate again with +2 => additive (+4) preserved cleanly
+                SavedProfileEntry savedMargin2 = StateService.SaveCurrentAsNamedProfile(vaultStateDir, vaultProfilesDir, "Margin Two Base", "Notes", 100.0, null, out pvErr);
+                bool addOk = StateService.ActivateSavedProfile(string.Empty, vaultStateDir, vaultProfilesDir, savedMargin2.Id, 2, false, matchCpu8400, false, out pvErr);
+                UndervoltyState addState = StateService.LoadStateFile(Path.Combine(vaultStateDir, "state.json"));
+                check(addOk && addState.UserSafetyAddCo == 4 && addState.Cores[0].FinalRecommendedCo == -30, "profile_vault_activate_additive_margin");
+                StateService.DeleteSavedProfile(vaultProfilesDir, savedMargin2.Id, out pvErr);
+
+                // Activate with wrong CPU must be blocked
+                bool mismatchAct = StateService.ActivateSavedProfile(string.Empty, vaultStateDir, vaultProfilesDir, savedProf.Id, 0, false, wrongCpu9950, false, out pvErr);
+                check(!mismatchAct && !string.IsNullOrEmpty(pvErr), "profile_vault_activate_cpu_mismatch_blocked");
+
+                // Export .uvprofile.json + Import from .uvprofile.json, raw state.json, and portable folder
+                string exportPath = Path.Combine(tempRoot, "exported.uvprofile.json");
+                bool expOk = StateService.ExportSavedProfile(vaultProfilesDir, savedProf.Id, exportPath, out pvErr);
+                string importVaultDir = Path.Combine(tempRoot, "import_vault");
+                Directory.CreateDirectory(importVaultDir);
+                SavedProfileEntry imp1 = StateService.ImportProfileFromFileOrFolder(exportPath, importVaultDir, "From Export File", out pvErr);
+                SavedProfileEntry imp2 = StateService.ImportProfileFromFileOrFolder(Path.Combine(vaultStateDir, "state.json"), importVaultDir, "From Raw State", out pvErr);
+                SavedProfileEntry imp3 = StateService.ImportProfileFromFileOrFolder(Path.Combine(tempRoot, "vault_test"), importVaultDir, "From Portable Folder", out pvErr);
+                check(expOk && imp1 != null && imp2 != null && imp3 != null, "profile_vault_export_and_import_all_formats");
+
+                bool delOk = StateService.DeleteSavedProfile(vaultProfilesDir, savedProf.Id, out pvErr);
+                check(delOk && !File.Exists(savedProf.FilePath), "profile_vault_delete");
+
+                // 11. Telemetry Consent, Cloud PII Stripping, Save Payload Contract & Cloud Restore Reconstruction
+                TelemetryConsentInfo defConsent = StateService.LoadTelemetryConsent(vaultStateDir);
+                StateService.SaveTelemetryConsent(vaultStateDir, true, "SelfTest");
+                TelemetryConsentInfo savedConsent = StateService.LoadTelemetryConsent(vaultStateDir);
+                check(!defConsent.OptedIn && savedConsent.HasDecision && savedConsent.OptedIn, "telemetry_consent_roundtrip");
+
+                string redacted = StateService.StripLocalPathsForCloud("MAG B650 TOMAHAWK 5.22 GHz Max from C:\\Users\\Alice\\Undervolty, D:/Temp/run, \\\\srv\\share\\f, and /home/alice/test");
+                check(
+                    redacted.IndexOf("MAG B650 TOMAHAWK 5.22 GHz Max", StringComparison.Ordinal) >= 0 &&
+                    redacted.IndexOf("C:\\Users", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    redacted.IndexOf("D:/Temp", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    redacted.IndexOf("\\\\srv\\share", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    redacted.IndexOf("/home/", StringComparison.OrdinalIgnoreCase) < 0,
+                    "cloud_pii_path_stripping");
+
+                // Verify userAdjustCo = +14 is preserved (not clipped at +10) in Cloud Vault payload
+                Dictionary<string, object> c0raw = StateService.GetDict(StateService.GetDict(savedProf.RawState, "cores"), "0") as Dictionary<string, object>;
+                if (c0raw != null) c0raw["userAdjustCo"] = 14;
+                Dictionary<string, object> cloudSavePl = StateService.BuildCloudVaultSavePayload(savedProf, expectedVaultHash);
+                object[] plCores = cloudSavePl["cores"] as object[];
+                IDictionary<string, object> plCore0 = (plCores != null && plCores.Length > 0) ? plCores[0] as IDictionary<string, object> : null;
+                check(
+                    StateService.GetString(cloudSavePl, "vaultHash", string.Empty) == expectedVaultHash &&
+                    StateService.GetString(cloudSavePl, "profileSlug", string.Empty) == savedProf.Id &&
+                    plCore0 != null && StateService.GetInt(plCore0, "userAdjustCo", 0) == 14,
+                    "cloud_vault_save_payload_contract");
+
+                // Verify ClearLocalCloudSyncTimestampsForLiveCpu clears only matching-CPU profiles
+                string clearDir = Path.Combine(tempRoot, "clear_sync_test");
+                Directory.CreateDirectory(clearDir);
+                StateService.WriteTextAtomic(Path.Combine(clearDir, "p1.json"), "{\"id\":\"p1\",\"name\":\"P1\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"00A70F52\",\"physicalCores\":2,\"cloudSyncedUtc\":\"2026-12-12T00:00:00Z\"}");
+                StateService.WriteTextAtomic(Path.Combine(clearDir, "p2.json"), "{\"id\":\"p2\",\"name\":\"P2\",\"cpuName\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cpuid\":\"00B40F40\",\"physicalCores\":16,\"cloudSyncedUtc\":\"2026-12-12T00:00:00Z\"}");
+                StateService.ClearLocalCloudSyncTimestampsForLiveCpu(clearDir, matchCpu8400);
+                List<SavedProfileEntry> afterClear = StateService.LoadSavedProfiles(clearDir, matchCpu8400);
+                bool p1Cleared = false, p2Kept = false;
+                for (int i = 0; i < afterClear.Count; i++)
+                {
+                    if (afterClear[i].Id == "p1") p1Cleared = string.IsNullOrEmpty(afterClear[i].CloudSyncedUtc);
+                    if (afterClear[i].Id == "p2") p2Kept = !string.IsNullOrEmpty(afterClear[i].CloudSyncedUtc);
+                }
+                check(p1Cleared && p2Kept, "cloud_delete_clears_matching_cpu_sync_stamp_only");
+
+                // Simulate Cloudflare lookup JSON -> parse -> RestoreCloudVaultProfile (+2 Safe)
+                string simulatedLookupItem =
+                    "{\"profileSlug\":\"bclk2-105-5-cloud\",\"profileLabel\":\"BCLK2 105.5 — Cloud\",\"notes\":\"BCLK2=105.5\",\"bclkMhz\":105.5," +
+                    "\"tuningProfile\":\"Overnight\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"00A70F52\",\"physicalCores\":2,\"ccds\":1,\"isX3d\":false," +
+                    "\"avgFinalCo\":-35.0,\"coSummary\":\"0:-36,1:-34\",\"pboMode\":\"High_160W\",\"allCoreOpsPerSec\":36240,\"peakTempC\":64.8," +
+                    "\"lotteryTier\":\"Diamond Silicon\",\"lotteryPercentile\":95,\"updatedUtc\":\"2026-12-12T08:00:00Z\"," +
+                    "\"payload\":{\"mbVendor\":\"ASUS\",\"mbName\":\"ROG B650E\",\"effectiveMaxTempC\":92,\"userSafetyAddCo\":0,\"safetyBufferCo\":1," +
+                    "\"cores\":[{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":-36,\"userAdjustCo\":0,\"finalRecommendedCo\":-36}," +
+                    "{\"logicalCore\":1,\"physicalSlot\":1,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":-34,\"userAdjustCo\":0,\"finalRecommendedCo\":-34}]}}";
+                CloudVaultProfile parsedCloudProf = StateService.ParseCloudVaultProfile(StateService.ParseJsonObject(simulatedLookupItem));
+                string restoreStateDir = Path.Combine(tempRoot, "restore_test", "state");
+                string restoreProfilesDir = Path.Combine(tempRoot, "restore_test", "profiles");
+                Directory.CreateDirectory(restoreStateDir);
+                Directory.CreateDirectory(restoreProfilesDir);
+                SavedProfileEntry restoredProf = StateService.RestoreCloudVaultProfile(parsedCloudProf, string.Empty, restoreStateDir, restoreProfilesDir, true, 2, matchCpu8400, false, out pvErr);
+                UndervoltyState restoredState = StateService.LoadStateFile(Path.Combine(restoreStateDir, "state.json"));
+                check(
+                    restoredProf != null &&
+                    string.IsNullOrEmpty(pvErr) &&
+                    restoredState.HasState &&
+                    restoredState.UserSafetyAddCo == 2 &&
+                    restoredState.Cores.Count == 2 &&
+                    restoredState.Cores[0].FinalRecommendedCo == -34 &&
+                    restoredState.Cores[1].FinalRecommendedCo == -32,
+                    "cloud_vault_restore_reconstruct");
+
+                // 12. Dark Profile Dialogs construct & dispose cleanly
+                using (SaveProfileDialog spDlg = new SaveProfileDialog("Test Profile", 105.5, "Notes", false))
+                using (ImportSourceDialog impDlg = new ImportSourceDialog(new List<PortableFolderCandidate>()))
+                {
+                    spDlg.CreateControl();
+                    impDlg.CreateControl();
+                    check(spDlg.Controls.Count >= 6 && impDlg.Controls.Count >= 4, "profile_dialogs_construct");
+                }
             }
             catch (Exception ex)
             {

@@ -59,22 +59,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\StressRunners.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
+. (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
 
 $cfg = if ($ConfigPath) {
-    Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
+    Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
 } else {
-    Get-UndervoltConfig -ProfileName $Profile
-}
-if ($RuntimeRootOverride) {
-    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
-    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
-    $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
-    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
+    Get-UndervoltConfig -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
 }
 if ($StatePathOverride) {
     $cfg.Paths.StateFile = $StatePathOverride
@@ -97,20 +87,9 @@ if ($ResumeOnly) {
         if (-not [string]::IsNullOrWhiteSpace($savedProf) -and $savedProf -ne $Profile -and $savedProf -in @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')) {
             $Profile = $savedProf
             $cfg = if ($ConfigPath) {
-                Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
+                Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
             } else {
-                Get-UndervoltConfig -ProfileName $Profile
-            }
-            if ($RuntimeRootOverride) {
-                $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
-                $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
-                $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
-                $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
-                $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-                $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-                $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
-                $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
-                $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
+                Get-UndervoltConfig -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
             }
             if ($StatePathOverride) {
                 $cfg.Paths.StateFile = $StatePathOverride
@@ -560,9 +539,12 @@ function Ensure-UndervoltyReady {
     if (Test-Path -Path $setupScript) {
         & $setupScript -Profile $Profile -AutoBootstrap
         $script:cfg = if ($ConfigPath) {
-            Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile
+            Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
         } else {
-            Get-UndervoltConfig -ProfileName $Profile
+            Get-UndervoltConfig -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
+        }
+        if ($StatePathOverride) {
+            $script:cfg.Paths.StateFile = $StatePathOverride
         }
     }
 }
@@ -581,7 +563,9 @@ function Ensure-BackgroundWebDashboard {
                     $webScript,
                     (Join-Path $PSScriptRoot 'lib\Config.ps1'),
                     (Join-Path $PSScriptRoot 'lib\QrCode.ps1'),
-                    (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
+                    (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1'),
+                    (Join-Path $PSScriptRoot 'lib\Telemetry.ps1'),
+                    (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
                 )
                 $newestScriptUtc = [DateTime]::MinValue
                 foreach ($wp in $watchedPaths) {
@@ -954,11 +938,18 @@ function Invoke-ArchiveCpuSwapState {
         [Parameter(Mandatory)]$LiveHwInfo,
         [Parameter(Mandatory)][string]$MismatchReason
     )
-    # 1. Preserve completed old-CPU tune into run_history.json before archiving state.json
+    # 1. Preserve completed old-CPU tune into run_history.json & Profile Vault before archiving state.json
     if ([string](Get-Prop $OldState 'status' '') -eq 'COMPLETED' -and (-not [bool](Get-Prop $OldState 'simulated' $false))) {
         try {
             if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
                 Sync-CompletedRunHistory -Config $cfg -CurrentState $OldState | Out-Null
+            }
+            if (Get-Command Save-AutoProfileBeforeOverwrite -ErrorAction SilentlyContinue) {
+                $autoProf = Save-AutoProfileBeforeOverwrite -Config $cfg -State $OldState
+                if ($null -ne $autoProf) {
+                    Write-RunEvent -Config $cfg -EventType 'PROFILE_AUTO_SAVED' -Level 'INFO' `
+                        -Message "Auto-saved previous completed tune to Profile Vault as '$($autoProf['name'])' (id=$($autoProf['id']))."
+                }
             }
         } catch {}
     }
@@ -1375,6 +1366,106 @@ function Stop-RunForBaselineInstability {
     exit 2
 }
 
+function Stop-RunForThermalLimit {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $State['activeTest'] = $null
+    $State['status'] = 'ABORTED_THERMAL_LIMIT'
+    $State['abortReason'] = $Reason
+    Update-RunProgress -State $State -ActiveStageLabel 'Aborted: Thermal Cap Exceeded'
+    Save-State -State $State
+    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'ABORTED_THERMAL_LIMIT' -Level 'ERROR' -Message $Reason
+    if (-not $Simulate) {
+        try {
+            foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                if ($task) { Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null }
+            }
+        } catch {}
+        Resume-BootProfileTaskAfterRun -State $State
+    }
+    try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
+    $effCap = Get-EffectiveMaxTempC -State $State
+    Write-Host ""
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "  TUNING HALTED: CPU THERMAL LIMIT REACHED (${effCap}C CAP)" -ForegroundColor Red
+    Write-Host "=====================================================================" -ForegroundColor Red
+    Write-Host "  $Reason" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  Notice: This is a COOLING / POWER LIMIT event, NOT a DDR5 RAM or CO error." -ForegroundColor Cyan
+    Write-Host "  Recommended actions before re-running:" -ForegroundColor Cyan
+    Write-Host "    1. Verify AIO pump / CPU cooler mount, fan curve, and ambient airflow." -ForegroundColor White
+    Write-Host "    2. Set a lower PBO PPT limit (e.g. 65W-105W Eco Mode) in UEFI BIOS." -ForegroundColor White
+    Write-Host "    3. Then restart Undervolty with -Fresh." -ForegroundColor White
+    Write-Host "=====================================================================" -ForegroundColor Red
+    if (-not $Simulate) {
+        [void](Open-CompletedResultsInBrowser -Config $cfg -State $State -Port 8484)
+    }
+    exit 3
+}
+
+function Invoke-ThermalLimitMitigation {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $mitCount = [int](Get-Prop $State 'thermalMitigations' 0) + 1
+    $State['thermalMitigations'] = $mitCount
+    $effCap = [int](Get-EffectiveMaxTempC -State $State)
+
+    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'THERMAL_MITIGATION' -Level 'WARN' `
+        -Message "Thermal cap hit (#$mitCount): $Reason — stepping down PPT instead of raising CO (never adding voltage on thermal limit)."
+
+    $pbo = Get-Prop $State 'pboEnvelope' $null
+    $curPpt = $null
+    if ($null -ne $pbo) {
+        $pRaw = Get-Prop $pbo 'ppt' $null
+        if ($null -ne $pRaw -and [int]$pRaw -gt 0) { $curPpt = [int]$pRaw }
+    }
+    if ($null -eq $curPpt) {
+        $hw = Get-Prop $State 'hardware' $null
+        $fusedRaw = [int](Get-Prop $hw 'fusedPowerLimitW' 0)
+        if ($fusedRaw -gt 1000) { $fusedRaw = [int][Math]::Round($fusedRaw / 1000.0) }
+        $ccds = [int](Get-Prop $hw 'ccds' 1)
+        $curPpt = if ($fusedRaw -ge 65 -and $fusedRaw -le 300) { $fusedRaw } elseif ($ccds -gt 1) { 170 } else { 105 }
+    }
+
+    if ($mitCount -gt 4 -or $curPpt -le 65) {
+        Stop-RunForThermalLimit -State $State -Phase $Phase `
+            -Reason "CPU continued hitting thermal cap (${effCap}C) even after stepping PPT down to ${curPpt}W ($mitCount thermal mitigations): $Reason"
+    }
+
+    $newPpt = [Math]::Max(65, $curPpt - 15)
+    if ($null -eq $pbo -or (-not ($pbo -is [System.Collections.IDictionary]))) {
+        $pbo = [ordered]@{ selectedName = "ThermalStepped_${newPpt}W"; ppt = $newPpt; tdc = $null; edc = $null; fmaxMhz = $null; scalar = 1 }
+    }
+    else {
+        $pbo['selectedName'] = "ThermalStepped_${newPpt}W"
+        $pbo['ppt'] = $newPpt
+    }
+    $State['pboEnvelope'] = $pbo
+    Save-State -State $State
+
+    try {
+        Set-SmuPbo -Config $cfg -Ppt $newPpt -Tctl $effCap | Out-Null
+    } catch {}
+    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'PPT_STEPDOWN' -Level 'WARN' `
+        -Message "Lowered active PBO PPT from ${curPpt}W -> ${newPpt}W (Tctl cap ${effCap}C) and cooling down 20s before retrying stage..."
+
+    if (-not $Simulate) {
+        for ($s = 0; $s -lt 10; $s++) {
+            if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase $Phase }
+            Start-Sleep -Seconds 2
+        }
+    }
+    return $true
+}
+
 function Record-FailureAndBackoff {
     param(
         [Parameter(Mandatory)][hashtable]$State,
@@ -1388,6 +1479,11 @@ function Record-FailureAndBackoff {
         [string]$TestName = '',
         [int[]]$CandidateCores = @()
     )
+    # Safety net: thermal caps must NEVER raise CO (adding voltage increases heat!)
+    if ($ErrorType -eq 'THERMAL_LIMIT') {
+        [void](Invoke-ThermalLimitMitigation -State $State -Phase $Phase -Reason $Reason)
+        return
+    }
     $isHard = ($ErrorType -eq 'HARD_CRASH')
     $step = if ($isHard) { [int]$cfg.Safety.hardCrashBackoffStep } else { [int]$cfg.Safety.softErrorBackoffStep }
     $coMax = [int]$State.hardware.coMax
@@ -1920,6 +2016,10 @@ function Invoke-Phase0Baseline {
 
     $gateRes = & $runRamGate $coLabel
     if (-not $gateRes.Passed) {
+        if ($gateRes.Result.Status -eq 'THERMAL_LIMIT') {
+            Stop-RunForThermalLimit -State $State -Phase 'Phase0_Baseline' `
+                -Reason "Phase 0 $($gateRes.Stage) hit thermal cap before tuning started: $($gateRes.Result.Reason)"
+        }
         if ($startFromCurrent) {
             # Existing BIOS CO failed gate — reset to CO=0 to distinguish bad BIOS CO from bad RAM!
             Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'REFINE_INITIAL_CO_UNSTABLE' -Level 'WARN' `
@@ -1932,6 +2032,10 @@ function Invoke-Phase0Baseline {
             }
             $gateRes = & $runRamGate 'all:0'
             if (-not $gateRes.Passed) {
+                if ($gateRes.Result.Status -eq 'THERMAL_LIMIT') {
+                    Stop-RunForThermalLimit -State $State -Phase 'Phase0_Baseline' `
+                        -Reason "Stock CO=0 Phase 0 $($gateRes.Stage) hit thermal cap: $($gateRes.Result.Reason)"
+                }
                 Stop-RunForBaselineInstability -State $State -Phase 'Phase0_Baseline' `
                     -Reason "Stock CO=0 $($gateRes.Stage) RAM/IMC gate failed ($($gateRes.Result.Status)): $($gateRes.Result.Reason)"
             }
@@ -2207,6 +2311,10 @@ function Invoke-Phase2BinarySearch {
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PROBE_PASS' -Level 'SUCCESS' `
                     -Message "Core $k PASSED CO=$probe (peakTemp=$($res.PeakTempC)C, stretch=$($res.MinStretchRatio))."
             }
+            elseif ($res.Status -eq 'THERMAL_LIMIT') {
+                [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase2_BinarySearch' -Reason $res.Reason)
+                continue
+            }
             else {
                 Record-FailureAndBackoff -State $State -Phase 'Phase2_BinarySearch' `
                     -Reason $res.Reason -ErrorType $res.Status -TargetCore $k -CandidateOffset $probe `
@@ -2426,6 +2534,10 @@ function Invoke-Phase4DeepIsolated {
                 if ($fs1.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
 
                 if (-not $fs1.Passed) {
+                    if ($fs1.Status -eq 'THERMAL_LIMIT') {
+                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $fs1.Reason)
+                        continue
+                    }
                     Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
                         -Reason "Fast-fail screen (Prime95 SSE_Huge 45s): $($fs1.Reason)" -ErrorType $fs1.Status `
                         -TargetCore $k -CandidateOffset $cand -AttributedCore $fs1.OffendingCore -FailedStageIdx 2
@@ -2445,6 +2557,10 @@ function Invoke-Phase4DeepIsolated {
                 if ($fs2.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
 
                 if (-not $fs2.Passed) {
+                    if ($fs2.Status -eq 'THERMAL_LIMIT') {
+                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $fs2.Reason)
+                        continue
+                    }
                     Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
                         -Reason "Fast-fail screen (y-cruncher Kizuna 45s): $($fs2.Reason)" -ErrorType $fs2.Status `
                         -TargetCore $k -CandidateOffset $cand -AttributedCore $fs2.OffendingCore -FailedStageIdx 1
@@ -2507,6 +2623,10 @@ function Invoke-Phase4DeepIsolated {
                 Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'STAGE_PASS' -Level 'SUCCESS' `
                     -Message "Core $k CO=$cand PASSED $($st.Name) (peak=$($res.PeakTempC)C, eff=$($res.AvgEffectiveMhz)MHz)."
                 Save-State -State $State
+            }
+            elseif ($res.Status -eq 'THERMAL_LIMIT') {
+                [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $res.Reason)
+                continue
             }
             else {
                 Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
@@ -2684,6 +2804,10 @@ function Invoke-Phase5CombinedValidation {
             $State.combined['stageIdx'] = $stage + 1
             Save-State -State $State
         }
+        elseif ($res.Status -eq 'THERMAL_LIMIT') {
+            [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $res.Reason)
+            continue
+        }
         else {
             $attr = if ($res.OffendingCore -ge 0) { $res.OffendingCore } else { -1 }
             $candOff = if ($attr -ge 0) { $map["$attr"] } else { $null }
@@ -2808,6 +2932,10 @@ function Invoke-Phase6LongSoak {
             Update-RunProgress -State $State -ActiveStageLabel "Phase 6: Soak $([Math]::Round($State.soak.cleanSecondsElapsed / 3600.0, 2))h / $([Math]::Round($cfg.Profile.soakTotalHours, 2))h"
             Save-State -State $State
             Export-FinalArtifacts -Config $cfg -State $State | Out-Null
+        }
+        elseif ($res.Status -eq 'THERMAL_LIMIT') {
+            [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase6_LongSoak' -Reason $res.Reason)
+            continue
         }
         else {
             $attr = if ($res.OffendingCore -ge 0) { $res.OffendingCore } else { -1 }
@@ -2947,6 +3075,13 @@ try {
                             if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
                                 Sync-CompletedRunHistory -Config $cfg -CurrentState $oldFreshSt | Out-Null
                             }
+                            if (Get-Command Save-AutoProfileBeforeOverwrite -ErrorAction SilentlyContinue) {
+                                $autoProf = Save-AutoProfileBeforeOverwrite -Config $cfg -State $oldFreshSt
+                                if ($null -ne $autoProf) {
+                                    Write-RunEvent -Config $cfg -EventType 'PROFILE_AUTO_SAVED' -Level 'INFO' `
+                                        -Message "Auto-saved previous completed tune to Profile Vault as '$($autoProf['name'])' (id=$($autoProf['id']))."
+                                }
+                            }
                         } catch {}
                     }
                 }
@@ -3031,6 +3166,13 @@ try {
                         try {
                             if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
                                 Sync-CompletedRunHistory -Config $cfg -CurrentState $tmpState | Out-Null
+                            }
+                            if (Get-Command Save-AutoProfileBeforeOverwrite -ErrorAction SilentlyContinue) {
+                                $autoProf = Save-AutoProfileBeforeOverwrite -Config $cfg -State $tmpState
+                                if ($null -ne $autoProf) {
+                                    Write-RunEvent -Config $cfg -EventType 'PROFILE_AUTO_SAVED' -Level 'INFO' `
+                                        -Message "Auto-saved previous completed tune to Profile Vault as '$($autoProf['name'])' (id=$($autoProf['id']))."
+                                }
                             }
                         } catch {}
                     }
@@ -3123,7 +3265,7 @@ catch {
         try { if ($null -ne $state) { Resume-BootProfileTaskAfterRun -State $state } } catch {}
     }
     if ($null -ne $state -and [string](Get-Prop $state 'status' '') -eq 'RUNNING') {
-        $state['inFlightTest'] = $null
+        $state['activeTest'] = $null
         $state['status'] = 'ABORTED_ERROR'
         $state['abortReason'] = "Unhandled script error: $fatalMsg"
         try { Save-State -State $state } catch {}

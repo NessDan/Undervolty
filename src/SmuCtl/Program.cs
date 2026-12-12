@@ -116,6 +116,45 @@ internal static class Program
         public UIntPtr PeakJobMemoryUsed;
     }
 
+    private const uint ERROR_SUCCESS = 0x00000000;
+    private const uint PDH_CSTATUS_VALID_DATA = 0x00000000;
+    private const uint PDH_CSTATUS_NEW_DATA = 0x00000001;
+    private const uint PDH_FMT_DOUBLE = 0x00000200;
+    private const uint PDH_FMT_NOCAP100 = 0x00008000;
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    private struct PDH_FMT_COUNTERVALUE
+    {
+        [FieldOffset(0)] public uint CStatus;
+        [FieldOffset(8)] public double DoubleValue;
+    }
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhOpenQueryW(
+        string? szDataSource,
+        IntPtr dwUserData,
+        out IntPtr phQuery);
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhAddEnglishCounterW(
+        IntPtr hQuery,
+        string szFullCounterPath,
+        IntPtr dwUserData,
+        out IntPtr phCounter);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCollectQueryData(IntPtr hQuery);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhGetFormattedCounterValue(
+        IntPtr hCounter,
+        uint dwFormat,
+        out uint lpdwType,
+        out PDH_FMT_COUNTERVALUE pValue);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCloseQuery(IntPtr hQuery);
+
     private sealed record CoreDescriptor(
         int LogicalCore,
         int PhysicalSlot,
@@ -1218,53 +1257,111 @@ Commands (no Administrator required):
         public double C0ResidencyPct => PerfPct > 0.1 ? Math.Clamp((UtilPct / PerfPct) * 100.0, 0.0, 100.0) : 0.0;
     }
 
+    private static bool TryReadPdhDouble(IntPtr hCounter, out double value)
+    {
+        value = 0.0;
+        if (hCounter == IntPtr.Zero)
+            return false;
+
+        uint status = PdhGetFormattedCounterValue(
+            hCounter,
+            PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+            out _,
+            out PDH_FMT_COUNTERVALUE fmtVal);
+
+        if (status != ERROR_SUCCESS)
+            return false;
+        if (fmtVal.CStatus != PDH_CSTATUS_VALID_DATA && fmtVal.CStatus != PDH_CSTATUS_NEW_DATA)
+            return false;
+        if (double.IsNaN(fmtVal.DoubleValue) || double.IsInfinity(fmtVal.DoubleValue))
+            return false;
+
+        value = fmtVal.DoubleValue;
+        return true;
+    }
+
     /// <summary>
-    /// Reads Windows kernel-computed hardware APERF/MPERF/TSC performance counters for each active core.
+    /// Reads Windows kernel-computed hardware APERF/MPERF/TSC performance counters for each active core
+    /// using locale-independent Win32 PDH English counter names (PdhAddEnglishCounterW).
     /// % Processor Performance = 100 * dAPERF/dMPERF (active clock); % Processor Utility = 100 * dAPERF/dTSC (effective clock).
-    /// Works reliably even when PawnIO restricts direct user-mode RDMSR on 0x10/0xE7/0xE8.
+    /// Works reliably on all Windows UI languages and even when PawnIO restricts direct user-mode RDMSR on 0x10/0xE7/0xE8.
     /// </summary>
     private static Dictionary<int, KernelPerfSample> SampleKernelPerfCounters(List<CoreDescriptor> cores, int windowMs)
     {
         var result = new Dictionary<int, KernelPerfSample>();
-        var counters = new List<(int logicalCore, PerformanceCounter perf, PerformanceCounter util, PerformanceCounter freq)>();
+        if (cores == null || cores.Count == 0)
+            return result;
+
+        IntPtr hQuery = IntPtr.Zero;
         try
         {
+            if (PdhOpenQueryW(null, IntPtr.Zero, out hQuery) != ERROR_SUCCESS || hQuery == IntPtr.Zero)
+            {
+                hQuery = IntPtr.Zero;
+                return result;
+            }
+
+            var counters = new List<(int logicalCore, IntPtr hPerf, IntPtr hUtil, IntPtr hFreq)>(cores.Count);
             foreach (var c in cores)
             {
+                if (c.OsThreads == null || c.OsThreads.Length == 0)
+                    continue;
+
                 var (group, bitIndex) = GetProcessorGroupAndIndex(c.OsThreads[0]);
-                string inst = $"{group},{bitIndex}";
-                var p = new PerformanceCounter("Processor Information", "% Processor Performance", inst, readOnly: true);
-                var u = new PerformanceCounter("Processor Information", "% Processor Utility", inst, readOnly: true);
-                var f = new PerformanceCounter("Processor Information", "Processor Frequency", inst, readOnly: true);
-                // Prime baseline counter sample
-                _ = p.NextValue();
-                _ = u.NextValue();
-                _ = f.NextValue();
-                counters.Add((c.LogicalCore, p, u, f));
+                string inst = string.Create(CultureInfo.InvariantCulture, $"{group},{bitIndex}");
+
+                string perfPath = $@"\Processor Information({inst})\% Processor Performance";
+                string utilPath = $@"\Processor Information({inst})\% Processor Utility";
+                string freqPath = $@"\Processor Information({inst})\Processor Frequency";
+
+                if (PdhAddEnglishCounterW(hQuery, perfPath, IntPtr.Zero, out IntPtr hPerf) != ERROR_SUCCESS || hPerf == IntPtr.Zero)
+                    continue;
+                if (PdhAddEnglishCounterW(hQuery, utilPath, IntPtr.Zero, out IntPtr hUtil) != ERROR_SUCCESS || hUtil == IntPtr.Zero)
+                    continue;
+
+                IntPtr hFreq = IntPtr.Zero;
+                if (PdhAddEnglishCounterW(hQuery, freqPath, IntPtr.Zero, out IntPtr freqHandle) == ERROR_SUCCESS)
+                    hFreq = freqHandle;
+
+                counters.Add((c.LogicalCore, hPerf, hUtil, hFreq));
             }
+
+            if (counters.Count == 0)
+                return result;
+
+            // Prime baseline counter sample
+            if (PdhCollectQueryData(hQuery) != ERROR_SUCCESS)
+                return result;
 
             Thread.Sleep(Math.Clamp(windowMs, 100, 10000));
 
+            // Collect delta counter sample
+            if (PdhCollectQueryData(hQuery) != ERROR_SUCCESS)
+                return result;
+
             foreach (var item in counters)
             {
-                double baseMhz = item.freq.NextValue();
-                if (baseMhz < 500) baseMhz = 4200.0;
-                double perfPct = item.perf.NextValue();
-                double utilPct = item.util.NextValue();
+                if (!TryReadPdhDouble(item.hPerf, out double perfPct))
+                    continue;
+                if (!TryReadPdhDouble(item.hUtil, out double utilPct))
+                    continue;
+
+                double baseMhz = TryReadPdhDouble(item.hFreq, out double freqVal) && freqVal >= 500.0
+                    ? freqVal
+                    : 4200.0;
+
                 result[item.logicalCore] = new KernelPerfSample(baseMhz, perfPct, utilPct);
             }
         }
         catch
         {
-            // Best-effort fallback if perf counters are disabled
+            // Best-effort fallback if PDH / perf counters are disabled
         }
         finally
         {
-            foreach (var item in counters)
+            if (hQuery != IntPtr.Zero)
             {
-                item.perf.Dispose();
-                item.util.Dispose();
-                item.freq.Dispose();
+                try { _ = PdhCloseQuery(hQuery); } catch { /* ignore */ }
             }
         }
         return result;

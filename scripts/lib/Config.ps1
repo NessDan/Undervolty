@@ -94,10 +94,22 @@ function Find-CoreCyclerFallbackToolDir {
 
 function Get-UndervoltConfig {
     param(
-        [string]$ConfigPath = (Join-Path (Get-RepoRoot) 'config\config.json'),
+        [string]$ConfigPath = '',
         [ValidateSet('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')]
-        [string]$ProfileName = 'Standard'
+        [string]$ProfileName = 'Standard',
+        [string]$RuntimeRootOverride = '',
+        [string]$RepoRootOverride = ''
     )
+    $root = if (-not [string]::IsNullOrWhiteSpace($RepoRootOverride)) {
+        $RepoRootOverride.TrimEnd('\', '/')
+    } else {
+        Get-RepoRoot
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+        $repoCfg = Join-Path $root 'config\config.json'
+        $ConfigPath = if (Test-Path -Path $repoCfg) { $repoCfg } else { Join-Path (Get-RepoRoot) 'config\config.json' }
+    }
     if (-not (Test-Path $ConfigPath)) {
         throw "Configuration file not found: $ConfigPath"
     }
@@ -107,10 +119,21 @@ function Get-UndervoltConfig {
         throw "Profile '$ProfileName' not found in $ConfigPath"
     }
 
-    $root = Get-RepoRoot
-    $dataRoot = Get-DataRoot -RepoRoot $root
+    $dataRoot = if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
+        $RuntimeRootOverride.TrimEnd('\', '/')
+    } else {
+        Get-DataRoot -RepoRoot $root
+    }
     $isInstalledMode = Test-Path -Path (Join-Path $root 'install_manifest.json')
-    $vendorRoot = Join-Path $dataRoot 'vendor'
+    $repoVendorDir = Join-Path $root 'vendor'
+    $repoHasVendorTools = (Test-Path -Path (Join-Path $repoVendorDir 'y-cruncher')) -or
+                          (Test-Path -Path (Join-Path $repoVendorDir 'prime95'))
+    $useDataVendor = ($isInstalledMode -and (-not $repoHasVendorTools))
+    $vendorRoot = if ($useDataVendor) {
+        Join-Path $dataRoot 'vendor'
+    } else {
+        $repoVendorDir
+    }
 
     $resolveTool = {
         param([string]$relOrAbs)
@@ -124,15 +147,20 @@ function Get-UndervoltConfig {
         if ([string]::IsNullOrWhiteSpace($relOrAbs)) { return $null }
         if ([System.IO.Path]::IsPathRooted($relOrAbs)) { return $relOrAbs }
         $inData = Join-Path $dataRoot $relOrAbs
-        if (Test-Path (Join-Path $inData $expectedExe)) { return $inData }
         $inRepo = Join-Path $root $relOrAbs
+        if ($useDataVendor) {
+            if (Test-Path (Join-Path $inData $expectedExe)) { return $inData }
+            if (Test-Path (Join-Path $inRepo $expectedExe)) { return $inRepo }
+            return $inData
+        }
         if (Test-Path (Join-Path $inRepo $expectedExe)) { return $inRepo }
-        return $inData
+        if (Test-Path (Join-Path $inData $expectedExe)) { return $inData }
+        return $inRepo
     }
 
     $smuCtl = & $resolveTool ([string](Get-Prop $raw.tools 'smuCtlPath' 'bin\SmuCtl\SmuCtl.exe'))
 
-    # Resolve y-cruncher: dataRoot\vendor -> repoRoot\vendor -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    # Resolve y-cruncher: VendorDir -> alternate root -> configured fallback -> dynamic Downloads\CoreCycler* scan
     $ycDir = & $resolveVendorTool ([string](Get-Prop $raw.tools 'yCruncherDir' 'vendor\y-cruncher')) 'y-cruncher.exe'
     if (-not (Test-Path (Join-Path $ycDir 'y-cruncher.exe'))) {
         $fbYc = [string](Get-Prop $raw.tools 'fallbackYCruncherDir' '')
@@ -145,7 +173,7 @@ function Get-UndervoltConfig {
         }
     }
 
-    # Resolve Prime95: dataRoot\vendor -> repoRoot\vendor -> configured fallback -> dynamic Downloads\CoreCycler* scan
+    # Resolve Prime95: VendorDir -> alternate root -> configured fallback -> dynamic Downloads\CoreCycler* scan
     $p95Dir = & $resolveVendorTool ([string](Get-Prop $raw.tools 'prime95Dir' 'vendor\prime95')) 'prime95.exe'
     if (-not (Test-Path (Join-Path $p95Dir 'prime95.exe'))) {
         $fbP95 = [string](Get-Prop $raw.tools 'fallbackPrime95Dir' '')
@@ -158,6 +186,8 @@ function Get-UndervoltConfig {
         }
     }
 
+    $sevenZipExe = Join-Path $vendorRoot '7zip\7zr.exe'
+
     $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
     $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
     $telemetryCfg = Get-Prop $raw 'telemetry' $null
@@ -167,6 +197,7 @@ function Get-UndervoltConfig {
             endpointUrl      = 'https://undervolty-api.undervolty.workers.dev/api/v1/telemetry'
             statsUrl         = 'https://undervolty-api.undervolty.workers.dev/api/v1/stats'
             publicStatsUrl   = 'https://undervolty-api.undervolty.workers.dev/stats'
+            vaultBaseUrl     = 'https://undervolty-api.undervolty.workers.dev/api/v1/vault'
             timeoutSec       = 10
         }
     }
@@ -192,10 +223,12 @@ function Get-UndervoltConfig {
             YCruncherBin             = Join-Path $ycDir 'Binaries'
             Prime95Dir               = $p95Dir
             Prime95Exe               = Join-Path $p95Dir 'prime95.exe'
+            SevenZipExe              = $sevenZipExe
             CinebenchExe             = [string](Get-Prop $raw.tools 'cinebenchExe' '')
             StateDir                 = Join-Path $dataRoot 'state'
             StateFile                = Join-Path $dataRoot 'state\state.json'
             TelemetryConsentFile     = Join-Path $dataRoot 'state\telemetry_consent.json'
+            ProfilesDir              = Join-Path $dataRoot 'profiles'
             LogsDir                  = Join-Path $dataRoot 'logs'
             EventsLog                = Join-Path $dataRoot 'logs\events.jsonl'
             TelemetryCsv             = Join-Path $dataRoot 'logs\telemetry.csv'
@@ -208,8 +241,8 @@ function Get-UndervoltConfig {
 
 function Initialize-WorkingDirectories {
     param([Parameter(Mandatory)]$Config)
-    foreach ($dir in @($Config.Paths.StateDir, $Config.Paths.LogsDir, $Config.Paths.WorkDir, $Config.Paths.ReportsDir)) {
-        if (-not (Test-Path $dir)) {
+    foreach ($dir in @($Config.Paths.StateDir, $Config.Paths.ProfilesDir, $Config.Paths.LogsDir, $Config.Paths.WorkDir, $Config.Paths.ReportsDir)) {
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and (-not (Test-Path $dir))) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
         }
     }
@@ -552,7 +585,8 @@ function Get-ActiveRunInfo {
                 $staleBeforeBoot = $false
                 if ($hbUpdUtc -gt [DateTime]::MinValue) {
                     try {
-                        $osBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
+                        $osObj = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+                        $osBoot = if ($null -ne $osObj) { Get-Prop $osObj 'LastBootUpTime' $null } else { $null }
                         if ($null -ne $osBoot -and $hbUpdUtc -lt $osBoot.ToUniversalTime()) {
                             $staleBeforeBoot = $true
                         }

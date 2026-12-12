@@ -169,8 +169,30 @@ catch {
 # (e) S3 Sleep Timeout (standby-timeout-ac == 0)
 try {
     $pwrOut = (& powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>&1 | Out-String)
-    if ($pwrOut -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') {
-        $acSleepSec = [Convert]::ToInt32($Matches[1], 16)
+    $acSleepHex = $null
+    if ($pwrOut -match 'Current AC Power Setting Index\s*[:：]\s*0x([0-9a-fA-F]+)') {
+        $acSleepHex = $Matches[1]
+    }
+    else {
+        # Locale-independent fallback: Current AC & DC indices are 4-space indented (Min/Max/Increment are 6-space indented),
+        # and AC is always emitted immediately before DC at the end of powercfg /query output.
+        $acDcMatches = [regex]::Matches($pwrOut, '(?m)^    \S[^\r\n]*[:：]\s*0x([0-9a-fA-F]{8})\s*$')
+        if ($acDcMatches.Count -ge 1) {
+            $acSleepHex = $acDcMatches[0].Groups[1].Value
+        }
+        else {
+            $hexMatches = [regex]::Matches($pwrOut, '(?m)[:：]\s*0x([0-9a-fA-F]{8})\s*$')
+            if ($hexMatches.Count -ge 2) {
+                $acSleepHex = $hexMatches[$hexMatches.Count - 2].Groups[1].Value
+            }
+            elseif ($hexMatches.Count -eq 1) {
+                $acSleepHex = $hexMatches[0].Groups[1].Value
+            }
+        }
+    }
+
+    if ($null -ne $acSleepHex) {
+        $acSleepSec = [Convert]::ToUInt32($acSleepHex, 16)
         if ($acSleepSec -eq 0) {
             Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'PASS' `
                 -Detail 'AC standby timeout is Never (0s) — protects unattended runs and prevents AM5 S3 wake lockups.'
@@ -224,19 +246,144 @@ if (-not $isAdmin) {
 }
 else {
     try {
-        $bdeOut = (& manage-bde -status $env:SystemDrive 2>&1 | Out-String)
-        if ($bdeOut -match 'Protection On' -and $bdeOut -match 'PIN|Startup Key') {
-            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'WARN' `
-                -Detail "BitLocker with a pre-boot PIN or Startup Key is active on $env:SystemDrive — hard crash reboots will pause waiting for your PIN." `
-                -Fix "Temporarily suspend BitLocker during unattended runs: Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 0"
+        $sysDrive = ([string]$env:SystemDrive).TrimEnd('\')
+        if ([string]::IsNullOrWhiteSpace($sysDrive)) { $sysDrive = 'C:' }
+
+        # KeyProtectorType codes that block unattended crash reboots waiting for pre-boot user/USB input:
+        # 2 = ExternalKey (Startup Key), 4 = TpmPin, 5 = TpmStartupKey, 6 = TpmPinStartupKey, 8 = Password
+        $blockingProtectorCodes = @(2, 4, 5, 6, 8)
+        $blockingProtectorNames = @('ExternalKey', 'TpmPin', 'TpmStartupKey', 'TpmPinStartupKey', 'Password', '2', '4', '5', '6', '8')
+
+        $blState = 'UNKNOWN' # 'BLOCKING', 'TPM_ONLY', 'OFF', 'UNKNOWN'
+        $blProtectorLabels = [System.Collections.Generic.List[string]]::new()
+
+        # 1. Primary (locale-independent): CIM root\CIMV2\Security\MicrosoftVolumeEncryption Win32_EncryptableVolume
+        try {
+            $escapedDrive = $sysDrive.Replace("'", "''")
+            $encVol = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' `
+                -ClassName 'Win32_EncryptableVolume' `
+                -Filter "DriveLetter = '$escapedDrive'" `
+                -ErrorAction Stop | Select-Object -First 1
+
+            if ($null -ne $encVol) {
+                $protStatus = $null
+                $psRes = Invoke-CimMethod -InputObject $encVol -MethodName 'GetProtectionStatus' -ErrorAction SilentlyContinue
+                if ($null -ne $psRes -and [int](Get-Prop $psRes 'ReturnValue' -1) -eq 0) {
+                    $protStatus = [int](Get-Prop $psRes 'ProtectionStatus' 2)
+                }
+                else {
+                    $rawProp = Get-Prop $encVol 'ProtectionStatus' $null
+                    if ($null -ne $rawProp) { $protStatus = [int]$rawProp }
+                }
+
+                if ($protStatus -eq 0) {
+                    $blState = 'OFF'
+                }
+                elseif ($protStatus -eq 1) {
+                    $kpRes = Invoke-CimMethod -InputObject $encVol -MethodName 'GetKeyProtectors' -ErrorAction Stop
+                    if ([int](Get-Prop $kpRes 'ReturnValue' -1) -eq 0) {
+                        $kpIds = @(Get-Prop $kpRes 'VolumeKeyProtectorID' @())
+                        $hasBlocking = $false
+                        $typeReadError = $false
+                        foreach ($kpId in $kpIds) {
+                            if ([string]::IsNullOrWhiteSpace([string]$kpId)) { continue }
+                            $ktRes = Invoke-CimMethod -InputObject $encVol -MethodName 'GetKeyProtectorType' `
+                                -Arguments @{ VolumeKeyProtectorID = [string]$kpId } -ErrorAction Stop
+                            if ([int](Get-Prop $ktRes 'ReturnValue' -1) -ne 0) {
+                                $typeReadError = $true
+                                continue
+                            }
+                            $kpType = [int](Get-Prop $ktRes 'KeyProtectorType' 0)
+                            if ($kpType -in $blockingProtectorCodes) {
+                                $hasBlocking = $true
+                                $label = switch ($kpType) {
+                                    2 { 'StartupKey' }
+                                    4 { 'TPM+PIN' }
+                                    5 { 'TPM+StartupKey' }
+                                    6 { 'TPM+PIN+StartupKey' }
+                                    8 { 'Password' }
+                                    default { "Type$kpType" }
+                                }
+                                if (-not $blProtectorLabels.Contains($label)) { $blProtectorLabels.Add($label) }
+                            }
+                        }
+                        if ($hasBlocking) {
+                            $blState = 'BLOCKING'
+                        }
+                        elseif (-not $typeReadError) {
+                            $blState = 'TPM_ONLY'
+                        }
+                    }
+                }
+            }
         }
-        elseif ($bdeOut -match 'Protection On') {
-            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
-                -Detail "BitLocker on $env:SystemDrive uses TPM-only unlock (no pre-boot PIN blocking unattended reboots)."
+        catch {
+            # Fall through to Get-BitLockerVolume / manage-bde
         }
-        else {
-            Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
-                -Detail "BitLocker pre-boot PIN protection is not blocking $env:SystemDrive."
+
+        # 2. Secondary (locale-independent): Get-BitLockerVolume cmdlet
+        if ($blState -eq 'UNKNOWN' -and (Get-Command -Name 'Get-BitLockerVolume' -ErrorAction SilentlyContinue)) {
+            try {
+                $blVol = Get-BitLockerVolume -MountPoint $sysDrive -ErrorAction Stop | Select-Object -First 1
+                if ($null -ne $blVol) {
+                    $protStr = [string](Get-Prop $blVol 'ProtectionStatus' '')
+                    if ($protStr -ieq 'Off' -or $protStr -eq '0') {
+                        $blState = 'OFF'
+                    }
+                    elseif ($protStr -ieq 'On' -or $protStr -eq '1') {
+                        $kps = @(Get-Prop $blVol 'KeyProtector' @())
+                        $hasBlocking = $false
+                        foreach ($kp in $kps) {
+                            if ($null -eq $kp) { continue }
+                            $ktStr = [string](Get-Prop $kp 'KeyProtectorType' '')
+                            if ($ktStr -in $blockingProtectorNames) {
+                                $hasBlocking = $true
+                                if (-not $blProtectorLabels.Contains($ktStr)) { $blProtectorLabels.Add($ktStr) }
+                            }
+                        }
+                        $blState = if ($hasBlocking) { 'BLOCKING' } else { 'TPM_ONLY' }
+                    }
+                }
+            }
+            catch {
+                # Fall through to manage-bde
+            }
+        }
+
+        # 3. Final fallback: manage-bde -status (never falsely report PASS on unrecognized non-English output)
+        if ($blState -eq 'UNKNOWN') {
+            $bdeOut = (& manage-bde -status $sysDrive 2>&1 | Out-String)
+            if ($bdeOut -match 'Protection On' -and $bdeOut -match '(?i)PIN|Startup Key|External Key|(?m)^\s*Password\s*$') {
+                $blState = 'BLOCKING'
+            }
+            elseif ($bdeOut -match 'Protection On') {
+                $blState = 'TPM_ONLY'
+            }
+            elseif ($bdeOut -match 'Protection Off') {
+                $blState = 'OFF'
+            }
+        }
+
+        switch ($blState) {
+            'BLOCKING' {
+                $protSuffix = if ($blProtectorLabels.Count -gt 0) { " ($($blProtectorLabels -join ', '))" } else { '' }
+                Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'WARN' `
+                    -Detail "BitLocker with a pre-boot PIN, Password, or Startup Key$protSuffix is active on $sysDrive — hard crash reboots will pause waiting for manual unlock." `
+                    -Fix "Temporarily suspend BitLocker during unattended runs: Suspend-BitLocker -MountPoint $sysDrive -RebootCount 0"
+            }
+            'TPM_ONLY' {
+                Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
+                    -Detail "BitLocker on $sysDrive uses TPM-only unlock (no pre-boot PIN blocking unattended reboots)."
+            }
+            'OFF' {
+                Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'PASS' `
+                    -Detail "BitLocker protection is Off on $sysDrive (no pre-boot PIN blocking unattended reboots)."
+            }
+            default {
+                Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'INFO' `
+                    -Detail "Could not conclusively verify BitLocker protector state on $sysDrive (CIM/BitLocker API unavailable or non-English manage-bde output)." `
+                    -Fix "Verify manually with: manage-bde -status $sysDrive (ensure no pre-boot PIN or Startup Key is active during unattended runs)."
+            }
         }
     }
     catch {

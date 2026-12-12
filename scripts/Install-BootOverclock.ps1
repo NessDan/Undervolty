@@ -80,19 +80,8 @@ $ErrorActionPreference = 'Stop'
 if (Test-Path (Join-Path $PSScriptRoot 'lib\QrCode.ps1')) { . (Join-Path $PSScriptRoot 'lib\QrCode.ps1') }
 if (Test-Path (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')) { . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1') }
 
-$cfg = Get-UndervoltConfig
+$cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 $repoRoot = $cfg.RepoRoot
-if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
-    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
-    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
-    $cfg.Paths.WorkDir                  = Join-Path $RuntimeRootOverride 'work'
-    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
-}
 if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
     $cfg.Paths.SmuCtlExe = $SmuCtlPathOverride
 }
@@ -269,10 +258,13 @@ function Initialize-SecureProgramDataDir {
         $inheritFlags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
         $propFlags = [System.Security.AccessControl.PropagationFlags]::None
         $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $sidSystem = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+        $sidAdmins = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+        $sidUsers  = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
         $rules = @(
-            [System.Security.AccessControl.FileSystemAccessRule]::new('NT AUTHORITY\SYSTEM', [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
-            [System.Security.AccessControl.FileSystemAccessRule]::new('BUILTIN\Administrators', [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
-            [System.Security.AccessControl.FileSystemAccessRule]::new('BUILTIN\Users', [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allow)
+            [System.Security.AccessControl.FileSystemAccessRule]::new($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
+            [System.Security.AccessControl.FileSystemAccessRule]::new($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritFlags, $propFlags, $allow),
+            [System.Security.AccessControl.FileSystemAccessRule]::new($sidUsers, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allow)
         )
         foreach ($r in $rules) { $acl.AddAccessRule($r) }
         Set-Acl -Path $TargetDir -AclObject $acl
@@ -749,7 +741,7 @@ if (`$null -ne `$metaObj) {
                         LogName      = 'System'
                         ProviderName = 'Microsoft-Windows-WHEA-Logger'
                         StartTime    = `$startLocal
-                    } -ErrorAction SilentlyContinue)
+                    } -ErrorAction SilentlyContinue | Where-Object { `$null -ne `$_ })
                     foreach (`$ev in `$wheaEvs) {
                         if (`$ev.Id -notin @(18, 19, 20, 46, 47)) { continue }
                         `$wheaCount++
@@ -757,13 +749,21 @@ if (`$null -ne `$metaObj) {
                         if (`$attributedCore -lt 0) {
                             `$apicId = -1
                             try {
-                                [xml]`$xml = `$ev.ToXml()
-                                foreach (`$d in `$xml.Event.EventData.Data) {
-                                    if (`$d.Name -eq 'ApicId' -and `$d.'#text' -match '^\d+$') { `$apicId = [int]`$d.'#text' }
+                                `$xml = [System.Xml.XmlDocument]::new()
+                                `$xml.LoadXml([string]`$ev.ToXml())
+                                `$dNodes = `$xml.SelectNodes('//*[local-name()="Data"]')
+                                if (`$null -ne `$dNodes) {
+                                    foreach (`$dn in `$dNodes) {
+                                        if (`$null -ne `$dn -and (`$dn -is [System.Xml.XmlElement]) -and `$dn.GetAttribute('Name') -eq 'ApicId') {
+                                            `$tVal = ([string]`$dn.InnerText).Trim()
+                                            if (`$tVal -match '^\d+$') { `$apicId = [int]`$tVal }
+                                        }
+                                    }
                                 }
-                            }
-                            catch {
-                                if (`$ev.Message -match 'Processor APIC ID:\s*(\d+)') { `$apicId = [int]`$Matches[1] }
+                            } catch {}
+                            if (`$apicId -lt 0) {
+                                `$evMsg = [string](Get-SafeProp `$ev 'Message' '')
+                                if (`$evMsg -match 'APIC[\s\-]*ID\s*[:=]\s*(\d+)') { `$apicId = [int]`$Matches[1] }
                             }
                             `$mapped = Convert-ApicToCore -ApicId `$apicId -ApicMap `$apicMap -ThreadsPerCore `$tpc -PhysicalCores `$physCores
                             if (`$mapped -ge 0) { `$attributedCore = `$mapped }
@@ -776,12 +776,13 @@ if (`$null -ne `$metaObj) {
                         LogName   = 'System'
                         Id        = @(41, 6008, 1001)
                         StartTime = `$startLocal
-                    } -ErrorAction SilentlyContinue)
+                    } -ErrorAction SilentlyContinue | Where-Object { `$null -ne `$_ })
                     foreach (`$ev in `$sysEvs) {
-                        if (`$ev.Id -eq 1001 -and `$ev.ProviderName -match 'BugCheck|WER') {
+                        `$evProv = [string](Get-SafeProp `$ev 'ProviderName' '')
+                        if (`$ev.Id -eq 1001 -and `$evProv -match 'BugCheck|WER') {
                             `$bugCheckCount++
                         }
-                        elseif ((`$ev.Id -eq 41 -and `$ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or (`$ev.Id -eq 6008 -and `$ev.ProviderName -eq 'EventLog')) {
+                        elseif ((`$ev.Id -eq 41 -and `$evProv -eq 'Microsoft-Windows-Kernel-Power') -or (`$ev.Id -eq 6008 -and `$evProv -eq 'EventLog')) {
                             `$unexpectedShutdownCount++
                         }
                     }
@@ -1088,6 +1089,7 @@ if ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin') {
         if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
             $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
         }
+        $global:LASTEXITCODE = 0
         & $applyScript @applyArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE."
@@ -1185,7 +1187,12 @@ if ($PSCmdlet.ParameterSetName -eq 'DismissCrashAlert') {
 
     $appliedLive = $false
     if ($ReApplyAfterDismiss -and (Test-Path -Path $applyScript)) {
-        & $applyScript
+        $applyArgs = @{}
+        if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
+            $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
+        }
+        $global:LASTEXITCODE = 0
+        & $applyScript @applyArgs
         if ($LASTEXITCODE -ne 0) { throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE." }
         $appliedLive = $true
     }
@@ -1319,6 +1326,7 @@ if ($Install) {
         if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
             $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
         }
+        $global:LASTEXITCODE = 0
         & $applyScript @applyArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Apply-FinalOverclock.ps1 failed during -ApplyImmediately (exit $LASTEXITCODE)."

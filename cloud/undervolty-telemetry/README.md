@@ -14,9 +14,13 @@ This directory contains the 100% open-source **Cloudflare Worker + D1** backend 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` and `/stats` | Public interactive **AM5 Silicon Lottery & Community Stats** dashboard (supports `?cpu=<CPU Name>` shareable links) |
-| `GET` | `/health` | Service health check |
+| `GET` | `/b` and `/bios` | Stateless mobile UEFI BIOS Curve Optimizer cheat-sheet for QR codes |
+| `GET` | `/health` | Service health check (`version: 2.5.0`) |
 | `POST` | `/api/v1/telemetry` | Upserts an anonymous tuning summary (`?dryRun=1` computes preview percentile without writing to D1) and returns your live **Silicon Lottery Percentile** |
 | `GET` | `/api/v1/stats` | Public aggregate AM5 community analytics JSON (filterable with `?cpu=<CPU Name>`) |
+| `POST` | `/api/v1/vault/save` | Opt-in Cloud Profile Vault upsert (max 15 profiles per `vaultHash`, <= 24 KB, strict allowlist & path redaction) |
+| `POST` | `/api/v1/vault/lookup` | Retrieves up to 15 backed-up named CO profiles matching a non-reversible local `vaultHash` (Motherboard + CPU SHA-256) |
+| `POST` | `/api/v1/vault/delete` | Deletes a single backed-up profile by `profileSlug` or all profiles (`deleteAll: true`) for a `vaultHash` |
 
 ## Deploying Your Own Instance
 

@@ -5,6 +5,14 @@
     irm https://raw.githubusercontent.com/NessDan/Undervolty/main/install.ps1 | iex
 #>
 $ErrorActionPreference = 'Stop'
+$prevProgressPreference = $ProgressPreference
+$ProgressPreference = 'SilentlyContinue'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+catch {
+    # Ignore if ServicePointManager is restricted or TLS 1.2+ is already managed by the OS
+}
 
 $releaseBase = 'https://github.com/NessDan/Undervolty/releases/latest/download'
 $msiUrl   = "$releaseBase/Undervolty-Setup.msi"
@@ -38,6 +46,18 @@ try {
         Write-Warning "Could not fetch SHA256SUMS.txt ($($_.Exception.Message)); continuing with downloaded MSI."
     }
 
+    # Best-effort stop any running Undervolty tray process so silent MSI upgrades never prompt for reboot
+    $runningUndervolty = @(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue)
+    if ($runningUndervolty.Count -gt 0) {
+        Write-Host "Stopping running Undervolty tray process before installation..." -ForegroundColor Yellow
+        Stop-Process -Name 'Undervolty' -ErrorAction SilentlyContinue
+        $stopDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $stopDeadline) {
+            if (@(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue).Count -eq 0) { break }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+
     $msiArgs = @('/i', "`"$msiPath`"")
     if ($env:UNDERVOLTY_SILENT -eq '1') {
         $msiArgs += '/qn'
@@ -58,5 +78,6 @@ try {
     }
 }
 finally {
+    $ProgressPreference = $prevProgressPreference
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

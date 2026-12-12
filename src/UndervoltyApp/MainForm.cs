@@ -28,6 +28,13 @@ namespace Undervolty.App
         private bool _isExitRequested;
         private string _statusMessage;
         private Color _statusMessageColor;
+        private string _vaultStatusMessage;
+        private Color _vaultStatusColor;
+        private bool _cloudBusy;
+        private bool _portableScanStarted;
+        private List<PortableFolderCandidate> _detectedPortableFolders;
+        private List<CloudVaultProfile> _fetchedCloudProfiles;
+        private bool _hasQueriedCloud;
 
         private readonly System.Windows.Forms.Timer _refreshTimer;
         private Icon _ownedWindowIcon;
@@ -49,6 +56,7 @@ namespace Undervolty.App
         private PillButton _tabBtn0;
         private PillButton _tabBtn1;
         private PillButton _tabBtn2;
+        private PillButton _tabBtn3;
         private PillButton _btnQuickWeb;
         private Label _lblNavContext;
         private DoubleBufferedPanel _transientInstallBanner;
@@ -59,6 +67,7 @@ namespace Undervolty.App
         private DoubleBufferedPanel _tab0Panel;
         private DoubleBufferedPanel _tab1Panel;
         private DoubleBufferedPanel _tab2Panel;
+        private DoubleBufferedPanel _tab3Panel;
 
         // Tab 0 controls
         private HeroMetricCard _heroCoAvg;
@@ -66,14 +75,35 @@ namespace Undervolty.App
         private HeroMetricCard _heroThermal;
         private HeroMetricCard _heroProfile;
         private DoubleBufferedPanel _dialCard;
+        private DoubleBufferedPanel _freshRestoreBanner;
+        private Label _lblFreshTitle;
+        private Label _lblFreshSub;
+        private PillButton _btnFreshCheckCloud;
+        private PillButton _btnFreshImport;
         private PillButton[] _dialButtons;
         private PillButton _btnDialStock;
         private PillButton _btnResetNudges;
         private CoreMatrixControl _coreMatrix;
         private PillButton _btnApplyCurve;
         private PillButton _btnToggleStartup;
+        private PillButton _btnQuickSaveProfile;
         private PillButton _btnReviewCrash;
         private Label _lblFooterStatus;
+
+        // Tab 2 (Profiles & Cloud) controls
+        private DoubleBufferedPanel _vaultActionCard;
+        private PillButton _btnVaultSaveCurrent;
+        private PillButton _btnVaultImport;
+        private PillButton _btnVaultExport;
+        private PillButton _btnVaultRefresh;
+        private ProfileVaultControl _profileVaultControl;
+        private DoubleBufferedPanel _cloudVaultCard;
+        private PillButton _btnCloudConsentToggle;
+        private Label _lblVaultStatus;
+        private PillButton _btnCloudCheck;
+        private PillButton _btnCloudSyncAll;
+        private PillButton _btnCloudDelete;
+        private CloudBackupsListControl _cloudBackupsList;
 
         // Tab 1 controls
         private DoubleBufferedPanel _tuneBannerPanel;
@@ -123,6 +153,10 @@ namespace Undervolty.App
             _selectedTuneProfile = "Standard";
             _statusMessage = "Changes require UAC once to apply to Ryzen SMU & Startup Guard.";
             _statusMessageColor = DarkTheme.TextSecondary;
+            _vaultStatusMessage = "Local only until you opt in or check Cloud Backup.";
+            _vaultStatusColor = DarkTheme.TextSecondary;
+            _detectedPortableFolders = new List<PortableFolderCandidate>();
+            _fetchedCloudProfiles = new List<CloudVaultProfile>();
             _currentQrPayload = string.Empty;
 
             _brandTitleFont = DarkTheme.CreateFont(19f, FontStyle.Bold);
@@ -245,16 +279,36 @@ namespace Undervolty.App
         public void SelectTab(int tabIndex)
         {
             if (tabIndex < 0) tabIndex = 0;
-            if (tabIndex > 2) tabIndex = 2;
+            if (tabIndex > 3) tabIndex = 3;
             _activeTab = tabIndex;
 
             _tabBtn0.Selected = (_activeTab == 0);
             _tabBtn1.Selected = (_activeTab == 1);
             _tabBtn2.Selected = (_activeTab == 2);
+            _tabBtn3.Selected = (_activeTab == 3);
 
             _tab0Panel.Visible = (_activeTab == 0);
             _tab1Panel.Visible = (_activeTab == 1);
             _tab2Panel.Visible = (_activeTab == 2);
+            _tab3Panel.Visible = (_activeTab == 3);
+        }
+
+        public void ApplyProfileVaultShowcaseForScreenshot()
+        {
+            if (_snapshot == null)
+            {
+                _snapshot = StateService.LoadSnapshot(_repoRoot, _stateDirOverride, true);
+            }
+            StateService.ApplyProfileVaultShowcase(_snapshot);
+            _fetchedCloudProfiles = new List<CloudVaultProfile>(_snapshot.CloudProfiles);
+            _hasQueriedCloud = true;
+            _vaultStatusMessage = "3 cloud backups verified (Board + CPU)";
+            _vaultStatusColor = DarkTheme.AccentGreen;
+            _pendingSafetyAddCo = _snapshot.State.UserSafetyAddCo;
+            _previewStockZero = false;
+            _pendingCoreAdjust.Clear();
+            BindSnapshotToUi();
+            SelectTab(2);
         }
 
         public void ShowCrashDialogIfNeeded(bool forceManual)
@@ -388,21 +442,24 @@ namespace Undervolty.App
             _headerPanel.Paint += PaintHeaderPanel;
             _rootPanel.Controls.Add(_headerPanel);
 
-            // 2. Segmented Tab Bar (74..112)
-            _tabBtn0 = CreateNavTab("Active Curve & Safety", 20, 74, 200, 0);
-            _tabBtn1 = CreateNavTab("Tune & Deepen", 228, 74, 154, 1);
-            _tabBtn2 = CreateNavTab("BIOS, Phone QR & History", 390, 74, 212, 2);
+            // 2. Segmented Tab Bar (74..112) — 4 crisp tabs + context + Web Charts
+            _tabBtn0 = CreateNavTab("Active Curve & Safety", 20, 74, 172, 0);
+            _tabBtn1 = CreateNavTab("Tune & Deepen", 198, 74, 128, 1);
+            _tabBtn2 = CreateNavTab("Profiles & Cloud", 332, 74, 142, 2);
+            _tabBtn3 = CreateNavTab("BIOS, Phone QR & History", 480, 74, 192, 3);
             _rootPanel.Controls.Add(_tabBtn0);
             _rootPanel.Controls.Add(_tabBtn1);
             _rootPanel.Controls.Add(_tabBtn2);
+            _rootPanel.Controls.Add(_tabBtn3);
 
             _lblNavContext = new Label();
             _lblNavContext.UseMnemonic = false;
+            _lblNavContext.AutoEllipsis = true;
             _lblNavContext.Font = _smallFont;
             _lblNavContext.ForeColor = DarkTheme.TextSecondary;
             _lblNavContext.TextAlign = ContentAlignment.MiddleRight;
-            _lblNavContext.Location = new Point(610, 78);
-            _lblNavContext.Size = new Size(305, 30);
+            _lblNavContext.Location = new Point(678, 78);
+            _lblNavContext.Size = new Size(238, 30);
             _rootPanel.Controls.Add(_lblNavContext);
 
             _btnQuickWeb = new PillButton();
@@ -472,9 +529,16 @@ namespace Undervolty.App
             _tab2Panel.Visible = false;
             _rootPanel.Controls.Add(_tab2Panel);
 
+            _tab3Panel = new DoubleBufferedPanel();
+            _tab3Panel.Location = new Point(20, 122);
+            _tab3Panel.Size = new Size(1040, 582);
+            _tab3Panel.Visible = false;
+            _rootPanel.Controls.Add(_tab3Panel);
+
             BuildTab0();
             BuildTab1();
-            BuildTab2();
+            BuildTab2ProfilesAndCloud();
+            BuildTab3BiosAndHistory();
         }
 
         private PillButton CreateNavTab(string text, int x, int y, int w, int tabIndex)
@@ -635,6 +699,58 @@ namespace Undervolty.App
             };
             _dialCard.Controls.Add(_btnResetNudges);
 
+            // Fresh Install Quick-Restore Banner (y = 96..166, shown when HasState == false)
+            _freshRestoreBanner = new DoubleBufferedPanel();
+            _freshRestoreBanner.Location = new Point(0, 96);
+            _freshRestoreBanner.Size = new Size(1040, 70);
+            _freshRestoreBanner.Visible = false;
+            _freshRestoreBanner.Paint += PaintFreshRestoreBanner;
+            _tab0Panel.Controls.Add(_freshRestoreBanner);
+
+            _lblFreshTitle = new Label();
+            _lblFreshTitle.UseMnemonic = false;
+            _lblFreshTitle.Text = "Fresh Install Detected — Restore Your Previous AM5 Tune?";
+            _lblFreshTitle.Font = _sectionTitleFont;
+            _lblFreshTitle.ForeColor = DarkTheme.TextPrimary;
+            _lblFreshTitle.BackColor = Color.Transparent;
+            _lblFreshTitle.Location = new Point(16, 11);
+            _lblFreshTitle.Size = new Size(624, 24);
+            _freshRestoreBanner.Controls.Add(_lblFreshTitle);
+
+            _lblFreshSub = new Label();
+            _lblFreshSub.UseMnemonic = false;
+            _lblFreshSub.AutoEllipsis = true;
+            _lblFreshSub.Text = "Check your anonymous Cloud Backup (Motherboard + CPU) or import a portable Undervolty folder.";
+            _lblFreshSub.Font = _smallFont;
+            _lblFreshSub.ForeColor = DarkTheme.TextSecondary;
+            _lblFreshSub.BackColor = Color.Transparent;
+            _lblFreshSub.Location = new Point(16, 36);
+            _lblFreshSub.Size = new Size(624, 22);
+            _freshRestoreBanner.Controls.Add(_lblFreshSub);
+
+            _btnFreshCheckCloud = new PillButton();
+            _btnFreshCheckCloud.Text = "Check Cloud Backup";
+            _btnFreshCheckCloud.Font = _btnFont;
+            _btnFreshCheckCloud.IsPrimary = true;
+            _btnFreshCheckCloud.AccentColor = DarkTheme.AccentCyan;
+            _btnFreshCheckCloud.Location = new Point(652, 17);
+            _btnFreshCheckCloud.Size = new Size(184, 36);
+            _btnFreshCheckCloud.Click += delegate
+            {
+                SelectTab(2);
+                TriggerCloudLookupAsync();
+            };
+            _freshRestoreBanner.Controls.Add(_btnFreshCheckCloud);
+
+            _btnFreshImport = new PillButton();
+            _btnFreshImport.Text = "Import Portable Tune...";
+            _btnFreshImport.Font = _btnFont;
+            _btnFreshImport.AccentColor = DarkTheme.AccentGreen;
+            _btnFreshImport.Location = new Point(844, 17);
+            _btnFreshImport.Size = new Size(180, 36);
+            _btnFreshImport.Click += OnImportProfileClicked;
+            _freshRestoreBanner.Controls.Add(_btnFreshImport);
+
             // Per-Core Curve Matrix (y = 178..518)
             _coreMatrix = new CoreMatrixControl();
             _coreMatrix.Location = new Point(0, 178);
@@ -649,7 +765,7 @@ namespace Undervolty.App
             _btnApplyCurve.IsPrimary = true;
             _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             _btnApplyCurve.Location = new Point(0, 532);
-            _btnApplyCurve.Size = new Size(232, 42);
+            _btnApplyCurve.Size = new Size(218, 42);
             _btnApplyCurve.Click += OnApplyCurveClicked;
             _tab0Panel.Controls.Add(_btnApplyCurve);
 
@@ -657,30 +773,57 @@ namespace Undervolty.App
             _btnToggleStartup.Text = "Enable Startup & Tray Auto-Apply";
             _btnToggleStartup.Font = _btnFont;
             _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
-            _btnToggleStartup.Location = new Point(244, 532);
-            _btnToggleStartup.Size = new Size(276, 42);
+            _btnToggleStartup.Location = new Point(226, 532);
+            _btnToggleStartup.Size = new Size(250, 42);
             _btnToggleStartup.Click += delegate { ToggleStartupAutoApply(); };
             _tab0Panel.Controls.Add(_btnToggleStartup);
+
+            _btnQuickSaveProfile = new PillButton();
+            _btnQuickSaveProfile.Text = "Save Profile";
+            _btnQuickSaveProfile.Font = _btnFont;
+            _btnQuickSaveProfile.AccentColor = DarkTheme.AccentPurple;
+            _btnQuickSaveProfile.Location = new Point(484, 532);
+            _btnQuickSaveProfile.Size = new Size(126, 42);
+            _btnQuickSaveProfile.Click += OnSaveCurrentProfileClicked;
+            _tab0Panel.Controls.Add(_btnQuickSaveProfile);
 
             _btnReviewCrash = new PillButton();
             _btnReviewCrash.Text = "Resolve Crash Hold";
             _btnReviewCrash.Font = _btnFont;
             _btnReviewCrash.IsPrimary = true;
             _btnReviewCrash.AccentColor = DarkTheme.AccentAmber;
-            _btnReviewCrash.Location = new Point(532, 532);
-            _btnReviewCrash.Size = new Size(168, 42);
+            _btnReviewCrash.Location = new Point(618, 532);
+            _btnReviewCrash.Size = new Size(146, 42);
             _btnReviewCrash.Visible = false;
             _btnReviewCrash.Click += delegate { ShowCrashDialogIfNeeded(true); };
             _tab0Panel.Controls.Add(_btnReviewCrash);
 
             _lblFooterStatus = new Label();
             _lblFooterStatus.UseMnemonic = false;
+            _lblFooterStatus.AutoEllipsis = true;
             _lblFooterStatus.Font = _smallFont;
             _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
             _lblFooterStatus.TextAlign = ContentAlignment.MiddleRight;
-            _lblFooterStatus.Location = new Point(534, 532);
-            _lblFooterStatus.Size = new Size(506, 42);
+            _lblFooterStatus.Location = new Point(618, 532);
+            _lblFooterStatus.Size = new Size(422, 42);
             _tab0Panel.Controls.Add(_lblFooterStatus);
+        }
+
+        private void PaintFreshRestoreBanner(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, _freshRestoreBanner.Width - 1, _freshRestoreBanner.Height - 1);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(16, 36, 54)))
+            using (Pen bd = new Pen(Color.FromArgb(165, DarkTheme.AccentCyan), 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bd, r, 10);
+            }
+            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentGreen))
+            {
+                DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 4, _freshRestoreBanner.Height - 24), 2);
+            }
         }
 
         private HeroMetricCard CreateHeroCard(int x, int y, int w, int h, string label, Color accent)
@@ -949,14 +1092,205 @@ namespace Undervolty.App
             TextRenderer.DrawText(e.Graphics, txt, _monoFont, e.Bounds, col, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        private void BuildTab2()
+        private void BuildTab2ProfilesAndCloud()
+        {
+            // Band 1: Action Bar Card (y = 0..64)
+            _vaultActionCard = new DoubleBufferedPanel();
+            _vaultActionCard.Location = new Point(0, 0);
+            _vaultActionCard.Size = new Size(1040, 64);
+            _vaultActionCard.Paint += PaintVaultActionCard;
+            _tab2Panel.Controls.Add(_vaultActionCard);
+
+            _btnVaultSaveCurrent = new PillButton();
+            _btnVaultSaveCurrent.Text = "Save Current as Profile...";
+            _btnVaultSaveCurrent.Font = _btnFont;
+            _btnVaultSaveCurrent.IsPrimary = true;
+            _btnVaultSaveCurrent.AccentColor = DarkTheme.AccentCyan;
+            _btnVaultSaveCurrent.Location = new Point(412, 14);
+            _btnVaultSaveCurrent.Size = new Size(198, 36);
+            _btnVaultSaveCurrent.Click += OnSaveCurrentProfileClicked;
+            _vaultActionCard.Controls.Add(_btnVaultSaveCurrent);
+
+            _btnVaultImport = new PillButton();
+            _btnVaultImport.Text = "Import File / Folder...";
+            _btnVaultImport.Font = _btnFont;
+            _btnVaultImport.AccentColor = DarkTheme.AccentGreen;
+            _btnVaultImport.Location = new Point(618, 14);
+            _btnVaultImport.Size = new Size(168, 36);
+            _btnVaultImport.Click += OnImportProfileClicked;
+            _vaultActionCard.Controls.Add(_btnVaultImport);
+
+            _btnVaultExport = new PillButton();
+            _btnVaultExport.Text = "Export Selected...";
+            _btnVaultExport.Font = _btnFont;
+            _btnVaultExport.AccentColor = DarkTheme.AccentPurple;
+            _btnVaultExport.Location = new Point(794, 14);
+            _btnVaultExport.Size = new Size(148, 36);
+            _btnVaultExport.Click += OnExportSelectedProfileClicked;
+            _vaultActionCard.Controls.Add(_btnVaultExport);
+
+            _btnVaultRefresh = new PillButton();
+            _btnVaultRefresh.Text = "Refresh";
+            _btnVaultRefresh.Font = _smallFont;
+            _btnVaultRefresh.AccentColor = DarkTheme.TextSecondary;
+            _btnVaultRefresh.Location = new Point(950, 14);
+            _btnVaultRefresh.Size = new Size(74, 36);
+            _btnVaultRefresh.Click += delegate
+            {
+                RefreshData(false);
+                SetVaultStatus("Refreshed local profile vault.", DarkTheme.AccentCyan);
+            };
+            _vaultActionCard.Controls.Add(_btnVaultRefresh);
+
+            // Band 2: Saved Profiles Vault Comparison Table (y = 74..394)
+            _profileVaultControl = new ProfileVaultControl();
+            _profileVaultControl.Location = new Point(0, 74);
+            _profileVaultControl.Size = new Size(1040, 320);
+            _profileVaultControl.ProfileActionClicked += OnProfileRowActionClicked;
+            _profileVaultControl.SelectedProfileChanged += delegate
+            {
+                _btnVaultExport.Enabled = (_profileVaultControl.SelectedProfile != null);
+            };
+            _tab2Panel.Controls.Add(_profileVaultControl);
+
+            // Band 3: Opt-In Cloudflare Cloud Profile Vault Card (y = 404..578)
+            _cloudVaultCard = new DoubleBufferedPanel();
+            _cloudVaultCard.Location = new Point(0, 404);
+            _cloudVaultCard.Size = new Size(1040, 174);
+            _cloudVaultCard.Paint += PaintCloudVaultCard;
+            _tab2Panel.Controls.Add(_cloudVaultCard);
+
+            _btnCloudConsentToggle = new PillButton();
+            _btnCloudConsentToggle.Text = "Cloud Backup Consent: Off (Opt In)";
+            _btnCloudConsentToggle.Font = _smallFont;
+            _btnCloudConsentToggle.AccentColor = DarkTheme.AccentGreen;
+            _btnCloudConsentToggle.Location = new Point(16, 84);
+            _btnCloudConsentToggle.Size = new Size(248, 30);
+            _btnCloudConsentToggle.Click += OnToggleCloudConsentClicked;
+            _cloudVaultCard.Controls.Add(_btnCloudConsentToggle);
+
+            _lblVaultStatus = new Label();
+            _lblVaultStatus.UseMnemonic = false;
+            _lblVaultStatus.AutoEllipsis = true;
+            _lblVaultStatus.Font = _smallFont;
+            _lblVaultStatus.ForeColor = DarkTheme.TextSecondary;
+            _lblVaultStatus.BackColor = Color.Transparent;
+            _lblVaultStatus.TextAlign = ContentAlignment.MiddleRight;
+            _lblVaultStatus.Location = new Point(272, 84);
+            _lblVaultStatus.Size = new Size(266, 30);
+            _cloudVaultCard.Controls.Add(_lblVaultStatus);
+
+            _btnCloudCheck = new PillButton();
+            _btnCloudCheck.Text = "Check / Restore Cloud Backups";
+            _btnCloudCheck.Font = _btnFont;
+            _btnCloudCheck.IsPrimary = true;
+            _btnCloudCheck.AccentColor = DarkTheme.AccentCyan;
+            _btnCloudCheck.Location = new Point(16, 124);
+            _btnCloudCheck.Size = new Size(206, 36);
+            _btnCloudCheck.Click += delegate { TriggerCloudLookupAsync(); };
+            _cloudVaultCard.Controls.Add(_btnCloudCheck);
+
+            _btnCloudSyncAll = new PillButton();
+            _btnCloudSyncAll.Text = "Sync Profiles to Cloud";
+            _btnCloudSyncAll.Font = _btnFont;
+            _btnCloudSyncAll.AccentColor = DarkTheme.AccentGreen;
+            _btnCloudSyncAll.Location = new Point(230, 124);
+            _btnCloudSyncAll.Size = new Size(164, 36);
+            _btnCloudSyncAll.Click += OnSyncAllProfilesToCloudClicked;
+            _cloudVaultCard.Controls.Add(_btnCloudSyncAll);
+
+            _btnCloudDelete = new PillButton();
+            _btnCloudDelete.Text = "Delete Cloud Data";
+            _btnCloudDelete.Font = _btnFont;
+            _btnCloudDelete.AccentColor = DarkTheme.AccentRed;
+            _btnCloudDelete.Location = new Point(402, 124);
+            _btnCloudDelete.Size = new Size(136, 36);
+            _btnCloudDelete.Click += OnDeleteCloudDataClicked;
+            _cloudVaultCard.Controls.Add(_btnCloudDelete);
+
+            _cloudBackupsList = new CloudBackupsListControl();
+            _cloudBackupsList.Location = new Point(552, 12);
+            _cloudBackupsList.Size = new Size(472, 150);
+            _cloudBackupsList.RestoreClicked += OnCloudBackupRestoreClicked;
+            _cloudVaultCard.Controls.Add(_cloudBackupsList);
+        }
+
+        private void PaintVaultActionCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle r = new Rectangle(0, 0, _vaultActionCard.Width - 1, _vaultActionCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+            }
+
+            TextRenderer.DrawText(g, "Named Profile Vault & Portable Importer", _sectionTitleFont, new Rectangle(16, 10, 386, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Save BCLK2 / BIOS variants, compare ops/s, or import portable tunes", _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void PaintCloudVaultCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle r = new Rectangle(0, 0, _cloudVaultCard.Width - 1, _cloudVaultCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+            }
+
+            TextRenderer.DrawText(g, "Cloud Profile Vault (Opt-In)", _sectionTitleFont, new Rectangle(16, 12, 206, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            bool optedIn = _snapshot != null && _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+            bool hasCloudItems = _fetchedCloudProfiles != null && _fetchedCloudProfiles.Count > 0;
+            Color pillCol = _cloudBusy
+                ? DarkTheme.AccentCyan
+                : (hasCloudItems ? DarkTheme.AccentGreen : (optedIn ? DarkTheme.AccentCyan : DarkTheme.TextMuted));
+            string pillText = _cloudBusy
+                ? "SYNCING..."
+                : (hasCloudItems
+                    ? string.Format(CultureInfo.InvariantCulture, "CLOUD SYNCED • {0} BACKUP{1}", _fetchedCloudProfiles.Count, _fetchedCloudProfiles.Count == 1 ? string.Empty : "S")
+                    : (optedIn ? "OPT-IN ENABLED" : "LOCAL ONLY (OPT-IN OFF)"));
+
+            Rectangle pillRect = new Rectangle(228, 13, 194, 22);
+            using (SolidBrush pb = new SolidBrush(Color.FromArgb(32, pillCol)))
+            using (Pen pp = new Pen(Color.FromArgb(140, pillCol), 1))
+            {
+                DarkTheme.FillRoundedRect(g, pb, pillRect, 11);
+                DarkTheme.DrawRoundedRect(g, pp, pillRect, 11);
+            }
+            TextRenderer.DrawText(g, pillText, _badgeFont, pillRect, pillCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            string keyPrefix = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.CloudVaultHashPrefix))
+                ? ("Key: " + _snapshot.CloudVaultHashPrefix)
+                : "Key: Local";
+            TextRenderer.DrawText(g, keyPrefix, _monoFont, new Rectangle(428, 13, 110, 22), DarkTheme.AccentCyan, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                "Free anonymous backup keyed to your Motherboard + CPU — survives Windows reinstalls, zero personal info, zero IP logging.",
+                _smallFont,
+                new Rectangle(16, 40, 522, 38),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        }
+
+        private void BuildTab3BiosAndHistory()
         {
             // Top-Left: Vendor BIOS Guide Card (0..640, height 278)
             _biosGuideCard = new DoubleBufferedPanel();
             _biosGuideCard.Location = new Point(0, 0);
             _biosGuideCard.Size = new Size(640, 278);
             _biosGuideCard.Paint += PaintRoundedCardPanel;
-            _tab2Panel.Controls.Add(_biosGuideCard);
+            _tab3Panel.Controls.Add(_biosGuideCard);
 
             Label biosHdr = new Label();
             biosHdr.Text = "Permanent UEFI BIOS Entry Guide";
@@ -1029,7 +1363,7 @@ namespace Undervolty.App
             _qrCard.Location = new Point(656, 0);
             _qrCard.Size = new Size(384, 278);
             _qrCard.Paint += PaintRoundedCardPanel;
-            _tab2Panel.Controls.Add(_qrCard);
+            _tab3Panel.Controls.Add(_qrCard);
 
             Label qrTitle = new Label();
             qrTitle.Text = "Phone BIOS Cheat-Sheet QR";
@@ -1077,7 +1411,7 @@ namespace Undervolty.App
             _historyControl.Location = new Point(0, 290);
             _historyControl.Size = new Size(1040, 286);
             _historyControl.CopyBiosClicked += OnCopyHistoryBiosClicked;
-            _tab2Panel.Controls.Add(_historyControl);
+            _tab3Panel.Controls.Add(_historyControl);
         }
 
         private Label CreateBiosPathBox(Control parent, int x, int y, int w, int h)
@@ -1130,35 +1464,36 @@ namespace Undervolty.App
             // Nav context text (check Crash Hold & CPU Changed before Active)
             if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
             {
-                _lblNavContext.Text = "Startup Auto-Apply: Post-Crash Hold (CO=0)";
+                _lblNavContext.Text = "Startup: Post-Crash Hold (CO=0)";
                 _lblNavContext.ForeColor = DarkTheme.AccentRed;
             }
             else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
             {
-                _lblNavContext.Text = "Startup Auto-Apply: Paused (New CPU Detected)";
+                _lblNavContext.Text = "Startup: Paused (New CPU)";
                 _lblNavContext.ForeColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
             {
-                _lblNavContext.Text = "Task Manager Startup: Disabled (CO=0 on boot)";
+                _lblNavContext.Text = "Startup: Paused in Task Mgr";
                 _lblNavContext.ForeColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.StartupAutoApplyEffective)
             {
-                _lblNavContext.Text = "Startup Auto-Apply: Active (Task Manager Enabled)";
+                _lblNavContext.Text = "Startup: Active (Auto-Apply)";
                 _lblNavContext.ForeColor = DarkTheme.AccentGreen;
             }
             else
             {
-                _lblNavContext.Text = "Startup Auto-Apply: Not Installed";
+                _lblNavContext.Text = "Startup Auto-Apply: Off";
                 _lblNavContext.ForeColor = DarkTheme.TextSecondary;
             }
 
-            // Tab 0 Hero Cards + Matrix
+            // Tab 0 Hero Cards + Matrix + Fresh Install Banner
             UpdateTransientBannerLayout();
+            UpdateFreshInstallBannerVisibility();
             UpdateCurvePreviewUi();
 
-            // Startup toggle button & Crash button
+            // Startup toggle button, Quick Save, & Crash button
             if (_snapshot.StartupAutoApplyEffective)
             {
                 _btnToggleStartup.Text = "Disable Startup & Tray Auto-Apply";
@@ -1170,19 +1505,23 @@ namespace Undervolty.App
                 _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
             }
             _btnToggleStartup.Enabled = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
+            _btnQuickSaveProfile.Enabled = _snapshot.State.HasState && _snapshot.State.Cores.Count > 0;
 
             bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
             _btnReviewCrash.Visible = showCrashBtn;
-            _lblFooterStatus.Location = showCrashBtn ? new Point(710, 532) : new Point(534, 532);
-            _lblFooterStatus.Size = showCrashBtn ? new Size(330, 42) : new Size(506, 42);
+            _lblFooterStatus.Location = showCrashBtn ? new Point(772, 532) : new Point(618, 532);
+            _lblFooterStatus.Size = showCrashBtn ? new Size(268, 42) : new Size(422, 42);
             _lblFooterStatus.Text = _statusMessage;
             _lblFooterStatus.ForeColor = _statusMessageColor;
 
             // Tab 1 Tune & Deepen
             BindTab1();
 
-            // Tab 2 BIOS, QR, History
-            BindTab2();
+            // Tab 2 Profiles & Cloud
+            BindTab2ProfilesAndCloud();
+
+            // Tab 3 BIOS, QR, History
+            BindTab3BiosAndHistory();
         }
 
         private void UpdateCurvePreviewUi()
@@ -1299,7 +1638,14 @@ namespace Undervolty.App
             _heroThermal.Invalidate();
             _heroProfile.Invalidate();
 
-            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, _previewStockZero);
+            string activeProfBadge = string.Empty;
+            if (!string.IsNullOrEmpty(_snapshot.ActiveSavedProfileName))
+            {
+                activeProfBadge = _snapshot.ActiveSavedProfileBclk.HasValue && Math.Abs(_snapshot.ActiveSavedProfileBclk.Value - 100.0) >= 0.05
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} • {1:F1} MHz", _snapshot.ActiveSavedProfileName, _snapshot.ActiveSavedProfileBclk.Value)
+                    : _snapshot.ActiveSavedProfileName;
+            }
+            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, _previewStockZero, activeProfBadge);
 
             bool hasPending = HasPendingCurveChanges();
             _btnApplyCurve.Text = _previewStockZero
@@ -1531,7 +1877,691 @@ namespace Undervolty.App
             }
         }
 
-        private void BindTab2()
+        private void UpdateFreshInstallBannerVisibility()
+        {
+            if (_freshRestoreBanner == null || _dialCard == null || _snapshot == null) return;
+            bool showFresh = !_snapshot.State.HasState && !_snapshot.State.IsSampleShowcase;
+            _freshRestoreBanner.Visible = showFresh;
+            _dialCard.Visible = !showFresh;
+
+            if (showFresh && !_portableScanStarted)
+            {
+                _portableScanStarted = true;
+                string dataRoot = _snapshot.DataRoot;
+                string repoRoot = _snapshot.RepoRoot;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    List<PortableFolderCandidate> found = StateService.DetectImportablePortableFolders(dataRoot, repoRoot);
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                _detectedPortableFolders = found ?? new List<PortableFolderCandidate>();
+                                if (_detectedPortableFolders.Count > 0)
+                                {
+                                    PortableFolderCandidate top = _detectedPortableFolders[0];
+                                    string shortFolder = Path.GetFileName(top.FolderPath.TrimEnd('\\', '/')) ?? top.FolderPath;
+                                    string shortCpu = (top.CpuName ?? "AM5").Replace("AMD ", string.Empty).Replace(" Processor", string.Empty);
+                                    _lblFreshSub.Text = string.Format(
+                                        CultureInfo.InvariantCulture,
+                                        "Found portable tune in '{0}' ({1}, {2}, Avg {3:F1} CO) — click Import to restore!",
+                                        shortFolder,
+                                        shortCpu,
+                                        top.ProfileName,
+                                        top.AvgCo);
+                                    _lblFreshSub.ForeColor = DarkTheme.AccentGreen;
+                                }
+                            });
+                        }
+                    }
+                    catch
+                    {
+                    }
+                });
+            }
+        }
+
+        private void BindTab2ProfilesAndCloud()
+        {
+            if (_snapshot == null) return;
+
+            double? activeAvg = null;
+            if (_snapshot.State.Cores.Count > 0)
+            {
+                double s = 0.0;
+                for (int i = 0; i < _snapshot.State.Cores.Count; i++) s += _snapshot.State.Cores[i].FinalRecommendedCo;
+                activeAvg = s / _snapshot.State.Cores.Count;
+            }
+
+            _profileVaultControl.SetProfiles(_snapshot.SavedProfiles, _snapshot.State.AllCoreOpsPerSec, activeAvg);
+            _btnVaultSaveCurrent.Enabled = _snapshot.State.HasState && _snapshot.State.Cores.Count > 0;
+            _btnVaultExport.Enabled = (_profileVaultControl.SelectedProfile != null);
+
+            if (_snapshot.IsCloudShowcaseSynced && !_hasQueriedCloud && _snapshot.CloudProfiles != null && _snapshot.CloudProfiles.Count > 0)
+            {
+                _fetchedCloudProfiles = new List<CloudVaultProfile>(_snapshot.CloudProfiles);
+                _hasQueriedCloud = true;
+            }
+
+            bool optedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+            _btnCloudConsentToggle.Selected = optedIn;
+            _btnCloudConsentToggle.Text = optedIn
+                ? "Cloud Backup Consent: Enabled"
+                : "Cloud Backup Consent: Off (Click to Opt In)";
+            _btnCloudConsentToggle.AccentColor = optedIn ? DarkTheme.AccentGreen : DarkTheme.TextSecondary;
+
+            _btnCloudCheck.Enabled = !_cloudBusy;
+            _btnCloudSyncAll.Enabled = !_cloudBusy && _snapshot.SavedProfiles.Count > 0;
+            _btnCloudDelete.Enabled = !_cloudBusy;
+
+            _lblVaultStatus.Text = _vaultStatusMessage;
+            _lblVaultStatus.ForeColor = _vaultStatusColor;
+
+            string emptyCloudMsg = _hasQueriedCloud
+                ? "No cloud backups found for this Motherboard + CPU hash yet. Save a profile and click 'Sync Profiles to Cloud'."
+                : "Click 'Check / Restore Cloud Backups' to query anonymous backups for this Motherboard + CPU on Cloudflare.";
+            _cloudBackupsList.SetCloudProfiles(_fetchedCloudProfiles, emptyCloudMsg);
+            _cloudVaultCard.Invalidate();
+        }
+
+        private void SetVaultStatus(string msg, Color color)
+        {
+            _vaultStatusMessage = msg;
+            _vaultStatusColor = color;
+            if (_lblVaultStatus != null)
+            {
+                _lblVaultStatus.Text = msg;
+                _lblVaultStatus.ForeColor = color;
+            }
+            SetStatusMessage(msg, color);
+        }
+
+        private void OnSaveCurrentProfileClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || !_snapshot.State.HasState || _snapshot.State.Cores.Count == 0) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — run or import a real tune first.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            double sum = 0.0;
+            for (int i = 0; i < _snapshot.State.Cores.Count; i++) sum += _snapshot.State.Cores[i].FinalRecommendedCo;
+            double avg = sum / _snapshot.State.Cores.Count;
+            string profLabel = string.IsNullOrEmpty(_snapshot.State.ProfileName) ? "Custom" : _snapshot.State.ProfileName;
+            string suggestedName = string.Format(CultureInfo.InvariantCulture, "BCLK 100.0 — {0} ({1:F1})", profLabel, avg);
+            double suggestedBclk = _snapshot.ActiveSavedProfileBclk.HasValue ? _snapshot.ActiveSavedProfileBclk.Value : 100.0;
+            bool optedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+
+            using (SaveProfileDialog dlg = new SaveProfileDialog(suggestedName, suggestedBclk, string.Empty, optedIn))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+                string err;
+                SavedProfileEntry saved = StateService.SaveCurrentAsNamedProfile(
+                    _snapshot.StateDir,
+                    _snapshot.ProfilesDir,
+                    dlg.ProfileName,
+                    dlg.Notes,
+                    dlg.BclkMhz,
+                    null,
+                    out err);
+
+                if (saved == null)
+                {
+                    SetVaultStatus(string.IsNullOrEmpty(err) ? "Could not save profile." : err, DarkTheme.AccentRed);
+                    return;
+                }
+
+                if (dlg.SyncToCloud)
+                {
+                    if (!optedIn)
+                    {
+                        StateService.SaveTelemetryConsent(_snapshot.StateDir, true, "TrayApp_SaveProfile");
+                    }
+                    RefreshData(false);
+                    SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Saved '{0}' locally — syncing to Cloud Vault...", saved.Name), DarkTheme.AccentCyan);
+                    SyncSingleProfileToCloudAsync(saved);
+                }
+                else
+                {
+                    RefreshData(false);
+                    SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Saved '{0}' to local Profile Vault.", saved.Name), DarkTheme.AccentGreen);
+                }
+            }
+        }
+
+        private void OnImportProfileClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — launch Undervolty normally to import profiles.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            List<PortableFolderCandidate> candidates = _detectedPortableFolders;
+            if ((candidates == null || candidates.Count == 0) && !_portableScanStarted)
+            {
+                _portableScanStarted = true;
+                candidates = StateService.DetectImportablePortableFolders(_snapshot.DataRoot, _snapshot.RepoRoot);
+                _detectedPortableFolders = candidates;
+            }
+
+            using (ImportSourceDialog dlg = new ImportSourceDialog(candidates))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(dlg.SelectedPath))
+                {
+                    return;
+                }
+
+                string err;
+                SavedProfileEntry imported = StateService.ImportProfileFromFileOrFolder(
+                    dlg.SelectedPath,
+                    _snapshot.ProfilesDir,
+                    null,
+                    out err);
+
+                if (imported == null)
+                {
+                    SetVaultStatus(string.IsNullOrEmpty(err) ? "Import failed." : err, DarkTheme.AccentRed);
+                    return;
+                }
+
+                bool wasFresh = !_snapshot.State.HasState;
+                if (wasFresh && imported.MatchesLiveCpu)
+                {
+                    DialogResult activateChoice = MessageBox.Show(
+                        this,
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Imported '{0}' (Avg {1:F1} CO) into your Profile Vault.\n\nLoad it as your active tune now? (Nothing is applied to hardware until you approve UAC.)",
+                            imported.Name,
+                            imported.AvgCo),
+                        "Undervolty — Activate Imported Tune?",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question);
+                    if (activateChoice == DialogResult.Yes)
+                    {
+                        ActivateSavedProfileAsync(imported, 0);
+                        return;
+                    }
+                }
+
+                RefreshData(false);
+                SelectTab(2);
+                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Imported '{0}' into Profile Vault.", imported.Name), DarkTheme.AccentGreen);
+            }
+        }
+
+        private void OnExportSelectedProfileClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _profileVaultControl == null) return;
+            SavedProfileEntry sel = _profileVaultControl.SelectedProfile;
+            if (sel == null)
+            {
+                SetVaultStatus("Select a profile row first to export.", DarkTheme.AccentAmber);
+                return;
+            }
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview profiles cannot be exported.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Title = "Export Undervolty Profile";
+                sfd.Filter = "Undervolty Profile (*.uvprofile.json)|*.uvprofile.json|JSON Files (*.json)|*.json";
+                sfd.FileName = sel.Id + ".uvprofile.json";
+                if (sfd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(sfd.FileName))
+                {
+                    return;
+                }
+
+                string err;
+                if (StateService.ExportSavedProfile(_snapshot.ProfilesDir, sel.Id, sfd.FileName, out err))
+                {
+                    SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Exported '{0}' to {1}.", sel.Name, Path.GetFileName(sfd.FileName)), DarkTheme.AccentGreen);
+                }
+                else
+                {
+                    SetVaultStatus(string.IsNullOrEmpty(err) ? "Export failed." : err, DarkTheme.AccentRed);
+                }
+            }
+        }
+
+        private void OnProfileRowActionClicked(object sender, SavedProfileActionEventArgs e)
+        {
+            if (e == null || e.Profile == null || _snapshot == null) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — run or import a tune to manage profiles.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            if (e.Action == SavedProfileRowAction.Load)
+            {
+                ActivateSavedProfileAsync(e.Profile, 0);
+            }
+            else if (e.Action == SavedProfileRowAction.LoadSafePlus2)
+            {
+                ActivateSavedProfileAsync(e.Profile, 2);
+            }
+            else if (e.Action == SavedProfileRowAction.Delete)
+            {
+                DialogResult res = MessageBox.Show(
+                    this,
+                    string.Format(CultureInfo.InvariantCulture, "Delete local saved profile '{0}'?\n\n(Your active state.json and any Cloud Vault backups are not affected.)", e.Profile.Name),
+                    "Delete Saved Profile",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (res != DialogResult.Yes) return;
+
+                string err;
+                if (StateService.DeleteSavedProfile(_snapshot.ProfilesDir, e.Profile.Id, out err))
+                {
+                    RefreshData(false);
+                    SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Deleted local profile '{0}'.", e.Profile.Name), DarkTheme.AccentAmber);
+                }
+                else
+                {
+                    SetVaultStatus(string.IsNullOrEmpty(err) ? "Delete failed." : err, DarkTheme.AccentRed);
+                }
+            }
+        }
+
+        private void ActivateSavedProfileAsync(SavedProfileEntry profile, int addSafetyMargin)
+        {
+            string repoRoot = _snapshot.RepoRoot;
+            string stateDir = _snapshot.StateDir;
+            string profilesDir = _snapshot.ProfilesDir;
+            CpuIdentity liveCpu = _snapshot.LiveCpu;
+            string profId = profile.Id;
+            string profName = profile.Name;
+
+            SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Loading '{0}' (Safety +{1}) and syncing reports...", profName, addSafetyMargin), DarkTheme.AccentCyan);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StateService.ActivateSavedProfile(repoRoot, stateDir, profilesDir, profId, addSafetyMargin, false, liveCpu, true, out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (ok)
+                            {
+                                RefreshData(true);
+                                SetVaultStatus(
+                                    string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' (Safety +{1}) — click 'Apply to Silicon & Startup' on Tab 1 to push live.", profName, addSafetyMargin),
+                                    DarkTheme.AccentGreen);
+                            }
+                            else
+                            {
+                                SetVaultStatus(string.IsNullOrEmpty(err) ? "Profile load failed." : err, DarkTheme.AccentRed);
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void OnToggleCloudConsentClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — consent toggle applies to real installs.", DarkTheme.AccentAmber);
+                return;
+            }
+            bool currentlyOptedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+            bool next = !currentlyOptedIn;
+            try
+            {
+                StateService.SaveTelemetryConsent(_snapshot.StateDir, next, "TrayApp_CloudVault");
+                RefreshData(false);
+                SetVaultStatus(
+                    next
+                        ? "Cloud Backup Consent enabled — click 'Sync Profiles to Cloud' to upload."
+                        : "Cloud Backup Consent turned off — app stays 100% local.",
+                    next ? DarkTheme.AccentGreen : DarkTheme.AccentAmber);
+            }
+            catch (Exception ex)
+            {
+                SetVaultStatus("Failed to save consent: " + ex.Message, DarkTheme.AccentRed);
+            }
+        }
+
+        private void TriggerCloudLookupAsync()
+        {
+            if (_snapshot == null || _cloudBusy) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — showing 3 sample cloud backups.", DarkTheme.AccentCyan);
+                return;
+            }
+
+            _cloudBusy = true;
+            SetVaultStatus("Querying Cloudflare Cloud Vault for this Motherboard + CPU...", DarkTheme.AccentCyan);
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                CloudVaultLookupResult lookup = StateService.LookupCloudVaultProfiles(hash);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            _hasQueriedCloud = true;
+                            if (lookup.Ok)
+                            {
+                                _fetchedCloudProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
+                                SetVaultStatus(
+                                    _fetchedCloudProfiles.Count > 0
+                                        ? string.Format(CultureInfo.InvariantCulture, "Found {0} cloud backup(s) for this Motherboard + CPU!", _fetchedCloudProfiles.Count)
+                                        : "No cloud backups found yet for this Motherboard + CPU.",
+                                    _fetchedCloudProfiles.Count > 0 ? DarkTheme.AccentGreen : DarkTheme.TextSecondary);
+                            }
+                            else
+                            {
+                                SetVaultStatus(lookup.Error, DarkTheme.AccentAmber);
+                            }
+                            BindTab2ProfilesAndCloud();
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void SyncSingleProfileToCloudAsync(SavedProfileEntry profile)
+        {
+            if (_snapshot == null || profile == null || _cloudBusy) return;
+            if (!profile.MatchesLiveCpu)
+            {
+                SetVaultStatus("Saved locally — cloud sync skipped because profile CPU differs from live CPU.", DarkTheme.AccentAmber);
+                return;
+            }
+            _cloudBusy = true;
+            string profilesDir = _snapshot.ProfilesDir;
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                CloudVaultOperationResult res = StateService.SaveProfileToCloudVault(profile, hash, profilesDir);
+                CloudVaultLookupResult lookup = res.Ok ? StateService.LookupCloudVaultProfiles(hash) : null;
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            if (res.Ok)
+                            {
+                                if (lookup != null && lookup.Ok)
+                                {
+                                    _fetchedCloudProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
+                                    _hasQueriedCloud = true;
+                                }
+                                RefreshData(false);
+                                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Synced '{0}' to Cloud Vault.", profile.Name), DarkTheme.AccentGreen);
+                            }
+                            else
+                            {
+                                SetVaultStatus(res.Error, DarkTheme.AccentAmber);
+                                BindTab2ProfilesAndCloud();
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void OnSyncAllProfilesToCloudClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _cloudBusy) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — real profiles sync after opt-in.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            bool optedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+            if (!optedIn)
+            {
+                DialogResult confirm = MessageBox.Show(
+                    this,
+                    "Enable anonymous Cloud Profile Vault backup?\n\nOnly your named CO profiles, hardware CPU/PBO specs, and a one-way SHA-256 hash of your Motherboard + CPU are uploaded (zero usernames, zero local paths, zero IP logging).",
+                    "Undervolty — Opt In to Cloud Profile Vault",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (confirm != DialogResult.Yes) return;
+                StateService.SaveTelemetryConsent(_snapshot.StateDir, true, "TrayApp_CloudSyncAll");
+            }
+
+            List<SavedProfileEntry> toSync = new List<SavedProfileEntry>();
+            for (int i = 0; i < _snapshot.SavedProfiles.Count; i++)
+            {
+                if (_snapshot.SavedProfiles[i].MatchesLiveCpu)
+                {
+                    toSync.Add(_snapshot.SavedProfiles[i]);
+                }
+            }
+            if (toSync.Count == 0)
+            {
+                SetVaultStatus("No saved profiles matching this CPU to sync.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            _cloudBusy = true;
+            string profilesDir = _snapshot.ProfilesDir;
+            SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Syncing {0} profile(s) to Cloud Vault...", toSync.Count), DarkTheme.AccentCyan);
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                int okCount = 0;
+                string lastErr = string.Empty;
+                for (int i = 0; i < toSync.Count; i++)
+                {
+                    CloudVaultOperationResult r = StateService.SaveProfileToCloudVault(toSync[i], hash, profilesDir);
+                    if (r.Ok) okCount++;
+                    else lastErr = r.Error;
+                }
+                CloudVaultLookupResult lookup = okCount > 0 ? StateService.LookupCloudVaultProfiles(hash) : null;
+
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            if (lookup != null && lookup.Ok)
+                            {
+                                _fetchedCloudProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
+                                _hasQueriedCloud = true;
+                            }
+                            RefreshData(false);
+                            if (okCount == toSync.Count)
+                            {
+                                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Synced {0} profile(s) to Cloudflare Cloud Vault.", okCount), DarkTheme.AccentGreen);
+                            }
+                            else if (okCount > 0)
+                            {
+                                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Synced {0}/{1} profiles ({2}).", okCount, toSync.Count, lastErr), DarkTheme.AccentAmber);
+                            }
+                            else
+                            {
+                                SetVaultStatus(string.IsNullOrEmpty(lastErr) ? "Cloud sync failed." : lastErr, DarkTheme.AccentAmber);
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void OnDeleteCloudDataClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _cloudBusy) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — no live cloud data affected.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                "Permanently delete ALL Cloud Profile Vault backups stored for this Motherboard + CPU hash?\n\n(Your local profiles on this PC will remain intact.)",
+                "Delete Cloud Vault Backups",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+
+            _cloudBusy = true;
+            string profilesDir = _snapshot.ProfilesDir;
+            CpuIdentity liveCpu = _snapshot.LiveCpu;
+            SetVaultStatus("Deleting Cloud Vault backups for this hardware...", DarkTheme.AccentAmber);
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                CloudVaultOperationResult res = StateService.DeleteCloudVaultProfiles(hash, null, true);
+                if (res.Ok)
+                {
+                    StateService.ClearLocalCloudSyncTimestampsForLiveCpu(profilesDir, liveCpu);
+                }
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            if (res.Ok)
+                            {
+                                _fetchedCloudProfiles.Clear();
+                                _hasQueriedCloud = true;
+                                RefreshData(false);
+                                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Deleted {0} cloud backup(s) from Cloudflare.", res.AffectedCount), DarkTheme.AccentGreen);
+                            }
+                            else
+                            {
+                                SetVaultStatus(res.Error, DarkTheme.AccentRed);
+                                BindTab2ProfilesAndCloud();
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void OnCloudBackupRestoreClicked(object sender, CloudRestoreEventArgs e)
+        {
+            if (e == null || e.Profile == null || _snapshot == null || _cloudBusy) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                SetVaultStatus("Sample preview active — restore works on live installs.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Restore '{0}' (Avg {1:F1} CO) from Cloud Vault into your local Profile Vault and load it with +{2} Safety Margin?\n\nNothing is applied to Ryzen SMU until you click 'Apply to Silicon & Startup' and approve UAC.",
+                    e.Profile.ProfileLabel,
+                    e.Profile.AvgFinalCo,
+                    e.AddSafetyMargin),
+                "Restore Cloud Backup",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (confirm != DialogResult.Yes) return;
+
+            string repoRoot = _snapshot.RepoRoot;
+            string stateDir = _snapshot.StateDir;
+            string profilesDir = _snapshot.ProfilesDir;
+            CpuIdentity liveCpu = _snapshot.LiveCpu;
+            CloudVaultProfile target = e.Profile;
+            int margin = e.AddSafetyMargin;
+
+            _cloudBusy = true;
+            SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Restoring '{0}' (+{1} safe)...", target.ProfileLabel, margin), DarkTheme.AccentCyan);
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                SavedProfileEntry restored = StateService.RestoreCloudVaultProfile(
+                    target,
+                    repoRoot,
+                    stateDir,
+                    profilesDir,
+                    true,
+                    margin,
+                    liveCpu,
+                    true,
+                    out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            if (restored != null && string.IsNullOrEmpty(err))
+                            {
+                                RefreshData(true);
+                                SetVaultStatus(
+                                    string.Format(CultureInfo.InvariantCulture, "Restored '{0}' (+{1} safe) — apply live on Tab 1 when ready.", restored.Name, margin),
+                                    DarkTheme.AccentGreen);
+                            }
+                            else if (restored != null)
+                            {
+                                RefreshData(false);
+                                SetVaultStatus(err, DarkTheme.AccentAmber);
+                            }
+                            else
+                            {
+                                SetVaultStatus(string.IsNullOrEmpty(err) ? "Cloud restore failed." : err, DarkTheme.AccentRed);
+                                BindTab2ProfilesAndCloud();
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void BindTab3BiosAndHistory()
         {
             if (_snapshot == null) return;
             UndervoltyState st = _snapshot.State;
@@ -1595,6 +2625,7 @@ namespace Undervolty.App
             _tab0Panel.Location = new Point(20, tabY);
             _tab1Panel.Location = new Point(20, tabY);
             _tab2Panel.Location = new Point(20, tabY);
+            _tab3Panel.Location = new Point(20, tabY);
             int targetH = show ? 768 : 720;
             _rootPanel.Size = new Size(1080, targetH);
             ClientSize = new Size(1080, targetH);
@@ -1607,7 +2638,9 @@ namespace Undervolty.App
                 System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
                 psi.FileName = "https://github.com/NessDan/Undervolty/releases/latest";
                 psi.UseShellExecute = true;
-                System.Diagnostics.Process.Start(psi);
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                {
+                }
                 SetStatusMessage("Opened GitHub Releases to download Undervolty-Setup.msi.", DarkTheme.AccentCyan);
             }
             catch (Exception ex)
@@ -1649,7 +2682,9 @@ namespace Undervolty.App
                     System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
                     psi.FileName = dashPath;
                     psi.UseShellExecute = true;
-                    System.Diagnostics.Process.Start(psi);
+                    using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                    {
+                    }
                 }
                 catch
                 {

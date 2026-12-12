@@ -27,17 +27,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 
-$cfg = Get-UndervoltConfig
-if (-not [string]::IsNullOrWhiteSpace($RuntimeRootOverride)) {
-    $cfg.Paths.StateDir                 = Join-Path $RuntimeRootOverride 'state'
-    $cfg.Paths.StateFile                = Join-Path $RuntimeRootOverride 'state\state.json'
-    $cfg.Paths.TelemetryConsentFile     = Join-Path $RuntimeRootOverride 'state\telemetry_consent.json'
-    $cfg.Paths.LogsDir                  = Join-Path $RuntimeRootOverride 'logs'
-    $cfg.Paths.EventsLog                = Join-Path $RuntimeRootOverride 'logs\events.jsonl'
-    $cfg.Paths.TelemetryCsv             = Join-Path $RuntimeRootOverride 'logs\telemetry.csv'
-    $cfg.Paths.TelemetryLastPayloadFile = Join-Path $RuntimeRootOverride 'logs\telemetry_last_payload.json'
-    $cfg.Paths.ReportsDir               = Join-Path $RuntimeRootOverride 'reports'
-}
+$cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
 function Read-CurrentStateOrNull {
     if (-not (Test-Path -Path $cfg.Paths.StateFile)) { return $null }

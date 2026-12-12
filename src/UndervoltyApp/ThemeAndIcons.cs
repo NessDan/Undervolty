@@ -27,6 +27,8 @@ namespace Undervolty.App
         public static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);// #94A3B8
         public static readonly Color TextMuted = Color.FromArgb(100, 116, 139);   // #64748B
 
+        public static readonly Font DefaultButtonFont = CreateFont(12.5f, FontStyle.Bold);
+
         public static Font CreateFont(float pixelSize, FontStyle style)
         {
             return new Font("Segoe UI", pixelSize, style, GraphicsUnit.Pixel);
@@ -381,7 +383,7 @@ namespace Undervolty.App
             _cornerRadius = 7;
             BackColor = Color.Transparent;
             ForeColor = DarkTheme.TextPrimary;
-            Font = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
+            Font = DarkTheme.DefaultButtonFont;
         }
 
         protected override void OnMouseEnter(EventArgs e)

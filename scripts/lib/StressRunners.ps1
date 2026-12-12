@@ -383,7 +383,15 @@ NumCPUs=$threadCount
 
     $liveCheck = {
         if (Test-Path $resultsFile) {
-            $txt = Get-Content -Path $resultsFile -Raw -ErrorAction SilentlyContinue
+            $txt = ''
+            try {
+                $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+                $fs = [System.IO.FileStream]::new($resultsFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+                try {
+                    $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                    try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
+                } finally { $fs.Dispose() }
+            } catch {}
             if ($txt -and $txt -match 'FATAL ERROR|Rounding was|HARDWARE FAILURE|ILLEGAL SUMOUT|Possible hardware failure') {
                 $line = ($txt -split "`r?`n" | Where-Object { $_ -match 'FATAL ERROR|Rounding|HARDWARE FAILURE|ILLEGAL SUMOUT' } | Select-Object -First 1)
                 return "Prime95 error in results.txt: $line"
@@ -402,6 +410,7 @@ NumCPUs=$threadCount
             -LiveErrorCheck $liveCheck
     }
     finally {
+        Stop-ProcessTreeSafe -Process $proc
         # Ensure prime95.exe child is definitely killed cleanly
         Get-Process -Name 'prime95' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $workExe } | Stop-Process -Force -ErrorAction SilentlyContinue
         $proc.Dispose()
@@ -781,8 +790,12 @@ function Invoke-YCruncherBench {
 
     $compSec = 0.0
     $wallSec = 0.0
-    if ($out -match 'Total Computation Time:\s+([\d\.]+)\s+seconds') { $compSec = [double]$Matches[1] }
-    if ($out -match 'Start-to-End Wall Time:\s+([\d\.]+)\s+seconds') { $wallSec = [double]$Matches[1] }
+    if ($out -match 'Total Computation Time:\s+([\d\.]+)\s+seconds') {
+        [void][double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$compSec)
+    }
+    if ($out -match 'Start-to-End Wall Time:\s+([\d\.]+)\s+seconds') {
+        [void][double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$wallSec)
+    }
 
     return [PSCustomObject]@{
         Ok             = ($code -eq 0 -and $compSec -gt 0)
@@ -872,7 +885,7 @@ function Invoke-Cinebench2024 {
 
     $score = 0.0
     if ($out -match 'CB\s+([\d\.]+)') {
-        $score = [double]$Matches[1]
+        [void][double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$score)
     }
     $reason = ''
     if ($score -le 0) {
