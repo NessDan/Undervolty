@@ -476,6 +476,33 @@ namespace Undervolty.App
                     {
                         check(tab1Form.HasLanQrMatrix && tab1Bmp != null && tab1Bmp.Width >= 1040 && tab1Bmp.Height >= 680, "tab1_phone_monitor_qr_renders");
                     }
+
+                    // 14. Manual Cinebench toggle must survive switching profile cards
+                    tab1Form.SelectTuneProfileByKey("Standard");
+                    bool defaultOffOnStandard = !tab1Form.IncludeCinebenchSelected;
+                    tab1Form.ToggleCinebenchOption();
+                    tab1Form.SelectTuneProfileByKey("Overnight");
+                    bool keptOnOvernight = tab1Form.IncludeCinebenchSelected;
+                    tab1Form.SelectTuneProfileByKey("Express");
+                    bool keptOnExpress = tab1Form.IncludeCinebenchSelected;
+                    check(defaultOffOnStandard && keptOnOvernight && keptOnExpress, "cinebench_toggle_preserved_across_profile_switch");
+                }
+
+                // 15. ABORTED_ERROR state matching live CPU defaults to Resume Interrupted Run mode
+                CpuIdentity liveCpuNow = StateService.GetLiveCpuIdentity();
+                string errStateDir = Path.Combine(tempRoot, "aborted_err_resume");
+                Directory.CreateDirectory(errStateDir);
+                string escapedCpu = (liveCpuNow.CpuName ?? "AMD Ryzen 5 8400F 6-Core Processor").Replace("\\", "\\\\").Replace("\"", "\\\"");
+                string errStateJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"status\":\"ABORTED_ERROR\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase2_BinarySearch\",\"includeCinebench\":true,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":1.2,\"activeStageLabel\":\"Phase 2: Core 0 Binary Search (CO=-5)\"}},\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"finalRecommendedCo\":0}}}}}}",
+                    escapedCpu,
+                    liveCpuNow.Cpuid ?? string.Empty,
+                    liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6);
+                File.WriteAllText(Path.Combine(errStateDir, "state.json"), errStateJson, Encoding.UTF8);
+                using (MainForm resumeForm = new MainForm(tempRoot, errStateDir, false, true))
+                {
+                    check(resumeForm.IsResumeInterruptedSelected && resumeForm.IncludeCinebenchSelected, "interrupted_aborted_error_defaults_to_resume_mode");
                 }
             }
             catch (Exception ex)

@@ -506,7 +506,65 @@ function Get-SmuInfoWithRetry {
 }
 
 function Ensure-UndervoltyReady {
-    if ($Simulate -or $ResumeOnly) { return }
+    if ($Simulate) { return }
+
+    $canonYc  = (Test-Path -Path (Join-Path $cfg.Paths.VendorDir 'y-cruncher\y-cruncher.exe')) -or
+                (Test-Path -Path (Join-Path $cfg.RepoRoot 'vendor\y-cruncher\y-cruncher.exe'))
+    $canonP95 = (Test-Path -Path (Join-Path $cfg.Paths.VendorDir 'prime95\prime95.exe')) -or
+                (Test-Path -Path (Join-Path $cfg.RepoRoot 'vendor\prime95\prime95.exe'))
+
+    # On -ResumeOnly (often running as NT AUTHORITY\SYSTEM in Session 0), self-heal missing vendor stress tools
+    # instead of failing with 'executable not found' if a previous launch relied on a per-user Downloads fallback.
+    if ($ResumeOnly) {
+        if ($canonYc -and $canonP95) { return }
+        $stagedNow = $false
+        if (-not $canonYc) {
+            $srcYc = [string]$cfg.Paths.YCruncherDir
+            if (-not [string]::IsNullOrWhiteSpace($srcYc) -and (Test-Path -Path (Join-Path $srcYc 'y-cruncher.exe'))) {
+                try {
+                    $dstYc = Join-Path $cfg.Paths.VendorDir 'y-cruncher'
+                    New-Item -ItemType Directory -Force -Path $dstYc | Out-Null
+                    Copy-Item -Path (Join-Path $srcYc '*') -Destination $dstYc -Recurse -Force
+                    $canonYc = Test-Path -Path (Join-Path $dstYc 'y-cruncher.exe')
+                    if ($canonYc) { $stagedNow = $true }
+                } catch {}
+            }
+        }
+        if (-not $canonP95) {
+            $srcP95 = [string]$cfg.Paths.Prime95Dir
+            if (-not [string]::IsNullOrWhiteSpace($srcP95) -and (Test-Path -Path (Join-Path $srcP95 'prime95.exe'))) {
+                try {
+                    $dstP95 = Join-Path $cfg.Paths.VendorDir 'prime95'
+                    New-Item -ItemType Directory -Force -Path $dstP95 | Out-Null
+                    Copy-Item -Path (Join-Path $srcP95 '*') -Destination $dstP95 -Recurse -Force
+                    $canonP95 = Test-Path -Path (Join-Path $dstP95 'prime95.exe')
+                    if ($canonP95) { $stagedNow = $true }
+                } catch {}
+            }
+        }
+        if ((-not $canonYc) -or (-not $canonP95)) {
+            $setupScript = Join-Path $PSScriptRoot 'Setup-Environment.ps1'
+            if (Test-Path -Path $setupScript) {
+                try {
+                    Write-BootResumeLog "Self-healing missing vendor stress tools during -ResumeOnly (y-cruncher=$canonYc, prime95=$canonP95)..."
+                    & $setupScript -Profile $Profile -AutoBootstrap -SkipRestorePoint -SkipStartupTask | Out-Null
+                    $stagedNow = $true
+                } catch {}
+            }
+        }
+        if ($stagedNow) {
+            $script:cfg = if ($ConfigPath) {
+                Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
+            } else {
+                Get-UndervoltConfig -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
+            }
+            if ($StatePathOverride) {
+                $script:cfg.Paths.StateFile = $StatePathOverride
+            }
+        }
+        return
+    }
+
     $missingReasons = [System.Collections.Generic.List[string]]::new()
 
     $pawnDrv = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue
@@ -514,8 +572,8 @@ function Ensure-UndervoltyReady {
         $missingReasons.Add('PawnIO driver')
     }
     if (-not (Test-Path -Path $cfg.Paths.SmuCtlExe)) { $missingReasons.Add('SmuCtl.exe') }
-    if (-not (Test-Path -Path $cfg.Paths.YCruncherExe)) { $missingReasons.Add('y-cruncher.exe') }
-    if (-not (Test-Path -Path $cfg.Paths.Prime95Exe)) { $missingReasons.Add('prime95.exe') }
+    if (-not $canonYc) { $missingReasons.Add('y-cruncher.exe in vendor\') }
+    if (-not $canonP95) { $missingReasons.Add('prime95.exe in vendor\') }
     if (-not (Test-Path -Path (Join-Path $cfg.Paths.StateDir 'original_system_settings.json'))) {
         $missingReasons.Add('unattended Windows power/crash settings')
     }
@@ -799,13 +857,14 @@ function Convert-StateForProfileUpgrade {
 }
 
 function Ensure-ResumeScheduledTask {
+    param([hashtable]$State = $null)
     if ($Simulate) { return }
     try {
         $pwshPath = Resolve-PwshExecutable
         $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
         $scriptFull = (Resolve-Path $PSCommandPath).Path
         $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`" -Profile $Profile -ResumeOnly"
-        if ($IncludeCinebench) { $argStr += ' -IncludeCinebench' }
+        if ($IncludeCinebench -or (Get-EffectiveIncludeCinebench -State $State)) { $argStr += ' -IncludeCinebench' }
         if ($StartFromCurrentCo) { $argStr += ' -StartFromCurrentCo' }
 
         $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
@@ -3157,8 +3216,8 @@ try {
             }
             else {
                 $autoArchiveReason = ''
-                if ($savedStatus -like 'ABORTED*') {
-                    $autoArchiveReason = "previous aborted state ($savedStatus)"
+                if ($savedStatus -like 'ABORTED*' -and $savedStatus -ne 'ABORTED_ERROR') {
+                    $autoArchiveReason = "previous hardware-aborted state ($savedStatus)"
                 }
                 elseif (-not $ResumeOnly -and $savedStatus -eq 'COMPLETED') {
                     $autoArchiveReason = "previous COMPLETED $savedProf run"
@@ -3205,11 +3264,21 @@ try {
                     if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
                     if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
                     Clamp-LoadedStateSafetyBounds -State $tmpState
-                    if ([string](Get-Prop $tmpState 'status' '') -eq 'PAUSED') {
+                    $curSavedStatus = [string](Get-Prop $tmpState 'status' '')
+                    if ($curSavedStatus -eq 'PAUSED' -or $curSavedStatus -eq 'ABORTED_ERROR') {
                         Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                        $prevAbort = [string](Get-Prop $tmpState 'abortReason' '')
                         $tmpState['status'] = 'RUNNING'
+                        $tmpState['abortReason'] = ''
+                        $tmpState['activeTest'] = $null
                         Save-State -State $tmpState
-                        Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+                        if ($curSavedStatus -eq 'ABORTED_ERROR') {
+                            Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_ERROR' -Level 'INFO' `
+                                -Message "Resuming interrupted run at $($tmpState.currentPhase) after clearing error ($prevAbort)."
+                        }
+                        else {
+                            Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_PAUSE' -Level 'INFO' -Message 'Resuming previously PAUSED run.'
+                        }
                     }
                     if (-not $tmpState.ContainsKey('progress')) { Update-RunProgress -State $tmpState }
                     Write-RunEvent -Config $cfg -EventType 'STATE_LOADED' -Message "Loaded existing state from $stateFile (Profile=$savedProf, Phase=$($tmpState.currentPhase))"
@@ -3237,12 +3306,70 @@ try {
     Suspend-BootProfileTaskForActiveRun -State $state
 
     # Ensure zero-AutoLogon SYSTEM AtStartup (+AtLogOn fallback) crash-resume task & UI notifier are armed
-    Ensure-ResumeScheduledTask
+    Ensure-ResumeScheduledTask -State $state
     Invoke-LivePreFlightChecks -State $state
     Write-LanDashboardBanner -Port 8484
 
     # Check for & recover from any crash/reboot that interrupted the previous test!
     Resolve-InterruptedTest -State $state
+
+    # If resuming past Phase 0 with Cinebench 2024 enabled and baseline lacks Cinebench scores,
+    # capture Baseline (CO=0) Cinebench Multi & Single once now so Phase 7 has a complete before/after comparison.
+    if ((-not $Simulate) -and ($state.currentPhase -ne 'Phase0_Baseline') -and (Get-EffectiveIncludeCinebench -State $state)) {
+        $baseDict = Get-Prop $state 'baseline' $null
+        $cbPath = [string](Get-Prop $cfg.Paths 'CinebenchExe' '')
+        if ($null -ne $baseDict -and $null -eq (Get-Prop $baseDict 'cinebenchMulti' $null) -and (-not [string]::IsNullOrWhiteSpace($cbPath)) -and (Test-Path -Path $cbPath)) {
+            $cbReps = [Math]::Max(1, [int](Get-Prop $cfg.Profile 'baselineCinebenchRepeats' 1))
+            Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_BACKFILL' -Level 'INFO' `
+                -Message "Capturing missing Baseline (CO=0) Cinebench 2024 Multi & Single (x$cbReps) before resuming $($state.currentPhase)..."
+            Reset-SmuCo -Config $cfg | Out-Null
+
+            $mcScores = [System.Collections.Generic.List[double]]::new()
+            $mcPeak = 0.0
+            for ($r = 1; $r -le $cbReps; $r++) {
+                $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                if (-not $cb.Ok) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "Baseline (CO=0) Cinebench 2024 Multi $r/$cbReps failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
+                    $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                }
+                if ($cb.Ok) {
+                    $mcScores.Add([double]$cb.Score)
+                    if ([double]$cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_STEP' `
+                        -Message "Baseline (CO=0) Cinebench 2024 Multi $r/$cbReps = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
+                }
+            }
+            $scScores = [System.Collections.Generic.List[double]]::new()
+            $scPeak = 0.0
+            for ($r = 1; $r -le $cbReps; $r++) {
+                $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+                if (-not $cb1.Ok) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+                    $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+                }
+                if ($cb1.Ok) {
+                    $scScores.Add([double]$cb1.Score)
+                    if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_STEP' `
+                        -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
+                }
+            }
+            $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
+            $scAvg = if ($scScores.Count -gt 0) { [Math]::Round(($scScores | Measure-Object -Average).Average, 1) } else { 0.0 }
+            if ($mcAvg -gt 0) {
+                $baseDict['cinebenchMulti'] = [ordered]@{ avgScore = $mcAvg; runs = $mcScores.ToArray(); peakTempC = $mcPeak }
+            }
+            if ($scAvg -gt 0) {
+                $baseDict['cinebenchSingle'] = [ordered]@{ avgScore = $scAvg; runs = $scScores.ToArray(); peakTempC = $scPeak }
+            }
+            Save-State -State $state
+            Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_DONE' -Level 'SUCCESS' `
+                -Message "Backfilled Baseline (CO=0) Cinebench 2024: Multi=$mcAvg pts, Single=$scAvg pts."
+            Apply-ActivePboEnvelope -State $state
+        }
+    }
 
     # Run phase state machine until COMPLETED
     while ($state.status -ne 'COMPLETED') {

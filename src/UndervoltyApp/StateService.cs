@@ -1004,6 +1004,7 @@ namespace Undervolty.App
             st.UserSafetyAddCo = ClampSafetyMargin(GetInt(root, "userSafetyAddCo", 0));
             st.ActiveProfileId = GetString(root, "activeProfileId", string.Empty);
             st.ActiveProfileName = GetString(root, "activeProfileName", string.Empty);
+            st.IncludeCinebench = GetBool(root, "includeCinebench", false);
 
             IDictionary<string, object> hw = GetDict(root, "hardware");
             if (hw != null)

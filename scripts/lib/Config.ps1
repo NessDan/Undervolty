@@ -66,28 +66,66 @@ function Get-Prop {
     return $Default
 }
 
+function Get-OwnerUserProfileFromPath {
+    param([string]$Path = '')
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    if ($Path -match '^([a-zA-Z]:\\Users\\[^\\\/]+)') {
+        $cand = $Matches[1]
+        if (Test-Path -Path $cand -ErrorAction SilentlyContinue) { return $cand }
+    }
+    return ''
+}
+
 function Find-CoreCyclerFallbackToolDir {
     param(
         [Parameter(Mandatory)][string[]]$RelativeSubDirs,
-        [Parameter(Mandatory)][string]$ExpectedExeName
+        [Parameter(Mandatory)][string]$ExpectedExeName,
+        [string]$DataRoot = '',
+        [string]$RepoRoot = ''
     )
-    if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { return $null }
-    $downloadsDir = Join-Path $env:USERPROFILE 'Downloads'
-    if (-not (Test-Path $downloadsDir)) { return $null }
-    try {
-        $ccDirs = @(Get-ChildItem -Path $downloadsDir -Directory -Filter 'CoreCycler*' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending)
-        foreach ($cc in $ccDirs) {
-            foreach ($sub in $RelativeSubDirs) {
-                $candidate = Join-Path $cc.FullName $sub
-                if (Test-Path (Join-Path $candidate $ExpectedExeName)) {
-                    return $candidate
-                }
+    $profileRoots = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in @(
+        (Get-OwnerUserProfileFromPath -Path $DataRoot),
+        (Get-OwnerUserProfileFromPath -Path $RepoRoot),
+        [string]$env:USERPROFILE
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -Path $p -ErrorAction SilentlyContinue)) {
+            $norm = $p.TrimEnd('\', '/')
+            if ($profileRoots -notcontains $norm) {
+                $profileRoots.Add($norm)
             }
         }
     }
-    catch {
-        # Best-effort scan; never fail config loading
+
+    $vendorLeaf = if ($ExpectedExeName -ieq 'prime95.exe') { 'prime95' } elseif ($ExpectedExeName -ieq 'y-cruncher.exe') { 'y-cruncher' } else { '' }
+
+    foreach ($profRoot in $profileRoots) {
+        try {
+            $downloadsDir = Join-Path $profRoot 'Downloads'
+            if (Test-Path -Path $downloadsDir -ErrorAction SilentlyContinue) {
+                $ccDirs = @(Get-ChildItem -Path $downloadsDir -Directory -Filter 'CoreCycler*' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending)
+                foreach ($cc in $ccDirs) {
+                    foreach ($sub in $RelativeSubDirs) {
+                        $candidate = Join-Path $cc.FullName $sub
+                        if (Test-Path (Join-Path $candidate $ExpectedExeName) -ErrorAction SilentlyContinue) {
+                            return $candidate
+                        }
+                    }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($vendorLeaf)) {
+                foreach ($relRepo in @('Documents\Code\undervolt-finder\vendor', 'Documents\Code\Undervolty\vendor')) {
+                    $candVendor = Join-Path $profRoot (Join-Path $relRepo $vendorLeaf)
+                    if (Test-Path (Join-Path $candVendor $ExpectedExeName) -ErrorAction SilentlyContinue) {
+                        return $candVendor
+                    }
+                }
+            }
+        }
+        catch {
+            # Best-effort scan; never fail config loading
+        }
     }
     return $null
 }
@@ -168,7 +206,7 @@ function Get-UndervoltConfig {
             $ycDir = $fbYc
         }
         else {
-            $autoYc = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\y-cruncher', 'y-cruncher') -ExpectedExeName 'y-cruncher.exe'
+            $autoYc = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\y-cruncher', 'y-cruncher') -ExpectedExeName 'y-cruncher.exe' -DataRoot $dataRoot -RepoRoot $root
             if ($autoYc) { $ycDir = $autoYc }
         }
     }
@@ -181,12 +219,43 @@ function Get-UndervoltConfig {
             $p95Dir = $fbP95
         }
         else {
-            $autoP95 = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\p95', 'test_programs\prime95', 'p95', 'prime95') -ExpectedExeName 'prime95.exe'
+            $autoP95 = Find-CoreCyclerFallbackToolDir -RelativeSubDirs @('test_programs\p95', 'test_programs\prime95', 'p95', 'prime95') -ExpectedExeName 'prime95.exe' -DataRoot $dataRoot -RepoRoot $root
             if ($autoP95) { $p95Dir = $autoP95 }
         }
     }
 
     $sevenZipExe = Join-Path $vendorRoot '7zip\7zr.exe'
+
+    $cinebenchExe = [string](Get-Prop $raw.tools 'cinebenchExe' '')
+    if ([string]::IsNullOrWhiteSpace($cinebenchExe) -or (-not (Test-Path -Path $cinebenchExe -ErrorAction SilentlyContinue))) {
+        $cbCandidates = [System.Collections.Generic.List[string]]::new()
+        foreach ($stdCb in @(
+            'C:\Program Files (x86)\Cinebench\Cinebench.exe',
+            'C:\Program Files\Cinebench\Cinebench.exe',
+            (Join-Path $vendorRoot 'Cinebench\Cinebench.exe')
+        )) {
+            $cbCandidates.Add($stdCb)
+        }
+        $ownerProf = Get-OwnerUserProfileFromPath -Path $dataRoot
+        if ([string]::IsNullOrWhiteSpace($ownerProf)) { $ownerProf = [string]$env:USERPROFILE }
+        if (-not [string]::IsNullOrWhiteSpace($ownerProf)) {
+            $ownerDl = Join-Path $ownerProf 'Downloads'
+            if (Test-Path -Path $ownerDl -ErrorAction SilentlyContinue) {
+                try {
+                    $cbDirs = @(Get-ChildItem -Path $ownerDl -Directory -Filter 'Cinebench*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+                    foreach ($cbd in $cbDirs) {
+                        $cbCandidates.Add((Join-Path $cbd.FullName 'Cinebench.exe'))
+                    }
+                } catch {}
+            }
+        }
+        foreach ($candCb in $cbCandidates) {
+            if (-not [string]::IsNullOrWhiteSpace($candCb) -and (Test-Path -Path $candCb -ErrorAction SilentlyContinue)) {
+                $cinebenchExe = $candCb
+                break
+            }
+        }
+    }
 
     $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
     $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
@@ -224,7 +293,7 @@ function Get-UndervoltConfig {
             Prime95Dir               = $p95Dir
             Prime95Exe               = Join-Path $p95Dir 'prime95.exe'
             SevenZipExe              = $sevenZipExe
-            CinebenchExe             = [string](Get-Prop $raw.tools 'cinebenchExe' '')
+            CinebenchExe             = $cinebenchExe
             StateDir                 = Join-Path $dataRoot 'state'
             StateFile                = Join-Path $dataRoot 'state\state.json'
             TelemetryConsentFile     = Join-Path $dataRoot 'state\telemetry_consent.json'

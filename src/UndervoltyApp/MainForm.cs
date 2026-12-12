@@ -24,7 +24,9 @@ namespace Undervolty.App
         private readonly Dictionary<int, int> _pendingCoreAdjust;
         private string _selectedTuneProfile;
         private bool _deepenMode;
+        private bool _resumeInterruptedMode;
         private bool _includeCinebench;
+        private bool _userToggledCinebench;
         private bool _isExitRequested;
         private string _statusMessage;
         private Color _statusMessageColor;
@@ -151,6 +153,28 @@ namespace Undervolty.App
         public bool HasLanQrMatrix
         {
             get { return _lanQrDisplay != null && _lanQrDisplay.HasMatrix; }
+        }
+
+        public bool IncludeCinebenchSelected
+        {
+            get { return _includeCinebench; }
+        }
+
+        public bool IsResumeInterruptedSelected
+        {
+            get { return _resumeInterruptedMode && CanResumeSelectedProfile(); }
+        }
+
+        public void ToggleCinebenchOption()
+        {
+            _includeCinebench = !_includeCinebench;
+            _userToggledCinebench = true;
+            SyncTuneModeButtons();
+        }
+
+        public void SelectTuneProfileByKey(string profileKey)
+        {
+            SelectTuneProfile(profileKey);
         }
 
         public MainForm(string repoRoot, string stateDirOverride, bool allowSampleFallback, bool hideOnClose)
@@ -937,9 +961,16 @@ namespace Undervolty.App
             _btnModeDeepen.Size = new Size(204, 38);
             _btnModeDeepen.Click += delegate
             {
-                if (_btnModeDeepen.Enabled)
+                if (CanResumeSelectedProfile())
+                {
+                    _resumeInterruptedMode = true;
+                    _deepenMode = false;
+                    SyncTuneModeButtons();
+                }
+                else if (_btnModeDeepen.Enabled)
                 {
                     _deepenMode = true;
+                    _resumeInterruptedMode = false;
                     SyncTuneModeButtons();
                 }
             };
@@ -954,6 +985,7 @@ namespace Undervolty.App
             _btnModeFresh.Click += delegate
             {
                 _deepenMode = false;
+                _resumeInterruptedMode = false;
                 SyncTuneModeButtons();
             };
             _tuneOptionsCard.Controls.Add(_btnModeFresh);
@@ -966,8 +998,7 @@ namespace Undervolty.App
             _btnToggleCinebench.Size = new Size(150, 38);
             _btnToggleCinebench.Click += delegate
             {
-                _includeCinebench = !_includeCinebench;
-                SyncTuneModeButtons();
+                ToggleCinebenchOption();
             };
             _tuneOptionsCard.Controls.Add(_btnToggleCinebench);
 
@@ -1130,6 +1161,7 @@ namespace Undervolty.App
             if (_snapshot != null)
             {
                 if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches) accent = DarkTheme.AccentAmber;
+                else if (IsInterruptedResumableState()) accent = DarkTheme.AccentAmber;
                 else if (_snapshot.CanDeepenRecommended) accent = DarkTheme.AccentGreen;
             }
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1563,8 +1595,27 @@ namespace Undervolty.App
                     CoreRecord c = _snapshot.State.Cores[i];
                     _pendingCoreAdjust[c.LogicalCore] = c.UserAdjustCo;
                 }
-                _selectedTuneProfile = _snapshot.NextRecommendedProfile;
-                _deepenMode = _snapshot.CanDeepenRecommended && _snapshot.CpuMatch.Matches;
+                if (IsInterruptedResumableState())
+                {
+                    _selectedTuneProfile = _snapshot.State.ProfileName;
+                    _resumeInterruptedMode = true;
+                    _deepenMode = false;
+                    if (!_userToggledCinebench)
+                    {
+                        _includeCinebench = _snapshot.State.IncludeCinebench ||
+                            string.Equals(_selectedTuneProfile, "FullWeek", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                else
+                {
+                    _selectedTuneProfile = _snapshot.NextRecommendedProfile;
+                    _resumeInterruptedMode = false;
+                    _deepenMode = _snapshot.CanDeepenRecommended && _snapshot.CpuMatch.Matches;
+                    if (!_userToggledCinebench)
+                    {
+                        _includeCinebench = string.Equals(_selectedTuneProfile, "FullWeek", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
             }
 
             BindSnapshotToUi();
@@ -1865,6 +1916,15 @@ namespace Undervolty.App
                     _snapshot.ActiveRunStage);
                 _lblTuneBanner.ForeColor = DarkTheme.AccentCyan;
             }
+            else if (IsInterruptedResumableState())
+            {
+                _lblTuneBanner.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "INTERRUPTED {0} RUN ({1}) — 'Resume Interrupted Run' is selected to pick right back up without losing Phases 0-1.",
+                    _snapshot.State.ProfileName,
+                    _snapshot.State.Progress.ActiveStageLabel);
+                _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
+            }
             else if (_snapshot.CanDeepenRecommended)
             {
                 _lblTuneBanner.Text = string.Format(
@@ -1893,7 +1953,12 @@ namespace Undervolty.App
                 SpeedProfileCard card = _speedCards[i];
                 card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
                 card.BadgeText = string.Empty;
-                if (!cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
+                if (!cpuMismatch && IsInterruptedResumableState() && string.Equals(card.ProfileKey, _snapshot.State.ProfileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    card.BadgeText = "RESUME READY";
+                    card.BadgeColor = DarkTheme.AccentAmber;
+                }
+                else if (!cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
                 {
                     card.BadgeText = "NEXT: DEEPEN PHASE 4";
                     card.BadgeColor = DarkTheme.AccentGreen;
@@ -1959,12 +2024,33 @@ namespace Undervolty.App
             _eventsListBox.EndUpdate();
         }
 
+        private bool IsInterruptedResumableState()
+        {
+            if (_snapshot == null || _snapshot.State == null || !_snapshot.State.HasState) return false;
+            if (_snapshot.CpuMatch == null || !_snapshot.CpuMatch.Matches) return false;
+            if (string.IsNullOrEmpty(_snapshot.State.ProfileName)) return false;
+            return string.Equals(_snapshot.State.Status, "PAUSED", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(_snapshot.State.Status, "ABORTED_ERROR", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool CanResumeSelectedProfile()
+        {
+            return IsInterruptedResumableState() &&
+                   string.Equals(_selectedTuneProfile, _snapshot.State.ProfileName, StringComparison.OrdinalIgnoreCase);
+        }
+
         private void SelectTuneProfile(string profileKey)
         {
             _selectedTuneProfile = profileKey;
-            bool canDeepenThis = CanDeepenSelectedProfile();
+            bool canResumeThis = CanResumeSelectedProfile();
+            bool canDeepenThis = !canResumeThis && CanDeepenSelectedProfile();
+            _resumeInterruptedMode = canResumeThis;
             _deepenMode = canDeepenThis;
-            _includeCinebench = string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase);
+            if (!_userToggledCinebench)
+            {
+                _includeCinebench = (canResumeThis && _snapshot != null && _snapshot.State != null && _snapshot.State.IncludeCinebench) ||
+                    string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase);
+            }
             BindTab1();
         }
 
@@ -1980,14 +2066,27 @@ namespace Undervolty.App
 
         private void SyncTuneModeButtons()
         {
-            bool canDeepen = CanDeepenSelectedProfile();
-            _btnModeDeepen.Enabled = canDeepen;
-            if (!canDeepen)
+            bool canResume = CanResumeSelectedProfile();
+            bool canDeepen = !canResume && CanDeepenSelectedProfile();
+            if (canResume)
             {
+                _btnModeDeepen.Text = "Resume Interrupted Run";
+                _btnModeDeepen.Enabled = true;
+                _btnModeDeepen.Selected = _resumeInterruptedMode;
                 _deepenMode = false;
             }
-            _btnModeDeepen.Selected = _deepenMode && canDeepen;
-            _btnModeFresh.Selected = !_deepenMode;
+            else
+            {
+                _btnModeDeepen.Text = "Deepen Existing (Skip Ph 0-3)";
+                _btnModeDeepen.Enabled = canDeepen;
+                if (!canDeepen)
+                {
+                    _deepenMode = false;
+                }
+                _btnModeDeepen.Selected = _deepenMode && canDeepen;
+                _resumeInterruptedMode = false;
+            }
+            _btnModeFresh.Selected = (!_deepenMode && !_resumeInterruptedMode);
             _btnToggleCinebench.Selected = _includeCinebench;
             _btnToggleCinebench.Text = _includeCinebench ? "Cinebench 2024: On" : "Cinebench 2024: Off";
         }
@@ -1995,12 +2094,15 @@ namespace Undervolty.App
         private void OnLaunchTuneClicked(object sender, EventArgs e)
         {
             string err;
-            bool forceFresh = !_deepenMode;
-            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, _deepenMode, forceFresh, _includeCinebench, out err);
+            bool isResume = _resumeInterruptedMode && CanResumeSelectedProfile();
+            bool isDeepen = !isResume && _deepenMode && CanDeepenSelectedProfile();
+            bool forceFresh = !isResume && !isDeepen;
+            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, _includeCinebench, out err);
             if (ok)
             {
                 StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
-                SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "Launched elevated {0} tuning run.", _selectedTuneProfile), DarkTheme.AccentCyan);
+                string actionWord = isResume ? "Resumed" : "Launched";
+                SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "{0} elevated {1} tuning run.", actionWord, _selectedTuneProfile), DarkTheme.AccentCyan);
             }
             else
             {

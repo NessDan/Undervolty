@@ -118,15 +118,10 @@ function Find-LocalCoreCyclerProgramDir {
     if (-not [string]::IsNullOrWhiteSpace($ConfiguredFallback) -and (Test-Path (Join-Path $ConfiguredFallback $ExeName))) {
         return $ConfiguredFallback
     }
-    $dlDir = Join-Path $env:USERPROFILE 'Downloads'
-    if (Test-Path $dlDir) {
-        $ccFolders = @(Get-ChildItem -Path $dlDir -Directory -Filter 'CoreCycler*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
-        foreach ($folder in $ccFolders) {
-            $candidate = Join-Path $folder.FullName "test_programs\$SubFolder"
-            if (Test-Path (Join-Path $candidate $ExeName)) {
-                return $candidate
-            }
-        }
+    $relSubs = if ($SubFolder -ieq 'p95') { @('test_programs\p95', 'test_programs\prime95', 'p95', 'prime95') } else { @("test_programs\$SubFolder", $SubFolder) }
+    $found = Find-CoreCyclerFallbackToolDir -RelativeSubDirs $relSubs -ExpectedExeName $ExeName -DataRoot $cfg.DataRoot -RepoRoot $cfg.RepoRoot
+    if (-not [string]::IsNullOrWhiteSpace($found)) {
+        return $found
     }
     return ''
 }

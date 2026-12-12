@@ -134,6 +134,7 @@ namespace Undervolty.App
         public SiliconLotteryInfo SiliconLottery { get; set; }
         public List<CoreRecord> Cores { get; set; }
         public bool HasBaselineAndPbo { get; set; }
+        public bool IncludeCinebench { get; set; }
 
         public UndervoltyState()
         {
