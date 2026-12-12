@@ -2786,7 +2786,7 @@ function Invoke-Phase6LongSoak {
                 }
                 if ($res.Passed) {
                     $idleWhea = @(Get-WheaEventsSince -SinceUtc $idleStart -ThreadsPerCore $tpc `
-                        -PhysicalCores $physCores -ApicToCoreMap $apicMap | Where-Object { $null -ne $_ })
+                        -PhysicalCores $physCores -ApicToCoreMap $apicMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
                     if ($idleWhea.Count -gt 0) {
                         $res.Passed = $false
                         $res.Status = 'WHEA_ERROR'
@@ -2920,6 +2920,7 @@ function Invoke-Phase7FinalReport {
 Ensure-UndervoltyReady
 Wait-BootGraceCountdown
 
+$state = $null
 try {
     Enable-UnattendedSleepGuard
     Ensure-BackgroundWebDashboard -Port 8484
@@ -3110,11 +3111,23 @@ try {
     }
 }
 catch {
+    $fatalMsg = $_.Exception.Message
     if ($ResumeOnly) {
-        Write-BootResumeLog "FATAL ERROR during -ResumeOnly: $($_.Exception.Message)"
+        Write-BootResumeLog "FATAL ERROR during -ResumeOnly: $fatalMsg"
     }
     Write-RunEvent -Config $cfg -EventType 'FATAL_ERROR' -Level 'ERROR' `
-        -Message "Unhandled exception in Start-OverclockFinder.ps1: $($_.Exception.Message)"
+        -Message "Unhandled exception in Start-OverclockFinder.ps1: $fatalMsg"
+    if (-not $Simulate) {
+        try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+        try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
+        try { if ($null -ne $state) { Resume-BootProfileTaskAfterRun -State $state } } catch {}
+    }
+    if ($null -ne $state -and [string](Get-Prop $state 'status' '') -eq 'RUNNING') {
+        $state['inFlightTest'] = $null
+        $state['status'] = 'ABORTED_ERROR'
+        $state['abortReason'] = "Unhandled script error: $fatalMsg"
+        try { Save-State -State $state } catch {}
+    }
     throw
 }
 finally {

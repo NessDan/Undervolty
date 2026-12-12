@@ -1475,10 +1475,7 @@ namespace Undervolty.App
             _selectedTuneProfile = profileKey;
             bool canDeepenThis = CanDeepenSelectedProfile();
             _deepenMode = canDeepenThis;
-            if (string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase))
-            {
-                _includeCinebench = true;
-            }
+            _includeCinebench = string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase);
             BindTab1();
         }
 

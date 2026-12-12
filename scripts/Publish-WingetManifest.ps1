@@ -13,11 +13,11 @@
     4. Prints the ready-to-submit Pull Request URL against microsoft/winget-pkgs:master (and creates
        the PR automatically when `-CreatePrWithGh` is passed, using the official winget-pkgs PR template).
 .EXAMPLE
-    pwsh -File .\scripts\Publish-WingetManifest.ps1 -Version 2.4.1 -CreatePrWithGh
+    pwsh -File .\scripts\Publish-WingetManifest.ps1 -Version 2.4.2 -CreatePrWithGh
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.4.1',
+    [string]$Version = '2.4.2',
     [string]$GitHubUser = 'NessDan',
     [switch]$OpenBrowser,
     [switch]$CreatePrWithGh

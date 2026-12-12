@@ -100,7 +100,7 @@ function Get-WheaEventsSince {
     catch {
         # No matching WHEA events throws an exception in Get-WinEvent on some builds; safe to ignore
     }
-    return ,$results.ToArray()
+    return $results.ToArray()
 }
 
 function Get-CrashForensicsSince {
@@ -111,7 +111,7 @@ function Get-CrashForensicsSince {
         [System.Collections.IDictionary]$ApicToCoreMap = $null
     )
     $whea = @(Get-WheaEventsSince -SinceUtc $SinceUtc -ThreadsPerCore $ThreadsPerCore `
-        -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
+        -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
     $bugchecks = [System.Collections.Generic.List[object]]::new()
     $unexpectedShutdowns = [System.Collections.Generic.List[object]]::new()
 
@@ -265,7 +265,7 @@ function Wait-StressProcessWithWatchdog {
 
         # 2. Check WHEA-Logger events (Event ID 18/19/20/46/47) using exact hardware x2APIC map
         $whea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore `
-            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
+            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
         if ($whea.Count -gt 0) {
             $status = 'WHEA_ERROR'
             $wheaHit = $whea
@@ -366,7 +366,7 @@ function Wait-StressProcessWithWatchdog {
     # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
     if ($status -eq 'PASS') {
         $finalWhea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore `
-            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ })
+            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
         if ($finalWhea.Count -gt 0) {
             $status = 'WHEA_ERROR'
             $wheaHit = $finalWhea

@@ -1626,6 +1626,34 @@ try {
         $apJson = if (Test-Path $appStFile) { Get-Content -Path $appStFile -Raw | ConvertFrom-Json } else { $null }
         Assert-True ($ap.ExitCode -eq 0 -and $null -ne $apJson -and [bool]$apJson.ok -and [int]$apJson.testsPassed -ge 36) "Undervolty.exe --selftest passes all native app + relative DataRoot + Downloads guard checks ($($apJson.testsPassed) passed)"
     }
+
+    # 9. Real-Hardware Watchdog & Multi-Core Logical Thread Array Regression Checks (v2.4.2)
+    $wheaEmptyCheck = @(Get-WheaEventsSince -SinceUtc ([DateTime]::UtcNow.AddMinutes(5)) -ThreadsPerCore 2 -PhysicalCores 8 | Where-Object { $null -ne $_ })
+    Assert-True ($wheaEmptyCheck.Count -eq 0) "Get-WheaEventsSince streams cleanly with 0 items when no WHEA events exist (no unary-comma LogicalCore crash)"
+
+    [int[]]$lt8 = Get-LogicalThreadsForCores -Cores @(0..7) -ThreadsPerCore 2 -UseSmt $true
+    [int[]]$lt1 = Get-LogicalThreadsForCores -Cores @(2) -ThreadsPerCore 1 -UseSmt $false
+    Assert-True ($lt8.Count -eq 16 -and ($lt8 -join ' ') -eq '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15' -and $lt1.Count -eq 1 -and $lt1[0] -eq 2) "Get-LogicalThreadsForCores produces flat [int[]] for 8C/16T (Count=$($lt8.Count)) and 1C/1T (Count=$($lt1.Count))"
+
+    $wdIsoDir = Join-Path $simInstRoot 'wd_iso'
+    $wdCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $wdIsoDir
+    $wdPsi = [System.Diagnostics.ProcessStartInfo]::new()
+    $wdPsi.FileName = $wdCfg.Paths.SmuCtlExe
+    $wdPsi.UseShellExecute = $false
+    $wdPsi.CreateNoWindow = $true
+    $wdPsi.RedirectStandardOutput = $true
+    $wdPsi.RedirectStandardError = $true
+    foreach ($a in @('bench', '--core', '0', '--duration-sec', '3')) { $wdPsi.ArgumentList.Add($a) }
+    $wdProc = [System.Diagnostics.Process]::Start($wdPsi)
+    try {
+        $wdRes = Wait-StressProcessWithWatchdog -Config $wdCfg -Process $wdProc -DurationSec 15 -StartUtc ([DateTime]::UtcNow) `
+            -Phase 'UnitTest' -TestName 'RealWatchdogPoll' -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 6 -ExpectNaturalExit
+    }
+    finally {
+        Stop-ProcessTreeSafe -Process $wdProc
+        $wdProc.Dispose()
+    }
+    Assert-True ($wdRes.Passed -and $wdRes.Status -eq 'PASS') "Real non-simulated Wait-StressProcessWithWatchdog passes under StrictMode (Status=$($wdRes.Status), Reason=$($wdRes.Reason))"
 }
 finally {
     Remove-Item -Path $simInstRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -1646,9 +1674,24 @@ else {
 }
 
 if (-not $SkipLiveBench) {
-    Write-Host "`n=== 11. Live Real-Hardware y-cruncher Single-Core Benchmark Check ===" -ForegroundColor Cyan
+    Write-Host "`n=== 11. Live Real-Hardware y-cruncher Bench & Phase 0 Stress Watchdog Check ===" -ForegroundColor Cyan
     $liveYc = Invoke-YCruncherBench -Config $cfg -Digits 25m -SingleCore -Core 0
     Assert-True ($liveYc.Ok -and $liveYc.ComputeTimeSec -gt 0.5) "Live y-cruncher 25m 1T benchmark succeeded ($($liveYc.ComputeTimeSec)s)"
+
+    $liveStressIso = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-livestress-$PID"
+    try {
+        $liveStressCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $liveStressIso
+        $liveStressRes = Invoke-YCruncherStress -Config $liveStressCfg -TargetCores @(0, 1) -DurationSec 8 `
+            -BinaryProfile Kizuna -Tests @('VT3') -MemoryMB 256 -ThreadsPerCore 2 -PhysicalCores 6 `
+            -Phase 'LiveSelfTest' -CoMapStr 'all:0' -IsCombined $false
+        $genCfgPath = Join-Path $liveStressCfg.Paths.WorkDir 'ycruncher\stress_run.cfg'
+        $genCfgText = if (Test-Path $genCfgPath) { Get-Content -Path $genCfgPath -Raw } else { '' }
+        Assert-True ($genCfgText -match 'LogicalCores\s*:\s*\[0 1 2 3\]') "Live y-cruncher stress_run.cfg wrote real LogicalCores [0 1 2 3] (no System.Int32[] bug)"
+        Assert-True ($liveStressRes.Passed -and $liveStressRes.Status -eq 'PASS') "Live real-hardware Invoke-YCruncherStress + Wait-StressProcessWithWatchdog passed (Status=$($liveStressRes.Status), Elapsed=$($liveStressRes.ElapsedSec)s, Reason=$($liveStressRes.Reason))"
+    }
+    finally {
+        Remove-Item -Path $liveStressIso -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "`n=========================================================" -ForegroundColor Cyan

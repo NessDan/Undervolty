@@ -210,7 +210,7 @@ function Invoke-YCruncherStress {
     $stderrLog = Join-Path $workDir 'stderr.log'
     Remove-Item $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
 
-    $logicalThreads = @(Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt)
+    [int[]]$logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
     $effectiveTests = @($Tests)
     $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 8))
     if ($effectiveTests.Count -gt $maxTestsForDuration) {
@@ -326,7 +326,7 @@ function Invoke-Prime95Stress {
     $resultsFile = Join-Path $workDir 'results.txt'
     Remove-Item $resultsFile -Force -ErrorAction SilentlyContinue
 
-    $logicalThreads = @(Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt)
+    [int[]]$logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
     $threadCount = $logicalThreads.Count
     $mask = Get-AffinityMaskForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
     $maskHex = '0x{0:X}' -f $mask

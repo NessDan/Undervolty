@@ -15,12 +15,12 @@
        reads its exact ProductCode & UpgradeCode via WindowsInstaller.Installer COM, and writes dist\msi-metadata.json.
     6. Writes dist\SHA256SUMS.txt for all produced release artifacts.
 .EXAMPLE
-    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.1
-    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.1 -SelfContainedSmuCtl -RequireMsi
+    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.2
+    pwsh -File .\scripts\Build-UndervoltyInstaller.ps1 -Version 2.4.2 -SelfContainedSmuCtl -RequireMsi
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.4.1',
+    [string]$Version = '2.4.2',
     [string]$OutputDir = '',
     [switch]$SelfContainedSmuCtl,
     [switch]$RequireMsi,
@@ -39,7 +39,7 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputDir)) {
 }
 
 $upgradeCodeGuid = '8D4A9E72-5C31-4F8B-9A62-1E7D3C5B8F40'
-$msiVersion = if ($Version -match '^(\d+\.\d+\.\d+)\.(\d+)$') { $Version } elseif ($Version -match '^(\d+\.\d+\.\d+)$') { "$Version.0" } else { '2.4.1.0' }
+$msiVersion = if ($Version -match '^(\d+\.\d+\.\d+)\.(\d+)$') { $Version } elseif ($Version -match '^(\d+\.\d+\.\d+)$') { "$Version.0" } else { '2.4.2.0' }
 
 function New-DeterministicGuid {
     param([Parameter(Mandatory)][string]$Seed)
