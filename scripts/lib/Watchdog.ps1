@@ -158,11 +158,12 @@ function Get-CrashForensicsSince {
         -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
     $bugchecks = [System.Collections.Generic.List[object]]::new()
     $unexpectedShutdowns = [System.Collections.Generic.List[object]]::new()
+    $userCleanRestarts = [System.Collections.Generic.List[object]]::new()
 
     try {
         $sysEvents = @(Get-WinEvent -FilterHashtable @{
             LogName   = 'System'
-            Id        = @(41, 6008, 1001)
+            Id        = @(41, 6008, 1001, 1074)
             StartTime = $SinceUtc.ToLocalTime()
         } -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
 
@@ -187,6 +188,9 @@ function Get-CrashForensicsSince {
             elseif (($ev.Id -eq 41 -and $provName -eq 'Microsoft-Windows-Kernel-Power') -or ($ev.Id -eq 6008 -and $provName -eq 'EventLog')) {
                 $unexpectedShutdowns.Add($summary)
             }
+            elseif ($ev.Id -eq 1074 -and $provName -match 'User32') {
+                $userCleanRestarts.Add($summary)
+            }
         }
     }
     catch { <# no events #> }
@@ -201,9 +205,11 @@ function Get-CrashForensicsSince {
         WheaEvents          = @($whea)
         BugChecks           = $bugchecks.ToArray()
         UnexpectedShutdowns = $unexpectedShutdowns.ToArray()
+        UserCleanRestarts   = $userCleanRestarts.ToArray()
         AttributedCore      = $attributedCore
         HasWhea             = (@($whea).Count -gt 0)
         HasCrashEvidence    = (@($whea).Count -gt 0 -or $bugchecks.Count -gt 0 -or $unexpectedShutdowns.Count -gt 0)
+        HasUserCleanRestart = ($userCleanRestarts.Count -gt 0)
     }
 }
 

@@ -492,6 +492,111 @@ function Resolve-PwshExecutable {
     return 'pwsh.exe'
 }
 
+function Install-Win32PowerShell7IfNeeded {
+    param([switch]$DryRun)
+
+    $cur = Resolve-PwshExecutable
+    if (-not [string]::IsNullOrWhiteSpace($cur) -and
+        (-not (Test-IsStoreMsixPwshPath -Path $cur)) -and
+        ($cur -ine 'pwsh.exe') -and
+        (Test-Path -Path $cur -ErrorAction SilentlyContinue)) {
+        return $cur
+    }
+
+    if ($DryRun) {
+        return ''
+    }
+
+    # Primary: Direct official Microsoft-signed Win32 MSI from GitHub Releases.
+    # Avoids winget's Store-MSIX "already installed" no-op when Microsoft Store PowerShell is present.
+    $msiUrl = ''
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' `
+            -Headers @{ 'User-Agent' = 'Undervolty-Setup'; 'Accept' = 'application/vnd.github+json' } `
+            -TimeoutSec 20 -ErrorAction Stop
+        if ($null -ne $rel -and $null -ne $rel.assets) {
+            $msiAsset = @($rel.assets | Where-Object { $_.name -match '^PowerShell-7\.\d+\.\d+-win-x64\.msi$' } | Select-Object -First 1)
+            if ($msiAsset.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$msiAsset[0].browser_download_url)) {
+                $msiUrl = [string]$msiAsset[0].browser_download_url
+            }
+        }
+    } catch {}
+
+    if ([string]::IsNullOrWhiteSpace($msiUrl)) {
+        # Redirect fallback if GitHub API is rate-limited
+        try {
+            $req = [System.Net.HttpWebRequest]::Create('https://github.com/PowerShell/PowerShell/releases/latest')
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 15000
+            $req.UserAgent = 'Undervolty-Setup'
+            $resp = $req.GetResponse()
+            try {
+                $loc = [string]$resp.Headers['Location']
+                if ($loc -match '/tag/v?(7\.\d+\.\d+)') {
+                    $ver = $Matches[1]
+                    $msiUrl = "https://github.com/PowerShell/PowerShell/releases/download/v$ver/PowerShell-$ver-win-x64.msi"
+                }
+            } finally { $resp.Dispose() }
+        } catch {}
+    }
+
+    if ([string]::IsNullOrWhiteSpace($msiUrl)) {
+        $msiUrl = 'https://github.com/PowerShell/PowerShell/releases/download/v7.5.0/PowerShell-7.5.0-win-x64.msi'
+    }
+
+    $tempMsi = Join-Path ([System.IO.Path]::GetTempPath()) "PowerShell-win-x64-$PID.msi"
+    try {
+        Remove-Item -Path $tempMsi -Force -ErrorAction SilentlyContinue
+        $dlOk = $false
+        try {
+            Invoke-WebRequest -Uri $msiUrl -OutFile $tempMsi -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+            if ((Test-Path -Path $tempMsi) -and (Get-Item -Path $tempMsi).Length -gt 50000000) {
+                $dlOk = $true
+            }
+        } catch {
+            $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+            if (Test-Path -Path $curlExe) {
+                & $curlExe -fsSL --max-time 120 -o $tempMsi $msiUrl 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $tempMsi) -and (Get-Item -Path $tempMsi).Length -gt 50000000) {
+                    $dlOk = $true
+                }
+            }
+        }
+
+        if ($dlOk) {
+            $sig = Get-AuthenticodeSignature -FilePath $tempMsi -ErrorAction SilentlyContinue
+            if ($null -ne $sig -and $sig.Status -eq 'Valid') {
+                $mProc = Start-Process -FilePath 'msiexec.exe' `
+                    -ArgumentList @('/i', "`"$tempMsi`"", '/qn', '/norestart', 'ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=0', 'ENABLE_PSREMOTING=0', 'REGISTER_MANIFEST=1') `
+                    -Wait -PassThru -ErrorAction Stop
+                if ($mProc.ExitCode -eq 0 -or $mProc.ExitCode -eq 3010) {
+                    $resolved = Resolve-PwshExecutable
+                    if (-not [string]::IsNullOrWhiteSpace($resolved) -and
+                        (-not (Test-IsStoreMsixPwshPath -Path $resolved)) -and
+                        ($resolved -ine 'pwsh.exe') -and
+                        (Test-Path -Path $resolved -ErrorAction SilentlyContinue)) {
+                        return $resolved
+                    }
+                }
+            }
+        }
+    }
+    catch {}
+    finally {
+        Remove-Item -Path $tempMsi -Force -ErrorAction SilentlyContinue
+    }
+
+    # Secondary fallback: winget --force
+    try {
+        $wingetCmd = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
+        if ($null -ne $wingetCmd) {
+            & winget install --id Microsoft.PowerShell --source winget -e --force --accept-source-agreements --accept-package-agreements | Out-Null
+        }
+    } catch {}
+
+    return (Resolve-PwshExecutable)
+}
+
 function Get-LocalLanIPv4 {
     try {
         $configs = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue |

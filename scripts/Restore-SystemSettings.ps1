@@ -12,7 +12,9 @@
 [CmdletBinding()]
 param(
     [switch]$KeepSmuProfile,
-    [switch]$RestoreSleepTimeout
+    [switch]$RestoreSleepTimeout,
+    [switch]$FromGui,
+    [int]$CallerPid = 0
 )
 
 Set-StrictMode -Version Latest
@@ -29,6 +31,45 @@ if (-not $isAdmin) {
 $cfg = Get-UndervoltConfig
 
 Write-Host "=== Restoring Original Windows Settings ===" -ForegroundColor Cyan
+
+# 0. Stop any active tuning orchestrator & stress processes, and mark RUNNING state as PAUSED
+try {
+    $orchProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $cl = [string](Get-Prop $_ 'CommandLine' '')
+            ($cl -like '*Start-OverclockFinder.ps1*') -and ([int]$_.ProcessId -ne $PID) -and ([int]$_.ProcessId -ne $CallerPid)
+        })
+    foreach ($op in $orchProcs) {
+        Stop-Process -Id ([int]$op.ProcessId) -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped active tuning orchestrator (PID $($op.ProcessId))." -ForegroundColor Green
+    }
+    foreach ($stressName in @('y-cruncher', 'prime95', 'Cinebench')) {
+        $sProcs = @(Get-Process -Name $stressName -ErrorAction SilentlyContinue)
+        foreach ($sp in $sProcs) {
+            Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue
+            Write-Host "[OK] Stopped stress worker '$stressName' (PID $($sp.Id))." -ForegroundColor Green
+        }
+    }
+    foreach ($runMarker in @('stop.requested', 'console_closed_by_user.json', 'active_run.json')) {
+        $rmPath = Join-Path $cfg.Paths.StateDir $runMarker
+        if (Test-Path -Path $rmPath) {
+            Remove-Item -Path $rmPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (Test-Path -Path $cfg.Paths.StateFile) {
+        $st = Read-JsonShared -Path $cfg.Paths.StateFile -AsHashtable
+        if ($null -ne $st -and [string](Get-Prop $st 'status' '') -eq 'RUNNING') {
+            $st['status'] = 'PAUSED'
+            $st['activeTest'] = $null
+            if ($st.ContainsKey('progress') -and ($st['progress'] -is [System.Collections.IDictionary])) {
+                $st['progress']['activeStageLabel'] = 'Paused (Windows defaults restored)'
+            }
+            $st['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data $st
+            Write-Host "[OK] Transitioned active state.json from RUNNING -> PAUSED." -ForegroundColor Green
+        }
+    }
+} catch {}
 
 # 1. Remove crash-resume & desktop UI logon Scheduled Tasks (current & legacy names)
 $removedResume = $false
@@ -48,6 +89,7 @@ if (-not $removedResume) {
 try {
     $trayProcs = @(Get-Process -Name 'Undervolty' -ErrorAction SilentlyContinue)
     foreach ($tp in $trayProcs) {
+        if (($FromGui -or $CallerPid -gt 0) -and ($tp.Id -eq $CallerPid)) { continue }
         Stop-Process -Id $tp.Id -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Stopped Undervolty.exe tray app (PID $($tp.Id))." -ForegroundColor Green
     }

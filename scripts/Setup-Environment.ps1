@@ -597,15 +597,9 @@ if (-not $SkipStartupTask) {
         Unregister-ScheduledTask -TaskName 'UndervoltFinder-Resume' -Confirm:$false -ErrorAction SilentlyContinue
     }
     $pwshPath = Resolve-PwshExecutable
-    if (Test-IsStoreMsixPwshPath -Path $pwshPath) {
-        $wingetCmd = Get-Command -Name 'winget' -ErrorAction SilentlyContinue
-        if ($null -ne $wingetCmd) {
-            Write-Host "[6/8] Detected Microsoft Store MSIX PowerShell ($pwshPath) — installing machine-wide Win32 PowerShell 7 so SYSTEM crash-resume works behind lock screen..." -ForegroundColor Yellow
-            try {
-                & winget install --id Microsoft.PowerShell --source winget -e --accept-source-agreements --accept-package-agreements | Out-Null
-            } catch {}
-            $pwshPath = Resolve-PwshExecutable
-        }
+    if ((Test-IsStoreMsixPwshPath -Path $pwshPath) -or ($pwshPath -ieq 'pwsh.exe') -or (-not (Test-Path -Path $pwshPath -ErrorAction SilentlyContinue))) {
+        Write-Host "[6/8] Microsoft Store MSIX or missing Win32 PowerShell detected ($pwshPath) — installing machine-wide Win32 PowerShell 7 so SYSTEM crash-resume works behind lock screen..." -ForegroundColor Yellow
+        $pwshPath = Install-Win32PowerShell7IfNeeded
     }
     $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
     $orchScript = Join-Path $root 'scripts\Start-OverclockFinder.ps1'

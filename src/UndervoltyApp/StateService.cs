@@ -763,6 +763,19 @@ namespace Undervolty.App
             // Detect active run via cross-elevation active_run.json heartbeat
             DetectActiveRun(snap);
 
+            // If user explicitly closed the tuning console (CTRL_CLOSE_EVENT), treat stale RUNNING state as PAUSED immediately
+            if (snap.State.HasState &&
+                !snap.IsRunActive &&
+                string.Equals(snap.State.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(Path.Combine(snap.StateDir, "console_closed_by_user.json")))
+            {
+                snap.State.Status = "PAUSED";
+                if (string.IsNullOrEmpty(snap.State.Progress.ActiveStageLabel))
+                {
+                    snap.State.Progress.ActiveStageLabel = "Paused when tuning console was closed";
+                }
+            }
+
             if (!snap.State.HasState && allowSampleFallback)
             {
                 ApplySampleShowcase(snap);
@@ -833,7 +846,9 @@ namespace Undervolty.App
                 }
             }
 
-            if (snap.State.HasState && string.Equals(snap.State.Status, "RUNNING", StringComparison.OrdinalIgnoreCase))
+            if (snap.State.HasState &&
+                string.Equals(snap.State.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) &&
+                !File.Exists(Path.Combine(snap.StateDir, "console_closed_by_user.json")))
             {
                 string stPath = Path.Combine(snap.StateDir, "state.json");
                 try
@@ -1441,6 +1456,63 @@ namespace Undervolty.App
                 {
                     errorMsg = wex.Message;
                 }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool LaunchElevatedResetWindowsDefaults(string repoRoot, string stateDir, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string scriptPath = Path.Combine(repoRoot, "scripts", "Restore-SystemSettings.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "Restore-SystemSettings.ps1 was not found in scripts\\.";
+                return false;
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(stateDir) && Directory.Exists(stateDir))
+                {
+                    try { RequestGracefulStop(stateDir); } catch { }
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolvePwshExecutable();
+                psi.Arguments = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -RestoreSleepTimeout -FromGui -CallerPid {1}",
+                    scriptPath,
+                    Process.GetCurrentProcess().Id);
+                psi.WorkingDirectory = repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(45000);
+                        if (p.HasExited && p.ExitCode != 0)
+                        {
+                            errorMsg = string.Format(CultureInfo.InvariantCulture, "Windows restore exited with code {0}.", p.ExitCode);
+                            return false;
+                        }
+                    }
+                }
+
+                try { UnregisterUserTrayStartup(); } catch { }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
                 return false;
             }
             catch (Exception ex)

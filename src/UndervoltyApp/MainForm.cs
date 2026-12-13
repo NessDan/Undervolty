@@ -89,6 +89,7 @@ namespace Undervolty.App
         private PillButton _btnApplyCurve;
         private PillButton _btnToggleStartup;
         private PillButton _btnQuickSaveProfile;
+        private PillButton _btnResetWindows;
         private PillButton _btnReviewCrash;
         private Label _lblFooterStatus;
 
@@ -163,6 +164,21 @@ namespace Undervolty.App
         public bool IsResumeInterruptedSelected
         {
             get { return _resumeInterruptedMode && CanResumeSelectedProfile(); }
+        }
+
+        public bool IsStartupButtonEnabled
+        {
+            get { return _btnToggleStartup != null && _btnToggleStartup.Enabled; }
+        }
+
+        public string StartupButtonText
+        {
+            get { return _btnToggleStartup != null ? _btnToggleStartup.Text : string.Empty; }
+        }
+
+        public bool IsResetWindowsButtonEnabled
+        {
+            get { return _btnResetWindows != null && _btnResetWindows.Enabled; }
         }
 
         public void ToggleCinebenchOption()
@@ -469,9 +485,65 @@ namespace Undervolty.App
                 string args = "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately";
                 RunElevatedActionAsync(
                     args,
-                    "Enabling Startup & Tray Auto-Apply (UAC)...",
+                    "Enabling Boot & Tray Auto-Apply (UAC)...",
                     delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); });
             }
+        }
+
+        public void PromptAndResetWindowsDefaults()
+        {
+            if (_snapshot != null && _snapshot.State != null && _snapshot.State.IsSampleShowcase)
+            {
+                SetStatusMessage("Sample preview active — launch Undervolty normally to reset Windows defaults.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                "Revert all Undervolty Windows & startup changes back to stock defaults?\n\n" +
+                "This will:\n" +
+                "  • Stop any active tuning run and reset live CPU Curve Optimizer to CO = 0\n" +
+                "  • Remove Undervolty from Windows Startup (Tray & Boot Auto-Apply)\n" +
+                "  • Remove crash-recovery tasks (Undervolty-Resume & Undervolty-UI) and legacy AutoLogon\n" +
+                "  • Restore original Windows power, sleep, and Windows Update settings\n\n" +
+                "(Your saved profiles and tuning reports are kept safely unless you uninstall Undervolty.)",
+                "Undervolty — Reset Windows & Remove Startup",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+            {
+                return;
+            }
+
+            string stateDir = _snapshot != null ? _snapshot.StateDir : string.Empty;
+            SetStatusMessage("Resetting Windows defaults & removing startup tasks (UAC)...", DarkTheme.AccentAmber);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StateService.LaunchElevatedResetWindowsDefaults(_repoRoot, stateDir, out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (ok)
+                            {
+                                RefreshData(true);
+                                SetStatusMessage("Restored Windows defaults: CO=0, all startup & auto-resume tasks removed.", DarkTheme.AccentGreen);
+                            }
+                            else
+                            {
+                                SetStatusMessage(string.IsNullOrEmpty(err) ? "Reset did not complete." : err, DarkTheme.AccentAmber);
+                                RefreshData(false);
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         private void BuildUi()
@@ -813,16 +885,16 @@ namespace Undervolty.App
             _btnApplyCurve.IsPrimary = true;
             _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             _btnApplyCurve.Location = new Point(0, 532);
-            _btnApplyCurve.Size = new Size(218, 42);
+            _btnApplyCurve.Size = new Size(214, 42);
             _btnApplyCurve.Click += OnApplyCurveClicked;
             _tab0Panel.Controls.Add(_btnApplyCurve);
 
             _btnToggleStartup = new PillButton();
-            _btnToggleStartup.Text = "Enable Startup & Tray Auto-Apply";
+            _btnToggleStartup.Text = "Boot Auto-Apply (Finish Tune First)";
             _btnToggleStartup.Font = _btnFont;
             _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
-            _btnToggleStartup.Location = new Point(226, 532);
-            _btnToggleStartup.Size = new Size(250, 42);
+            _btnToggleStartup.Location = new Point(222, 532);
+            _btnToggleStartup.Size = new Size(256, 42);
             _btnToggleStartup.Click += delegate { ToggleStartupAutoApply(); };
             _tab0Panel.Controls.Add(_btnToggleStartup);
 
@@ -830,18 +902,27 @@ namespace Undervolty.App
             _btnQuickSaveProfile.Text = "Save Profile";
             _btnQuickSaveProfile.Font = _btnFont;
             _btnQuickSaveProfile.AccentColor = DarkTheme.AccentPurple;
-            _btnQuickSaveProfile.Location = new Point(484, 532);
-            _btnQuickSaveProfile.Size = new Size(126, 42);
+            _btnQuickSaveProfile.Location = new Point(486, 532);
+            _btnQuickSaveProfile.Size = new Size(116, 42);
             _btnQuickSaveProfile.Click += OnSaveCurrentProfileClicked;
             _tab0Panel.Controls.Add(_btnQuickSaveProfile);
 
+            _btnResetWindows = new PillButton();
+            _btnResetWindows.Text = "Reset Windows...";
+            _btnResetWindows.Font = _btnFont;
+            _btnResetWindows.AccentColor = DarkTheme.AccentAmber;
+            _btnResetWindows.Location = new Point(610, 532);
+            _btnResetWindows.Size = new Size(148, 42);
+            _btnResetWindows.Click += delegate { PromptAndResetWindowsDefaults(); };
+            _tab0Panel.Controls.Add(_btnResetWindows);
+
             _btnReviewCrash = new PillButton();
-            _btnReviewCrash.Text = "Resolve Crash Hold";
+            _btnReviewCrash.Text = "Resolve Crash";
             _btnReviewCrash.Font = _btnFont;
             _btnReviewCrash.IsPrimary = true;
             _btnReviewCrash.AccentColor = DarkTheme.AccentAmber;
-            _btnReviewCrash.Location = new Point(618, 532);
-            _btnReviewCrash.Size = new Size(146, 42);
+            _btnReviewCrash.Location = new Point(766, 532);
+            _btnReviewCrash.Size = new Size(138, 42);
             _btnReviewCrash.Visible = false;
             _btnReviewCrash.Click += delegate { ShowCrashDialogIfNeeded(true); };
             _tab0Panel.Controls.Add(_btnReviewCrash);
@@ -852,8 +933,8 @@ namespace Undervolty.App
             _lblFooterStatus.Font = _smallFont;
             _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
             _lblFooterStatus.TextAlign = ContentAlignment.MiddleRight;
-            _lblFooterStatus.Location = new Point(618, 532);
-            _lblFooterStatus.Size = new Size(422, 42);
+            _lblFooterStatus.Location = new Point(766, 532);
+            _lblFooterStatus.Size = new Size(274, 42);
             _tab0Panel.Controls.Add(_lblFooterStatus);
         }
 
@@ -1664,24 +1745,31 @@ namespace Undervolty.App
             UpdateFreshInstallBannerVisibility();
             UpdateCurvePreviewUi();
 
-            // Startup toggle button, Quick Save, & Crash button
+            // Startup toggle button, Quick Save, Reset Windows, & Crash button
+            bool canToggleStartup = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
             if (_snapshot.StartupAutoApplyEffective)
             {
-                _btnToggleStartup.Text = "Disable Startup & Tray Auto-Apply";
+                _btnToggleStartup.Text = "Disable Boot & Tray Auto-Apply";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (canToggleStartup)
+            {
+                _btnToggleStartup.Text = "Enable Boot & Tray Auto-Apply";
+                _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
             }
             else
             {
-                _btnToggleStartup.Text = "Enable Startup & Tray Auto-Apply";
+                _btnToggleStartup.Text = "Boot Auto-Apply (Finish Tune First)";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
             }
-            _btnToggleStartup.Enabled = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
+            _btnToggleStartup.Enabled = canToggleStartup;
             _btnQuickSaveProfile.Enabled = _snapshot.State.HasState && _snapshot.State.Cores.Count > 0;
+            _btnResetWindows.Enabled = true;
 
             bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
             _btnReviewCrash.Visible = showCrashBtn;
-            _lblFooterStatus.Location = showCrashBtn ? new Point(772, 532) : new Point(618, 532);
-            _lblFooterStatus.Size = showCrashBtn ? new Size(268, 42) : new Size(422, 42);
+            _lblFooterStatus.Location = showCrashBtn ? new Point(910, 532) : new Point(766, 532);
+            _lblFooterStatus.Size = showCrashBtn ? new Size(130, 42) : new Size(274, 42);
             _lblFooterStatus.Text = _statusMessage;
             _lblFooterStatus.ForeColor = _statusMessageColor;
 
@@ -1767,8 +1855,11 @@ namespace Undervolty.App
             }
             else
             {
-                _heroStartup.ValueText = "Manual";
-                _heroStartup.SubText = "Enable Startup Auto-Apply or enter in BIOS";
+                bool hasTuneReady = _snapshot.HasApplyScript || st.IsSampleShowcase;
+                _heroStartup.ValueText = hasTuneReady ? "Manual" : "Not Armed";
+                _heroStartup.SubText = hasTuneReady
+                    ? "Enable Boot Auto-Apply or enter in BIOS"
+                    : "Unlocks after completing a tuning run";
                 _heroStartup.AccentColor = DarkTheme.TextSecondary;
             }
 

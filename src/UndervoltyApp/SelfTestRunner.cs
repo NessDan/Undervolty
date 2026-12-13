@@ -504,6 +504,48 @@ namespace Undervolty.App
                 {
                     check(resumeForm.IsResumeInterruptedSelected && resumeForm.IncludeCinebenchSelected, "interrupted_aborted_error_defaults_to_resume_mode");
                 }
+
+                // 16. Tray menu Exit item is bright primary (never muted grey), Reset Windows is enabled, and Startup Auto-Apply is gated before a tune finishes
+                string emptyTrayStateDir = Path.Combine(tempRoot, "empty_tray_state");
+                Directory.CreateDirectory(emptyTrayStateDir);
+                using (TrayManager tm = new TrayManager(tempRoot, emptyTrayStateDir, true, false))
+                {
+                    check(
+                        tm.IsExitItemEnabled &&
+                        tm.ExitItemForeColor == DarkTheme.TextPrimary &&
+                        !tm.IsStartupToggleEnabled &&
+                        tm.StartupToggleText.IndexOf("Finish a Tune First", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        tm.IsResetWindowsItemEnabled,
+                        "tray_menu_exit_bright_and_startup_gated");
+                }
+
+                // 17. Tab 0 Startup Auto-Apply shows clear Finish Tune First text before completion, and Reset Windows is always enabled
+                using (MainForm emptyForm = new MainForm(tempRoot, emptyTrayStateDir, false, true))
+                {
+                    check(
+                        !emptyForm.IsStartupButtonEnabled &&
+                        emptyForm.StartupButtonText.IndexOf("Finish Tune First", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        emptyForm.IsResetWindowsButtonEnabled,
+                        "tab0_startup_gated_and_reset_windows_enabled");
+                }
+
+                // 18. Closing console window (console_closed_by_user.json) marks stale RUNNING state as PAUSED so Resume Interrupted Run activates cleanly
+                string closedStateDir = Path.Combine(tempRoot, "closed_console_state");
+                Directory.CreateDirectory(closedStateDir);
+                string runningStateJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"status\":\"RUNNING\",\"profileName\":\"Standard\",\"currentPhase\":\"Phase2_BinarySearch\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":10.0,\"activeStageLabel\":\"Phase 2: Core 0\"}}}}",
+                    escapedCpu,
+                    liveCpuNow.Cpuid ?? string.Empty,
+                    liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6);
+                File.WriteAllText(Path.Combine(closedStateDir, "state.json"), runningStateJson, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(closedStateDir, "console_closed_by_user.json"), "{\"closedUtc\":\"2026-12-12T20:00:00Z\",\"ctrlType\":2}", Encoding.UTF8);
+                AppSnapshot closedSnap = StateService.LoadSnapshot(tempRoot, closedStateDir, false);
+                check(
+                    closedSnap != null &&
+                    !closedSnap.IsRunActive &&
+                    string.Equals(closedSnap.State.Status, "PAUSED", StringComparison.OrdinalIgnoreCase),
+                    "console_close_marker_marks_running_as_paused");
             }
             catch (Exception ex)
             {

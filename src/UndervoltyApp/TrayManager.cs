@@ -29,13 +29,49 @@ namespace Undervolty.App
         private ToolStripMenuItem _pauseStockItem;
         private ToolStripMenuItem _startupToggleItem;
         private ToolStripMenuItem _webItem;
+        private ToolStripMenuItem _resetWindowsItem;
         private ToolStripMenuItem _exitItem;
 
         private Icon _currentTrayIcon;
         private TrayHealthState _lastIconState;
         private bool _hasIconState;
 
+        public bool IsExitItemEnabled
+        {
+            get { return _exitItem != null && _exitItem.Enabled; }
+        }
+
+        public Color ExitItemForeColor
+        {
+            get { return _exitItem != null ? _exitItem.ForeColor : Color.Empty; }
+        }
+
+        public string ExitItemText
+        {
+            get { return _exitItem != null ? _exitItem.Text : string.Empty; }
+        }
+
+        public bool IsStartupToggleEnabled
+        {
+            get { return _startupToggleItem != null && _startupToggleItem.Enabled; }
+        }
+
+        public string StartupToggleText
+        {
+            get { return _startupToggleItem != null ? _startupToggleItem.Text : string.Empty; }
+        }
+
+        public bool IsResetWindowsItemEnabled
+        {
+            get { return _resetWindowsItem != null && _resetWindowsItem.Enabled; }
+        }
+
         public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray)
+            : this(repoRoot, stateDirOverride, startHiddenInTray, true)
+        {
+        }
+
+        public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray, bool showTrayIcon)
         {
             _repoRoot = repoRoot;
             _stateDirOverride = stateDirOverride;
@@ -63,7 +99,7 @@ namespace Undervolty.App
 
             _notifyIcon = new NotifyIcon();
             _notifyIcon.ContextMenuStrip = _menu;
-            _notifyIcon.Visible = true;
+            _notifyIcon.Visible = showTrayIcon;
             _notifyIcon.MouseClick += delegate(object sender, MouseEventArgs e)
             {
                 if (e.Button == MouseButtons.Left)
@@ -80,8 +116,11 @@ namespace Undervolty.App
 
             if (startHiddenInTray)
             {
-                RunTrayStartupChecks();
-                NativeMethods.TrimWorkingSet();
+                if (showTrayIcon)
+                {
+                    RunTrayStartupChecks();
+                    NativeMethods.TrimWorkingSet();
+                }
             }
             else
             {
@@ -163,16 +202,13 @@ namespace Undervolty.App
             _webItem.ForeColor = DarkTheme.TextPrimary;
             _webItem.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
 
-            _exitItem = new ToolStripMenuItem("Exit Tray");
-            _exitItem.ForeColor = DarkTheme.TextSecondary;
-            _exitItem.Click += delegate
-            {
-                if (_mainForm != null && !_mainForm.IsDisposed)
-                {
-                    _mainForm.ForceExit();
-                }
-                ExitThread();
-            };
+            _resetWindowsItem = new ToolStripMenuItem("Reset Windows && Remove Startup...");
+            _resetWindowsItem.ForeColor = DarkTheme.AccentAmber;
+            _resetWindowsItem.Click += delegate { ResetWindowsFromTray(); };
+
+            _exitItem = new ToolStripMenuItem("Exit Undervolty");
+            _exitItem.ForeColor = DarkTheme.TextPrimary;
+            _exitItem.Click += delegate { OnExitTrayClicked(); };
 
             _menu.Items.Add(_hdrCpuItem);
             _menu.Items.Add(_hdrCoItem);
@@ -183,7 +219,107 @@ namespace Undervolty.App
             _menu.Items.Add(_startupToggleItem);
             _menu.Items.Add(_webItem);
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_resetWindowsItem);
             _menu.Items.Add(_exitItem);
+        }
+
+        private void OnExitTrayClicked()
+        {
+            RefreshSnapshotLightweight();
+            if (_latestSnapshot != null && _latestSnapshot.IsRunActive)
+            {
+                DialogResult choice = MessageBox.Show(
+                    "A Curve Optimizer stress test is currently running.\n\n" +
+                    "• Click YES to STOP & PAUSE the stress test (resets CO = 0 and disables auto-resume on reboot) before exiting.\n" +
+                    "• Click NO to exit the tray icon only and let the tuning run continue.\n" +
+                    "• Click CANCEL to stay open.",
+                    "Undervolty — Tuning Run Active",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+                if (choice == DialogResult.Cancel)
+                {
+                    return;
+                }
+                if (choice == DialogResult.Yes)
+                {
+                    try
+                    {
+                        StateService.RequestGracefulStop(_latestSnapshot.StateDir);
+                        Thread.Sleep(250);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (_mainForm != null && !_mainForm.IsDisposed)
+            {
+                _mainForm.ForceExit();
+            }
+            ExitThread();
+        }
+
+        private void ResetWindowsFromTray()
+        {
+            if (_mainForm != null && !_mainForm.IsDisposed && _mainForm.Visible)
+            {
+                _mainForm.BringToFrontAndFocus();
+                _mainForm.PromptAndResetWindowsDefaults();
+                return;
+            }
+
+            RefreshSnapshotLightweight();
+            DialogResult confirm = MessageBox.Show(
+                "Revert all Undervolty Windows & startup changes back to stock defaults?\n\n" +
+                "This will:\n" +
+                "  • Stop any active tuning run and reset live CPU Curve Optimizer to CO = 0\n" +
+                "  • Remove Undervolty from Windows Startup (Tray & Boot Auto-Apply)\n" +
+                "  • Remove crash-recovery tasks (Undervolty-Resume & Undervolty-UI) and legacy AutoLogon\n" +
+                "  • Restore original Windows power, sleep, and Windows Update settings\n\n" +
+                "(Your saved profiles and tuning reports are kept safely unless you uninstall Undervolty.)",
+                "Undervolty — Reset Windows & Remove Startup",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes)
+            {
+                return;
+            }
+
+            string stateDir = _latestSnapshot != null ? _latestSnapshot.StateDir : string.Empty;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StateService.LaunchElevatedResetWindowsDefaults(_repoRoot, stateDir, out err);
+                try
+                {
+                    if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)
+                    {
+                        _uiMarshaler.BeginInvoke((Action)delegate
+                        {
+                            RefreshSnapshotLightweight();
+                            SyncMenuFromSnapshot(_latestSnapshot);
+                            UpdateTrayIcon(_latestSnapshot);
+                            try
+                            {
+                                _notifyIcon.ShowBalloonTip(
+                                    5500,
+                                    ok ? "Undervolty — Windows Defaults Restored" : "Undervolty — Reset Incomplete",
+                                    ok
+                                        ? "CO reset to 0 and all Undervolty startup & auto-resume tasks removed."
+                                        : (string.IsNullOrEmpty(err) ? "Reset did not complete." : err),
+                                    ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            }
+                            catch
+                            {
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         private void ApplySafetyMarginQuick(int margin)
@@ -487,12 +623,19 @@ namespace Undervolty.App
             _pauseStockItem.Enabled = snap.State.HasState;
             RebuildSwitchProfileSubmenu(snap);
 
+            bool canToggleStartup = snap.HasApplyScript || snap.StartupAutoApplyEffective;
+            _startupToggleItem.Enabled = canToggleStartup;
             _startupToggleItem.Checked = snap.StartupAutoApplyEffective;
             _startupToggleItem.Text = snap.StartupAutoApplyEffective
-                ? "Startup Auto-Apply: Enabled"
+                ? "Boot Auto-Apply: Enabled"
                 : (snap.BootMeta.Installed && !snap.TaskManagerStartupApproved
-                    ? "Startup Auto-Apply: Paused in Task Manager"
-                    : "Startup Auto-Apply: Disabled");
+                    ? "Boot Auto-Apply: Paused in Task Manager"
+                    : (canToggleStartup
+                        ? "Boot Auto-Apply: Off (Click to Enable)"
+                        : "Boot Auto-Apply (Finish a Tune First)"));
+
+            _exitItem.Text = snap.IsRunActive ? "Stop Run / Exit Undervolty..." : "Exit Undervolty";
+            _exitItem.ForeColor = DarkTheme.TextPrimary;
 
             string tip = string.Format(CultureInfo.InvariantCulture, "Undervolty • {0}", snap.HealthBadgeText);
             if (tip.Length > 63) tip = tip.Substring(0, 63);

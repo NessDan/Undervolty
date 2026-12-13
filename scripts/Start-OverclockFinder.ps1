@@ -82,6 +82,19 @@ if ($ResumeOnly) {
         if ($null -eq $peekState -or [string](Get-Prop $peekState 'status' '') -ne 'RUNNING') {
             exit 0
         }
+        $closedMarker = Join-Path (Split-Path -Parent $peekPath) 'console_closed_by_user.json'
+        if (Test-Path -Path $closedMarker) {
+            Remove-Item -Path $closedMarker -Force -ErrorAction SilentlyContinue
+            $peekState['status'] = 'PAUSED'
+            $peekState['activeTest'] = $null
+            if ($peekState.ContainsKey('progress') -and ($peekState['progress'] -is [System.Collections.IDictionary])) {
+                $peekState['progress']['activeStageLabel'] = 'Paused when tuning console was closed'
+            }
+            $peekState['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+            try { Save-JsonAtomic -Path $peekPath -Data $peekState } catch {}
+            try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
+            exit 0
+        }
         # Adopt the saved profileName from state.json so boot recovery always uses the run's true profile
         $savedProf = [string](Get-Prop $peekState 'profileName' '')
         if (-not [string]::IsNullOrWhiteSpace($savedProf) -and $savedProf -ne $Profile -and $savedProf -in @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')) {
@@ -107,6 +120,112 @@ if (-not $Simulate) {
     # Prevent Windows conhost.exe QuickEdit click-to-select from freezing Write-Host output mid-run!
     [void](Disable-ConsoleQuickEdit)
 }
+
+function Enable-ConsoleCloseGuard {
+    if ($Simulate) { return }
+    try {
+        if (-not ('Undervolty.ConsoleCloseGuard' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+namespace Undervolty {
+    public static class ConsoleCloseGuard {
+        private delegate bool ConsoleCtrlDelegate(uint ctrlType);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
+
+        private static ConsoleCtrlDelegate _pinnedHandler;
+        private static volatile bool _armed;
+        private static string _stateDir = "";
+        private static string _smuCtlExe = "";
+
+        public static void Arm(string stateDir, string smuCtlExe) {
+            _stateDir = stateDir ?? "";
+            _smuCtlExe = smuCtlExe ?? "";
+            if (_pinnedHandler == null) {
+                _pinnedHandler = new ConsoleCtrlDelegate(OnConsoleCtrl);
+                SetConsoleCtrlHandler(_pinnedHandler, true);
+            }
+            _armed = true;
+        }
+
+        public static void Disarm() {
+            _armed = false;
+        }
+
+        private static bool OnConsoleCtrl(uint ctrlType) {
+            if (!_armed) return false;
+            // Only intercept explicit console close / Ctrl+C / Ctrl+Break (0, 1, 2).
+            // Never intercept CTRL_LOGOFF_EVENT (5) or CTRL_SHUTDOWN_EVENT (6): clean OS restarts are handled via Event ID 1074.
+            if (ctrlType != 0 && ctrlType != 1 && ctrlType != 2) return false;
+            _armed = false;
+
+            try {
+                if (!string.IsNullOrEmpty(_stateDir)) {
+                    Directory.CreateDirectory(_stateDir);
+                    string utc = DateTime.UtcNow.ToString("O");
+                    File.WriteAllText(Path.Combine(_stateDir, "console_closed_by_user.json"),
+                        "{\"closedUtc\":\"" + utc + "\",\"ctrlType\":" + ctrlType + "}");
+                    File.WriteAllText(Path.Combine(_stateDir, "stop.requested"),
+                        "RequestedUtc=" + utc + "\nSource=ConsoleClose\n");
+                }
+            } catch {}
+
+            try {
+                string[] workers = new string[] { "y-cruncher", "prime95", "Cinebench" };
+                for (int i = 0; i < workers.Length; i++) {
+                    try {
+                        Process[] procs = Process.GetProcessesByName(workers[i]);
+                        for (int j = 0; j < procs.Length; j++) {
+                            try { procs[j].Kill(); } catch {}
+                            try { procs[j].Dispose(); } catch {}
+                        }
+                    } catch {}
+                }
+            } catch {}
+
+            try {
+                if (!string.IsNullOrEmpty(_smuCtlExe) && File.Exists(_smuCtlExe)) {
+                    ProcessStartInfo psi = new ProcessStartInfo(_smuCtlExe, "reset-co");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    using (Process p = Process.Start(psi)) {
+                        if (p != null) p.WaitForExit(1500);
+                    }
+                }
+            } catch {}
+
+            try {
+                ProcessStartInfo spsi = new ProcessStartInfo("schtasks.exe", "/Change /TN \"Undervolty-Resume\" /Disable");
+                spsi.UseShellExecute = false;
+                spsi.CreateNoWindow = true;
+                using (Process sp = Process.Start(spsi)) {
+                    if (sp != null) sp.WaitForExit(1200);
+                }
+            } catch {}
+
+            return false;
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        [Undervolty.ConsoleCloseGuard]::Arm($cfg.Paths.StateDir, $cfg.Paths.SmuCtlExe)
+    } catch {}
+}
+
+function Disable-ConsoleCloseGuard {
+    if ($Simulate) { return }
+    try {
+        if ('Undervolty.ConsoleCloseGuard' -as [type]) {
+            [Undervolty.ConsoleCloseGuard]::Disarm()
+        }
+    } catch {}
+}
+
+Enable-ConsoleCloseGuard
 
 function Write-BootResumeLog {
     param([string]$Message)
@@ -423,6 +542,7 @@ function Invoke-GracefulUserStop {
     }
 
     Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'console_closed_by_user.json') -Force -ErrorAction SilentlyContinue
     Write-RunEvent -Config $cfg -Phase $Phase -EventType 'USER_STOP_PAUSED' -Level 'INFO' `
         -Message 'Graceful user stop completed: SMU CO reset to 0, state saved as PAUSED, startup resume task disabled.'
     exit 0
@@ -861,6 +981,9 @@ function Ensure-ResumeScheduledTask {
     if ($Simulate) { return }
     try {
         $pwshPath = Resolve-PwshExecutable
+        if ((Test-IsStoreMsixPwshPath -Path $pwshPath) -or ($pwshPath -ieq 'pwsh.exe') -or (-not (Test-Path -Path $pwshPath -ErrorAction SilentlyContinue))) {
+            $pwshPath = Install-Win32PowerShell7IfNeeded
+        }
         $quotedPwsh = if ($pwshPath -match '\s' -and $pwshPath -notmatch '^"') { "`"$pwshPath`"" } else { $pwshPath }
         $scriptFull = (Resolve-Path $PSCommandPath).Path
         $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`" -Profile $Profile -ResumeOnly"
@@ -1811,12 +1934,40 @@ function Resolve-InterruptedTest {
         try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
 
         $forensics = if ($Simulate) {
-            [PSCustomObject]@{ AttributedCore = ([int](Get-Prop $act 'targetCore' -1)); HasWhea = $true; BugChecks = @(); UnexpectedShutdowns = @() }
+            [PSCustomObject]@{ AttributedCore = ([int](Get-Prop $act 'targetCore' -1)); HasWhea = $true; HasCrashEvidence = $true; HasUserCleanRestart = $false; BugChecks = @(); UnexpectedShutdowns = @(); UserCleanRestarts = @() }
         } else {
             Get-CrashForensicsSince -SinceUtc $startedUtc `
                 -ThreadsPerCore ([int]$State.hardware.threadsPerCore) `
                 -PhysicalCores ([int]$State.hardware.physicalCores) `
                 -ApicToCoreMap $apicMap
+        }
+
+        $isCleanUserRestart = (-not $Simulate) -and
+            (-not [bool](Get-Prop $act 'simulatedReboot' $false)) -and
+            (-not [bool](Get-Prop $forensics 'HasCrashEvidence' $true)) -and
+            ([bool](Get-Prop $forensics 'HasUserCleanRestart' $false))
+
+        if ($isCleanUserRestart) {
+            if ($ResumeOnly) {
+                End-GuardedTest -State $State
+                $State['status'] = 'PAUSED'
+                Update-RunProgress -State $State -ActiveStageLabel 'Paused after clean Windows restart'
+                Save-State -State $State
+                try {
+                    foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                        $tObj = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                        if ($null -ne $tObj) { Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null }
+                    }
+                } catch {}
+                Resume-BootProfileTaskAfterRun -State $State
+                Write-RunEvent -Config $cfg -Phase $act.phase -EventType 'USER_RESTART_PAUSED' -Level 'INFO' `
+                    -Message "Clean user-initiated Windows restart detected during $($act.testName) (no crash/WHEA) — paused run at CO=0 instead of auto-starting stress tests. Open Undervolty and click Resume when ready."
+                exit 0
+            }
+            Write-RunEvent -Config $cfg -Phase $act.phase -EventType 'USER_RESTART_RETRY' -Level 'INFO' `
+                -Message "Previous run was interrupted by a clean Windows restart during $($act.testName); retrying stage cleanly without penalizing core."
+            End-GuardedTest -State $State
+            return
         }
 
         $reason = "Hard reboot/crash during $($act.testName)"
@@ -3125,6 +3276,7 @@ try {
     $stateFile = $cfg.Paths.StateFile
     if ($Fresh) {
         Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'console_closed_by_user.json') -Force -ErrorAction SilentlyContinue
         if (Test-Path $stateFile) {
             $oldFreshSt = Read-JsonShared -Path $stateFile -AsHashtable
             $handledAsSwap = $false
@@ -3264,6 +3416,12 @@ try {
                     if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
                     if ($IncludeCinebench) { $tmpState['includeCinebench'] = $true }
                     Clamp-LoadedStateSafetyBounds -State $tmpState
+                    $closedSentinel = Join-Path $cfg.Paths.StateDir 'console_closed_by_user.json'
+                    if (-not $ResumeOnly -and (Test-Path -Path $closedSentinel)) {
+                        Remove-Item -Path $closedSentinel -Force -ErrorAction SilentlyContinue
+                        Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+                        $tmpState['activeTest'] = $null
+                    }
                     $curSavedStatus = [string](Get-Prop $tmpState 'status' '')
                     if ($curSavedStatus -eq 'PAUSED' -or $curSavedStatus -eq 'ABORTED_ERROR') {
                         Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
@@ -3410,6 +3568,7 @@ catch {
     throw
 }
 finally {
+    Disable-ConsoleCloseGuard
     Disable-UnattendedSleepGuard
     if (-not $Simulate) {
         Clear-ActiveRunHeartbeat -Config $cfg

@@ -20,7 +20,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.5.2',
+    [string]$Version = '2.5.3',
     [string]$OutputDir = '',
     [switch]$SelfContainedSmuCtl,
     [switch]$RequireMsi,

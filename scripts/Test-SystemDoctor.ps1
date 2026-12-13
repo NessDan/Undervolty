@@ -423,7 +423,7 @@ try {
         else {
             Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'WARN' `
                 -Detail "Undervolty-Resume uses legacy trigger/principal (User=$principalId, BootTrigger=$isBootTrigger, State=$taskState)." `
-                -Fix 'Re-run Setup-Environment.ps1 (Menu Option 1) to upgrade to Zero-AutoLogon SYSTEM AtStartup recovery.'
+                -Fix 'Start or resume a tuning run in Undervolty v2.5.3+ (or run Setup-Environment.ps1) to auto-install Win32 PowerShell 7 and upgrade to Zero-AutoLogon SYSTEM AtStartup recovery.'
         }
     }
     else {
