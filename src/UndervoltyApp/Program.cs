@@ -28,7 +28,7 @@ namespace Undervolty.App
             string exportScreenshotsDir = null;
             string generateIcoPath = null;
             string stateDirOverride = null;
-            int screenshotTab = 0;
+            int requestedTab = -1;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -58,7 +58,7 @@ namespace Undervolty.App
                     int parsedTab;
                     if (int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTab))
                     {
-                        screenshotTab = Math.Max(0, Math.Min(3, parsedTab));
+                        requestedTab = Math.Max(0, Math.Min(3, parsedTab));
                     }
                 }
                 else if (string.Equals(a, "--state-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
@@ -94,7 +94,7 @@ namespace Undervolty.App
             if (!string.IsNullOrEmpty(screenshotPath))
             {
                 NativeMethods.AttachToParentConsoleIfInteractive();
-                return RunScreenshotMode(repoRoot, stateDirOverride, screenshotPath, screenshotTab);
+                return RunScreenshotMode(repoRoot, stateDirOverride, screenshotPath, requestedTab >= 0 ? requestedTab : 0);
             }
 
             string pipeName = string.Format(
@@ -109,7 +109,7 @@ namespace Undervolty.App
                 {
                     if (!startTray)
                     {
-                        SignalExistingInstance(pipeName);
+                        SignalExistingInstance(pipeName, requestedTab);
                     }
                     return 0;
                 }
@@ -121,7 +121,7 @@ namespace Undervolty.App
                 }
 
                 volatileStop = false;
-                using (TrayManager tray = new TrayManager(repoRoot, stateDirOverride, startTray))
+                using (TrayManager tray = new TrayManager(repoRoot, stateDirOverride, startTray, true, requestedTab))
                 {
                     Thread pipeThread = new Thread(delegate() { PipeServerLoop(pipeName, tray); });
                     pipeThread.IsBackground = true;
@@ -135,7 +135,7 @@ namespace Undervolty.App
                     finally
                     {
                         volatileStop = true;
-                        SignalExistingInstance(pipeName); // Unblock WaitForConnection cleanly
+                        SignalExistingInstance(pipeName, -1); // Unblock WaitForConnection cleanly
                     }
                 }
 
@@ -229,14 +229,43 @@ namespace Undervolty.App
             }
         }
 
-        private static void SignalExistingInstance(string pipeName)
+        internal static string FormatIpcOpenCommand(int requestedTab)
+        {
+            if (requestedTab >= 0 && requestedTab <= 3)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "OPEN:{0}", requestedTab);
+            }
+            return "OPEN";
+        }
+
+        internal static bool TryParseIpcOpenCommand(string command, out int tabIndex)
+        {
+            tabIndex = -1;
+            string trimmed = (command ?? string.Empty).Trim();
+            if (string.Equals(trimmed, "OPEN", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (trimmed.StartsWith("OPEN:", StringComparison.OrdinalIgnoreCase))
+            {
+                int parsed;
+                if (int.TryParse(trimmed.Substring(5).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                {
+                    tabIndex = Math.Max(0, Math.Min(3, parsed));
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static void SignalExistingInstance(string pipeName, int requestedTab)
         {
             try
             {
                 using (NamedPipeClientStream client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out))
                 {
                     client.Connect(1500);
-                    byte[] payload = Encoding.UTF8.GetBytes("OPEN\n");
+                    byte[] payload = Encoding.UTF8.GetBytes(FormatIpcOpenCommand(requestedTab) + "\n");
                     client.Write(payload, 0, payload.Length);
                     client.Flush();
                 }
@@ -262,9 +291,10 @@ namespace Undervolty.App
                         using (StreamReader sr = new StreamReader(server, Encoding.UTF8))
                         {
                             string cmd = (sr.ReadLine() ?? string.Empty).Trim();
-                            if (string.Equals(cmd, "OPEN", StringComparison.OrdinalIgnoreCase))
+                            int parsedTab;
+                            if (TryParseIpcOpenCommand(cmd, out parsedTab))
                             {
-                                tray.OpenMainWindow();
+                                tray.OpenMainWindowToTab(parsedTab);
                             }
                         }
                     }

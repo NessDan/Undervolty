@@ -68,11 +68,71 @@ $soakObj = Get-Prop $state 'soak' $null
 $soakHrs = [Math]::Round(([double](Get-Prop $soakObj 'cleanSecondsElapsed' 0.0)) / 3600.0, 2)
 $pbo = Get-Prop $state 'pboEnvelope' $null
 $crashCount = @(Get-Prop $state 'crashHistory' @()).Count
+$actBanner = Get-ActiveRunInfo -Config $cfg
+$bclkVal = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $state 'bclkMhz' 100.0))
+$peakFmaxVal = [int](Get-Prop $hw 'truePeakFmaxMhz' 0)
+
+function Get-BootTimeUtcForStatus {
+    try {
+        $osObj = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $osObj -and $null -ne $osObj.LastBootUpTime) { return $osObj.LastBootUpTime.ToUniversalTime() }
+    } catch {}
+    return [DateTime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64)
+}
+
+function Get-FreshTelemetrySuffix {
+    param([string]$CsvPath, [DateTime]$BootUtc, [int]$MaxAgeSec = 20)
+    if (-not (Test-Path -Path $CsvPath)) { return '' }
+    try {
+        $lastTelLine = Get-Content -Path $CsvPath -Tail 1 -ErrorAction SilentlyContinue
+        if ($lastTelLine -and $lastTelLine -notlike 'TimestampUtc*') {
+            $cols = $lastTelLine -split ','
+            if ($cols.Count -ge 8) {
+                $sampleDt = ConvertFrom-UtcTimestamp -Value $cols[0]
+                if ($sampleDt -le [DateTime]::MinValue) { return '' }
+                if ($sampleDt -lt $BootUtc) { return '' }
+                $ageSec = ([DateTime]::UtcNow - $sampleDt).TotalSeconds
+                if ($ageSec -gt $MaxAgeSec) { return '' }
+                $tC = $cols[$cols.Count - 5]
+                $eMhz = $cols[$cols.Count - 3]
+                return " | ${tC}C ${eMhz}MHz"
+            }
+        }
+    } catch {}
+    return ''
+}
+
+function Get-RecentRunEvents {
+    param([string]$EventsPath, [int]$Count = 5)
+    $list = [System.Collections.Generic.List[object]]::new()
+    if (-not (Test-Path -Path $EventsPath)) { return @() }
+    try {
+        $rawLines = @(Get-Content -Path $EventsPath -Tail $Count -ErrorAction SilentlyContinue)
+        foreach ($ln in $rawLines) {
+            if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+            try { $list.Add(($ln | ConvertFrom-Json)) } catch {}
+        }
+    } catch {}
+    return $list.ToArray()
+}
 
 Write-Host ""
 Write-Host "================ UNDERVOLTY AM5 STATUS ================" -ForegroundColor Cyan
 $statusColor = if ($statusStr -eq 'COMPLETED') { 'Green' } elseif ($statusStr -like 'ABORTED*') { 'Red' } else { 'Yellow' }
 Write-Host "Status        : $statusStr" -ForegroundColor $statusColor
+if ($actBanner.IsActive) {
+    $sessDesc = if ($actBanner.SessionId -eq 0) { 'Session 0 / SYSTEM' } elseif ($actBanner.SessionId -gt 0) { "Session $($actBanner.SessionId)" } else { $actBanner.Source }
+    $pidDesc = if (@($actBanner.Pids).Count -gt 0) { "PID $($actBanner.Pids -join ',')" } else { $actBanner.Source }
+    $hbStageDesc = if (-not [string]::IsNullOrWhiteSpace($actBanner.Stage)) { " | $($actBanner.Stage)" } else { '' }
+    Write-Host "Runner        : ACTIVE ($sessDesc, $pidDesc)$hbStageDesc" -ForegroundColor Green
+}
+elseif ($statusStr -eq 'RUNNING') {
+    Write-Host "Runner        : NOT ACTIVE (waiting for auto-resume or paused)" -ForegroundColor Yellow
+}
+$pauseReasonStr = [string](Get-Prop $state 'pauseReason' '')
+if ($statusStr -eq 'PAUSED' -and $pauseReasonStr -eq 'USER_LOGGED_IN') {
+    Write-Host "Pause Reason  : Auto-paused at CO=0 when you logged in (click Resume in Undervolty to continue)" -ForegroundColor Yellow
+}
 $abortReason = [string](Get-Prop $state 'abortReason' '')
 if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
     Write-Host "Abort Reason  : $abortReason" -ForegroundColor Red
@@ -80,6 +140,10 @@ if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
 Write-Host "Current Phase : $(Get-Prop $state 'currentPhase' '') (Stage: $($prog.ActiveStageLabel))" -ForegroundColor White
 Write-Host ("Progress      : {0}%  |  ETA: {1}  (Phase {2}/{3})" -f $prog.PercentComplete, $prog.EtaText, ([Math]::Min($prog.TotalPhases, $prog.PhaseIndex + 1)), $prog.TotalPhases) -ForegroundColor Cyan
 Write-Host "Profile       : $(Get-Prop $state 'profileName' $cfg.ProfileName)" -ForegroundColor White
+if ($bclkVal -ge 95.0 -and [Math]::Abs($bclkVal - 100.0) -ge 0.25) {
+    $peakNote = if ($peakFmaxVal -gt 0) { " (~${peakFmaxVal} MHz peak FMax)" } else { '' }
+    Write-Host ("eCLK / BCLK   : {0:F2} MHz{1}" -f $bclkVal, $peakNote) -ForegroundColor Yellow
+}
 $upgFrom = [string](Get-Prop $state 'upgradedFromProfile' '')
 if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
     Write-Host "Deepened From : $upgFrom (Phases 0-3 preserved)" -ForegroundColor Green
@@ -122,6 +186,18 @@ for ($i = 0; $i -lt $physCores; $i++) {
         "$(Get-Prop $c 'hardCrashes' 0) / $(Get-Prop $c 'softErrors' 0)")
 }
 Write-Host ""
+$recentEvs = @(Get-RecentRunEvents -EventsPath $cfg.Paths.EventsLog -Count 5)
+if ($recentEvs.Count -gt 0) {
+    Write-Host "Recent Events :" -ForegroundColor Cyan
+    foreach ($ev in $recentEvs) {
+        $evTs = ([string](Get-Prop $ev 'timestampUtc' '')).Replace('T', ' ')
+        if ($evTs.Length -gt 19) { $evTs = $evTs.Substring(11, 8) + 'Z' }
+        $evLvl = [string](Get-Prop $ev 'level' 'INFO')
+        $evClr = switch ($evLvl) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } 'SUCCESS' { 'Green' } default { 'Gray' } }
+        Write-Host ("  [{0}][{1}] {2}" -f $evTs, $evLvl, (Get-Prop $ev 'message' '')) -ForegroundColor $evClr
+    }
+    Write-Host ""
+}
 Write-Host "Dashboard : $($artifacts.HtmlDashboard)" -ForegroundColor Green
 Write-Host "Report    : $($artifacts.MarkdownReport)" -ForegroundColor Green
 $lanIpNow = Get-LocalLanIPv4
@@ -140,15 +216,23 @@ if ($OpenDashboard) {
 if ($Watch -and $statusStr -eq 'RUNNING') {
     [void](Disable-ConsoleQuickEdit)
     Write-Host ""
-    Write-Host "Monitoring live background run (updates in-place every 5s; press Ctrl+C to close this monitor)..." -ForegroundColor Gray
+    Write-Host "Monitoring live background run (updates every 2s with live events & fresh telemetry; press Ctrl+C to close)..." -ForegroundColor Gray
+    $bootUtcStatus = Get-BootTimeUtcForStatus
     $lastStagePrinted = ''
     $stageStartedAt = [DateTime]::UtcNow
     $inactivePolls = 0
     $attemptedAutoResume = $false
     $lastLineLen = 0
+    $lastSeenEventKey = ''
+    if ($recentEvs.Count -gt 0) {
+        $le0 = $recentEvs[$recentEvs.Count - 1]
+        $lastSeenEventKey = "$(Get-Prop $le0 'timestampUtc' '')|$(Get-Prop $le0 'eventType' '')"
+    }
 
+    $firstPoll = $true
     while ($true) {
-        Start-Sleep -Seconds 5
+        if (-not $firstPoll) { Start-Sleep -Seconds 2 }
+        $firstPoll = $false
         if (-not (Test-Path $cfg.Paths.StateFile)) { break }
         try {
             $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
@@ -160,13 +244,40 @@ if ($Watch -and $statusStr -eq 'RUNNING') {
             $stUpd = $rawUpd | ConvertFrom-Json -AsHashtable
             $stCode = [string](Get-Prop $stUpd 'status' '')
             $prUpd = Get-RunProgressSummary -State $stUpd
+            $crashUpd = @(Get-Prop $stUpd 'crashHistory' @()).Count
             $tsNow = [DateTime]::Now.ToString('HH:mm:ss')
+
+            # Stream any newly appended events.jsonl entries above the live status line
+            $tailEvs = @(Get-RecentRunEvents -EventsPath $cfg.Paths.EventsLog -Count 6)
+            if ($tailEvs.Count -gt 0) {
+                $startPrint = -1
+                if ([string]::IsNullOrWhiteSpace($lastSeenEventKey)) {
+                    $startPrint = $tailEvs.Count - 1
+                }
+                else {
+                    for ($ei = 0; $ei -lt $tailEvs.Count; $ei++) {
+                        $ek = "$(Get-Prop $tailEvs[$ei] 'timestampUtc' '')|$(Get-Prop $tailEvs[$ei] 'eventType' '')"
+                        if ($ek -eq $lastSeenEventKey) { $startPrint = $ei + 1; break }
+                    }
+                    if ($startPrint -lt 0) { $startPrint = 0 }
+                }
+                if ($startPrint -ge 0 -and $startPrint -lt $tailEvs.Count) {
+                    if ($lastLineLen -gt 0) { Write-Host ""; $lastLineLen = 0 }
+                    for ($ei = $startPrint; $ei -lt $tailEvs.Count; $ei++) {
+                        $ev = $tailEvs[$ei]
+                        $evLvl = [string](Get-Prop $ev 'level' 'INFO')
+                        $evClr = switch ($evLvl) { 'ERROR' { 'Red' } 'WARN' { 'Yellow' } 'SUCCESS' { 'Green' } default { 'DarkCyan' } }
+                        Write-Host ("[$tsNow][EVENT/$evLvl] $(Get-Prop $ev 'message' '')") -ForegroundColor $evClr
+                        $lastSeenEventKey = "$(Get-Prop $ev 'timestampUtc' '')|$(Get-Prop $ev 'eventType' '')"
+                    }
+                }
+            }
 
             # Check whether a live orchestrator process is actually running!
             $actInfo = Get-ActiveRunInfo -Config $cfg
             if ($stCode -eq 'RUNNING' -and (-not $actInfo.IsActive)) {
                 $inactivePolls++
-                if ($inactivePolls -ge 3) {
+                if ($inactivePolls -ge 8) {
                     if ($lastLineLen -gt 0) { Write-Host "" }
                     Write-Host "[$tsNow][WARN] Background Undervolty runner is NOT active (post-crash auto-resume did not start)." -ForegroundColor Yellow
                     if (-not $NoAutoResume -and (-not $attemptedAutoResume)) {
@@ -190,7 +301,7 @@ if ($Watch -and $statusStr -eq 'RUNNING') {
                             } catch {}
                         }
                     }
-                    Write-Host "Run is waiting to resume — open Run-Undervolty.bat and choose your profile to resume where it left off." -ForegroundColor Yellow
+                    Write-Host "Run is waiting to resume — open Undervolty or Run-Undervolty.bat to resume where it left off." -ForegroundColor Yellow
                     break
                 }
             }
@@ -198,23 +309,16 @@ if ($Watch -and $statusStr -eq 'RUNNING') {
                 $inactivePolls = 0
             }
 
-            # Pull latest live Tctl & Effective clock from logs\telemetry.csv if available
-            $telSuffix = ''
-            if (Test-Path -Path $cfg.Paths.TelemetryCsv) {
-                try {
-                    $lastTelLine = Get-Content -Path $cfg.Paths.TelemetryCsv -Tail 1 -ErrorAction SilentlyContinue
-                    if ($lastTelLine -and $lastTelLine -notlike 'TimestampUtc*') {
-                        $cols = $lastTelLine -split ','
-                        if ($cols.Count -ge 8) {
-                            $tC = $cols[$cols.Count - 5]
-                            $eMhz = $cols[$cols.Count - 3]
-                            $telSuffix = " | ${tC}C ${eMhz}MHz"
-                        }
-                    }
-                } catch {}
+            # Only show live telemetry when sample is fresh (<= 20s old and from current boot!)
+            $telSuffix = Get-FreshTelemetrySuffix -CsvPath $cfg.Paths.TelemetryCsv -BootUtc $bootUtcStatus -MaxAgeSec 20
+            $liveStageLbl = if ($actInfo.IsActive -and (-not [string]::IsNullOrWhiteSpace($actInfo.Stage)) -and ($actInfo.Stage -match 'settle|countdown|recovery|Paused')) {
+                $actInfo.Stage
+            } else {
+                $prUpd.ActiveStageLabel
             }
+            $runnerTag = if ($actInfo.IsActive -and $actInfo.SessionId -eq 0) { ' [S0]' } elseif ($actInfo.IsActive) { ' [LIVE]' } else { '' }
 
-            $stageKey = "$stCode|$($prUpd.ActiveStageLabel)"
+            $stageKey = "$stCode|$liveStageLbl"
             if ($stageKey -ne $lastStagePrinted) {
                 if ($lastLineLen -gt 0) { Write-Host "" }
                 $lastStagePrinted = $stageKey
@@ -223,14 +327,14 @@ if ($Watch -and $statusStr -eq 'RUNNING') {
             }
 
             $elapsedStageSec = [int][Math]::Max(0, ([DateTime]::UtcNow - $stageStartedAt).TotalSeconds)
-            $line = "[{0}] Status={1} | {2}% | ETA: {3} | {4} ({5}s{6})" -f $tsNow, $stCode, $prUpd.PercentComplete, $prUpd.EtaText, $prUpd.ActiveStageLabel, $elapsedStageSec, $telSuffix
+            $line = "[{0}]{1} {2} | {3}% | Crashes={4} | {5} ({6}s{7})" -f $tsNow, $runnerTag, $stCode, $prUpd.PercentComplete, $crashUpd, $liveStageLbl, $elapsedStageSec, $telSuffix
             $pad = if ($lastLineLen -gt $line.Length) { ' ' * ($lastLineLen - $line.Length) } else { '' }
             Write-Host -NoNewline "`r$line$pad" -ForegroundColor Cyan
             $lastLineLen = $line.Length
 
             if ($stCode -ne 'RUNNING') {
                 Write-Host ""
-                Write-Host "Run transitioned to '$stCode'! View full results at http://localhost:$Port or reports\FINAL_REPORT.md." -ForegroundColor Green
+                Write-Host "Run transitioned to '$stCode'! View full results in Undervolty, http://localhost:$Port, or reports\FINAL_REPORT.md." -ForegroundColor Green
                 break
             }
         } catch {}

@@ -67,11 +67,16 @@ namespace Undervolty.App
         }
 
         public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray)
-            : this(repoRoot, stateDirOverride, startHiddenInTray, true)
+            : this(repoRoot, stateDirOverride, startHiddenInTray, true, -1)
         {
         }
 
         public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray, bool showTrayIcon)
+            : this(repoRoot, stateDirOverride, startHiddenInTray, showTrayIcon, -1)
+        {
+        }
+
+        public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray, bool showTrayIcon, int initialTab)
         {
             _repoRoot = repoRoot;
             _stateDirOverride = stateDirOverride;
@@ -124,7 +129,7 @@ namespace Undervolty.App
             }
             else
             {
-                OpenMainWindow();
+                OpenMainWindowToTab(initialTab);
                 EnsureMainForm().BeginInvoke((Action)delegate { EnsureMainForm().ShowCrashDialogIfNeeded(false); });
             }
         }
@@ -597,7 +602,10 @@ namespace Undervolty.App
             if (cpu.Length > 34) cpu = cpu.Substring(0, 34);
             _hdrCpuItem.Text = cpu;
 
-            if (snap.State.Cores.Count > 0)
+            bool isCompleted = snap.State.HasState && string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool isAborted = snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+
+            if (isCompleted && snap.State.Cores.Count > 0)
             {
                 double sum = 0.0;
                 for (int i = 0; i < snap.State.Cores.Count; i++) sum += snap.State.Cores[i].FinalRecommendedCo;
@@ -609,6 +617,10 @@ namespace Undervolty.App
                     snap.State.UserSafetyAddCo,
                     snap.HealthBadgeText);
             }
+            else if (isAborted)
+            {
+                _hdrCoItem.Text = "Status: " + snap.HealthBadgeText + " (no verified CO)";
+            }
             else
             {
                 _hdrCoItem.Text = "Status: " + snap.HealthBadgeText;
@@ -617,8 +629,8 @@ namespace Undervolty.App
             int[] margins = new int[] { 0, 1, 2, 3, 5 };
             for (int i = 0; i < margins.Length; i++)
             {
-                _marginItems[i].Checked = (snap.State.HasState && snap.State.UserSafetyAddCo == margins[i]);
-                _marginItems[i].Enabled = snap.State.HasState;
+                _marginItems[i].Checked = (isCompleted && snap.State.UserSafetyAddCo == margins[i]);
+                _marginItems[i].Enabled = isCompleted;
             }
             _pauseStockItem.Enabled = snap.State.HasState;
             RebuildSwitchProfileSubmenu(snap);
@@ -653,7 +665,7 @@ namespace Undervolty.App
             _hasIconState = true;
 
             Color accent = DarkTheme.GetStateAccentColor(state);
-            bool showDot = (state == TrayHealthState.WarningCrashHold || state == TrayHealthState.CpuChanged || state == TrayHealthState.Running);
+            bool showDot = (state == TrayHealthState.WarningCrashHold || state == TrayHealthState.Aborted || state == TrayHealthState.CpuChanged || state == TrayHealthState.Running);
             Icon nextIcon = DarkTheme.CreateBoltIcon(32, accent, showDot);
             Icon oldIcon = _currentTrayIcon;
             _currentTrayIcon = nextIcon;

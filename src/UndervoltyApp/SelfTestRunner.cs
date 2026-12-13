@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace Undervolty.App
@@ -35,7 +37,8 @@ namespace Undervolty.App
                 check(StateService.ResolveEffectiveCo(-3, 2, 5) == 0, "co_clamp_zero_combined_delta");
                 check(StateService.ResolveEffectiveCo(-45, 0, -10) == -50, "co_clamp_neg50");
                 check(StateService.ResolveEffectiveCo(2, 2, 0) == 4, "co_positive_base_allowed");
-                check(StateService.ResolveEffectiveCo(5, 10, 0) == 10, "co_clamp_pos10");
+                check(StateService.ResolveEffectiveCo(5, 10, 0) == 15, "co_positive_eclk_not_truncated_at_10");
+                check(StateService.ResolveEffectiveCo(20, 15, 0) == 30, "co_clamp_pos30");
 
                 // 2. JSON parser/writer atomic roundtrip + state/post_crash_alert/boot_auto_apply parsing
                 string stateFile = Path.Combine(tempRoot, "state.json");
@@ -546,6 +549,220 @@ namespace Undervolty.App
                     !closedSnap.IsRunActive &&
                     string.Equals(closedSnap.State.Status, "PAUSED", StringComparison.OrdinalIgnoreCase),
                     "console_close_marker_marks_running_as_paused");
+
+                // 19. Live BCLK ratio math & spread-spectrum normalization
+                check(
+                    Math.Abs(StateService.ComputeEffectiveBclkMhz(4431.0, 4200.0) - 105.5) < 0.001 &&
+                    Math.Abs(StateService.ComputeEffectiveBclkMhz(4192.0, 4200.0) - 100.0) < 0.001 &&
+                    Math.Abs(StateService.ComputeEffectiveBclkMhz(0.0, 4200.0) - 100.0) < 0.001,
+                    "bclk_effective_ratio_and_normalization");
+
+                // 20. ABORTED_BASELINE_UNSTABLE safety: Aborted health state, NO roughLimit fallback, HasApplyScript=false,
+                //     SaveCurrentAsNamedProfile & ActivateSavedProfile reject aborted states, and MainForm disables Apply/Save + shows banner
+                string abortedRoot = Path.Combine(tempRoot, "aborted_safety_root");
+                string abortedStateDir = Path.Combine(abortedRoot, "state");
+                string abortedReportsDir = Path.Combine(abortedRoot, "reports");
+                string abortedProfilesDir = Path.Combine(abortedRoot, "profiles");
+                Directory.CreateDirectory(abortedStateDir);
+                Directory.CreateDirectory(abortedReportsDir);
+                Directory.CreateDirectory(abortedProfilesDir);
+                // Plant a stale Apply-FinalOverclock.ps1 from an older run to prove Undervolty ignores it while ABORTED
+                File.WriteAllText(Path.Combine(abortedReportsDir, "Apply-FinalOverclock.ps1"), "# STALE -36 SCRIPT", Encoding.UTF8);
+                int hostCoresAbort = liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6;
+                StringBuilder abortCoresJson = new StringBuilder();
+                abortCoresJson.Append("{");
+                for (int ci = 0; ci < hostCoresAbort; ci++)
+                {
+                    if (ci > 0) abortCoresJson.Append(",");
+                    abortCoresJson.AppendFormat(
+                        CultureInfo.InvariantCulture,
+                        "\"{0}\":{{\"logicalCore\":{0},\"physicalSlot\":{0},\"ccd\":0,\"cppcPerfRank\":208,\"roughLimit\":-8,\"perfKnee\":-8,\"deepCandidate\":5,\"deepIsolatedLimit\":null,\"combinedLimit\":null,\"finalRecommendedCo\":null}}",
+                        ci);
+                }
+                abortCoresJson.Append("}");
+                string abortedStateJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"status\":\"ABORTED_BASELINE_UNSTABLE\",\"abortCategory\":\"ECLK_FREQUENCY_CEILING\",\"abortReason\":\"Core 0 hit CO=+5 at 5222 MHz\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase4_DeepIsolated\",\"bclkMhz\":105.5,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false,\"coMax\":5,\"bclkMhz\":105.5,\"truePeakFmaxMhz\":5222}},\"cores\":{3}}}",
+                    escapedCpu,
+                    liveCpuNow.Cpuid ?? string.Empty,
+                    hostCoresAbort,
+                    abortCoresJson.ToString());
+                File.WriteAllText(Path.Combine(abortedStateDir, "state.json"), abortedStateJson, Encoding.UTF8);
+                AppSnapshot abortedSnap = StateService.LoadSnapshot(abortedRoot, abortedStateDir, false);
+                string saveAbortErr;
+                SavedProfileEntry abortSaved = StateService.SaveCurrentAsNamedProfile(abortedStateDir, abortedProfilesDir, "Bad Abort", "", 105.5, null, out saveAbortErr);
+                // Also test ActivateSavedProfile rejecting a manually crafted aborted profile file
+                string badProfJson = "{\"schemaVersion\":1,\"id\":\"bad-abort\",\"name\":\"Bad Abort\",\"bclkMhz\":105.5,\"cpuName\":\"" + escapedCpu + "\",\"cpuid\":\"" + (liveCpuNow.Cpuid ?? string.Empty) + "\",\"physicalCores\":" + hostCoresAbort.ToString(CultureInfo.InvariantCulture) + ",\"state\":" + abortedStateJson + "}";
+                File.WriteAllText(Path.Combine(abortedProfilesDir, "bad-abort.json"), badProfJson, Encoding.UTF8);
+                string actAbortErr;
+                bool actAbortOk = StateService.ActivateSavedProfile(abortedRoot, abortedStateDir, abortedProfilesDir, "bad-abort", 0, true, liveCpuNow, false, out actAbortErr);
+                bool formAbortSafe = false;
+                using (MainForm abortedForm = new MainForm(abortedRoot, abortedStateDir, false, true))
+                {
+                    formAbortSafe = abortedForm.IsAbortedBannerVisible &&
+                        !abortedForm.IsApplyCurveEnabled &&
+                        !abortedForm.IsQuickSaveProfileEnabled &&
+                        !abortedForm.IsVaultSaveCurrentEnabled;
+                }
+                check(
+                    abortedSnap != null &&
+                    abortedSnap.HealthState == TrayHealthState.Aborted &&
+                    !abortedSnap.HasApplyScript &&
+                    abortedSnap.State.Cores.Count == hostCoresAbort &&
+                    !abortedSnap.State.Cores[0].HasVerifiedCo &&
+                    abortedSnap.State.Cores[0].FinalRecommendedCo == 0 &&
+                    string.IsNullOrEmpty(abortedSnap.State.CoSummary) &&
+                    abortSaved == null &&
+                    !string.IsNullOrEmpty(saveAbortErr) &&
+                    !actAbortOk &&
+                    !string.IsNullOrEmpty(actAbortErr) &&
+                    formAbortSafe,
+                    "aborted_state_safety_blocks_roughlimit_stale_apply_and_save");
+
+                // 21. IPC --tab OPEN command formatting, parsing, AND real NamedPipe roundtrip
+                int parsedTab0, parsedTab1, parsedTabClamped;
+                bool pOpen = Program.TryParseIpcOpenCommand("OPEN", out parsedTab0);
+                bool pOpen1 = Program.TryParseIpcOpenCommand("OPEN:1", out parsedTab1);
+                bool pOpenClamp = Program.TryParseIpcOpenCommand("OPEN:99", out parsedTabClamped);
+                string testPipe = "UndervoltySelfTestPipe_" + Guid.NewGuid().ToString("N");
+                int receivedPipeTab = -99;
+                bool receivedPipeOk = false;
+                ManualResetEvent pipeReady = new ManualResetEvent(false);
+                ManualResetEvent pipeDone = new ManualResetEvent(false);
+                Thread srvThread = new Thread(delegate()
+                {
+                    try
+                    {
+                        using (NamedPipeServerStream srv = new NamedPipeServerStream(testPipe, PipeDirection.In, 1))
+                        {
+                            pipeReady.Set();
+                            srv.WaitForConnection();
+                            using (StreamReader srPipe = new StreamReader(srv, Encoding.UTF8))
+                            {
+                                string line = (srPipe.ReadLine() ?? string.Empty).Trim();
+                                receivedPipeOk = Program.TryParseIpcOpenCommand(line, out receivedPipeTab);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        pipeReady.Set();
+                    }
+                    finally
+                    {
+                        pipeDone.Set();
+                    }
+                });
+                srvThread.IsBackground = true;
+                srvThread.Start();
+                pipeReady.WaitOne(2000);
+                Program.SignalExistingInstance(testPipe, 1);
+                bool pipeJoined = pipeDone.WaitOne(3000);
+                pipeReady.Dispose();
+                pipeDone.Dispose();
+                check(
+                    Program.FormatIpcOpenCommand(-1) == "OPEN" &&
+                    Program.FormatIpcOpenCommand(1) == "OPEN:1" &&
+                    pOpen && parsedTab0 == -1 &&
+                    pOpen1 && parsedTab1 == 1 &&
+                    pOpenClamp && parsedTabClamped == 3 &&
+                    pipeJoined && receivedPipeOk && receivedPipeTab == 1,
+                    "ipc_open_tab_command_parsing_and_named_pipe_roundtrip");
+
+                // 22. Cloud Vault positive eCLK CO (+15/+18) roundtrip without +10/+15 truncation + hw.bclkMhz/coMax preservation
+                Dictionary<string, object> eclkRawCores = new Dictionary<string, object>();
+                Dictionary<string, object> ec0 = new Dictionary<string, object>();
+                ec0["logicalCore"] = 0; ec0["physicalSlot"] = 0; ec0["ccd"] = 0; ec0["cppcPerfRank"] = 208;
+                ec0["discoveredFinalCo"] = 15; ec0["userAdjustCo"] = 3; ec0["finalRecommendedCo"] = 18;
+                eclkRawCores["0"] = ec0;
+                Dictionary<string, object> ec1 = new Dictionary<string, object>();
+                ec1["logicalCore"] = 1; ec1["physicalSlot"] = 1; ec1["ccd"] = 0; ec1["cppcPerfRank"] = 196;
+                ec1["discoveredFinalCo"] = 14; ec1["userAdjustCo"] = 0; ec1["finalRecommendedCo"] = 14;
+                eclkRawCores["1"] = ec1;
+                Dictionary<string, object> eclkRawState = new Dictionary<string, object>();
+                eclkRawState["status"] = "COMPLETED";
+                eclkRawState["safetyBufferCo"] = 1;
+                eclkRawState["userSafetyAddCo"] = 0;
+                eclkRawState["bclkMhz"] = 105.5;
+                eclkRawState["cores"] = eclkRawCores;
+                SavedProfileEntry eclkProf = new SavedProfileEntry();
+                eclkProf.Id = "eclk-105-pos";
+                eclkProf.Name = "BCLK2 105.5 Positive";
+                eclkProf.BclkMhz = 105.5;
+                eclkProf.CpuName = "AMD Ryzen 5 8400F";
+                eclkProf.Cpuid = "0x00A70F52";
+                eclkProf.PhysicalCores = 2;
+                eclkProf.Ccds = 1;
+                eclkProf.AvgCo = 16.0;
+                eclkProf.CoSummary = "0:18,1:14";
+                eclkProf.RawState = eclkRawState;
+                Dictionary<string, object> eclkCloudPayload = StateService.BuildCloudVaultSavePayload(eclkProf, new string('a', 64));
+                object[] eclkPayloadCores = eclkCloudPayload.ContainsKey("cores") ? eclkCloudPayload["cores"] as object[] : null;
+                IDictionary<string, object> eclkC0 = (eclkPayloadCores != null && eclkPayloadCores.Length > 0) ? eclkPayloadCores[0] as IDictionary<string, object> : null;
+                CloudVaultProfile eclkRestInput = new CloudVaultProfile();
+                eclkRestInput.ProfileSlug = "eclk-105-pos";
+                eclkRestInput.ProfileLabel = "BCLK2 105.5 Positive";
+                eclkRestInput.BclkMhz = 105.5;
+                eclkRestInput.CpuName = "AMD Ryzen 5 8400F";
+                eclkRestInput.Cpuid = "0x00A70F52";
+                eclkRestInput.PhysicalCores = 2;
+                eclkRestInput.Ccds = 1;
+                eclkRestInput.Payload = eclkCloudPayload;
+                Dictionary<string, object> eclkRestState = StateService.ReconstructStateFromCloudVaultProfile(eclkRestInput);
+                IDictionary<string, object> eclkRestHw = eclkRestState["hardware"] as IDictionary<string, object>;
+                string eclkQrUrl = QrMatrix.BuildBiosCheatSheetUrl("ASUS", new int[] { 25, -10 }, 105, 92);
+                check(
+                    eclkC0 != null &&
+                    Convert.ToInt32(eclkC0["discoveredFinalCo"], CultureInfo.InvariantCulture) == 15 &&
+                    Convert.ToInt32(eclkC0["finalRecommendedCo"], CultureInfo.InvariantCulture) == 18 &&
+                    Math.Abs(Convert.ToDouble(eclkCloudPayload["avgFinalCo"], CultureInfo.InvariantCulture) - 16.0) < 0.01 &&
+                    eclkRestHw != null &&
+                    Math.Abs(Convert.ToDouble(eclkRestHw["bclkMhz"], CultureInfo.InvariantCulture) - 105.5) < 0.01 &&
+                    Convert.ToInt32(eclkRestHw["coMax"], CultureInfo.InvariantCulture) >= 18 &&
+                    eclkQrUrl.IndexOf("h=9976", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "cloud_vault_and_qr_positive_eclk_co_roundtrip_no_pos10_clamp");
+
+                // 23. Health state distinguishes PAUSED+USER_LOGGED_IN and BCLK_DRIFT_HOLD from READY/ACTIVE
+                string pausedRoot = Path.Combine(tempRoot, "paused_health_root");
+                string pausedStateDir = Path.Combine(pausedRoot, "state");
+                Directory.CreateDirectory(pausedStateDir);
+                File.WriteAllText(
+                    Path.Combine(pausedStateDir, "state.json"),
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"status\":\"PAUSED\",\"pauseReason\":\"USER_LOGGED_IN\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase4_DeepIsolated\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false,\"coMax\":15,\"bclkMhz\":105.5}},\"cores\":{3}}}",
+                        escapedCpu,
+                        liveCpuNow.Cpuid ?? string.Empty,
+                        hostCoresAbort,
+                        abortCoresJson.ToString()),
+                    Encoding.UTF8);
+                AppSnapshot pausedSnap = StateService.LoadSnapshot(pausedRoot, pausedStateDir, false);
+
+                string bclkHoldRoot = Path.Combine(tempRoot, "bclk_hold_root");
+                string bclkHoldStateDir = Path.Combine(bclkHoldRoot, "state");
+                Directory.CreateDirectory(bclkHoldStateDir);
+                File.WriteAllText(
+                    Path.Combine(bclkHoldStateDir, "state.json"),
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false,\"coMax\":5,\"bclkMhz\":100.0}},\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36}}}}}}",
+                        escapedCpu,
+                        liveCpuNow.Cpuid ?? string.Empty,
+                        hostCoresAbort),
+                    Encoding.UTF8);
+                File.WriteAllText(
+                    Path.Combine(bclkHoldStateDir, "boot_auto_apply.json"),
+                    "{\"installed\":true,\"status\":\"ACTIVE\",\"lastGuardStatus\":\"BCLK_DRIFT_HOLD\",\"bclkMhz\":100.0}",
+                    Encoding.UTF8);
+                AppSnapshot bclkHoldSnap = StateService.LoadSnapshot(bclkHoldRoot, bclkHoldStateDir, false);
+                check(
+                    pausedSnap != null &&
+                    pausedSnap.HealthState == TrayHealthState.PausedAtStock &&
+                    string.Equals(pausedSnap.HealthBadgeText, "PAUSED ON LOGON", StringComparison.Ordinal) &&
+                    bclkHoldSnap != null &&
+                    bclkHoldSnap.HealthState == TrayHealthState.PausedAtStock &&
+                    bclkHoldSnap.HealthBadgeText.IndexOf("BCLK DRIFT", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "health_state_paused_on_logon_and_bclk_drift_hold");
             }
             catch (Exception ex)
             {

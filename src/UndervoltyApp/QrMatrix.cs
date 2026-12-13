@@ -394,7 +394,7 @@ namespace Undervolty.App
                 StringBuilder hex = new StringBuilder(n * 2);
                 for (int i = 0; i < n; i++)
                 {
-                    int clamped = Math.Max(-60, Math.Min(20, coreOffsets[i]));
+                    int clamped = Math.Max(-60, Math.Min(30, coreOffsets[i]));
                     hex.Append((clamped + 128).ToString("x2", CultureInfo.InvariantCulture));
                 }
                 coParam = "h=" + hex.ToString();

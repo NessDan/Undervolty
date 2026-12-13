@@ -656,6 +656,89 @@ function Test-LocalTcpPortOpen {
     }
 }
 
+function Clear-OrphanedTempFiles {
+    param(
+        [Parameter(Mandatory)][string]$StateDir,
+        [int]$MinAgeSeconds = 15
+    )
+    if ([string]::IsNullOrWhiteSpace($StateDir) -or (-not (Test-Path -Path $StateDir))) { return 0 }
+    $removed = 0
+    try {
+        $cutoffUtc = [DateTime]::UtcNow.AddSeconds(-[Math]::Max(0, $MinAgeSeconds))
+        $tmpFiles = @(Get-ChildItem -Path $StateDir -Filter '*.tmp.*' -File -ErrorAction SilentlyContinue)
+        foreach ($tf in $tmpFiles) {
+            try {
+                $shouldDelete = ($tf.LastWriteTimeUtc -le $cutoffUtc)
+                if (-not $shouldDelete -and $tf.Name -match '\.tmp\.(\d+)\.') {
+                    $ownerPid = [int]$Matches[1]
+                    if ($ownerPid -gt 0 -and $ownerPid -ne $PID) {
+                        $p = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                        if ($null -eq $p) { $shouldDelete = $true }
+                    }
+                }
+                if ($shouldDelete) {
+                    Remove-Item -Path $tf.FullName -Force -ErrorAction Stop
+                    $removed++
+                }
+            } catch {}
+        }
+    } catch {}
+    return $removed
+}
+
+$script:LiveNominalMaxClockMhzCache = 0
+
+function Get-LiveEffectiveBclkMhz {
+    param(
+        [Nullable[double]]$MockRegMhz = $null,
+        [Nullable[double]]$MockMaxClockMhz = $null
+    )
+    $regMhz = 0.0
+    $maxClockMhz = 0.0
+
+    if ($null -ne $MockRegMhz -or $null -ne $MockMaxClockMhz) {
+        if ($null -ne $MockRegMhz) { $regMhz = [double]$MockRegMhz }
+        if ($null -ne $MockMaxClockMhz) { $maxClockMhz = [double]$MockMaxClockMhz }
+    }
+    else {
+        try {
+            $cpuReg = Get-ItemProperty -Path 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name '~MHz' -ErrorAction SilentlyContinue
+            if ($null -ne $cpuReg) {
+                $rawM = Get-Prop $cpuReg '~MHz' 0
+                if ($null -ne $rawM) { $regMhz = [double]$rawM }
+            }
+        } catch {}
+
+        if ($script:LiveNominalMaxClockMhzCache -gt 0) {
+            $maxClockMhz = [double]$script:LiveNominalMaxClockMhzCache
+        }
+        else {
+            try {
+                $wmiCpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($null -ne $wmiCpu) {
+                    $mc = [int](Get-Prop $wmiCpu 'MaxClockSpeed' 0)
+                    if ($mc -gt 0) {
+                        $script:LiveNominalMaxClockMhzCache = $mc
+                        $maxClockMhz = [double]$mc
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    if ($regMhz -le 0.0 -or $maxClockMhz -le 0.0) {
+        return 100.0
+    }
+    $ratioBclk = [Math]::Round(100.0 * ($regMhz / $maxClockMhz), 3)
+    if ($ratioBclk -lt 95.0 -or $ratioBclk -gt 120.0) {
+        return 100.0
+    }
+    if ([Math]::Abs($ratioBclk - 100.0) -lt 0.25) {
+        return 100.0
+    }
+    return $ratioBclk
+}
+
 function Set-ActiveRunHeartbeat {
     param(
         [Parameter(Mandatory)]$Config,
@@ -664,8 +747,12 @@ function Set-ActiveRunHeartbeat {
     )
     try {
         $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
+        $sessId = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { -1 }
+        $who = try { [Security.Principal.WindowsIdentity]::GetCurrent().Name } catch { '' }
         $data = [ordered]@{
             pid         = $PID
+            sessionId   = $sessId
+            principal   = $who
             profileName = $ProfileName
             stage       = $Stage
             updatedUtc  = [DateTime]::UtcNow.ToString('O')
@@ -781,8 +868,11 @@ function Get-ActiveRunInfo {
                             return [PSCustomObject]@{
                                 IsActive    = $true
                                 Pids        = @($hbPid)
+                                SessionId   = [int](Get-Prop $hb 'sessionId' -1)
+                                Principal   = [string](Get-Prop $hb 'principal' '')
                                 ProfileName = [string](Get-Prop $hb 'profileName' '')
                                 Stage       = [string](Get-Prop $hb 'stage' 'Running')
+                                UpdatedUtc  = [string](Get-Prop $hb 'updatedUtc' '')
                                 Source      = 'heartbeat'
                             }
                         }
@@ -799,8 +889,11 @@ function Get-ActiveRunInfo {
             return [PSCustomObject]@{
                 IsActive    = $true
                 Pids        = @($wmiProcs | ForEach-Object { [int]$_.ProcessId })
+                SessionId   = -1
+                Principal   = ''
                 ProfileName = ''
                 Stage       = ''
+                UpdatedUtc  = ''
                 Source      = 'wmi'
             }
         }
@@ -826,8 +919,11 @@ function Get-ActiveRunInfo {
                         return [PSCustomObject]@{
                             IsActive    = $true
                             Pids        = @()
+                            SessionId   = -1
+                            Principal   = ''
                             ProfileName = [string](Get-Prop $stObj 'profileName' '')
                             Stage       = [string](Get-Prop $stObj 'currentPhase' 'Running')
+                            UpdatedUtc  = [string](Get-Prop $stObj 'updatedUtc' '')
                             Source      = 'state-fresh'
                         }
                     }
@@ -839,8 +935,11 @@ function Get-ActiveRunInfo {
     return [PSCustomObject]@{
         IsActive    = $false
         Pids        = @()
+        SessionId   = -1
+        Principal   = ''
         ProfileName = ''
         Stage       = ''
+        UpdatedUtc  = ''
         Source      = 'none'
     }
 }
@@ -1197,12 +1296,11 @@ function Build-RunHistoryEntry {
             $finRec = Get-Prop $cs 'finalRecommendedCo' $null
             $combLim = Get-Prop $cs 'combinedLimit' $null
             $deepLim = Get-Prop $cs 'deepIsolatedLimit' $null
-            $roughLim = Get-Prop $cs 'roughLimit' $null
             $finalCo = if ($null -ne $finRec) { [int]$finRec }
                        elseif ($null -ne $combLim) { [Math]::Min($coMax, [int]$combLim + $buf) }
                        elseif ($null -ne $deepLim) { [Math]::Min($coMax, [int]$deepLim + $buf) }
-                       elseif ($null -ne $roughLim) { [int]$roughLim }
-                       else { 0 }
+                       else { $null }
+            if ($null -eq $finalCo) { continue }
             $coNums.Add($finalCo)
             $coPairs.Add("${i}:${finalCo}")
             $totHard += [int](Get-Prop $cs 'hardCrashes' 0)
@@ -1625,7 +1723,7 @@ function Resolve-EffectiveCoreCo {
     if ($DiscoveredFinalCo -le 0 -and $delta -ge 0) {
         return [int][Math]::Min(0, [Math]::Max(-50, $DiscoveredFinalCo + $delta))
     }
-    return [int][Math]::Min(10, [Math]::Max(-50, $DiscoveredFinalCo + $delta))
+    return [int][Math]::Min(30, [Math]::Max(-50, $DiscoveredFinalCo + $delta))
 }
 
 function Set-SafetyMarginDial {
@@ -1648,6 +1746,11 @@ function Set-SafetyMarginDial {
         if ($null -eq $state) {
             throw "Failed to parse state file '$stPath'."
         }
+    }
+
+    $stStatus = [string](Get-Prop $state 'status' '')
+    if ($stStatus -ne 'COMPLETED') {
+        throw "Refusing to apply Safety Margin Dial to non-COMPLETED state (status='$stStatus'). Finish a tuning run or activate a verified saved profile first."
     }
 
     $parsedAdjust = @{}
@@ -1685,7 +1788,7 @@ function Set-SafetyMarginDial {
         $cs = Get-Prop $coresMap "$i" $null
         if ($null -eq $cs) { continue }
 
-        # Backfill discoveredFinalCo from legacy finalRecommendedCo (or combined/deep/rough) without overwriting once recorded!
+        # Backfill discoveredFinalCo from legacy finalRecommendedCo (or combined/deep — NEVER unverified roughLimit!)
         $disc = Get-Prop $cs 'discoveredFinalCo' $null
         if ($null -eq $disc) {
             $legacyFin = Get-Prop $cs 'finalRecommendedCo' $null
@@ -1695,10 +1798,8 @@ function Set-SafetyMarginDial {
             else {
                 $comb = Get-Prop $cs 'combinedLimit' $null
                 $deep = Get-Prop $cs 'deepIsolatedLimit' $null
-                $rough = Get-Prop $cs 'roughLimit' $null
                 $disc = if ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $buf) }
                         elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $buf) }
-                        elseif ($null -ne $rough) { [int]$rough }
                         else { 0 }
             }
             $cs['discoveredFinalCo'] = [int]$disc
@@ -1961,6 +2062,8 @@ function Get-BootAutoApplyStatus {
     $statusLabel = 'Not Installed'
     $detail = 'Boot Auto-Apply is not installed.'
 
+    $metaLastGuard = if ($null -ne $meta) { [string](Get-Prop $meta 'lastGuardStatus' '') } else { '' }
+    $metaDetail = if ($null -ne $meta) { [string](Get-Prop $meta 'detail' '') } else { '' }
     if ($guardStatus -eq 'POST_CRASH_HOLD' -or $postCrashActive) {
         $effectiveState = 'POST_CRASH_HOLD'
         $isActive = $false
@@ -2003,6 +2106,13 @@ function Get-BootAutoApplyStatus {
         $severity = 'muted'
         $statusLabel = 'Not Installed'
         $detail = 'Boot Auto-Apply is not installed.'
+    }
+    elseif ($metaLastGuard -eq 'BCLK_DRIFT_HOLD') {
+        $effectiveState = 'BCLK_DRIFT_HOLD'
+        $isActive = $false
+        $severity = 'warn'
+        $statusLabel = 'HELD AT CO=0 (BCLK DRIFT)'
+        $detail = if (-not [string]::IsNullOrWhiteSpace($metaDetail)) { $metaDetail } else { 'Live BIOS BCLK/eCLK differs from the tuned boot profile by >= 0.5 MHz; keeping safe stock CO=0.' }
     }
     elseif (-not $startupApprovedEnabled) {
         $effectiveState = 'PAUSED_TASK_MANAGER'

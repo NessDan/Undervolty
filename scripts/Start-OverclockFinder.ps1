@@ -45,6 +45,7 @@ param(
     [string]$SimInjectRebootPhase = '',
     [switch]$SimInjectBaselineFail,
     [switch]$SimInjectPhase4CeilingFail,
+    [double]$SimBclkMhz = 100.0,
     [string]$StatePathOverride = '',
     [string]$RuntimeRootOverride = ''
 )
@@ -288,11 +289,17 @@ else {
 
     if ($ResumeOnly) {
         $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        Write-BootResumeLog "Woke via -ResumeOnly (Principal=$who, Session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId), Profile=$Profile)."
+        $curSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        Write-BootResumeLog "Woke via -ResumeOnly (Principal=$who, Session=$curSessionId, Profile=$Profile)."
+        if ($curSessionId -eq 0) {
+            Set-Session0DesktopGuard -Enabled $true
+        }
     }
 
+    [void](Clear-OrphanedTempFiles -StateDir $cfg.Paths.StateDir)
+
     # Publish cross-elevation active-run heartbeat immediately (even during first-run Auto-Setup!)
-    Set-ActiveRunHeartbeat -Config $cfg -ProfileName $Profile -Stage 'Initializing / Auto-Setup'
+    Set-ActiveRunHeartbeat -Config $cfg -ProfileName $Profile -Stage $(if ($ResumeOnly) { 'Post-crash recovery: inspecting state' } else { 'Initializing / Auto-Setup' })
 }
 
 # --- Helpers ---
@@ -517,6 +524,51 @@ function Test-StopRequested {
     return (Test-Path (Join-Path $cfg.Paths.StateDir 'stop.requested'))
 }
 
+function Remove-StaleApplyScript {
+    param([string]$Reason = '')
+    try {
+        $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
+        if (Test-Path -Path $applyPath) {
+            Remove-Item -Path $applyPath -Force -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($Reason)) {
+                Write-RunEvent -Config $cfg -EventType 'STALE_APPLY_SCRIPT_REMOVED' -Level 'INFO' `
+                    -Message "Removed stale reports\Apply-FinalOverclock.ps1 ($Reason) so older CO offsets cannot be executed accidentally."
+            }
+        }
+    } catch {}
+}
+
+function Invoke-Session0DesktopYieldPause {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [string]$Phase = '',
+        [string]$Reason = 'Interactive user desktop detected during Session 0 crash-resume.'
+    )
+    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $State['activeTest'] = $null
+    $State['status'] = 'PAUSED'
+    $State['pauseReason'] = 'USER_LOGGED_IN'
+    Update-RunProgress -State $State -ActiveStageLabel 'Auto-paused at CO=0 on Windows logon (click Resume in Undervolty to continue)'
+    Save-State -State $State
+    try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
+
+    if (-not $Simulate) {
+        try {
+            foreach ($tn in @('Undervolty-Resume', 'UndervoltFinder-Resume')) {
+                $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+                if ($task) {
+                    Disable-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue | Out-Null
+                }
+            }
+        } catch {}
+        Write-BootResumeLog "Auto-paused Session 0 crash-resume at CO=0: $Reason"
+    }
+
+    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'DESKTOP_ACTIVE_YIELD' -Level 'INFO' `
+        -Message "Auto-paused safely at stock CO=0 because a user logged in ($Reason). All prior crash-recovery progress is saved — click Resume in Undervolty when ready to continue."
+    exit 0
+}
+
 function Invoke-GracefulUserStop {
     param(
         [Parameter(Mandatory)][hashtable]$State,
@@ -559,6 +611,7 @@ function Get-EffectivePboCandidates {
     $hw = if ($null -ne $State) { Get-Prop $State 'hardware' $null } else { $null }
     $ccds = [int](Get-Prop $hw 'ccds' 1)
     $fusedPpt = [int](Get-Prop $hw 'fusedPowerLimitW' 0)
+    if ($fusedPpt -gt 1000) { $fusedPpt = [int][Math]::Round($fusedPpt / 1000.0) }
     if ($ccds -gt 1 -or $fusedPpt -gt 140) {
         $highTdpCands = @(
             [PSCustomObject]@{ name = 'High_200W';     ppt = 200; tdc = 140; edc = 210 },
@@ -827,6 +880,10 @@ function Clamp-LoadedStateSafetyBounds {
     $safeCoMax = [int]$cfg.Safety.coMax
     $hw = Get-Prop $State 'hardware' $null
     if ($null -ne $hw) {
+        $savedBclk = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
+        if ($savedBclk -gt 100.5) {
+            $safeCoMax = [Math]::Max($safeCoMax, 15)
+        }
         $curMin = [int](Get-Prop $hw 'coMin' $safeCoMin)
         $curMax = [int](Get-Prop $hw 'coMax' $safeCoMax)
         $clampedMin = [Math]::Max($curMin, $safeCoMin)
@@ -1107,17 +1164,32 @@ function Resume-BootProfileTaskAfterRun {
             $cmp = Test-StateMatchesHardware -State $pseudoOld -LiveIdentity $liveId
             if ($cmp.IsCpuMismatch) { $sameCpu = $false }
         }
-        if ($sameCpu) {
+        $sameBclk = $true
+        $bclkDriftMsg = ''
+        if ($null -ne $meta) {
+            $metaBclk = [double](Get-Prop $meta 'bclkMhz' 100.0)
+            if ($metaBclk -lt 95.0 -or $metaBclk -gt 120.0) { $metaBclk = 100.0 }
+            $liveBclkCheck = Get-LiveEffectiveBclkMhz
+            if ([Math]::Abs($liveBclkCheck - $metaBclk) -ge 0.5) {
+                $sameBclk = $false
+                $bclkDriftMsg = ("live BCLK {0:F2} MHz differs from boot profile BCLK {1:F2} MHz by >= 0.5 MHz" -f $liveBclkCheck, $metaBclk)
+            }
+        }
+        if ($sameCpu -and $sameBclk) {
             $bt = Get-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue
             if ($null -ne $bt) {
                 Enable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null
                 Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_REENABLED' -Level 'INFO' `
-                    -Message "Re-enabled 'Undervolty-ApplyBootProfile' for matching CPU."
+                    -Message "Re-enabled 'Undervolty-ApplyBootProfile' for matching CPU & BCLK."
             }
         }
-        else {
+        elseif (-not $sameCpu) {
             Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_KEPT_DISABLED_CPU_SWAP' -Level 'WARN' `
                 -Message "Kept 'Undervolty-ApplyBootProfile' disabled because CPU changed since it was installed."
+        }
+        else {
+            Write-RunEvent -Config $cfg -EventType 'BOOT_TASK_KEPT_DISABLED_BCLK_DRIFT' -Level 'WARN' `
+                -Message "Kept 'Undervolty-ApplyBootProfile' disabled because $bclkDriftMsg — preventing stale CO offsets from firing on mismatched eCLK/BCLK silicon."
         }
         Remove-Item -Path $pauseFlag -Force -ErrorAction SilentlyContinue
     } catch {}
@@ -1231,6 +1303,12 @@ function Invoke-LivePreFlightChecks {
             Write-RunEvent -Config $cfg -EventType 'BIOS_DRIFT_WARNING' -Level 'WARN' `
                 -Message "Live BIOS FMax ($liveFmax MHz) differs from saved state ($savedFmax MHz) — likely Clear CMOS or BIOS reset! Re-apply BIOS PBO settings or restart with -Fresh."
         }
+        $liveBclk = Get-LiveEffectiveBclkMhz
+        $savedBclk = [double](Get-Prop $State.hardware 'bclkMhz' (Get-Prop $State 'bclkMhz' 0.0))
+        if ($savedBclk -ge 95.0 -and [Math]::Abs($liveBclk - $savedBclk) -ge 0.5) {
+            Write-RunEvent -Config $cfg -EventType 'BCLK_DRIFT_WARNING' -Level 'WARN' `
+                -Message ("Live effective BCLK ({0:F2} MHz) differs from saved state ({1:F2} MHz) by >= 0.5 MHz — BIOS eCLK/BCLK2 changed! Consider starting a -Fresh run for this BCLK." -f $liveBclk, $savedBclk)
+        }
     }
     catch {
         if ($_.Exception.Message -match 'CPU_SWAP_DETECTED') { throw }
@@ -1272,10 +1350,29 @@ function New-InitialState {
     $recMaxTemp = [double](Get-Prop $HwInfo.cpu 'recommendedMaxTempC' $defaultRecTemp)
     $effectiveMaxTemp = [Math]::Min([double]$cfg.Safety.maxTempC, $recMaxTemp)
 
+    $liveBclk = if ($Simulate) {
+        $sb = [Math]::Round([double]$SimBclkMhz, 3)
+        if ($sb -ge 95.0 -and $sb -le 120.0) { $sb } else { 100.0 }
+    } else {
+        Get-LiveEffectiveBclkMhz
+    }
+    $initialFmax = [int](Get-Prop $HwInfo.pbo 'fmaxMhz' 0)
+    $truePeakFmaxMhz = if ($initialFmax -gt 0) { [int][Math]::Round($initialFmax * ($liveBclk / 100.0)) } else { 0 }
+    $rawFusedPpt = [int](Get-Prop (Get-Prop $HwInfo.pbo 'fusedLimits' $null) 'powerLimit' 0)
+    $fusedPowerLimitW = if ($rawFusedPpt -gt 1000) { [int][Math]::Round($rawFusedPpt / 1000.0) } else { $rawFusedPpt }
+
     $coMin = [Math]::Max([int]$cfg.Safety.coMin, [int](Get-Prop $HwInfo.pbo 'coMin' -50))
-    $coMax = [Math]::Min([int]$cfg.Safety.coMax, [int](Get-Prop $HwInfo.pbo 'coMax' 50))
+    $effectiveCfgCoMax = [int]$cfg.Safety.coMax
+    if ($liveBclk -gt 100.5) {
+        $effectiveCfgCoMax = [Math]::Max($effectiveCfgCoMax, 15)
+    }
+    $coMax = [Math]::Min($effectiveCfgCoMax, [int](Get-Prop $HwInfo.pbo 'coMax' 50))
     $bufCo = Get-EffectiveSafetyBufferCo
     $includeCb = ($IncludeCinebench -or [bool](Get-Prop $cfg.Profile 'includeCinebench' $false))
+    if ($liveBclk -gt 100.5 -or $liveBclk -lt 99.5) {
+        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'ECLK_BCLK_DETECTED' -Level 'INFO' `
+            -Message ("Non-100 MHz eCLK/BCLK detected ({0:F2} MHz): effective peak FMax = {1} MHz (SMU FMax {2} MHz x {0:F2}/100); positive CO ceiling = +{3}." -f $liveBclk, $truePeakFmaxMhz, $initialFmax, $coMax)
+    }
 
     # Build exact hardware x2APIC -> logical core map from SmuCtl info cores[].apicIds
     $apicToCoreMap = @{}
@@ -1369,6 +1466,7 @@ function New-InitialState {
         profileName        = $cfg.ProfileName
         safetyBufferCo     = $bufCo
         userSafetyAddCo    = 0
+        bclkMhz            = $liveBclk
         includeCinebench   = $includeCb
         startFromCurrentCo = [bool]$StartFromCurrentCo
         simulated          = [bool]$Simulate
@@ -1402,8 +1500,10 @@ function New-InitialState {
             physicalCores       = $physCores
             logicalThreads      = [int]$HwInfo.topology.logicalThreads
             threadsPerCore      = [int]$HwInfo.topology.threadsPerCore
-            initialFmaxMhz      = [int](Get-Prop $HwInfo.pbo 'fmaxMhz' 0)
-            fusedPowerLimitW    = [int](Get-Prop (Get-Prop $HwInfo.pbo 'fusedLimits' $null) 'powerLimit' 0)
+            initialFmaxMhz      = $initialFmax
+            bclkMhz             = $liveBclk
+            truePeakFmaxMhz     = $truePeakFmaxMhz
+            fusedPowerLimitW    = $fusedPowerLimitW
             hasNonZeroInitialCo = $hasNonZeroCo
             coMin               = $coMin
             coMax               = $coMax
@@ -1463,6 +1563,26 @@ function Begin-GuardedTest {
         [System.Collections.IDictionary]$OffsetMap = $null,
         [int]$StageCanonicalIdx = -1
     )
+    if (-not $Simulate) {
+        if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase $Phase }
+        $yieldDec = Get-Session0DesktopYieldDecision
+        if ($yieldDec.ShouldYield) {
+            Invoke-Session0DesktopYieldPause -State $State -Phase $Phase -Reason $yieldDec.Reason
+        }
+        elseif ($yieldDec.WaitForLogonBurst) {
+            Write-RunEvent -Config $cfg -Phase $Phase -EventType 'LOGON_BURST_WAIT' -Level 'INFO' -Message $yieldDec.Reason
+            for ($lw = 0; $lw -lt 60; $lw++) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase $Phase }
+                Set-ActiveRunHeartbeat -Config $cfg -ProfileName ([string](Get-Prop $State 'profileName' $Profile)) -Stage "Waiting for Windows AutoLogon settle (${lw}s)..."
+                Start-Sleep -Seconds 1
+                $reDec = Get-Session0DesktopYieldDecision
+                if ($reDec.ShouldYield) {
+                    Invoke-Session0DesktopYieldPause -State $State -Phase $Phase -Reason $reDec.Reason
+                }
+                if (-not $reDec.WaitForLogonBurst) { break }
+            }
+        }
+    }
     $bootUtc = Get-SystemBootTimeUtc
     $State['activeTest'] = [ordered]@{
         phase             = $Phase
@@ -1512,11 +1632,41 @@ function Stop-RunForBaselineInstability {
         [Parameter(Mandatory)][string]$Reason
     )
     try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    Remove-StaleApplyScript -Reason "run aborted ($Phase)"
+
+    $hw = Get-Prop $State 'hardware' $null
+    $bclkVal = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
+    if ($bclkVal -lt 95.0 -or $bclkVal -gt 120.0) { $bclkVal = 100.0 }
+    $initFmax = [int](Get-Prop $hw 'initialFmaxMhz' 0)
+    $truePeakFmax = [int](Get-Prop $hw 'truePeakFmaxMhz' 0)
+    if ($truePeakFmax -le 0 -and $initFmax -gt 0) {
+        $truePeakFmax = [int][Math]::Round($initFmax * ($bclkVal / 100.0))
+    }
+    $coMaxVal = [int](Get-Prop $hw 'coMax' ([int]$cfg.Safety.coMax))
+    $phase0Passed = ($Phase -ne 'Phase0_Baseline') -and ($null -ne (Get-Prop $State 'baseline' $null))
+
+    $abortCategory = if ($phase0Passed -and $bclkVal -gt 100.5) {
+        'ECLK_FREQUENCY_CEILING'
+    }
+    elseif ($phase0Passed) {
+        'CORE_FREQUENCY_CEILING'
+    }
+    else {
+        'BASELINE_RAM_IMC'
+    }
+
+    $stageLabel = switch ($abortCategory) {
+        'ECLK_FREQUENCY_CEILING' { "Aborted: eCLK Ceiling (${bclkVal} MHz / ${truePeakFmax} MHz)" }
+        'CORE_FREQUENCY_CEILING' { "Aborted: Core Boost Ceiling (CO=+$coMaxVal)" }
+        default                  { 'Aborted: Baseline/RAM Unstable' }
+    }
+
     $State['activeTest'] = $null
     $State['status'] = 'ABORTED_BASELINE_UNSTABLE'
+    $State['abortCategory'] = $abortCategory
     $State['abortReason'] = $Reason
     $State['completedUtc'] = [DateTime]::UtcNow.ToString('O')
-    Update-RunProgress -State $State -ActiveStageLabel 'Aborted: Baseline/RAM Unstable'
+    Update-RunProgress -State $State -ActiveStageLabel $stageLabel
     Save-State -State $State
     try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
 
@@ -1532,25 +1682,61 @@ function Stop-RunForBaselineInstability {
     }
 
     Write-RunEvent -Config $cfg -Phase $Phase -EventType 'BASELINE_UNSTABLE_ABORT' -Level 'ERROR' `
-        -Message "ABORTED — Baseline hardware/RAM unstable (cannot be fixed by Curve Optimizer): $Reason"
+        -Message "ABORTED [$abortCategory] — Cannot be stabilized within CO<=+${coMaxVal}: $Reason"
 
     Write-Host ""
     Write-Host "=====================================================================" -ForegroundColor Red
-    Write-Host "  ABORTED: BASELINE / RAM / EXPO INSTABILITY DETECTED" -ForegroundColor Red
-    Write-Host "=====================================================================" -ForegroundColor Red
-    Write-Host "  Cause: $Reason" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "  Why Curve Optimizer stopped:" -ForegroundColor White
-    Write-Host "  Errors at stock CO=0 or max positive offset CO=+$($State.hardware.coMax) mean something" -ForegroundColor Gray
-    Write-Host "  OUTSIDE per-core CO is unstable — almost always DDR5 EXPO / RAM / IMC" -ForegroundColor Gray
-    Write-Host "  (e.g. Dual-Rank 2x32GB at 6000 MT/s) or excessive Boost Clock Override." -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  Recommended BIOS Fixes:" -ForegroundColor Cyan
-    Write-Host "    1. Note: EXPO I and EXPO II both default to full kit speed (e.g. DDR5-6000)." -ForegroundColor White
-    Write-Host "       Keep EXPO II enabled AND manually lower DRAM Frequency to DDR5-5600 or 5400" -ForegroundColor White
-    Write-Host "       (4-stick kits: DDR5-5200 or 4800), and verify VDDCR_SOC <= 1.25V." -ForegroundColor White
-    Write-Host "    2. If RAM is already at JEDEC 4800, lower Max CPU Boost Clock Override (+)." -ForegroundColor White
-    Write-Host "    3. Then restart with -Fresh." -ForegroundColor White
+    if ($abortCategory -eq 'ECLK_FREQUENCY_CEILING') {
+        Write-Host ("  ABORTED: eCLK / BCLK FREQUENCY CEILING REACHED ({0:F2} MHz)" -f $bclkVal) -ForegroundColor Red
+        Write-Host "=====================================================================" -ForegroundColor Red
+        Write-Host "  Cause: $Reason" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  Why Curve Optimizer stopped:" -ForegroundColor White
+        Write-Host "  Phase 0 RAM/IMC gate PASSED — this is NOT a DDR5 EXPO failure." -ForegroundColor Gray
+        Write-Host ("  Your BIOS eCLK/BCLK ({0:F2} MHz) pushes peak single-core boost to ~{1} MHz" -f $bclkVal, $truePeakFmax) -ForegroundColor Gray
+        Write-Host "  (SMU FMax ${initFmax} MHz x ${bclkVal}/100), exceeding this core's silicon V/F ceiling even at CO=+$coMaxVal." -ForegroundColor Gray
+        Write-Host ""
+        Write-Host "  Recommended BIOS Fixes:" -ForegroundColor Cyan
+        Write-Host ("    1. Lower BIOS eCLK / BCLK2 slightly (e.g. {0:F1} -> {1:F1} MHz) to stay inside silicon V/F limits." -f $bclkVal, ([Math]::Max(100.0, [Math]::Round($bclkVal - 1.0, 1)))) -ForegroundColor White
+        Write-Host "    2. Or lower Max CPU Boost Clock Override (+) by 25-50 MHz while keeping your eCLK." -ForegroundColor White
+        Write-Host "    3. Then restart with -Fresh (your older saved profiles in Profile Vault are untouched)." -ForegroundColor White
+    }
+    elseif ($abortCategory -eq 'CORE_FREQUENCY_CEILING') {
+        Write-Host "  ABORTED: SINGLE-CORE FREQUENCY / BOOST CEILING REACHED" -ForegroundColor Red
+        Write-Host "=====================================================================" -ForegroundColor Red
+        Write-Host "  Cause: $Reason" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  Why Curve Optimizer stopped:" -ForegroundColor White
+        Write-Host "  Phase 0 RAM/IMC gate PASSED at stock CO=0, but this core failed heavy stress" -ForegroundColor Gray
+        Write-Host "  even at maximum positive offset CO=+$coMaxVal — typically excessive BIOS Boost Clock Override." -ForegroundColor Gray
+        Write-Host ""
+        Write-Host "  Recommended BIOS Fixes:" -ForegroundColor Cyan
+        Write-Host "    1. Lower Max CPU Boost Clock Override (+) in BIOS (e.g. +200 -> +100 or Auto)." -ForegroundColor White
+        Write-Host "    2. If on Dual-Rank DDR5-6000+ or 4-DIMM RAM, also verify DRAM stability / VDDCR_SOC <= 1.25V." -ForegroundColor White
+        Write-Host "    3. Then restart with -Fresh." -ForegroundColor White
+    }
+    else {
+        Write-Host "  ABORTED: BASELINE / RAM / EXPO INSTABILITY DETECTED" -ForegroundColor Red
+        Write-Host "=====================================================================" -ForegroundColor Red
+        Write-Host "  Cause: $Reason" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  Why Curve Optimizer stopped:" -ForegroundColor White
+        Write-Host "  Errors at stock CO=0 or max positive offset CO=+$coMaxVal mean something" -ForegroundColor Gray
+        Write-Host "  OUTSIDE per-core CO is unstable — almost always DDR5 EXPO / RAM / IMC" -ForegroundColor Gray
+        Write-Host "  (e.g. Dual-Rank 2x32GB at 6000 MT/s), high eCLK/BCLK, or excessive Boost Clock Override." -ForegroundColor Gray
+        Write-Host ""
+        Write-Host "  Recommended BIOS Fixes:" -ForegroundColor Cyan
+        Write-Host "    1. Note: EXPO I and EXPO II both default to full kit speed (e.g. DDR5-6000)." -ForegroundColor White
+        Write-Host "       Keep EXPO II enabled AND manually lower DRAM Frequency to DDR5-5600 or 5400" -ForegroundColor White
+        Write-Host "       (4-stick kits: DDR5-5200 or 4800), and verify VDDCR_SOC <= 1.25V." -ForegroundColor White
+        if ($bclkVal -gt 100.5) {
+            Write-Host ("    2. Active eCLK/BCLK is {0:F2} MHz (~{1} MHz peak) — also test lowering eCLK/BCLK2 if RAM is stable." -f $bclkVal, $truePeakFmax) -ForegroundColor White
+        }
+        else {
+            Write-Host "    2. If RAM is already at JEDEC 4800, lower Max CPU Boost Clock Override (+)." -ForegroundColor White
+        }
+        Write-Host "    3. Then restart with -Fresh." -ForegroundColor White
+    }
     Write-Host "=====================================================================" -ForegroundColor Red
     if (-not $Simulate) {
         [void](Open-CompletedResultsInBrowser -Config $cfg -State $State -Port 8484)
@@ -1565,8 +1751,10 @@ function Stop-RunForThermalLimit {
         [Parameter(Mandatory)][string]$Reason
     )
     try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    Remove-StaleApplyScript -Reason "run aborted ($Phase thermal limit)"
     $State['activeTest'] = $null
     $State['status'] = 'ABORTED_THERMAL_LIMIT'
+    $State['abortCategory'] = 'THERMAL_LIMIT'
     $State['abortReason'] = $Reason
     Update-RunProgress -State $State -ActiveStageLabel 'Aborted: Thermal Cap Exceeded'
     Save-State -State $State
@@ -1707,8 +1895,15 @@ function Record-FailureAndBackoff {
         -Message "Failure detected (Core=$(if ($coreIdx -ge 0) { $coreIdx } else { 'All' }), CO=$CandidateOffset): $Reason" `
         -Data $crashEntry
 
+    $antiBootloopFired = $false
+    $preJumpDeep = $null
+    $preJumpCombined = $null
+    $preJumpFinal = $null
     if ($coreIdx -ge 0) {
         $cs = $State.cores["$coreIdx"]
+        $preJumpDeep = if ($null -ne $CandidateOffset -and $Phase -eq 'Phase4_DeepIsolated') { [int]$CandidateOffset } else { [int](Get-Prop $cs 'deepCandidate' 0) }
+        $preJumpCombined = [int](Get-Prop $cs 'combinedCandidate' 0)
+        $preJumpFinal = [int](Get-Prop $cs 'finalRecommendedCo' 0)
         if ($isHard) {
             $cs['hardCrashes'] = [int](Get-Prop $cs 'hardCrashes' 0) + 1
             $cs['consecutiveCrashes'] = [int](Get-Prop $cs 'consecutiveCrashes' 0) + 1
@@ -1719,20 +1914,33 @@ function Record-FailureAndBackoff {
             Add-FailedOffsetRecord -CoreObj $cs -Offset ([int]$CandidateOffset)
         }
 
-        # Anti-bootloop guard: clamp safely upward toward >= 0 without ever pulling positive COs downward
+        # Anti-bootloop guard: when negative, jump safely to >= 0; when already >= 0 (e.g. positive eCLK search),
+        # jump aggressively upward toward coMax instead of stalling as a no-op!
         if ([int]$cs.consecutiveCrashes -ge [int]$cfg.Safety.maxConsecutiveCrashesPerCore) {
+            $antiBootloopFired = $true
+            $bootloopJump = [Math]::Max(4, $step * 2)
             $safeUp = {
                 param($v)
                 if ($null -eq $v) { return 0 }
-                return [Math]::Min($coMax, [Math]::Max(0, [int]$v))
+                $iv = [int]$v
+                if ($iv -lt 0) { return [Math]::Min($coMax, 0) }
+                if ($iv -ge $coMax) { return $coMax }
+                return [Math]::Min($coMax, $iv + $bootloopJump)
             }
             Write-RunEvent -Config $cfg -Phase $Phase -EventType 'ANTI_BOOTLOOP' -Level 'WARN' `
-                -Message "Core $coreIdx reached $($cs.consecutiveCrashes) consecutive crashes; clamping safely to >= 0."
+                -Message "Core $coreIdx reached $($cs.consecutiveCrashes) consecutive crashes; jumping safely upward toward CO=+$coMax (step=+$bootloopJump when >= 0)."
             $cs['bsFailBound'] = [Math]::Max(-1, [int](Get-Prop $cs 'bsFailBound' -1))
             $cs['bsPassBound'] = & $safeUp (Get-Prop $cs 'bsPassBound' 0)
             $cs['roughLimit'] = & $safeUp (Get-Prop $cs 'roughLimit' 0)
             $cs['deepCandidate'] = & $safeUp (Get-Prop $cs 'deepCandidate' 0)
-            $cs['combinedCandidate'] = & $safeUp (Get-Prop $cs 'combinedCandidate' 0)
+            if ($null -ne (Get-Prop $cs 'combinedCandidate' $null)) {
+                $cs['combinedCandidate'] = & $safeUp (Get-Prop $cs 'combinedCandidate' 0)
+            }
+            if ($Phase -eq 'Phase6_LongSoak' -and $null -ne (Get-Prop $cs 'finalRecommendedCo' $null)) {
+                $jumpedFin = & $safeUp (Get-Prop $cs 'finalRecommendedCo' 0)
+                $cs['discoveredFinalCo'] = $jumpedFin
+                $cs['finalRecommendedCo'] = $jumpedFin
+            }
             $cs['consecutiveCrashes'] = 0
         }
     }
@@ -1795,12 +2003,16 @@ function Record-FailureAndBackoff {
         'Phase4_DeepIsolated' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $cur = [int]$cs.deepCandidate
-                if ($cur -ge $coMax) {
+                $failedAt = if ($null -ne $preJumpDeep) { [int]$preJumpDeep } else { [int]$cs.deepCandidate }
+                if ($failedAt -ge $coMax) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed Phase 4 Deep Gauntlet even at maximum positive offset CO=$coMax ($Reason)"
                 }
-                $next = [Math]::Min($coMax, $cur + $step)
+                $next = if ($antiBootloopFired) {
+                    [Math]::Min($coMax, [Math]::Max([int]$cs.deepCandidate, $failedAt + $step))
+                } else {
+                    [Math]::Min($coMax, $failedAt + $step)
+                }
 
                 # Killer-First Stage Ordering: put the stage that just killed this core FIRST on the next CO attempt!
                 $curOrder = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
@@ -1838,12 +2050,16 @@ function Record-FailureAndBackoff {
         'Phase5_CombinedValidation' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $cur = [int]$cs.combinedCandidate
-                if ($cur -ge $coMax) {
+                $failedAt = if ($null -ne $preJumpCombined) { [int]$preJumpCombined } else { [int]$cs.combinedCandidate }
+                if ($failedAt -ge $coMax) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed Phase 5 Combined Validation even at maximum positive offset CO=$coMax ($Reason)"
                 }
-                $next = [Math]::Min($coMax, $cur + $step)
+                $next = if ($antiBootloopFired) {
+                    [Math]::Min($coMax, [Math]::Max([int]$cs.combinedCandidate, $failedAt + $step))
+                } else {
+                    [Math]::Min($coMax, $failedAt + $step)
+                }
                 $cs['combinedCandidate'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF' -Level 'WARN' `
                     -Message "Attributed combined failure to Core $coreIdx -> backed off to $next."
@@ -1878,12 +2094,16 @@ function Record-FailureAndBackoff {
         'Phase6_LongSoak' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $cur = [int]$cs.finalRecommendedCo
-                if ($cur -ge $coMax) {
+                $failedAt = if ($null -ne $preJumpFinal) { [int]$preJumpFinal } else { [int]$cs.finalRecommendedCo }
+                if ($failedAt -ge $coMax) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed Phase 6 Long Soak even at maximum positive offset CO=$coMax ($Reason)"
                 }
-                $next = [Math]::Min($coMax, $cur + [Math]::Max(1, $step))
+                $next = if ($antiBootloopFired) {
+                    [Math]::Min($coMax, [Math]::Max([int]$cs.finalRecommendedCo, $failedAt + [Math]::Max(1, $step)))
+                } else {
+                    [Math]::Min($coMax, $failedAt + [Math]::Max(1, $step))
+                }
                 $cs['discoveredFinalCo'] = $next
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF' -Level 'WARN' `
@@ -1997,26 +2217,78 @@ function Resolve-InterruptedTest {
 }
 
 function Wait-BootGraceCountdown {
+    param([hashtable]$State = $null)
     if ($SkipBootGrace -or $Simulate) { return }
     $settle = [int]$cfg.Safety.bootSettleWaitSec
     $grace = [int]$cfg.Safety.bootGraceCountdownSec
     $interactive = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
+    $profLbl = if ($null -ne $State) { [string](Get-Prop $State 'profileName' $Profile) } else { $Profile }
+    $phaseLbl = if ($null -ne $State) { [string](Get-Prop $State 'currentPhase' '') } else { '' }
 
     Write-Host ""
     Write-Host "=================================================================" -ForegroundColor Cyan
     Write-Host "  Undervolty — AMD Ryzen AM5 Unattended Curve Optimizer Orchestrator" -ForegroundColor Cyan
     Write-Host "=================================================================" -ForegroundColor Cyan
     Write-Host "Waiting ${settle}s for drivers/services to settle..." -ForegroundColor Gray
-    Start-Sleep -Seconds $settle
+
+    for ($s = $settle; $s -gt 0; $s--) {
+        if ($null -ne $State -and (Test-StopRequested)) {
+            Invoke-GracefulUserStop -State $State -Phase $phaseLbl
+        }
+        $yd = Get-Session0DesktopYieldDecision
+        if ($yd.ShouldYield -and $null -ne $State) {
+            Invoke-Session0DesktopYieldPause -State $State -Phase $phaseLbl -Reason $yd.Reason
+        }
+        if ($s -eq $settle -or ($s % 5 -eq 0)) {
+            Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage "Boot settle (${s}s left) — CO=0 safe"
+        }
+        Start-Sleep -Seconds 1
+    }
 
     if (-not $interactive) {
         Write-Host "Non-interactive/SYSTEM session detected; pausing ${grace}s before resuming..." -ForegroundColor Gray
-        Start-Sleep -Seconds $grace
+        for ($s = $grace; $s -gt 0; $s--) {
+            if ($null -ne $State -and (Test-StopRequested)) {
+                Invoke-GracefulUserStop -State $State -Phase $phaseLbl
+            }
+            $yd = Get-Session0DesktopYieldDecision
+            if ($yd.ShouldYield -and $null -ne $State) {
+                Invoke-Session0DesktopYieldPause -State $State -Phase $phaseLbl -Reason $yd.Reason
+            }
+            if ($s -eq $grace -or ($s % 5 -eq 0)) {
+                Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage "Session 0 grace countdown (${s}s left) — CO=0 safe"
+            }
+            Start-Sleep -Seconds 1
+        }
+        # If locked-screen ARSO or AutoLogon profile-load burst is still active after grace countdown, hold cleanly at CO=0
+        $ydAfter = Get-Session0DesktopYieldDecision
+        if ($ydAfter.ShouldYield -and $null -ne $State) {
+            Invoke-Session0DesktopYieldPause -State $State -Phase $phaseLbl -Reason $ydAfter.Reason
+        }
+        elseif ($ydAfter.WaitForLogonBurst -and $null -ne $State) {
+            Write-RunEvent -Config $cfg -Phase $phaseLbl -EventType 'LOGON_BURST_WAIT' -Level 'INFO' -Message $ydAfter.Reason
+            for ($lw = 0; $lw -lt 60; $lw++) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase $phaseLbl }
+                Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage "Waiting for Windows logon/ARSO settle (${lw}s) — CO=0 safe"
+                Start-Sleep -Seconds 1
+                $reYd = Get-Session0DesktopYieldDecision
+                if ($reYd.ShouldYield) {
+                    Invoke-Session0DesktopYieldPause -State $State -Phase $phaseLbl -Reason $reYd.Reason
+                }
+                if (-not $reYd.WaitForLogonBurst) { break }
+            }
+        }
         return
     }
 
     Write-Host "Press [Q] or [Ctrl+C] within ${grace}s to PAUSE/ABORT before resuming tests..." -ForegroundColor Yellow
     for ($s = $grace; $s -gt 0; $s--) {
+        if ($null -ne $State -and (Test-StopRequested)) {
+            Invoke-GracefulUserStop -State $State -Phase $phaseLbl
+        }
+        if ($s -eq $grace -or ($s % 5 -eq 0)) {
+            Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage "Boot grace countdown (${s}s left)"
+        }
         try {
             if ([Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
@@ -2216,6 +2488,7 @@ function Invoke-Phase0Baseline {
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
             -Phase 'Phase0_Baseline' -CoMapStr $MapTag -IsCombined $true
         End-GuardedTest -State $State
+        if ($r1.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase0_Baseline' -Reason $r1.Reason }
         if ($r1.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase0_Baseline' }
         if (-not $r1.Passed) {
             return [PSCustomObject]@{ Passed = $false; Stage = 'y-cruncher'; Result = $r1; PeakYc = $r1.PeakTempC; PeakP95 = 0.0 }
@@ -2227,6 +2500,7 @@ function Invoke-Phase0Baseline {
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
             -Phase 'Phase0_Baseline' -CoMapStr $MapTag -IsCombined $true
         End-GuardedTest -State $State
+        if ($r2.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase0_Baseline' -Reason $r2.Reason }
         if ($r2.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase0_Baseline' }
         if (-not $r2.Passed) {
             return [PSCustomObject]@{ Passed = $false; Stage = 'Prime95'; Result = $r2; PeakYc = $r1.PeakTempC; PeakP95 = $r2.PeakTempC }
@@ -2327,6 +2601,10 @@ function Invoke-Phase1PboEnvelope {
             -ThreadsPerCore $tpc -PhysicalCores $physCores `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $hardTemp `
             -Phase 'Phase1_PboEnvelope' -CoMapStr 'all:0'
+        if ($soak.Status -eq 'DESKTOP_YIELD') {
+            End-GuardedTest -State $State
+            Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase1_PboEnvelope' -Reason $soak.Reason
+        }
         if ($soak.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
             End-GuardedTest -State $State
             Invoke-GracefulUserStop -State $State -Phase 'Phase1_PboEnvelope'
@@ -2516,6 +2794,9 @@ function Invoke-Phase2BinarySearch {
             $res = Invoke-FastSensitivityBattery -State $State -Core $k -Offset $probe
             Reset-SmuCo -Config $cfg | Out-Null
             End-GuardedTest -State $State
+            if ($res.Status -eq 'DESKTOP_YIELD') {
+                Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase2_BinarySearch' -Reason $res.Reason
+            }
             if ($res.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
                 Invoke-GracefulUserStop -State $State -Phase 'Phase2_BinarySearch'
             }
@@ -2575,9 +2856,11 @@ function Invoke-Phase3ClockStretchMap {
 
         $rough = [int]$cs.roughLimit
         $points = [System.Collections.Generic.List[int]]::new()
-        $points.Add(0)
-        for ($v = -$step; $v -gt $rough; $v -= $step) { $points.Add($v) }
-        if ($rough -lt 0 -and (-not $points.Contains($rough + 2)) -and ($rough + 2) -lt 0) { $points.Add($rough + 2) }
+        if ($rough -le 0) {
+            $points.Add(0)
+            for ($v = -$step; $v -gt $rough; $v -= $step) { $points.Add($v) }
+            if ($rough -lt 0 -and (-not $points.Contains($rough + 2)) -and ($rough + 2) -lt 0) { $points.Add($rough + 2) }
+        }
         if (-not $points.Contains($rough)) { $points.Add($rough) }
         $orderedPts = @($points | Sort-Object -Descending)
 
@@ -2725,6 +3008,7 @@ function Invoke-Phase4DeepIsolated {
                 $cs['deepIsolatedLimit'] = $cand
                 $cs['combinedCandidate'] = $cand
                 $cs['deepDone'] = $true
+                $cs['consecutiveCrashes'] = 0
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k verified at CO=$cand"
                 Save-State -State $State
                 Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'CORE_VERIFIED' -Level 'SUCCESS' `
@@ -2735,62 +3019,85 @@ function Invoke-Phase4DeepIsolated {
 
             $coStr = "isolated:${k}:${cand}"
 
-            # Fast-Fail Screening Slice (Overnight / FullWeek where stages > 300s): 45s P95 SSE_Huge + 45s yC Kizuna
+            # Killer-First Fast-Fail Screening Slice (Overnight / FullWeek where stages > 300s):
+            # When a prior stage already killed this core (lastFailedStageIdx in 0..4), run THAT killer stage FIRST (45s)
+            # instead of wasting 90s on unrelated workloads before re-testing the killer!
             $screenDoneCo = Get-Prop $cs 'fastScreenPassedForCo' $null
             if ($useFastFailScreen -and $stagePos -eq 0 -and ($null -eq $screenDoneCo -or [int]$screenDoneCo -ne $cand)) {
-                Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k CO=$cand Fast-Fail Pre-Screen (45s+45s)"
+                $lastKiller = [int](Get-Prop $cs 'lastFailedStageIdx' -1)
+                $fastProbes = [System.Collections.Generic.List[object]]::new()
+                if ($lastKiller -ge 0 -and $lastKiller -lt $stages.Count) {
+                    $kStage = $stages[$lastKiller]
+                    $fastProbes.Add(@{ Stage = $kStage; Sec = [Math]::Min(45, [int]$kStage.Sec); Tag = 'Killer' })
+                    $partnerIdx = if ($lastKiller -ne 2) { 2 } else { 1 }
+                    $pStage = $stages[$partnerIdx]
+                    $fastProbes.Add(@{ Stage = $pStage; Sec = [Math]::Min(45, [int]$pStage.Sec); Tag = 'Partner' })
+                }
+                else {
+                    $fastProbes.Add(@{ Stage = $stages[2]; Sec = [Math]::Min(45, [int]$stages[2].Sec); Tag = 'P95' })
+                    $fastProbes.Add(@{ Stage = $stages[1]; Sec = [Math]::Min(45, [int]$stages[1].Sec); Tag = 'yC' })
+                }
+
+                $probeSummary = (@($fastProbes | ForEach-Object { "$($_.Stage.Name) $($_.Sec)s" }) -join ' + ')
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k CO=$cand Fast-Fail Pre-Screen ($probeSummary)"
                 Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'FAST_SCREEN_START' `
-                    -Message "Core $k CO=$cand — Running 45s+45s fast-fail pre-screen (Prime95 SSE_Huge + y-cruncher Kizuna) before long stages..."
+                    -Message "Core $k CO=$cand — Running killer-first fast-fail pre-screen ($probeSummary) before long stages..."
 
-                Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-FastScreen-P95" `
-                    -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx 2
-                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
-                $fs1 = Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec 45 `
-                    -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                Reset-SmuCo -Config $cfg | Out-Null
-                End-GuardedTest -State $State
-                if ($fs1.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
+                $fastScreenFailed = $false
+                foreach ($fp in $fastProbes) {
+                    $fpSt = $fp.Stage
+                    $fpSec = [int]$fp.Sec
+                    $fpIdx = [int]$fpSt.Idx
 
-                if (-not $fs1.Passed) {
-                    if ($fs1.Status -eq 'THERMAL_LIMIT') {
-                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $fs1.Reason)
-                        continue
+                    Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-FastScreen-$($fpSt.Name)" `
+                        -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx $fpIdx
+                    Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
+                    $fpRes = switch ($fpSt.Kind) {
+                        'YC' {
+                            $fpTests = if ($fpSt.Bin -eq 'Kagari') { @('VT3', 'BBP', 'N63') } else { @('VT3', 'BKT') }
+                            Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
+                                -BinaryProfile $fpSt.Bin -Tests $fpTests -MemoryMB 512 `
+                                -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                        }
+                        'P95' {
+                            Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
+                                -Preset $fpSt.Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                        }
+                        'Pulse' {
+                            Invoke-PulseStress -Config $cfg -TargetCore $k -DurationSec $fpSec `
+                                -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                        }
                     }
-                    Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
-                        -Reason "Fast-fail screen (Prime95 SSE_Huge 45s): $($fs1.Reason)" -ErrorType $fs1.Status `
-                        -TargetCore $k -CandidateOffset $cand -AttributedCore $fs1.OffendingCore -FailedStageIdx 2
-                    continue
-                }
+                    Reset-SmuCo -Config $cfg | Out-Null
+                    End-GuardedTest -State $State
+                    if ($fpRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $fpRes.Reason }
+                    if ($fpRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
 
-                Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-FastScreen-yC" `
-                    -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx 1
-                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
-                $fs2 = Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec 45 `
-                    -BinaryProfile Kizuna -Tests @('VT3', 'BKT') -MemoryMB 512 `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                Reset-SmuCo -Config $cfg | Out-Null
-                End-GuardedTest -State $State
-                if ($fs2.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
-
-                if (-not $fs2.Passed) {
-                    if ($fs2.Status -eq 'THERMAL_LIMIT') {
-                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $fs2.Reason)
-                        continue
+                    if (-not $fpRes.Passed) {
+                        $fastScreenFailed = $true
+                        if ($fpRes.Status -eq 'THERMAL_LIMIT') {
+                            [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $fpRes.Reason)
+                        }
+                        else {
+                            Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
+                                -Reason "Fast-fail screen ($($fpSt.Name) ${fpSec}s): $($fpRes.Reason)" -ErrorType $fpRes.Status `
+                                -TargetCore $k -CandidateOffset $cand -AttributedCore $fpRes.OffendingCore -FailedStageIdx $fpIdx
+                        }
+                        break
                     }
-                    Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
-                        -Reason "Fast-fail screen (y-cruncher Kizuna 45s): $($fs2.Reason)" -ErrorType $fs2.Status `
-                        -TargetCore $k -CandidateOffset $cand -AttributedCore $fs2.OffendingCore -FailedStageIdx 1
-                    continue
                 }
+                if ($fastScreenFailed) { continue }
 
                 $cs['fastScreenPassedForCo'] = $cand
                 Save-State -State $State
                 Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'FAST_SCREEN_PASS' -Level 'SUCCESS' `
-                    -Message "Core $k CO=$cand PASSED 45s+45s fast-fail pre-screen; entering full 5-stage gauntlet."
+                    -Message "Core $k CO=$cand PASSED fast-fail pre-screen ($probeSummary); entering full 5-stage gauntlet."
             }
 
             $canonicalIdx = [int]$order[$stagePos]
@@ -2829,6 +3136,9 @@ function Invoke-Phase4DeepIsolated {
 
             Reset-SmuCo -Config $cfg | Out-Null
             End-GuardedTest -State $State
+            if ($res.Status -eq 'DESKTOP_YIELD') {
+                Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $res.Reason
+            }
             if ($res.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
                 Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated'
             }
@@ -2839,7 +3149,6 @@ function Invoke-Phase4DeepIsolated {
                 if (-not $doneNames.Contains($st.Name)) { $doneNames.Add($st.Name) }
                 $cs['completedStageNames'] = $doneNames.ToArray()
                 $cs['deepStageIdx'] = $stagePos + 1
-                $cs['consecutiveCrashes'] = 0
                 Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'STAGE_PASS' -Level 'SUCCESS' `
                     -Message "Core $k CO=$cand PASSED $($st.Name) (peak=$($res.PeakTempC)C, eff=$($res.AvgEffectiveMhz)MHz)."
                 Save-State -State $State
@@ -3017,6 +3326,9 @@ function Invoke-Phase5CombinedValidation {
             break
         }
 
+        if ($res.Status -eq 'DESKTOP_YIELD') {
+            Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $res.Reason
+        }
         if ($res.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
             Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
         }
@@ -3124,7 +3436,14 @@ function Invoke-Phase6LongSoak {
                         $res.Reason = 'Graceful stop requested during Phase 6 idle cool-down.'
                         break
                     }
-                    $chunk = [Math]::Min(2, $idleSec - $slept)
+                    $idleYield = Get-Session0DesktopYieldDecision
+                    if ($idleYield.ShouldYield) {
+                        $res.Passed = $false
+                        $res.Status = 'DESKTOP_YIELD'
+                        $res.Reason = $idleYield.Reason
+                        break
+                    }
+                    $chunk = [Math]::Min(1, $idleSec - $slept)
                     Start-Sleep -Seconds $chunk
                     $slept += $chunk
                 }
@@ -3143,6 +3462,9 @@ function Invoke-Phase6LongSoak {
             End-GuardedTest -State $State
         }
 
+        if ($res.Status -eq 'DESKTOP_YIELD') {
+            Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase6_LongSoak' -Reason $res.Reason
+        }
         if ($res.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
             Invoke-GracefulUserStop -State $State -Phase 'Phase6_LongSoak'
         }
@@ -3188,6 +3510,23 @@ function Invoke-Phase7FinalReport {
     Save-State -State $State
     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'PHASE_START' `
         -Message "Phase 7: Running final performance verification benchmarks & generating final report."
+
+    if (-not $Simulate) {
+        if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase7_FinalBenchmarkAndReport' }
+        $yd7 = Get-Session0DesktopYieldDecision
+        if ($yd7.ShouldYield) {
+            Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase7_FinalBenchmarkAndReport' -Reason $yd7.Reason
+        }
+        elseif ($yd7.WaitForLogonBurst) {
+            for ($lw = 0; $lw -lt 60; $lw++) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase7_FinalBenchmarkAndReport' }
+                Start-Sleep -Seconds 1
+                $re7 = Get-Session0DesktopYieldDecision
+                if ($re7.ShouldYield) { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase7_FinalBenchmarkAndReport' -Reason $re7.Reason }
+                if (-not $re7.WaitForLogonBurst) { break }
+            }
+        }
+    }
 
     Apply-ActivePboEnvelope -State $State
     $finalMap = Get-CombinedOffsetMap -State $State -UseFinal
@@ -3266,7 +3605,6 @@ function Invoke-Phase7FinalReport {
 # ==============================================================================
 
 Ensure-UndervoltyReady
-Wait-BootGraceCountdown
 
 $state = $null
 try {
@@ -3313,6 +3651,7 @@ try {
                 Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Message "Archived previous state to $archive"
             }
         }
+        Remove-StaleApplyScript -Reason 'starting -Fresh run'
         [void](Invoke-RotateTelemetryCsv -Config $cfg)
     }
 
@@ -3321,6 +3660,10 @@ try {
         $tmpState = Read-JsonShared -Path $stateFile -AsHashtable
         if ($null -eq $tmpState) { throw "Existing state file '$stateFile' could not be parsed as JSON." }
         $savedStatus = [string](Get-Prop $tmpState 'status' '')
+        if ($ResumeOnly -and $savedStatus -ne 'RUNNING') {
+            Write-BootResumeLog "Skipping -ResumeOnly after mutex acquire: state status is now '$savedStatus' (not RUNNING)."
+            exit 0
+        }
         $savedProf = [string](Get-Prop $tmpState 'profileName' '')
         $updatedVal = Get-Prop $tmpState 'updatedUtc' (Get-Prop $tmpState 'startedUtc' $null)
         $ageHours = 0.0
@@ -3330,7 +3673,8 @@ try {
         }
 
         # Hardware CPU-Swap Check BEFORE resuming or upgrading any existing state.json!
-        $liveHwInfo = Get-SmuInfoWithRetry
+        $smuRetries = if ($ResumeOnly) { 10 } else { 5 }
+        $liveHwInfo = Get-SmuInfoWithRetry -MaxAttempts $smuRetries -DelaySec 3
         $liveId = Convert-SmuInfoToIdentity -HwInfo $liveHwInfo
         $hwMatch = Test-StateMatchesHardware -State $tmpState -LiveIdentity $liveId
         if ($hwMatch.IsCpuMismatch) {
@@ -3399,6 +3743,7 @@ try {
                     }
                     $archivedPath = "$stateFile.bak.$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
                     Move-Item -Path $stateFile -Destination $archivedPath -Force
+                    Remove-StaleApplyScript -Reason "archived $autoArchiveReason"
                     [void](Invoke-RotateTelemetryCsv -Config $cfg)
                     Write-RunEvent -Config $cfg -EventType 'STATE_ARCHIVED' -Level 'WARN' `
                         -Message "Archived $autoArchiveReason to $archivedPath; starting fresh $Profile run."
@@ -3428,6 +3773,8 @@ try {
                         $prevAbort = [string](Get-Prop $tmpState 'abortReason' '')
                         $tmpState['status'] = 'RUNNING'
                         $tmpState['abortReason'] = ''
+                        $tmpState['abortCategory'] = ''
+                        $tmpState['pauseReason'] = ''
                         $tmpState['activeTest'] = $null
                         Save-State -State $tmpState
                         if ($curSavedStatus -eq 'ABORTED_ERROR') {
@@ -3460,6 +3807,13 @@ try {
         exit 0
     }
 
+    # Immediately resolve any interrupted crash/reboot test BEFORE waiting in BootGraceCountdown so
+    # UI/status/logs reflect the real post-crash state within ~1-2s (and coMax aborts or clean restarts exit immediately)!
+    Resolve-InterruptedTest -State $state
+
+    # Now wait for drivers/services settle & grace countdown (polls stop.requested & Session 0 desktop yield every 1s)
+    Wait-BootGraceCountdown -State $state
+
     # Temporarily pause Undervolty-ApplyBootProfile so it can never collide with Undervolty-Resume during active runs
     Suspend-BootProfileTaskForActiveRun -State $state
 
@@ -3467,9 +3821,6 @@ try {
     Ensure-ResumeScheduledTask -State $state
     Invoke-LivePreFlightChecks -State $state
     Write-LanDashboardBanner -Port 8484
-
-    # Check for & recover from any crash/reboot that interrupted the previous test!
-    Resolve-InterruptedTest -State $state
 
     # If resuming past Phase 0 with Cinebench 2024 enabled and baseline lacks Cinebench scores,
     # capture Baseline (CO=0) Cinebench Multi & Single once now so Phase 7 has a complete before/after comparison.
@@ -3563,11 +3914,14 @@ catch {
         $state['activeTest'] = $null
         $state['status'] = 'ABORTED_ERROR'
         $state['abortReason'] = "Unhandled script error: $fatalMsg"
+        try { Remove-StaleApplyScript -Reason 'unhandled script error abort' } catch {}
         try { Save-State -State $state } catch {}
+        try { Export-FinalArtifacts -Config $cfg -State $state | Out-Null } catch {}
     }
     throw
 }
 finally {
+    Set-Session0DesktopGuard -Enabled $false
     Disable-ConsoleCloseGuard
     Disable-UnattendedSleepGuard
     if (-not $Simulate) {

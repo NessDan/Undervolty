@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Interactive logon notifier for Undervolty (runs in the user's desktop session).
@@ -112,9 +112,14 @@ $alreadyShown = (Test-MarkerMatchesTimestamp -SavedText $lastShown -CanonicalIso
 
 $shouldOpen = $false
 $reason = 'SKIP_IDLE'
+$pauseReason = [string](Get-Prop $state 'pauseReason' '')
 if ($status -eq 'RUNNING' -and $ageHours -le 24.0) {
     $shouldOpen = $true
     $reason = 'OPEN_RUNNING'
+}
+elseif ($status -eq 'PAUSED' -and $pauseReason -eq 'USER_LOGGED_IN' -and $ageHours -le 24.0 -and (-not $alreadyShown)) {
+    $shouldOpen = $true
+    $reason = 'OPEN_PAUSED_ON_LOGON'
 }
 elseif (($status -eq 'COMPLETED' -or $status -like 'ABORTED*') -and $ageHours -le 24.0 -and (-not $alreadyShown)) {
     if ($trayActive) {
@@ -164,27 +169,68 @@ if (-not $webReady) {
     }
 }
 
+$guiExe = Join-Path $cfg.RepoRoot 'bin\Undervolty\Undervolty.exe'
+$hasGuiExe = (Test-Path -Path $guiExe)
+
+function Open-UndervoltyUiPreferred {
+    param([int]$TabIndex = 1, [switch]$AllowBrowserFallback, [switch]$AllowWatchFallback)
+    if ($hasGuiExe) {
+        try {
+            Start-Process -FilePath $guiExe -ArgumentList @('--open', '--tab', "$TabIndex") -WorkingDirectory $cfg.RepoRoot -ErrorAction SilentlyContinue | Out-Null
+            return $true
+        } catch {}
+    }
+    if ($AllowBrowserFallback) {
+        try {
+            $target = if ($webReady) {
+                "http://localhost:$Port/"
+            } else {
+                Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
+            }
+            if (-not [string]::IsNullOrWhiteSpace($target)) {
+                Start-Process -FilePath $target -ErrorAction SilentlyContinue | Out-Null
+                return $true
+            }
+        } catch {}
+    }
+    if ($AllowWatchFallback) {
+        try {
+            $pwshExeLoc = Resolve-PwshExecutable
+            $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
+            if (Test-Path -Path $statusScript) {
+                Start-Process -FilePath $pwshExeLoc -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$statusScript`"", '-Watch') | Out-Null
+                return $true
+            }
+        } catch {}
+    }
+    return $false
+}
+
 if ($status -eq 'COMPLETED' -or $status -like 'ABORTED*') {
-    # Run finished while unattended! Open the full interactive Results & Next-Steps page in the browser automatically!
-    try {
-        $target = if ($webReady) {
-            "http://localhost:$Port/"
-        } else {
-            Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
-        }
-        if (-not [string]::IsNullOrWhiteSpace($target)) {
-            Start-Process -FilePath $target -ErrorAction SilentlyContinue | Out-Null
-        }
-    } catch {}
+    # Run finished or aborted while unattended! Open Undervolty GUI (or browser fallback) automatically.
+    $targetTab = if ($status -like 'ABORTED*') { 1 } else { 0 }
+    [void](Open-UndervoltyUiPreferred -TabIndex $targetTab -AllowBrowserFallback)
+}
+elseif ($status -eq 'PAUSED' -and $pauseReason -eq 'USER_LOGGED_IN') {
+    # Session 0 safely auto-paused at CO=0 when the user logged in — open Tab 1 (Tune & Deepen) with Resume ready!
+    [void](Open-UndervoltyUiPreferred -TabIndex 1 -AllowBrowserFallback)
 }
 else {
-    # Active run in progress: verify whether background Undervolty-Resume (SYSTEM) actually started!
-    # Wait up to 12 seconds after logon for SYSTEM resume to acquire active_run.json; if still inactive,
-    # self-heal by launching Start-OverclockFinder.ps1 -ResumeOnly elevated directly in the desktop session!
+    # Active run in progress: verify whether background Undervolty-Resume (SYSTEM) is running OR just yielded on logon!
     try {
         $pwshExe = Resolve-PwshExecutable
         $runnerActive = $false
-        for ($chk = 0; $chk -lt 24; $chk++) {
+        $stateTransitioned = $false
+        $latestStatus = $status
+        for ($chk = 0; $chk -lt 16; $chk++) {
+            $freshSt = Read-JsonShared -Path $statePath -AsHashtable
+            if ($null -ne $freshSt) {
+                $latestStatus = [string](Get-Prop $freshSt 'status' $latestStatus)
+                if ($latestStatus -ne 'RUNNING') {
+                    $stateTransitioned = $true
+                    break
+                }
+            }
             $act = Get-ActiveRunInfo -Config $cfg
             if ($act.IsActive) {
                 $runnerActive = $true
@@ -193,20 +239,34 @@ else {
             Start-Sleep -Milliseconds 500
         }
 
-        if ($runnerActive) {
-            if (-not $trayActive) {
-                $statusScript = Join-Path $PSScriptRoot 'Show-Status.ps1'
-                if (Test-Path -Path $statusScript) {
-                    Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$statusScript`"", '-Watch') | Out-Null
+        if ($stateTransitioned) {
+            # Session 0 cleanly yielded (PAUSED on logon), completed, or aborted — never launch -ResumeOnly ambush!
+            $tabAfter = if ($latestStatus -eq 'COMPLETED') { 0 } else { 1 }
+            if ($latestStatus -ne 'RUNNING') {
+                $updAfter = Convert-IsoUtcString (Get-Prop $freshSt 'updatedUtc' '')
+                if (-not [string]::IsNullOrWhiteSpace($updAfter)) {
+                    try { Set-Content -Path $shownFile -Value $updAfter -Encoding utf8NoBOM } catch {}
                 }
             }
+            [void](Open-UndervoltyUiPreferred -TabIndex $tabAfter -AllowBrowserFallback)
+        }
+        elseif ($runnerActive) {
+            # Open native desktop GUI on Tab 1 (Tune & Deepen) — signals existing tray instance if already running!
+            [void](Open-UndervoltyUiPreferred -TabIndex 1 -AllowWatchFallback)
         }
         else {
-            # Self-healing fallback: background SYSTEM resume did not start (e.g. Microsoft Store WindowsApps pwsh or blocked ServiceAccount).
-            $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
-            if (Test-Path -Path $orchScript) {
-                Start-Process -FilePath $pwshExe -Verb RunAs `
-                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$orchScript`"", '-ResumeOnly') | Out-Null
+            # Self-healing fallback: background SYSTEM resume genuinely did not start and state is still RUNNING.
+            # Prefer opening Undervolty GUI on Tab 1 so user sees status cleanly instead of silently triggering UAC if not desired,
+            # or fall back to Show-Status.ps1 when GUI binary is unavailable.
+            if ($hasGuiExe) {
+                [void](Open-UndervoltyUiPreferred -TabIndex 1)
+            }
+            else {
+                $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
+                if (Test-Path -Path $orchScript) {
+                    Start-Process -FilePath $pwshExe -Verb RunAs `
+                        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$orchScript`"", '-ResumeOnly') | Out-Null
+                }
             }
         }
     } catch {}

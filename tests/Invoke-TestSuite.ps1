@@ -1849,6 +1849,309 @@ finally {
     Remove-Item -Path $simInstRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ==============================================================================
+# 10f. Hard-Reboot Resilience, Session 0 Desktop Yield, Post-Abort Safety & eCLK/BCLK2 (v2.5.4)
+# ==============================================================================
+Write-Host "`n=== 10f. Hard-Reboot Resilience, Session 0 Yield, Aborted Safety & eCLK/BCLK2 (v2.5.4) ===" -ForegroundColor Cyan
+
+# 1. Live effective BCLK ratio math & spread-spectrum normalization
+$bclk105 = Get-LiveEffectiveBclkMhz -MockRegMhz 4431 -MockMaxClockMhz 4200
+$bclkStock = Get-LiveEffectiveBclkMhz -MockRegMhz 4192 -MockMaxClockMhz 4200
+$bclkZero = Get-LiveEffectiveBclkMhz -MockRegMhz 0 -MockMaxClockMhz 4200
+Assert-True ([Math]::Abs($bclk105 - 105.5) -lt 0.001 -and [Math]::Abs($bclkStock - 100.0) -lt 0.001 -and [Math]::Abs($bclkZero - 100.0) -lt 0.001) "Get-LiveEffectiveBclkMhz computes 4431/4200=105.500, normalizes spread-spectrum 4192/4200=100.0, and handles 0 safely"
+
+# 2. Positive eCLK CO clamp raised from +10 -> +30 in Config.ps1
+Assert-True ((Resolve-EffectiveCoreCo -DiscoveredFinalCo 15 -UserSafetyAddCo 3 -UserAdjustCo 0) -eq 18 -and (Resolve-EffectiveCoreCo -DiscoveredFinalCo 20 -UserSafetyAddCo 15 -UserAdjustCo 0) -eq 30) "Resolve-EffectiveCoreCo supports positive eCLK COs (+15+3=+18) and clamps at +30"
+
+# 3. Session 0 Interactive Desktop Yield Decision Matrix (lock screen vs Win+L vs logon burst vs unlocked desktop vs AutoAdminLogon)
+$sessStockLock = [PSCustomObject]@{ ActiveConsoleSessionId = 1; UserName = ''; ConnectState = 0; SessionFlags = 0; IsLocked = $true; IsUnlockedDesktop = $false; IsLogonTransition = $false; ExplorerAgeSec = -1; UserInitRunning = $false; LogonUiRunning = $true }
+$sessWinLLock  = [PSCustomObject]@{ ActiveConsoleSessionId = 1; UserName = 'tester'; ConnectState = 0; SessionFlags = 0; IsLocked = $true; IsUnlockedDesktop = $false; IsLogonTransition = $false; ExplorerAgeSec = 600; UserInitRunning = $false; LogonUiRunning = $true }
+$sessLogonBurst = [PSCustomObject]@{ ActiveConsoleSessionId = 1; UserName = 'tester'; ConnectState = 0; SessionFlags = 1; IsLocked = $false; IsUnlockedDesktop = $true; IsLogonTransition = $true; ExplorerAgeSec = 4; UserInitRunning = $true; LogonUiRunning = $false }
+$sessUnlocked  = [PSCustomObject]@{ ActiveConsoleSessionId = 1; UserName = 'tester'; ConnectState = 0; SessionFlags = 1; IsLocked = $false; IsUnlockedDesktop = $true; IsLogonTransition = $false; ExplorerAgeSec = 180; UserInitRunning = $false; LogonUiRunning = $false }
+$sessArsoLock  = [PSCustomObject]@{ ActiveConsoleSessionId = 1; UserName = 'tester'; ConnectState = 0; SessionFlags = 0; IsLocked = $true; IsUnlockedDesktop = $false; IsLogonTransition = $true; ExplorerAgeSec = 10; UserInitRunning = $false; LogonUiRunning = $true }
+
+$dLock   = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessStockLock -MockAutoAdminLogon $false
+$dWinL   = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessWinLLock -MockAutoAdminLogon $false
+$dBurst  = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessLogonBurst -MockAutoAdminLogon $false
+$dUnlock = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessUnlocked -MockAutoAdminLogon $false
+$dArso   = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessArsoLock -MockAutoAdminLogon $false
+$dAutoB  = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessLogonBurst -MockAutoAdminLogon $true
+$dAutoU  = Get-Session0DesktopYieldDecision -GuardEnabledOverride $true -MockSessionState $sessUnlocked -MockAutoAdminLogon $true
+Assert-True ((-not $dLock.ShouldYield) -and (-not $dWinL.ShouldYield) -and $dBurst.ShouldYield -and $dUnlock.ShouldYield -and (-not $dArso.ShouldYield) -and $dArso.WaitForLogonBurst -and (-not $dAutoB.ShouldYield) -and $dAutoB.WaitForLogonBurst -and (-not $dAutoU.ShouldYield)) "Session 0 desktop guard continues behind stock/Win+L lock screens, holds CO=0 during locked-screen ARSO burst, yields on user logon & unlocked desktop, and waits out AutoLogon burst cleanly"
+
+# 4. Post-abort safety: stale Apply-FinalOverclock.ps1 removal, zero roughLimit fallback, Set-SafetyMarginDial / Save-NamedProfile / Web API 400 guards, BCLK drift guard (exit 43)
+$simV254Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v254-$PID"
+try {
+    $v254Cfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $simV254Root
+    Initialize-WorkingDirectories -Config $v254Cfg
+
+    # Plant orphaned temp file and verify Clear-OrphanedTempFiles sweeps dead-PID *.tmp.* cleanly
+    $orphanPath = Join-Path $v254Cfg.Paths.StateDir 'active_run.json.tmp.999999.deadbeef'
+    Set-Content -Path $orphanPath -Value '{}' -Encoding utf8NoBOM
+    $sweptCount = Clear-OrphanedTempFiles -StateDir $v254Cfg.Paths.StateDir -MinAgeSeconds 0
+    Assert-True ($sweptCount -ge 1 -and (-not (Test-Path -Path $orphanPath))) "Clear-OrphanedTempFiles sweeps dead-PID *.tmp.* files cleanly (removed=$sweptCount)"
+
+    # Plant stale Apply-FinalOverclock.ps1 and run Export-FinalArtifacts on ABORTED_BASELINE_UNSTABLE with roughLimit=-8
+    $staleApply = Join-Path $v254Cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
+    Set-Content -Path $staleApply -Value '# STALE -36 SCRIPT FROM OLD BCLK 100 RUN' -Encoding utf8NoBOM
+    $abortedSt = [ordered]@{
+        schemaVersion = 2; status = 'ABORTED_BASELINE_UNSTABLE'; abortCategory = 'ECLK_FREQUENCY_CEILING'
+        abortReason = 'Core 0 failed Phase 4 at CO=+15'; profileName = 'Overnight'; safetyBufferCo = 1
+        bclkMhz = 105.5; simulated = $true; currentPhase = 'Phase4_DeepIsolated'
+        startedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+        completedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 2; ccds = 1; coMax = 15; bclkMhz = 105.5; truePeakFmaxMhz = 5222; initialFmaxMhz = 4950; fusedPowerLimitW = 88; effectiveMaxTempC = 92.0 }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 36000 } }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; roughLimit = -8; perfKnee = -8; deepCandidate = 15; deepIsolatedLimit = $null; combinedLimit = $null; finalRecommendedCo = $null; hardCrashes = 6; softErrors = 0 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 200; roughLimit = -10; perfKnee = -10; deepCandidate = -10; deepIsolatedLimit = $null; combinedLimit = $null; finalRecommendedCo = $null; hardCrashes = 0; softErrors = 0 }
+        }
+    }
+    Save-JsonAtomic -Path $v254Cfg.Paths.StateFile -Data $abortedSt
+    $abArt = Export-FinalArtifacts -Config $v254Cfg -State $abortedSt
+    $abMd = Get-Content -Path $abArt.MarkdownReport -Raw
+    $abCc = Get-Content -Path $abArt.CoreCyclerIni -Raw
+    Assert-True ((-not (Test-Path -Path $staleApply)) -and ($null -eq $abArt.ApplyScript) -and ($abMd -match 'eCLK / BCLK Frequency Ceiling') -and ($abMd -notmatch 'Negative \*\*8\*\*') -and ($abCc -match 'startValues = 0, 0')) "Export-FinalArtifacts on ABORTED state removes stale Apply-FinalOverclock.ps1, emits eCLK ceiling banner, avoids roughLimit=-8, and writes safe CoreCycler startValues=0, 0"
+
+    $dialBlocked = $false
+    try { [void](Set-SafetyMarginDial -Config $v254Cfg -UserSafetyAddCo 2 -NoSave) } catch { $dialBlocked = ($_.Exception.Message -match 'non-COMPLETED') }
+    $saveBlocked = $false
+    try { [void](Save-NamedProfile -Config $v254Cfg -State $abortedSt -Name 'Should Fail Abort') } catch { $saveBlocked = ($_.Exception.Message -match 'ABORTED|COMPLETED') }
+    $abMetrics = Get-ProfileMetricsFromState -Config $v254Cfg -State $abortedSt
+    Assert-True ($dialBlocked -and $saveBlocked -and $abMetrics.coreCountFound -eq 0) "Set-SafetyMarginDial, Save-NamedProfile, and ProfileVault metrics strictly block ABORTED states"
+
+    # Open-DashboardOnLogon -DryRun recognizes PAUSED with pauseReason=USER_LOGGED_IN
+    $pausedLogonSt = [ordered]@{ status = 'PAUSED'; pauseReason = 'USER_LOGGED_IN'; profileName = 'Overnight'; updatedUtc = [DateTime]::UtcNow.ToString('O') }
+    Save-JsonAtomic -Path $v254Cfg.Paths.StateFile -Data $pausedLogonSt
+    $logonPausedOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Open-DashboardOnLogon.ps1') -RuntimeRootOverride $simV254Root -DryRun | Out-String).Trim()
+    Assert-True ($logonPausedOut -eq 'OPEN_PAUSED_ON_LOGON') "Open-DashboardOnLogon -DryRun triggers OPEN_PAUSED_ON_LOGON when Session 0 yields on logon (actual=$logonPausedOut)"
+
+    # APU fusedPowerLimitW=87800 (mW) normalization does NOT unlock High_200W / Uncapped_230W on 1-CCD CPU
+    $orchAstV254 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $pboFnAst = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-EffectivePboCandidates' }, $true)
+    $apuCheckBlock = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+$($pboFnAst.Extent.Text)
+`$apuSt = @{ hardware = @{ ccds = 1; fusedPowerLimitW = 87800 } }
+`$cands = @(Get-EffectivePboCandidates -State `$apuSt)
+return @(`$cands | ForEach-Object { `$_.name })
+"@
+    $apuCandNames = @(& ([scriptblock]::Create($apuCheckBlock)) $v254Cfg)
+    Assert-True (($apuCandNames -notcontains 'High_200W') -and ($apuCandNames -notcontains 'Uncapped_230W')) "Get-EffectivePboCandidates normalizes Phoenix APU 87800 mW -> 88 W and excludes 200W/230W dual-CCD presets ($($apuCandNames -join ','))"
+
+    # Layer 5 BCLK Drift Guard in generated Apply-FinalOverclock.ps1 (exit 43 on 100.0 -> 105.5 drift, 0 with -ForceBclkMismatch)
+    $bclkCompletedSt = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0
+        bclkMhz = 100.0; simulated = $true; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+        startedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O'); completedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 2; ccds = 1; coMax = 5; bclkMhz = 100.0; initialFmaxMhz = 4750; effectiveMaxTempC = 92.0 }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 4750; fmaxSteppedDown = $false; scalar = 1 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; combinedLimit = -37; discoveredFinalCo = -36; userAdjustCo = 0; finalRecommendedCo = -36 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 200; combinedLimit = -37; discoveredFinalCo = -36; userAdjustCo = 0; finalRecommendedCo = -36 }
+        }
+    }
+    $bclkArt = Export-FinalArtifacts -Config $v254Cfg -State $bclkCompletedSt
+    $bclkApplyRaw = Get-Content -Path $bclkArt.ApplyScript -Raw
+    $bclkApplyTest = Join-Path $v254Cfg.Paths.ReportsDir 'Apply-BclkGuardTest.ps1'
+    Set-Content -Path $bclkApplyTest -Value ($bclkApplyRaw -replace '(?m)^#Requires -RunAsAdministrator\r?\n?', '') -Encoding utf8NoBOM
+    $mockBclkSmu = Join-Path $simV254Root 'mock-smu.cmd'
+    $mockBclkLog = Join-Path $simV254Root 'mock-smu.log'
+    $mockBclkInfo = Join-Path $simV254Root 'mock-info.json'
+    Set-Content -Path $mockBclkInfo -Value '{"ok":true,"cpu":{"name":"AMD Ryzen 5 8400F 6-Core Processor","cpuid":"0x00A70F52"},"topology":{"physicalCores":2},"cores":[{"logicalCore":0,"ccd":0,"physicalSlot":0,"cppcPerfRank":208},{"logicalCore":1,"ccd":0,"physicalSlot":1,"cppcPerfRank":200}]}' -Encoding ascii
+    Set-Content -Path $mockBclkSmu -Value "@echo off`r`nif `"%1`"==`"info`" (type `"$mockBclkInfo`" & exit /b 0)`r`necho %* >> `"$mockBclkLog`"`r`nexit /b 0" -Encoding ascii
+
+    $driftOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bclkApplyTest -SmuCtlPathOverride $mockBclkSmu -LiveBclkMhzOverride 105.5 2>&1 | Out-String)
+    $driftExit = $LASTEXITCODE
+    $driftWroteSmu = (Test-Path -Path $mockBclkLog)
+    $forceBclkOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $bclkApplyTest -SmuCtlPathOverride $mockBclkSmu -LiveBclkMhzOverride 105.5 -ForceBclkMismatch 2>&1 | Out-String)
+    $forceBclkExit = $LASTEXITCODE
+    Assert-True ($driftExit -eq 43 -and $driftOut -match 'BCLK_DRIFT_DETECTED' -and (-not $driftWroteSmu) -and $forceBclkExit -eq 0) "Apply-FinalOverclock.ps1 Layer 5 BCLK Drift Guard exits 43 with zero SMU writes on 100.0->105.5 drift (exit=$driftExit) and allows -ForceBclkMismatch (exit=$forceBclkExit)"
+
+    # Simulated eCLK run (-SimBclkMhz 105.5 -SimInjectPhase4CeilingFail): auto-expands coMax to +15 and records ECLK_FREQUENCY_CEILING
+    $simEclkDir = Join-Path $simV254Root 'eclk_sim'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate -SimBclkMhz 105.5 -SimInjectPhase4CeilingFail -RuntimeRootOverride $simEclkDir | Out-Null
+    $eclkExit = $LASTEXITCODE
+    $eclkSt = Get-Content -Path (Join-Path $simEclkDir 'state\state.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-True ($eclkExit -eq 2 -and $eclkSt.status -eq 'ABORTED_BASELINE_UNSTABLE' -and $eclkSt.abortCategory -eq 'ECLK_FREQUENCY_CEILING' -and [int]$eclkSt.hardware.coMax -eq 15 -and [Math]::Abs([double]$eclkSt.hardware.bclkMhz - 105.5) -lt 0.01 -and [int]$eclkSt.cores.'0'.deepCandidate -eq 15) "Simulated eCLK 105.5 MHz run auto-expands coMax=+15, hits CO=+15 ceiling cleanly, and diagnoses ECLK_FREQUENCY_CEILING (exit=$eclkExit, coMax=$($eclkSt.hardware.coMax), cat=$($eclkSt.abortCategory))"
+
+    # Anti-bootloop positive-CO jump & non-premature ceiling guard in Record-FailureAndBackoff
+    $recFailAst = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $abTestScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$script:AbortCalled = `$false
+`$script:AbortReason = ''
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) `$script:AbortCalled = `$true; `$script:AbortReason = `$Reason; throw 'ABORT_SENTINEL' }
+$($addFailAst.Extent.Text)
+$($recFailAst.Extent.Text)
+
+# Case A: threshold consecutive crash at +2 with coMax=15, step=2 -> jumps +2 -> +6 (NOT no-op 2, NOT double-jumped 8)
+`$abThresh = [int]`$cfg.Safety.maxConsecutiveCrashesPerCore - 1
+`$stA = @{ hardware = @{ coMax = 15; physicalCores = 1 }; crashHistory = @(); cores = @{ '0' = @{ hardCrashes = `$abThresh; consecutiveCrashes = `$abThresh; softErrors = 0; bsFailBound = -1; bsPassBound = 2; roughLimit = 2; deepCandidate = 2; combinedCandidate = 2; deepStageIdx = 0; stageOrder = @(0,1,2,3,4); failedOffsets = @() } } }
+Record-FailureAndBackoff -State `$stA -Phase 'Phase4_DeepIsolated' -Reason 'test crash' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset 2 -FailedStageIdx 0
+`$candA = [int]`$stA.cores['0'].deepCandidate
+`$ccA = [int]`$stA.cores['0'].consecutiveCrashes
+`$abA = `$script:AbortCalled
+
+# Case B: threshold consecutive crash at +12 with coMax=15 -> jumps +12 -> +15 WITHOUT prematurely aborting before testing +15!
+`$script:AbortCalled = `$false
+`$stB = @{ hardware = @{ coMax = 15; physicalCores = 1 }; crashHistory = @(); cores = @{ '0' = @{ hardCrashes = `$abThresh; consecutiveCrashes = `$abThresh; softErrors = 0; bsFailBound = -1; bsPassBound = 12; roughLimit = 12; deepCandidate = 12; combinedCandidate = 12; deepStageIdx = 0; stageOrder = @(0,1,2,3,4); failedOffsets = @() } } }
+Record-FailureAndBackoff -State `$stB -Phase 'Phase4_DeepIsolated' -Reason 'test crash' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset 12 -FailedStageIdx 0
+`$candB = [int]`$stB.cores['0'].deepCandidate
+`$abB = `$script:AbortCalled
+
+# Case C: crash at +15 (coMax) -> MUST abort!
+`$script:AbortCalled = `$false
+`$stC = @{ hardware = @{ coMax = 15; physicalCores = 1 }; crashHistory = @(); cores = @{ '0' = @{ hardCrashes = `$abThresh; consecutiveCrashes = `$abThresh; softErrors = 0; bsFailBound = -1; bsPassBound = 15; roughLimit = 15; deepCandidate = 15; combinedCandidate = 15; deepStageIdx = 0; stageOrder = @(0,1,2,3,4); failedOffsets = @() } } }
+try { Record-FailureAndBackoff -State `$stC -Phase 'Phase4_DeepIsolated' -Reason 'test crash' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset 15 -FailedStageIdx 0 } catch {}
+`$abC = `$script:AbortCalled
+
+return [PSCustomObject]@{ CandA = `$candA; CcA = `$ccA; AbA = `$abA; CandB = `$candB; AbB = `$abB; AbC = `$abC }
+"@
+    $abRes = & ([scriptblock]::Create($abTestScript)) $v254Cfg
+    Assert-True ($abRes.CandA -eq 6 -and $abRes.CcA -eq 0 -and (-not $abRes.AbA) -and $abRes.CandB -eq 15 -and (-not $abRes.AbB) -and $abRes.AbC) "Record-FailureAndBackoff positive-CO anti-bootloop jumps +2->+6 (actual=$($abRes.CandA)), lands cleanly at +15 without premature abort (CandB=$($abRes.CandB), AbB=$($abRes.AbB)), and aborts at +15 (AbC=$($abRes.AbC))"
+
+    # Generated Invoke-BootProfileSafe.ps1 handles Apply-FinalOverclock exit 43 (BCLK_DRIFT_DETECTED) without tripping TRIPPED bootloop
+    $bootInstallScript = Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'
+    $bootAst = [System.Management.Automation.Language.Parser]::ParseFile($bootInstallScript, [ref]$null, [ref]$null)
+    $wrapFnAst = $bootAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-SafeBootWrapper' }, $true)
+    $wrapIsoDir = Join-Path $simV254Root 'boot_bclk_guard'
+    New-Item -ItemType Directory -Force -Path $wrapIsoDir | Out-Null
+    $mockDriftApply = Join-Path $wrapIsoDir 'Mock-ApplyDrift.ps1'
+    Set-Content -Path $mockDriftApply -Value "Write-Host '[BCLK_DRIFT_DETECTED] Live BCLK 105.50 MHz vs tuned 100.00 MHz'`r`nexit 43" -Encoding utf8NoBOM
+    $genWrapPath = Join-Path $wrapIsoDir 'Invoke-BootProfileSafe.ps1'
+    $genGuardPath = Join-Path $wrapIsoDir 'boot_apply_guard.json'
+    $genMetaPath = Join-Path $wrapIsoDir 'boot_auto_apply.json'
+    $genLogPath = Join-Path $wrapIsoDir 'boot_apply.log'
+    Save-JsonAtomic -Path $genMetaPath -Data ([ordered]@{ installed = $true; status = 'INSTALLED'; lastGuardStatus = 'CLEAR' })
+    & ([scriptblock]::Create($wrapFnAst.Extent.Text + "`nWrite-SafeBootWrapper -TargetWrapperPath `$args[0] -TargetApplyScript `$args[1] -TargetGuardPath `$args[2] -TargetLogPath `$args[3] -WindowMinutes 1 -TargetMetaPath `$args[4]")) $genWrapPath $mockDriftApply $genGuardPath $genLogPath $genMetaPath
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $genWrapPath -SkipSystemTaskCheck -SkipEventLogForensics | Out-Null
+    $wrapExit = $LASTEXITCODE
+    $guardRemains = Test-Path -Path $genGuardPath
+    $metaAfterDrift = Read-JsonShared -Path $genMetaPath
+    Assert-True ($wrapExit -eq 0 -and (-not $guardRemains) -and [string](Get-Prop $metaAfterDrift 'lastGuardStatus' '') -eq 'BCLK_DRIFT_HOLD' -and [bool](Get-Prop $metaAfterDrift 'installed' $false)) "Invoke-BootProfileSafe.ps1 handles exit 43 BCLK drift cleanly (exit=$wrapExit, guardCleared=$(-not $guardRemains), status=$(Get-Prop $metaAfterDrift 'lastGuardStatus' ''))"
+
+    # Get-BootAutoApplyStatus must report BCLK_DRIFT_HOLD (warn, isActive=false) — NEVER green ACTIVE ON EVERY BOOT!
+    $bclkStatusRoot = Join-Path $simV254Root 'bclk_status_check'
+    $bclkStatusCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $bclkStatusRoot
+    Initialize-WorkingDirectories -Config $bclkStatusCfg
+    Save-JsonAtomic -Path (Join-Path $bclkStatusCfg.Paths.StateDir 'boot_auto_apply.json') -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; lastGuardStatus = 'BCLK_DRIFT_HOLD'; bclkMhz = 100.0
+        detail = '[BCLK_DRIFT_DETECTED] Live BCLK 105.50 MHz vs tuned 100.00 MHz'
+    })
+    $bclkDriftStatusObj = Get-BootAutoApplyStatus -Config $bclkStatusCfg -UseMockTask -MockTask ([PSCustomObject]@{ State = 'Ready' }) -MockIsAdmin $true -UseMockStartupApproved -MockStartupApprovedBytes ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0))
+    Assert-True ($bclkDriftStatusObj.effectiveState -eq 'BCLK_DRIFT_HOLD' -and (-not $bclkDriftStatusObj.isActive) -and $bclkDriftStatusObj.severity -eq 'warn') "Get-BootAutoApplyStatus reports BCLK_DRIFT_HOLD (warn, isActive=false) instead of misleading green ACTIVE (actual=$($bclkDriftStatusObj.effectiveState), active=$($bclkDriftStatusObj.isActive))"
+
+    # Runtime execution of Overnight Phase 4 Killer-First Fast-Fail Pre-Screen with lastFailedStageIdx=0 (Kagari-AVX2)
+    $killerRunRoot = Join-Path $simV254Root 'killer_first_overnight'
+    $killerCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $killerRunRoot
+    Initialize-WorkingDirectories -Config $killerCfg
+    $killerSeedState = [ordered]@{
+        schemaVersion = 2; status = 'RUNNING'; simulated = $true; currentPhase = 'Phase4_DeepIsolated'; profileName = 'Overnight'
+        safetyBufferCo = 1; userSafetyAddCo = 0; bclkMhz = 105.5; includeCinebench = $false; startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; threadsPerCore = 2; ccds = 1; isX3d = $false; coMin = -40; coMax = 15; bclkMhz = 105.5; initialFmaxMhz = 4950; truePeakFmaxMhz = 5222; effectiveMaxTempC = 92.0; fusedPowerLimitW = 88; apicToCoreMap = @{'0'=0;'1'=0;'2'=1;'3'=1;'4'=2;'5'=2;'6'=3;'7'=3;'8'=4;'9'=4;'10'=5;'11'=5} }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 25000 } }
+        pboEnvelope = [ordered]@{ selectedName = 'Tuned_125W'; ppt = 125; tdc = 95; edc = 165; fmaxMhz = 4950; scalar = 1 }
+        combined = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0; done = $false }
+        soak = [ordered]@{ cleanSecondsElapsed = 0.0; cycleIdx = 0; adjustments = 0; done = $false }
+        crashHistory = @()
+        cores = [ordered]@{}
+    }
+    for ($ki = 0; $ki -lt 6; $ki++) {
+        $killerSeedState.cores["$ki"] = [ordered]@{
+            logicalCore = $ki; physicalSlot = $ki; ccd = 0; ccx = 0; apicIds = @(($ki*2),($ki*2+1)); cppcPerfRank = 200
+            bsDone = $true; roughLimit = -20; perfCurveDone = $true; perfCurve = @(); perfKnee = -20
+            deepCandidate = $(if ($ki -eq 0) { -18 } else { -20 }); deepStageIdx = 0
+            lastFailedStageIdx = $(if ($ki -eq 0) { 0 } else { -1 })
+            stageOrder = @(0,1,2,3,4); completedStageNames = @(); fastScreenPassedForCo = $null
+            deepDone = ($ki -gt 0); deepIsolatedLimit = $(if ($ki -gt 0) { -20 } else { $null })
+            combinedCandidate = $(if ($ki -gt 0) { -20 } else { $null }); combinedLimit = $null; finalRecommendedCo = $null
+            hardCrashes = 0; softErrors = 0; consecutiveCrashes = 0; failedOffsets = @()
+        }
+    }
+    Save-JsonAtomic -Path $killerCfg.Paths.StateFile -Data $killerSeedState
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Overnight -Simulate -SkipBootGrace -SimBclkMhz 105.5 -RuntimeRootOverride $killerRunRoot *> $null
+    $killerExit = $LASTEXITCODE
+    $killerEvents = @(Get-Content -Path $killerCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $firstFsStart = $killerEvents | Where-Object { $_.eventType -eq 'FAST_SCREEN_START' } | Select-Object -First 1
+    $firstFsPass = $killerEvents | Where-Object { $_.eventType -eq 'FAST_SCREEN_PASS' } | Select-Object -First 1
+    Assert-True ($killerExit -eq 0 -and $null -ne $firstFsStart -and $firstFsStart.message -match 'yCruncher-Kagari-AVX2 45s \+ Prime95-SSE-Huge 45s' -and $null -ne $firstFsPass) "Overnight Phase 4 killer-first fast-fail pre-screen runs lastFailedStageIdx=0 (Kagari-AVX2 45s) FIRST at runtime (msg='$($firstFsStart.message)')"
+
+    # Telemetry.ps1 Build-CloudVaultSavePayload & ConvertFrom-CloudVaultProfileToState preserve positive eCLK COs (+15/+18), bclkMhz, coMax>=15, and reject ABORTED states
+    $posEclkState = [ordered]@{
+        status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0; bclkMhz = 105.5
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'; physicalCores = 2; ccds = 1; isX3d = $false; coMax = 15; bclkMhz = 105.5; effectiveMaxTempC = 92.0 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; discoveredFinalCo = 15; userAdjustCo = 3; finalRecommendedCo = 18 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 196; discoveredFinalCo = 12; userAdjustCo = 0; finalRecommendedCo = 12 }
+        }
+    }
+    $cvPosPayload = Build-CloudVaultSavePayload -Config $v254Cfg -State $posEclkState -VaultHash ('a' * 64) -ProfileSlug 'eclk-pos-test' -ProfileLabel 'eCLK Positive' -BclkMhz 105.5
+    $cvRestored = ConvertFrom-CloudVaultProfileToState -CloudProfile ([ordered]@{
+        profileSlug = 'eclk-pos-test'; profileLabel = 'eCLK Positive'; bclkMhz = 105.5; cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'
+        physicalCores = 2; ccds = 1; isX3d = $false; tuningProfile = 'Overnight'; avgFinalCo = 15.0; payload = $cvPosPayload
+    })
+    $cvAbortedBlocked = $false
+    try { [void](Build-CloudVaultSavePayload -Config $v254Cfg -State $abortedState -VaultHash ('a' * 64) -ProfileSlug 'bad' -ProfileLabel 'Bad' -BclkMhz 105.5) } catch { $cvAbortedBlocked = $true }
+    Assert-True ($cvPosPayload.cores[0].discoveredFinalCo -eq 15 -and $cvPosPayload.cores[0].finalRecommendedCo -eq 18 -and [Math]::Abs([double]$cvRestored.hardware.bclkMhz - 105.5) -lt 0.01 -and [int]$cvRestored.hardware.coMax -ge 18 -and $cvAbortedBlocked) "Telemetry.ps1 Cloud Vault preserves positive eCLK CO (+15/+18), restores bclkMhz=105.5 & coMax>=18, and blocks ABORTED states"
+
+    # Wait-StressProcessWithWatchdog immediately kills child process & returns DESKTOP_YIELD when Session 0 guard sees live unlocked desktop
+    $liveSessNow = Get-InteractiveSessionState
+    if ($liveSessNow.IsUnlockedDesktop) {
+        $yieldProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PassThru -WindowStyle Hidden
+        try {
+            Set-Session0DesktopGuard -Enabled $true
+            $yieldWd = Wait-StressProcessWithWatchdog -Config $v254Cfg -Process $yieldProc -DurationSec 20 `
+                -StartUtc ([DateTime]::UtcNow) -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 2 -Phase 'YieldTest' -TestName 'DesktopYield'
+            Assert-True ($yieldWd.Status -eq 'DESKTOP_YIELD' -and $yieldProc.HasExited) "Wait-StressProcessWithWatchdog detects live unlocked desktop via Win32 WTS, kills worker, and returns DESKTOP_YIELD (status=$($yieldWd.Status), exited=$($yieldProc.HasExited))"
+        }
+        finally {
+            Set-Session0DesktopGuard -Enabled $false
+            if (-not $yieldProc.HasExited) { try { $yieldProc.Kill() } catch {} }
+            $yieldProc.Dispose()
+        }
+    }
+
+    # Show-Status.ps1 Get-FreshTelemetrySuffix filters pre-boot & >20s stale rows while accepting fresh samples
+    $statusScriptPath = Join-Path $repoRoot 'scripts\Show-Status.ps1'
+    $statusAst = [System.Management.Automation.Language.Parser]::ParseFile($statusScriptPath, [ref]$null, [ref]$null)
+    $freshTelAst = $statusAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FreshTelemetrySuffix' }, $true)
+    $telFilterCsv = Join-Path $simV254Root 'tel_filter.csv'
+    $nowUtcTel = [DateTime]::UtcNow
+    $bootUtcTel = $nowUtcTel.AddMinutes(-5)
+    $telCheckFn = [scriptblock]::Create($freshTelAst.Extent.Text + "`nreturn (Get-FreshTelemetrySuffix -CsvPath `$args[0] -BootUtc `$args[1] -MaxAgeSec 20)")
+    Set-Content -Path $telFilterCsv -Value ("TimestampUtc,Phase,Test,Target,CoMap,TctlC,ReportedMhz,EffectiveMhz,Stretch,VcoreV`n$($nowUtcTel.AddMinutes(-10).ToString('O')),P4,T,0,0:-1,61.00,4913.5,4913.5,1.0,1.10") -Encoding utf8NoBOM
+    $preBootRes = & $telCheckFn $telFilterCsv $bootUtcTel
+    Set-Content -Path $telFilterCsv -Value ("TimestampUtc,Phase,Test,Target,CoMap,TctlC,ReportedMhz,EffectiveMhz,Stretch,VcoreV`n$($nowUtcTel.AddSeconds(-45).ToString('O')),P4,T,0,0:-1,61.00,4913.5,4913.5,1.0,1.10") -Encoding utf8NoBOM
+    $staleRes = & $telCheckFn $telFilterCsv $bootUtcTel
+    Set-Content -Path $telFilterCsv -Value ("TimestampUtc,Phase,Test,Target,CoMap,TctlC,ReportedMhz,EffectiveMhz,Stretch,VcoreV`n$($nowUtcTel.AddSeconds(-2).ToString('O')),P4,T,0,0:-1,61.00,4913.5,4913.5,1.0,1.10") -Encoding utf8NoBOM
+    $freshRes = & $telCheckFn $telFilterCsv $bootUtcTel
+    Assert-True ($preBootRes -eq '' -and $staleRes -eq '' -and $freshRes -eq ' | 61.00C 4913.5MHz') "Show-Status.ps1 Get-FreshTelemetrySuffix filters pre-boot & 45s-stale rows and renders fresh samples (fresh='$freshRes')"
+
+    # Structural AST invariants: Resolve-InterruptedTest precedes Wait-BootGraceCountdown, Phase 4 uses killer-first pre-screen, consecutiveCrashes only resets on full 5-stage pass, Phase 3 skips CO=0 when roughLimit>0, Resume-BootProfileTaskAfterRun guards BCLK drift
+    $orchRawV254 = Get-Content -Path $orch -Raw
+    $idxResolveCall = $orchRawV254.LastIndexOf('Resolve-InterruptedTest -State $state')
+    $idxGraceCall = $orchRawV254.LastIndexOf('Wait-BootGraceCountdown -State $state')
+    $p4Ast = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Phase4DeepIsolated' }, $true)
+    $p4Text = $p4Ast.Extent.Text
+    $ccResetMatches = @([regex]::Matches($p4Text, "consecutiveCrashes'\]\s*=\s*0"))
+    $p3Ast = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Phase3ClockStretchMap' }, $true)
+    $resumeBootAst = $orchAstV254.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resume-BootProfileTaskAfterRun' }, $true)
+    Assert-True ($idxResolveCall -gt 0 -and $idxGraceCall -gt $idxResolveCall -and $p4Text -match 'lastFailedStageIdx' -and $p4Text -match 'killer-first fast-fail pre-screen' -and $ccResetMatches.Count -eq 1 -and $p3Ast.Extent.Text -match 'if \(\$rough -le 0\)' -and $resumeBootAst.Extent.Text -match 'BOOT_TASK_KEPT_DISABLED_BCLK_DRIFT') "Orchestrator AST guarantees Resolve-InterruptedTest before Wait-BootGraceCountdown, killer-first Phase 4, single consecutiveCrashes reset, positive roughLimit Phase 3 skip, and BCLK drift guard in Resume-BootProfileTaskAfterRun"
+}
+finally {
+    Remove-Item -Path $simV254Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
 $liveRunNow = Get-ActiveRunInfo -Config $cfg
 if ($liveRunNow.IsActive) {

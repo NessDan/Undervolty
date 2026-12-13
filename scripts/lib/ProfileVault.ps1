@@ -63,6 +63,8 @@ function Get-ProfileMetricsFromState {
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)]$State
     )
+    $stStatus = [string](Get-Prop $State 'status' '')
+    $isAborted = ($stStatus -like 'ABORTED*')
     $hw = Get-Prop $State 'hardware' $null
     $cpuName = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
     $cpuid = ([string](Get-Prop $hw 'cpuid' '')).Trim()
@@ -98,15 +100,15 @@ function Get-ProfileMetricsFromState {
             if ($cppc -gt 0) { $hasCppc = $true }
             $vecParts.Add("${ccd}:${slot}:${cppc}")
 
+            if ($isAborted) { continue }
             $finRec = Get-Prop $cs 'finalRecommendedCo' $null
             $comb = Get-Prop $cs 'combinedLimit' $null
             $deep = Get-Prop $cs 'deepIsolatedLimit' $null
-            $rough = Get-Prop $cs 'roughLimit' $null
             $finCo = if ($null -ne $finRec) { [int]$finRec }
                      elseif ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $buf) }
                      elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $buf) }
-                     elseif ($null -ne $rough) { [int]$rough }
-                     else { 0 }
+                     else { $null }
+            if ($null -eq $finCo) { continue }
             $coNums.Add($finCo)
             $coPairs.Add("${i}:${finCo}")
         }
@@ -256,9 +258,13 @@ function Save-NamedProfile {
     if ($null -eq $stateCopy -or (-not ($stateCopy -is [System.Collections.IDictionary]))) {
         throw 'Invalid state object supplied to Save-NamedProfile.'
     }
+    $saveStatus = [string](Get-Prop $stateCopy 'status' '')
+    if ($saveStatus -like 'ABORTED*' -or ($saveStatus -and $saveStatus -ne 'COMPLETED')) {
+        throw "Cannot save named profile: run status is '$saveStatus' (only COMPLETED runs with verified CO values can be saved)."
+    }
     $metrics = Get-ProfileMetricsFromState -Config $Config -State $stateCopy
     if ($metrics.coreCountFound -le 0) {
-        throw 'Cannot save named profile: state contains no physical core CO data.'
+        throw 'Cannot save named profile: state contains no verified per-core CO data.'
     }
 
     $existing = Get-SavedProfileById -Config $Config -ProfileId $slug
@@ -378,7 +384,8 @@ function Save-AutoProfileBeforeOverwrite {
     $autoName = "Auto-Saved: $savedProf (Avg CO $avgStr)"
     $tsSlug = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
     $baseSlug = ConvertTo-ProfileSlug -Name "auto-saved-$($savedProf.ToLowerInvariant())-$tsSlug"
-    $bclk = ConvertTo-SafeBclkMhz -Value (Get-Prop $State 'bclkMhz' 100.0)
+    $hwBclkRaw = Get-Prop (Get-Prop $State 'hardware' $null) 'bclkMhz' $null
+    $bclk = ConvertTo-SafeBclkMhz -Value (Get-Prop $State 'bclkMhz' $hwBclkRaw)
     $notes = [string](Get-Prop $State 'notes' 'Automatically saved before starting a fresh or switched tuning run.')
 
     return (Save-NamedProfile -Config $Config -State $State -Name $autoName -Notes $notes -BclkMhz $bclk -SlugOverride $baseSlug)
@@ -404,6 +411,14 @@ function Invoke-ActivateSavedProfile {
     }
 
     $stateHt = ConvertTo-OrderedHashtableRecursive -InputObject $rawState
+    $embStatus = [string](Get-Prop $stateHt 'status' '')
+    if ($embStatus -like 'ABORTED*') {
+        throw "Refusing to activate saved profile '$ProfileId': embedded state status is '$embStatus' (aborted / unverified)."
+    }
+    $embMetrics = Get-ProfileMetricsFromState -Config $Config -State $stateHt
+    if ($embMetrics.coreCountFound -le 0) {
+        throw "Refusing to activate saved profile '$ProfileId': embedded state contains no verified per-core Curve Optimizer offsets."
+    }
     if (-not $ForceCpuMismatch) {
         $hwMatch = Test-StateMatchesHardware -State $stateHt -LiveIdentity $LiveIdentity
         if ($hwMatch.IsCpuMismatch) {
@@ -418,6 +433,9 @@ function Invoke-ActivateSavedProfile {
     if (-not [string]::IsNullOrWhiteSpace($profNotes)) { $stateHt['notes'] = $profNotes }
     $profBclk = ConvertTo-SafeBclkMhz -Value (Get-Prop $prof 'bclkMhz' 100.0)
     $stateHt['bclkMhz'] = $profBclk
+    if ($stateHt.Contains('hardware') -and ($stateHt['hardware'] -is [System.Collections.IDictionary])) {
+        $stateHt['hardware']['bclkMhz'] = $profBclk
+    }
 
     $baseAdd = [int](Get-Prop $stateHt 'userSafetyAddCo' 0)
     $targetSafetyAdd = [Math]::Max(0, [Math]::Min(15, $baseAdd + $AddSafetyMargin))

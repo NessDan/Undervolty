@@ -195,12 +195,12 @@ function sanitizeCoresArray(rawCores) {
     logicalCore: clampNum(c?.logicalCore, 0, 63, true),
     ccd: clampNum(c?.ccd, 0, 7, true) ?? 0,
     cppcPerfRank: clampNum(c?.cppcPerfRank, 0, 1024, true) ?? 0,
-    roughLimit: clampNum(c?.roughLimit, -60, 15, true),
-    perfKnee: clampNum(c?.perfKnee, -60, 15, true),
-    deepIsolatedLimit: clampNum(c?.deepIsolatedLimit, -60, 15, true),
-    combinedLimit: clampNum(c?.combinedLimit, -60, 15, true),
-    finalCo: clampNum(c?.finalCo, -60, 15, true),
-    prevFinalCo: clampNum(c?.prevFinalCo, -60, 15, true),
+    roughLimit: clampNum(c?.roughLimit, -60, 30, true),
+    perfKnee: clampNum(c?.perfKnee, -60, 30, true),
+    deepIsolatedLimit: clampNum(c?.deepIsolatedLimit, -60, 30, true),
+    combinedLimit: clampNum(c?.combinedLimit, -60, 30, true),
+    finalCo: clampNum(c?.finalCo, -60, 30, true),
+    prevFinalCo: clampNum(c?.prevFinalCo, -60, 30, true),
     hardCrashes: clampNum(c?.hardCrashes, 0, 1000, true) ?? 0,
     softErrors: clampNum(c?.softErrors, 0, 1000, true) ?? 0,
   }));
@@ -213,8 +213,8 @@ function sanitizeVaultCores(rawCores) {
     const c = rawCores[i];
     if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
     const logicalCore = clampNum(c.logicalCore, 0, 63, true) ?? out.length;
-    const discoveredFinalCo = clampNum(c.discoveredFinalCo, -50, 10, true);
-    const finalRecommendedCo = clampNum(c.finalRecommendedCo, -50, 10, true);
+    const discoveredFinalCo = clampNum(c.discoveredFinalCo, -50, 30, true);
+    const finalRecommendedCo = clampNum(c.finalRecommendedCo, -50, 30, true);
     out.push({
       logicalCore,
       physicalSlot: clampNum(c.physicalSlot, 0, 63, true) ?? 0,
@@ -431,9 +431,9 @@ async function handlePostTelemetry(request, env, url) {
   }
 
   const physicalCores = parseIntInRange(body.physicalCores, 2, 64);
-  const avgFinalCo = clampNum(body.avgFinalCo, -60, 15);
+  const avgFinalCo = clampNum(body.avgFinalCo, -60, 30);
   if (physicalCores === null || avgFinalCo === null) {
-    return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..15) are required.' }, 400);
+    return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..30) are required.' }, 400);
   }
 
   const clean = {
@@ -467,13 +467,13 @@ async function handlePostTelemetry(request, env, url) {
     pboFmaxMhz: clampPositiveOptional(body.pboFmaxMhz, 2000, 7500, true),
     safetyBufferCo: clampNum(body.safetyBufferCo, 0, 15, true),
     avgFinalCo,
-    minFinalCo: clampNum(body.minFinalCo, -60, 15, true),
-    maxFinalCo: clampNum(body.maxFinalCo, -60, 15, true),
-    coSpread: clampNum(body.coSpread, 0, 75, true),
-    ccd0AvgCo: clampNum(body.ccd0AvgCo, -60, 15),
-    ccd1AvgCo: clampNum(body.ccd1AvgCo, -60, 15),
-    bestCppcCoreCo: clampNum(body.bestCppcCoreCo, -60, 15, true),
-    worstCppcCoreCo: clampNum(body.worstCppcCoreCo, -60, 15, true),
+    minFinalCo: clampNum(body.minFinalCo, -60, 30, true),
+    maxFinalCo: clampNum(body.maxFinalCo, -60, 30, true),
+    coSpread: clampNum(body.coSpread, 0, 90, true),
+    ccd0AvgCo: clampNum(body.ccd0AvgCo, -60, 30),
+    ccd1AvgCo: clampNum(body.ccd1AvgCo, -60, 30),
+    bestCppcCoreCo: clampNum(body.bestCppcCoreCo, -60, 30, true),
+    worstCppcCoreCo: clampNum(body.worstCppcCoreCo, -60, 30, true),
     stretchKneesCapped: clampNum(body.stretchKneesCapped, 0, 64, true) ?? 0,
     maxStretchGap: clampNum(body.maxStretchGap, 0, 60, true) ?? 0,
     hardCrashes: clampNum(body.hardCrashes, 0, 1000, true) ?? 0,
@@ -833,9 +833,9 @@ async function handlePostVaultSave(request, env) {
   }
 
   const physicalCores = parseIntInRange(body.physicalCores, 2, 64);
-  const avgFinalCo = clampNum(body.avgFinalCo, -60, 15);
+  const avgFinalCo = clampNum(body.avgFinalCo, -60, 30);
   if (physicalCores === null || avgFinalCo === null) {
-    return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..15) are required.' }, 400, NO_STORE_HEADERS);
+    return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..30) are required.' }, 400, NO_STORE_HEADERS);
   }
 
   const srcPayload = (body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload))

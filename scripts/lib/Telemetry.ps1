@@ -271,6 +271,10 @@ function Build-AnonymousTelemetryPayload {
         [Parameter(Mandatory)]$State
     )
 
+    $stStatus = [string](Get-Prop $State 'status' '')
+    if ($stStatus -like 'ABORTED*') {
+        throw "Refusing to build anonymous telemetry payload for aborted state (status='$stStatus')."
+    }
     $hw = Get-Prop $State 'hardware' $null
     $isSim = [bool](Get-Prop $State 'simulated' $false)
     $physCores = [int](Get-Prop $hw 'physicalCores' 0)
@@ -310,8 +314,6 @@ function Build-AnonymousTelemetryPayload {
         $finCo = if ($null -ne $finRec) { [int]$finRec }
                  elseif ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $buf) }
                  elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $buf) }
-                 elseif ($null -ne $knee) { [int]$knee }
-                 elseif ($null -ne $rough) { [int]$rough }
                  else { 0 }
 
         $finalVals.Add($finCo)
@@ -789,6 +791,10 @@ function Build-CloudVaultSavePayload {
         [string]$Notes = '',
         [double]$BclkMhz = 100.0
     )
+    $stStatus = [string](Get-Prop $State 'status' '')
+    if ($stStatus -like 'ABORTED*') {
+        throw "Refusing to build Cloud Vault payload for aborted state (status='$stStatus')."
+    }
     $hw = Get-Prop $State 'hardware' $null
     $physCores = [int](Get-Prop $hw 'physicalCores' 0)
     $coresMap = Get-Prop $State 'cores' $null
@@ -815,17 +821,16 @@ function Build-CloudVaultSavePayload {
         $finRec = Get-Prop $cs 'finalRecommendedCo' $null
         $comb = Get-Prop $cs 'combinedLimit' $null
         $deep = Get-Prop $cs 'deepIsolatedLimit' $null
-        $rough = Get-Prop $cs 'roughLimit' $null
         $finCo = if ($null -ne $finRec) { [int]$finRec }
                  elseif ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $buf) }
                  elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $buf) }
-                 elseif ($null -ne $rough) { [int]$rough }
-                 else { 0 }
+                 else { $null }
+        if ($null -eq $finCo) { continue }
         $discCo = [int](Get-Prop $cs 'discoveredFinalCo' $finCo)
         $uAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
 
-        $finClamped = [Math]::Max(-50, [Math]::Min(10, $finCo))
-        $discClamped = [Math]::Max(-50, [Math]::Min(10, $discCo))
+        $finClamped = [Math]::Max(-50, [Math]::Min(30, $finCo))
+        $discClamped = [Math]::Max(-50, [Math]::Min(30, $discCo))
         $finalVals.Add($finClamped)
         $coPairs.Add("${i}:${finClamped}")
         $coreList.Add([ordered]@{
@@ -1221,6 +1226,15 @@ function ConvertFrom-CloudVaultProfileToState {
         }
     }
 
+    $maxRestoredCo = 0
+    foreach ($ck in $coresTable.Keys) {
+        $fVal = [int](Get-Prop $coresTable[$ck] 'finalRecommendedCo' 0)
+        $dVal = [int](Get-Prop $coresTable[$ck] 'discoveredFinalCo' 0)
+        if ($fVal -gt $maxRestoredCo) { $maxRestoredCo = $fVal }
+        if ($dVal -gt $maxRestoredCo) { $maxRestoredCo = $dVal }
+    }
+    $restoredCoMax = if ($bclkVal -gt 100.5 -or $maxRestoredCo -gt 10) { [Math]::Min(30, [Math]::Max(15, $maxRestoredCo)) } else { 10 }
+
     return [ordered]@{
         schemaVersion          = 2
         status                 = 'COMPLETED'
@@ -1244,12 +1258,13 @@ function ConvertFrom-CloudVaultProfileToState {
             threadsPerCore      = 2
             ccds                = $ccds
             isX3d               = $isX3d
+            bclkMhz             = $bclkVal
             mbVendor            = $mbVendor
             mbName              = $mbName
             recommendedMaxTempC = $effMaxTemp
             effectiveMaxTempC   = $effMaxTemp
             coMin               = -50
-            coMax               = 10
+            coMax               = $restoredCoMax
         }
         pboEnvelope            = [ordered]@{
             selectedName = $pboMode

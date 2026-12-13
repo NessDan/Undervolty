@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 Set-StrictMode -Version Latest
 
 function Get-SystemBootTimeUtc {
@@ -213,6 +213,228 @@ function Get-CrashForensicsSince {
     }
 }
 
+$script:Session0DesktopGuardEnabled = $false
+
+function Set-Session0DesktopGuard {
+    param([bool]$Enabled)
+    $script:Session0DesktopGuardEnabled = $Enabled
+}
+
+function Test-WindowsAutoAdminLogonEnabled {
+    param([Nullable[bool]]$MockAutoAdminLogon = $null)
+    if ($null -ne $MockAutoAdminLogon) { return [bool]$MockAutoAdminLogon }
+    try {
+        $wl = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
+        if ($null -ne $wl) {
+            $auto = ([string](Get-Prop $wl 'AutoAdminLogon' '')).Trim()
+            $defUser = ([string](Get-Prop $wl 'DefaultUserName' '')).Trim()
+            return ($auto -eq '1' -and (-not [string]::IsNullOrWhiteSpace($defUser)))
+        }
+    } catch {}
+    return $false
+}
+
+function Get-InteractiveSessionState {
+    param(
+        $MockSessionState = $null,
+        [int]$LogonBurstGraceSec = 45
+    )
+    if ($null -ne $MockSessionState) {
+        return $MockSessionState
+    }
+
+    $cid = -1
+    $userName = ''
+    $connectState = -1
+    $sessionFlags = -1
+    $logonUiRunning = $false
+    $userInitRunning = $false
+    $explorerAgeSec = -1.0
+
+    try {
+        if (-not ('Undervolty.WtsSessionProbe' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace Undervolty {
+    public static class WtsSessionProbe {
+        [DllImport("kernel32.dll")]
+        private static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(
+            IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr pMemory);
+
+        public static void QueryConsoleSession(out int consoleSessionId, out string userName, out int connectState, out int sessionFlags) {
+            consoleSessionId = -1;
+            userName = "";
+            connectState = -1;
+            sessionFlags = -1;
+            uint rawCid = WTSGetActiveConsoleSessionId();
+            if (rawCid == 0xFFFFFFFFu) return;
+            consoleSessionId = unchecked((int)rawCid);
+
+            IntPtr buf;
+            int bytes;
+            if (WTSQuerySessionInformation(IntPtr.Zero, consoleSessionId, 5, out buf, out bytes)) {
+                try { userName = Marshal.PtrToStringUni(buf) ?? ""; }
+                finally { WTSFreeMemory(buf); }
+            }
+            if (WTSQuerySessionInformation(IntPtr.Zero, consoleSessionId, 8, out buf, out bytes)) {
+                try { if (bytes >= 4) connectState = Marshal.ReadInt32(buf, 0); }
+                finally { WTSFreeMemory(buf); }
+            }
+            if (WTSQuerySessionInformation(IntPtr.Zero, consoleSessionId, 25, out buf, out bytes)) {
+                try {
+                    // On x64 Windows, WTSINFOEXW has 4-byte padding after DWORD Level before WTSINFOEX_LEVEL1_W
+                    // (which contains 8-byte aligned LARGE_INTEGER fields):
+                    //   offset 0: Level (1), offset 8: SessionId, offset 12: SessionState, offset 16: SessionFlags
+                    // On x86: offset 0: Level (1), offset 4: SessionId, offset 8: SessionState, offset 12: SessionFlags
+                    int baseOff = (IntPtr.Size == 8) ? 8 : 4;
+                    if (bytes >= baseOff + 12 && Marshal.ReadInt32(buf, 0) == 1) {
+                        int exSid = Marshal.ReadInt32(buf, baseOff);
+                        if (exSid == consoleSessionId) {
+                            connectState = Marshal.ReadInt32(buf, baseOff + 4);
+                            sessionFlags = Marshal.ReadInt32(buf, baseOff + 8);
+                        }
+                    }
+                }
+                finally { WTSFreeMemory(buf); }
+            }
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        [Undervolty.WtsSessionProbe]::QueryConsoleSession([ref]$cid, [ref]$userName, [ref]$connectState, [ref]$sessionFlags)
+    } catch {}
+
+    try {
+        $logonProcs = @(Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue)
+        $logonUiRunning = ($logonProcs.Count -gt 0)
+    } catch {}
+
+    try {
+        $uiProcs = @(Get-Process -Name 'userinit' -ErrorAction SilentlyContinue)
+        $userInitRunning = ($uiProcs.Count -gt 0)
+    } catch {}
+
+    try {
+        $expProcs = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)
+        foreach ($ep in $expProcs) {
+            try {
+                if ($cid -lt 0 -or $ep.SessionId -eq $cid) {
+                    $age = ([DateTime]::UtcNow - $ep.StartTime.ToUniversalTime()).TotalSeconds
+                    if ($age -ge 0 -and ($explorerAgeSec -lt 0 -or $age -lt $explorerAgeSec)) {
+                        $explorerAgeSec = $age
+                    }
+                }
+            } catch {}
+        }
+    } catch {}
+
+    $hasUser = (-not [string]::IsNullOrWhiteSpace($userName))
+    $isLogonTransition = $userInitRunning -or ($hasUser -and $explorerAgeSec -ge 0 -and $explorerAgeSec -lt $LogonBurstGraceSec)
+    # WTS_SESSIONSTATE_LOCK = 0, WTS_SESSIONSTATE_UNLOCK = 1 on Windows 8/10/11
+    $isUnlockedDesktop = $false
+    if ($hasUser -and $connectState -eq 0) {
+        if ($sessionFlags -eq 1) {
+            $isUnlockedDesktop = $true
+        }
+        elseif ($sessionFlags -lt 0 -and (-not $logonUiRunning) -and $explorerAgeSec -ge 0) {
+            $isUnlockedDesktop = $true
+        }
+    }
+    $isLocked = (-not $isUnlockedDesktop) -and ((-not $hasUser) -or ($sessionFlags -eq 0) -or $logonUiRunning)
+
+    return [PSCustomObject]@{
+        ActiveConsoleSessionId = $cid
+        UserName               = $userName
+        ConnectState           = $connectState
+        SessionFlags           = $sessionFlags
+        IsLocked               = $isLocked
+        IsUnlockedDesktop      = $isUnlockedDesktop
+        IsLogonTransition      = $isLogonTransition
+        ExplorerAgeSec         = [Math]::Round($explorerAgeSec, 1)
+        UserInitRunning        = $userInitRunning
+        LogonUiRunning         = $logonUiRunning
+    }
+}
+
+function Get-Session0DesktopYieldDecision {
+    param(
+        [Nullable[bool]]$GuardEnabledOverride = $null,
+        $MockSessionState = $null,
+        [Nullable[bool]]$MockAutoAdminLogon = $null
+    )
+    $enabled = if ($null -ne $GuardEnabledOverride) { [bool]$GuardEnabledOverride } else { [bool]$script:Session0DesktopGuardEnabled }
+    if (-not $enabled) {
+        return [PSCustomObject]@{
+            ShouldYield       = $false
+            WaitForLogonBurst = $false
+            AutoLogon         = $false
+            Reason            = ''
+            SessionState      = $null
+        }
+    }
+
+    $sess = Get-InteractiveSessionState -MockSessionState $MockSessionState
+    $autoLogon = Test-WindowsAutoAdminLogonEnabled -MockAutoAdminLogon $MockAutoAdminLogon
+
+    if ($sess.IsLogonTransition) {
+        if ($autoLogon) {
+            return [PSCustomObject]@{
+                ShouldYield       = $false
+                WaitForLogonBurst = $true
+                AutoLogon         = $true
+                Reason            = "Windows AutoLogon profile-load transition in progress (userinit=$($sess.UserInitRunning), explorerAge=$($sess.ExplorerAgeSec)s); waiting cleanly at CO=0."
+                SessionState      = $sess
+            }
+        }
+        # Windows 10/11 ARSO (Automatic Restart Sign-On) pre-loads userinit/explorer BEHIND a locked screen
+        # (SessionFlags == 0 and LogonUI still active, IsUnlockedDesktop == false). Wait cleanly at CO=0 instead
+        # of permanently pausing an unattended overnight run — if a real user finishes unlocking, SessionFlags
+        # flips to 1 (or LogonUI exits) within ~1s and immediately triggers ShouldYield!
+        if (($sess.SessionFlags -eq 0) -and $sess.LogonUiRunning -and (-not $sess.IsUnlockedDesktop)) {
+            return [PSCustomObject]@{
+                ShouldYield       = $false
+                WaitForLogonBurst = $true
+                AutoLogon         = $false
+                Reason            = "Locked-screen logon/ARSO transition in progress (user='$($sess.UserName)', userinit=$($sess.UserInitRunning), explorerAge=$($sess.ExplorerAgeSec)s); holding safely at CO=0."
+                SessionState      = $sess
+            }
+        }
+        return [PSCustomObject]@{
+            ShouldYield       = $true
+            WaitForLogonBurst = $false
+            AutoLogon         = $false
+            Reason            = "Active Windows user logon transition detected (user='$($sess.UserName)', userinit=$($sess.UserInitRunning), explorerAge=$($sess.ExplorerAgeSec)s) — yielding at CO=0 to prevent mid-login crash."
+            SessionState      = $sess
+        }
+    }
+
+    if ($sess.IsUnlockedDesktop -and (-not $autoLogon)) {
+        return [PSCustomObject]@{
+            ShouldYield       = $true
+            WaitForLogonBurst = $false
+            AutoLogon         = $false
+            Reason            = "Unlocked interactive desktop detected (user='$($sess.UserName)', session=$($sess.ActiveConsoleSessionId)) — auto-pausing Session 0 stress testing at CO=0."
+            SessionState      = $sess
+        }
+    }
+
+    return [PSCustomObject]@{
+        ShouldYield       = $false
+        WaitForLogonBurst = $false
+        AutoLogon         = $autoLogon
+        Reason            = ''
+        SessionState      = $sess
+    }
+}
+
 function Stop-ProcessTreeSafe {
     param([System.Diagnostics.Process]$Process)
     if ($null -eq $Process) { return }
@@ -277,6 +499,16 @@ function Wait-StressProcessWithWatchdog {
             $reason = 'Graceful stop requested via stop.requested sentinel.'
             Stop-ProcessTreeSafe -Process $Process
             break
+        }
+
+        if ($script:Session0DesktopGuardEnabled) {
+            $yieldCheck = Get-Session0DesktopYieldDecision
+            if ($yieldCheck.ShouldYield -or ($yieldCheck.WaitForLogonBurst -and (-not $yieldCheck.AutoLogon))) {
+                $status = 'DESKTOP_YIELD'
+                $reason = $yieldCheck.Reason
+                Stop-ProcessTreeSafe -Process $Process
+                break
+            }
         }
 
         if ($Process.HasExited) {
@@ -412,7 +644,34 @@ function Wait-StressProcessWithWatchdog {
 
         $remainingMs = [int](($DurationSec - $sw.Elapsed.TotalSeconds) * 1000)
         $sleepMs = [Math]::Min($pollSec * 1000, [Math]::Max(200, $remainingMs))
-        Start-Sleep -Milliseconds $sleepMs
+        $sleptMs = 0
+        $earlyBreak = $false
+        while ($sleptMs -lt $sleepMs) {
+            $sliceMs = [Math]::Min(500, $sleepMs - $sleptMs)
+            Start-Sleep -Milliseconds $sliceMs
+            $sleptMs += $sliceMs
+            if (Test-Path $stopSentinel) {
+                $status = 'USER_STOP'
+                $reason = 'Graceful stop requested via stop.requested sentinel.'
+                Stop-ProcessTreeSafe -Process $Process
+                $earlyBreak = $true
+                break
+            }
+            if ($script:Session0DesktopGuardEnabled) {
+                $yieldSlice = Get-Session0DesktopYieldDecision
+                if ($yieldSlice.ShouldYield -or ($yieldSlice.WaitForLogonBurst -and (-not $yieldSlice.AutoLogon))) {
+                    $status = 'DESKTOP_YIELD'
+                    $reason = $yieldSlice.Reason
+                    Stop-ProcessTreeSafe -Process $Process
+                    $earlyBreak = $true
+                    break
+                }
+            }
+            if ($Process.HasExited -or $sw.Elapsed.TotalSeconds -ge $DurationSec) {
+                break
+            }
+        }
+        if ($earlyBreak) { break }
     }
 
     # Ensure process is stopped when duration completes

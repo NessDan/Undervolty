@@ -378,6 +378,7 @@ test('Zero/non-positive optional fields become null (not clamped to min) and out
     effectiveMaxTempC: 0,
     cores: [
       { logicalCore: 0, physicalSlot: 0, ccd: 0, cppcPerfRank: 196, discoveredFinalCo: -25, userAdjustCo: 14, finalRecommendedCo: -11 },
+      { logicalCore: 1, physicalSlot: 1, ccd: 0, cppcPerfRank: 191, discoveredFinalCo: 15, userAdjustCo: 3, finalRecommendedCo: 18 },
     ],
   }));
   assert.equal(rVault.status, 200);
@@ -388,6 +389,14 @@ test('Zero/non-positive optional fields become null (not clamped to min) and out
   assert.equal(p.payload.bclkMhz, null);
   assert.equal(p.payload.effectiveMaxTempC, null);
   assert.equal(p.payload.cores[0].userAdjustCo, 14);
+  assert.equal(p.payload.cores[1].discoveredFinalCo, 15);
+  assert.equal(p.payload.cores[1].finalRecommendedCo, 18);
+
+  // BIOS QR page /b preserves positive eCLK COs up to +30 (e.g. +25 via hex byte 0x99 = 153 = 128 + 25)
+  const rBios = await worker.fetch(new Request('https://undervolty.test/b?v=A&t=92&h=9976'), env);
+  assert.equal(rBios.status, 200);
+  const biosHtml = await rBios.text();
+  assert.ok(biosHtml.includes('Positive') && biosHtml.includes('25'), 'BIOS page should render +25 without +20 clamp');
 
   // Telemetry: zero ramGb/ramDimms/ramMts/pboPpt/pboTdc/pboEdc/pboFmaxMhz -> null (does not pollute DDR5-2400 chart!)
   const rTel = await reqJson(env, 'POST', '/api/v1/telemetry', {

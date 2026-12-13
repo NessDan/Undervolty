@@ -278,6 +278,16 @@ function Get-StatusApiPayload {
     $userSafetyAdd = [int](Get-Prop $state 'userSafetyAddCo' 0)
     $coMax = [int](Get-Prop $hw 'coMax' (Get-Prop $cfg.Safety 'coMax' 5))
 
+    $stCodeNow = [string](Get-Prop $state 'status' 'RUNNING')
+    $isAbortedSt = ($stCodeNow -like 'ABORTED*')
+    $bclkMhzNow = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $state 'bclkMhz' 100.0))
+    if ($bclkMhzNow -lt 95.0 -or $bclkMhzNow -gt 120.0) { $bclkMhzNow = 100.0 }
+    $initFmaxNow = [int](Get-Prop $hw 'initialFmaxMhz' 0)
+    $truePeakFmaxNow = [int](Get-Prop $hw 'truePeakFmaxMhz' 0)
+    if ($truePeakFmaxNow -le 0 -and $initFmaxNow -gt 0) {
+        $truePeakFmaxNow = [int][Math]::Round($initFmaxNow * ($bclkMhzNow / 100.0))
+    }
+
     $coreList = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $physCores; $i++) {
         $cs = Get-Prop $coresMap "$i" $null
@@ -291,12 +301,12 @@ function Get-StatusApiPayload {
         $combLim = Get-Prop $cs 'combinedLimit' $null
         $deepLim = Get-Prop $cs 'deepIsolatedLimit' $null
         $roughLim = Get-Prop $cs 'roughLimit' $null
-        $finalCo = if ($null -ne $finalRec) { [int]$finalRec }
+        $finalCo = if ($isAbortedSt) { $null }
+                   elseif ($null -ne $finalRec) { [int]$finalRec }
                    elseif ($null -ne $combLim) { [Math]::Min($coMax, [int]$combLim + $buf) }
                    elseif ($null -ne $deepLim) { [Math]::Min($coMax, [int]$deepLim + $buf) }
-                   elseif ($null -ne $roughLim) { [int]$roughLim }
-                   else { 0 }
-        $discFinal = [int](Get-Prop $cs 'discoveredFinalCo' $finalCo)
+                   else { $null }
+        $discFinal = if ($null -ne $finalCo) { [int](Get-Prop $cs 'discoveredFinalCo' $finalCo) } else { $null }
         $userAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
 
         $coreList.Add([ordered]@{
@@ -312,8 +322,8 @@ function Get-StatusApiPayload {
             discoveredFinalCo = $discFinal
             userAdjustCo      = $userAdj
             finalCo           = $finalCo
-            biosSign          = if ($finalCo -le 0) { 'Negative' } else { 'Positive' }
-            biosMagnitude     = [Math]::Abs($finalCo)
+            biosSign          = if ($null -eq $finalCo) { 'Unverified' } elseif ($finalCo -le 0) { 'Negative' } else { 'Positive' }
+            biosMagnitude     = if ($null -eq $finalCo) { $null } else { [Math]::Abs($finalCo) }
             hardCrashes       = [int](Get-Prop $cs 'hardCrashes' 0)
             softErrors        = [int](Get-Prop $cs 'softErrors' 0)
         })
@@ -336,13 +346,13 @@ function Get-StatusApiPayload {
             if ([string]::IsNullOrWhiteSpace($upgSrcProf)) { $upgSrcProf = $uc.SourceProfile }
         }
     }
-    $stCodeNow = [string](Get-Prop $state 'status' 'RUNNING')
     $canSubmitTelem = ($stCodeNow -eq 'COMPLETED' -and (-not [bool](Get-Prop $state 'simulated' $false)) -and (-not $cpuMismatch))
     $pboNow = Get-Prop $state 'pboEnvelope' $null
     $cheatText = ''
     $cheatQrUrl = ''
     $cheatQrSvg = ''
-    if ($coreList.Count -gt 0) {
+    $allCoresVerifiedWeb = ($coreList.Count -gt 0 -and @($coreList | Where-Object { $null -ne $_['finalCo'] }).Count -eq $coreList.Count)
+    if ($stCodeNow -eq 'COMPLETED' -and $allCoresVerifiedWeb) {
         try {
             $coArr = [int[]]@($coreList | ForEach-Object { [int]$_['finalCo'] })
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
@@ -369,15 +379,20 @@ function Get-StatusApiPayload {
         attemptStartedUtc         = Convert-IsoUtcString (Get-Prop $state 'attemptStartedUtc' (Get-Prop $state 'startedUtc' ''))
         updatedUtc                = Convert-IsoUtcString (Get-Prop $state 'updatedUtc' '')
         abortReason               = [string](Get-Prop $state 'abortReason' '')
+        abortCategory             = [string](Get-Prop $state 'abortCategory' '')
+        pauseReason               = [string](Get-Prop $state 'pauseReason' '')
         safetyBufferCo            = $buf
         userSafetyAddCo           = $userSafetyAdd
         lanBound                  = [bool]$script:LanBound
         lanUrl                    = $lanUrlVal
         activeProcessRunning      = $isRunActive
         activePids                = $activePidsList
+        activeRunStage            = [string](Get-Prop $activeInfo 'Stage' '')
+        activeRunSessionId        = [int](Get-Prop $activeInfo 'SessionId' -1)
+        activeRunPrincipal        = [string](Get-Prop $activeInfo 'Principal' '')
         staticReportAvailable     = (Test-Path -Path $dashPath)
         finalReportAvailable      = (Test-Path -Path $mdPath)
-        applyScriptAvailable      = (Test-Path -Path $applyPath)
+        applyScriptAvailable      = ($stCodeNow -eq 'COMPLETED' -and (Test-Path -Path $applyPath))
         bootAutoApplyEnabled      = $bootAutoEnabled
         bootAutoApplyStatus       = $bootStatus
         bootAutoApplyMeta         = $bootMetaObj
@@ -413,6 +428,8 @@ function Get-StatusApiPayload {
             codeName          = [string](Get-Prop $hw 'codeName' '')
             archGeneration    = $archGen
             isX3d             = $isX3d
+            bclkMhz           = $bclkMhzNow
+            truePeakFmaxMhz   = $truePeakFmaxNow
             ccds              = $ccds
             physicalCores     = $physCores
             logicalThreads    = [int](Get-Prop $hw 'logicalThreads' ($physCores * 2))
@@ -784,8 +801,15 @@ function Invoke-BootProfileApi {
     }
 
     $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
-    if ($action -eq 'install' -and (-not (Test-Path -Path $applyPath))) {
-        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'No completed reports\Apply-FinalOverclock.ps1 script found yet. Finish a tuning run first.' } }
+    if ($action -eq 'install') {
+        $stNow = Read-JsonShared -Path $cfg.Paths.StateFile
+        $stStatusNow = if ($null -ne $stNow) { [string](Get-Prop $stNow 'status' '') } else { '' }
+        if ($stStatusNow -ne 'COMPLETED') {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Cannot enable Boot Auto-Apply while state status is '$(if ($stStatusNow) { $stStatusNow } else { 'MISSING' })' (must be COMPLETED). Finish a tuning run or activate a verified saved profile first." } }
+        }
+        if (-not (Test-Path -Path $applyPath)) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'No completed reports\Apply-FinalOverclock.ps1 script found yet. Finish a tuning run first.' } }
+        }
     }
 
     $bootScript = Join-Path $PSScriptRoot 'Install-BootOverclock.ps1'
@@ -891,6 +915,11 @@ function Invoke-SafetyDialApi {
         $coreAdjMap = ([string](Get-Prop $req 'coreAdjustMap' '')).Trim()
         if (-not [string]::IsNullOrWhiteSpace($coreAdjMap) -and $coreAdjMap -notmatch '^\d+:-?\d+(,\d+:-?\d+)*$') {
             return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid coreAdjustMap format '$coreAdjMap'. Expected e.g. '3:2' or '0:1,3:2'." } }
+        }
+        $dialStNow = Read-JsonShared -Path $cfg.Paths.StateFile
+        $dialStatusNow = if ($null -ne $dialStNow) { [string](Get-Prop $dialStNow 'status' '') } else { '' }
+        if ($dialStatusNow -ne 'COMPLETED') {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Cannot apply Safety Margin Dial while state status is '$(if ($dialStatusNow) { $dialStatusNow } else { 'MISSING' })' (must be COMPLETED)." } }
         }
         $resetPerCore = [bool](Get-Prop $req 'resetPerCoreAdjustments' $false)
 
@@ -1895,13 +1924,29 @@ async function loadStatus() {
   }
   document.getElementById('staticReportBtn').style.display = d.staticReportAvailable ? 'inline-flex' : 'none';
   document.getElementById('runStateHint').textContent = d.activeProcessRunning
-    ? ('Active process running' + ((d.activePids && d.activePids.length) ? (' (PID ' + d.activePids.join(', ') + ')') : ''))
-    : 'No orchestrator process currently running';
+    ? ('Active process running'
+        + (d.activeRunSessionId === 0 ? ' [Session 0 / SYSTEM]' : '')
+        + ((d.activePids && d.activePids.length) ? (' (PID ' + d.activePids.join(', ') + ')') : '')
+        + (d.activeRunStage ? (' — ' + d.activeRunStage) : ''))
+    : (st === 'PAUSED' && d.pauseReason === 'USER_LOGGED_IN'
+        ? 'Auto-paused at CO=0 on Windows logon — click Resume when ready to continue'
+        : 'No orchestrator process currently running');
 
   const abortEl = document.getElementById('abortBox');
   if (d.abortReason) {
     abortEl.style.display = 'block';
-    abortEl.innerHTML = `<strong>RUN ABORTED:</strong> ${esc(d.abortReason)}`;
+    const bclk = Number(d.hardware?.bclkMhz || 100);
+    const peakF = Number(d.hardware?.truePeakFmaxMhz || 0);
+    const cat = d.abortCategory || '';
+    let hdr = 'RUN ABORTED:';
+    if (cat === 'ECLK_FREQUENCY_CEILING') {
+      hdr = `RUN ABORTED (eCLK ${bclk.toFixed(2)} MHz${peakF ? ' -> ~' + peakF + ' MHz' : ''} Ceiling — Silicon held at CO=0):`;
+    } else if (cat === 'CORE_FREQUENCY_CEILING') {
+      hdr = 'RUN ABORTED (Single-Core Boost Ceiling — Silicon held at CO=0):';
+    } else if (st === 'ABORTED_THERMAL_LIMIT' || cat === 'THERMAL_LIMIT') {
+      hdr = 'RUN ABORTED (Thermal Cap Reached — Silicon held at CO=0):';
+    }
+    abortEl.innerHTML = `<strong>${esc(hdr)}</strong> ${esc(d.abortReason)}`;
   } else {
     abortEl.style.display = 'none';
   }
@@ -1999,12 +2044,19 @@ async function loadStatus() {
   } else if (nextCard) {
     nextCard.style.display = 'none';
   }
-  const avgCo = cores.length ? (cores.reduce((a,c)=>a+c.finalCo, 0) / cores.length).toFixed(1) : '—';
+  const verifiedCores = cores.filter(c => c.finalCo !== null && c.finalCo !== undefined);
+  const isAbortedUi = String(st || '').startsWith('ABORTED');
+  const avgCo = (!isAbortedUi && verifiedCores.length)
+    ? (verifiedCores.reduce((a,c)=>a+c.finalCo, 0) / verifiedCores.length).toFixed(1)
+    : '—';
+  const coSubTxt = (!isAbortedUi && verifiedCores.length)
+    ? `Range: ${Math.min(...verifiedCores.map(c=>c.finalCo))} to ${Math.max(...verifiedCores.map(c=>c.finalCo))}`
+    : (isAbortedUi ? 'Run aborted — silicon at CO=0' : 'Pending verification');
   const soakHrs = ((d.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
   const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt || 'BIOS'}W / ${d.pboEnvelope.fmaxMhz || 'Auto'}MHz` : 'Pending';
   const acFin = d.finalBench?.allCoreBench?.totalScoreOpsPerSec || d.baseline?.allCoreBench?.totalScoreOpsPerSec || 0;
   const kpis = [
-    { l: 'Average Final CO', v: avgCo, s: cores.length ? `Range: ${Math.min(...cores.map(c=>c.finalCo))} to ${Math.max(...cores.map(c=>c.finalCo))}` : 'Start a run to discover' },
+    { l: 'Average Final CO', v: avgCo, s: coSubTxt },
     { l: 'PBO Envelope', v: pboTxt, s: d.pboEnvelope?.selectedName || 'Phase 1 sweep' },
     { l: 'All-Core MicroBench', v: acFin ? Math.round(acFin).toLocaleString() + ' ops/s' : 'Pending', s: d.finalBench ? 'Final verified' : (d.baseline ? 'Baseline CO=0' : 'Awaiting Phase 0') },
     { l: 'Soak & Safety', v: soakHrs + 'h', s: `${(d.crashHistory||[]).length} events • Boot: ${(bSt && bSt.statusLabel) ? bSt.statusLabel : (d.bootAutoApplyEnabled ? 'ON' : 'OFF')}` }
@@ -2019,9 +2071,11 @@ async function loadStatus() {
       const ccdHtml = String(c.ccdLabel||'').includes('V-Cache')
         ? `<span class="badge vcache">${esc(c.ccdLabel)}</span>`
         : `<span class="mono" style="color:var(--muted)">${esc(c.ccdLabel)}</span>`;
-      const adjTag = (c.discoveredFinalCo !== undefined && c.discoveredFinalCo !== c.finalCo)
+      const hasVerCo = (c.finalCo !== null && c.finalCo !== undefined);
+      const adjTag = (hasVerCo && c.discoveredFinalCo !== null && c.discoveredFinalCo !== undefined && c.discoveredFinalCo !== c.finalCo)
         ? ` <span style="color:var(--muted);font-size:11px;">(disc ${fmtCo(c.discoveredFinalCo)})</span>`
         : '';
+      const biosCell = hasVerCo ? `${esc(c.biosSign)} ${c.biosMagnitude}` : 'Unverified';
       return `<tr>
         <td><strong>Core ${c.logicalCore}</strong></td>
         <td>${ccdHtml}</td>
@@ -2032,7 +2086,7 @@ async function loadStatus() {
         <td class="num mono">${fmtCo(c.deepIsolatedLimit)}</td>
         <td class="num mono">${fmtCo(c.combinedLimit)}</td>
         <td class="num"><span class="co-pill mono">${fmtCo(c.finalCo)}</span>${adjTag}</td>
-        <td class="mono">${esc(c.biosSign)} ${c.biosMagnitude}</td>
+        <td class="mono">${biosCell}</td>
         <td class="num">${c.hardCrashes} / ${c.softErrors}</td>
       </tr>`;
     }).join('');
@@ -2526,6 +2580,34 @@ if ($SelfTest) {
             $jDialOk = $rDialOk.Body | ConvertFrom-Json
             if ($rDialOk.StatusCode -ne 200 -or (-not (Get-Prop $jDialOk 'ok' $false)) -or [string](Get-Prop $jDialOk 'coMap' '') -ne '0:-25,1:0') {
                 throw "SelfTest POST /api/safety-dial expected coMap='0:-25,1:0', got HTTP $($rDialOk.StatusCode) body=$($rDialOk.Body)"
+            }
+
+            # Verify ABORTED_BASELINE_UNSTABLE safety: GET /api/status hides roughLimit & applyScript/QR,
+            # and POST /api/safety-dial + POST /api/boot-profile (install) both return HTTP 400!
+            Set-Content -Path (Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1') -Value '# stale apply script' -Encoding utf8NoBOM
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                status = 'ABORTED_BASELINE_UNSTABLE'; abortCategory = 'ECLK_FREQUENCY_CEILING'
+                abortReason = 'Core 0 failed at CO=+15'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $true
+                bclkMhz = 105.5; startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'; physicalCores = 2; isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 105.5; initialFmaxMhz = 4950; truePeakFmaxMhz = 5222; effectiveMaxTempC = 92.0 }
+                cores = [ordered]@{
+                    '0' = [ordered]@{ logicalCore = 0; ccd = 0; physicalSlot = 0; cppcPerfRank = 200; roughLimit = -8; deepIsolatedLimit = $null; combinedLimit = $null; finalRecommendedCo = $null; hardCrashes = 10; softErrors = 0 }
+                    '1' = [ordered]@{ logicalCore = 1; ccd = 0; physicalSlot = 1; cppcPerfRank = 190; roughLimit = -12; deepIsolatedLimit = $null; combinedLimit = $null; finalRecommendedCo = $null; hardCrashes = 0; softErrors = 0 }
+                }
+            })
+            $rAbSt = & $invokeTest 'GET' '/api/status'
+            $jAbSt = $rAbSt.Body | ConvertFrom-Json
+            $abHw = Get-Prop $jAbSt 'hardware' $null
+            if ($rAbSt.StatusCode -ne 200 -or [string](Get-Prop $jAbSt 'status' '') -ne 'ABORTED_BASELINE_UNSTABLE' -or [bool](Get-Prop $jAbSt 'applyScriptAvailable' $true) -or [string](Get-Prop $jAbSt 'abortCategory' '') -ne 'ECLK_FREQUENCY_CEILING' -or [Math]::Abs([double](Get-Prop $abHw 'bclkMhz' 0) - 105.5) -gt 0.01 -or $null -ne $jAbSt.cores[0].finalCo -or [string]$jAbSt.cores[0].biosSign -ne 'Unverified' -or -not [string]::IsNullOrWhiteSpace([string](Get-Prop $jAbSt 'biosCheatSheetQrSvg' ''))) {
+                throw "SelfTest GET /api/status on ABORTED state failed safety checks: body=$($rAbSt.Body)"
+            }
+            $rAbDial = & $invokeTest 'POST' '/api/safety-dial' '{"action":"set","userSafetyAddCo":2,"noLiveApply":true}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rAbDial.StatusCode -ne 400) {
+                throw "SelfTest POST /api/safety-dial on ABORTED state expected HTTP 400, got $($rAbDial.StatusCode)"
+            }
+            $rAbBoot = & $invokeTest 'POST' '/api/boot-profile' '{"action":"install"}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rAbBoot.StatusCode -ne 400) {
+                throw "SelfTest POST /api/boot-profile install on ABORTED state expected HTTP 400, got $($rAbBoot.StatusCode)"
             }
         }
         finally {

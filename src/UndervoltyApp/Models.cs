@@ -19,6 +19,8 @@ namespace Undervolty.App
         public string AgesaVersion { get; set; }
         public double EffectiveMaxTempC { get; set; }
         public int CoMax { get; set; }
+        public double BclkMhz { get; set; }
+        public int TruePeakFmaxMhz { get; set; }
 
         public HardwareInfo()
         {
@@ -35,6 +37,8 @@ namespace Undervolty.App
             AgesaVersion = string.Empty;
             EffectiveMaxTempC = 92.0;
             CoMax = 5;
+            BclkMhz = 100.0;
+            TruePeakFmaxMhz = 0;
         }
     }
 
@@ -52,6 +56,7 @@ namespace Undervolty.App
         public int DiscoveredFinalCo { get; set; }
         public int UserAdjustCo { get; set; }
         public int FinalRecommendedCo { get; set; }
+        public bool HasVerifiedCo { get; set; }
         public int HardCrashes { get; set; }
         public int SoftErrors { get; set; }
 
@@ -118,6 +123,8 @@ namespace Undervolty.App
         public string CompletedUtc { get; set; }
         public string AttemptStartedUtc { get; set; }
         public string AbortReason { get; set; }
+        public string AbortCategory { get; set; }
+        public string PauseReason { get; set; }
         public int SafetyBufferCo { get; set; }
         public int UserSafetyAddCo { get; set; }
         public double SoakHours { get; set; }
@@ -147,6 +154,8 @@ namespace Undervolty.App
             CompletedUtc = string.Empty;
             AttemptStartedUtc = string.Empty;
             AbortReason = string.Empty;
+            AbortCategory = string.Empty;
+            PauseReason = string.Empty;
             SafetyBufferCo = 2;
             UserSafetyAddCo = 0;
             SiliconVector = string.Empty;
@@ -316,11 +325,13 @@ namespace Undervolty.App
         public string Cpuid { get; set; }
         public int PhysicalCores { get; set; }
         public int LogicalThreads { get; set; }
+        public double BclkMhz { get; set; }
 
         public CpuIdentity()
         {
             CpuName = string.Empty;
             Cpuid = string.Empty;
+            BclkMhz = 100.0;
         }
     }
 
@@ -344,7 +355,8 @@ namespace Undervolty.App
         Running,
         PausedAtStock,
         WarningCrashHold,
-        CpuChanged
+        CpuChanged,
+        Aborted
     }
 
     public sealed class SavedProfileEntry

@@ -76,6 +76,7 @@ namespace Undervolty.App
                 case TrayHealthState.Running: return AccentCyan;
                 case TrayHealthState.PausedAtStock: return AccentAmber;
                 case TrayHealthState.WarningCrashHold: return AccentRed;
+                case TrayHealthState.Aborted: return AccentRed;
                 case TrayHealthState.CpuChanged: return AccentAmber;
                 default: return AccentCyan;
             }

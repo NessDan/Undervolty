@@ -82,6 +82,12 @@ namespace Undervolty.App
         private Label _lblFreshSub;
         private PillButton _btnFreshCheckCloud;
         private PillButton _btnFreshImport;
+        private DoubleBufferedPanel _abortedBanner;
+        private bool _abortedBannerActive;
+        private Label _lblAbortedTitle;
+        private Label _lblAbortedSub;
+        private PillButton _btnAbortedOpenVault;
+        private PillButton _btnAbortedOpenTune;
         private PillButton[] _dialButtons;
         private PillButton _btnDialStock;
         private PillButton _btnResetNudges;
@@ -179,6 +185,26 @@ namespace Undervolty.App
         public bool IsResetWindowsButtonEnabled
         {
             get { return _btnResetWindows != null && _btnResetWindows.Enabled; }
+        }
+
+        public bool IsApplyCurveEnabled
+        {
+            get { return _btnApplyCurve != null && _btnApplyCurve.Enabled; }
+        }
+
+        public bool IsQuickSaveProfileEnabled
+        {
+            get { return _btnQuickSaveProfile != null && _btnQuickSaveProfile.Enabled; }
+        }
+
+        public bool IsVaultSaveCurrentEnabled
+        {
+            get { return _btnVaultSaveCurrent != null && _btnVaultSaveCurrent.Enabled; }
+        }
+
+        public bool IsAbortedBannerVisible
+        {
+            get { return _abortedBannerActive; }
         }
 
         public void ToggleCinebenchOption()
@@ -326,6 +352,7 @@ namespace Undervolty.App
             NativeMethods.SetForegroundWindow(Handle);
             RefreshData(false);
             UpdateTimerActiveState();
+            MaybeEnsureLanDashboardForTab1();
         }
 
         public void SelectTab(int tabIndex)
@@ -848,6 +875,53 @@ namespace Undervolty.App
             _lblFreshSub.Size = new Size(624, 22);
             _freshRestoreBanner.Controls.Add(_lblFreshSub);
 
+            // Aborted Run Safety Banner (y = 96..166, shown instead of Safety Margin Dial when status is ABORTED_*)
+            _abortedBanner = new DoubleBufferedPanel();
+            _abortedBanner.Location = new Point(0, 96);
+            _abortedBanner.Size = new Size(1040, 70);
+            _abortedBanner.Visible = false;
+            _abortedBanner.Paint += PaintAbortedBanner;
+            _tab0Panel.Controls.Add(_abortedBanner);
+
+            _lblAbortedTitle = new Label();
+            _lblAbortedTitle.UseMnemonic = false;
+            _lblAbortedTitle.Text = "Run Aborted — Silicon Safely Held at Stock CO = 0";
+            _lblAbortedTitle.Font = _sectionTitleFont;
+            _lblAbortedTitle.ForeColor = DarkTheme.AccentRed;
+            _lblAbortedTitle.BackColor = Color.Transparent;
+            _lblAbortedTitle.Location = new Point(16, 11);
+            _lblAbortedTitle.Size = new Size(680, 24);
+            _abortedBanner.Controls.Add(_lblAbortedTitle);
+
+            _lblAbortedSub = new Label();
+            _lblAbortedSub.UseMnemonic = false;
+            _lblAbortedSub.AutoEllipsis = true;
+            _lblAbortedSub.Text = "No verified Curve Optimizer offsets were saved. Adjust BIOS/eCLK or load a saved profile.";
+            _lblAbortedSub.Font = _smallFont;
+            _lblAbortedSub.ForeColor = DarkTheme.TextPrimary;
+            _lblAbortedSub.BackColor = Color.Transparent;
+            _lblAbortedSub.Location = new Point(16, 36);
+            _lblAbortedSub.Size = new Size(680, 22);
+            _abortedBanner.Controls.Add(_lblAbortedSub);
+
+            _btnAbortedOpenVault = new PillButton();
+            _btnAbortedOpenVault.Text = "Load Saved Profile";
+            _btnAbortedOpenVault.Font = _btnFont;
+            _btnAbortedOpenVault.AccentColor = DarkTheme.AccentCyan;
+            _btnAbortedOpenVault.Location = new Point(712, 17);
+            _btnAbortedOpenVault.Size = new Size(160, 36);
+            _btnAbortedOpenVault.Click += delegate { SelectTab(2); };
+            _abortedBanner.Controls.Add(_btnAbortedOpenVault);
+
+            _btnAbortedOpenTune = new PillButton();
+            _btnAbortedOpenTune.Text = "Tune & Fix";
+            _btnAbortedOpenTune.Font = _btnFont;
+            _btnAbortedOpenTune.AccentColor = DarkTheme.AccentAmber;
+            _btnAbortedOpenTune.Location = new Point(882, 17);
+            _btnAbortedOpenTune.Size = new Size(140, 36);
+            _btnAbortedOpenTune.Click += delegate { SelectTab(1); };
+            _abortedBanner.Controls.Add(_btnAbortedOpenTune);
+
             _btnFreshCheckCloud = new PillButton();
             _btnFreshCheckCloud.Text = "Check Cloud Backup";
             _btnFreshCheckCloud.Font = _btnFont;
@@ -952,6 +1026,23 @@ namespace Undervolty.App
             using (SolidBrush bar = new SolidBrush(DarkTheme.AccentGreen))
             {
                 DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 4, _freshRestoreBanner.Height - 24), 2);
+            }
+        }
+
+        private void PaintAbortedBanner(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, _abortedBanner.Width - 1, _abortedBanner.Height - 1);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(46, 18, 24)))
+            using (Pen bd = new Pen(Color.FromArgb(185, DarkTheme.AccentRed), 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 10);
+                DarkTheme.DrawRoundedRect(g, bd, r, 10);
+            }
+            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentRed))
+            {
+                DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 4, _abortedBanner.Height - 24), 2);
             }
         }
 
@@ -1242,6 +1333,7 @@ namespace Undervolty.App
             if (_snapshot != null)
             {
                 if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches) accent = DarkTheme.AccentAmber;
+                else if (_snapshot.HealthState == TrayHealthState.Aborted) accent = DarkTheme.AccentRed;
                 else if (IsInterruptedResumableState()) accent = DarkTheme.AccentAmber;
                 else if (_snapshot.CanDeepenRecommended) accent = DarkTheme.AccentGreen;
             }
@@ -1713,10 +1805,15 @@ namespace Undervolty.App
             if (_snapshot == null) return;
             _headerPanel.Invalidate();
 
-            // Nav context text (check Crash Hold & CPU Changed before Active)
+            // Nav context text (check Crash Hold, Aborted & CPU Changed before Active)
             if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
             {
                 _lblNavContext.Text = "Startup: Post-Crash Hold (CO=0)";
+                _lblNavContext.ForeColor = DarkTheme.AccentRed;
+            }
+            else if (_snapshot.HealthState == TrayHealthState.Aborted)
+            {
+                _lblNavContext.Text = "Last Run Aborted (CO=0 Safe)";
                 _lblNavContext.ForeColor = DarkTheme.AccentRed;
             }
             else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
@@ -1727,6 +1824,11 @@ namespace Undervolty.App
             else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
             {
                 _lblNavContext.Text = "Startup: Paused in Task Mgr";
+                _lblNavContext.ForeColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.BootMeta.Installed && string.Equals(_snapshot.BootMeta.LastGuardStatus, "BCLK_DRIFT_HOLD", StringComparison.OrdinalIgnoreCase))
+            {
+                _lblNavContext.Text = "Startup: Held at CO=0 (BCLK Drift)";
                 _lblNavContext.ForeColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.StartupAutoApplyEffective)
@@ -1762,8 +1864,11 @@ namespace Undervolty.App
                 _btnToggleStartup.Text = "Boot Auto-Apply (Finish Tune First)";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
             }
+            bool stateIsCompleted = _snapshot.State.HasState &&
+                string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool canSaveCurrent = (_snapshot.State.IsSampleShowcase || stateIsCompleted) && _snapshot.State.Cores.Count > 0;
             _btnToggleStartup.Enabled = canToggleStartup;
-            _btnQuickSaveProfile.Enabled = _snapshot.State.HasState && _snapshot.State.Cores.Count > 0;
+            _btnQuickSaveProfile.Enabled = canSaveCurrent;
             _btnResetWindows.Enabled = true;
 
             bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
@@ -1788,15 +1893,33 @@ namespace Undervolty.App
             if (_snapshot == null) return;
             UndervoltyState st = _snapshot.State;
 
+            bool isCompleted = st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool isAborted = st.HasState && st.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+            bool isPausedOnLogon = st.HasState &&
+                string.Equals(st.Status, "PAUSED", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(st.PauseReason, "USER_LOGGED_IN", StringComparison.OrdinalIgnoreCase);
+
             int[] dialVals = new int[] { 0, 1, 2, 3, 5 };
+            bool canDialOffsets = (isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0;
             for (int i = 0; i < _dialButtons.Length; i++)
             {
-                _dialButtons[i].Selected = (!_previewStockZero && _pendingSafetyAddCo == dialVals[i]);
+                _dialButtons[i].Selected = (canDialOffsets && !_previewStockZero && _pendingSafetyAddCo == dialVals[i]);
+                _dialButtons[i].Enabled = canDialOffsets;
             }
             _btnDialStock.Selected = _previewStockZero;
+            _btnDialStock.Enabled = st.HasState || st.IsSampleShowcase;
+            if (_btnResetNudges != null) _btnResetNudges.Enabled = canDialOffsets;
 
             // Hero Card 1: Active Curve Avg
-            if (st.Cores.Count > 0)
+            if (isAborted)
+            {
+                _heroCoAvg.ValueText = "Aborted (CO=0)";
+                _heroCoAvg.SubText = string.Equals(st.AbortCategory, "ECLK_FREQUENCY_CEILING", StringComparison.OrdinalIgnoreCase)
+                    ? string.Format(CultureInfo.InvariantCulture, "eCLK {0:F1} MHz ceiling hit — stock CO=0", st.Hardware.BclkMhz)
+                    : "No verified CO — silicon held at stock 0";
+                _heroCoAvg.AccentColor = DarkTheme.AccentRed;
+            }
+            else if (st.Cores.Count > 0 && (isCompleted || st.IsSampleShowcase))
             {
                 double effSum = 0.0;
                 double baseSum = 0.0;
@@ -1818,6 +1941,18 @@ namespace Undervolty.App
                     : string.Format(CultureInfo.InvariantCulture, "Base {0:F1}  •  Safety +{1}  •  {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
                 _heroCoAvg.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
             }
+            else if (isPausedOnLogon)
+            {
+                _heroCoAvg.ValueText = "Paused (CO=0)";
+                _heroCoAvg.SubText = "Yielded on logon — open Tune & Deepen to resume";
+                _heroCoAvg.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (st.HasState)
+            {
+                _heroCoAvg.ValueText = "In Progress";
+                _heroCoAvg.SubText = string.Format(CultureInfo.InvariantCulture, "Status: {0}  •  Awaiting verification", st.Status);
+                _heroCoAvg.AccentColor = DarkTheme.AccentAmber;
+            }
             else
             {
                 _heroCoAvg.ValueText = "No Tune";
@@ -1832,6 +1967,12 @@ namespace Undervolty.App
                 _heroStartup.SubText = "Held safely at CO=0 — review recovery";
                 _heroStartup.AccentColor = DarkTheme.AccentRed;
             }
+            else if (_snapshot.HealthState == TrayHealthState.Aborted)
+            {
+                _heroStartup.ValueText = "Run Aborted";
+                _heroStartup.SubText = "Apply disabled — load a saved profile or re-tune";
+                _heroStartup.AccentColor = DarkTheme.AccentRed;
+            }
             else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
             {
                 _heroStartup.ValueText = "CPU Changed";
@@ -1842,6 +1983,12 @@ namespace Undervolty.App
             {
                 _heroStartup.ValueText = "TM Paused";
                 _heroStartup.SubText = "Disabled in Windows Task Manager Startup";
+                _heroStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.BootMeta.Installed && string.Equals(_snapshot.BootMeta.LastGuardStatus, "BCLK_DRIFT_HOLD", StringComparison.OrdinalIgnoreCase))
+            {
+                _heroStartup.ValueText = "BCLK Hold";
+                _heroStartup.SubText = "Live BCLK changed — held safely at CO=0";
                 _heroStartup.AccentColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.StartupAutoApplyEffective)
@@ -1907,14 +2054,26 @@ namespace Undervolty.App
                     ? string.Format(CultureInfo.InvariantCulture, "{0} • {1:F1} MHz", _snapshot.ActiveSavedProfileName, _snapshot.ActiveSavedProfileBclk.Value)
                     : _snapshot.ActiveSavedProfileName;
             }
-            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, _previewStockZero, activeProfBadge);
+            bool matrixStockZero = _previewStockZero || isAborted || (!isCompleted && !st.IsSampleShowcase);
+            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, matrixStockZero, activeProfBadge);
 
             bool hasPending = HasPendingCurveChanges();
-            _btnApplyCurve.Text = _previewStockZero
-                ? "Pause Live Silicon at CO = 0"
-                : (hasPending ? "Apply Changes to Silicon & Startup*" : "Apply to Silicon & Startup");
-            _btnApplyCurve.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
-            _btnApplyCurve.Enabled = st.Cores.Count > 0;
+            bool canApplyCurve = _previewStockZero
+                ? st.HasState
+                : ((isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0);
+            if (isAborted && !_previewStockZero)
+            {
+                _btnApplyCurve.Text = "Run Aborted — No Verified CO";
+                _btnApplyCurve.AccentColor = DarkTheme.AccentRed;
+            }
+            else
+            {
+                _btnApplyCurve.Text = _previewStockZero
+                    ? "Pause Live Silicon at CO = 0"
+                    : (hasPending ? "Apply Changes to Silicon & Startup*" : "Apply to Silicon & Startup");
+                _btnApplyCurve.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            }
+            _btnApplyCurve.Enabled = canApplyCurve;
         }
 
         private bool HasPendingCurveChanges()
@@ -1970,6 +2129,11 @@ namespace Undervolty.App
                 RunElevatedActionAsync("-PauseAtStockNow", "Pausing live silicon at stock CO = 0...");
                 return;
             }
+            if (!string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                SetStatusMessage("Cannot apply to silicon: current run is not COMPLETED (silicon stays safely at CO = 0).", DarkTheme.AccentRed);
+                return;
+            }
 
             StringBuilder adjMap = new StringBuilder();
             for (int i = 0; i < _snapshot.State.Cores.Count; i++)
@@ -2007,13 +2171,31 @@ namespace Undervolty.App
                     _snapshot.ActiveRunStage);
                 _lblTuneBanner.ForeColor = DarkTheme.AccentCyan;
             }
+            else if (_snapshot.HealthState == TrayHealthState.Aborted)
+            {
+                string abortLine = !string.IsNullOrEmpty(_snapshot.State.AbortReason)
+                    ? _snapshot.State.AbortReason
+                    : ("Run halted (" + _snapshot.State.Status + "); silicon safely reset to CO=0.");
+                _lblTuneBanner.Text = "RUN ABORTED (CO=0 SAFE): " + abortLine;
+                _lblTuneBanner.ForeColor = DarkTheme.AccentRed;
+            }
             else if (IsInterruptedResumableState())
             {
-                _lblTuneBanner.Text = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "INTERRUPTED {0} RUN ({1}) — 'Resume Interrupted Run' is selected to pick right back up without losing Phases 0-1.",
-                    _snapshot.State.ProfileName,
-                    _snapshot.State.Progress.ActiveStageLabel);
+                if (string.Equals(_snapshot.State.PauseReason, "USER_LOGGED_IN", StringComparison.OrdinalIgnoreCase))
+                {
+                    _lblTuneBanner.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "AUTO-PAUSED AT CO=0 ON LOGON ({0}) — Session 0 yielded safely when you signed in. Click 'Launch' with 'Resume Interrupted Run' to continue.",
+                        _snapshot.State.ProfileName);
+                }
+                else
+                {
+                    _lblTuneBanner.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "INTERRUPTED {0} RUN ({1}) — 'Resume Interrupted Run' is selected to pick right back up without losing Phases 0-1.",
+                        _snapshot.State.ProfileName,
+                        _snapshot.State.Progress.ActiveStageLabel);
+                }
                 _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.CanDeepenRecommended)
@@ -2218,8 +2400,41 @@ namespace Undervolty.App
         {
             if (_freshRestoreBanner == null || _dialCard == null || _snapshot == null) return;
             bool showFresh = !_snapshot.State.HasState && !_snapshot.State.IsSampleShowcase;
+            bool showAborted = !showFresh && !_snapshot.State.IsSampleShowcase &&
+                _snapshot.State.HasState &&
+                _snapshot.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+
             _freshRestoreBanner.Visible = showFresh;
-            _dialCard.Visible = !showFresh;
+            _abortedBannerActive = showAborted;
+            if (_abortedBanner != null)
+            {
+                _abortedBanner.Visible = showAborted;
+                if (showAborted)
+                {
+                    bool isEclkAbort = string.Equals(_snapshot.State.AbortCategory, "ECLK_FREQUENCY_CEILING", StringComparison.OrdinalIgnoreCase) ||
+                        (_snapshot.State.Hardware.BclkMhz > 100.5 && _snapshot.State.HasBaselineAndPbo);
+                    if (isEclkAbort)
+                    {
+                        _lblAbortedTitle.Text = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Run Aborted — eCLK {0:F2} MHz Ceiling Hit (Silicon Safe at CO = 0)",
+                            _snapshot.State.Hardware.BclkMhz);
+                    }
+                    else if (string.Equals(_snapshot.State.Status, "ABORTED_THERMAL_LIMIT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lblAbortedTitle.Text = "Run Aborted — Thermal Cap Reached (Silicon Safe at CO = 0)";
+                    }
+                    else
+                    {
+                        _lblAbortedTitle.Text = "Run Aborted — Silicon Safely Held at Stock CO = 0";
+                    }
+                    _lblAbortedSub.Text = !string.IsNullOrEmpty(_snapshot.State.AbortReason)
+                        ? _snapshot.State.AbortReason
+                        : "No verified Curve Optimizer offsets were produced. Load a saved profile or adjust BIOS and re-tune.";
+                    _abortedBanner.Invalidate();
+                }
+            }
+            _dialCard.Visible = (!showFresh && !showAborted);
 
             if (showFresh && !_portableScanStarted)
             {
@@ -2264,8 +2479,10 @@ namespace Undervolty.App
         {
             if (_snapshot == null) return;
 
+            bool isCompletedTab2 = _snapshot.State.HasState &&
+                string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
             double? activeAvg = null;
-            if (_snapshot.State.Cores.Count > 0)
+            if ((isCompletedTab2 || _snapshot.State.IsSampleShowcase) && _snapshot.State.Cores.Count > 0)
             {
                 double s = 0.0;
                 for (int i = 0; i < _snapshot.State.Cores.Count; i++) s += _snapshot.State.Cores[i].FinalRecommendedCo;
@@ -2273,7 +2490,7 @@ namespace Undervolty.App
             }
 
             _profileVaultControl.SetProfiles(_snapshot.SavedProfiles, _snapshot.State.AllCoreOpsPerSec, activeAvg);
-            _btnVaultSaveCurrent.Enabled = _snapshot.State.HasState && _snapshot.State.Cores.Count > 0;
+            _btnVaultSaveCurrent.Enabled = (isCompletedTab2 || _snapshot.State.IsSampleShowcase) && _snapshot.State.Cores.Count > 0;
             _btnVaultExport.Enabled = (_profileVaultControl.SelectedProfile != null);
 
             if (_snapshot.IsCloudShowcaseSynced && !_hasQueriedCloud && _snapshot.CloudProfiles != null && _snapshot.CloudProfiles.Count > 0)
@@ -2323,13 +2540,31 @@ namespace Undervolty.App
                 SetVaultStatus("Sample preview active — run or import a real tune first.", DarkTheme.AccentAmber);
                 return;
             }
+            if (!string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                SetVaultStatus("Cannot save profile: current run is not COMPLETED (no verified CO offsets).", DarkTheme.AccentRed);
+                return;
+            }
 
             double sum = 0.0;
             for (int i = 0; i < _snapshot.State.Cores.Count; i++) sum += _snapshot.State.Cores[i].FinalRecommendedCo;
             double avg = sum / _snapshot.State.Cores.Count;
             string profLabel = string.IsNullOrEmpty(_snapshot.State.ProfileName) ? "Custom" : _snapshot.State.ProfileName;
-            string suggestedName = string.Format(CultureInfo.InvariantCulture, "BCLK 100.0 — {0} ({1:F1})", profLabel, avg);
-            double suggestedBclk = _snapshot.ActiveSavedProfileBclk.HasValue ? _snapshot.ActiveSavedProfileBclk.Value : 100.0;
+            double detectedBclk = 100.0;
+            if (_snapshot.State.Hardware != null && _snapshot.State.Hardware.BclkMhz >= 95.0 && Math.Abs(_snapshot.State.Hardware.BclkMhz - 100.0) >= 0.25)
+            {
+                detectedBclk = _snapshot.State.Hardware.BclkMhz;
+            }
+            else if (_snapshot.ActiveSavedProfileBclk.HasValue && _snapshot.ActiveSavedProfileBclk.Value >= 95.0)
+            {
+                detectedBclk = _snapshot.ActiveSavedProfileBclk.Value;
+            }
+            else if (_snapshot.LiveCpu != null && _snapshot.LiveCpu.BclkMhz >= 95.0)
+            {
+                detectedBclk = _snapshot.LiveCpu.BclkMhz;
+            }
+            string suggestedName = string.Format(CultureInfo.InvariantCulture, "BCLK {0:F1} — {1} ({2:F1})", detectedBclk, profLabel, avg);
+            double suggestedBclk = detectedBclk;
             bool optedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
 
             using (SaveProfileDialog dlg = new SaveProfileDialog(suggestedName, suggestedBclk, string.Empty, optedIn))
@@ -2915,7 +3150,8 @@ namespace Undervolty.App
             _lblBiosCoPath.Text = "CO:   " + guide.CurveOptimizerPath;
             _lblBiosNote.Text = "Note: " + guide.MenuNote;
 
-            if (st.Cores.Count > 0)
+            bool isCompletedTab3 = st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            if ((isCompletedTab3 || st.IsSampleShowcase) && st.Cores.Count > 0)
             {
                 int[] offsets = new int[st.Cores.Count];
                 StringBuilder compact = new StringBuilder();

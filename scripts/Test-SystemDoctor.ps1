@@ -238,6 +238,26 @@ catch {
         -Detail "Could not inspect system memory: $($_.Exception.Message)"
 }
 
+# (f2) Live BCLK / eCLK Asynchronous Clock Check (zero-driver, non-elevated)
+try {
+    $liveBclkDoc = Get-LiveEffectiveBclkMhz
+    if ([Math]::Abs($liveBclkDoc - 100.0) -ge 0.25) {
+        $pctOver = [Math]::Round($liveBclkDoc - 100.0, 2)
+        $signStr = if ($pctOver -ge 0) { "+$pctOver%" } else { "$pctOver%" }
+        Add-DoctorCheck -Name 'BCLK / eCLK Clock' -Status 'INFO' `
+            -Detail ("Asynchronous eCLK/BCLK active: {0:F2} MHz ({1} vs stock 100.0 MHz). Undervolty auto-expands positive CO ceiling to +15 and guards Apply-FinalOverclock.ps1 against BCLK drift." -f $liveBclkDoc, $signStr) `
+            -Fix 'Save separate Profile Vault entries per BCLK setting (e.g. BCLK 100.0 vs BCLK2 105.5) so mismatched CO curves are never applied across BIOS BCLK changes.'
+    }
+    else {
+        Add-DoctorCheck -Name 'BCLK / eCLK Clock' -Status 'PASS' `
+            -Detail 'Live effective BCLK is stock 100.0 MHz.'
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'BCLK / eCLK Clock' -Status 'INFO' `
+        -Detail "Could not compute live BCLK ratio: $($_.Exception.Message)"
+}
+
 # (g) BitLocker Pre-Boot PIN Check
 if (-not $isAdmin) {
     Add-DoctorCheck -Name 'BitLocker Pre-Boot PIN' -Status 'INFO' `

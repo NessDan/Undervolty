@@ -223,6 +223,16 @@ function Export-FinalArtifacts {
     $buf = [int]$bufRaw
     $userSafetyAdd = [int](Get-Prop $State 'userSafetyAddCo' 0)
     $statusStr = [string](Get-Prop $State 'status' 'RUNNING')
+    $isAborted = ($statusStr -like 'ABORTED*')
+    $isCompleted = ($statusStr -eq 'COMPLETED')
+    $bclkMhz = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
+    if ($bclkMhz -lt 95.0 -or $bclkMhz -gt 120.0) { $bclkMhz = 100.0 }
+    $initFmaxHw = [int](Get-Prop $hw 'initialFmaxMhz' 0)
+    $truePeakFmaxMhz = [int](Get-Prop $hw 'truePeakFmaxMhz' 0)
+    if ($truePeakFmaxMhz -le 0 -and $initFmaxHw -gt 0) {
+        $truePeakFmaxMhz = [int][Math]::Round($initFmaxHw * ($bclkMhz / 100.0))
+    }
+    $abortCategory = [string](Get-Prop $State 'abortCategory' '')
 
     $cfgMaxTemp = [double](Get-Prop $Config.Safety 'maxTempC' 92.0)
     $recMaxTemp = [double](Get-Prop $hw 'recommendedMaxTempC' 0)
@@ -261,12 +271,12 @@ function Export-FinalArtifacts {
         $combLimit = Get-Prop $cs 'combinedLimit' $null
         $finalRec = Get-Prop $cs 'finalRecommendedCo' $null
 
-        $finalCo = if ($null -ne $finalRec) { [int]$finalRec }
+        $finalCo = if ($isAborted) { $null }
+                   elseif ($null -ne $finalRec) { [int]$finalRec }
                    elseif ($null -ne $combLimit) { [Math]::Min($coMax, [int]$combLimit + $buf) }
                    elseif ($null -ne $deepLimit) { [Math]::Min($coMax, [int]$deepLimit + $buf) }
-                   elseif ($null -ne $roughLimit) { [int]$roughLimit }
-                   else { 0 }
-        $discFinal = Get-Prop $cs 'discoveredFinalCo' $finalCo
+                   else { $null }
+        $discFinal = if ($null -ne $finalCo) { Get-Prop $cs 'discoveredFinalCo' $finalCo } else { $null }
         $userAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
 
         $ccdNum = [int](Get-Prop $cs 'ccd' 0)
@@ -303,11 +313,11 @@ function Export-FinalArtifacts {
             PerfKnee          = $perfKnee
             DeepIsolatedLimit = $deepLimit
             CombinedLimit     = $combLimit
-            DiscoveredFinalCo = [int]$discFinal
+            DiscoveredFinalCo = if ($null -ne $discFinal) { [int]$discFinal } else { $null }
             UserAdjustCo      = $userAdj
             FinalCo           = $finalCo
-            BiosSign          = if ($finalCo -le 0) { 'Negative' } else { 'Positive' }
-            BiosMagnitude     = [Math]::Abs($finalCo)
+            BiosSign          = if ($null -eq $finalCo) { 'Unverified' } elseif ($finalCo -le 0) { 'Negative' } else { 'Positive' }
+            BiosMagnitude     = if ($null -eq $finalCo) { $null } else { [Math]::Abs($finalCo) }
             HardCrashes       = [int](Get-Prop $cs 'hardCrashes' 0)
             SoftErrors        = [int](Get-Prop $cs 'softErrors' 0)
             BaseOps           = $baseOps
@@ -372,7 +382,11 @@ function Export-FinalArtifacts {
     $dialNote = if ($userSafetyAdd -gt 0) { " | **Safety Margin Dial:** ``+$userSafetyAdd``" } else { '' }
     [void]$md.AppendLine("- **Profile:** ``$(Get-Prop $State 'profileName' $Config.ProfileName)``$upgSuffix | **Safety Buffer:** ``+$buf`` CO$dialNote | **Thermal Cap:** $thermalLabel")
     $archStr = if ($archGen) { "$archGen / $codeName" } else { $codeName }
-    [void]$md.AppendLine("- **CPU:** $cpuName (``$archStr``, ${coreCount}C/${logicalThreads}T, ${ccds} CCD$(if ($ccds -gt 1) { 's' }), CPUID ``$cpuid``, SMU ``$smuVersion``)")
+    $bclkSuffix = if ([Math]::Abs($bclkMhz - 100.0) -ge 0.25) {
+        $peakTag = if ($truePeakFmaxMhz -gt 0) { " -> ~${truePeakFmaxMhz} MHz peak" } else { '' }
+        " | **eCLK/BCLK:** ``$([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $bclkMhz)) MHz``$peakTag"
+    } else { '' }
+    [void]$md.AppendLine("- **CPU:** $cpuName (``$archStr``, ${coreCount}C/${logicalThreads}T, ${ccds} CCD$(if ($ccds -gt 1) { 's' }), CPUID ``$cpuid``, SMU ``$smuVersion``)$bclkSuffix")
     $vendorTag = if (-not [string]::IsNullOrWhiteSpace($mbVendor)) { "$mbVendor — " } else { '' }
     [void]$md.AppendLine("- **Motherboard / BIOS:** ${vendorTag}$mbName (BIOS ``$biosVersion``, AGESA ``$agesaVersion`` | Guide: **$($biosGuide.Vendor)**)")
     $crashHistory = @(Get-Prop $State 'crashHistory' @())
@@ -397,9 +411,10 @@ function Export-FinalArtifacts {
         [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``) — [Live Public AM5 Stats Leaderboard]($pubStatsUrl).")
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($upgFrom)) {
+    if (-not [string]::IsNullOrWhiteSpace($upgFrom) -and (-not $isAborted)) {
         $driftNotes = [System.Collections.Generic.List[string]]::new()
         foreach ($r in $coreRows) {
+            if ($null -eq $r.FinalCo) { continue }
             $csDrift = Get-Prop $coresMap "$($r.LogicalCore)" $null
             $prevCo = Get-Prop $csDrift 'previousProfileFinalCo' $null
             if ($null -ne $prevCo -and [int]$prevCo -ne [int]$r.FinalCo) {
@@ -416,9 +431,28 @@ function Export-FinalArtifacts {
     if (-not [string]::IsNullOrWhiteSpace($abortReason)) {
         [void]$md.AppendLine("")
         [void]$md.AppendLine("> [!CAUTION]")
-        [void]$md.AppendLine("> **RUN ABORTED — Baseline / RAM / EXPO Instability:** $abortReason")
-        [void]$md.AppendLine(">")
-        [void]$md.AppendLine("> Errors at stock ``CO = 0`` or maximum positive offset ``CO = +$coMax`` cannot be fixed by Curve Optimizer. Stabilize DDR5 RAM in BIOS (e.g. drop ``DDR5-6000`` -> ``DDR5-5600``, or switch ``EXPO I`` -> ``EXPO II`` and verify ``VDDCR_SOC``) or reduce Boost Clock Override, then restart with **Menu Option 7 (Start Fresh)** or ``-Fresh``.")
+        if ($abortCategory -eq 'ECLK_FREQUENCY_CEILING' -or ($statusStr -eq 'ABORTED_BASELINE_UNSTABLE' -and $null -ne $base -and $bclkMhz -gt 100.5)) {
+            $bclkFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $bclkMhz)
+            $dropSug = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', ([Math]::Max(100.0, [Math]::Round($bclkMhz - 1.0, 1))))
+            [void]$md.AppendLine("> **RUN ABORTED — eCLK / BCLK Frequency Ceiling (${bclkFmt} MHz -> ~${truePeakFmaxMhz} MHz):** $abortReason")
+            [void]$md.AppendLine(">")
+            [void]$md.AppendLine("> Phase 0 RAM/IMC gate PASSED — this is NOT a DDR5 EXPO failure. Your eCLK/BCLK (``${bclkFmt} MHz``) pushed peak boost beyond this core's silicon V/F limit even at ``CO = +$coMax``. Lower BIOS eCLK/BCLK2 (e.g. ``${bclkFmt}`` -> ``${dropSug} MHz``) or lower Boost Clock Override by 25-50 MHz, then restart with ``-Fresh``. Live silicon is safely held at stock ``CO = 0``.")
+        }
+        elseif ($abortCategory -eq 'CORE_FREQUENCY_CEILING' -or ($statusStr -eq 'ABORTED_BASELINE_UNSTABLE' -and $null -ne $base)) {
+            [void]$md.AppendLine("> **RUN ABORTED — Single-Core Frequency / Boost Ceiling (CO = +$coMax):** $abortReason")
+            [void]$md.AppendLine(">")
+            [void]$md.AppendLine("> Phase 0 RAM/IMC gate PASSED at stock ``CO = 0``, but this core hit its frequency ceiling even at ``CO = +$coMax``. Lower Max CPU Boost Clock Override (+) in BIOS (or verify DDR5 IMC stability on 6000+ Dual-Rank), then restart with ``-Fresh``. Live silicon is safely held at stock ``CO = 0``.")
+        }
+        elseif ($statusStr -eq 'ABORTED_THERMAL_LIMIT' -or $abortCategory -eq 'THERMAL_LIMIT') {
+            [void]$md.AppendLine("> **RUN ABORTED — Thermal Cap Reached (${effMaxTemp}°C):** $abortReason")
+            [void]$md.AppendLine(">")
+            [void]$md.AppendLine("> This is a cooling / PPT power-limit event, NOT a Curve Optimizer or DDR5 RAM error. Check cooler mount/fan curve or lower BIOS PBO PPT, then restart with ``-Fresh``.")
+        }
+        else {
+            [void]$md.AppendLine("> **RUN ABORTED — Baseline / RAM / EXPO Instability:** $abortReason")
+            [void]$md.AppendLine(">")
+            [void]$md.AppendLine("> Errors at stock ``CO = 0`` or maximum positive offset ``CO = +$coMax`` cannot be fixed by Curve Optimizer. Stabilize DDR5 RAM in BIOS (e.g. drop ``DDR5-6000`` -> ``DDR5-5600``, or switch ``EXPO I`` -> ``EXPO II`` and verify ``VDDCR_SOC``) or reduce Boost Clock Override, then restart with **Menu Option 7 (Start Fresh)** or ``-Fresh``.")
+        }
     }
 
     [void]$md.AppendLine("")
@@ -427,7 +461,8 @@ function Export-FinalArtifacts {
     [void]$md.AppendLine("| Logical Core | CCD | Physical Slot | CPPC Rank | Rough Limit | Stretch Knee | Deep Isolated | Combined Raw | **Final CO (+$buf)** | BIOS Entry | 1T Gain | Crashes / Errors |")
     [void]$md.AppendLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|")
     foreach ($r in $coreRows) {
-        [void]$md.AppendLine("| Core $($r.LogicalCore) | $($r.CcdLabel) | Slot $($r.PhysicalSlot) | $($r.CppcRank) | $(Format-SignedCo $r.RoughLimit) | $(Format-SignedCo $r.PerfKnee) | $(Format-SignedCo $r.DeepIsolatedLimit) | $(Format-SignedCo $r.CombinedLimit) | **$(Format-SignedCo $r.FinalCo)** | $($r.BiosSign) **$($r.BiosMagnitude)** | $($r.OpsDelta) | $($r.HardCrashes) / $($r.SoftErrors) |")
+        $biosEntryCell = if ($null -eq $r.FinalCo) { '*Unverified*' } else { "$($r.BiosSign) **$($r.BiosMagnitude)**" }
+        [void]$md.AppendLine("| Core $($r.LogicalCore) | $($r.CcdLabel) | Slot $($r.PhysicalSlot) | $($r.CppcRank) | $(Format-SignedCo $r.RoughLimit) | $(Format-SignedCo $r.PerfKnee) | $(Format-SignedCo $r.DeepIsolatedLimit) | $(Format-SignedCo $r.CombinedLimit) | **$(Format-SignedCo $r.FinalCo)** | $biosEntryCell | $($r.OpsDelta) | $($r.HardCrashes) / $($r.SoftErrors) |")
     }
 
     [void]$md.AppendLine("")
@@ -499,8 +534,19 @@ function Export-FinalArtifacts {
     }
     [void]$md.AppendLine("6. Set **Platform Thermal Throttle Ctrl** = ``Manual`` -> ``$([int]$effMaxTemp)`` °C$(if ($isX3d) { ' *(X3D V-Cache safe cap)*' } else { ' (or Auto)' }).")
     [void]$md.AppendLine("7. Open **$($biosGuide.CurveOptimizerPath)** -> set **Curve Optimizer** = ``Per Core``:")
-    foreach ($r in $coreRows) {
-        [void]$md.AppendLine("   - **Core $($r.LogicalCore)** ($($r.CcdLabel)): Sign = ``$($r.BiosSign)``, Magnitude = ``$($r.BiosMagnitude)``")
+    $hasAnyVerifiedCo = @($coreRows | Where-Object { $null -ne $_.FinalCo }).Count -gt 0
+    if ($isAborted -or (-not $hasAnyVerifiedCo)) {
+        [void]$md.AppendLine("   - *Run did not complete verification (status: ``$statusStr``) — keep Curve Optimizer at ``0`` (Disabled/Stock) until a clean run completes.*")
+    }
+    else {
+        foreach ($r in $coreRows) {
+            if ($null -eq $r.FinalCo) {
+                [void]$md.AppendLine("   - **Core $($r.LogicalCore)** ($($r.CcdLabel)): *Unverified — keep at ``0``*")
+            }
+            else {
+                [void]$md.AppendLine("   - **Core $($r.LogicalCore)** ($($r.CcdLabel)): Sign = ``$($r.BiosSign)``, Magnitude = ``$($r.BiosMagnitude)``")
+            }
+        }
     }
     [void]$md.AppendLine("8. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
     [void]$md.AppendLine("")
@@ -541,8 +587,10 @@ function Export-FinalArtifacts {
 
     Set-Content -Path $mdPath -Value $md.ToString() -Encoding utf8NoBOM
 
-    # --- 2. One-click Software Apply Script (ONLY written on COMPLETED runs; never overwrites verified script mid-run!) ---
-    $mapStr = ($coreRows | ForEach-Object { "$($_.LogicalCore):$($_.FinalCo)" }) -join ','
+    # --- 2. One-click Software Apply Script (ONLY written on COMPLETED runs; never overwrites verified script mid-run; REMOVED on ABORTED runs!) ---
+    $verifiedCoreRows = @($coreRows | Where-Object { $null -ne $_.FinalCo })
+    $allCoresVerified = ($coreRows.Count -gt 0 -and $verifiedCoreRows.Count -eq $coreRows.Count)
+    $mapStr = ($coreRows | ForEach-Object { "$($_.LogicalCore):$(if ($null -ne $_.FinalCo) { $_.FinalCo } else { 0 })" }) -join ','
     $pboArgs = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $pbo) {
         $pSelName = [string](Get-Prop $pbo 'selectedName' 'BIOS_Current')
@@ -566,33 +614,38 @@ function Export-FinalArtifacts {
     $expCpuNameEsc = ($cpuName.Trim()).Replace("'", "''")
     $expCpuidEsc = (([string](Get-Prop $hw 'cpuid' '')).Trim()).Replace("'", "''")
     $expCoresNum = [int]$coreCount
+    $expBclkLit = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F3}', $bclkMhz)
     $hasCppcRanks = @($coreRows | Where-Object { [int]$_.CppcRank -gt 0 }).Count -gt 0
     $expSiliconVec = if ($hasCppcRanks) {
         ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot):$($_.CppcRank)" }) -join ','
     } else { '' }
     $expSiliconVecEsc = $expSiliconVec.Replace("'", "''")
-    $slotMapSpec = ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$($_.FinalCo)" }) -join ','
+    $slotMapSpec = ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$(if ($null -ne $_.FinalCo) { $_.FinalCo } else { 0 })" }) -join ','
     $slotMapSpecEsc = $slotMapSpec.Replace("'", "''")
 
     $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace("'", "''")
     $applyScriptWritten = $false
-    if ($statusStr -eq 'COMPLETED') {
+    if ($isAborted -and (Test-Path -Path $applyPath)) {
+        Remove-Item -Path $applyPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($isCompleted) {
         $applyScript = @"
 #Requires -Version 7.0
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Applies the winning per-core Curve Optimizer & PBO profile discovered by Undervolty via SmuCtl.
-    Includes a 4-Layer CPU-Swap Silicon Guard (CPU model, CPUID, physical core count / BIOS Game Mode
-    slot remapping, and factory-fused per-core ccd:slot:CPPC vector) so swapping CPUs (e.g., RMA
-    replacement) NEVER applies old CO offsets, while BIOS X3D/Turbo Game Mode seamlessly remaps
-    active CCD0 cores by physical slot!
+    Includes a 5-Layer Silicon & BCLK Guard (CPU model, CPUID, physical core count / BIOS Game Mode
+    slot remapping, factory-fused per-core ccd:slot:CPPC vector, and live eCLK/BCLK drift guard) so
+    swapping CPUs or changing BIOS BCLK2 NEVER applies mismatched CO offsets!
     NOTE: SMU changes are volatile (cleared on reboot). For permanent settings, enter values in BIOS per FINAL_REPORT.md,
     or install silent boot auto-apply with anti-bootloop protection via scripts\Install-BootOverclock.ps1 -Install.
 #>
 param(
     [switch]`$ForceCpuMismatch,
     [switch]`$IgnoreSiliconVector,
+    [switch]`$ForceBclkMismatch,
+    [Nullable[double]]`$LiveBclkMhzOverride = `$null,
     [string]`$SmuCtlPathOverride = ''
 )
 Set-StrictMode -Version Latest
@@ -615,6 +668,7 @@ function Get-SafeProp {
 `$expectedPhysicalCores = $expCoresNum
 `$expectedSiliconVector = '$expSiliconVecEsc'
 `$tunedSlotMapSpec      = '$slotMapSpecEsc'
+`$expectedBclkMhz       = [double]$expBclkLit
 
 `$tunedSlotMap = @{}
 foreach (`$entry in (`$tunedSlotMapSpec -split ',')) {
@@ -726,6 +780,33 @@ if (-not `$ForceCpuMismatch) {
     }
 }
 
+# Layer 5: Live eCLK / BCLK Drift Guard (refuses applying a BCLK 100 CO map onto BCLK2 105.5 MHz silicon or vice versa!)
+if ((-not `$ForceCpuMismatch) -and (-not `$ForceBclkMismatch) -and `$expectedBclkMhz -ge 95.0 -and (`$null -ne `$LiveBclkMhzOverride -or [string]::IsNullOrWhiteSpace(`$SmuCtlPathOverride))) {
+    `$liveBclkNow = `$null
+    if (`$null -ne `$LiveBclkMhzOverride) {
+        `$liveBclkNow = [double]`$LiveBclkMhzOverride
+    }
+    else {
+        try {
+            `$regCpu = Get-ItemProperty -Path 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name '~MHz' -ErrorAction SilentlyContinue
+            `$wmiCpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+            `$rMhz = if (`$null -ne `$regCpu) { [double](Get-SafeProp `$regCpu '~MHz' 0) } else { 0.0 }
+            `$mMhz = if (`$null -ne `$wmiCpu) { [double](Get-SafeProp `$wmiCpu 'MaxClockSpeed' 0) } else { 0.0 }
+            if (`$rMhz -gt 0.0 -and `$mMhz -gt 0.0) {
+                `$calcBclk = [Math]::Round(100.0 * (`$rMhz / `$mMhz), 3)
+                if (`$calcBclk -ge 95.0 -and `$calcBclk -le 120.0) {
+                    `$liveBclkNow = if ([Math]::Abs(`$calcBclk - 100.0) -lt 0.25) { 100.0 } else { `$calcBclk }
+                }
+            }
+        } catch {}
+    }
+    if (`$null -ne `$liveBclkNow -and [Math]::Abs(`$liveBclkNow - `$expectedBclkMhz) -ge 0.5) {
+        `$bMsg = ("[BCLK_DRIFT_DETECTED] Refusing to apply Curve Optimizer profile tuned at BCLK {0:F2} MHz onto live BCLK {1:F2} MHz (drift >= 0.5 MHz). Activate a matching Profile Vault entry or pass -ForceBclkMismatch to override." -f `$expectedBclkMhz, `$liveBclkNow)
+        Write-Error `$bMsg -ErrorAction Continue
+        exit 43
+    }
+}
+
 Write-Host "Applying winning PBO (Thermal Cap $([int]$effMaxTemp)C) & Per-Core Curve Optimizer profile (`$effectiveCoMap)..." -ForegroundColor Cyan
 `$global:LASTEXITCODE = 0
 $pboCmd
@@ -757,6 +838,7 @@ Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
                         $bmHt['coMap'] = $mapStr
                         $bmHt['profileName'] = [string](Get-Prop $State 'profileName' $Config.ProfileName)
                         $bmHt['userSafetyAddCo'] = $userSafetyAdd
+                        $bmHt['bclkMhz'] = $bclkMhz
                         if (-not [string]::IsNullOrWhiteSpace($expSiliconVec)) { $bmHt['siliconVector'] = $expSiliconVec }
                         $bmHt['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
                         Save-JsonAtomic -Path $bootMetaPath -Data $bmHt
@@ -781,11 +863,18 @@ Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
         }
     }
 
-    # --- 3. CoreCycler v0.11 compatible reference snippet ---
-    $ccValues = ($coreRows | ForEach-Object { "$($_.FinalCo)" }) -join ', '
+    # --- 3. CoreCycler v0.11 compatible reference snippet (NEVER emits unverified roughLimit on ABORTED runs!) ---
+    if ($allCoresVerified -and (-not $isAborted)) {
+        $ccValues = ($coreRows | ForEach-Object { "$($_.FinalCo)" }) -join ', '
+        $ccHeader = "; Final recommended per-core Curve Optimizer values (+$buf safety buffer):"
+    }
+    else {
+        $ccValues = ((0..([Math]::Max(0, $coreCount - 1))) | ForEach-Object { '0' }) -join ', '
+        $ccHeader = "; WARNING: Run status=$statusStr — no verified Curve Optimizer profile available; defaulted safely to stock CO=0:"
+    }
     $ccSnippet = @"
 ; Exported by Undervolty on $([DateTime]::UtcNow.ToString('O'))
-; Final recommended per-core Curve Optimizer values (+$buf safety buffer):
+$ccHeader
 ; Logical cores 0..$([Math]::Max(0, $coreCount - 1)): $ccValues
 [AutomaticTestMode]
 startValues = $ccValues
@@ -796,7 +885,7 @@ startValues = $ccValues
     $cheatText = ''
     $cheatQrUrl = ''
     $cheatQrSvg = ''
-    if ($coreRows.Count -gt 0 -and (Get-Command Get-QrCodeSvg -ErrorAction SilentlyContinue)) {
+    if ($isCompleted -and $allCoresVerified -and (Get-Command Get-QrCodeSvg -ErrorAction SilentlyContinue)) {
         try {
             $coArr = [int[]]@($coreRows | ForEach-Object { [int]$_.FinalCo })
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
@@ -813,6 +902,9 @@ startValues = $ccValues
         isX3d               = $isX3d
         archGeneration      = $archGen
         ccds                = $ccds
+        bclkMhz             = $bclkMhz
+        truePeakFmaxMhz     = $truePeakFmaxMhz
+        abortCategory       = $abortCategory
         effectiveMaxTempC   = $effMaxTemp
         safetyBufferCo      = $buf
         userSafetyAddCo     = $userSafetyAdd
@@ -1040,10 +1132,25 @@ const pct = (b, f, lower) => {
 
 document.getElementById('progStage').textContent = META.progress?.activeStageLabel || STATE.currentPhase || '';
 
-// 0. Abort banner if baseline/RAM instability halted the run
+// 0. Abort banner with accurate eCLK / core ceiling / thermal / RAM-IMC diagnosis
 if (STATE.abortReason) {
+  const cat = META.abortCategory || STATE.abortCategory || '';
+  const bclk = Number(META.bclkMhz || STATE.hardware?.bclkMhz || 100);
+  const peakFmax = Number(META.truePeakFmaxMhz || STATE.hardware?.truePeakFmaxMhz || 0);
+  let abortTitle = 'RUN ABORTED &mdash; Baseline / RAM Instability:';
+  let abortHint = `Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with -Fresh. Live silicon is held safely at CO = 0.`;
+  if (cat === 'ECLK_FREQUENCY_CEILING' || (STATE.baseline && bclk > 100.5 && STATE.status === 'ABORTED_BASELINE_UNSTABLE')) {
+    abortTitle = `RUN ABORTED &mdash; eCLK / BCLK Frequency Ceiling (${bclk.toFixed(2)} MHz${peakFmax ? ' &rarr; ~' + peakFmax + ' MHz' : ''}):`;
+    abortHint = `Phase 0 RAM/IMC gate PASSED &mdash; this is NOT a DDR5 EXPO failure. Lower BIOS eCLK/BCLK2 slightly (e.g. ${(Math.max(100, bclk - 1)).toFixed(1)} MHz) or reduce Boost Clock Override, then restart with -Fresh. Live silicon is held safely at CO = 0.`;
+  } else if (cat === 'CORE_FREQUENCY_CEILING' || (STATE.baseline && STATE.status === 'ABORTED_BASELINE_UNSTABLE')) {
+    abortTitle = `RUN ABORTED &mdash; Single-Core Boost Ceiling (CO = +${STATE.hardware?.coMax ?? 5}):`;
+    abortHint = `Phase 0 RAM/IMC gate PASSED at CO = 0, but this core hit its frequency ceiling even at CO = +${STATE.hardware?.coMax ?? 5}. Lower BIOS Boost Clock Override (+) and restart with -Fresh. Live silicon is held safely at CO = 0.`;
+  } else if (STATE.status === 'ABORTED_THERMAL_LIMIT' || cat === 'THERMAL_LIMIT') {
+    abortTitle = 'RUN ABORTED &mdash; Thermal Limit Reached:';
+    abortHint = 'This is a cooling / PPT power-limit event, NOT a DDR5 RAM or Curve Optimizer error. Check cooler mount or lower BIOS PPT and restart with -Fresh.';
+  }
   document.getElementById('abortBanner').innerHTML =
-    `<div class="alert-err"><strong>RUN ABORTED &mdash; Baseline / RAM Instability:</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">Curve Optimizer cannot fix errors at CO = 0 or CO = +${STATE.hardware?.coMax ?? 5}. Stabilize DDR5 RAM in BIOS (e.g. DDR5-5600 or EXPO II) and restart with Menu Option 7 (Start Fresh).</span></div>`;
+    `<div class="alert-err"><strong>${abortTitle}</strong> ${esc(STATE.abortReason)}<br/><span style="color:#cbd5e1;font-size:13px;">${abortHint}</span></div>`;
 }
 
 // 0a. Run Complete — Next Steps Wizard Hero Card (Option A Boot Auto-Apply vs Option B BIOS + Phone QR)
@@ -1116,7 +1223,8 @@ if (STATE.siliconLottery && STATE.siliconLottery.percentile !== undefined) {
 }
 
 // 1. KPIs (smartly displays All-Core MicroBench & y-cruncher when Cinebench is skipped!)
-const avgCo = ROWS.reduce((a, r) => a + r.FinalCo, 0) / Math.max(1, ROWS.length);
+const verifiedRows = ROWS.filter(r => r.FinalCo !== null && r.FinalCo !== undefined);
+const avgCo = verifiedRows.length > 0 ? (verifiedRows.reduce((a, r) => a + r.FinalCo, 0) / verifiedRows.length) : null;
 const acBase = STATE.baseline?.allCoreBench?.totalScoreOpsPerSec || STATE.baseline?.allCoreBench?.scoreOpsPerSec || 0;
 const acFin = STATE.finalBench?.allCoreBench?.totalScoreOpsPerSec || STATE.finalBench?.allCoreBench?.scoreOpsPerSec || 0;
 const cbBase = STATE.baseline?.cinebenchMulti?.avgScore || 0;
@@ -1128,11 +1236,11 @@ const ycFin = STATE.finalBench?.ycruncherMulti?.computeTimeSec || 0;
 const soakHrs = ((STATE.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
 const crashes = (STATE.crashHistory || []).length;
 
-const coRangeSub = ROWS.length > 0
-  ? ('Range: ' + Math.min(...ROWS.map(r=>r.FinalCo)) + ' to ' + Math.max(...ROWS.map(r=>r.FinalCo)) + ' (+' + META.safetyBufferCo + ' buf)')
-  : 'Pending per-core discovery';
+const coRangeSub = verifiedRows.length > 0
+  ? ('Range: ' + Math.min(...verifiedRows.map(r=>r.FinalCo)) + ' to ' + Math.max(...verifiedRows.map(r=>r.FinalCo)) + ' (+' + META.safetyBufferCo + ' buf)')
+  : (String(STATE.status || '').startsWith('ABORTED') ? 'Run aborted — silicon at CO=0' : 'Pending verification');
 const kpiData = [
-  { label: 'Average Final CO', val: ROWS.length > 0 ? avgCo.toFixed(1) : '—', sub: coRangeSub }
+  { label: 'Average Final CO', val: avgCo !== null ? avgCo.toFixed(1) : '—', sub: coRangeSub }
 ];
 
 if (cbBase > 0 || cbFin > 0) {
@@ -1257,7 +1365,7 @@ document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => {
     <td class="num mono">${fmtCo(r.DeepIsolatedLimit)}</td>
     <td class="num mono">${fmtCo(r.CombinedLimit)}</td>
     <td class="num"><span class="co-pill mono">${fmtCo(r.FinalCo)}</span></td>
-    <td class="mono">${esc(r.BiosSign)} ${r.BiosMagnitude}</td>
+    <td class="mono">${r.FinalCo === null || r.FinalCo === undefined ? 'Unverified' : (esc(r.BiosSign) + ' ' + r.BiosMagnitude)}</td>
     <td class="num">${esc(r.OpsDelta)}</td>
     <td class="num">${r.HardCrashes} / ${r.SoftErrors}</td>
   </tr>`;

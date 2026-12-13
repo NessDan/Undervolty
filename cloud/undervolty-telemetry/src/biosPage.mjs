@@ -65,7 +65,7 @@ function resolveVendorGuide(rawVendor) {
 function parseCoreOffsets(searchParams) {
   const cRaw = String(searchParams.get('c') || '').trim();
   const hRaw = String(searchParams.get('h') || '').trim();
-  const clampCo = (n) => Math.max(-60, Math.min(20, Math.round(n)));
+  const clampCo = (n) => Math.max(-60, Math.min(30, Math.round(n)));
 
   if (cRaw) {
     const rep = /^(-?\d+)x(\d+)$/i.exec(cRaw);

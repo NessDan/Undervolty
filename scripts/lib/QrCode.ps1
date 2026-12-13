@@ -431,7 +431,7 @@ function Get-BiosCheatSheetQrUrl {
         "c=$($CoreOffsets[0])x$n"
     } else {
         $hexPairs = ($CoreOffsets | ForEach-Object {
-            $clamped = [Math]::Max(-60, [Math]::Min(20, [int]$_))
+            $clamped = [Math]::Max(-60, [Math]::Min(30, [int]$_))
             ([int]($clamped + 128)).ToString('x2')
         }) -join ''
         "h=$hexPairs"

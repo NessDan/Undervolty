@@ -55,7 +55,47 @@ namespace Undervolty.App
             {
                 return Math.Min(0, Math.Max(-50, baseCo + delta));
             }
-            return Math.Min(10, Math.Max(-50, baseCo + delta));
+            return Math.Min(30, Math.Max(-50, baseCo + delta));
+        }
+
+        public static double ComputeEffectiveBclkMhz(double regMhz, double nominalMaxClockMhz)
+        {
+            if (regMhz <= 0.0 || nominalMaxClockMhz <= 0.0)
+            {
+                return 100.0;
+            }
+            double ratio = Math.Round(100.0 * (regMhz / nominalMaxClockMhz), 3);
+            if (ratio < 95.0 || ratio > 120.0)
+            {
+                return 100.0;
+            }
+            if (Math.Abs(ratio - 100.0) < 0.25)
+            {
+                return 100.0;
+            }
+            return ratio;
+        }
+
+        public static double ReadLiveRegistryCpuMhz()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("~MHz");
+                        if (val != null)
+                        {
+                            return Convert.ToDouble(val, CultureInfo.InvariantCulture);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return 0.0;
         }
 
         public static int ClampSafetyMargin(int value)
@@ -430,10 +470,11 @@ namespace Undervolty.App
                     return _cachedLiveCpu;
                 }
                 CpuIdentity id = new CpuIdentity();
+                double nominalMaxClock = 0.0;
                 try
                 {
                     using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                        "SELECT Name, ProcessorId, NumberOfCores, NumberOfLogicalProcessors FROM Win32_Processor"))
+                        "SELECT Name, ProcessorId, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor"))
                     using (ManagementObjectCollection results = searcher.Get())
                     {
                         foreach (ManagementBaseObject mo in results)
@@ -460,6 +501,11 @@ namespace Undervolty.App
                                 {
                                     id.LogicalThreads = Convert.ToInt32(logObj, CultureInfo.InvariantCulture);
                                 }
+                                object maxClkObj = mo["MaxClockSpeed"];
+                                if (maxClkObj != null)
+                                {
+                                    nominalMaxClock = Convert.ToDouble(maxClkObj, CultureInfo.InvariantCulture);
+                                }
                                 break;
                             }
                         }
@@ -469,6 +515,7 @@ namespace Undervolty.App
                 {
                     id.LogicalThreads = Environment.ProcessorCount;
                 }
+                id.BclkMhz = ComputeEffectiveBclkMhz(ReadLiveRegistryCpuMhz(), nominalMaxClock);
                 _cachedLiveCpu = id;
                 return id;
             }
@@ -738,7 +785,6 @@ namespace Undervolty.App
             string reportsDir = snap.ReportsDir;
 
             snap.LiveCpu = GetLiveCpuIdentity();
-            snap.HasApplyScript = File.Exists(Path.Combine(reportsDir, "Apply-FinalOverclock.ps1"));
             snap.TelemetryConsent = LoadTelemetryConsent(snap.StateDir);
             string liveVaultHash = ComputeCloudVaultHash();
             snap.CloudVaultHashPrefix = (!string.IsNullOrEmpty(liveVaultHash) && liveVaultHash.Length >= 8)
@@ -753,6 +799,9 @@ namespace Undervolty.App
 
             string statePath = Path.Combine(snap.StateDir, "state.json");
             snap.State = LoadStateFile(statePath);
+            bool stateIsCompleted = snap.State.HasState &&
+                string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            snap.HasApplyScript = stateIsCompleted && File.Exists(Path.Combine(reportsDir, "Apply-FinalOverclock.ps1"));
             snap.CrashAlert = LoadPostCrashAlert(Path.Combine(snap.StateDir, "post_crash_alert.json"));
             snap.BootMeta = LoadBootMeta(Path.Combine(snap.StateDir, "boot_auto_apply.json"));
             snap.BootGuard = LoadBootGuard(Path.Combine(snap.StateDir, "boot_apply_guard.json"));
@@ -971,10 +1020,38 @@ namespace Undervolty.App
                 snap.HealthState = TrayHealthState.Running;
                 snap.HealthBadgeText = string.Format("TUNING ({0:F0}%)", snap.State.Progress.PercentComplete);
             }
+            else if (snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase))
+            {
+                snap.HealthState = TrayHealthState.Aborted;
+                if (string.Equals(snap.State.Status, "ABORTED_THERMAL_LIMIT", StringComparison.OrdinalIgnoreCase))
+                {
+                    snap.HealthBadgeText = "ABORTED (THERMAL)";
+                }
+                else if (string.Equals(snap.State.Status, "ABORTED_ERROR", StringComparison.OrdinalIgnoreCase))
+                {
+                    snap.HealthBadgeText = "ABORTED (ERROR)";
+                }
+                else
+                {
+                    snap.HealthBadgeText = "RUN ABORTED (CO=0)";
+                }
+            }
             else if (snap.BootMeta.Installed && !snap.TaskManagerStartupApproved)
             {
                 snap.HealthState = TrayHealthState.PausedAtStock;
                 snap.HealthBadgeText = "PAUSED IN TASK MANAGER";
+            }
+            else if (snap.BootMeta.Installed && string.Equals(snap.BootMeta.LastGuardStatus, "BCLK_DRIFT_HOLD", StringComparison.OrdinalIgnoreCase))
+            {
+                snap.HealthState = TrayHealthState.PausedAtStock;
+                snap.HealthBadgeText = "HELD AT CO=0 (BCLK DRIFT)";
+            }
+            else if (snap.State.HasState &&
+                     string.Equals(snap.State.Status, "PAUSED", StringComparison.OrdinalIgnoreCase) &&
+                     string.Equals(snap.State.PauseReason, "USER_LOGGED_IN", StringComparison.OrdinalIgnoreCase))
+            {
+                snap.HealthState = TrayHealthState.PausedAtStock;
+                snap.HealthBadgeText = "PAUSED ON LOGON";
             }
             else if (snap.State.HasState && string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
             {
@@ -1015,12 +1092,15 @@ namespace Undervolty.App
             st.CompletedUtc = GetString(root, "completedUtc", string.Empty);
             st.AttemptStartedUtc = GetString(root, "attemptStartedUtc", string.Empty);
             st.AbortReason = GetString(root, "abortReason", string.Empty);
+            st.AbortCategory = GetString(root, "abortCategory", string.Empty);
+            st.PauseReason = GetString(root, "pauseReason", string.Empty);
             st.SafetyBufferCo = GetInt(root, "safetyBufferCo", 2);
             st.UserSafetyAddCo = ClampSafetyMargin(GetInt(root, "userSafetyAddCo", 0));
             st.ActiveProfileId = GetString(root, "activeProfileId", string.Empty);
             st.ActiveProfileName = GetString(root, "activeProfileName", string.Empty);
             st.IncludeCinebench = GetBool(root, "includeCinebench", false);
 
+            double topBclk = GetDouble(root, "bclkMhz", 0.0);
             IDictionary<string, object> hw = GetDict(root, "hardware");
             if (hw != null)
             {
@@ -1040,6 +1120,13 @@ namespace Undervolty.App
                 if (eff <= 0.0) eff = GetDouble(hw, "recommendedMaxTempC", 92.0);
                 st.Hardware.EffectiveMaxTempC = eff > 0.0 ? eff : 92.0;
                 st.Hardware.CoMax = GetInt(hw, "coMax", 5);
+                double hwBclk = GetDouble(hw, "bclkMhz", topBclk);
+                st.Hardware.BclkMhz = (hwBclk >= 95.0 && hwBclk <= 120.0) ? Math.Round(hwBclk, 3) : 100.0;
+                st.Hardware.TruePeakFmaxMhz = GetInt(hw, "truePeakFmaxMhz", 0);
+            }
+            else if (topBclk >= 95.0 && topBclk <= 120.0)
+            {
+                st.Hardware.BclkMhz = Math.Round(topBclk, 3);
             }
 
             IDictionary<string, object> pbo = GetDict(root, "pboEnvelope");
@@ -1131,6 +1218,8 @@ namespace Undervolty.App
                     st.Hardware.Ccds = Math.Max(1, distinctCcds.Count);
                 }
 
+                bool isAbortedState = st.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+                bool anyVerifiedCo = false;
                 for (int i = 0; i < count; i++)
                 {
                     IDictionary<string, object> cd = GetDict(coresDict, i.ToString(CultureInfo.InvariantCulture));
@@ -1152,35 +1241,45 @@ namespace Undervolty.App
                         int? finRec = GetNullableInt(cd, "finalRecommendedCo");
                         int userAdj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
 
-                        int discovered;
-                        if (discVal.HasValue)
+                        if (isAbortedState)
                         {
-                            discovered = discVal.Value;
-                        }
-                        else if (finRec.HasValue)
-                        {
-                            discovered = finRec.Value;
-                        }
-                        else if (cr.CombinedLimit.HasValue)
-                        {
-                            discovered = Math.Min(st.Hardware.CoMax, cr.CombinedLimit.Value + st.SafetyBufferCo);
-                        }
-                        else if (cr.DeepIsolatedLimit.HasValue)
-                        {
-                            discovered = Math.Min(st.Hardware.CoMax, cr.DeepIsolatedLimit.Value + st.SafetyBufferCo);
-                        }
-                        else if (cr.RoughLimit.HasValue)
-                        {
-                            discovered = cr.RoughLimit.Value;
+                            cr.HasVerifiedCo = false;
+                            cr.DiscoveredFinalCo = 0;
+                            cr.UserAdjustCo = 0;
+                            cr.FinalRecommendedCo = 0;
                         }
                         else
                         {
-                            discovered = 0;
-                        }
+                            int discovered;
+                            bool hasVer = true;
+                            if (discVal.HasValue)
+                            {
+                                discovered = discVal.Value;
+                            }
+                            else if (finRec.HasValue)
+                            {
+                                discovered = finRec.Value;
+                            }
+                            else if (cr.CombinedLimit.HasValue)
+                            {
+                                discovered = Math.Min(st.Hardware.CoMax, cr.CombinedLimit.Value + st.SafetyBufferCo);
+                            }
+                            else if (cr.DeepIsolatedLimit.HasValue)
+                            {
+                                discovered = Math.Min(st.Hardware.CoMax, cr.DeepIsolatedLimit.Value + st.SafetyBufferCo);
+                            }
+                            else
+                            {
+                                discovered = 0;
+                                hasVer = false;
+                            }
 
-                        cr.DiscoveredFinalCo = discovered;
-                        cr.UserAdjustCo = userAdj;
-                        cr.FinalRecommendedCo = ResolveEffectiveCo(discovered, st.UserSafetyAddCo, userAdj);
+                            cr.HasVerifiedCo = hasVer;
+                            if (hasVer) anyVerifiedCo = true;
+                            cr.DiscoveredFinalCo = discovered;
+                            cr.UserAdjustCo = hasVer ? userAdj : 0;
+                            cr.FinalRecommendedCo = hasVer ? ResolveEffectiveCo(discovered, st.UserSafetyAddCo, userAdj) : 0;
+                        }
                     }
 
                     if (st.Hardware.Ccds > 1 && st.Hardware.IsX3d && cr.Ccd == 0)
@@ -1202,7 +1301,7 @@ namespace Undervolty.App
                     st.Cores.Add(cr);
                 }
 
-                st.CoSummary = BuildCoSummaryFromCores(st.Cores);
+                st.CoSummary = (!isAbortedState && anyVerifiedCo) ? BuildCoSummaryFromCores(st.Cores) : string.Empty;
                 st.SiliconVector = BuildSiliconVectorFromCores(st.Cores);
             }
 
@@ -2429,7 +2528,6 @@ namespace Undervolty.App
                     int? finRec = GetNullableInt(cd, "finalRecommendedCo");
                     int? combVal = GetNullableInt(cd, "combinedLimit");
                     int? deepVal = GetNullableInt(cd, "deepIsolatedLimit");
-                    int? roughVal = GetNullableInt(cd, "roughLimit");
                     int userAdj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
 
                     int discovered;
@@ -2437,7 +2535,6 @@ namespace Undervolty.App
                     else if (finRec.HasValue) discovered = finRec.Value;
                     else if (combVal.HasValue) discovered = Math.Min(coMax, combVal.Value + safetyBuf);
                     else if (deepVal.HasValue) discovered = Math.Min(coMax, deepVal.Value + safetyBuf);
-                    else if (roughVal.HasValue) discovered = roughVal.Value;
                     else discovered = 0;
 
                     cr.DiscoveredFinalCo = discovered;
@@ -2561,6 +2658,15 @@ namespace Undervolty.App
                 errorMsg = "No active state.json found to save as a named profile.";
                 return null;
             }
+            string rawStatus = GetString(rawState, "status", string.Empty);
+            if (!string.Equals(rawStatus, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                errorMsg = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Cannot save profile: current run status is '{0}' (only COMPLETED runs with verified CO values can be saved).",
+                    string.IsNullOrEmpty(rawStatus) ? "UNKNOWN" : rawStatus);
+                return null;
+            }
             IDictionary<string, object> coresDict = GetDict(rawState, "cores");
             if (coresDict == null || coresDict.Count == 0)
             {
@@ -2644,9 +2750,35 @@ namespace Undervolty.App
             }
 
             IDictionary<string, object> rawState = GetDict(profileDoc, "state");
-            if (rawState == null || GetDict(rawState, "cores") == null)
+            IDictionary<string, object> rawCoresCheck = rawState != null ? GetDict(rawState, "cores") : null;
+            if (rawState == null || rawCoresCheck == null || rawCoresCheck.Count == 0)
             {
                 errorMsg = "Saved profile does not contain a valid state core map.";
+                return false;
+            }
+            string embStatus = GetString(rawState, "status", string.Empty);
+            if (embStatus.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase))
+            {
+                errorMsg = string.Format(CultureInfo.InvariantCulture, "Refusing to activate aborted profile (status='{0}').", embStatus);
+                return false;
+            }
+            bool embHasVerified = false;
+            foreach (KeyValuePair<string, object> kvCheck in rawCoresCheck)
+            {
+                IDictionary<string, object> cdCheck = kvCheck.Value as IDictionary<string, object>;
+                if (cdCheck == null) continue;
+                if (GetNullableInt(cdCheck, "discoveredFinalCo").HasValue ||
+                    GetNullableInt(cdCheck, "finalRecommendedCo").HasValue ||
+                    GetNullableInt(cdCheck, "combinedLimit").HasValue ||
+                    GetNullableInt(cdCheck, "deepIsolatedLimit").HasValue)
+                {
+                    embHasVerified = true;
+                    break;
+                }
+            }
+            if (!embHasVerified)
+            {
+                errorMsg = "Refusing to activate saved profile: no verified per-core Curve Optimizer offsets found.";
                 return false;
             }
 
@@ -2680,9 +2812,17 @@ namespace Undervolty.App
                 stateCopy["userSafetyAddCo"] = targetMargin;
                 stateCopy["activeProfileId"] = profileId;
                 stateCopy["activeProfileName"] = meta != null ? meta.Name : profileId;
-                stateCopy["bclkMhz"] = meta != null ? meta.BclkMhz : 100.0;
+                double profBclk = meta != null ? meta.BclkMhz : 100.0;
+                stateCopy["bclkMhz"] = profBclk;
                 stateCopy["notes"] = meta != null ? meta.Notes : string.Empty;
                 stateCopy["updatedUtc"] = nowIso;
+                IDictionary<string, object> hwCopy = GetDict(stateCopy, "hardware");
+                if (hwCopy != null)
+                {
+                    hwCopy["bclkMhz"] = profBclk;
+                }
+                int coMaxAct = hwCopy != null ? GetInt(hwCopy, "coMax", 5) : 5;
+                int bufAct = GetInt(stateCopy, "safetyBufferCo", 2);
 
                 IDictionary<string, object> coresDict = GetDict(stateCopy, "cores");
                 if (coresDict != null)
@@ -2693,7 +2833,14 @@ namespace Undervolty.App
                         if (cd == null) continue;
                         int? discVal = GetNullableInt(cd, "discoveredFinalCo");
                         int? finRec = GetNullableInt(cd, "finalRecommendedCo");
-                        int discovered = discVal.HasValue ? discVal.Value : (finRec.HasValue ? finRec.Value : 0);
+                        int? combVal = GetNullableInt(cd, "combinedLimit");
+                        int? deepVal = GetNullableInt(cd, "deepIsolatedLimit");
+                        int discovered;
+                        if (discVal.HasValue) discovered = discVal.Value;
+                        else if (finRec.HasValue) discovered = finRec.Value;
+                        else if (combVal.HasValue) discovered = Math.Min(coMaxAct, combVal.Value + bufAct);
+                        else if (deepVal.HasValue) discovered = Math.Min(coMaxAct, deepVal.Value + bufAct);
+                        else discovered = 0;
                         int userAdj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
                         cd["discoveredFinalCo"] = discovered;
                         cd["userAdjustCo"] = userAdj;
@@ -3363,9 +3510,9 @@ namespace Undervolty.App
                     cObj["physicalSlot"] = GetInt(cd, "physicalSlot", i);
                     cObj["ccd"] = GetInt(cd, "ccd", 0);
                     cObj["cppcPerfRank"] = GetInt(cd, "cppcPerfRank", 0);
-                    cObj["discoveredFinalCo"] = Math.Max(-50, Math.Min(10, disc));
+                    cObj["discoveredFinalCo"] = Math.Max(-50, Math.Min(30, disc));
                     cObj["userAdjustCo"] = Math.Max(-50, Math.Min(15, adj));
-                    cObj["finalRecommendedCo"] = Math.Max(-50, Math.Min(10, fin));
+                    cObj["finalRecommendedCo"] = Math.Max(-50, Math.Min(30, fin));
                     coreArr.Add(cObj);
                 }
             }
@@ -3382,7 +3529,7 @@ namespace Undervolty.App
             payload["ccds"] = Math.Max(1, Math.Min(8, profile.Ccds));
             payload["isX3d"] = profile.IsX3d;
             payload["siliconVector"] = profile.SiliconVector ?? string.Empty;
-            payload["avgFinalCo"] = Math.Max(-60.0, Math.Min(15.0, profile.AvgCo));
+            payload["avgFinalCo"] = Math.Max(-60.0, Math.Min(30.0, profile.AvgCo));
             payload["coSummary"] = profile.CoSummary ?? string.Empty;
             payload["pboMode"] = string.IsNullOrEmpty(profile.PboMode) ? "BIOS_Current" : profile.PboMode;
             if (profile.PboPpt.HasValue) payload["pboPpt"] = Math.Max(0, Math.Min(500, profile.PboPpt.Value));
@@ -3636,6 +3783,23 @@ namespace Undervolty.App
                 ? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
                 : cp.UpdatedUtc;
 
+            double restoredBclk = (cp.BclkMhz.HasValue && cp.BclkMhz.Value >= 95.0 && cp.BclkMhz.Value <= 120.0)
+                ? Math.Round(cp.BclkMhz.Value, 3)
+                : 100.0;
+            int maxRestoredCo = 0;
+            foreach (KeyValuePair<string, object> kvRest in coresDict)
+            {
+                IDictionary<string, object> cm = kvRest.Value as IDictionary<string, object>;
+                if (cm == null) continue;
+                int fCo = GetInt(cm, "finalRecommendedCo", 0);
+                int dCo = GetInt(cm, "discoveredFinalCo", 0);
+                if (fCo > maxRestoredCo) maxRestoredCo = fCo;
+                if (dCo > maxRestoredCo) maxRestoredCo = dCo;
+            }
+            int restoredCoMax = (restoredBclk > 100.5 || maxRestoredCo > 5)
+                ? Math.Min(30, Math.Max(15, maxRestoredCo))
+                : 5;
+
             Dictionary<string, object> hw = new Dictionary<string, object>();
             hw["cpuName"] = string.IsNullOrEmpty(cp.CpuName) ? "AMD Ryzen AM5" : cp.CpuName;
             hw["cpuid"] = cp.Cpuid ?? string.Empty;
@@ -3643,10 +3807,11 @@ namespace Undervolty.App
             hw["logicalThreads"] = physCores * 2;
             hw["ccds"] = Math.Max(1, cp.Ccds);
             hw["isX3d"] = cp.IsX3d;
+            hw["bclkMhz"] = restoredBclk;
             hw["mbVendor"] = mbVendor;
             hw["mbName"] = mbName;
             hw["effectiveMaxTempC"] = effTemp;
-            hw["coMax"] = 5;
+            hw["coMax"] = restoredCoMax;
 
             Dictionary<string, object> pbo = new Dictionary<string, object>();
             pbo["selectedName"] = string.IsNullOrEmpty(pboMode) ? "BIOS_Current" : pboMode;

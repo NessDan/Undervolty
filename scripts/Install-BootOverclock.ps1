@@ -134,6 +134,7 @@ function Get-BootTargetSummaryFromRepo {
     $coMap = ''
     $profileName = ''
     $userSafetyAddCo = 0
+    $bclkMhz = 100.0
 
     $stFile = Join-Path $StateDirPath 'state.json'
     if (Test-Path -Path $stFile) {
@@ -143,6 +144,8 @@ function Get-BootTargetSummaryFromRepo {
                 $profileName = [string](Get-Prop $st 'profileName' '')
                 $userSafetyAddCo = [int](Get-Prop $st 'userSafetyAddCo' 0)
                 $hw = Get-Prop $st 'hardware' $null
+                $rawBclk = [double](Get-Prop $hw 'bclkMhz' (Get-Prop $st 'bclkMhz' 100.0))
+                if ($rawBclk -ge 95.0 -and $rawBclk -le 120.0) { $bclkMhz = [Math]::Round($rawBclk, 3) }
                 if ($null -ne $hw) {
                     $cpuName = ([string](Get-Prop $hw 'cpuName' '')).Trim()
                     $cpuid = ([string](Get-Prop $hw 'cpuid' '')).Trim()
@@ -186,6 +189,7 @@ function Get-BootTargetSummaryFromRepo {
         siliconVector   = $siliconVec
         coMap           = $coMap
         userSafetyAddCo = $userSafetyAddCo
+        bclkMhz         = $bclkMhz
     }
 }
 
@@ -844,9 +848,10 @@ Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
 })
 Write-BootLog -Level 'INFO' -Message "Guard ARMED; verifying CPU identity and applying boot overclock profile (`$applyScript)..."
 
-# 5. Apply winning profile (retry up to 3x in case PawnIO driver is still initializing; NEVER retry exit code 42 CPU_SWAP_DETECTED!)
+# 5. Apply winning profile (retry up to 3x in case PawnIO driver is still initializing; NEVER retry exit code 42 CPU_SWAP_DETECTED or 43 BCLK_DRIFT_DETECTED!)
 `$applied = `$false
 `$cpuSwapped = `$false
+`$bclkDrifted = `$false
 `$lastErr = ''
 for (`$attempt = 1; `$attempt -le 3; `$attempt++) {
     try {
@@ -857,6 +862,11 @@ for (`$attempt = 1; `$attempt -le 3; `$attempt++) {
         if (`$exitCode -eq 42 -or `$applyOut -match 'CPU_SWAP_DETECTED') {
             `$cpuSwapped = `$true
             `$lastErr = if (`$applyOut) { `$applyOut } else { 'CPU model/CPUID/silicon vector mismatch detected (exit 42).' }
+            break
+        }
+        if (`$exitCode -eq 43 -or `$applyOut -match 'BCLK_DRIFT_DETECTED') {
+            `$bclkDrifted = `$true
+            `$lastErr = if (`$applyOut) { `$applyOut } else { 'Live BCLK differs from tuned profile BCLK by >= 0.5 MHz (exit 43).' }
             break
         }
         if (`$exitCode -eq 0) {
@@ -871,9 +881,24 @@ for (`$attempt = 1; `$attempt -le 3; `$attempt++) {
             `$cpuSwapped = `$true
             break
         }
+        if (`$lastErr -match 'BCLK_DRIFT_DETECTED') {
+            `$bclkDrifted = `$true
+            break
+        }
     }
     Write-BootLog -Level 'WARN' -Message "Apply attempt `$attempt/3 failed (`$lastErr); waiting 5s before retry..."
     Start-Sleep -Seconds 5
+}
+
+if (`$bclkDrifted) {
+    Write-BootLog -Level 'WARN' -Message "BCLK / eCLK DRIFT DETECTED — KEEPING STOCK CO=0 FOR THIS BOOT: `$lastErr"
+    Remove-Item -Path `$guardPath -Force -ErrorAction SilentlyContinue
+    Update-BootMeta -Patch @{
+        lastGuardStatus = 'BCLK_DRIFT_HOLD'
+        detail          = `$lastErr
+        updatedUtc      = [DateTime]::UtcNow.ToString('O')
+    }
+    exit 0
 }
 
 if (`$cpuSwapped) {
@@ -1082,15 +1107,16 @@ if ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin') {
 
     $appliedLive = $false
     if (-not $NoLiveApply) {
-        if (-not (Test-Path -Path $applyScript)) {
-            throw "Apply script not found at '$applyScript' after updating safety margin."
+        if ($null -eq $artifacts -or [string]::IsNullOrWhiteSpace([string]$artifacts.ApplyScript) -or (-not (Test-Path -Path $artifacts.ApplyScript))) {
+            throw "Refusing to apply live silicon offsets: Export-FinalArtifacts did not generate a fresh verified Apply-FinalOverclock.ps1 (state must be COMPLETED)."
         }
+        $freshApplyScript = [string]$artifacts.ApplyScript
         $applyArgs = @{}
         if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
             $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
         }
         $global:LASTEXITCODE = 0
-        & $applyScript @applyArgs
+        & $freshApplyScript @applyArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE."
         }
@@ -1217,6 +1243,16 @@ if ($PSCmdlet.ParameterSetName -eq 'DismissCrashAlert') {
 # MODE 5: -Install
 # ==============================================================================
 if ($Install) {
+    if ([string]::IsNullOrWhiteSpace($ProfileScriptPath)) {
+        $stFileCheck = Join-Path $stateDir 'state.json'
+        if (Test-Path -Path $stFileCheck) {
+            $stCheckObj = Read-JsonShared -Path $stFileCheck
+            $stCheckStatus = if ($null -ne $stCheckObj) { [string](Get-Prop $stCheckObj 'status' '') } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($stCheckStatus) -and $stCheckStatus -ne 'COMPLETED') {
+                throw "Cannot install boot overclock while state.json status is '$stCheckStatus' (must be COMPLETED). Finish a tuning run or activate a verified saved profile first."
+            }
+        }
+    }
     if (-not (Test-Path $applyScript)) {
         throw "Cannot install boot overclock: '$applyScript' does not exist yet. Complete a tuning run first so reports\Apply-FinalOverclock.ps1 is generated."
     }
@@ -1314,6 +1350,7 @@ if ($Install) {
         ownerUserSid            = $resolvedSid
         trayStartupRegistered   = [bool]$trayRegistered
         userSafetyAddCo         = [int]$targetSummary.userSafetyAddCo
+        bclkMhz                 = [double]$targetSummary.bclkMhz
         lastHandledCrashBootUtc = $prevHandledBoot
         lastGuardStatus         = 'CLEAR'
     }
