@@ -1492,6 +1492,21 @@ async function copyBiosCheatSheet() {
 
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
+const pad2 = n => String(n).padStart(2, '0');
+const fmtLocalTime = iso => {
+  const s = String(iso || '');
+  if (!s) return '';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s.replace('T', ' ').slice(11, 19);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+};
+const fmtLocalDateTime = iso => {
+  const s = String(iso || '');
+  if (!s) return '';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s.replace('T', ' ').slice(0, 19);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+};
 
 function updateUpgradeToggleUi() {
   const canUpg = (!currentRunActive && !!selectedProfile && upgradableTargets.includes(selectedProfile) && !!completedSourceProfile);
@@ -2099,7 +2114,7 @@ async function loadStatus() {
   if (histCard && histRows.length > 0) {
     histCard.style.display = 'block';
     document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
-      const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+      const dt = fmtLocalDateTime(h.completedUtc);
       const cpuLbl = esc(h.cpuName || '—');
       const profLbl = h.upgradedFromProfile
         ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>`
@@ -2159,7 +2174,7 @@ async function loadEvents() {
     return;
   }
   logEl.innerHTML = evs.map(e => {
-    const ts = String(e.timestampUtc || '').replace('T', ' ').slice(11, 19);
+    const ts = fmtLocalTime(e.timestampUtc);
     const lvl = e.level || 'INFO';
     const ph = e.phase ? `[${e.phase}] ` : '';
     return `<div class="ev-${esc(lvl)}">[${esc(ts)}][${esc(lvl)}] ${esc(ph)}${esc(e.message || '')}</div>`;

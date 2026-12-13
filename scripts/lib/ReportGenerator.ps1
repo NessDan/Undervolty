@@ -1124,6 +1124,14 @@ const META = __META_JSON__;
 
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
+const pad2 = n => String(n).padStart(2, '0');
+const fmtLocalDateTime = iso => {
+  const s = String(iso || '');
+  if (!s) return '';
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s.replace('T', ' ').slice(0, 19);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+};
 const pct = (b, f, lower) => {
   if (!b || !f) return '—';
   const d = lower ? ((b - f) / b) * 100 : ((f - b) / b) * 100;
@@ -1393,7 +1401,7 @@ document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, 
 // 6. Crash Table
 const cList = (STATE.crashHistory || []).slice(-12).reverse();
 document.querySelector('#crashTable tbody').innerHTML = cList.length
-  ? cList.map(c => `<tr><td class="mono">${esc((c.timestampUtc||'').replace('T',' ').slice(0,19))}</td><td>${esc(c.phase||'')}</td><td class="mono">Core ${esc(c.core ?? 'All')} / ${fmtCo(c.offset)}</td><td>${esc(c.reason||c.type||'')}</td></tr>`).join('')
+  ? cList.map(c => `<tr><td class="mono">${esc(fmtLocalDateTime(c.timestampUtc))}</td><td>${esc(c.phase||'')}</td><td class="mono">Core ${esc(c.core ?? 'All')} / ${fmtCo(c.offset)}</td><td>${esc(c.reason||c.type||'')}</td></tr>`).join('')
   : '<tr><td colspan="4" style="color:var(--muted);text-align:center;padding:18px;">No crashes or WHEA errors recorded.</td></tr>';
 
 // 6b. Saved Local Tune History Table
@@ -1402,7 +1410,7 @@ if (histRows.length > 0) {
   const hc = document.getElementById('historyCard');
   if (hc) hc.style.display = 'block';
   document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
-    const dt = String(h.completedUtc || '').replace('T', ' ').slice(0, 19);
+    const dt = fmtLocalDateTime(h.completedUtc);
     const cpuLbl = esc(h.cpuName || '—');
     const profLbl = h.upgradedFromProfile ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>` : esc(h.profileName || '');
     const rankLbl = (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && h.siliconTier)
