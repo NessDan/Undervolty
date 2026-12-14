@@ -998,8 +998,44 @@ namespace Undervolty.App
             return false;
         }
 
-        private static void ComputeHealthState(AppSnapshot snap)
+        public static bool IsRapidCooldownStage(string stageText)
         {
+            if (string.IsNullOrEmpty(stageText))
+            {
+                return false;
+            }
+            if (stageText.IndexOf("Rapid-crash cooldown", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return stageText.IndexOf("cooldown", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   stageText.IndexOf("CO=0", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static string ResolveDisplayStageLabel(AppSnapshot snap)
+        {
+            if (snap == null)
+            {
+                return string.Empty;
+            }
+            if (snap.IsRunActive && !string.IsNullOrEmpty(snap.ActiveRunStage))
+            {
+                return snap.ActiveRunStage;
+            }
+            if (snap.State != null && snap.State.Progress != null && !string.IsNullOrEmpty(snap.State.Progress.ActiveStageLabel))
+            {
+                return snap.State.Progress.ActiveStageLabel;
+            }
+            if (snap.State != null && !string.IsNullOrEmpty(snap.State.CurrentPhase))
+            {
+                return snap.State.CurrentPhase;
+            }
+            return "Idle";
+        }
+
+        public static void ComputeHealthState(AppSnapshot snap)
+        {
+            if (snap == null) return;
             bool guardTripped = string.Equals(snap.BootGuard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase) ||
                                 string.Equals(snap.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
             bool guardCpuChanged = string.Equals(snap.BootGuard.Status, "CPU_CHANGED", StringComparison.OrdinalIgnoreCase) ||
@@ -1018,7 +1054,14 @@ namespace Undervolty.App
             else if (snap.IsRunActive)
             {
                 snap.HealthState = TrayHealthState.Running;
-                snap.HealthBadgeText = string.Format("TUNING ({0:F0}%)", snap.State.Progress.PercentComplete);
+                if (IsRapidCooldownStage(ResolveDisplayStageLabel(snap)))
+                {
+                    snap.HealthBadgeText = "COOLDOWN (CO=0)";
+                }
+                else
+                {
+                    snap.HealthBadgeText = string.Format(CultureInfo.InvariantCulture, "TUNING ({0:F0}%)", snap.State.Progress.PercentComplete);
+                }
             }
             else if (snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase))
             {

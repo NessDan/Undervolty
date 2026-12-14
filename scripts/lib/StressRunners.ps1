@@ -486,6 +486,256 @@ function Invoke-PulseStress {
     return $result
 }
 
+function Invoke-CoreMicroBenchCanary {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][int]$Core,
+        [int]$DurationSec = 2,
+        [int]$ThreadsPerCore = 2,
+        [int]$PhysicalCores = 6,
+        [System.Collections.IDictionary]$ApicToCoreMap = $null,
+        [Nullable[double]]$EffectiveMaxTempC = $null,
+        [string]$Phase = '',
+        [string]$CoMapStr = ''
+    )
+    $dur = [Math]::Max(1, $DurationSec)
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+
+    if (Test-SmuSimulationActive) {
+        $s = Get-SmuSimulationState
+        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+        $maxDieTemp = Get-MaxDieTempC -TelemetryLatest $tel.latest
+        $peakTemp = if ($null -ne $maxDieTemp) { [double]$maxDieTemp } else { [double]$tel.latest.tctlC }
+
+        if (Test-Path $stopSentinel) {
+            return [PSCustomObject]@{
+                Status          = 'USER_STOP'
+                Passed          = $false
+                CanaryCaught    = $false
+                Reason          = '[SIM] Graceful stop requested via stop.requested sentinel during pre-stress canary.'
+                ElapsedSec      = 0.1
+                OffendingCore   = -1
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4850.0
+                AvgEffectiveMhz = 4830.0
+                MinStretchRatio = 1.0
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
+
+        $maxTempC = if ($null -ne $EffectiveMaxTempC -and $EffectiveMaxTempC -gt 0) {
+            [double]$EffectiveMaxTempC
+        } else {
+            [double]$Config.Safety.maxTempC
+        }
+        if ($peakTemp -ge $maxTempC) {
+            return [PSCustomObject]@{
+                Status          = 'THERMAL_LIMIT'
+                Passed          = $false
+                CanaryCaught    = $false
+                Reason          = "[SIM] Pre-stress canary die temperature exceeded cap (${peakTemp}C >= ${maxTempC}C)"
+                ElapsedSec      = 0.2
+                OffendingCore   = -1
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4850.0
+                AvgEffectiveMhz = 4830.0
+                MinStretchRatio = 1.0
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
+
+        $co = [int]$s.CurrentOffsets["$Core"]
+        $trueLim = [int]$s.TrueCrashLimits[$Core]
+        if ($co -le ($trueLim - 4)) {
+            return [PSCustomObject]@{
+                Status          = 'CALC_ERROR'
+                Passed          = $false
+                CanaryCaught    = $true
+                Reason          = "[SIM] Pre-stress ${dur}s ALU/FPU canary caught gross instability on Core $Core at CO=$co (true limit $trueLim) before heavy load"
+                ElapsedSec      = 0.2
+                OffendingCore   = $Core
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4850.0
+                AvgEffectiveMhz = 4830.0
+                MinStretchRatio = 1.0
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
+
+        return [PSCustomObject]@{
+            Status          = 'PASS'
+            Passed          = $true
+            CanaryCaught    = $false
+            Reason          = ''
+            ElapsedSec      = 0.2
+            OffendingCore   = -1
+            WheaEvents      = @()
+            PeakTempC       = $peakTemp
+            AvgTempC        = $peakTemp
+            AvgReportedMhz  = 4850.0
+            AvgEffectiveMhz = 4830.0
+            MinStretchRatio = 1.0
+            AvgVcoreV       = $tel.latest.vcoreVidApproxV
+        }
+    }
+
+    if (Test-Path $stopSentinel) {
+        return [PSCustomObject]@{
+            Status          = 'USER_STOP'
+            Passed          = $false
+            CanaryCaught    = $false
+            Reason          = 'Graceful stop requested via stop.requested sentinel before pre-stress canary.'
+            ElapsedSec      = 0.0
+            OffendingCore   = -1
+            WheaEvents      = @()
+            PeakTempC       = 0.0
+            AvgTempC        = 0.0
+            AvgReportedMhz  = 0.0
+            AvgEffectiveMhz = 0.0
+            MinStretchRatio = 1.0
+            AvgVcoreV       = 0.0
+        }
+    }
+
+    $preYield = Get-Session0DesktopYieldDecision
+    if ($preYield.ShouldYield -or ($preYield.WaitForLogonBurst -and (-not $preYield.AutoLogon))) {
+        return [PSCustomObject]@{
+            Status          = 'DESKTOP_YIELD'
+            Passed          = $false
+            CanaryCaught    = $false
+            Reason          = $preYield.Reason
+            ElapsedSec      = 0.0
+            OffendingCore   = -1
+            WheaEvents      = @()
+            PeakTempC       = 0.0
+            AvgTempC        = 0.0
+            AvgReportedMhz  = 0.0
+            AvgEffectiveMhz = 0.0
+            MinStretchRatio = 1.0
+            AvgVcoreV       = 0.0
+        }
+    }
+
+    $tpc = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
+    $startUtc = [DateTime]::UtcNow
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Config.Paths.SmuCtlExe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$dur")) {
+        $psi.ArgumentList.Add($a)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $timeoutSec = [Math]::Max(15, $dur + 12)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $status = 'PASS'
+    $reason = ''
+    $canaryCaught = $false
+    $offendingCore = -1
+    $wheaHit = @()
+    $outText = ''
+    $errText = ''
+    $exitCode = -1
+
+    try {
+        while (-not $proc.HasExited) {
+            if (Test-Path $stopSentinel) {
+                $status = 'USER_STOP'
+                $reason = 'Graceful stop requested via stop.requested sentinel during pre-stress canary.'
+                Stop-ProcessTreeSafe -Process $proc
+                break
+            }
+            $yd = Get-Session0DesktopYieldDecision
+            if ($yd.ShouldYield -or ($yd.WaitForLogonBurst -and (-not $yd.AutoLogon))) {
+                $status = 'DESKTOP_YIELD'
+                $reason = $yd.Reason
+                Stop-ProcessTreeSafe -Process $proc
+                break
+            }
+            if ($sw.Elapsed.TotalSeconds -ge $timeoutSec) {
+                $status = 'CALC_ERROR'
+                $canaryCaught = $true
+                $offendingCore = $Core
+                $reason = "Pre-stress ${dur}s ALU/FPU canary timed out after ${timeoutSec}s on Core $Core (possible soft hang)"
+                Stop-ProcessTreeSafe -Process $proc
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+
+        if ($status -eq 'PASS' -and $proc.HasExited) {
+            $exitCode = [int]$proc.ExitCode
+            $outText = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
+            $errText = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
+        }
+    }
+    finally {
+        $sw.Stop()
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $proc.Dispose()
+    }
+
+    if ($status -eq 'PASS') {
+        $whea = @(Get-WheaEventsSince -SinceUtc $startUtc -ThreadsPerCore $tpc `
+            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
+        if ($whea.Count -gt 0) {
+            $status = 'WHEA_ERROR'
+            $canaryCaught = $true
+            $wheaHit = $whea
+            $offendingCore = if ($whea[0].LogicalCore -ge 0) { $whea[0].LogicalCore } else { $Core }
+            $reason = "Pre-stress canary WHEA Event ID $($whea[0].EventId) (APIC=$($whea[0].ApicId), Core=$offendingCore): $($whea[0].Message)"
+        }
+        else {
+            $j = $null
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                    $j = $outText.Trim() | ConvertFrom-Json -ErrorAction Stop
+                }
+            } catch {}
+            $jsonOk = ($null -ne $j) -and [bool](Get-Prop $j 'ok' $false)
+            $checksumOk = ($null -ne $j) -and [bool](Get-Prop $j 'checksumValid' $false)
+            if ($exitCode -ne 0 -or (-not $jsonOk) -or (-not $checksumOk)) {
+                $status = 'CALC_ERROR'
+                $canaryCaught = $true
+                $offendingCore = $Core
+                $jErr = if ($null -ne $j) { [string](Get-Prop $j 'error' (Get-Prop $j 'message' '')) } else { '' }
+                if ([string]::IsNullOrWhiteSpace($jErr) -and (-not [string]::IsNullOrWhiteSpace($errText))) {
+                    $jErr = $errText.Trim()
+                }
+                $detailSuffix = if ($jErr) { " ($jErr)" } else { '' }
+                $reason = "Pre-stress ${dur}s ALU/FPU canary failed on Core $Core (exit=$exitCode, ok=$jsonOk, checksumValid=$checksumOk)$detailSuffix"
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status          = $status
+        Passed          = ($status -eq 'PASS')
+        CanaryCaught    = $canaryCaught
+        Reason          = $reason
+        ElapsedSec      = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        OffendingCore   = $offendingCore
+        WheaEvents      = $wheaHit
+        PeakTempC       = 0.0
+        AvgTempC        = 0.0
+        AvgReportedMhz  = 0.0
+        AvgEffectiveMhz = 0.0
+        MinStretchRatio = 1.0
+        AvgVcoreV       = 0.0
+    }
+}
+
 function Invoke-PerCoreMicroBench {
     param(
         [Parameter(Mandatory)]$Config,

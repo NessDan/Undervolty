@@ -763,6 +763,130 @@ namespace Undervolty.App
                     bclkHoldSnap.HealthState == TrayHealthState.PausedAtStock &&
                     bclkHoldSnap.HealthBadgeText.IndexOf("BCLK DRIFT", StringComparison.OrdinalIgnoreCase) >= 0,
                     "health_state_paused_on_logon_and_bclk_drift_hold");
+
+                // 24. v2.6.0 IsRapidCooldownStage & ResolveDisplayStageLabel (heartbeat precedence over stale state.json)
+                AppSnapshot hbCooldownSnap = new AppSnapshot();
+                hbCooldownSnap.IsRunActive = true;
+                hbCooldownSnap.ActiveRunProfile = "Overnight";
+                hbCooldownSnap.ActiveRunStage = "Rapid-crash cooldown (75s left) — CO=0 safe";
+                hbCooldownSnap.State.HasState = true;
+                hbCooldownSnap.State.Status = "RUNNING";
+                hbCooldownSnap.State.ProfileName = "Overnight";
+                hbCooldownSnap.State.Progress.PercentComplete = 18.0;
+                hbCooldownSnap.State.Progress.ActiveStageLabel = "Phase 2: Core 0 Binary Search (CO=-10)";
+
+                AppSnapshot hbKagariSnap = new AppSnapshot();
+                hbKagariSnap.IsRunActive = true;
+                hbKagariSnap.ActiveRunProfile = "Standard";
+                hbKagariSnap.ActiveRunStage = "Phase2_BinarySearch - yCruncher-Kagari(VT3,BBP,N63)";
+                hbKagariSnap.State.HasState = true;
+                hbKagariSnap.State.Status = "RUNNING";
+                hbKagariSnap.State.Progress.ActiveStageLabel = "Phase 2: Core 0 CO=0 Sanity Anchor";
+
+                AppSnapshot inactiveStageSnap = new AppSnapshot();
+                inactiveStageSnap.IsRunActive = false;
+                inactiveStageSnap.ActiveRunStage = "Rapid-crash cooldown (75s left) — CO=0 safe";
+                inactiveStageSnap.State.HasState = true;
+                inactiveStageSnap.State.Progress.ActiveStageLabel = "Phase 2: Core 0 CO=0 Sanity Anchor";
+
+                check(
+                    StateService.IsRapidCooldownStage("Rapid-crash cooldown (85s left) — CO=0 safe") &&
+                    StateService.IsRapidCooldownStage("rapid-crash cooldown (10s left)") &&
+                    StateService.IsRapidCooldownStage("Safe Cooldown hold (CO=0)") &&
+                    !StateService.IsRapidCooldownStage("Phase 2: Core 0 CO=0 Sanity Anchor") &&
+                    !StateService.IsRapidCooldownStage("Phase2_BinarySearch - yCruncher-Kagari(VT3,BBP)") &&
+                    !StateService.IsRapidCooldownStage("Boot settle (20s left) — CO=0 safe") &&
+                    !StateService.IsRapidCooldownStage(null) &&
+                    !StateService.IsRapidCooldownStage(string.Empty) &&
+                    string.Equals(StateService.ResolveDisplayStageLabel(hbCooldownSnap), "Rapid-crash cooldown (75s left) — CO=0 safe", StringComparison.Ordinal) &&
+                    string.Equals(StateService.ResolveDisplayStageLabel(hbKagariSnap), "Phase2_BinarySearch - yCruncher-Kagari(VT3,BBP,N63)", StringComparison.Ordinal) &&
+                    string.Equals(StateService.ResolveDisplayStageLabel(inactiveStageSnap), "Phase 2: Core 0 CO=0 Sanity Anchor", StringComparison.Ordinal),
+                    "v260_rapid_cooldown_stage_and_display_label_resolution");
+
+                // 25. v2.6.0 ComputeHealthState & LoadSnapshot rapid-crash cooldown badge vs normal Phase 2 tuning badge
+                StateService.ComputeHealthState(hbCooldownSnap);
+                string cooldownRoot = Path.Combine(tempRoot, "cooldown_health_root");
+                string cooldownStateDir = Path.Combine(cooldownRoot, "state");
+                Directory.CreateDirectory(cooldownStateDir);
+                File.WriteAllText(
+                    Path.Combine(cooldownStateDir, "state.json"),
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"status\":\"RUNNING\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase2_BinarySearch\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":22.0,\"estimatedRemainingMin\":420.0,\"activeStageLabel\":\"Rapid-crash cooldown (85s left) — CO=0 safe\"}}}}",
+                        escapedCpu,
+                        liveCpuNow.Cpuid ?? string.Empty,
+                        hostCoresAbort),
+                    Encoding.UTF8);
+                AppSnapshot cooldownDiskSnap = StateService.LoadSnapshot(cooldownRoot, cooldownStateDir, false);
+
+                string p2Root = Path.Combine(tempRoot, "p2_anchor_root");
+                string p2StateDir = Path.Combine(p2Root, "state");
+                Directory.CreateDirectory(p2StateDir);
+                File.WriteAllText(
+                    Path.Combine(p2StateDir, "state.json"),
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"status\":\"RUNNING\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase2_BinarySearch\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":15.0,\"estimatedRemainingMin\":460.0,\"activeStageLabel\":\"Phase 2: Core 0 CO=0 Sanity Anchor — Phase2_BinarySearch - yCruncher-Kagari(VT3,BBP,N63)\"}}}}",
+                        escapedCpu,
+                        liveCpuNow.Cpuid ?? string.Empty,
+                        hostCoresAbort),
+                    Encoding.UTF8);
+                AppSnapshot p2DiskSnap = StateService.LoadSnapshot(p2Root, p2StateDir, false);
+                check(
+                    hbCooldownSnap.HealthState == TrayHealthState.Running &&
+                    string.Equals(hbCooldownSnap.HealthBadgeText, "COOLDOWN (CO=0)", StringComparison.Ordinal) &&
+                    cooldownDiskSnap != null &&
+                    cooldownDiskSnap.IsRunActive &&
+                    cooldownDiskSnap.HealthState == TrayHealthState.Running &&
+                    string.Equals(cooldownDiskSnap.HealthBadgeText, "COOLDOWN (CO=0)", StringComparison.Ordinal) &&
+                    p2DiskSnap != null &&
+                    p2DiskSnap.IsRunActive &&
+                    p2DiskSnap.HealthState == TrayHealthState.Running &&
+                    string.Equals(p2DiskSnap.HealthBadgeText, "TUNING (15%)", StringComparison.Ordinal),
+                    "v260_health_state_rapid_crash_cooldown_and_tuning_badges");
+
+                // 26. v2.6.0 Offscreen Tab 1 render with long Phase 2 Kagari/CO=0 anchor and rapid-crash cooldown banner (0 GDI leaks)
+                string resolvedRepo = StateService.ResolveRepoRoot();
+                uint gdiTab1Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool cooldownRenderOk = false;
+                bool p2RenderOk = false;
+                using (MainForm cdForm = new MainForm(resolvedRepo, cooldownStateDir, false, true))
+                {
+                    cdForm.SelectTab(1);
+                    using (Bitmap cdBmp = cdForm.RenderFullScreenshotBitmap())
+                    {
+                        cooldownRenderOk =
+                            cdBmp != null &&
+                            cdBmp.Width == 1080 &&
+                            cdBmp.Height == 720 &&
+                            cdForm.TuneBannerText.IndexOf("SAFE COOLDOWN AT CO=0", StringComparison.Ordinal) >= 0 &&
+                            cdForm.TuneBannerText.IndexOf("Rapid-crash cooldown (85s left)", StringComparison.Ordinal) >= 0 &&
+                            cdForm.TuneBannerForeColor == DarkTheme.AccentAmber;
+                    }
+                }
+                using (MainForm p2Form = new MainForm(resolvedRepo, p2StateDir, false, true))
+                {
+                    p2Form.SelectTab(1);
+                    using (Bitmap p2Bmp = p2Form.RenderFullScreenshotBitmap())
+                    {
+                        p2RenderOk =
+                            p2Bmp != null &&
+                            p2Bmp.Width == 1080 &&
+                            p2Bmp.Height == 720 &&
+                            p2Form.TuneBannerText.IndexOf("ACTIVE RUN IN PROGRESS", StringComparison.Ordinal) >= 0 &&
+                            p2Form.TuneBannerText.IndexOf("CO=0 Sanity Anchor", StringComparison.Ordinal) >= 0 &&
+                            p2Form.TuneBannerText.IndexOf("yCruncher-Kagari", StringComparison.Ordinal) >= 0 &&
+                            p2Form.TuneBannerForeColor == DarkTheme.AccentCyan;
+                    }
+                }
+                uint gdiTab1After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiTab1Delta = (int)gdiTab1After - (int)gdiTab1Before;
+                check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
+                check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
+
+                // 27. v2.6.0 AssemblyVersion matches 2.6.0.0
+                Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
+                check(asmVer != null && string.Equals(asmVer.ToString(), "2.6.0.0", StringComparison.Ordinal), "v260_assembly_version_2_6_0_0");
             }
             catch (Exception ex)
             {

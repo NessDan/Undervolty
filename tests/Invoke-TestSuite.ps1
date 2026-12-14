@@ -146,8 +146,12 @@ function Measure-NominalProfileMinutes {
     $p0 = [int](Get-Prop $p 'baselineRamGateYcruncherSec' 30) + [int](Get-Prop $p 'baselineRamGatePrime95Sec' 30) + $allCoreSec + ($PhysCores * $microSec) + 20 + $cbBase
     $p1 = @($ProfileCfg.PboSweep.limitCandidates).Count * ([int](Get-Prop $p 'pboSweepBenchSec' 15) + 8)
     $bsGran = [Math]::Max(1, [int](Get-Prop $p 'binarySearchStepGranularity' 2))
-    $estProbes = if ($bsGran -ge 5) { 2.5 } elseif ($bsGran -ge 4) { 3.0 } else { 3.5 }
-    $p2 = $PhysCores * $estProbes * ([int](Get-Prop $p 'binarySearchYcruncherSec' 60) + [int](Get-Prop $p 'binarySearchPrime95Sec' 60) + [int](Get-Prop $p 'binarySearchPulseSec' 30))
+    $estProbes = if ($bsGran -ge 5) { 3.0 } elseif ($bsGran -ge 4) { 3.5 } else { 4.5 }
+    $canarySec = [Math]::Max(0, [int](Get-Prop $ProfileCfg.Safety 'preStressCanarySec' 2))
+    $bsKizSec = [int](Get-Prop $p 'binarySearchYcruncherSec' 60)
+    $bsKagRaw = Get-Prop $p 'binarySearchYcruncherKagariSec' $null
+    $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
+    $p2 = $PhysCores * $estProbes * ($canarySec + $bsKagSec + $bsKizSec + [int](Get-Prop $p 'binarySearchPrime95Sec' 60) + [int](Get-Prop $p 'binarySearchPulseSec' 30))
     $p3 = $PhysCores * 4.0 * [int](Get-Prop $p 'perfCurveBenchSec' 5)
     $p4 = $PhysCores * ([int](Get-Prop $p 'deepYcruncherKagariSec' 180) + [int](Get-Prop $p 'deepYcruncherKizunaSec' 180) + [int](Get-Prop $p 'deepPrime95SseSec' 180) + [int](Get-Prop $p 'deepPrime95Avx2Sec' 120) + [int](Get-Prop $p 'deepPulseSec' 120))
     $partialCnt = if ($PhysCores -gt 8) { 6 } else { 4 }
@@ -174,7 +178,7 @@ Assert-True ($orchSrc -match "Phase0_Baseline" -and $orchSrc -match "-Tests @\('
 
 Assert-True ($cfg.Safety.maxTempC -eq 92.0) "Standard maxTempC == 92.0C"
 Assert-True ($cfg.Safety.coMin -eq -40) "Safe enthusiast coMin == -40"
-Assert-True ($cfg.Safety.binarySearchInitialProbe -eq -15) "Conservative binarySearchInitialProbe == -15"
+Assert-True ($cfg.Safety.binarySearchInitialProbe -eq -10) "Conservative binarySearchInitialProbe == -10"
 Assert-True ($cfg.Safety.binarySearchMaxStep -eq 10) "Gradual binarySearchMaxStep == 10"
 Assert-True ((Get-AffinityMaskForCores -Cores @(0) -ThreadsPerCore 2 -UseSmt $true) -eq 3) "Core 0 SMT affinity == 0x3"
 Assert-True ((Get-AffinityMaskForCores -Cores @(1) -ThreadsPerCore 2 -UseSmt $true) -eq 12) "Core 1 SMT affinity == 0xC"
@@ -363,16 +367,16 @@ try {
     $killerStageEv = $simEvents | Where-Object { $_.phase -eq 'Phase4_DeepIsolated' -and $_.eventType -eq 'GAUNTLET_STAGE' -and $_.message -match 'Core 0 .*Stage 1/5: Prime95-SSE-Huge \[KILLER-FIRST\]' } | Select-Object -First 1
     Assert-True ($null -ne $killerStageEv) "Killer-First executed Prime95-SSE-Huge as Stage 1/5 with [KILLER-FIRST] tag after crash backoff"
 
-    # Verify gradual binary search stepping on Core 2 (first probe -15, no downward jump > 10)
+    # Verify isolated CO=0 anchor + bounded descending staircase on Core 2 (first probe 0, second -10, no downward jump > 10)
     $core2Probes = @($simEvents |
         Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 2 isolated probe at CO=(-?\d+)' } |
         ForEach-Object { [int]$Matches[1] })
-    $gradualOk = ($core2Probes.Count -ge 2 -and $core2Probes[0] -eq -15)
+    $gradualOk = ($core2Probes.Count -ge 3 -and $core2Probes[0] -eq 0 -and $core2Probes[1] -eq -10)
     for ($pi = 1; $pi -lt $core2Probes.Count; $pi++) {
         $drop = $core2Probes[$pi - 1] - $core2Probes[$pi]
         if ($drop -gt 10) { $gradualOk = $false }
     }
-    Assert-True $gradualOk "Phase 2 gradual stepping capped downward jumps <= 10 (Core 2 probes: $($core2Probes -join ', '))"
+    Assert-True $gradualOk "Phase 2 CO=0 anchor & gradual stepping capped downward jumps <= 10 (Core 2 probes: $($core2Probes -join ', '))"
 
     # Verify clock-stretching knee protection on Core 2 (trueCrash=-38, stretchKnee=-32, combinedPenalty=+2)
     $core2 = $finalState.cores.'2'
@@ -1994,7 +1998,7 @@ function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) `$sc
 $($addFailAst.Extent.Text)
 $($recFailAst.Extent.Text)
 
-# Case A: threshold consecutive crash at +2 with coMax=15, step=2 -> jumps +2 -> +6 (NOT no-op 2, NOT double-jumped 8)
+# Case A: threshold consecutive crash (8th) at +2 with coMax=15, adaptive step=6 -> jumps +2 -> +8 (NOT no-op 2, NOT double-jumped 14)
 `$abThresh = [int]`$cfg.Safety.maxConsecutiveCrashesPerCore - 1
 `$stA = @{ hardware = @{ coMax = 15; physicalCores = 1 }; crashHistory = @(); cores = @{ '0' = @{ hardCrashes = `$abThresh; consecutiveCrashes = `$abThresh; softErrors = 0; bsFailBound = -1; bsPassBound = 2; roughLimit = 2; deepCandidate = 2; combinedCandidate = 2; deepStageIdx = 0; stageOrder = @(0,1,2,3,4); failedOffsets = @() } } }
 Record-FailureAndBackoff -State `$stA -Phase 'Phase4_DeepIsolated' -Reason 'test crash' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset 2 -FailedStageIdx 0
@@ -2018,7 +2022,7 @@ try { Record-FailureAndBackoff -State `$stC -Phase 'Phase4_DeepIsolated' -Reason
 return [PSCustomObject]@{ CandA = `$candA; CcA = `$ccA; AbA = `$abA; CandB = `$candB; AbB = `$abB; AbC = `$abC }
 "@
     $abRes = & ([scriptblock]::Create($abTestScript)) $v254Cfg
-    Assert-True ($abRes.CandA -eq 6 -and $abRes.CcA -eq 0 -and (-not $abRes.AbA) -and $abRes.CandB -eq 15 -and (-not $abRes.AbB) -and $abRes.AbC) "Record-FailureAndBackoff positive-CO anti-bootloop jumps +2->+6 (actual=$($abRes.CandA)), lands cleanly at +15 without premature abort (CandB=$($abRes.CandB), AbB=$($abRes.AbB)), and aborts at +15 (AbC=$($abRes.AbC))"
+    Assert-True ($abRes.CandA -eq 8 -and $abRes.CcA -eq 0 -and (-not $abRes.AbA) -and $abRes.CandB -eq 15 -and (-not $abRes.AbB) -and $abRes.AbC) "Record-FailureAndBackoff positive-CO anti-bootloop jumps +2->+8 at adaptive step=6 (actual=$($abRes.CandA)), lands cleanly at +15 without premature abort (CandB=$($abRes.CandB), AbB=$($abRes.AbB)), and aborts at +15 (AbC=$($abRes.AbC))"
 
     # Generated Invoke-BootProfileSafe.ps1 handles Apply-FinalOverclock exit 43 (BCLK_DRIFT_DETECTED) without tripping TRIPPED bootloop
     $bootInstallScript = Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'
@@ -2150,6 +2154,175 @@ return [PSCustomObject]@{ CandA = `$candA; CcA = `$ccA; AbA = `$abA; CandB = `$c
 }
 finally {
     Remove-Item -Path $simV254Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10g. Universal Crash-Resilience & Anti-Shutdown Regression Tests (v2.6.0)
+# ==============================================================================
+Write-Host "`n=== 10g. Universal Crash-Resilience, Phase 2 Multi-Vector, Canary & Cooldown (v2.6.0) ===" -ForegroundColor Cyan
+
+# 1. Phase 2 Kagari AVX2 config split across all 5 profiles (sums preserved & >= 8s floor)
+$expectedP2Sums = @{ Express = 32; Standard = 75; Overnight = 300; FullWeek = 600; Quick = 150 }
+$p2ConfigOk = $true
+$p2ConfigDetail = [System.Collections.Generic.List[string]]::new()
+foreach ($pn in @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')) {
+    $pcfg = Get-UndervoltConfig -ProfileName $pn
+    $kag = [int](Get-Prop $pcfg.Profile 'binarySearchYcruncherKagariSec' -1)
+    $kiz = [int](Get-Prop $pcfg.Profile 'binarySearchYcruncherSec' -1)
+    $p95 = [int](Get-Prop $pcfg.Profile 'binarySearchPrime95Sec' -1)
+    $pls = [int](Get-Prop $pcfg.Profile 'binarySearchPulseSec' -1)
+    $sum = $kag + $kiz + $p95 + $pls
+    $p2ConfigDetail.Add("${pn}=${kag}+${kiz}+${p95}+${pls}=${sum}s")
+    if ($kag -lt 8 -or $kiz -lt 8 -or $sum -ne $expectedP2Sums[$pn]) {
+        $p2ConfigOk = $false
+    }
+}
+Assert-True ($p2ConfigOk -and [int]$cfg.Safety.preStressCanarySec -eq 2 -and [int]$cfg.Safety.hardCrashBackoffMaxStep -eq 6 -and [int]$cfg.Safety.rapidRebootWindowMin -eq 10 -and [int]$cfg.Safety.rapidRebootThreshold -eq 2 -and [int]$cfg.Safety.rapidRebootCooldownSec -eq 90) "v2.6.0 config.json preserves all 5 Phase 2 heavy budgets with Kagari AVX2 >= 8s ($($p2ConfigDetail -join ', ')) and sets safety keys"
+
+$simV260Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v260-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV260Root | Out-Null
+
+    # 2. Isolated CO=0 anchor + upward positive bracket [1..coMax] on CO=0 failure (0 negative probes) + bounded staircase + simulated 0-reboot CANARY_CAUGHT
+    $simZeroFailDir = Join-Path $simV260Root 'p2_zero_fail'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Standard -Fresh -Simulate -SkipBootGrace `
+        -SimInjectPhase2ZeroFail -RuntimeRootOverride $simZeroFailDir *> $null
+    $zfExit = $LASTEXITCODE
+    $zfState = Read-JsonShared -Path (Join-Path $simZeroFailDir 'state\state.json') -AsHashtable
+    $zfEvents = @(Get-Content -Path (Join-Path $simZeroFailDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $zfCore0Probes = @($zfEvents |
+        Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 0 isolated probe at CO=(-?\d+)' } |
+        ForEach-Object { [int]$Matches[1] })
+    $zfCore0NegProbes = @($zfCore0Probes | Where-Object { $_ -lt 0 })
+    $zfCore2Probes = @($zfEvents |
+        Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 2 isolated probe at CO=(-?\d+)' } |
+        ForEach-Object { [int]$Matches[1] })
+    $zfStaircaseOk = ($zfCore2Probes.Count -ge 3 -and $zfCore2Probes[0] -eq 0 -and $zfCore2Probes[1] -eq -10)
+    for ($pi = 1; $pi -lt $zfCore2Probes.Count; $pi++) {
+        if (($zfCore2Probes[$pi - 1] - $zfCore2Probes[$pi]) -gt 10) { $zfStaircaseOk = $false }
+    }
+    $zfCanaryEvents = @($zfEvents | Where-Object { $_.eventType -eq 'CANARY_CAUGHT' })
+
+    Assert-True ($zfExit -eq 0 -and $zfState.status -eq 'COMPLETED' -and $zfCore0Probes.Count -ge 2 -and $zfCore0Probes[0] -eq 0 -and $zfCore0Probes[1] -eq 5 -and $zfCore0NegProbes.Count -eq 0 -and [int]$zfState.cores.'0'.roughLimit -gt 0) "Phase 2 CO=0 failure brackets upward [1..coMax] with ZERO negative probes (Core 0 probes=$($zfCore0Probes -join ','), roughLimit=$($zfState.cores.'0'.roughLimit), exit=$zfExit)"
+    Assert-True $zfStaircaseOk "Phase 2 bounded descending staircase starts at CO=0 -> -10 with all drops <= 10 (Core 2 probes=$($zfCore2Probes -join ','))"
+    Assert-True ($zfCanaryEvents.Count -ge 1) "Simulated 2s pre-stress canary catches grossly unstable offset as 0-reboot CALC_ERROR (CANARY_CAUGHT count=$($zfCanaryEvents.Count))"
+
+    # 3. Non-simulated Invoke-CoreMicroBenchCanary unit test (mock exit 42 -> CALC_ERROR + CanaryCaught; exit 0 ok -> PASS)
+    $canaryIsoDir = Join-Path $simV260Root 'canary_unit'
+    $canaryCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $canaryIsoDir
+    Initialize-WorkingDirectories -Config $canaryCfg
+    $mockCanaryFail = Join-Path $canaryIsoDir 'mock-canary-fail.cmd'
+    $mockCanaryPass = Join-Path $canaryIsoDir 'mock-canary-pass.cmd'
+    Set-Content -Path $mockCanaryFail -Value "@echo off`r`necho {`"ok`":false,`"checksumValid`":false,`"error`":`"CHECKSUM_MISMATCH`"}`r`nexit /b 42" -Encoding ascii
+    Set-Content -Path $mockCanaryPass -Value "@echo off`r`necho {`"ok`":true,`"checksumValid`":true,`"scoreOpsPerSec`":5120.5}`r`nexit /b 0" -Encoding ascii
+
+    $canaryCfg.Paths.SmuCtlExe = $mockCanaryFail
+    $cFailRes = Invoke-CoreMicroBenchCanary -Config $canaryCfg -Core 2 -DurationSec 1 -ThreadsPerCore 2 -PhysicalCores 6 -Phase 'UnitTest'
+    $canaryCfg.Paths.SmuCtlExe = $mockCanaryPass
+    $cPassRes = Invoke-CoreMicroBenchCanary -Config $canaryCfg -Core 2 -DurationSec 1 -ThreadsPerCore 2 -PhysicalCores 6 -Phase 'UnitTest'
+    Assert-True ($cFailRes.Status -eq 'CALC_ERROR' -and (-not $cFailRes.Passed) -and $cFailRes.CanaryCaught -and $cFailRes.OffendingCore -eq 2 -and $cPassRes.Status -eq 'PASS' -and $cPassRes.Passed -and (-not $cPassRes.CanaryCaught)) "Invoke-CoreMicroBenchCanary catches non-simulated exit 42 as 0-reboot CALC_ERROR (CanaryCaught=$($cFailRes.CanaryCaught)) and passes valid checksum JSON"
+
+    # 4. Adaptive hard-crash backoff (+2 -> +4 -> +6) & monotonic failedOffsets floor helpers + runtime enforcement
+    $s1 = Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes 1 -BaseStep 2 -MaxStep 6
+    $s2 = Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes 2 -BaseStep 2 -MaxStep 6
+    $s3 = Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes 3 -BaseStep 2 -MaxStep 6
+    $s4 = Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes 4 -BaseStep 2 -MaxStep 6
+    Assert-True ($s1 -eq 2 -and $s2 -eq 4 -and $s3 -eq 6 -and $s4 -eq 6) "Get-AdaptiveHardCrashBackoffStep scales +2 -> +4 -> +6 -> +6 (actual: $s1, $s2, $s3, $s4)"
+
+    $floorEmpty = Get-NextSafeOffsetAboveFailedFloor -CoreObj @{ failedOffsets = @() } -ProposedOffset -20 -CoMax 5
+    $floorLow   = Get-NextSafeOffsetAboveFailedFloor -CoreObj @{ failedOffsets = @(-24, -18) } -ProposedOffset -20 -CoMax 5
+    $floorEq    = Get-NextSafeOffsetAboveFailedFloor -CoreObj @{ failedOffsets = @(-18) } -ProposedOffset -18 -CoMax 5
+    $floorSafe  = Get-NextSafeOffsetAboveFailedFloor -CoreObj @{ failedOffsets = @(-18) } -ProposedOffset -16 -CoMax 5
+    $floorCeil  = Get-NextSafeOffsetAboveFailedFloor -CoreObj @{ failedOffsets = @(5) } -ProposedOffset 5 -CoMax 5
+    Assert-True ((Get-CoreMaxFailedOffset -CoreObj @{ failedOffsets = @(-24, -18, -30) }) -eq -18 -and (-not $floorEmpty.FloorRaised) -and $floorLow.FloorRaised -and $floorLow.Offset -eq -17 -and $floorEq.FloorRaised -and $floorEq.Offset -eq -17 -and (-not $floorSafe.FloorRaised) -and $floorSafe.Offset -eq -16 -and $floorCeil.CeilingExhausted) "Get-CoreMaxFailedOffset & Get-NextSafeOffsetAboveFailedFloor enforce strict > max(failedOffsets) monotonic floor and detect coMax exhaustion"
+
+    $orchAstV260 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $recFailAst26 = $orchAstV260.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst26 = $orchAstV260.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $clampAst26   = $orchAstV260.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Clamp-LoadedStateSafetyBounds' }, $true)
+
+    $adaptFloorScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($addFailAst26.Extent.Text)
+$($recFailAst26.Extent.Text)
+$($clampAst26.Extent.Text)
+
+`$st = @{ hardware = @{ coMin = -40; coMax = 5; physicalCores = 1; bclkMhz = 100.0 }; crashHistory = @(); cores = @{ '0' = @{ hardCrashes = 0; consecutiveCrashes = 0; softErrors = 0; bsFailBound = -41; bsPassBound = -20; bsDone = `$true; roughLimit = -20; deepCandidate = -20; deepDone = `$false; deepStageIdx = 0; lastFailedStageIdx = 2; stageOrder = @(2,0,1,3,4); completedStageNames = @(); fastScreenPassedForCo = `$null; canaryPassedForCo = -20; combinedCandidate = -20; failedOffsets = @() } } }
+Record-FailureAndBackoff -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'crash 1' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset -20 -FailedStageIdx 2
+`$c1 = [int]`$st.cores['0'].deepCandidate
+Record-FailureAndBackoff -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'crash 2' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset `$c1 -FailedStageIdx 2
+`$c2 = [int]`$st.cores['0'].deepCandidate
+Record-FailureAndBackoff -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'crash 3' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset `$c2 -FailedStageIdx 2
+`$c3 = [int]`$st.cores['0'].deepCandidate
+# Canary soft error must step +1 and preserve lastFailedStageIdx=2 / stageOrder
+Record-FailureAndBackoff -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'canary' -ErrorType 'CALC_ERROR' -TargetCore 0 -CandidateOffset `$c3 -FailedStageIdx -1 -PreserveStageOrder
+`$c4 = [int]`$st.cores['0'].deepCandidate
+`$ordAfterCanary = (@(`$st.cores['0'].stageOrder)) -join ','
+`$killerAfterCanary = [int]`$st.cores['0'].lastFailedStageIdx
+
+# Resume monotonic floor check + legacy -StartFromCurrentCo bsPassVerified backfill in Clamp-LoadedStateSafetyBounds
+`$stResume = @{
+    status = 'RUNNING'; currentPhase = 'Phase6_LongSoak'; bclkMhz = 100.0
+    combined = @{ done = `$false }
+    hardware = @{ coMin = -40; coMax = 5; bclkMhz = 100.0 }
+    cores = @{
+        '0' = @{ bsFailBound = -22; bsPassBound = -18; bsDone = `$false; bsInitialized = `$true; roughLimit = -18; deepCandidate = -18; deepDone = `$false; combinedCandidate = -16; finalRecommendedCo = -18; discoveredFinalCo = -18; failedOffsets = @(-22, -16) }
+        '1' = @{ bsFailBound = -41; bsPassBound = -20; bsDone = `$false; bsInitialized = `$false; bsSeedOffset = -20; failedOffsets = @() }
+    }
+}
+Clamp-LoadedStateSafetyBounds -State `$stResume
+return [PSCustomObject]@{
+    C1 = `$c1; C2 = `$c2; C3 = `$c3; C4 = `$c4
+    OrderAfterCanary = `$ordAfterCanary; KillerAfterCanary = `$killerAfterCanary
+    ResumeFail = [int]`$stResume.cores['0'].bsFailBound
+    ResumePass = [int]`$stResume.cores['0'].bsPassBound
+    ResumePassVerified = [bool]`$stResume.cores['0'].bsPassVerified
+    LegacyRefinePassVerified = [bool]`$stResume.cores['1'].bsPassVerified
+    ResumeDeep = [int]`$stResume.cores['0'].deepCandidate
+    ResumeComb = [int]`$stResume.cores['0'].combinedCandidate
+    ResumeFin  = [int]`$stResume.cores['0'].finalRecommendedCo
+}
+"@
+    $afRes = & ([scriptblock]::Create($adaptFloorScript)) $cfgStandard
+    Assert-True ($afRes.C1 -eq -18 -and $afRes.C2 -eq -14 -and $afRes.C3 -eq -8 -and $afRes.C4 -eq -7 -and $afRes.OrderAfterCanary -eq '2,0,1,3,4' -and $afRes.KillerAfterCanary -eq 2) "Record-FailureAndBackoff applies adaptive +2 -> +4 -> +6 (-20->-18->-14->-8), soft +1 (-7), and preserves killer-first order on canary catch"
+    Assert-True ($afRes.ResumeFail -eq -16 -and $afRes.ResumePass -eq 5 -and (-not $afRes.ResumePassVerified) -and (-not $afRes.LegacyRefinePassVerified) -and $afRes.ResumeDeep -eq -15 -and $afRes.ResumeComb -eq -15 -and $afRes.ResumeFin -eq -15) "Clamp-LoadedStateSafetyBounds enforces monotonic failedOffsets floor (-16 -> next safe -15) and keeps uninitialized legacy Refine seed bsPassVerified=false"
+
+    # 5. Rolling 10-minute rapid-reboot cooldown scaling
+    $nowRef = [DateTime]::UtcNow
+    $plan0    = Get-RapidRebootCooldownPlan -CrashHistory @() -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    $plan1    = Get-RapidRebootCooldownPlan -CrashHistory @(@{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-2).ToString('O') }) -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    $plan2    = Get-RapidRebootCooldownPlan -CrashHistory @(@{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-8).ToString('O') }, @{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-1).ToString('O') }) -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    $planSoft = Get-RapidRebootCooldownPlan -CrashHistory @(@{ type = 'CALC_ERROR'; timestampUtc = $nowRef.AddMinutes(-2).ToString('O') }, @{ type = 'WHEA_ERROR'; timestampUtc = $nowRef.AddMinutes(-1).ToString('O') }) -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    $planOld  = Get-RapidRebootCooldownPlan -CrashHistory @(@{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-15).ToString('O') }, @{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-12).ToString('O') }) -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    $planMix  = Get-RapidRebootCooldownPlan -CrashHistory @(@{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-15).ToString('O') }, @{ type = 'HARD_CRASH'; timestampUtc = $nowRef.AddMinutes(-2).ToString('O') }) -NormalSettleSec 25 -CooldownSec 90 -WindowMinutes 10 -ThresholdCount 2 -NowUtc $nowRef
+    Assert-True ((-not $plan0.Triggered) -and $plan0.EffectiveSettleSec -eq 25 -and (-not $plan1.Triggered) -and $plan1.EffectiveSettleSec -eq 25 -and $plan2.Triggered -and $plan2.RecentHardCrashes -eq 2 -and $plan2.EffectiveSettleSec -eq 90 -and (-not $planSoft.Triggered) -and $planSoft.EffectiveSettleSec -eq 25 -and (-not $planOld.Triggered) -and $planOld.EffectiveSettleSec -eq 25 -and (-not $planMix.Triggered) -and $planMix.RecentHardCrashes -eq 1 -and $planMix.EffectiveSettleSec -eq 25) "Get-RapidRebootCooldownPlan scales 25s -> 90s ONLY on >=2 HARD_CRASH within 10m (ignores soft errors & >10m old crashes)"
+
+    # 6. ConvertFrom-BcdEditCurrentOutput unit tests + read-only Test-SystemDoctor.ps1 check
+    $bcdIgnoreSample = "Windows Boot Loader`n-------------------`nidentifier              {current}`ndevice                  partition=C:`nbootstatuspolicy        IgnoreAllFailures`nrecoveryenabled         Yes"
+    $bcdRecOffSample = "Windows Boot Loader`n-------------------`nidentifier              {current}`nbootstatuspolicy        DisplayAllFailures`nrecoveryenabled         No"
+    $bcdStockSample  = "Windows Boot Loader`n-------------------`nidentifier              {current}`ndevice                  partition=C:`nbootstatuspolicy        DisplayAllFailures`nrecoveryenabled         Yes"
+    $b1 = ConvertFrom-BcdEditCurrentOutput -RawText $bcdIgnoreSample -ExitCode 0
+    $b2 = ConvertFrom-BcdEditCurrentOutput -RawText $bcdRecOffSample -ExitCode 0
+    $b3 = ConvertFrom-BcdEditCurrentOutput -RawText $bcdStockSample -ExitCode 0
+    $b4 = ConvertFrom-BcdEditCurrentOutput -RawText 'The boot configuration data store could not be opened. Access is denied.' -ExitCode 1
+    Assert-True ($b1.Parsed -and $b1.Status -eq 'PASS' -and $b1.WinReProtected -and $b2.Parsed -and $b2.Status -eq 'PASS' -and $b2.WinReProtected -and $b3.Parsed -and $b3.Status -eq 'INFO' -and (-not $b3.WinReProtected) -and $b3.Fix -match 'IgnoreAllFailures' -and $b3.Fix -match 'DisplayAllFailures' -and (-not $b4.Parsed) -and $b4.Status -eq 'INFO') "ConvertFrom-BcdEditCurrentOutput classifies IgnoreAllFailures/recoveryenabled=No as PASS, stock default as INFO with revert tip, and error/unparseable as INFO"
+
+    $docScriptPath = Join-Path $repoRoot 'scripts\Test-SystemDoctor.ps1'
+    $docSrcRaw = Get-Content -Path $docScriptPath -Raw
+    $docHasNoWrite = ($docSrcRaw -notmatch 'bcdedit(\.exe)?\s+/set\b')
+    $docJsonOut = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $docScriptPath -Json | Out-String).Trim() | ConvertFrom-Json
+    $bcdDocCheck = @($docJsonOut.checks | Where-Object { $_.name -eq 'Windows Boot Recovery Policy' } | Select-Object -First 1)
+    Assert-True ($docHasNoWrite -and $bcdDocCheck.Count -eq 1 -and ($bcdDocCheck[0].status -in @('PASS', 'WARN', 'INFO'))) "Test-SystemDoctor.ps1 -Json includes strictly read-only 'Windows Boot Recovery Policy' check (status=$($bcdDocCheck[0].status), zero bcdedit /set)"
+}
+finally {
+    Remove-Item -Path $simV260Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

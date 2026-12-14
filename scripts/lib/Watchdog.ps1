@@ -725,6 +725,7 @@ function Select-ClockStretchKnee {
     }
     $bestScore = 0.0
     $kneeCo = $RoughLimit
+    $lastPreRolloverCo = $RoughLimit
     $triggeredPt = $null
     $unstretchedDropThresh = [Math]::Max(3.5, $PerfDropPct * 2.2)
 
@@ -761,16 +762,214 @@ function Select-ClockStretchKnee {
                 Score     = $sc
                 PeakScore = $bestScore
             }
+            $kneeCo = $lastPreRolloverCo
             break
         }
 
+        $curCo = [int](Get-Prop $pt 'co' 0)
+        # If a sample already shows mild effective-clock rollover (ratio <= 0.985) with declining throughput,
+        # keep $lastPreRolloverCo anchored at the peak unstretched point in case the next step confirms a stretch cliff.
+        $isRolloverOnset = ($bestScore -gt 0 -and $sc -lt $bestScore -and $sr -gt 0 -and $sr -le 0.985)
         if ($sc -ge $bestScore) { $bestScore = $sc }
-        $kneeCo = [int](Get-Prop $pt 'co' 0)
+        $kneeCo = $curCo
+        if (-not $isRolloverOnset) {
+            $lastPreRolloverCo = $curCo
+        }
     }
 
     return [PSCustomObject]@{
         KneeCo      = $kneeCo
         PeakScore   = $bestScore
         TriggeredAt = $triggeredPt
+    }
+}
+
+function Get-AdaptiveHardCrashBackoffStep {
+    param(
+        [int]$ConsecutiveCrashes = 1,
+        [int]$BaseStep = 2,
+        [int]$MaxStep = 6
+    )
+    $safeBase = [Math]::Max(1, $BaseStep)
+    $safeMax = [Math]::Max($safeBase, $MaxStep)
+    $count = [Math]::Max(1, $ConsecutiveCrashes)
+    return [int][Math]::Min($safeMax, $safeBase * $count)
+}
+
+function Get-CoreMaxFailedOffset {
+    param($CoreObj)
+    if ($null -eq $CoreObj) { return $null }
+    $rawList = @(Get-Prop $CoreObj 'failedOffsets' @())
+    if ($rawList.Count -eq 0) { return $null }
+    $maxVal = $null
+    foreach ($item in $rawList) {
+        if ($null -eq $item) { continue }
+        $iv = [int]$item
+        if ($null -eq $maxVal -or $iv -gt $maxVal) {
+            $maxVal = $iv
+        }
+    }
+    return $maxVal
+}
+
+function Get-NextSafeOffsetAboveFailedFloor {
+    param(
+        $CoreObj,
+        [Parameter(Mandatory)][int]$ProposedOffset,
+        [int]$CoMax = 5
+    )
+    $maxFail = Get-CoreMaxFailedOffset -CoreObj $CoreObj
+    if ($null -eq $maxFail) {
+        return [PSCustomObject]@{
+            Offset           = [Math]::Min($CoMax, $ProposedOffset)
+            FloorRaised      = $false
+            MaxFailed        = $null
+            CeilingExhausted = $false
+        }
+    }
+    $mf = [int]$maxFail
+    if ($mf -ge $CoMax) {
+        return [PSCustomObject]@{
+            Offset           = $CoMax
+            FloorRaised      = ($CoMax -gt $ProposedOffset)
+            MaxFailed        = $mf
+            CeilingExhausted = $true
+        }
+    }
+    if ($ProposedOffset -le $mf) {
+        $raised = [Math]::Min($CoMax, $mf + 1)
+        return [PSCustomObject]@{
+            Offset           = $raised
+            FloorRaised      = $true
+            MaxFailed        = $mf
+            CeilingExhausted = $false
+        }
+    }
+    return [PSCustomObject]@{
+        Offset           = [Math]::Min($CoMax, $ProposedOffset)
+        FloorRaised      = $false
+        MaxFailed        = $mf
+        CeilingExhausted = $false
+    }
+}
+
+function Get-RapidRebootCooldownPlan {
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$CrashHistory = @(),
+        [int]$NormalSettleSec = 25,
+        [int]$CooldownSec = 90,
+        [int]$WindowMinutes = 10,
+        [int]$ThresholdCount = 2,
+        [Nullable[DateTime]]$NowUtc = $null
+    )
+    $now = if ($null -ne $NowUtc) { ([DateTime]$NowUtc).ToUniversalTime() } else { [DateTime]::UtcNow }
+    $winMin = [Math]::Max(1, $WindowMinutes)
+    $thresh = [Math]::Max(1, $ThresholdCount)
+    $normSec = [Math]::Max(0, $NormalSettleSec)
+    $coolSec = [Math]::Max($normSec, $CooldownSec)
+    $cutoffUtc = $now.AddMinutes(-$winMin)
+
+    $recentHard = 0
+    foreach ($entry in @($CrashHistory)) {
+        if ($null -eq $entry) { continue }
+        $evType = [string](Get-Prop $entry 'type' '')
+        if ($evType -ine 'HARD_CRASH') { continue }
+        $tsRaw = Get-Prop $entry 'timestampUtc' $null
+        $tsUtc = ConvertFrom-UtcTimestamp -Value $tsRaw
+        if ($tsUtc -gt [DateTime]::MinValue -and $tsUtc -ge $cutoffUtc -and $tsUtc -le $now.AddMinutes(2)) {
+            $recentHard++
+        }
+    }
+
+    $triggered = ($recentHard -ge $thresh)
+    return [PSCustomObject]@{
+        Triggered          = $triggered
+        RecentHardCrashes  = $recentHard
+        WindowMinutes      = $winMin
+        Threshold          = $thresh
+        EffectiveSettleSec = if ($triggered) { $coolSec } else { $normSec }
+    }
+}
+
+function ConvertFrom-BcdEditCurrentOutput {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$RawText = '',
+        [int]$ExitCode = 0
+    )
+    $revertFix = 'Optional for Overnight/FullWeek unattended runs: bcdedit /set "{current}" bootstatuspolicy IgnoreAllFailures (restore later: bcdedit /set "{current}" bootstatuspolicy DisplayAllFailures)'
+
+    if ($ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($RawText)) {
+        return [PSCustomObject]@{
+            Parsed           = $false
+            Status           = 'INFO'
+            BootStatusPolicy = ''
+            RecoveryEnabled  = ''
+            WinReProtected   = $false
+            Detail           = "Could not read Windows BCD current boot entry (bcdedit exit=$ExitCode)."
+            Fix              = $revertFix
+        }
+    }
+
+    $hasBcdStructure = ($RawText -imatch '(?m)^\s*(identifier|device|osdevice|path|bootstatuspolicy|recoveryenabled)\s+\S+')
+    if (-not $hasBcdStructure) {
+        return [PSCustomObject]@{
+            Parsed           = $false
+            Status           = 'INFO'
+            BootStatusPolicy = ''
+            RecoveryEnabled  = ''
+            WinReProtected   = $false
+            Detail           = 'Unrecognized bcdedit /enum "{current}" output (no Windows Boot Loader fields found).'
+            Fix              = $revertFix
+        }
+    }
+
+    $bootPolicy = ''
+    $mPolicy = [regex]::Match($RawText, '(?im)^\s*bootstatuspolicy\s+([A-Za-z0-9_]+)\s*$')
+    if ($mPolicy.Success) {
+        $bootPolicy = $mPolicy.Groups[1].Value.Trim()
+    }
+
+    $recRaw = ''
+    $mRec = [regex]::Match($RawText, '(?im)^\s*recoveryenabled\s+(\S+)\s*$')
+    if ($mRec.Success) {
+        $recRaw = $mRec.Groups[1].Value.Trim()
+    }
+
+    $recDisabled = ($recRaw -match '^(?i)(no|false|0|nein|non|nie)$') -or ($recRaw -match '^(いいえ|否)$')
+    $recNormalized = if ([string]::IsNullOrWhiteSpace($recRaw)) { 'Yes (default)' } elseif ($recDisabled) { 'No' } else { $recRaw }
+    $policyDisplay = if ([string]::IsNullOrWhiteSpace($bootPolicy)) { 'DisplayAllFailures (default)' } else { $bootPolicy }
+
+    if ($bootPolicy -ieq 'IgnoreAllFailures' -or $bootPolicy -ieq 'IgnoreShutdownFailures') {
+        return [PSCustomObject]@{
+            Parsed           = $true
+            Status           = 'PASS'
+            BootStatusPolicy = $bootPolicy
+            RecoveryEnabled  = $recNormalized
+            WinReProtected   = $true
+            Detail           = "Windows BCD bootstatuspolicy is '$bootPolicy' (recoveryenabled=$recNormalized) — consecutive unexpected crash reboots will not halt at WinRE Automatic Repair."
+            Fix              = ''
+        }
+    }
+
+    if ($recDisabled) {
+        return [PSCustomObject]@{
+            Parsed           = $true
+            Status           = 'PASS'
+            BootStatusPolicy = $policyDisplay
+            RecoveryEnabled  = 'No'
+            WinReProtected   = $true
+            Detail           = "Windows BCD recoveryenabled is 'No' (bootstatuspolicy=$policyDisplay) — WinRE Automatic Repair interception is disabled for unattended crash reboots."
+            Fix              = ''
+        }
+    }
+
+    return [PSCustomObject]@{
+        Parsed           = $true
+        Status           = 'INFO'
+        BootStatusPolicy = $policyDisplay
+        RecoveryEnabled  = $recNormalized
+        WinReProtected   = $false
+        Detail           = "Windows BCD uses stock bootstatuspolicy='$policyDisplay' with recoveryenabled='$recNormalized'. Undervolty's 90s CO=0 rapid-reboot cooldown helps avoid WinRE Automatic Repair triggers during unattended runs."
+        Fix              = $revertFix
     }
 }

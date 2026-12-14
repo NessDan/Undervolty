@@ -25,6 +25,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
+. (Join-Path $PSScriptRoot 'lib\Watchdog.ps1')
 
 $cfg = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
     Get-UndervoltConfig -ConfigPath $ConfigPath
@@ -463,6 +464,44 @@ try {
 catch {
     Add-DoctorCheck -Name 'Boot Crash Recovery Task' -Status 'INFO' `
         -Detail "Could not query Scheduled Task 'Undervolty-Resume': $($_.Exception.Message)"
+}
+
+# (h2) Windows Boot Recovery Policy (Strictly Read-Only: AutoReboot + BCD bootstatuspolicy / WinRE)
+try {
+    $autoReboot = $null
+    try {
+        $osRec = Get-CimInstance -ClassName Win32_OSRecoveryConfiguration -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $osRec) {
+            $arVal = Get-Prop $osRec 'AutoReboot' $null
+            if ($null -ne $arVal) { $autoReboot = [bool]$arVal }
+        }
+    } catch {}
+
+    if ($autoReboot -eq $false) {
+        Add-DoctorCheck -Name 'Windows Boot Recovery Policy' -Status 'WARN' `
+            -Detail 'Windows AutoReboot on BSOD (Win32_OSRecoveryConfiguration.AutoReboot) is disabled — hard crashes will pause at the stop-code screen instead of automatically rebooting.' `
+            -Fix 'Enable Automatic Restart in System Properties -> Startup and Recovery (or run Setup-Environment.ps1).'
+    }
+    elseif (-not $isAdmin) {
+        $arDetail = if ($autoReboot -eq $true) {
+            'AutoReboot on BSOD is enabled; re-run elevated to inspect Windows BCD bootstatuspolicy / WinRE recoveryenabled state.'
+        } else {
+            'AutoReboot on BSOD could not be read (Win32_OSRecoveryConfiguration unavailable); re-run elevated to inspect Windows BCD bootstatuspolicy / WinRE recoveryenabled state.'
+        }
+        Add-DoctorCheck -Name 'Windows Boot Recovery Policy' -Status 'INFO' `
+            -Detail $arDetail `
+            -Fix 'Run Test-SystemDoctor.ps1 as Administrator to inspect Windows BCD bootstatuspolicy (strictly read-only).'
+    }
+    else {
+        $bcdOut = (& bcdedit.exe /enum '{current}' 2>&1 | Out-String)
+        $bcdExit = $LASTEXITCODE
+        $bcdParsed = ConvertFrom-BcdEditCurrentOutput -RawText $bcdOut -ExitCode $bcdExit
+        Add-DoctorCheck -Name 'Windows Boot Recovery Policy' -Status $bcdParsed.Status -Detail $bcdParsed.Detail -Fix $bcdParsed.Fix
+    }
+}
+catch {
+    Add-DoctorCheck -Name 'Windows Boot Recovery Policy' -Status 'INFO' `
+        -Detail "Could not inspect Windows Boot Recovery Policy: $($_.Exception.Message)"
 }
 
 # (i) Live SMU Hardware Checks (Admin-only: AM5 Zen4/Zen5, X3D Thermal Cap, Non-Zero BIOS CO)

@@ -207,6 +207,16 @@ namespace Undervolty.App
             get { return _abortedBannerActive; }
         }
 
+        public string TuneBannerText
+        {
+            get { return _lblTuneBanner != null ? _lblTuneBanner.Text : string.Empty; }
+        }
+
+        public Color TuneBannerForeColor
+        {
+            get { return _lblTuneBanner != null ? _lblTuneBanner.ForeColor : Color.Empty; }
+        }
+
         public void ToggleCinebenchOption()
         {
             _includeCinebench = !_includeCinebench;
@@ -724,7 +734,11 @@ namespace Undervolty.App
             if (_snapshot == null) return;
 
             // Right-side Health Badge Pill
-            Color badgeCol = DarkTheme.GetStateAccentColor(_snapshot.HealthState);
+            bool isRapidCooldownHeader = _snapshot.IsRunActive &&
+                StateService.IsRapidCooldownStage(StateService.ResolveDisplayStageLabel(_snapshot));
+            Color badgeCol = isRapidCooldownHeader
+                ? DarkTheme.AccentAmber
+                : DarkTheme.GetStateAccentColor(_snapshot.HealthState);
             string badgeTxt = _snapshot.HealthBadgeText ?? "READY";
             Size badgeSize = TextRenderer.MeasureText(g, badgeTxt, _badgeFont, new Size(260, 28), TextFormatFlags.NoPrefix);
             int bw = Math.Max(110, badgeSize.Width + 28);
@@ -1085,6 +1099,7 @@ namespace Undervolty.App
 
             _lblTuneBanner = new Label();
             _lblTuneBanner.UseMnemonic = false;
+            _lblTuneBanner.AutoEllipsis = true;
             _lblTuneBanner.Font = _bodyFont;
             _lblTuneBanner.ForeColor = DarkTheme.TextPrimary;
             _lblTuneBanner.BackColor = Color.Transparent;
@@ -1332,10 +1347,28 @@ namespace Undervolty.App
             Color accent = DarkTheme.AccentCyan;
             if (_snapshot != null)
             {
-                if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches) accent = DarkTheme.AccentAmber;
-                else if (_snapshot.HealthState == TrayHealthState.Aborted) accent = DarkTheme.AccentRed;
-                else if (IsInterruptedResumableState()) accent = DarkTheme.AccentAmber;
-                else if (_snapshot.CanDeepenRecommended) accent = DarkTheme.AccentGreen;
+                if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches)
+                {
+                    accent = DarkTheme.AccentAmber;
+                }
+                else if (_snapshot.IsRunActive)
+                {
+                    accent = StateService.IsRapidCooldownStage(StateService.ResolveDisplayStageLabel(_snapshot))
+                        ? DarkTheme.AccentAmber
+                        : DarkTheme.AccentCyan;
+                }
+                else if (_snapshot.HealthState == TrayHealthState.Aborted)
+                {
+                    accent = DarkTheme.AccentRed;
+                }
+                else if (IsInterruptedResumableState())
+                {
+                    accent = DarkTheme.AccentAmber;
+                }
+                else if (_snapshot.CanDeepenRecommended)
+                {
+                    accent = DarkTheme.AccentGreen;
+                }
             }
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle r = new Rectangle(0, 0, _tuneBannerPanel.Width - 1, _tuneBannerPanel.Height - 1);
@@ -1364,23 +1397,41 @@ namespace Undervolty.App
             double pct = 0.0;
             string stageText = "Ready to start tuning";
             string rightMeta = "Idle";
-            if (_snapshot != null && _snapshot.State.HasState)
+            bool isRapidCooldown = false;
+            if (_snapshot != null && (_snapshot.State.HasState || _snapshot.IsRunActive))
             {
                 pct = Math.Max(0.0, Math.Min(100.0, _snapshot.State.Progress.PercentComplete));
+                string activeProf = (_snapshot.IsRunActive && !string.IsNullOrEmpty(_snapshot.ActiveRunProfile))
+                    ? _snapshot.ActiveRunProfile
+                    : _snapshot.State.ProfileName;
+                string displayStage = StateService.ResolveDisplayStageLabel(_snapshot);
+                isRapidCooldown = _snapshot.IsRunActive && StateService.IsRapidCooldownStage(displayStage);
                 stageText = string.Format(
                     CultureInfo.InvariantCulture,
                     "Run Progress  •  {0} ({1})",
-                    string.IsNullOrEmpty(_snapshot.State.ProfileName) ? "Custom" : _snapshot.State.ProfileName,
-                    _snapshot.State.Progress.ActiveStageLabel);
+                    string.IsNullOrEmpty(activeProf) ? "Custom" : activeProf,
+                    displayStage);
                 rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%   •   ETA: {1}", pct, _snapshot.State.Progress.EtaText);
             }
 
             int innerW = Math.Max(200, _liveProgressCard.Width - 32);
-            int rightW = 224;
+            int rightW = 204;
             int leftW = Math.Max(120, innerW - rightW - 8);
 
-            TextRenderer.DrawText(g, stageText, _sectionTitleFont, new Rectangle(16, 12, leftW, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, rightMeta, _badgeFont, new Rectangle(16 + leftW + 8, 12, rightW, 22), DarkTheme.AccentCyan, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                stageText,
+                _sectionTitleFont,
+                new Rectangle(16, 12, leftW, 22),
+                isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                rightMeta,
+                _badgeFont,
+                new Rectangle(16 + leftW + 8, 12, rightW, 22),
+                isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.AccentCyan,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             Rectangle barTrack = new Rectangle(16, 42, innerW, 12);
             using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
@@ -1391,7 +1442,9 @@ namespace Undervolty.App
             if (fillW > 6)
             {
                 Rectangle fillRect = new Rectangle(barTrack.X, barTrack.Y, fillW, barTrack.Height);
-                using (LinearGradientBrush lgb = new LinearGradientBrush(fillRect, DarkTheme.AccentCyan, DarkTheme.AccentGreen, LinearGradientMode.Horizontal))
+                Color barStart = isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+                Color barEnd = isRapidCooldown ? Color.FromArgb(251, 191, 36) : DarkTheme.AccentGreen;
+                using (LinearGradientBrush lgb = new LinearGradientBrush(fillRect, barStart, barEnd, LinearGradientMode.Horizontal))
                 {
                     DarkTheme.FillRoundedRect(g, lgb, fillRect, 6);
                 }
@@ -1947,6 +2000,12 @@ namespace Undervolty.App
                 _heroCoAvg.SubText = "Yielded on logon — open Tune & Deepen to resume";
                 _heroCoAvg.AccentColor = DarkTheme.AccentAmber;
             }
+            else if (_snapshot.IsRunActive && StateService.IsRapidCooldownStage(StateService.ResolveDisplayStageLabel(_snapshot)))
+            {
+                _heroCoAvg.ValueText = "Cooldown (CO=0)";
+                _heroCoAvg.SubText = "Rapid-crash settle — safely held at CO=0";
+                _heroCoAvg.AccentColor = DarkTheme.AccentAmber;
+            }
             else if (st.HasState)
             {
                 _heroCoAvg.ValueText = "In Progress";
@@ -2164,12 +2223,27 @@ namespace Undervolty.App
             }
             else if (_snapshot.IsRunActive)
             {
-                _lblTuneBanner.Text = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "ACTIVE RUN IN PROGRESS ({0} — {1}). Click 'Stop Active Run' anytime to safely reset CO=0 and pause.",
-                    string.IsNullOrEmpty(_snapshot.ActiveRunProfile) ? _snapshot.State.ProfileName : _snapshot.ActiveRunProfile,
-                    _snapshot.ActiveRunStage);
-                _lblTuneBanner.ForeColor = DarkTheme.AccentCyan;
+                string activeProf = string.IsNullOrEmpty(_snapshot.ActiveRunProfile) ? _snapshot.State.ProfileName : _snapshot.ActiveRunProfile;
+                if (string.IsNullOrEmpty(activeProf)) activeProf = "Custom";
+                string activeStage = StateService.ResolveDisplayStageLabel(_snapshot);
+                if (StateService.IsRapidCooldownStage(activeStage))
+                {
+                    _lblTuneBanner.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "SAFE COOLDOWN AT CO=0 ({0} — {1}). Protecting Windows recovery & motherboard boot-guard after rapid crashes.",
+                        activeProf,
+                        activeStage);
+                    _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
+                }
+                else
+                {
+                    _lblTuneBanner.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ACTIVE RUN IN PROGRESS ({0} — {1}). Click 'Stop Active Run' anytime to safely reset CO=0 and pause.",
+                        activeProf,
+                        activeStage);
+                    _lblTuneBanner.ForeColor = DarkTheme.AccentCyan;
+                }
             }
             else if (_snapshot.HealthState == TrayHealthState.Aborted)
             {
@@ -2194,7 +2268,7 @@ namespace Undervolty.App
                         CultureInfo.InvariantCulture,
                         "INTERRUPTED {0} RUN ({1}) — 'Resume Interrupted Run' is selected to pick right back up without losing Phases 0-1.",
                         _snapshot.State.ProfileName,
-                        _snapshot.State.Progress.ActiveStageLabel);
+                        StateService.ResolveDisplayStageLabel(_snapshot));
                 }
                 _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
             }

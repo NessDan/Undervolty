@@ -44,6 +44,7 @@ param(
     [string]$SimInitialOffsets = '',
     [string]$SimInjectRebootPhase = '',
     [switch]$SimInjectBaselineFail,
+    [switch]$SimInjectPhase2ZeroFail,
     [switch]$SimInjectPhase4CeilingFail,
     [double]$SimBclkMhz = 100.0,
     [string]$StatePathOverride = '',
@@ -390,10 +391,15 @@ function Update-RunProgress {
     $p1Total = $candCount * $p1PerCand
 
     $bsGran = [Math]::Max(1, [int](Get-Prop $cfg.Profile 'binarySearchStepGranularity' 2))
-    $estProbes = if ($bsGran -ge 5) { 2.5 } elseif ($bsGran -ge 4) { 3.0 } else { 3.5 }
-    $p2PerCore = $estProbes * ([int](Get-Prop $cfg.Profile 'binarySearchYcruncherSec' 60) +
-                        [int](Get-Prop $cfg.Profile 'binarySearchPrime95Sec' 60) +
-                        [int](Get-Prop $cfg.Profile 'binarySearchPulseSec' 30))
+    $estProbes = if ($bsGran -ge 5) { 3.0 } elseif ($bsGran -ge 4) { 3.5 } else { 4.5 }
+    $canarySec = [Math]::Max(0, [int](Get-Prop $cfg.Safety 'preStressCanarySec' 2))
+    $bsKizSec = [int](Get-Prop $cfg.Profile 'binarySearchYcruncherSec' 60)
+    $bsKagRaw = Get-Prop $cfg.Profile 'binarySearchYcruncherKagariSec' $null
+    $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
+    $p2PerProbe = $canarySec + $bsKagSec + $bsKizSec +
+                  [int](Get-Prop $cfg.Profile 'binarySearchPrime95Sec' 60) +
+                  [int](Get-Prop $cfg.Profile 'binarySearchPulseSec' 30)
+    $p2PerCore = $estProbes * $p2PerProbe
     $p2Total = $physCores * $p2PerCore
 
     $p3PerCore = 4.0 * [int](Get-Prop $cfg.Profile 'perfCurveBenchSec' 5)
@@ -443,7 +449,8 @@ function Update-RunProgress {
         for ($i = 0; $i -lt $physCores; $i++) {
             $c = Get-Prop $coresObj "$i" $null
             if ($null -ne $c -and (-not [bool](Get-Prop $c 'bsDone' $false))) {
-                $remSec += $p2PerCore
+                $remProbes = if ([bool](Get-Prop $c 'bsZeroVerified' $false)) { [Math]::Max(1.0, $estProbes - 1.0) } else { $estProbes }
+                $remSec += $remProbes * $p2PerProbe
             }
         }
     }
@@ -895,6 +902,9 @@ function Clamp-LoadedStateSafetyBounds {
                 -Message "Clamped loaded state CO bounds from [$curMin, $curMax] to safety ceiling [$clampedMin, $clampedMax]."
         }
         $coresMap = Get-Prop $State 'cores' $null
+        $stStatus = [string](Get-Prop $State 'status' '')
+        $stPhase = [string](Get-Prop $State 'currentPhase' '')
+        $combDone = [bool](Get-Prop (Get-Prop $State 'combined' $null) 'done' $false)
         if ($null -ne $coresMap) {
             foreach ($ck in @($coresMap.Keys)) {
                 $cs = $coresMap[$ck]
@@ -910,6 +920,57 @@ function Clamp-LoadedStateSafetyBounds {
                 $rl = Get-Prop $cs 'roughLimit' $null
                 if ($null -ne $rl -and [int]$rl -lt $clampedMin) {
                     $cs['roughLimit'] = $clampedMin
+                }
+
+                # Backfill v2.6.0 fields for legacy state.json on resume
+                if ($null -eq (Get-Prop $cs 'bsZeroVerified' $null)) {
+                    $cs['bsZeroVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $clampedMax) -le 0))
+                }
+                if ($null -eq (Get-Prop $cs 'bsPassVerified' $null)) {
+                    $cs['bsPassVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $clampedMax) -lt $clampedMax))
+                }
+                if (-not ($cs -is [System.Collections.IDictionary] -and $cs.Contains('canaryPassedForCo'))) {
+                    $cs['canaryPassedForCo'] = $null
+                }
+
+                # Enforce monotonic failedOffsets floor on resume so previously failed COs are never re-tested
+                $maxFail = Get-CoreMaxFailedOffset -CoreObj $cs
+                if ($null -ne $maxFail) {
+                    $mf = [int]$maxFail
+                    if ([int](Get-Prop $cs 'bsFailBound' ($clampedMin - 1)) -lt $mf) {
+                        $cs['bsFailBound'] = $mf
+                    }
+                    if ((-not [bool](Get-Prop $cs 'bsDone' $false)) -and [int](Get-Prop $cs 'bsPassBound' $clampedMax) -le $mf) {
+                        $cs['bsPassBound'] = $clampedMax
+                        $cs['bsPassVerified'] = $false
+                        if ($mf -ge 0) { $cs['bsZeroVerified'] = $false }
+                    }
+                    $dc = Get-Prop $cs 'deepCandidate' $null
+                    if ($null -ne $dc -and (-not [bool](Get-Prop $cs 'deepDone' $false))) {
+                        $fDeep = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset ([int]$dc) -CoMax $clampedMax
+                        if ($fDeep.FloorRaised) {
+                            $cs['deepCandidate'] = [int]$fDeep.Offset
+                            $cs['deepStageIdx'] = 0
+                            $cs['completedStageNames'] = @()
+                            $cs['fastScreenPassedForCo'] = $null
+                            $cs['canaryPassedForCo'] = $null
+                        }
+                    }
+                    $cc = Get-Prop $cs 'combinedCandidate' $null
+                    if ($null -ne $cc -and (-not $combDone)) {
+                        $fComb = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset ([int]$cc) -CoMax $clampedMax
+                        if ($fComb.FloorRaised) {
+                            $cs['combinedCandidate'] = [int]$fComb.Offset
+                        }
+                    }
+                    $fc = Get-Prop $cs 'finalRecommendedCo' $null
+                    if ($null -ne $fc -and $stStatus -eq 'RUNNING' -and $stPhase -eq 'Phase6_LongSoak') {
+                        $fFin = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset ([int]$fc) -CoMax $clampedMax
+                        if ($fFin.FloorRaised) {
+                            $cs['discoveredFinalCo'] = [int]$fFin.Offset
+                            $cs['finalRecommendedCo'] = [int]$fFin.Offset
+                        }
+                    }
                 }
             }
         }
@@ -970,6 +1031,8 @@ function Convert-StateForProfileUpgrade {
         if ($null -ne $prevComb) { $seed = [Math]::Max($seed, [int]$prevComb) }
         elseif ($null -ne $prevDeep) { $seed = [Math]::Max($seed, [int]$prevDeep) }
         $seed = [Math]::Max($coMin, [Math]::Min($coMax, $seed))
+        $seedFloor = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $seed -CoMax $coMax
+        $seed = [int]$seedFloor.Offset
 
         $cs['bsDone'] = $true
         $cs['perfCurveDone'] = $true
@@ -977,6 +1040,7 @@ function Convert-StateForProfileUpgrade {
         $cs['deepStageIdx'] = 0
         $cs['completedStageNames'] = @()
         $cs['fastScreenPassedForCo'] = $null
+        $cs['canaryPassedForCo'] = $null
         $cs['deepDone'] = $false
         $cs['deepIsolatedLimit'] = $null
         $cs['combinedCandidate'] = $null
@@ -1416,6 +1480,8 @@ function New-InitialState {
             bsPassBound           = $bsPass
             bsSeedOffset          = $bsSeed
             bsInitialized         = $false
+            bsZeroVerified        = $false
+            bsPassVerified        = $false
             bsDone                = $false
             roughLimit            = $null
             # Phase 3 clock stretching map
@@ -1429,6 +1495,7 @@ function New-InitialState {
             stageOrder            = @(0, 1, 2, 3, 4)
             completedStageNames   = @()
             fastScreenPassedForCo = $null
+            canaryPassedForCo     = $null
             deepDone              = $false
             deepIsolatedLimit     = $null
             # Phase 5 combined
@@ -1857,7 +1924,8 @@ function Record-FailureAndBackoff {
         [int]$AttributedCore = -1,
         [int]$FailedStageIdx = -1,
         [string]$TestName = '',
-        [int[]]$CandidateCores = @()
+        [int[]]$CandidateCores = @(),
+        [switch]$PreserveStageOrder
     )
     # Safety net: thermal caps must NEVER raise CO (adding voltage increases heat!)
     if ($ErrorType -eq 'THERMAL_LIMIT') {
@@ -1865,7 +1933,10 @@ function Record-FailureAndBackoff {
         return
     }
     $isHard = ($ErrorType -eq 'HARD_CRASH')
-    $step = if ($isHard) { [int]$cfg.Safety.hardCrashBackoffStep } else { [int]$cfg.Safety.softErrorBackoffStep }
+    $baseHardStep = [int]$cfg.Safety.hardCrashBackoffStep
+    $maxHardStep = [int](Get-Prop $cfg.Safety 'hardCrashBackoffMaxStep' 6)
+    $softStep = [int]$cfg.Safety.softErrorBackoffStep
+    $step = if ($isHard) { $baseHardStep } else { $softStep }
     $coMax = [int]$State.hardware.coMax
     $physCores = [int]$State.hardware.physicalCores
 
@@ -1907,6 +1978,7 @@ function Record-FailureAndBackoff {
         if ($isHard) {
             $cs['hardCrashes'] = [int](Get-Prop $cs 'hardCrashes' 0) + 1
             $cs['consecutiveCrashes'] = [int](Get-Prop $cs 'consecutiveCrashes' 0) + 1
+            $step = Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes ([int]$cs.consecutiveCrashes) -BaseStep $baseHardStep -MaxStep $maxHardStep
         } else {
             $cs['softErrors'] = [int](Get-Prop $cs 'softErrors' 0) + 1
         }
@@ -1918,7 +1990,7 @@ function Record-FailureAndBackoff {
         # jump aggressively upward toward coMax instead of stalling as a no-op!
         if ([int]$cs.consecutiveCrashes -ge [int]$cfg.Safety.maxConsecutiveCrashesPerCore) {
             $antiBootloopFired = $true
-            $bootloopJump = [Math]::Max(4, $step * 2)
+            $bootloopJump = [Math]::Max($step, $baseHardStep * 2)
             $safeUp = {
                 param($v)
                 if ($null -eq $v) { return 0 }
@@ -1931,6 +2003,7 @@ function Record-FailureAndBackoff {
                 -Message "Core $coreIdx reached $($cs.consecutiveCrashes) consecutive crashes; jumping safely upward toward CO=+$coMax (step=+$bootloopJump when >= 0)."
             $cs['bsFailBound'] = [Math]::Max(-1, [int](Get-Prop $cs 'bsFailBound' -1))
             $cs['bsPassBound'] = & $safeUp (Get-Prop $cs 'bsPassBound' 0)
+            $cs['bsPassVerified'] = $false
             $cs['roughLimit'] = & $safeUp (Get-Prop $cs 'roughLimit' 0)
             $cs['deepCandidate'] = & $safeUp (Get-Prop $cs 'deepCandidate' 0)
             if ($null -ne (Get-Prop $cs 'combinedCandidate' $null)) {
@@ -1956,6 +2029,7 @@ function Record-FailureAndBackoff {
                 for ($ci = 0; $ci -lt $physCores; $ci++) {
                     $State.cores["$ci"]['bsSeedOffset'] = $null
                     $State.cores["$ci"]['bsPassBound'] = $coMax
+                    $State.cores["$ci"]['bsPassVerified'] = $false
                 }
             }
             else {
@@ -1980,20 +2054,30 @@ function Record-FailureAndBackoff {
             if ($coreIdx -ge 0 -and $null -ne $CandidateOffset) {
                 $cs = $State.cores["$coreIdx"]
                 $off = [int]$CandidateOffset
-                if ($off -ge $coMax) {
+                $maxFail = Get-CoreMaxFailedOffset -CoreObj $cs
+                $effFail = if ($null -ne $maxFail) { [Math]::Max($off, [int]$maxFail) } else { $off }
+                if ($effFail -ge $coMax) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed isolated Phase 2 probe even at maximum positive offset CO=$coMax ($Reason)"
                 }
-                if ($off -gt [int]$cs.bsFailBound) { $cs['bsFailBound'] = $off }
-                if ($off -ge [int]$cs.bsPassBound) {
-                    $cs['bsPassBound'] = [Math]::Min($coMax, $off + $step)
+                if ($effFail -gt [int]$cs.bsFailBound) { $cs['bsFailBound'] = $effFail }
+                if ($effFail -ge [int]$cs.bsPassBound) {
+                    $cs['bsPassBound'] = $coMax
+                    $cs['bsPassVerified'] = $false
+                    if ($effFail -ge 0) { $cs['bsZeroVerified'] = $false }
                 }
             }
         }
         'Phase3_ClockStretchMap' {
             if ($coreIdx -ge 0 -and $null -ne $CandidateOffset) {
                 $cs = $State.cores["$coreIdx"]
-                $safeFloor = [Math]::Min($coMax, [int]$CandidateOffset + $step)
+                $proposedFloor = [Math]::Min($coMax, [int]$CandidateOffset + $step)
+                $fl3 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $proposedFloor -CoMax $coMax
+                if ($fl3.CeilingExhausted) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx failed Phase 3 at or above maximum positive offset CO=$coMax ($Reason)"
+                }
+                $safeFloor = [int]$fl3.Offset
                 $cs['roughLimit'] = [Math]::Max([int](Get-Prop $cs 'roughLimit' $safeFloor), $safeFloor)
                 $cs['perfKnee'] = [int]$cs.roughLimit
                 $cs['deepCandidate'] = [int]$cs.roughLimit
@@ -2013,34 +2097,44 @@ function Record-FailureAndBackoff {
                 } else {
                     [Math]::Min($coMax, $failedAt + $step)
                 }
+                $fl4 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $next -CoMax $coMax
+                if ($fl4.CeilingExhausted) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx monotonic failedOffsets floor ($($fl4.MaxFailed)) exhausted maximum positive offset CO=$coMax ($Reason)"
+                }
+                $next = [int]$fl4.Offset
 
-                # Killer-First Stage Ordering: put the stage that just killed this core FIRST on the next CO attempt!
-                $curOrder = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
-                $curPos = [int](Get-Prop $cs 'deepStageIdx' 0)
-                $killerIdx = if ($FailedStageIdx -ge 0 -and $FailedStageIdx -lt 5) {
-                    $FailedStageIdx
-                }
-                elseif ($curPos -ge 0 -and $curPos -lt $curOrder.Count) {
-                    [int]$curOrder[$curPos]
-                }
-                else {
-                    -1
-                }
-
-                if ($killerIdx -ge 0 -and $killerIdx -lt 5) {
-                    $newOrder = [System.Collections.Generic.List[int]]::new()
-                    $newOrder.Add($killerIdx)
-                    for ($si = 0; $si -lt 5; $si++) {
-                        if ($si -ne $killerIdx) { $newOrder.Add($si) }
+                # Killer-First Stage Ordering: put the stage that just killed this core FIRST on the next CO attempt
+                # (skipped when PreserveStageOrder is set, e.g., pre-stress canary catch before Stage 0)
+                if (-not $PreserveStageOrder) {
+                    $curOrder = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
+                    $curPos = [int](Get-Prop $cs 'deepStageIdx' 0)
+                    $killerIdx = if ($FailedStageIdx -ge 0 -and $FailedStageIdx -lt 5) {
+                        $FailedStageIdx
                     }
-                    $cs['lastFailedStageIdx'] = $killerIdx
-                    $cs['stageOrder'] = $newOrder.ToArray()
+                    elseif ($curPos -ge 0 -and $curPos -lt $curOrder.Count) {
+                        [int]$curOrder[$curPos]
+                    }
+                    else {
+                        -1
+                    }
+
+                    if ($killerIdx -ge 0 -and $killerIdx -lt 5) {
+                        $newOrder = [System.Collections.Generic.List[int]]::new()
+                        $newOrder.Add($killerIdx)
+                        for ($si = 0; $si -lt 5; $si++) {
+                            if ($si -ne $killerIdx) { $newOrder.Add($si) }
+                        }
+                        $cs['lastFailedStageIdx'] = $killerIdx
+                        $cs['stageOrder'] = $newOrder.ToArray()
+                    }
                 }
 
                 $cs['deepCandidate'] = $next
                 $cs['deepStageIdx'] = 0
                 $cs['completedStageNames'] = @()
                 $cs['fastScreenPassedForCo'] = $null
+                $cs['canaryPassedForCo'] = $null
 
                 $orderStr = (@(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))) -join ','
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CORE_BACKOFF' -Level 'WARN' `
@@ -2060,9 +2154,14 @@ function Record-FailureAndBackoff {
                 } else {
                     [Math]::Min($coMax, $failedAt + $step)
                 }
-                $cs['combinedCandidate'] = $next
+                $fl5 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $next -CoMax $coMax
+                if ($fl5.CeilingExhausted) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx monotonic failedOffsets floor ($($fl5.MaxFailed)) exhausted maximum positive offset CO=$coMax ($Reason)"
+                }
+                $cs['combinedCandidate'] = [int]$fl5.Offset
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF' -Level 'WARN' `
-                    -Message "Attributed combined failure to Core $coreIdx -> backed off to $next."
+                    -Message "Attributed combined failure to Core $coreIdx -> backed off by +$step to $($fl5.Offset)."
             }
             else {
                 $scopeCores = if (@($CandidateCores).Count -gt 0) {
@@ -2081,8 +2180,9 @@ function Record-FailureAndBackoff {
                 $toAdjust = @($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
                 foreach ($c in $toAdjust) {
                     $cs = $State.cores["$c"]
-                    $next = [Math]::Min($coMax, [int]$cs.combinedCandidate + $step)
-                    $cs['combinedCandidate'] = $next
+                    $propNext = [Math]::Min($coMax, [int]$cs.combinedCandidate + $step)
+                    $fl5u = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $propNext -CoMax $coMax
+                    $cs['combinedCandidate'] = [int]$fl5u.Offset
                 }
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF_UNATTRIBUTED' -Level 'WARN' `
                     -Message "Unattributed combined failure -> backed off most aggressive cores ($($toAdjust -join ',')) by +$step."
@@ -2104,10 +2204,16 @@ function Record-FailureAndBackoff {
                 } else {
                     [Math]::Min($coMax, $failedAt + [Math]::Max(1, $step))
                 }
+                $fl6 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $next -CoMax $coMax
+                if ($fl6.CeilingExhausted) {
+                    Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                        -Reason "Core $coreIdx monotonic failedOffsets floor ($($fl6.MaxFailed)) exhausted maximum positive offset CO=$coMax ($Reason)"
+                }
+                $next = [int]$fl6.Offset
                 $cs['discoveredFinalCo'] = $next
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF' -Level 'WARN' `
-                    -Message "Soak failure on Core $coreIdx -> adjusted finalRecommendedCo to $next."
+                    -Message "Soak failure on Core $coreIdx -> adjusted finalRecommendedCo by +$step to $next."
             }
             else {
                 $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].finalRecommendedCo -lt $coMax } | Sort-Object { [int]$State.cores["$_"].finalRecommendedCo })
@@ -2117,11 +2223,13 @@ function Record-FailureAndBackoff {
                 }
                 $c = $eligible[0]
                 $cs = $State.cores["$c"]
-                $next = [Math]::Min($coMax, [int]$cs.finalRecommendedCo + [Math]::Max(1, $step))
+                $propNext = [Math]::Min($coMax, [int]$cs.finalRecommendedCo + [Math]::Max(1, $step))
+                $fl6u = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $propNext -CoMax $coMax
+                $next = [int]$fl6u.Offset
                 $cs['discoveredFinalCo'] = $next
                 $cs['finalRecommendedCo'] = $next
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_BACKOFF_UNATTRIBUTED' -Level 'WARN' `
-                    -Message "Unattributed soak failure -> adjusted most aggressive Core $c to $next."
+                    -Message "Unattributed soak failure -> adjusted most aggressive Core $c by +$step to $next."
             }
             $State.soak['adjustments'] = [int](Get-Prop $State.soak 'adjustments' 0) + 1
             $minRemaining = [double]$cfg.Profile.soakTotalHours * 3600.0 * 0.25
@@ -2196,6 +2304,7 @@ function Resolve-InterruptedTest {
 
         $failedStageIdx = [int](Get-Prop $act 'stageCanonicalIdx' -1)
         $actTestName = [string](Get-Prop $act 'testName' '')
+        $isCanaryTest = ($actTestName -match '-Canary$')
         $partialSubset = @()
         if ($actTestName -match '^Combined-Partial-([\d_]+)$') {
             $partialSubset = @($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
@@ -2206,7 +2315,8 @@ function Resolve-InterruptedTest {
             -AttributedCore $forensics.AttributedCore `
             -FailedStageIdx $failedStageIdx `
             -TestName $actTestName `
-            -CandidateCores $partialSubset
+            -CandidateCores $partialSubset `
+            -PreserveStageOrder:$isCanaryTest
     }
     else {
         Write-RunEvent -Config $cfg -Phase $act.phase -EventType 'RESUME_INTERRUPTED' -Level 'INFO' `
@@ -2219,7 +2329,17 @@ function Resolve-InterruptedTest {
 function Wait-BootGraceCountdown {
     param([hashtable]$State = $null)
     if ($SkipBootGrace -or $Simulate) { return }
-    $settle = [int]$cfg.Safety.bootSettleWaitSec
+    $normalSettle = [int]$cfg.Safety.bootSettleWaitSec
+    $coolSec = [int](Get-Prop $cfg.Safety 'rapidRebootCooldownSec' 90)
+    $winMin = [int](Get-Prop $cfg.Safety 'rapidRebootWindowMin' 10)
+    $thresh = [int](Get-Prop $cfg.Safety 'rapidRebootThreshold' 2)
+    $crashHist = if ($null -ne $State) { @(Get-Prop $State 'crashHistory' @()) } else { @() }
+    $coolPlan = Get-RapidRebootCooldownPlan -CrashHistory $crashHist `
+        -NormalSettleSec $normalSettle -CooldownSec $coolSec `
+        -WindowMinutes $winMin -ThresholdCount $thresh
+    $settle = [int]$coolPlan.EffectiveSettleSec
+    $isRapidCooldown = [bool]$coolPlan.Triggered
+
     $grace = [int]$cfg.Safety.bootGraceCountdownSec
     $interactive = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
     $profLbl = if ($null -ne $State) { [string](Get-Prop $State 'profileName' $Profile) } else { $Profile }
@@ -2229,7 +2349,24 @@ function Wait-BootGraceCountdown {
     Write-Host "=================================================================" -ForegroundColor Cyan
     Write-Host "  Undervolty — AMD Ryzen AM5 Unattended Curve Optimizer Orchestrator" -ForegroundColor Cyan
     Write-Host "=================================================================" -ForegroundColor Cyan
-    Write-Host "Waiting ${settle}s for drivers/services to settle..." -ForegroundColor Gray
+
+    if ($isRapidCooldown) {
+        try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+        Write-RunEvent -Config $cfg -Phase $phaseLbl -EventType 'RAPID_REBOOT_COOLDOWN' -Level 'WARN' `
+            -Message "Rapid-crash cooldown activated (${settle}s at stock CO=0): $($coolPlan.RecentHardCrashes) hard crashes within $($coolPlan.WindowMinutes)m (threshold=$($coolPlan.Threshold)). Protecting Windows recovery & motherboard boot-guard." `
+            -Data $coolPlan
+        if ($null -ne $State) {
+            Update-RunProgress -State $State -ActiveStageLabel "Rapid-crash cooldown (${settle}s left) — CO=0 safe"
+            Save-State -State $State
+        }
+        Write-Host "Rapid-crash cooldown active (${settle}s at safe CO=0; $($coolPlan.RecentHardCrashes) hard crashes in $($coolPlan.WindowMinutes)m)..." -ForegroundColor Yellow
+        if ($interactive) {
+            Write-Host "Press [Q] or [Esc] anytime during cooldown to PAUSE safely at CO=0." -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Host "Waiting ${settle}s for drivers/services to settle..." -ForegroundColor Gray
+    }
 
     for ($s = $settle; $s -gt 0; $s--) {
         if ($null -ne $State -and (Test-StopRequested)) {
@@ -2239,8 +2376,25 @@ function Wait-BootGraceCountdown {
         if ($yd.ShouldYield -and $null -ne $State) {
             Invoke-Session0DesktopYieldPause -State $State -Phase $phaseLbl -Reason $yd.Reason
         }
+        if ($interactive -and $isRapidCooldown) {
+            try {
+                if ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    if ($key.Key -eq 'Q' -or $key.Key -eq 'Escape') {
+                        if ($null -ne $State) { Invoke-GracefulUserStop -State $State -Phase $phaseLbl }
+                        Write-Host "Paused by user request. Run scripts/Start-OverclockFinder.ps1 when ready to resume." -ForegroundColor Yellow
+                        exit 0
+                    }
+                }
+            } catch {}
+        }
         if ($s -eq $settle -or ($s % 5 -eq 0)) {
-            Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage "Boot settle (${s}s left) — CO=0 safe"
+            $hbStage = if ($isRapidCooldown) {
+                "Rapid-crash cooldown (${s}s left) — CO=0 safe"
+            } else {
+                "Boot settle (${s}s left) — CO=0 safe"
+            }
+            Set-ActiveRunHeartbeat -Config $cfg -ProfileName $profLbl -Stage $hbStage
         }
         Start-Sleep -Seconds 1
     }
@@ -2707,18 +2861,50 @@ function Invoke-FastSensitivityBattery {
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $coStr = "isolated:${Core}:${Offset}"
 
-    # 1. y-cruncher Kizuna (VT3 first so short Express probes never starve VT3!)
-    $bsYcSec = [int]$cfg.Profile.binarySearchYcruncherSec
-    $bsYcTests = if ($bsYcSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
-    $r1 = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
-        -DurationSec $bsYcSec `
-        -BinaryProfile Kizuna -Tests $bsYcTests -MemoryMB 384 `
-        -ThreadsPerCore $tpc -PhysicalCores $pc `
-        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-        -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
-    if (-not $r1.Passed) { return $r1 }
+    # 1. Fast 2s user-mode ALU/FPU canary (0-reboot catch + gentle C6 wake before heavy stress)
+    $canarySec = [Math]::Max(0, [int](Get-Prop $cfg.Safety 'preStressCanarySec' 2))
+    if ($canarySec -gt 0) {
+        $rCanary = Invoke-CoreMicroBenchCanary -Config $cfg -Core $Core -DurationSec $canarySec `
+            -ThreadsPerCore $tpc -PhysicalCores $pc `
+            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        if (-not $rCanary.Passed) {
+            if ([bool](Get-Prop $rCanary 'CanaryCaught' $false)) {
+                Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CANARY_CAUGHT' -Level 'WARN' `
+                    -Message "Core $Core CO=${Offset}: 0-reboot pre-stress canary caught instability before heavy load ($($rCanary.Reason))."
+            }
+            return $rCanary
+        }
+    }
 
-    # 2. Prime95 SSE_Huge (Peak single-core boost)
+    # 2. y-cruncher Kagari (AVX2 — higher boost clocks than AVX-512 on Zen 4/5)
+    $bsKizSec = [int]$cfg.Profile.binarySearchYcruncherSec
+    $bsKagRaw = Get-Prop $cfg.Profile 'binarySearchYcruncherKagariSec' $null
+    $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
+    if ($bsKagSec -gt 0) {
+        $bsKagTests = if ($bsKagSec -lt 16) { @('VT3') } elseif ($bsKagSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'N63') }
+        $rKag = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
+            -DurationSec $bsKagSec `
+            -BinaryProfile Kagari -Tests $bsKagTests -MemoryMB 384 `
+            -ThreadsPerCore $tpc -PhysicalCores $pc `
+            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        if (-not $rKag.Passed) { return $rKag }
+    }
+
+    # 3. y-cruncher Kizuna (AVX-512 — VT3 first so short Express probes never starve VT3!)
+    if ($bsKizSec -gt 0) {
+        $bsKizTests = if ($bsKizSec -lt 16) { @('VT3') } elseif ($bsKizSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
+        $r1 = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
+            -DurationSec $bsKizSec `
+            -BinaryProfile Kizuna -Tests $bsKizTests -MemoryMB 384 `
+            -ThreadsPerCore $tpc -PhysicalCores $pc `
+            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        if (-not $r1.Passed) { return $r1 }
+    }
+
+    # 4. Prime95 SSE_Huge (Peak single-core boost)
     $r2 = Invoke-Prime95Stress -Config $cfg -TargetCores @($Core) `
         -DurationSec ([int]$cfg.Profile.binarySearchPrime95Sec) `
         -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $pc `
@@ -2726,7 +2912,7 @@ function Invoke-FastSensitivityBattery {
         -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
     if (-not $r2.Passed) { return $r2 }
 
-    # 3. Low-load C-state / transient pulse
+    # 5. Low-load C-state / transient pulse
     $r3 = Invoke-PulseStress -Config $cfg -TargetCore $Core `
         -DurationSec ([int]$cfg.Profile.binarySearchPulseSec) `
         -ThreadsPerCore $tpc -PhysicalCores $pc `
@@ -2738,52 +2924,145 @@ function Invoke-FastSensitivityBattery {
 function Invoke-Phase2BinarySearch {
     param([Parameter(Mandatory)][hashtable]$State)
     Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PHASE_START' `
-        -Message "Phase 2: Isolated per-core binary search to bracket rough stability frontier."
+        -Message "Phase 2: Isolated per-core binary search (CO=0 sanity anchor + multi-vector AVX2/AVX-512/SSE/Pulse)."
 
     Apply-ActivePboEnvelope -State $State
     $physCores = [int]$State.hardware.physicalCores
     $gran = [Math]::Max(1, [int]$cfg.Profile.binarySearchStepGranularity)
     $coMin = [int]$State.hardware.coMin
-    $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -15)
+    $coMax = [int]$State.hardware.coMax
+    $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -10)
     $maxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchMaxStep' 10))
+    $isStartFromCurrent = [bool](Get-Prop $State 'startFromCurrentCo' $false)
+
+    if ($Simulate -and $SimInjectPhase2ZeroFail) {
+        $simS = Get-SmuSimulationState
+        if ($null -ne $simS) {
+            $simS.TrueCrashLimits[0] = 2
+            if ($simS.CombinedPenalty.Count -gt 0) { $simS.CombinedPenalty[0] = -2 }
+        }
+    }
 
     for ($k = 0; $k -lt $physCores; $k++) {
         $cs = $State.cores["$k"]
         if ([bool](Get-Prop $cs 'bsDone' $false)) { continue }
 
-        Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
-            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), coMin=$coMin, maxStep=$maxStep)..."
+        # Backfill v2.6.0 fields for legacy states cleanly
+        if ($null -eq (Get-Prop $cs 'bsZeroVerified' $null)) {
+            $cs['bsZeroVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $coMax) -le 0))
+        }
+        if ($null -eq (Get-Prop $cs 'bsPassVerified' $null)) {
+            $cs['bsPassVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $coMax) -lt $coMax))
+        }
 
-        while (([int]$cs.bsPassBound - [int]$cs.bsFailBound) -gt $gran) {
-            $seedOff = Get-Prop $cs 'bsSeedOffset' $null
-            if (-not [bool](Get-Prop $cs 'bsInitialized' $false)) {
-                if ($null -ne $seedOff) {
-                    $seedVal = [int]$seedOff
-                    $probe = if ($seedVal -le $coMin) {
-                        $coMin
-                    } else {
-                        [Math]::Max($coMin, [Math]::Min([int]$cs.bsPassBound - 1, $seedVal - $gran))
-                    }
+        Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
+            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep)..."
+
+        while ($true) {
+            # 1. Enforce monotonic failedOffsets floor before selecting next probe
+            $maxFail = Get-CoreMaxFailedOffset -CoreObj $cs
+            if ($null -ne $maxFail) {
+                $mfInt = [int]$maxFail
+                if ($mfInt -ge $coMax) {
+                    Stop-RunForBaselineInstability -State $State -Phase 'Phase2_BinarySearch' `
+                        -Reason "Core $k failed isolated Phase 2 at or above maximum positive offset CO=$coMax (maxFailed=$mfInt)."
                 }
-                else {
-                    $probe = [Math]::Max($coMin, $initProbe)
+                if ($mfInt -gt [int]$cs.bsFailBound) {
+                    $cs['bsFailBound'] = $mfInt
+                }
+                if ([int]$cs.bsPassBound -le $mfInt) {
+                    $cs['bsPassBound'] = $coMax
+                    $cs['bsPassVerified'] = $false
+                    if ($mfInt -ge 0) { $cs['bsZeroVerified'] = $false }
+                }
+            }
+
+            $failB = [int]$cs.bsFailBound
+            $passB = [int]$cs.bsPassBound
+            $zeroVerified = [bool](Get-Prop $cs 'bsZeroVerified' $false)
+            $passVerified = [bool](Get-Prop $cs 'bsPassVerified' $false)
+
+            # 2. Termination check: ONLY finish once bsPassBound is genuinely verified!
+            if ($passVerified -and (($passB - $failB) -le $gran -or $passB -le $coMin)) {
+                break
+            }
+
+            $seedOff = Get-Prop $cs 'bsSeedOffset' $null
+            $isNegSeeded = $isStartFromCurrent -and ($null -ne $seedOff) -and ([int]$seedOff -le 0)
+            $isZeroAnchor = $false
+
+            # 3. Probe selection
+            if (-not $isNegSeeded -and (-not $zeroVerified) -and $failB -lt 0 -and $passB -ge 0) {
+                # Isolated CO=0 sanity anchor before probing negative offsets
+                $probe = 0
+                $isZeroAnchor = $true
+                $cs['bsInitialized'] = $true
+            }
+            elseif (-not $passVerified -and $failB -ge 0) {
+                # CO=0 (or positive offset) failed: anchor upper ceiling [1..coMax] in 1 shot with 0 negative crashes
+                $probe = $coMax
+                $cs['bsInitialized'] = $true
+            }
+            elseif (-not [bool](Get-Prop $cs 'bsInitialized' $false) -and $isNegSeeded) {
+                $seedVal = [int]$seedOff
+                $probe = if ($seedVal -le $coMin) {
+                    $coMin
+                } else {
+                    [Math]::Max($coMin, [Math]::Min($passB - 1, $seedVal - $gran))
+                }
+                if ($probe -lt ($passB - $maxStep)) {
+                    $probe = [Math]::Max($coMin, $passB - $maxStep)
                 }
                 $cs['bsInitialized'] = $true
             }
+            elseif ($failB -lt $coMin) {
+                # Bounded descending staircase (never jumps deeper than maxStep before hitting a failure floor)
+                $stepDown = if ($passB -eq 0 -and $initProbe -lt 0) {
+                    [Math]::Min($maxStep, [Math]::Max(2, [Math]::Abs($initProbe)))
+                } else {
+                    $maxStep
+                }
+                $probe = [Math]::Max($coMin, $passB - $stepDown)
+                $cs['bsInitialized'] = $true
+            }
             else {
-                $mid = [int][Math]::Floor(([int]$cs.bsFailBound + [int]$cs.bsPassBound) / 2.0)
-                if ([int]$cs.bsFailBound -lt $coMin -and $mid -lt ([int]$cs.bsPassBound - $maxStep)) {
-                    $probe = [Math]::Max($coMin, [int]$cs.bsPassBound - $maxStep)
+                # Bisection within (failB, passB]
+                if (-not $passVerified -and ($passB - $failB) -le $gran) {
+                    $probe = $passB
                 }
                 else {
-                    $probe = $mid
+                    $mid = [int][Math]::Floor(($failB + $passB) / 2.0)
+                    if ($passVerified -and $mid -lt ($passB - $maxStep)) {
+                        $probe = [Math]::Max($failB + 1, $passB - $maxStep)
+                    }
+                    else {
+                        $probe = $mid
+                    }
                 }
             }
-            # Avoid re-testing boundary
-            if ($probe -le [int]$cs.bsFailBound) { $probe = [int]$cs.bsFailBound + 1 }
-            if ($probe -ge [int]$cs.bsPassBound) { break }
 
-            Update-RunProgress -State $State -ActiveStageLabel "Phase 2: Core $k Binary Search (CO=$probe)"
+            # 4. Final clamp strictly above failB and within coMax
+            $probe = [Math]::Max($failB + 1, [Math]::Min($coMax, $probe))
+            if ($probe -ge $passB) {
+                if ($passVerified) { break }
+                $probe = $passB
+            }
+            if ($probe -le $failB) {
+                if ($passVerified) { break }
+                Stop-RunForBaselineInstability -State $State -Phase 'Phase2_BinarySearch' `
+                    -Reason "Core $k exhausted valid Phase 2 bracket (failB=$failB, passB=$passB, coMax=$coMax)."
+            }
+
+            $stageLbl = if ($isZeroAnchor) {
+                "Phase 2: Core $k CO=0 Sanity Anchor"
+            }
+            elseif ($probe -gt 0) {
+                "Phase 2: Core $k Positive Bracket (CO=+$probe)"
+            }
+            else {
+                "Phase 2: Core $k Binary Search (CO=$probe)"
+            }
+            Update-RunProgress -State $State -ActiveStageLabel $stageLbl
             Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PROBE' `
                 -Message "Core $k isolated probe at CO=$probe (bracket ($($cs.bsFailBound), $($cs.bsPassBound)])..."
 
@@ -2808,6 +3087,8 @@ function Invoke-Phase2BinarySearch {
             }
             elseif ($res.Passed) {
                 $cs['bsPassBound'] = $probe
+                $cs['bsPassVerified'] = $true
+                if ($probe -le 0) { $cs['bsZeroVerified'] = $true }
                 $cs['consecutiveCrashes'] = 0
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PROBE_PASS' -Level 'SUCCESS' `
                     -Message "Core $k PASSED CO=$probe (peakTemp=$($res.PeakTempC)C, stretch=$($res.MinStretchRatio))."
@@ -2875,8 +3156,14 @@ function Invoke-Phase3ClockStretchMap {
         }
 
         $coreFailedInPhase3 = $false
+        $maxFailP3 = Get-CoreMaxFailedOffset -CoreObj $cs
         foreach ($co in $orderedPts) {
             if ($doneCo -contains $co) { continue }
+            if ($null -ne $maxFailP3 -and $co -le [int]$maxFailP3) {
+                Write-RunEvent -Config $cfg -Phase 'Phase3_ClockStretchMap' -EventType 'FAILED_OFFSET_FLOOR_ENFORCED' -Level 'INFO' `
+                    -Message "Core $k skipping Phase 3 point CO=$co (<= monotonic failedOffsets floor $maxFailP3)."
+                continue
+            }
             if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase3_ClockStretchMap' }
             Update-RunProgress -State $State -ActiveStageLabel "Phase 3: Core $k Stretch Map (CO=$co)"
             Begin-GuardedTest -State $State -Phase 'Phase3_ClockStretchMap' -TestName "StretchMap-Core$k-CO$co" `
@@ -2938,7 +3225,13 @@ function Invoke-Phase3ClockStretchMap {
 
         $cs['perfKnee'] = $kneeCo
         $cs['perfCurveDone'] = $true
-        $cs['deepCandidate'] = [Math]::Max([int]$cs.roughLimit, $kneeCo)
+        $p4StartProp = [Math]::Max([int]$cs.roughLimit, $kneeCo)
+        $p4Floor = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $p4StartProp -CoMax ([int]$State.hardware.coMax)
+        if ($p4Floor.CeilingExhausted) {
+            Stop-RunForBaselineInstability -State $State -Phase 'Phase3_ClockStretchMap' `
+                -Reason "Core $k monotonic failedOffsets floor ($($p4Floor.MaxFailed)) exhausted maximum positive offset CO=$($State.hardware.coMax)."
+        }
+        $cs['deepCandidate'] = [int]$p4Floor.Offset
         Update-RunProgress -State $State -ActiveStageLabel "Phase 3: Core $k knee = $kneeCo"
         Save-State -State $State
 
@@ -3000,6 +3293,24 @@ function Invoke-Phase4DeepIsolated {
         }
 
         while (-not [bool](Get-Prop $cs 'deepDone' $false)) {
+            $coMaxP4 = [int]$State.hardware.coMax
+            $floorP4 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset ([int]$cs.deepCandidate) -CoMax $coMaxP4
+            if ($floorP4.CeilingExhausted) {
+                Stop-RunForBaselineInstability -State $State -Phase 'Phase4_DeepIsolated' `
+                    -Reason "Core $k monotonic failedOffsets floor ($($floorP4.MaxFailed)) exhausted maximum positive offset CO=$coMaxP4."
+            }
+            if ($floorP4.FloorRaised) {
+                $oldP4Cand = [int]$cs.deepCandidate
+                $cs['deepCandidate'] = [int]$floorP4.Offset
+                $cs['deepStageIdx'] = 0
+                $cs['completedStageNames'] = @()
+                $cs['fastScreenPassedForCo'] = $null
+                $cs['canaryPassedForCo'] = $null
+                Save-State -State $State
+                Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'FAILED_OFFSET_FLOOR_ENFORCED' -Level 'WARN' `
+                    -Message "Core $k deepCandidate raised from $oldP4Cand -> $($floorP4.Offset) to stay strictly above failedOffsets floor ($($floorP4.MaxFailed))."
+            }
+
             $cand = [int]$cs.deepCandidate
             $stagePos = [int](Get-Prop $cs 'deepStageIdx' 0)
             $order = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
@@ -3018,6 +3329,41 @@ function Invoke-Phase4DeepIsolated {
             }
 
             $coStr = "isolated:${k}:${cand}"
+
+            # 1-shot 2s user-mode ALU/FPU canary per new (Core, cand) before fast-fail screen / Stage 0
+            $canarySecP4 = [Math]::Max(0, [int](Get-Prop $cfg.Safety 'preStressCanarySec' 2))
+            $canaryDoneCo = Get-Prop $cs 'canaryPassedForCo' $null
+            if ($canarySecP4 -gt 0 -and $stagePos -eq 0 -and ($null -eq $canaryDoneCo -or [int]$canaryDoneCo -ne $cand)) {
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k CO=$cand Pre-Stress Canary (${canarySecP4}s)"
+                Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-Canary" `
+                    -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx -1
+                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
+                $cRes = Invoke-CoreMicroBenchCanary -Config $cfg -Core $k -DurationSec $canarySecP4 `
+                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                Reset-SmuCo -Config $cfg | Out-Null
+                End-GuardedTest -State $State
+                if ($cRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $cRes.Reason }
+                if ($cRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
+
+                if (-not $cRes.Passed) {
+                    if ($cRes.Status -eq 'THERMAL_LIMIT') {
+                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase4_DeepIsolated' -Reason $cRes.Reason)
+                        continue
+                    }
+                    Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'CANARY_CAUGHT' -Level 'WARN' `
+                        -Message "Core $k CO=${cand}: 0-reboot pre-stress canary caught instability before heavy gauntlet ($($cRes.Reason))."
+                    $cs['canaryPassedForCo'] = $null
+                    Record-FailureAndBackoff -State $State -Phase 'Phase4_DeepIsolated' `
+                        -Reason "Pre-stress canary (${canarySecP4}s): $($cRes.Reason)" -ErrorType $cRes.Status `
+                        -TargetCore $k -CandidateOffset $cand -AttributedCore $cRes.OffendingCore `
+                        -FailedStageIdx -1 -PreserveStageOrder
+                    continue
+                }
+                $cs['canaryPassedForCo'] = $cand
+                Save-State -State $State
+            }
 
             # Killer-First Fast-Fail Screening Slice (Overnight / FullWeek where stages > 300s):
             # When a prior stage already killed this core (lastFailedStageIdx in 0..4), run THAT killer stage FIRST (45s)
@@ -3194,14 +3540,49 @@ function Invoke-Phase5CombinedValidation {
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $allCores = @(0..($physCores - 1))
 
-    # Ensure combinedCandidate initialized
+    # Ensure combinedCandidate initialized and strictly above monotonic failedOffsets floor
+    $coMaxP5 = [int]$State.hardware.coMax
     for ($i = 0; $i -lt $physCores; $i++) {
-        if ($null -eq (Get-Prop $State.cores["$i"] 'combinedCandidate' $null)) {
-            $State.cores["$i"]['combinedCandidate'] = [int](Get-Prop $State.cores["$i"] 'deepIsolatedLimit' 0)
+        $csInit = $State.cores["$i"]
+        if ($null -eq (Get-Prop $csInit 'combinedCandidate' $null)) {
+            $csInit['combinedCandidate'] = [int](Get-Prop $csInit 'deepIsolatedLimit' 0)
+        }
+        $fl5Init = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csInit -ProposedOffset ([int]$csInit.combinedCandidate) -CoMax $coMaxP5
+        if ($fl5Init.CeilingExhausted) {
+            Stop-RunForBaselineInstability -State $State -Phase 'Phase5_CombinedValidation' `
+                -Reason "Core $i monotonic failedOffsets floor ($($fl5Init.MaxFailed)) exhausted maximum positive offset CO=$coMaxP5 entering Phase 5."
+        }
+        if ($fl5Init.FloorRaised) {
+            $oldC5 = [int]$csInit.combinedCandidate
+            $csInit['combinedCandidate'] = [int]$fl5Init.Offset
+            Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'FAILED_OFFSET_FLOOR_ENFORCED' -Level 'WARN' `
+                -Message "Core $i combinedCandidate raised from $oldC5 -> $($fl5Init.Offset) to stay strictly above failedOffsets floor ($($fl5Init.MaxFailed))."
         }
     }
 
     while (-not [bool](Get-Prop $State.combined 'done' $false)) {
+        $floorRaisedP5 = $false
+        for ($ci5 = 0; $ci5 -lt $physCores; $ci5++) {
+            $cs5 = $State.cores["$ci5"]
+            $fl5Loop = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs5 -ProposedOffset ([int]$cs5.combinedCandidate) -CoMax $coMaxP5
+            if ($fl5Loop.CeilingExhausted) {
+                Stop-RunForBaselineInstability -State $State -Phase 'Phase5_CombinedValidation' `
+                    -Reason "Core $ci5 monotonic failedOffsets floor ($($fl5Loop.MaxFailed)) exhausted maximum positive offset CO=$coMaxP5."
+            }
+            if ($fl5Loop.FloorRaised) {
+                $oldC5Loop = [int]$cs5.combinedCandidate
+                $cs5['combinedCandidate'] = [int]$fl5Loop.Offset
+                $floorRaisedP5 = $true
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'FAILED_OFFSET_FLOOR_ENFORCED' -Level 'WARN' `
+                    -Message "Core $ci5 combinedCandidate raised from $oldC5Loop -> $($fl5Loop.Offset) to stay strictly above failedOffsets floor ($($fl5Loop.MaxFailed))."
+            }
+        }
+        if ($floorRaisedP5) {
+            $State.combined['stageIdx'] = 0
+            $State.combined['rotateCoreIdx'] = 0
+            Save-State -State $State
+        }
+
         $map = Get-CombinedOffsetMap -State $State
         $coStr = Format-CoMapString -Map $map
         $stage = [int](Get-Prop $State.combined 'stageIdx' 0)
@@ -3316,6 +3697,7 @@ function Invoke-Phase5CombinedValidation {
                 $cs['discoveredFinalCo'] = $discCo
                 $cs['userAdjustCo'] = 0
                 $cs['finalRecommendedCo'] = Resolve-EffectiveCoreCo -DiscoveredFinalCo $discCo -UserSafetyAddCo 0 -UserAdjustCo 0
+                $cs['consecutiveCrashes'] = 0
             }
             $State.combined['done'] = $true
             Update-RunProgress -State $State -ActiveStageLabel 'Phase 5 Passed — Locking Limits'
@@ -3371,7 +3753,27 @@ function Invoke-Phase6LongSoak {
     # Safety cap for simulation speed (still runs full soak cycle logic!)
     $simLoops = 0
 
+    $coMaxP6 = [int]$State.hardware.coMax
     while ([double]$State.soak.cleanSecondsElapsed -lt $targetSec) {
+        $floorRaisedP6 = $false
+        for ($ci6 = 0; $ci6 -lt $physCores; $ci6++) {
+            $cs6 = $State.cores["$ci6"]
+            $fl6Loop = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs6 -ProposedOffset ([int]$cs6.finalRecommendedCo) -CoMax $coMaxP6
+            if ($fl6Loop.CeilingExhausted) {
+                Stop-RunForBaselineInstability -State $State -Phase 'Phase6_LongSoak' `
+                    -Reason "Core $ci6 monotonic failedOffsets floor ($($fl6Loop.MaxFailed)) exhausted maximum positive offset CO=$coMaxP6 in Phase 6."
+            }
+            if ($fl6Loop.FloorRaised) {
+                $oldC6 = [int]$cs6.finalRecommendedCo
+                $cs6['discoveredFinalCo'] = [int]$fl6Loop.Offset
+                $cs6['finalRecommendedCo'] = [int]$fl6Loop.Offset
+                $floorRaisedP6 = $true
+                Write-RunEvent -Config $cfg -Phase 'Phase6_LongSoak' -EventType 'FAILED_OFFSET_FLOOR_ENFORCED' -Level 'WARN' `
+                    -Message "Core $ci6 finalRecommendedCo raised from $oldC6 -> $($fl6Loop.Offset) to stay strictly above failedOffsets floor ($($fl6Loop.MaxFailed))."
+            }
+        }
+        if ($floorRaisedP6) { Save-State -State $State }
+
         $map = Get-CombinedOffsetMap -State $State -UseFinal
         $coStr = Format-CoMapString -Map $map
         $cyc = [int](Get-Prop $State.soak 'cycleIdx' 0)
