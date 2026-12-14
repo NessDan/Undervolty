@@ -113,6 +113,7 @@ namespace Undervolty.App
         private bool _isX3d;
         private bool _stockOverridePreview;
         private int _hoverHitIndex;
+        private int _pressedHitIndex;
         private string _activeProfileLabel;
 
         public event EventHandler<CoreNudgeEventArgs> CoreNudged;
@@ -131,6 +132,7 @@ namespace Undervolty.App
             _cores = new List<CoreRecord>();
             _pendingCoreAdjust = new Dictionary<int, int>();
             _hoverHitIndex = -1;
+            _pressedHitIndex = -1;
         }
 
         public void SetData(List<CoreRecord> cores, int pendingSafetyAddCo, Dictionary<int, int> pendingCoreAdjust, bool isDualCcd, bool isX3d, bool stockOverridePreview)
@@ -148,6 +150,7 @@ namespace Undervolty.App
             _stockOverridePreview = stockOverridePreview;
             _activeProfileLabel = activeProfileLabel ?? string.Empty;
             _hoverHitIndex = -1;
+            _pressedHitIndex = -1;
             Invalidate();
         }
 
@@ -192,13 +195,46 @@ namespace Undervolty.App
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            if (_hoverHitIndex != -1)
+            if (_hoverHitIndex != -1 || _pressedHitIndex != -1)
             {
                 _hoverHitIndex = -1;
+                _pressedHitIndex = -1;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int found = -1;
+                for (int i = 0; i < _hitButtons.Count; i++)
+                {
+                    if (_hitButtons[i].Rect.Contains(e.Location))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found != _pressedHitIndex)
+                {
+                    _pressedHitIndex = found;
+                    Invalidate();
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressedHitIndex != -1)
+            {
+                _pressedHitIndex = -1;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -431,8 +467,8 @@ namespace Undervolty.App
                 int plusHitIdx = _hitButtons.Count;
                 _hitButtons.Add(new HitButton { Rect = plusRect, CoreIndex = cr.LogicalCore, Delta = 1 });
 
-                DrawMiniNudgeButton(g, minusRect, "-", _hoverHitIndex == minusHitIdx);
-                DrawMiniNudgeButton(g, plusRect, "+", _hoverHitIndex == plusHitIdx);
+                DrawMiniNudgeButton(g, minusRect, "-", _hoverHitIndex == minusHitIdx, _pressedHitIndex == minusHitIdx);
+                DrawMiniNudgeButton(g, plusRect, "+", _hoverHitIndex == plusHitIdx, _pressedHitIndex == plusHitIdx);
 
                 string adjTxt = adj == 0 ? "0" : StateService.FormatSigned(adj);
                 Color adjCol = adj == 0 ? DarkTheme.TextMuted : (adj > 0 ? DarkTheme.AccentGreen : DarkTheme.AccentAmber);
@@ -478,15 +514,20 @@ namespace Undervolty.App
             TextRenderer.DrawText(g, text, _headerFont, new Rectangle(x, y, w, h), DarkTheme.TextMuted, align | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
-        private void DrawMiniNudgeButton(Graphics g, Rectangle rect, string symbol, bool hovered)
+        private void DrawMiniNudgeButton(Graphics g, Rectangle rect, string symbol, bool hovered, bool pressed)
         {
-            using (SolidBrush bg = new SolidBrush(hovered ? DarkTheme.AccentCyan : DarkTheme.BgElevated))
-            using (Pen border = new Pen(hovered ? DarkTheme.AccentCyan : DarkTheme.BorderBright, 1))
+            Rectangle drawRect = pressed ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
+            Color bgCol = pressed
+                ? DarkTheme.BlendColor(DarkTheme.AccentCyan, Color.Black, 0.22f)
+                : (hovered ? DarkTheme.AccentCyan : DarkTheme.BgElevated);
+            Color bdCol = (pressed || hovered) ? DarkTheme.AccentCyan : DarkTheme.BorderBright;
+            using (SolidBrush bg = new SolidBrush(bgCol))
+            using (Pen border = new Pen(bdCol, 1))
             {
-                DarkTheme.FillRoundedRect(g, bg, rect, 4);
-                DarkTheme.DrawRoundedRect(g, border, rect, 4);
+                DarkTheme.FillRoundedRect(g, bg, drawRect, 4);
+                DarkTheme.DrawRoundedRect(g, border, drawRect, 4);
             }
-            TextRenderer.DrawText(g, symbol, _cellBoldFont, rect, hovered ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, symbol, _cellBoldFont, drawRect, (pressed || hovered) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         protected override void Dispose(bool disposing)
@@ -511,6 +552,7 @@ namespace Undervolty.App
         private readonly Font _descFont;
         private readonly Font _badgeFont;
         private bool _hovered;
+        private bool _pressed;
         private bool _selected;
 
         public string ProfileKey { get; set; }
@@ -554,8 +596,29 @@ namespace Undervolty.App
         protected override void OnMouseLeave(EventArgs e)
         {
             _hovered = false;
+            _pressed = false;
             Invalidate();
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                _pressed = true;
+                Invalidate();
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressed)
+            {
+                _pressed = false;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -564,12 +627,32 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle card = new Rectangle(1, 1, Width - 3, Height - 3);
-            Color bgCol = _selected ? Color.FromArgb(24, 38, 58) : (_hovered ? DarkTheme.BgCardHover : DarkTheme.BgCard);
-            Color bdCol = _selected ? DarkTheme.AccentCyan : (_hovered ? DarkTheme.BorderBright : DarkTheme.Border);
+            int py = _pressed ? 1 : 0;
+            Rectangle card = new Rectangle(1, 1 + py, Width - 3, Height - 4);
+            Color bgCol;
+            Color bdCol;
+            float bdWidth = _selected ? 2.0f : (_hovered || _pressed ? 1.5f : 1.0f);
+            if (_selected)
+            {
+                bgCol = _pressed ? Color.FromArgb(18, 30, 48) : (_hovered ? Color.FromArgb(32, 50, 76) : Color.FromArgb(24, 38, 58));
+                bdCol = _hovered ? DarkTheme.BlendColor(DarkTheme.AccentCyan, Color.White, 0.32f) : DarkTheme.AccentCyan;
+            }
+            else
+            {
+                bgCol = _pressed ? DarkTheme.BgElevated : (_hovered ? DarkTheme.BgCardHover : DarkTheme.BgCard);
+                bdCol = _pressed ? DarkTheme.AccentCyan : (_hovered ? Color.FromArgb(145, DarkTheme.AccentCyan) : DarkTheme.Border);
+            }
+
+            if (_hovered && !_pressed)
+            {
+                using (Pen halo = new Pen(Color.FromArgb(_selected ? 45 : 28, DarkTheme.AccentCyan), 1.0f))
+                {
+                    DarkTheme.DrawRoundedRect(g, halo, new Rectangle(0, 0, Width - 1, Height - 2), 11);
+                }
+            }
 
             using (SolidBrush bg = new SolidBrush(bgCol))
-            using (Pen border = new Pen(bdCol, _selected ? 2.0f : 1.0f))
+            using (Pen border = new Pen(bdCol, bdWidth))
             {
                 DarkTheme.FillRoundedRect(g, bg, card, 10);
                 DarkTheme.DrawRoundedRect(g, border, card, 10);
@@ -577,18 +660,17 @@ namespace Undervolty.App
 
             if (!string.IsNullOrEmpty(BadgeText))
             {
-                Rectangle badgeRect = new Rectangle(14, 12, Width - 28, 20);
                 using (SolidBrush bb = new SolidBrush(Color.FromArgb(34, BadgeColor)))
                 {
-                    DarkTheme.FillRoundedRect(g, bb, new Rectangle(14, 12, Math.Min(Width - 28, 146), 20), 5);
+                    DarkTheme.FillRoundedRect(g, bb, new Rectangle(14, 12 + py, Math.Min(Width - 28, 146), 20), 5);
                 }
-                TextRenderer.DrawText(g, BadgeText, _badgeFont, new Rectangle(18, 12, Math.Min(Width - 36, 140), 20), BadgeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, BadgeText, _badgeFont, new Rectangle(18, 12 + py, Math.Min(Width - 36, 140), 20), BadgeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
 
-            TextRenderer.DrawText(g, ProfileKey, _titleFont, new Rectangle(14, 38, Width - 28, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, DurationText, _timeFont, new Rectangle(14, 66, Width - 28, 22), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, BufferText, _badgeFont, new Rectangle(14, 88, Width - 28, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, DescriptionText, _descFont, new Rectangle(14, 110, Width - 28, Height - 120), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, ProfileKey, _titleFont, new Rectangle(14, 38 + py, Width - 28, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, DurationText, _timeFont, new Rectangle(14, 66 + py, Width - 28, 22), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, BufferText, _badgeFont, new Rectangle(14, 88 + py, Width - 28, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, DescriptionText, _descFont, new Rectangle(14, 110 + py, Width - 28, Height - 122), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
 
         protected override void Dispose(bool disposing)
@@ -709,6 +791,7 @@ namespace Undervolty.App
         private readonly List<RowCopyHit> _copyHits;
         private List<RunHistoryEntry> _entries;
         private int _hoverHit;
+        private int _pressedHit;
 
         public event EventHandler<HistoryCopyEventArgs> CopyBiosClicked;
 
@@ -724,12 +807,14 @@ namespace Undervolty.App
             _copyHits = new List<RowCopyHit>();
             _entries = new List<RunHistoryEntry>();
             _hoverHit = -1;
+            _pressedHit = -1;
         }
 
         public void SetEntries(List<RunHistoryEntry> entries)
         {
             _entries = entries ?? new List<RunHistoryEntry>();
             _hoverHit = -1;
+            _pressedHit = -1;
             Invalidate();
         }
 
@@ -755,13 +840,46 @@ namespace Undervolty.App
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            if (_hoverHit != -1)
+            if (_hoverHit != -1 || _pressedHit != -1)
             {
                 _hoverHit = -1;
+                _pressedHit = -1;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int found = -1;
+                for (int i = 0; i < _copyHits.Count; i++)
+                {
+                    if (_copyHits[i].Rect.Contains(e.Location))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found != _pressedHit)
+                {
+                    _pressedHit = found;
+                    Invalidate();
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressedHit != -1)
+            {
+                _pressedHit = -1;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -879,14 +997,20 @@ namespace Undervolty.App
                 int hitIdx = _copyHits.Count;
                 _copyHits.Add(new RowCopyHit { Rect = btnRect, Entry = item });
                 bool hov = (_hoverHit == hitIdx);
+                bool prs = (_pressedHit == hitIdx);
+                Rectangle drawBtnRect = prs ? new Rectangle(btnRect.X, btnRect.Y + 1, btnRect.Width, btnRect.Height) : btnRect;
+                Color btnBg = prs
+                    ? DarkTheme.BlendColor(DarkTheme.AccentCyan, Color.Black, 0.22f)
+                    : (hov ? DarkTheme.AccentCyan : DarkTheme.BgElevated);
+                Color btnBd = (prs || hov) ? DarkTheme.AccentCyan : DarkTheme.BorderBright;
 
-                using (SolidBrush bb = new SolidBrush(hov ? DarkTheme.AccentCyan : DarkTheme.BgElevated))
-                using (Pen bp = new Pen(hov ? DarkTheme.AccentCyan : DarkTheme.BorderBright, 1))
+                using (SolidBrush bb = new SolidBrush(btnBg))
+                using (Pen bp = new Pen(btnBd, 1))
                 {
-                    DarkTheme.FillRoundedRect(g, bb, btnRect, 5);
-                    DarkTheme.DrawRoundedRect(g, bp, btnRect, 5);
+                    DarkTheme.FillRoundedRect(g, bb, drawBtnRect, 5);
+                    DarkTheme.DrawRoundedRect(g, bp, drawBtnRect, 5);
                 }
-                TextRenderer.DrawText(g, "Copy BIOS", _btnFont, btnRect, hov ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "Copy BIOS", _btnFont, drawBtnRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -960,6 +1084,8 @@ namespace Undervolty.App
         private int _selectedIndex;
         private int _scrollOffset;
         private int _hoverActionIndex;
+        private int _pressedActionIndex;
+        private int _hoverRowIndex;
 
         public event EventHandler<SavedProfileActionEventArgs> ProfileActionClicked;
         public event EventHandler<SavedProfileEntry> SelectedProfileChanged;
@@ -992,6 +1118,8 @@ namespace Undervolty.App
             _profiles = new List<SavedProfileEntry>();
             _selectedIndex = -1;
             _hoverActionIndex = -1;
+            _pressedActionIndex = -1;
+            _hoverRowIndex = -1;
         }
 
         public void SetProfiles(List<SavedProfileEntry> profiles, double? activeAllCoreOps, double? activeAvgCo)
@@ -1001,6 +1129,8 @@ namespace Undervolty.App
             _activeAllCoreOps = activeAllCoreOps;
             _activeAvgCo = activeAvgCo;
             _hoverActionIndex = -1;
+            _pressedActionIndex = -1;
+            _hoverRowIndex = -1;
 
             int newSel = -1;
             if (!string.IsNullOrEmpty(prevId))
@@ -1051,19 +1181,29 @@ namespace Undervolty.App
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            int found = -1;
+            int foundAction = -1;
             for (int i = 0; i < _actionHits.Count; i++)
             {
                 if (_actionHits[i].Enabled && _actionHits[i].Rect.Contains(e.Location))
                 {
-                    found = i;
+                    foundAction = i;
                     break;
                 }
             }
-            if (found != _hoverActionIndex)
+            int foundRow = -1;
+            for (int i = 0; i < _rowHits.Count; i++)
             {
-                _hoverActionIndex = found;
-                Cursor = found >= 0 ? Cursors.Hand : Cursors.Default;
+                if (_rowHits[i].Rect.Contains(e.Location))
+                {
+                    foundRow = _rowHits[i].Index;
+                    break;
+                }
+            }
+            if (foundAction != _hoverActionIndex || foundRow != _hoverRowIndex)
+            {
+                _hoverActionIndex = foundAction;
+                _hoverRowIndex = foundRow;
+                Cursor = (foundAction >= 0 || foundRow >= 0) ? Cursors.Hand : Cursors.Default;
                 Invalidate();
             }
             base.OnMouseMove(e);
@@ -1071,13 +1211,47 @@ namespace Undervolty.App
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            if (_hoverActionIndex != -1)
+            if (_hoverActionIndex != -1 || _pressedActionIndex != -1 || _hoverRowIndex != -1)
             {
                 _hoverActionIndex = -1;
+                _pressedActionIndex = -1;
+                _hoverRowIndex = -1;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int found = -1;
+                for (int i = 0; i < _actionHits.Count; i++)
+                {
+                    if (_actionHits[i].Enabled && _actionHits[i].Rect.Contains(e.Location))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found != _pressedActionIndex)
+                {
+                    _pressedActionIndex = found;
+                    Invalidate();
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressedActionIndex != -1)
+            {
+                _pressedActionIndex = -1;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -1219,6 +1393,13 @@ namespace Undervolty.App
                     using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
                     {
                         DarkTheme.FillRoundedRect(g, bar, new Rectangle(rowRect.X + 1, rowRect.Y + 6, 3, rowRect.Height - 12), 2);
+                    }
+                }
+                else if (idx == _hoverRowIndex)
+                {
+                    using (SolidBrush hbRow = new SolidBrush(Color.FromArgb(20, DarkTheme.AccentCyan)))
+                    {
+                        DarkTheme.FillRoundedRect(g, hbRow, rowRect, 6);
                     }
                 }
                 else if (visRow % 2 == 1)
@@ -1369,24 +1550,26 @@ namespace Undervolty.App
             int hitIdx = _actionHits.Count;
             _actionHits.Add(new ActionHit { Rect = rect, Profile = profile, Action = action, Enabled = enabled });
             bool hov = enabled && (_hoverActionIndex == hitIdx);
+            bool prs = enabled && (_pressedActionIndex == hitIdx);
+            Rectangle drawRect = prs ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
 
             Color bgCol = !enabled
                 ? Color.FromArgb(16, 22, 33)
-                : (hov ? accent : DarkTheme.BgElevated);
+                : (prs ? DarkTheme.BlendColor(accent, Color.Black, 0.22f) : (hov ? accent : DarkTheme.BgElevated));
             Color bdCol = !enabled
                 ? DarkTheme.Border
-                : (hov ? accent : Color.FromArgb(120, accent));
+                : ((prs || hov) ? accent : Color.FromArgb(120, accent));
             Color txtCol = !enabled
                 ? DarkTheme.TextMuted
-                : (hov ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
+                : ((prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
 
             using (SolidBrush bb = new SolidBrush(bgCol))
             using (Pen bp = new Pen(bdCol, 1))
             {
-                DarkTheme.FillRoundedRect(g, bb, rect, 5);
-                DarkTheme.DrawRoundedRect(g, bp, rect, 5);
+                DarkTheme.FillRoundedRect(g, bb, drawRect, 5);
+                DarkTheme.DrawRoundedRect(g, bp, drawRect, 5);
             }
-            TextRenderer.DrawText(g, label, _btnFont, rect, txtCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, label, _btnFont, drawRect, txtCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         private static void DrawCol(Graphics g, string text, int x, int y, int w, int h, Font font, Color color, TextFormatFlags align)
@@ -1440,6 +1623,7 @@ namespace Undervolty.App
         private string _emptyText;
         private int _scrollOffset;
         private int _hoverHit;
+        private int _pressedHit;
 
         public event EventHandler<CloudRestoreEventArgs> RestoreClicked;
 
@@ -1455,6 +1639,7 @@ namespace Undervolty.App
             _profiles = new List<CloudVaultProfile>();
             _emptyText = "Click 'Check / Restore Cloud Backups' to look up anonymous backups for this Motherboard + CPU.";
             _hoverHit = -1;
+            _pressedHit = -1;
         }
 
         public void SetCloudProfiles(List<CloudVaultProfile> profiles, string emptyMessage)
@@ -1468,6 +1653,7 @@ namespace Undervolty.App
             if (_scrollOffset > maxScroll) _scrollOffset = maxScroll;
             if (_scrollOffset < 0) _scrollOffset = 0;
             _hoverHit = -1;
+            _pressedHit = -1;
             Invalidate();
         }
 
@@ -1514,13 +1700,46 @@ namespace Undervolty.App
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            if (_hoverHit != -1)
+            if (_hoverHit != -1 || _pressedHit != -1)
             {
                 _hoverHit = -1;
+                _pressedHit = -1;
                 Cursor = Cursors.Default;
                 Invalidate();
             }
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int found = -1;
+                for (int i = 0; i < _hits.Count; i++)
+                {
+                    if (_hits[i].Rect.Contains(e.Location))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found != _pressedHit)
+                {
+                    _pressedHit = found;
+                    Invalidate();
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressedHit != -1)
+            {
+                _pressedHit = -1;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -1621,14 +1840,20 @@ namespace Undervolty.App
             int idx = _hits.Count;
             _hits.Add(new RestoreHit { Rect = rect, Profile = profile, SafetyMargin = margin });
             bool hov = (_hoverHit == idx);
+            bool prs = (_pressedHit == idx);
+            Rectangle drawRect = prs ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
+            Color bgCol = prs
+                ? DarkTheme.BlendColor(accent, Color.Black, 0.22f)
+                : (hov ? accent : DarkTheme.BgElevated);
+            Color bdCol = (prs || hov) ? accent : Color.FromArgb(130, accent);
 
-            using (SolidBrush bb = new SolidBrush(hov ? accent : DarkTheme.BgElevated))
-            using (Pen bp = new Pen(hov ? accent : Color.FromArgb(130, accent), 1))
+            using (SolidBrush bb = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(bdCol, 1))
             {
-                DarkTheme.FillRoundedRect(g, bb, rect, 4);
-                DarkTheme.DrawRoundedRect(g, bp, rect, 4);
+                DarkTheme.FillRoundedRect(g, bb, drawRect, 4);
+                DarkTheme.DrawRoundedRect(g, bp, drawRect, 4);
             }
-            TextRenderer.DrawText(g, label, _btnFont, rect, hov ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, label, _btnFont, drawRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         protected override void Dispose(bool disposing)

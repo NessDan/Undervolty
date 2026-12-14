@@ -68,6 +68,17 @@ namespace Undervolty.App
             }
         }
 
+        public static Color BlendColor(Color from, Color to, float amount)
+        {
+            float t = amount;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            int r = (int)Math.Round(from.R + ((to.R - from.R) * t));
+            int g = (int)Math.Round(from.G + ((to.G - from.G) * t));
+            int b = (int)Math.Round(from.B + ((to.B - from.B) * t));
+            return Color.FromArgb(255, Math.Max(0, Math.Min(255, r)), Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, b)));
+        }
+
         public static Color GetStateAccentColor(TrayHealthState state)
         {
             switch (state)
@@ -350,6 +361,12 @@ namespace Undervolty.App
         private Color _accentColor;
         private bool _isPrimary;
         private int _cornerRadius;
+        private string _transientText;
+        private Color _transientAccent;
+        private bool _hasTransient;
+        private DateTime _transientUntilUtc;
+        private int _pulseTicksRemaining;
+        private System.Windows.Forms.Timer _effectTimer;
 
         public bool Selected
         {
@@ -375,6 +392,16 @@ namespace Undervolty.App
             set { _cornerRadius = value; Invalidate(); }
         }
 
+        public bool IsHovered
+        {
+            get { return _hovered; }
+        }
+
+        public bool IsPressed
+        {
+            get { return _pressed; }
+        }
+
         public PillButton()
         {
             DoubleBuffered = true;
@@ -387,10 +414,129 @@ namespace Undervolty.App
             Font = DarkTheme.DefaultButtonFont;
         }
 
+        public void SimulateMouseStateForTest(bool hovered, bool pressed)
+        {
+            _hovered = hovered;
+            _pressed = pressed;
+            Invalidate();
+        }
+
+        public void ShowTransientFeedback(string text, Color accent, int durationMs)
+        {
+            _transientText = text;
+            _transientAccent = accent;
+            _hasTransient = true;
+            _transientUntilUtc = DateTime.UtcNow.AddMilliseconds(Math.Max(150, durationMs));
+            EnsureEffectTimerRunning();
+            Invalidate();
+        }
+
+        public void ClearTransientFeedback()
+        {
+            _hasTransient = false;
+            _transientText = null;
+            _pulseTicksRemaining = 0;
+            StopAndDisposeEffectTimer();
+            Invalidate();
+        }
+
+        public void PulseAttention()
+        {
+            _pulseTicksRemaining = 4;
+            EnsureEffectTimerRunning();
+            Invalidate();
+        }
+
+        private void EnsureEffectTimerRunning()
+        {
+            if (IsDisposed) return;
+            if (_effectTimer == null)
+            {
+                _effectTimer = new System.Windows.Forms.Timer();
+                _effectTimer.Tick += OnEffectTimerTick;
+            }
+            int intervalMs;
+            if (_pulseTicksRemaining > 0)
+            {
+                intervalMs = 115;
+            }
+            else if (_hasTransient)
+            {
+                int remaining = (int)Math.Ceiling((_transientUntilUtc - DateTime.UtcNow).TotalMilliseconds);
+                intervalMs = Math.Max(120, Math.Min(10000, remaining));
+            }
+            else
+            {
+                StopAndDisposeEffectTimer();
+                return;
+            }
+            _effectTimer.Stop();
+            _effectTimer.Interval = intervalMs;
+            _effectTimer.Start();
+        }
+
+        private void OnEffectTimerTick(object sender, EventArgs e)
+        {
+            if (_pulseTicksRemaining > 0)
+            {
+                _pulseTicksRemaining--;
+            }
+            if (_hasTransient && DateTime.UtcNow >= _transientUntilUtc)
+            {
+                _hasTransient = false;
+                _transientText = null;
+            }
+            if (_pulseTicksRemaining <= 0 && !_hasTransient)
+            {
+                StopAndDisposeEffectTimer();
+            }
+            else if (_pulseTicksRemaining <= 0 && _hasTransient && _effectTimer != null)
+            {
+                int remaining = (int)Math.Ceiling((_transientUntilUtc - DateTime.UtcNow).TotalMilliseconds);
+                if (remaining <= 20)
+                {
+                    _hasTransient = false;
+                    _transientText = null;
+                    StopAndDisposeEffectTimer();
+                }
+                else
+                {
+                    _effectTimer.Interval = Math.Max(100, Math.Min(10000, remaining));
+                }
+            }
+            Invalidate();
+        }
+
+        private void StopAndDisposeEffectTimer()
+        {
+            if (_effectTimer != null)
+            {
+                _effectTimer.Stop();
+                _effectTimer.Tick -= OnEffectTimerTick;
+                _effectTimer.Dispose();
+                _effectTimer = null;
+            }
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            if (!Enabled)
+            {
+                _hovered = false;
+                _pressed = false;
+            }
+            Invalidate();
+            base.OnEnabledChanged(e);
+        }
+
         protected override void OnMouseEnter(EventArgs e)
         {
-            _hovered = true;
-            Invalidate();
+            if (Enabled)
+            {
+                _hovered = true;
+                Invalidate();
+            }
             base.OnMouseEnter(e);
         }
 
@@ -404,7 +550,7 @@ namespace Undervolty.App
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left)
+            if (Enabled && e.Button == MouseButtons.Left)
             {
                 _pressed = true;
                 Invalidate();
@@ -414,8 +560,11 @@ namespace Undervolty.App
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            _pressed = false;
-            Invalidate();
+            if (_pressed)
+            {
+                _pressed = false;
+                Invalidate();
+            }
             base.OnMouseUp(e);
         }
 
@@ -425,10 +574,16 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle r = new Rectangle(1, 1, Width - 3, Height - 3);
+            Color effAccent = _hasTransient ? _transientAccent : _accentColor;
+            string drawText = (_hasTransient && !string.IsNullOrEmpty(_transientText)) ? _transientText : Text;
+            bool pulseOn = Enabled && (_pulseTicksRemaining % 2 == 1);
+            int pressOffsetY = (Enabled && _pressed) ? 1 : 0;
+
+            Rectangle r = new Rectangle(1, 1 + pressOffsetY, Math.Max(4, Width - 3), Math.Max(4, Height - 4));
             Color fill;
             Color border;
             Color textCol;
+            float penWidth = 1.0f;
 
             if (!Enabled)
             {
@@ -436,29 +591,99 @@ namespace Undervolty.App
                 border = DarkTheme.Border;
                 textCol = DarkTheme.TextMuted;
             }
+            else if (_hasTransient)
+            {
+                fill = Color.FromArgb(62, effAccent);
+                border = DarkTheme.BlendColor(effAccent, Color.White, 0.25f);
+                textCol = Color.White;
+                penWidth = 1.6f;
+            }
             else if (_isPrimary)
             {
-                fill = _pressed
-                    ? Color.FromArgb(220, _accentColor)
-                    : (_hovered ? ControlPaint.Light(_accentColor, 0.12f) : _accentColor);
-                border = fill;
+                if (_pressed)
+                {
+                    fill = DarkTheme.BlendColor(effAccent, Color.Black, 0.22f);
+                    border = effAccent;
+                    penWidth = 1.2f;
+                }
+                else if (_hovered)
+                {
+                    fill = DarkTheme.BlendColor(effAccent, Color.White, 0.20f);
+                    border = DarkTheme.BlendColor(effAccent, Color.White, 0.48f);
+                    penWidth = 1.5f;
+                }
+                else
+                {
+                    fill = effAccent;
+                    border = DarkTheme.BlendColor(effAccent, Color.White, 0.14f);
+                    penWidth = 1.0f;
+                }
                 textCol = DarkTheme.BgCanvas;
             }
             else if (_selected)
             {
-                fill = Color.FromArgb(42, _accentColor);
-                border = _accentColor;
+                if (_pressed)
+                {
+                    fill = Color.FromArgb(116, effAccent);
+                    border = DarkTheme.BlendColor(effAccent, Color.White, 0.45f);
+                    penWidth = 1.8f;
+                }
+                else if (_hovered)
+                {
+                    fill = Color.FromArgb(78, effAccent);
+                    border = DarkTheme.BlendColor(effAccent, Color.White, 0.30f);
+                    penWidth = 1.7f;
+                }
+                else
+                {
+                    fill = Color.FromArgb(44, effAccent);
+                    border = effAccent;
+                    penWidth = 1.5f;
+                }
                 textCol = Color.White;
             }
             else
             {
-                fill = _pressed ? DarkTheme.BgElevated : (_hovered ? DarkTheme.BgCardHover : DarkTheme.BgCard);
-                border = _hovered ? Color.FromArgb(160, _accentColor) : DarkTheme.BorderBright;
-                textCol = ForeColor;
+                if (_pressed)
+                {
+                    fill = Color.FromArgb(58, effAccent);
+                    border = effAccent;
+                    penWidth = 1.5f;
+                    textCol = Color.White;
+                }
+                else if (_hovered)
+                {
+                    fill = DarkTheme.BlendColor(DarkTheme.BgCardHover, effAccent, 0.16f);
+                    border = Color.FromArgb(215, effAccent);
+                    penWidth = 1.4f;
+                    textCol = Color.White;
+                }
+                else
+                {
+                    fill = DarkTheme.BgCard;
+                    border = DarkTheme.BorderBright;
+                    penWidth = 1.0f;
+                    textCol = ForeColor;
+                }
+            }
+
+            if (pulseOn)
+            {
+                border = Color.White;
+                penWidth = 2.0f;
+            }
+
+            if (Enabled && !_pressed && (_hovered || pulseOn))
+            {
+                Rectangle haloRect = new Rectangle(0, 0, Math.Max(4, Width - 1), Math.Max(4, Height - 2));
+                using (Pen halo = new Pen(Color.FromArgb(_isPrimary ? 60 : 38, effAccent), 1.0f))
+                {
+                    DarkTheme.DrawRoundedRect(g, halo, haloRect, _cornerRadius + 1);
+                }
             }
 
             using (SolidBrush fb = new SolidBrush(fill))
-            using (Pen bp = new Pen(border, _selected ? 1.5f : 1.0f))
+            using (Pen bp = new Pen(border, penWidth))
             {
                 DarkTheme.FillRoundedRect(g, fb, r, _cornerRadius);
                 DarkTheme.DrawRoundedRect(g, bp, r, _cornerRadius);
@@ -466,11 +691,20 @@ namespace Undervolty.App
 
             TextRenderer.DrawText(
                 g,
-                Text,
+                drawText,
                 Font,
                 r,
                 textCol,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StopAndDisposeEffectTimer();
+            }
+            base.Dispose(disposing);
         }
     }
 }

@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v2.6.1";
+            if (v == null) return "v2.6.2";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -1733,6 +1733,25 @@ namespace Undervolty.App
             bool includeCinebench,
             out string errorMsg)
         {
+            return LaunchElevatedTuningRun(
+                repoRoot,
+                profileName,
+                deepenExisting,
+                forceFresh,
+                (!deepenExisting && !forceFresh),
+                includeCinebench,
+                out errorMsg);
+        }
+
+        public static bool LaunchElevatedTuningRun(
+            string repoRoot,
+            string profileName,
+            bool deepenExisting,
+            bool forceFresh,
+            bool resumeExisting,
+            bool includeCinebench,
+            out string errorMsg)
+        {
             errorMsg = string.Empty;
             string scriptPath = Path.Combine(repoRoot, "scripts", "Start-OverclockFinder.ps1");
             if (!File.Exists(scriptPath))
@@ -1755,6 +1774,10 @@ namespace Undervolty.App
             else if (deepenExisting)
             {
                 args.Append(" -UpgradeFromPrevious");
+            }
+            else if (resumeExisting)
+            {
+                args.Append(" -Resume");
             }
             if (includeCinebench)
             {

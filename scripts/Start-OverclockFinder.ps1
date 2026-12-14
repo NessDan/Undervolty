@@ -30,6 +30,7 @@ param(
     [string]$ConfigPath = '',
     [switch]$Fresh,
     [switch]$UpgradeFromPrevious,
+    [switch]$Resume,
     [switch]$ResumeOnly,
     [switch]$SkipBootGrace,
     [switch]$IncludeCinebench,
@@ -4123,7 +4124,7 @@ try {
                 elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
                     $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
                 }
-                elseif (-not $ResumeOnly -and $ageHours -gt 24.0) {
+                elseif (-not $ResumeOnly -and -not $Resume -and $ageHours -gt $(if ($savedStatus -eq 'PAUSED') { 168.0 } else { 24.0 })) {
                     $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
                 }
 

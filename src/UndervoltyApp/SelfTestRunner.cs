@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.6.1 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.6.2 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,65 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.6.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.6.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.6.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.6.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.6.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.6.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.6.2.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.6.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.6.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.6.2 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.6.2 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.6.2", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v261_version_badge_and_channel_detection");
+                    "v262_version_badge_and_channel_detection");
+
+                // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
+                bool resumeCtaOk = false;
+                using (MainForm resumeCtaForm = new MainForm(tempRoot, errStateDir, false, true))
+                {
+                    bool initResume = resumeCtaForm.IsResumeInterruptedSelected &&
+                        string.Equals(resumeCtaForm.LaunchButtonText, "▶ Resume Overnight", StringComparison.Ordinal);
+                    resumeCtaForm.SelectStartFreshMode();
+                    bool afterFresh = !resumeCtaForm.IsResumeInterruptedSelected &&
+                        string.Equals(resumeCtaForm.LaunchButtonText, "▶ Start Overnight", StringComparison.Ordinal);
+                    resumeCtaOk = initResume && afterFresh;
+                }
+
+                uint gdiBtnBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool tactileHoverPressOk = false;
+                using (PillButton testBtn = new PillButton())
+                {
+                    testBtn.Size = new Size(180, 38);
+                    testBtn.Text = "● Resume Interrupted Run";
+                    testBtn.AccentColor = DarkTheme.AccentGreen;
+                    testBtn.Selected = true;
+
+                    Color cIdle;
+                    Color cHover;
+                    Color cPress;
+                    using (Bitmap bIdle = new Bitmap(180, 38))
+                    using (Bitmap bHover = new Bitmap(180, 38))
+                    using (Bitmap bPress = new Bitmap(180, 38))
+                    {
+                        testBtn.SimulateMouseStateForTest(false, false);
+                        testBtn.DrawToBitmap(bIdle, new Rectangle(0, 0, 180, 38));
+                        cIdle = bIdle.GetPixel(10, 10);
+
+                        testBtn.SimulateMouseStateForTest(true, false);
+                        testBtn.DrawToBitmap(bHover, new Rectangle(0, 0, 180, 38));
+                        cHover = bHover.GetPixel(10, 10);
+
+                        testBtn.SimulateMouseStateForTest(true, true);
+                        testBtn.DrawToBitmap(bPress, new Rectangle(0, 0, 180, 38));
+                        cPress = bPress.GetPixel(10, 10);
+                    }
+                    testBtn.ShowTransientFeedback("✓ Resumed!", DarkTheme.AccentGreen, 1200);
+                    testBtn.ClearTransientFeedback();
+                    testBtn.Enabled = false;
+                    bool disabledCursorOk = (testBtn.Cursor == System.Windows.Forms.Cursors.Default);
+                    tactileHoverPressOk = (cIdle != cHover) && (cHover != cPress) && (cIdle != cPress) && disabledCursorOk;
+                }
+                uint gdiBtnAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiBtnDelta = (int)gdiBtnAfter - (int)gdiBtnBefore;
+                check(resumeCtaOk && tactileHoverPressOk && gdiBtnDelta <= 2, "v262_resume_cta_and_selected_button_hover_press_feedback");
             }
             catch (Exception ex)
             {

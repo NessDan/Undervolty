@@ -30,6 +30,9 @@ namespace Undervolty.App
         private bool _isExitRequested;
         private string _statusMessage;
         private Color _statusMessageColor;
+        private string _tab1TransientBannerText;
+        private Color _tab1TransientBannerColor;
+        private System.Windows.Forms.Timer _tab1BannerTimer;
         private string _vaultStatusMessage;
         private Color _vaultStatusColor;
         private bool _cloudBusy;
@@ -170,6 +173,18 @@ namespace Undervolty.App
         public bool IsResumeInterruptedSelected
         {
             get { return _resumeInterruptedMode && CanResumeSelectedProfile(); }
+        }
+
+        public string LaunchButtonText
+        {
+            get { return _btnLaunchTune != null ? _btnLaunchTune.Text : string.Empty; }
+        }
+
+        public void SelectStartFreshMode()
+        {
+            _deepenMode = false;
+            _resumeInterruptedMode = false;
+            SyncTuneModeButtons();
         }
 
         public bool IsStartupButtonEnabled
@@ -625,7 +640,11 @@ namespace Undervolty.App
             _btnQuickWeb.AccentColor = DarkTheme.AccentCyan;
             _btnQuickWeb.Location = new Point(924, 76);
             _btnQuickWeb.Size = new Size(136, 34);
-            _btnQuickWeb.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
+            _btnQuickWeb.Click += delegate
+            {
+                _btnQuickWeb.ShowTransientFeedback("✓ Opening...", DarkTheme.AccentCyan, 1200);
+                StateService.OpenWebChartsInBrowser(_repoRoot, 8484);
+            };
             _rootPanel.Controls.Add(_btnQuickWeb);
 
             // 2b. Optional "Running from Downloads/Temp" 1-Click Install Banner (hidden unless running from transient folder)
@@ -1168,15 +1187,41 @@ namespace Undervolty.App
             {
                 if (CanResumeSelectedProfile())
                 {
-                    _resumeInterruptedMode = true;
-                    _deepenMode = false;
-                    SyncTuneModeButtons();
+                    if (_resumeInterruptedMode)
+                    {
+                        if (_snapshot == null || !_snapshot.IsRunActive)
+                        {
+                            OnLaunchTuneClicked(_btnLaunchTune, EventArgs.Empty);
+                        }
+                    }
+                    else
+                    {
+                        _resumeInterruptedMode = true;
+                        _deepenMode = false;
+                        SyncTuneModeButtons();
+                        _btnLaunchTune.PulseAttention();
+                        ShowTab1TransientBanner(
+                            string.Format(CultureInfo.InvariantCulture, "Resume mode selected (Phases 0-3 preserved) — click '▶ Resume {0}' (or click Resume again) to continue.", _selectedTuneProfile),
+                            DarkTheme.AccentGreen,
+                            5000);
+                    }
                 }
                 else if (_btnModeDeepen.Enabled)
                 {
+                    bool wasDeepen = _deepenMode;
                     _deepenMode = true;
                     _resumeInterruptedMode = false;
                     SyncTuneModeButtons();
+                    _btnLaunchTune.PulseAttention();
+                    ShowTab1TransientBanner(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            wasDeepen
+                                ? "Deepen mode active — click '▶ Deepen {0}' to skip Phases 0-3 and start Phase 4."
+                                : "Deepen mode selected — click '▶ Deepen {0}' to skip Phases 0-3.",
+                            _selectedTuneProfile),
+                        DarkTheme.AccentGreen,
+                        4500);
                 }
             };
             _tuneOptionsCard.Controls.Add(_btnModeDeepen);
@@ -1189,9 +1234,17 @@ namespace Undervolty.App
             _btnModeFresh.Size = new Size(150, 38);
             _btnModeFresh.Click += delegate
             {
+                bool wasFresh = (!_deepenMode && !_resumeInterruptedMode);
                 _deepenMode = false;
                 _resumeInterruptedMode = false;
                 SyncTuneModeButtons();
+                if (CanResumeSelectedProfile() && !wasFresh)
+                {
+                    ShowTab1TransientBanner(
+                        "Start Fresh selected — launching will archive your paused progress and restart from Phase 0 (CO = 0).",
+                        DarkTheme.AccentAmber,
+                        5000);
+                }
             };
             _tuneOptionsCard.Controls.Add(_btnModeFresh);
 
@@ -1208,12 +1261,12 @@ namespace Undervolty.App
             _tuneOptionsCard.Controls.Add(_btnToggleCinebench);
 
             _btnLaunchTune = new PillButton();
-            _btnLaunchTune.Text = "Launch Tuning Run";
+            _btnLaunchTune.Text = "▶ Start Standard";
             _btnLaunchTune.Font = _btnFont;
             _btnLaunchTune.IsPrimary = true;
             _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
-            _btnLaunchTune.Location = new Point(564, 21);
-            _btnLaunchTune.Size = new Size(166, 40);
+            _btnLaunchTune.Location = new Point(550, 21);
+            _btnLaunchTune.Size = new Size(180, 40);
             _btnLaunchTune.Click += OnLaunchTuneClicked;
             _tuneOptionsCard.Controls.Add(_btnLaunchTune);
 
@@ -1232,7 +1285,11 @@ namespace Undervolty.App
             _btnOpenWebCharts.AccentColor = DarkTheme.AccentCyan;
             _btnOpenWebCharts.Location = new Point(884, 21);
             _btnOpenWebCharts.Size = new Size(140, 40);
-            _btnOpenWebCharts.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
+            _btnOpenWebCharts.Click += delegate
+            {
+                _btnOpenWebCharts.ShowTransientFeedback("✓ Opening...", DarkTheme.AccentCyan, 1200);
+                StateService.OpenWebChartsInBrowser(_repoRoot, 8484);
+            };
             _tuneOptionsCard.Controls.Add(_btnOpenWebCharts);
 
             // Live Progress & Recent Events Card (left, x = 0..766, y = 340..576)
@@ -1295,7 +1352,11 @@ namespace Undervolty.App
             if (!string.IsNullOrEmpty(_currentLanQrUrl))
             {
                 CopyToClipboardSafe(_currentLanQrUrl);
-                SetStatusMessage("Copied Phone Live Monitor link (" + _currentLanQrUrl + ") to clipboard.", DarkTheme.AccentGreen);
+                if (_btnCopyLanQrUrl != null)
+                {
+                    _btnCopyLanQrUrl.ShowTransientFeedback("✓ Copied Link!", DarkTheme.AccentGreen, 1500);
+                }
+                ShowTab1TransientBanner("Copied Phone Live Monitor link (" + _currentLanQrUrl + ") to clipboard.", DarkTheme.AccentGreen, 4000);
             }
         }
 
@@ -1365,7 +1426,11 @@ namespace Undervolty.App
             Color accent = DarkTheme.AccentCyan;
             if (_snapshot != null)
             {
-                if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches)
+                if (!_snapshot.IsRunActive && !string.IsNullOrEmpty(_tab1TransientBannerText))
+                {
+                    accent = _tab1TransientBannerColor;
+                }
+                else if (_snapshot.State.HasState && !_snapshot.CpuMatch.Matches)
                 {
                     accent = DarkTheme.AccentAmber;
                 }
@@ -1534,6 +1599,7 @@ namespace Undervolty.App
             _btnVaultRefresh.Click += delegate
             {
                 RefreshData(false);
+                _btnVaultRefresh.ShowTransientFeedback("✓ Done", DarkTheme.AccentGreen, 1200);
                 SetVaultStatus("Refreshed local profile vault.", DarkTheme.AccentCyan);
             };
             _vaultActionCard.Controls.Add(_btnVaultRefresh);
@@ -1797,6 +1863,7 @@ namespace Undervolty.App
                 if (!string.IsNullOrEmpty(_currentQrPayload))
                 {
                     CopyToClipboardSafe(_currentQrPayload);
+                    _btnCopyQrUrl.ShowTransientFeedback("✓ Copied Link!", DarkTheme.AccentGreen, 1600);
                     SetStatusMessage("Copied Phone BIOS Cheat-Sheet URL to clipboard.", DarkTheme.AccentGreen);
                 }
             };
@@ -2238,8 +2305,18 @@ namespace Undervolty.App
         {
             if (_snapshot == null) return;
             bool cpuMismatch = _snapshot.State.HasState && !_snapshot.CpuMatch.Matches;
+            if (_snapshot.IsRunActive && !string.IsNullOrEmpty(_tab1TransientBannerText))
+            {
+                _tab1TransientBannerText = null;
+                StopAndDisposeTab1BannerTimer();
+            }
 
-            if (cpuMismatch)
+            if (!_snapshot.IsRunActive && !string.IsNullOrEmpty(_tab1TransientBannerText))
+            {
+                _lblTuneBanner.Text = _tab1TransientBannerText;
+                _lblTuneBanner.ForeColor = _tab1TransientBannerColor;
+            }
+            else if (cpuMismatch)
             {
                 _lblTuneBanner.Text = "NEW CPU DETECTED: " + _snapshot.CpuMatch.Reason + " Deepen is disabled; launch a Fresh tune for this processor.";
                 _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
@@ -2282,14 +2359,14 @@ namespace Undervolty.App
                 {
                     _lblTuneBanner.Text = string.Format(
                         CultureInfo.InvariantCulture,
-                        "AUTO-PAUSED AT CO=0 ON LOGON ({0}) — Session 0 yielded safely when you signed in. Click 'Launch' with 'Resume Interrupted Run' to continue.",
+                        "AUTO-PAUSED AT CO=0 ON LOGON ({0}) — Session 0 yielded safely when you signed in. Click '▶ Resume {0}' below to continue.",
                         _snapshot.State.ProfileName);
                 }
                 else
                 {
                     _lblTuneBanner.Text = string.Format(
                         CultureInfo.InvariantCulture,
-                        "INTERRUPTED {0} RUN ({1}) — 'Resume Interrupted Run' is selected to pick right back up without losing Phases 0-1.",
+                        "PAUSED {0} RUN ({1}) — Phases 0-3 preserved. Click '▶ Resume {0}' below to continue right where it left off.",
                         _snapshot.State.ProfileName,
                         StateService.ResolveDisplayStageLabel(_snapshot));
                 }
@@ -2440,14 +2517,16 @@ namespace Undervolty.App
             bool canDeepen = !canResume && CanDeepenSelectedProfile();
             if (canResume)
             {
-                _btnModeDeepen.Text = "Resume Interrupted Run";
+                _btnModeDeepen.Text = _resumeInterruptedMode ? "● Resume Interrupted Run" : "○ Resume Interrupted Run";
                 _btnModeDeepen.Enabled = true;
                 _btnModeDeepen.Selected = _resumeInterruptedMode;
                 _deepenMode = false;
+                _btnModeFresh.Text = !_resumeInterruptedMode ? "● Start Fresh (CO = 0)" : "○ Start Fresh (CO = 0)";
             }
             else
             {
-                _btnModeDeepen.Text = "Deepen Existing (Skip Ph 0-3)";
+                string deepenBase = canDeepen ? "Deepen (Skip Ph 0-3)" : "Deepen Existing (Skip Ph 0-3)";
+                _btnModeDeepen.Text = canDeepen ? ((_deepenMode ? "● " : "○ ") + deepenBase) : deepenBase;
                 _btnModeDeepen.Enabled = canDeepen;
                 if (!canDeepen)
                 {
@@ -2455,28 +2534,102 @@ namespace Undervolty.App
                 }
                 _btnModeDeepen.Selected = _deepenMode && canDeepen;
                 _resumeInterruptedMode = false;
+                _btnModeFresh.Text = (!_deepenMode ? "● " : "○ ") + "Start Fresh (CO = 0)";
             }
             _btnModeFresh.Selected = (!_deepenMode && !_resumeInterruptedMode);
             _btnToggleCinebench.Selected = _includeCinebench;
-            _btnToggleCinebench.Text = _includeCinebench ? "Cinebench 2024: On" : "Cinebench 2024: Off";
+            _btnToggleCinebench.Text = _includeCinebench ? "✓ Cinebench 2024: On" : "Cinebench 2024: Off";
+
+            if (_btnLaunchTune != null)
+            {
+                string prof = string.IsNullOrEmpty(_selectedTuneProfile) ? "Standard" : _selectedTuneProfile;
+                if (_snapshot != null && _snapshot.IsRunActive)
+                {
+                    _btnLaunchTune.Text = "Tuning Active...";
+                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                }
+                else if (canResume && _resumeInterruptedMode)
+                {
+                    _btnLaunchTune.Text = "▶ Resume " + prof;
+                    _btnLaunchTune.AccentColor = DarkTheme.AccentGreen;
+                }
+                else if (canDeepen && _deepenMode)
+                {
+                    _btnLaunchTune.Text = "▶ Deepen " + prof;
+                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                }
+                else
+                {
+                    _btnLaunchTune.Text = "▶ Start " + prof;
+                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                }
+            }
         }
 
         private void OnLaunchTuneClicked(object sender, EventArgs e)
         {
-            string err;
+            if (_snapshot != null && _snapshot.IsRunActive) return;
             bool isResume = _resumeInterruptedMode && CanResumeSelectedProfile();
             bool isDeepen = !isResume && _deepenMode && CanDeepenSelectedProfile();
             bool forceFresh = !isResume && !isDeepen;
-            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, _includeCinebench, out err);
+
+            if (forceFresh && IsInterruptedResumableState() && (_snapshot == null || !_snapshot.State.IsSampleShowcase))
+            {
+                DialogResult confirmFresh = MessageBox.Show(
+                    this,
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Start Fresh (CO = 0) will archive your paused {0} run ({1:F0}% complete — {2}) and restart from Phase 0.\n\nStart Fresh anyway? (Click 'No' to keep your paused progress.)",
+                        _snapshot.State.ProfileName,
+                        _snapshot.State.Progress.PercentComplete,
+                        StateService.ResolveDisplayStageLabel(_snapshot)),
+                    "Undervolty — Start Fresh or Resume?",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (confirmFresh != DialogResult.Yes)
+                {
+                    if (CanResumeSelectedProfile())
+                    {
+                        _resumeInterruptedMode = true;
+                        SyncTuneModeButtons();
+                    }
+                    ShowTab1TransientBanner(
+                        string.Format(CultureInfo.InvariantCulture, "Kept paused progress — click '▶ Resume {0}' when ready.", _snapshot.State.ProfileName),
+                        DarkTheme.AccentGreen,
+                        4500);
+                    return;
+                }
+            }
+
+            ShowTab1TransientBanner(
+                string.Format(CultureInfo.InvariantCulture, "Approve Windows UAC prompt to {0} {1}...", isResume ? "resume" : "start", _selectedTuneProfile),
+                DarkTheme.AccentCyan,
+                8000);
+            _btnLaunchTune.ShowTransientFeedback("Approve UAC...", DarkTheme.AccentCyan, 4000);
+            Update();
+
+            string err;
+            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, isResume, _includeCinebench, out err);
             if (ok)
             {
                 StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
-                string actionWord = isResume ? "Resumed" : "Launched";
-                SetStatusMessage(string.Format(CultureInfo.InvariantCulture, "{0} elevated {1} tuning run.", actionWord, _selectedTuneProfile), DarkTheme.AccentCyan);
+                _btnLaunchTune.ShowTransientFeedback(isResume ? "✓ Resumed!" : "✓ Launched!", DarkTheme.AccentGreen, 2600);
+                ShowTab1TransientBanner(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0} {1} — Elevated PowerShell 7 window opened; connecting live telemetry...",
+                        isResume ? "RESUMED" : "LAUNCHED",
+                        _selectedTuneProfile),
+                    DarkTheme.AccentGreen,
+                    7000);
             }
             else
             {
-                SetStatusMessage(err, DarkTheme.AccentAmber);
+                _btnLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                ShowTab1TransientBanner(
+                    "Run did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
+                    DarkTheme.AccentAmber,
+                    6000);
             }
         }
 
@@ -2485,11 +2638,15 @@ namespace Undervolty.App
             try
             {
                 StateService.RequestGracefulStop(_snapshot.StateDir);
-                SetStatusMessage("Stop signal written (state\\stop.requested) — active run will reset CO=0 and exit cleanly.", DarkTheme.AccentAmber);
+                _btnStopRun.ShowTransientFeedback("✓ Stopping...", DarkTheme.AccentAmber, 2500);
+                ShowTab1TransientBanner(
+                    "Stop signal written (state\\stop.requested) — active run will reset CO=0 and pause cleanly.",
+                    DarkTheme.AccentAmber,
+                    6000);
             }
             catch (Exception ex)
             {
-                SetStatusMessage("Failed to request stop: " + ex.Message, DarkTheme.AccentRed);
+                ShowTab1TransientBanner("Failed to request stop: " + ex.Message, DarkTheme.AccentRed, 6000);
             }
         }
 
@@ -3324,6 +3481,10 @@ namespace Undervolty.App
             if (_snapshot == null || _snapshot.State.Cores.Count == 0) return;
             string text = StateService.BuildBiosCopyText(_snapshot.State, _snapshot.BiosGuide);
             CopyToClipboardSafe(text);
+            if (_btnCopyBios != null)
+            {
+                _btnCopyBios.ShowTransientFeedback("✓ Copied BIOS Values!", DarkTheme.AccentGreen, 1600);
+            }
             SetStatusMessage("Copied per-core UEFI BIOS entry guide to clipboard.", DarkTheme.AccentGreen);
         }
 
@@ -3403,6 +3564,44 @@ namespace Undervolty.App
             });
         }
 
+        private void ShowTab1TransientBanner(string msg, Color color, int durationMs)
+        {
+            _tab1TransientBannerText = msg;
+            _tab1TransientBannerColor = color;
+            SetStatusMessage(msg, color);
+            BindTab1();
+            if (IsDisposed) return;
+            if (_tab1BannerTimer == null)
+            {
+                _tab1BannerTimer = new System.Windows.Forms.Timer();
+                _tab1BannerTimer.Tick += OnTab1BannerTimerTick;
+            }
+            _tab1BannerTimer.Stop();
+            _tab1BannerTimer.Interval = Math.Max(500, durationMs);
+            _tab1BannerTimer.Start();
+        }
+
+        private void OnTab1BannerTimerTick(object sender, EventArgs e)
+        {
+            _tab1TransientBannerText = null;
+            StopAndDisposeTab1BannerTimer();
+            if (!IsDisposed)
+            {
+                BindTab1();
+            }
+        }
+
+        private void StopAndDisposeTab1BannerTimer()
+        {
+            if (_tab1BannerTimer != null)
+            {
+                _tab1BannerTimer.Stop();
+                _tab1BannerTimer.Tick -= OnTab1BannerTimerTick;
+                _tab1BannerTimer.Dispose();
+                _tab1BannerTimer = null;
+            }
+        }
+
         private void SetStatusMessage(string msg, Color color)
         {
             _statusMessage = msg;
@@ -3475,6 +3674,7 @@ namespace Undervolty.App
                     _refreshTimer.Stop();
                     _refreshTimer.Dispose();
                 }
+                StopAndDisposeTab1BannerTimer();
                 if (_ownedWindowIcon != null) _ownedWindowIcon.Dispose();
                 if (_headerBoltBmp != null) _headerBoltBmp.Dispose();
                 _brandTitleFont.Dispose();
