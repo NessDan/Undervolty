@@ -599,8 +599,9 @@ namespace Undervolty.App
             string cpu = snap.State.HasState ? snap.State.Hardware.CpuName : snap.LiveCpu.CpuName;
             if (string.IsNullOrEmpty(cpu)) cpu = "AMD Ryzen AM5";
             cpu = cpu.Replace(" Processor", string.Empty);
-            if (cpu.Length > 34) cpu = cpu.Substring(0, 34);
-            _hdrCpuItem.Text = cpu;
+            if (cpu.Length > 28) cpu = cpu.Substring(0, 28);
+            string verTag = StateService.GetAppVersionTag();
+            _hdrCpuItem.Text = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}", verTag, cpu);
 
             bool isCompleted = snap.State.HasState && string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
             bool isAborted = snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
@@ -649,7 +650,7 @@ namespace Undervolty.App
             _exitItem.Text = snap.IsRunActive ? "Stop Run / Exit Undervolty..." : "Exit Undervolty";
             _exitItem.ForeColor = DarkTheme.TextPrimary;
 
-            string tip = string.Format(CultureInfo.InvariantCulture, "Undervolty • {0}", snap.HealthBadgeText);
+            string tip = string.Format(CultureInfo.InvariantCulture, "Undervolty {0} • {1}", verTag, snap.HealthBadgeText);
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             _notifyIcon.Text = tip;
         }

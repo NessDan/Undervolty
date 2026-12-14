@@ -47,6 +47,67 @@ namespace Undervolty.App
             return ser;
         }
 
+        public static string GetAppVersionTag()
+        {
+            Version v = typeof(StateService).Assembly.GetName().Version;
+            if (v == null) return "v2.6.1";
+            if (v.Revision > 0)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}", v.Major, v.Minor, v.Build);
+        }
+
+        public static string GetAppInstallChannel(AppSnapshot snap)
+        {
+            if (snap == null || snap.IsInstalled || (snap.State != null && snap.State.IsSampleShowcase))
+            {
+                return "INSTALLED";
+            }
+            try
+            {
+                if (!string.IsNullOrEmpty(snap.RepoRoot) &&
+                    (Directory.Exists(Path.Combine(snap.RepoRoot, ".git")) || File.Exists(Path.Combine(snap.RepoRoot, ".git"))))
+                {
+                    return "DEV";
+                }
+            }
+            catch
+            {
+            }
+            return "PORTABLE";
+        }
+
+        public static string GetAppHeaderBadgeText(AppSnapshot snap)
+        {
+            string ver = GetAppVersionTag();
+            string ch = GetAppInstallChannel(snap);
+            if (string.Equals(ch, "DEV", StringComparison.Ordinal))
+            {
+                return ver + " • DEV";
+            }
+            if (string.Equals(ch, "PORTABLE", StringComparison.Ordinal))
+            {
+                return ver + " • PORTABLE";
+            }
+            return ver;
+        }
+
+        public static string BuildMainWindowTitle(AppSnapshot snap)
+        {
+            string ver = GetAppVersionTag();
+            string ch = GetAppInstallChannel(snap);
+            if (string.Equals(ch, "DEV", StringComparison.Ordinal))
+            {
+                return string.Format(CultureInfo.InvariantCulture, "Undervolty {0} (Dev Workspace) — AMD AM5 Curve Optimizer Control Center", ver);
+            }
+            if (string.Equals(ch, "PORTABLE", StringComparison.Ordinal))
+            {
+                return string.Format(CultureInfo.InvariantCulture, "Undervolty {0} (Portable) — AMD AM5 Curve Optimizer Control Center", ver);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "Undervolty {0} — AMD AM5 Curve Optimizer Control Center", ver);
+        }
+
         public static int ResolveEffectiveCo(int discoveredFinalCo, int userSafetyAddCo, int userAdjustCo)
         {
             int baseCo = discoveredFinalCo;

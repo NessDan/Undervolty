@@ -255,7 +255,7 @@ namespace Undervolty.App
             _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Regular);
             _btnFont = DarkTheme.CreateFont(12f, FontStyle.Bold);
 
-            Text = "Undervolty — AMD AM5 Curve Optimizer Control Center";
+            Text = StateService.BuildMainWindowTitle(null);
             BackColor = DarkTheme.BgCanvas;
             ForeColor = DarkTheme.TextPrimary;
             AutoScaleMode = AutoScaleMode.None;
@@ -722,7 +722,25 @@ namespace Undervolty.App
                 g.DrawImage(_headerBoltBmp, 20, 15, 34, 34);
             }
 
-            TextRenderer.DrawText(g, "Undervolty", _brandTitleFont, new Rectangle(64, 11, 160, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            string brandTitle = "Undervolty";
+            Size brandSize = TextRenderer.MeasureText(g, brandTitle, _brandTitleFont, new Size(200, 26), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, brandTitle, _brandTitleFont, new Rectangle(64, 11, brandSize.Width + 6, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            string verBadgeText = StateService.GetAppHeaderBadgeText(_snapshot);
+            string verChannel = StateService.GetAppInstallChannel(_snapshot);
+            bool isNonInstalled = !string.Equals(verChannel, "INSTALLED", StringComparison.Ordinal);
+            Color verCol = isNonInstalled ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            Size verSize = TextRenderer.MeasureText(g, verBadgeText, _badgeFont, new Size(180, 22), TextFormatFlags.NoPrefix);
+            int vw = Math.Max(54, verSize.Width + 14);
+            Rectangle verRect = new Rectangle(64 + brandSize.Width + 10, 14, vw, 22);
+            using (SolidBrush vb = new SolidBrush(Color.FromArgb(isNonInstalled ? 34 : 26, verCol)))
+            using (Pen vp = new Pen(Color.FromArgb(isNonInstalled ? 150 : 120, verCol), 1))
+            {
+                DarkTheme.FillRoundedRect(g, vb, verRect, 11);
+                DarkTheme.DrawRoundedRect(g, vp, verRect, 11);
+            }
+            TextRenderer.DrawText(g, verBadgeText, _badgeFont, verRect, verCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
             TextRenderer.DrawText(g, "AMD AM5 Curve Optimizer & Startup Guard", _brandSubFont, new Rectangle(65, 37, 290, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             // Bottom subtle divider
@@ -1856,6 +1874,11 @@ namespace Undervolty.App
         private void BindSnapshotToUi()
         {
             if (_snapshot == null) return;
+            string nextTitle = StateService.BuildMainWindowTitle(_snapshot);
+            if (!string.Equals(Text, nextTitle, StringComparison.Ordinal))
+            {
+                Text = nextTitle;
+            }
             _headerPanel.Invalidate();
 
             // Nav context text (check Crash Hold, Aborted & CPU Changed before Active)

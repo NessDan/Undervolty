@@ -884,9 +884,36 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.6.0 AssemblyVersion matches 2.6.0.0
+                // 27. v2.6.1 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
-                check(asmVer != null && string.Equals(asmVer.ToString(), "2.6.0.0", StringComparison.Ordinal), "v260_assembly_version_2_6_0_0");
+                string verTagNow = StateService.GetAppVersionTag();
+                AppSnapshot instSnap = new AppSnapshot();
+                instSnap.IsInstalled = true;
+                instSnap.RepoRoot = tempRoot;
+                string fakeGitRepo = Path.Combine(tempRoot, "fake_git_repo");
+                Directory.CreateDirectory(Path.Combine(fakeGitRepo, ".git"));
+                AppSnapshot devSnap = new AppSnapshot();
+                devSnap.IsInstalled = false;
+                devSnap.RepoRoot = fakeGitRepo;
+                AppSnapshot portSnap = new AppSnapshot();
+                portSnap.IsInstalled = false;
+                portSnap.RepoRoot = tempRoot;
+                bool titleHasVer = false;
+                using (MainForm verForm = new MainForm(tempRoot, Path.Combine(tempRoot, "ver_empty_state"), false, true))
+                {
+                    titleHasVer = verForm.Text.IndexOf(verTagNow, StringComparison.Ordinal) >= 0;
+                }
+                check(
+                    asmVer != null &&
+                    string.Equals(asmVer.ToString(), "2.6.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.6.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.6.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.6.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.6.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.6.1", StringComparison.Ordinal) >= 0 &&
+                    StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
+                    titleHasVer,
+                    "v261_version_badge_and_channel_detection");
             }
             catch (Exception ex)
             {
