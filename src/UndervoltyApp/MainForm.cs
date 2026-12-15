@@ -223,6 +223,16 @@ namespace Undervolty.App
             get { return _btnApplyCurve != null && _btnApplyCurve.Enabled; }
         }
 
+        public string ApplyCurveButtonText
+        {
+            get { return _btnApplyCurve != null ? _btnApplyCurve.Text : string.Empty; }
+        }
+
+        public string FooterStatusText
+        {
+            get { return _lblFooterStatus != null ? _lblFooterStatus.Text : string.Empty; }
+        }
+
         public bool IsQuickSaveProfileEnabled
         {
             get { return _btnQuickSaveProfile != null && _btnQuickSaveProfile.Enabled; }
@@ -262,7 +272,7 @@ namespace Undervolty.App
             _pendingCoreAdjust = new Dictionary<int, int>();
             _uiPrefs = new UiPreferences();
             _selectedTuneProfile = "Standard";
-            _statusMessage = "Changes require UAC once to apply to Ryzen SMU & Startup Guard.";
+            _statusMessage = "Apply to Silicon runs until reboot • Startup Auto-Apply persists.";
             _statusMessageColor = DarkTheme.TextSecondary;
             _vaultStatusMessage = "Local only until you opt in or check Cloud Backup.";
             _vaultStatusColor = DarkTheme.TextSecondary;
@@ -636,7 +646,11 @@ namespace Undervolty.App
 
             if (action == CrashRecoveryAction.StayAtStock)
             {
-                RunElevatedActionAsync("-PauseAtStockNow", "Holding at stock CO=0 and dismissing crash alert...");
+                RunElevatedActionAsync(
+                    "-PauseAtStockNow",
+                    "Holding at stock CO=0 and dismissing crash alert...",
+                    null,
+                    delegate { SetStatusMessage("Held safely at stock CO = 0 and dismissed crash alert.", DarkTheme.AccentAmber); });
                 return;
             }
 
@@ -646,7 +660,19 @@ namespace Undervolty.App
                     CultureInfo.InvariantCulture,
                     "-SetSafetyMargin {0} -ReArmBoot",
                     StateService.ClampSafetyMargin(alert.PreviousSafetyAddCo));
-                RunElevatedActionAsync(args, "Re-applying previous Curve Optimizer profile...");
+                RunElevatedActionAsync(
+                    args,
+                    "Re-applying previous Curve Optimizer profile...",
+                    null,
+                    delegate
+                    {
+                        bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                        SetStatusMessage(
+                            startupOn
+                                ? "Applied to live Ryzen SMU & re-armed Startup Guard."
+                                : "Applied to live Ryzen SMU (until reboot).",
+                            DarkTheme.AccentGreen);
+                    });
                 return;
             }
 
@@ -654,7 +680,19 @@ namespace Undervolty.App
             {
                 int nextMargin = StateService.ClampSafetyMargin(Math.Max(alert.RecommendedSafetyAddCo, alert.PreviousSafetyAddCo + 2));
                 string args = string.Format(CultureInfo.InvariantCulture, "-SetSafetyMargin {0} -ReArmBoot", nextMargin);
-                RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Applying +{0} safety margin & re-arming boot guard...", nextMargin));
+                RunElevatedActionAsync(
+                    args,
+                    string.Format(CultureInfo.InvariantCulture, "Applying +{0} safety margin & re-arming boot guard...", nextMargin),
+                    null,
+                    delegate
+                    {
+                        bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                        SetStatusMessage(
+                            startupOn
+                                ? "Applied to live Ryzen SMU & re-armed Startup Guard."
+                                : "Applied to live Ryzen SMU (until reboot).",
+                            DarkTheme.AccentGreen);
+                    });
                 return;
             }
 
@@ -679,7 +717,19 @@ namespace Undervolty.App
                     StateService.ClampSafetyMargin(alert.PreviousSafetyAddCo),
                     alert.AttributedCore,
                     newCoreAdj);
-                RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Raising Core {0} by +2 and re-applying...", alert.AttributedCore));
+                RunElevatedActionAsync(
+                    args,
+                    string.Format(CultureInfo.InvariantCulture, "Raising Core {0} by +2 and re-applying...", alert.AttributedCore),
+                    null,
+                    delegate
+                    {
+                        bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                        SetStatusMessage(
+                            startupOn
+                                ? "Applied to live Ryzen SMU & re-armed Startup Guard."
+                                : "Applied to live Ryzen SMU (until reboot).",
+                            DarkTheme.AccentGreen);
+                    });
             }
         }
 
@@ -687,12 +737,28 @@ namespace Undervolty.App
         {
             int clamped = StateService.ClampSafetyMargin(margin);
             string args = string.Format(CultureInfo.InvariantCulture, "-SetSafetyMargin {0} -ReArmBoot", clamped);
-            RunElevatedActionAsync(args, string.Format(CultureInfo.InvariantCulture, "Applying +{0} CO safety margin...", clamped));
+            RunElevatedActionAsync(
+                args,
+                string.Format(CultureInfo.InvariantCulture, "Applying +{0} CO safety margin...", clamped),
+                null,
+                delegate
+                {
+                    bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                    SetStatusMessage(
+                        startupOn
+                            ? "Applied to live Ryzen SMU & updated Startup Auto-Apply."
+                            : "Applied to live Ryzen SMU (until reboot). Startup Auto-Apply is Off.",
+                        DarkTheme.AccentGreen);
+                });
         }
 
         public void PauseAtStockFromTray()
         {
-            RunElevatedActionAsync("-PauseAtStockNow", "Resetting live silicon to stock CO = 0...");
+            RunElevatedActionAsync(
+                "-PauseAtStockNow",
+                "Pausing live silicon at stock CO = 0 (UAC)...",
+                null,
+                delegate { SetStatusMessage("Paused live Ryzen SMU at stock CO = 0 (profile kept).", DarkTheme.AccentAmber); });
         }
 
         public void ToggleStartupAutoApply()
@@ -702,8 +768,16 @@ namespace Undervolty.App
             {
                 RunElevatedActionAsync(
                     "-Uninstall -RemoveTrayStartup",
-                    "Disabling Startup & Tray Auto-Apply...",
-                    delegate { StateService.UnregisterUserTrayStartup(); });
+                    "Disabling Startup Auto-Apply & resetting CO = 0 (UAC)...",
+                    delegate { StateService.UnregisterUserTrayStartup(); },
+                    delegate
+                    {
+                        SetStatusMessage("Startup Auto-Apply disabled (live CPU reset to CO = 0).", DarkTheme.AccentAmber);
+                        if (_btnToggleStartup != null)
+                        {
+                            _btnToggleStartup.ShowTransientFeedback("✓ Disabled", DarkTheme.AccentAmber, 2200);
+                        }
+                    });
             }
             else
             {
@@ -713,8 +787,16 @@ namespace Undervolty.App
                 string args = "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately";
                 RunElevatedActionAsync(
                     args,
-                    "Enabling Boot & Tray Auto-Apply (UAC)...",
-                    delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); });
+                    "Enabling Startup Auto-Apply & applying CO now (UAC)...",
+                    delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); },
+                    delegate
+                    {
+                        SetStatusMessage("Startup Auto-Apply enabled & applied to live Ryzen SMU.", DarkTheme.AccentGreen);
+                        if (_btnToggleStartup != null)
+                        {
+                            _btnToggleStartup.ShowTransientFeedback("✓ Enabled!", DarkTheme.AccentGreen, 2200);
+                        }
+                    });
             }
         }
 
@@ -925,8 +1007,8 @@ namespace Undervolty.App
             string verChannel = StateService.GetAppInstallChannel(_snapshot);
             bool isNonInstalled = !string.Equals(verChannel, "INSTALLED", StringComparison.Ordinal);
             Color verCol = isNonInstalled ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
-            Size verSize = TextRenderer.MeasureText(g, verBadgeText, _badgeFont, new Size(180, 22), TextFormatFlags.NoPrefix);
-            int vw = Math.Max(54, verSize.Width + 14);
+            Size verSize = TextRenderer.MeasureText(g, verBadgeText, _badgeFont, new Size(180, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int vw = Math.Max(52, verSize.Width + 16);
             Rectangle verRect = new Rectangle(64 + brandSize.Width + 10, 14, vw, 22);
             using (SolidBrush vb = new SolidBrush(Color.FromArgb(isNonInstalled ? 34 : 26, verCol)))
             using (Pen vp = new Pen(Color.FromArgb(isNonInstalled ? 150 : 120, verCol), 1))
@@ -934,7 +1016,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, vb, verRect, 11);
                 DarkTheme.DrawRoundedRect(g, vp, verRect, 11);
             }
-            TextRenderer.DrawText(g, verBadgeText, _badgeFont, verRect, verCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, verBadgeText, _badgeFont, verRect, verCol);
 
             TextRenderer.DrawText(g, "AMD AM5 Curve Optimizer & Startup Guard", _brandSubFont, new Rectangle(65, 37, 290, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
@@ -965,7 +1047,7 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, bp, badgeRect, 15);
                 g.FillEllipse(dot, badgeRect.X + 10, badgeRect.Y + 11, 8, 8);
             }
-            TextRenderer.DrawText(g, badgeTxt, _badgeFont, new Rectangle(badgeRect.X + 20, badgeRect.Y, badgeRect.Width - 24, badgeRect.Height), badgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, badgeTxt, _badgeFont, new Rectangle(badgeRect.X + 21, badgeRect.Y, badgeRect.Width - 25, badgeRect.Height), badgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
             // CPU Identity Pill to the left of health badge
             string cpuName = _snapshot.State.HasState
@@ -989,7 +1071,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, cb, cpuRect, 15);
                 DarkTheme.DrawRoundedRect(g, cp, cpuRect, 15);
             }
-            TextRenderer.DrawText(g, cpuSummary, _bodyFont, cpuRect, DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, cpuSummary, _bodyFont, cpuRect, DarkTheme.TextPrimary, TextFormatFlags.EndEllipsis);
         }
 
         private void BuildTab0()
@@ -1181,7 +1263,7 @@ namespace Undervolty.App
 
             // Footer Action Bar (y = 530..576)
             _btnApplyCurve = new PillButton();
-            _btnApplyCurve.Text = "Apply to Silicon & Startup";
+            _btnApplyCurve.Text = "Apply to Silicon Now";
             _btnApplyCurve.Font = _btnFont;
             _btnApplyCurve.IsPrimary = true;
             _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
@@ -1191,7 +1273,7 @@ namespace Undervolty.App
             _tab0Panel.Controls.Add(_btnApplyCurve);
 
             _btnToggleStartup = new PillButton();
-            _btnToggleStartup.Text = "Boot Auto-Apply (Finish Tune First)";
+            _btnToggleStartup.Text = "Startup Auto-Apply (Finish Tune First)";
             _btnToggleStartup.Font = _btnFont;
             _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
             _btnToggleStartup.Location = new Point(222, 532);
@@ -1902,7 +1984,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, pb, pillRect, 11);
                 DarkTheme.DrawRoundedRect(g, pp, pillRect, 11);
             }
-            TextRenderer.DrawText(g, pillText, _badgeFont, pillRect, pillCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, pillText, _badgeFont, pillRect, pillCol);
 
             string keyPrefix = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.CloudVaultHashPrefix))
                 ? ("Key: " + _snapshot.CloudVaultHashPrefix)
@@ -2159,18 +2241,21 @@ namespace Undervolty.App
             bool canToggleStartup = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
             if (_snapshot.StartupAutoApplyEffective)
             {
-                _btnToggleStartup.Text = "Disable Boot & Tray Auto-Apply";
+                _btnToggleStartup.Text = "Disable Startup Auto-Apply";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentAmber;
+                _btnToggleStartup.Selected = true;
             }
             else if (canToggleStartup)
             {
-                _btnToggleStartup.Text = "Enable Boot & Tray Auto-Apply";
+                _btnToggleStartup.Text = "Enable Startup Auto-Apply";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
+                _btnToggleStartup.Selected = false;
             }
             else
             {
-                _btnToggleStartup.Text = "Boot Auto-Apply (Finish Tune First)";
+                _btnToggleStartup.Text = "Startup Auto-Apply (Finish Tune First)";
                 _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
+                _btnToggleStartup.Selected = false;
             }
             bool stateIsCompleted = _snapshot.State.HasState &&
                 string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
@@ -2319,7 +2404,7 @@ namespace Undervolty.App
                 bool hasTuneReady = _snapshot.HasApplyScript || st.IsSampleShowcase;
                 _heroStartup.ValueText = hasTuneReady ? "Manual" : "Not Armed";
                 _heroStartup.SubText = hasTuneReady
-                    ? "Enable Boot Auto-Apply or enter in BIOS"
+                    ? "Enable Startup Auto-Apply or enter in BIOS"
                     : "Unlocks after completing a tuning run";
                 _heroStartup.AccentColor = DarkTheme.TextSecondary;
             }
@@ -2415,9 +2500,19 @@ namespace Undervolty.App
             }
             else
             {
-                _btnApplyCurve.Text = _previewStockZero
-                    ? "Pause Live Silicon at CO = 0"
-                    : (hasPending ? "Apply Changes to Silicon & Startup*" : "Apply to Silicon & Startup");
+                bool startupActive = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                if (_previewStockZero)
+                {
+                    _btnApplyCurve.Text = "Pause Live Silicon at CO = 0";
+                }
+                else if (startupActive)
+                {
+                    _btnApplyCurve.Text = hasPending ? "Apply to Silicon & Startup*" : "Apply to Silicon & Startup";
+                }
+                else
+                {
+                    _btnApplyCurve.Text = hasPending ? "Apply Changes Now*" : "Apply to Silicon Now";
+                }
                 _btnApplyCurve.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
             }
             _btnApplyCurve.Enabled = canApplyCurve;
@@ -2473,7 +2568,18 @@ namespace Undervolty.App
 
             if (_previewStockZero)
             {
-                RunElevatedActionAsync("-PauseAtStockNow", "Pausing live silicon at stock CO = 0...");
+                RunElevatedActionAsync(
+                    "-PauseAtStockNow",
+                    "Pausing live silicon at stock CO = 0 (UAC)...",
+                    null,
+                    delegate
+                    {
+                        SetStatusMessage("Paused live Ryzen SMU at stock CO = 0 (profile kept).", DarkTheme.AccentAmber);
+                        if (_btnApplyCurve != null)
+                        {
+                            _btnApplyCurve.ShowTransientFeedback("✓ Paused CO=0", DarkTheme.AccentAmber, 2200);
+                        }
+                    });
                 return;
             }
             if (!string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
@@ -2496,7 +2602,26 @@ namespace Undervolty.App
                 "-SetSafetyMargin {0} -CoreAdjustMap \"{1}\" -ReArmBoot",
                 _pendingSafetyAddCo,
                 adjMap.ToString());
-            RunElevatedActionAsync(args, "Applying Curve Optimizer margin & re-arming boot guard...");
+            string busyMsg = _snapshot.StartupAutoApplyEffective
+                ? "Applying Curve Optimizer to Ryzen SMU & Startup Guard (UAC)..."
+                : "Applying Curve Optimizer to live Ryzen SMU (UAC)...";
+            RunElevatedActionAsync(
+                args,
+                busyMsg,
+                null,
+                delegate
+                {
+                    bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                    SetStatusMessage(
+                        startupOn
+                            ? "Applied to live Ryzen SMU & updated Startup Auto-Apply."
+                            : "Applied to live Ryzen SMU (until reboot). Startup Auto-Apply is Off.",
+                        DarkTheme.AccentGreen);
+                    if (_btnApplyCurve != null)
+                    {
+                        _btnApplyCurve.ShowTransientFeedback("✓ Applied Live!", DarkTheme.AccentGreen, 2200);
+                    }
+                });
         }
 
         private void BindTab1()
@@ -3260,7 +3385,7 @@ namespace Undervolty.App
                             {
                                 RefreshData(true);
                                 SetVaultStatus(
-                                    string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' (Safety +{1}) — click 'Apply to Silicon & Startup' on Tab 1 to push live.", profName, addSafetyMargin),
+                                    string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' (Safety +{1}) — open Active Curve & Safety to apply live.", profName, addSafetyMargin),
                                     DarkTheme.AccentGreen);
                             }
                             else
@@ -3558,7 +3683,7 @@ namespace Undervolty.App
                 this,
                 string.Format(
                     CultureInfo.InvariantCulture,
-                    "Restore '{0}' (Avg {1:F1} CO) from Cloud Vault into your local Profile Vault and load it with +{2} Safety Margin?\n\nNothing is applied to Ryzen SMU until you click 'Apply to Silicon & Startup' and approve UAC.",
+                    "Restore '{0}' (Avg {1:F1} CO) from Cloud Vault into your local Profile Vault and load it with +{2} Safety Margin?\n\nNothing is applied to Ryzen SMU until you click 'Apply to Silicon Now' (or 'Enable Startup Auto-Apply') and approve UAC.",
                     e.Profile.ProfileLabel,
                     e.Profile.AvgFinalCo,
                     e.AddSafetyMargin),
@@ -3762,10 +3887,10 @@ namespace Undervolty.App
 
         private void RunElevatedActionAsync(string scriptArgs, string busyMsg)
         {
-            RunElevatedActionAsync(scriptArgs, busyMsg, null);
+            RunElevatedActionAsync(scriptArgs, busyMsg, null, null);
         }
 
-        private void RunElevatedActionAsync(string scriptArgs, string busyMsg, Action onElevatedSuccess)
+        private void RunElevatedActionAsync(string scriptArgs, string busyMsg, Action onElevatedSuccess, Action onUiSuccess)
         {
             SetStatusMessage(busyMsg, DarkTheme.AccentCyan);
             ThreadPool.QueueUserWorkItem(delegate
@@ -3784,8 +3909,20 @@ namespace Undervolty.App
                         {
                             if (ok)
                             {
-                                SetStatusMessage("Applied successfully to Ryzen SMU & Startup Guard.", DarkTheme.AccentGreen);
                                 RefreshData(true);
+                                if (onUiSuccess != null)
+                                {
+                                    onUiSuccess();
+                                }
+                                else
+                                {
+                                    bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                                    SetStatusMessage(
+                                        startupOn
+                                            ? "Applied to live Ryzen SMU & updated Startup Auto-Apply."
+                                            : "Applied to live Ryzen SMU (until reboot). Startup Auto-Apply is Off.",
+                                        DarkTheme.AccentGreen);
+                                }
                             }
                             else
                             {

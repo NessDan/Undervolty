@@ -442,7 +442,7 @@ namespace Undervolty.App
                 {
                     DarkTheme.FillRoundedRect(g, cb, ccdPill, 4);
                 }
-                TextRenderer.DrawText(g, ccdTxt, _badgeFont, ccdPill, ccdCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, ccdTxt, _badgeFont, ccdPill, ccdCol);
 
                 // CPPC rank
                 string cppcTxt = cr.CppcPerfRank > 0
@@ -477,12 +477,12 @@ namespace Undervolty.App
 
                 // Active CO pill
                 Color effCol = eff == 0 ? DarkTheme.AccentAmber : (changed ? DarkTheme.AccentCyan : DarkTheme.AccentGreen);
-                Rectangle effPill = new Rectangle(xActive + 2, ry + 3, wActive - 6, rowH - 8);
+                Rectangle effPill = new Rectangle(xActive + 3, ry + 3, wActive - 6, rowH - 8);
                 using (SolidBrush eb = new SolidBrush(Color.FromArgb(changed ? 45 : 28, effCol)))
                 {
                     DarkTheme.FillRoundedRect(g, eb, effPill, 5);
                 }
-                TextRenderer.DrawText(g, StateService.FormatSigned(eff), _monoFont, effPill, effCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, StateService.FormatSigned(eff), _monoFont, effPill, effCol);
 
                 // Visual undervolt bar (scaled against -40 max)
                 int barH = 8;
@@ -527,7 +527,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, bg, drawRect, 4);
                 DarkTheme.DrawRoundedRect(g, border, drawRect, 4);
             }
-            TextRenderer.DrawText(g, symbol, _cellBoldFont, drawRect, (pressed || hovered) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, symbol, _cellBoldFont, drawRect, (pressed || hovered) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
         }
 
         protected override void Dispose(bool disposing)
@@ -1010,7 +1010,7 @@ namespace Undervolty.App
                     DarkTheme.FillRoundedRect(g, bb, drawBtnRect, 5);
                     DarkTheme.DrawRoundedRect(g, bp, drawBtnRect, 5);
                 }
-                TextRenderer.DrawText(g, "Copy BIOS", _btnFont, drawBtnRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, "Copy BIOS", _btnFont, drawBtnRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
             }
         }
 
@@ -1415,25 +1415,25 @@ namespace Undervolty.App
                 DrawCol(g, p.Name, xProf + 2, ry + 3, nameW, 20, _nameFont, DarkTheme.TextPrimary, TextFormatFlags.Left);
                 if (p.IsActiveMatch)
                 {
-                    Rectangle actBadge = new Rectangle(xProf + wProf - 54, ry + 5, 50, 17);
+                    Rectangle actBadge = new Rectangle(xProf + wProf - 54, ry + 4, 50, 18);
                     using (SolidBrush ab = new SolidBrush(Color.FromArgb(40, DarkTheme.AccentGreen)))
                     using (Pen ap = new Pen(Color.FromArgb(160, DarkTheme.AccentGreen), 1))
                     {
                         DarkTheme.FillRoundedRect(g, ab, actBadge, 4);
                         DarkTheme.DrawRoundedRect(g, ap, actBadge, 4);
                     }
-                    TextRenderer.DrawText(g, "ACTIVE", _badgeFont, actBadge, DarkTheme.AccentGreen, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    DarkTheme.DrawCenteredPillText(g, "ACTIVE", _badgeFont, actBadge, DarkTheme.AccentGreen);
                 }
 
                 bool nonStdBclk = Math.Abs(p.BclkMhz - 100.0) >= 0.05;
                 Color bclkCol = nonStdBclk ? DarkTheme.AccentPurple : DarkTheme.AccentCyan;
                 string bclkTxt = string.Format(CultureInfo.InvariantCulture, "{0:F1} MHz", p.BclkMhz);
-                Rectangle bclkPill = new Rectangle(xProf + 2, ry + 24, 64, 17);
+                Rectangle bclkPill = new Rectangle(xProf + 2, ry + 23, 64, 18);
                 using (SolidBrush bpb = new SolidBrush(Color.FromArgb(32, bclkCol)))
                 {
                     DarkTheme.FillRoundedRect(g, bpb, bclkPill, 4);
                 }
-                TextRenderer.DrawText(g, bclkTxt, _badgeFont, bclkPill, bclkCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, bclkTxt, _badgeFont, bclkPill, bclkCol);
 
                 string noteLine = !string.IsNullOrEmpty(p.Notes)
                     ? p.Notes
@@ -1450,7 +1450,7 @@ namespace Undervolty.App
                     DarkTheme.FillRoundedRect(g, cpb, cpuPill, 5);
                     DarkTheme.DrawRoundedRect(g, cpp, cpuPill, 5);
                 }
-                TextRenderer.DrawText(g, cpuBadgeTxt, _badgeFont, cpuPill, cpuBadgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, cpuBadgeTxt, _badgeFont, cpuPill, cpuBadgeCol);
 
                 // Col 3: Depth
                 Color depthCol = string.Equals(p.TuningProfile, "Overnight", StringComparison.OrdinalIgnoreCase) || string.Equals(p.TuningProfile, "FullWeek", StringComparison.OrdinalIgnoreCase)
@@ -1530,7 +1530,7 @@ namespace Undervolty.App
                 {
                     DarkTheme.FillRoundedRect(g, clb, cloudPill, 5);
                 }
-                TextRenderer.DrawText(g, cloudSynced ? "Synced" : "Local", _badgeFont, cloudPill, cloudCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                DarkTheme.DrawCenteredPillText(g, cloudSynced ? "Synced" : "Local", _badgeFont, cloudPill, cloudCol);
 
                 // Col 8: 1-click Load, +2 Safe, Del buttons
                 int btnY = ry + 10;
@@ -1569,7 +1569,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, bb, drawRect, 5);
                 DarkTheme.DrawRoundedRect(g, bp, drawRect, 5);
             }
-            TextRenderer.DrawText(g, label, _btnFont, drawRect, txtCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, label, _btnFont, drawRect, txtCol);
         }
 
         private static void DrawCol(Graphics g, string text, int x, int y, int w, int h, Font font, Color color, TextFormatFlags align)
@@ -1853,7 +1853,7 @@ namespace Undervolty.App
                 DarkTheme.FillRoundedRect(g, bb, drawRect, 4);
                 DarkTheme.DrawRoundedRect(g, bp, drawRect, 4);
             }
-            TextRenderer.DrawText(g, label, _btnFont, drawRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, label, _btnFont, drawRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
         }
 
         protected override void Dispose(bool disposing)

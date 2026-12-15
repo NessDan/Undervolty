@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.7.0 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.7.1 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,15 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.7.0.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.7.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.0 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.0 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.0", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.7.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.7.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.1", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v270_version_badge_and_channel_detection");
+                    "v271_version_badge_and_channel_detection");
 
                 // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
                 bool resumeCtaOk = false;
@@ -1109,6 +1109,102 @@ namespace Undervolty.App
                     traySubmenuOk &&
                     gdiV270Delta <= 2,
                     "v270_close_prefs_ab_bench_and_eclk_badge");
+
+                // 30. v2.7.1 ACTIVE badge pixel centering & context-aware Live Silicon vs Startup Auto-Apply button clarity
+                uint gdiV271Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool activeBadgeCenteredOk = false;
+                using (Bitmap badgeBmp = new Bitmap(70, 40, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (Graphics bg = Graphics.FromImage(badgeBmp))
+                using (Font badgeTestFont = DarkTheme.CreateFont(10f, FontStyle.Bold))
+                {
+                    bg.Clear(Color.Black);
+                    Rectangle actRect = new Rectangle(10, 10, 50, 18);
+                    DarkTheme.DrawCenteredPillText(bg, "ACTIVE", badgeTestFont, actRect, DarkTheme.AccentGreen);
+
+                    int minX = 9999;
+                    int maxX = -1;
+                    int minY = 9999;
+                    int maxY = -1;
+                    for (int by = 0; by < badgeBmp.Height; by++)
+                    {
+                        for (int bx = 0; bx < badgeBmp.Width; bx++)
+                        {
+                            Color px = badgeBmp.GetPixel(bx, by);
+                            if (px.G > 80)
+                            {
+                                if (bx < minX) minX = bx;
+                                if (bx > maxX) maxX = bx;
+                                if (by < minY) minY = by;
+                                if (by > maxY) maxY = by;
+                            }
+                        }
+                    }
+                    int gapL = minX - (actRect.X + 1);
+                    int gapR = (actRect.Right - 1) - maxX;
+                    int gapT = minY - (actRect.Y + 1);
+                    int gapB = (actRect.Bottom - 1) - maxY;
+                    activeBadgeCenteredOk =
+                        minX < maxX &&
+                        minY < maxY &&
+                        Math.Abs(gapL - gapR) <= 1 &&
+                        Math.Abs(gapT - gapB) <= 1;
+                }
+
+                string v271OffRoot = Path.Combine(tempRoot, "v271_boot_off_root");
+                Directory.CreateDirectory(Path.Combine(v271OffRoot, "state"));
+                Directory.CreateDirectory(Path.Combine(v271OffRoot, "reports"));
+                StateService.WriteTextAtomic(Path.Combine(v271OffRoot, "state", "state.json"), eclkLegacyJson);
+                StateService.WriteTextAtomic(Path.Combine(v271OffRoot, "reports", "Apply-FinalOverclock.ps1"), "# dummy apply script\n");
+
+                bool bootOffButtonsOk = false;
+                using (MainForm offForm = new MainForm(v271OffRoot, Path.Combine(v271OffRoot, "state"), false, true))
+                {
+                    bootOffButtonsOk =
+                        offForm.CurrentSnapshot != null &&
+                        !offForm.CurrentSnapshot.StartupAutoApplyEffective &&
+                        string.Equals(offForm.ApplyCurveButtonText, "Apply to Silicon Now", StringComparison.Ordinal) &&
+                        offForm.ApplyCurveButtonText.IndexOf("Startup", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        string.Equals(offForm.StartupButtonText, "Enable Startup Auto-Apply", StringComparison.Ordinal) &&
+                        offForm.FooterStatusText.IndexOf("Startup Auto-Apply", StringComparison.Ordinal) >= 0;
+                }
+
+                string v271OnRoot = Path.Combine(tempRoot, "v271_boot_on_root");
+                Directory.CreateDirectory(Path.Combine(v271OnRoot, "state"));
+                Directory.CreateDirectory(Path.Combine(v271OnRoot, "reports"));
+                StateService.WriteTextAtomic(Path.Combine(v271OnRoot, "state", "state.json"), eclkLegacyJson);
+                StateService.WriteTextAtomic(Path.Combine(v271OnRoot, "reports", "Apply-FinalOverclock.ps1"), "# dummy apply script\n");
+                StateService.WriteTextAtomic(
+                    Path.Combine(v271OnRoot, "state", "boot_auto_apply.json"),
+                    "{\"installed\":true,\"status\":\"ACTIVE\",\"lastGuardStatus\":\"VERIFIED_STABLE\"}");
+
+                bool bootOnButtonsOk = false;
+                using (MainForm onForm = new MainForm(v271OnRoot, Path.Combine(v271OnRoot, "state"), false, true))
+                {
+                    if (onForm.CurrentSnapshot != null && onForm.CurrentSnapshot.TaskManagerStartupApproved)
+                    {
+                        bootOnButtonsOk =
+                            onForm.CurrentSnapshot.StartupAutoApplyEffective &&
+                            string.Equals(onForm.ApplyCurveButtonText, "Apply to Silicon & Startup", StringComparison.Ordinal) &&
+                            string.Equals(onForm.StartupButtonText, "Disable Startup Auto-Apply", StringComparison.Ordinal);
+                    }
+                    else
+                    {
+                        bootOnButtonsOk =
+                            onForm.CurrentSnapshot != null &&
+                            !onForm.CurrentSnapshot.StartupAutoApplyEffective &&
+                            string.Equals(onForm.ApplyCurveButtonText, "Apply to Silicon Now", StringComparison.Ordinal) &&
+                            string.Equals(onForm.StartupButtonText, "Enable Startup Auto-Apply", StringComparison.Ordinal);
+                    }
+                }
+
+                uint gdiV271After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV271Delta = (int)gdiV271After - (int)gdiV271Before;
+                check(
+                    activeBadgeCenteredOk &&
+                    bootOffButtonsOk &&
+                    bootOnButtonsOk &&
+                    gdiV271Delta <= 2,
+                    "v271_active_badge_centering_and_startup_button_clarity");
             }
             catch (Exception ex)
             {
