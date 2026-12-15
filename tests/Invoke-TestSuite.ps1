@@ -2497,8 +2497,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '2.7.1' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.1, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '2.7.1' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '2.7.2' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.2, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '2.7.2' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw

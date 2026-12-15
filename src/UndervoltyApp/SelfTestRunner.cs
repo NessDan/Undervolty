@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.7.1 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.7.2 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,15 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.7.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.7.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.7.2.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.7.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.2 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.2 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.2", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v271_version_badge_and_channel_detection");
+                    "v272_version_badge_and_channel_detection");
 
                 // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
                 bool resumeCtaOk = false;
@@ -1110,27 +1110,33 @@ namespace Undervolty.App
                     gdiV270Delta <= 2,
                     "v270_close_prefs_ab_bench_and_eclk_badge");
 
-                // 30. v2.7.1 ACTIVE badge pixel centering & context-aware Live Silicon vs Startup Auto-Apply button clarity
-                uint gdiV271Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                // 30. v2.7.2 ACTIVE badge row vertical centering + internal pill centering & Startup Auto-Apply button clarity
+                uint gdiV272Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
                 bool activeBadgeCenteredOk = false;
-                using (Bitmap badgeBmp = new Bitmap(70, 40, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (Bitmap badgeBmp = new Bitmap(70, 46, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
                 using (Graphics bg = Graphics.FromImage(badgeBmp))
                 using (Font badgeTestFont = DarkTheme.CreateFont(10f, FontStyle.Bold))
+                using (SolidBrush abFill = new SolidBrush(Color.FromArgb(40, DarkTheme.AccentGreen)))
+                using (Pen abPen = new Pen(Color.FromArgb(160, DarkTheme.AccentGreen), 1))
                 {
-                    bg.Clear(Color.Black);
-                    Rectangle actRect = new Rectangle(10, 10, 50, 18);
+                    bg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    bg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    bg.Clear(DarkTheme.BgCard);
+                    Rectangle actRect = new Rectangle(10, 12, 50, 22);
+                    DarkTheme.FillRoundedRect(bg, abFill, actRect, 5);
+                    DarkTheme.DrawRoundedRect(bg, abPen, actRect, 5);
                     DarkTheme.DrawCenteredPillText(bg, "ACTIVE", badgeTestFont, actRect, DarkTheme.AccentGreen);
 
                     int minX = 9999;
                     int maxX = -1;
                     int minY = 9999;
                     int maxY = -1;
-                    for (int by = 0; by < badgeBmp.Height; by++)
+                    for (int by = actRect.Y + 3; by <= actRect.Bottom - 3; by++)
                     {
-                        for (int bx = 0; bx < badgeBmp.Width; bx++)
+                        for (int bx = actRect.X + 3; bx <= actRect.Right - 3; bx++)
                         {
                             Color px = badgeBmp.GetPixel(bx, by);
-                            if (px.G > 80)
+                            if (px.G > 95)
                             {
                                 if (bx < minX) minX = bx;
                                 if (bx > maxX) maxX = bx;
@@ -1143,11 +1149,57 @@ namespace Undervolty.App
                     int gapR = (actRect.Right - 1) - maxX;
                     int gapT = minY - (actRect.Y + 1);
                     int gapB = (actRect.Bottom - 1) - maxY;
+                    bool rowGeoCentered = Math.Abs((actRect.Top - 0) - (45 - actRect.Bottom)) <= 1;
                     activeBadgeCenteredOk =
+                        rowGeoCentered &&
                         minX < maxX &&
                         minY < maxY &&
                         Math.Abs(gapL - gapR) <= 1 &&
                         Math.Abs(gapT - gapB) <= 1;
+                }
+
+                bool vaultRowActiveCenteredOk = false;
+                using (ProfileVaultControl testVault = new ProfileVaultControl())
+                {
+                    testVault.Size = new Size(1040, 140);
+                    List<SavedProfileEntry> oneProf = new List<SavedProfileEntry>();
+                    SavedProfileEntry activeProf = new SavedProfileEntry();
+                    activeProf.Id = "test-active";
+                    activeProf.Name = "BCLK 105.5 — Overnight (14.3)";
+                    activeProf.CpuName = "AMD Ryzen 5 8400F 6-Core Processor";
+                    activeProf.PhysicalCores = 6;
+                    activeProf.BclkMhz = 105.5;
+                    activeProf.TuningProfile = "Overnight";
+                    activeProf.AvgCo = 14.3;
+                    activeProf.MinCo = 11;
+                    activeProf.MaxCo = 15;
+                    activeProf.IsActiveMatch = true;
+                    activeProf.MatchesLiveCpu = true;
+                    oneProf.Add(activeProf);
+                    testVault.SetProfiles(oneProf, 35042.0, 14.3);
+
+                    using (Bitmap vaultBmp = new Bitmap(1040, 140, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        testVault.DrawToBitmap(vaultBmp, new Rectangle(0, 0, 1040, 140));
+                        int minBadgeY = 9999;
+                        int maxBadgeY = -1;
+                        for (int vy = 73; vy <= 116; vy++)
+                        {
+                            for (int vx = 250; vx <= 284; vx++)
+                            {
+                                Color px = vaultBmp.GetPixel(vx, vy);
+                                if (px.G > px.B && (px.G - px.R) > 35)
+                                {
+                                    if (vy < minBadgeY) minBadgeY = vy;
+                                    if (vy > maxBadgeY) maxBadgeY = vy;
+                                }
+                            }
+                        }
+                        double badgeCenterY = (minBadgeY + maxBadgeY) / 2.0;
+                        vaultRowActiveCenteredOk =
+                            minBadgeY < maxBadgeY &&
+                            Math.Abs(badgeCenterY - 94.5) <= 1.5;
+                    }
                 }
 
                 string v271OffRoot = Path.Combine(tempRoot, "v271_boot_off_root");
@@ -1197,14 +1249,15 @@ namespace Undervolty.App
                     }
                 }
 
-                uint gdiV271After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
-                int gdiV271Delta = (int)gdiV271After - (int)gdiV271Before;
+                uint gdiV272After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV272Delta = (int)gdiV272After - (int)gdiV272Before;
                 check(
                     activeBadgeCenteredOk &&
+                    vaultRowActiveCenteredOk &&
                     bootOffButtonsOk &&
                     bootOnButtonsOk &&
-                    gdiV271Delta <= 2,
-                    "v271_active_badge_centering_and_startup_button_clarity");
+                    gdiV272Delta <= 2,
+                    "v272_active_badge_row_and_text_centering_and_startup_buttons");
             }
             catch (Exception ex)
             {

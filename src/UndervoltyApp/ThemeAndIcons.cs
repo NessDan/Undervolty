@@ -75,11 +75,10 @@ namespace Undervolty.App
 
         public static void DrawCenteredPillText(Graphics g, string text, Font font, Rectangle pillRect, Color color, TextFormatFlags extraFlags)
         {
-            Rectangle textRect = new Rectangle(pillRect.X + 1, pillRect.Y, pillRect.Width, pillRect.Height);
             TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                                     TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
                                     TextFormatFlags.NoPadding | extraFlags;
-            TextRenderer.DrawText(g, text ?? string.Empty, font, textRect, color, flags);
+            TextRenderer.DrawText(g, text ?? string.Empty, font, pillRect, color, flags);
         }
 
         public static Color BlendColor(Color from, Color to, float amount)

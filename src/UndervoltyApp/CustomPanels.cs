@@ -1410,17 +1410,17 @@ namespace Undervolty.App
                     }
                 }
 
-                // Col 1: Name + ACTIVE badge (top), BCLK pill + Notes (bottom)
+                // Col 1: Name (top), BCLK pill + Notes (bottom), vertically centered ACTIVE badge on right
                 int nameW = p.IsActiveMatch ? wProf - 60 : wProf - 6;
                 DrawCol(g, p.Name, xProf + 2, ry + 3, nameW, 20, _nameFont, DarkTheme.TextPrimary, TextFormatFlags.Left);
                 if (p.IsActiveMatch)
                 {
-                    Rectangle actBadge = new Rectangle(xProf + wProf - 54, ry + 4, 50, 18);
+                    Rectangle actBadge = new Rectangle(xProf + wProf - 54, ry + 12, 50, 22);
                     using (SolidBrush ab = new SolidBrush(Color.FromArgb(40, DarkTheme.AccentGreen)))
                     using (Pen ap = new Pen(Color.FromArgb(160, DarkTheme.AccentGreen), 1))
                     {
-                        DarkTheme.FillRoundedRect(g, ab, actBadge, 4);
-                        DarkTheme.DrawRoundedRect(g, ap, actBadge, 4);
+                        DarkTheme.FillRoundedRect(g, ab, actBadge, 5);
+                        DarkTheme.DrawRoundedRect(g, ap, actBadge, 5);
                     }
                     DarkTheme.DrawCenteredPillText(g, "ACTIVE", _badgeFont, actBadge, DarkTheme.AccentGreen);
                 }
@@ -1438,7 +1438,8 @@ namespace Undervolty.App
                 string noteLine = !string.IsNullOrEmpty(p.Notes)
                     ? p.Notes
                     : string.Format(CultureInfo.InvariantCulture, "{0} • {1}C", (p.CpuName ?? "AM5").Replace("AMD ", string.Empty).Replace(" Processor", string.Empty), p.PhysicalCores);
-                DrawCol(g, noteLine, xProf + 72, ry + 23, wProf - 76, 18, _subFont, DarkTheme.TextSecondary, TextFormatFlags.Left);
+                int noteW = p.IsActiveMatch ? (wProf - 132) : (wProf - 76);
+                DrawCol(g, noteLine, xProf + 72, ry + 23, noteW, 18, _subFont, DarkTheme.TextSecondary, TextFormatFlags.Left);
 
                 // Col 2: CPU match badge
                 Color cpuBadgeCol = p.MatchesLiveCpu ? DarkTheme.AccentGreen : DarkTheme.AccentAmber;
