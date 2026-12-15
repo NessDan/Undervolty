@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Windows.Forms;
 
@@ -484,6 +485,374 @@ namespace Undervolty.App
                 if (_titleFont != null) _titleFont.Dispose();
                 if (_bodyFont != null) _bodyFont.Dispose();
                 if (_smallFont != null) _smallFont.Dispose();
+                if (_btnFont != null) _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public enum CloseDialogChoice
+    {
+        Cancel,
+        ExitResetCo,
+        ExitKeepCo,
+        MinimizeToTray
+    }
+
+    public sealed class CloseUndervoltyDialog : Form
+    {
+        private readonly Icon _windowIcon;
+        private readonly Font _badgeFont;
+        private readonly Font _titleFont;
+        private readonly Font _bodyFont;
+        private readonly Font _smallFont;
+        private readonly Font _monoFont;
+        private readonly Font _btnFont;
+
+        private CheckBox _chkRemember;
+
+        public CloseDialogChoice Choice { get; private set; }
+        public bool RememberChoice { get; private set; }
+
+        public CloseUndervoltyDialog(AppSnapshot snapshot)
+            : this(snapshot, false)
+        {
+        }
+
+        public CloseUndervoltyDialog(AppSnapshot snapshot, bool centerScreen)
+        {
+            Choice = CloseDialogChoice.Cancel;
+            RememberChoice = false;
+
+            _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _titleFont = DarkTheme.CreateFont(17f, FontStyle.Bold);
+            _bodyFont = DarkTheme.CreateFont(12f, FontStyle.Regular);
+            _smallFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Regular);
+            _btnFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
+
+            Text = "Close Undervolty";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = centerScreen ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
+            ShowInTaskbar = centerScreen;
+            BackColor = DarkTheme.BgCanvas;
+            ForeColor = DarkTheme.TextPrimary;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(560, 476);
+
+            _windowIcon = DarkTheme.CreateBoltIcon(32, DarkTheme.AccentCyan, false);
+            Icon = _windowIcon;
+
+            BuildLayout(snapshot);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeMethods.ApplyDarkTitleBarAndRoundedCorners(Handle);
+        }
+
+        private void BuildLayout(AppSnapshot snap)
+        {
+            int y = 18;
+
+            Label badge = new Label();
+            badge.UseMnemonic = false;
+            badge.Text = "EXIT & SILICON CURVE STATE";
+            badge.Font = _badgeFont;
+            badge.ForeColor = DarkTheme.AccentCyan;
+            badge.Location = new Point(22, y);
+            badge.Size = new Size(516, 18);
+            Controls.Add(badge);
+            y += 20;
+
+            Label title = new Label();
+            title.UseMnemonic = false;
+            title.Text = "How would you like to close Undervolty?";
+            title.Font = _titleFont;
+            title.ForeColor = DarkTheme.TextPrimary;
+            title.Location = new Point(22, y);
+            title.Size = new Size(516, 26);
+            Controls.Add(title);
+            y += 34;
+
+            // Active profile + hardware SMU explanation card
+            DoubleBufferedPanel infoCard = new DoubleBufferedPanel();
+            infoCard.BackColor = DarkTheme.BgCard;
+            infoCard.Location = new Point(22, y);
+            infoCard.Size = new Size(516, 116);
+            infoCard.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                Graphics g = pe.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Rectangle r = new Rectangle(0, 0, infoCard.Width - 1, infoCard.Height - 1);
+                using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+                using (Pen bd = new Pen(DarkTheme.BorderBright, 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bg, r, 8);
+                    DarkTheme.DrawRoundedRect(g, bd, r, 8);
+                }
+                using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
+                {
+                    DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 3, infoCard.Height - 24), 2);
+                }
+            };
+
+            string summaryLine = BuildProfileSummaryLine(snap);
+            Label lblSummary = new Label();
+            lblSummary.UseMnemonic = false;
+            lblSummary.AutoEllipsis = true;
+            lblSummary.Text = summaryLine;
+            lblSummary.Font = _monoFont;
+            lblSummary.ForeColor = DarkTheme.AccentCyan;
+            lblSummary.BackColor = Color.Transparent;
+            lblSummary.Location = new Point(16, 10);
+            lblSummary.Size = new Size(486, 20);
+            infoCard.Controls.Add(lblSummary);
+
+            bool bootActive = snap != null && snap.StartupAutoApplyEffective;
+            bool bootPausedTm = snap != null && snap.BootMeta != null && snap.BootMeta.Installed && !snap.TaskManagerStartupApproved;
+            string bootLine = bootActive
+                ? "Boot Auto-Apply: Active (auto-reapplies Curve Optimizer on Windows startup)"
+                : (bootPausedTm
+                    ? "Boot Auto-Apply: Paused in Windows Task Manager"
+                    : "Boot Auto-Apply: Off (hardware CO remains active only until next reboot)");
+            Label lblBoot = new Label();
+            lblBoot.UseMnemonic = false;
+            lblBoot.AutoEllipsis = true;
+            lblBoot.Text = bootLine;
+            lblBoot.Font = _smallFont;
+            lblBoot.ForeColor = bootActive ? DarkTheme.AccentGreen : (bootPausedTm ? DarkTheme.AccentAmber : DarkTheme.TextSecondary);
+            lblBoot.BackColor = Color.Transparent;
+            lblBoot.Location = new Point(16, 33);
+            lblBoot.Size = new Size(486, 19);
+            infoCard.Controls.Add(lblBoot);
+
+            Label lblExplain = new Label();
+            lblExplain.UseMnemonic = false;
+            lblExplain.Text = "Ryzen SMU holds Curve Optimizer offsets directly in CPU hardware even after Undervolty closes. Closing stops this app (0 MB RAM) without changing live offsets unless you reset to stock below.";
+            lblExplain.Font = _bodyFont;
+            lblExplain.ForeColor = DarkTheme.TextSecondary;
+            lblExplain.BackColor = Color.Transparent;
+            lblExplain.Location = new Point(16, 56);
+            lblExplain.Size = new Size(486, 52);
+            infoCard.Controls.Add(lblExplain);
+
+            Controls.Add(infoCard);
+            y += 130;
+
+            PillButton btnResetStock = new PillButton();
+            btnResetStock.Text = "Exit & Reset CPU to Stock (CO = 0)";
+            btnResetStock.Font = _btnFont;
+            btnResetStock.AccentColor = DarkTheme.AccentAmber;
+            btnResetStock.Location = new Point(22, y);
+            btnResetStock.Size = new Size(516, 38);
+            btnResetStock.Click += delegate { CommitChoice(CloseDialogChoice.ExitResetCo); };
+            Controls.Add(btnResetStock);
+            y += 40;
+
+            Label lblResetHint = new Label();
+            lblResetHint.UseMnemonic = false;
+            lblResetHint.Text = "Disables live undervolt now (CO = 0 via UAC) and exits Undervolty completely.";
+            lblResetHint.Font = _smallFont;
+            lblResetHint.ForeColor = DarkTheme.TextMuted;
+            lblResetHint.Location = new Point(26, y);
+            lblResetHint.Size = new Size(508, 16);
+            Controls.Add(lblResetHint);
+            y += 22;
+
+            PillButton btnKeepCo = new PillButton();
+            btnKeepCo.Text = "Exit & Keep CO Active in Silicon";
+            btnKeepCo.Font = _btnFont;
+            btnKeepCo.IsPrimary = true;
+            btnKeepCo.AccentColor = DarkTheme.AccentCyan;
+            btnKeepCo.Location = new Point(22, y);
+            btnKeepCo.Size = new Size(516, 40);
+            btnKeepCo.Click += delegate { CommitChoice(CloseDialogChoice.ExitKeepCo); };
+            Controls.Add(btnKeepCo);
+            y += 42;
+
+            Label lblKeepHint = new Label();
+            lblKeepHint.UseMnemonic = false;
+            lblKeepHint.Text = "Exits completely (0 MB RAM); Ryzen SMU keeps your CO active in hardware until reboot.";
+            lblKeepHint.Font = _smallFont;
+            lblKeepHint.ForeColor = DarkTheme.TextMuted;
+            lblKeepHint.Location = new Point(26, y);
+            lblKeepHint.Size = new Size(508, 16);
+            Controls.Add(lblKeepHint);
+            y += 22;
+
+            PillButton btnMinimizeTray = new PillButton();
+            btnMinimizeTray.Text = "Minimize to System Tray";
+            btnMinimizeTray.Font = _btnFont;
+            btnMinimizeTray.AccentColor = DarkTheme.AccentGreen;
+            btnMinimizeTray.Location = new Point(22, y);
+            btnMinimizeTray.Size = new Size(516, 38);
+            btnMinimizeTray.Click += delegate { CommitChoice(CloseDialogChoice.MinimizeToTray); };
+            Controls.Add(btnMinimizeTray);
+            y += 40;
+
+            Label lblTrayHint = new Label();
+            lblTrayHint.UseMnemonic = false;
+            lblTrayHint.Text = "Hides this window and keeps lightweight (~2.3 MB) system tray controls active.";
+            lblTrayHint.Font = _smallFont;
+            lblTrayHint.ForeColor = DarkTheme.TextMuted;
+            lblTrayHint.Location = new Point(26, y);
+            lblTrayHint.Size = new Size(508, 16);
+            Controls.Add(lblTrayHint);
+            y += 28;
+
+            _chkRemember = new CheckBox();
+            _chkRemember.UseMnemonic = false;
+            _chkRemember.Text = "Remember my choice for Close [X] (changeable in Tray menu)";
+            _chkRemember.Font = _smallFont;
+            _chkRemember.ForeColor = DarkTheme.TextPrimary;
+            _chkRemember.BackColor = DarkTheme.BgCanvas;
+            _chkRemember.Location = new Point(24, y);
+            _chkRemember.Size = new Size(512, 22);
+            Controls.Add(_chkRemember);
+            y += 30;
+
+            PillButton btnCancel = new PillButton();
+            btnCancel.Text = "Cancel";
+            btnCancel.Font = _btnFont;
+            btnCancel.AccentColor = DarkTheme.TextSecondary;
+            btnCancel.Location = new Point(426, y);
+            btnCancel.Size = new Size(112, 34);
+            btnCancel.Click += delegate
+            {
+                Choice = CloseDialogChoice.Cancel;
+                RememberChoice = false;
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+            Controls.Add(btnCancel);
+
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    Choice = CloseDialogChoice.Cancel;
+                    RememberChoice = false;
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                }
+            };
+        }
+
+        private static string BuildProfileSummaryLine(AppSnapshot snap)
+        {
+            if (snap == null || snap.State == null || !snap.State.HasState)
+            {
+                return "Active Curve: No completed profile saved";
+            }
+            UndervoltyState st = snap.State;
+            bool isCompleted = string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            string profName = !string.IsNullOrEmpty(snap.ActiveSavedProfileName)
+                ? snap.ActiveSavedProfileName
+                : (string.IsNullOrEmpty(st.ProfileName) ? "Custom" : st.ProfileName);
+
+            if (isCompleted && st.Cores != null && st.Cores.Count > 0)
+            {
+                double sum = 0.0;
+                for (int i = 0; i < st.Cores.Count; i++)
+                {
+                    sum += st.Cores[i].FinalRecommendedCo;
+                }
+                double avg = sum / st.Cores.Count;
+                string avgText = avg > 0.0
+                    ? string.Format(CultureInfo.InvariantCulture, "+{0:F1}", avg)
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F1}", avg);
+                if (st.Hardware != null && st.Hardware.BclkMhz > 100.5)
+                {
+                    return string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Active: {0}  •  Avg CO {1}  •  eCLK {2:F1} MHz",
+                        profName,
+                        avgText,
+                        st.Hardware.BclkMhz);
+                }
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Active: {0}  •  Avg CO {1} (Safety +{2})",
+                    profName,
+                    avgText,
+                    st.UserSafetyAddCo);
+            }
+
+            return string.Format(CultureInfo.InvariantCulture, "Active Profile: {0}  •  Status: {1}", profName, st.Status);
+        }
+
+        private void CommitChoice(CloseDialogChoice choice)
+        {
+            Choice = choice;
+            RememberChoice = (_chkRemember != null && _chkRemember.Checked);
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        public static string ChoiceToActionString(CloseDialogChoice choice)
+        {
+            switch (choice)
+            {
+                case CloseDialogChoice.ExitResetCo: return UiPreferences.CloseActionExitResetCo;
+                case CloseDialogChoice.ExitKeepCo: return UiPreferences.CloseActionExitKeepCo;
+                case CloseDialogChoice.MinimizeToTray: return UiPreferences.CloseActionMinimizeToTray;
+                default: return UiPreferences.CloseActionAsk;
+            }
+        }
+
+        public Bitmap RenderOffscreenBitmap()
+        {
+            bool wasVisible = Visible;
+            FormStartPosition prevStart = StartPosition;
+            Point prevLoc = Location;
+            bool prevTaskbar = ShowInTaskbar;
+            double prevOpacity = Opacity;
+
+            try
+            {
+                if (!wasVisible)
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Location = new Point(-32000, -32000);
+                    ShowInTaskbar = false;
+                    Opacity = 0.0;
+                    Show();
+                    Application.DoEvents();
+                }
+
+                PerformLayout();
+                Bitmap bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                return bmp;
+            }
+            finally
+            {
+                if (!wasVisible)
+                {
+                    Hide();
+                    Opacity = prevOpacity;
+                    ShowInTaskbar = prevTaskbar;
+                    StartPosition = prevStart;
+                    Location = prevLoc;
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_windowIcon != null) _windowIcon.Dispose();
+                if (_badgeFont != null) _badgeFont.Dispose();
+                if (_titleFont != null) _titleFont.Dispose();
+                if (_bodyFont != null) _bodyFont.Dispose();
+                if (_smallFont != null) _smallFont.Dispose();
+                if (_monoFont != null) _monoFont.Dispose();
                 if (_btnFont != null) _btnFont.Dispose();
             }
             base.Dispose(disposing);

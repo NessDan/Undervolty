@@ -266,6 +266,13 @@ function sanitizeFailureBreakdown(rawFailures) {
   }));
 }
 
+function isEclkRow(r) {
+  if (r?.bclk_mode === 'ECLK_OC') return true;
+  if (r?.bclk_mode === 'STOCK_100') return false;
+  const b = toFiniteNum(r?.bclk_mhz);
+  return b !== null && (b > 100.5 || b < 99.5);
+}
+
 function pickBestRowPerChip(rows) {
   const map = new Map();
   for (const row of rows) {
@@ -285,9 +292,32 @@ async function computeSiliconLottery(db, payload) {
   const archGen = payload.archGen;
   const isX3d = payload.isX3d ? 1 : 0;
   const yourAvgCo = payload.avgFinalCo;
+  const bclkMhz = toFiniteNum(payload.bclkMhz) ?? 100.0;
+  const isEclkOverclock = payload.bclkMode === 'ECLK_OC' || bclkMhz > 100.5 || bclkMhz < 99.5;
+  const truePeakFmaxMhz = payload.truePeakFmaxMhz ?? null;
+
+  let equiv100AvgCo = null;
+  let verifiedStock100AvgCo = null;
+  if (isEclkOverclock) {
+    equiv100AvgCo = Math.max(-50, Math.min(30, Math.round((yourAvgCo - (bclkMhz - 100.0) * 8.5) * 100) / 100));
+    if (payload.chipHash) {
+      const stockSelfRes = await db
+        .prepare("SELECT chip_hash, profile_name, submitted_utc, avg_final_co FROM submissions WHERE chip_hash = ?1 AND status = ?2 AND (bclk_mode = 'STOCK_100' OR bclk_mode IS NULL)")
+        .bind(payload.chipHash, 'COMPLETED')
+        .all();
+      const bestStockSelf = pickBestRowPerChip(stockSelfRes.results || []);
+      if (bestStockSelf.length > 0) {
+        const sv = toFiniteNum(bestStockSelf[0].avg_final_co);
+        if (sv !== null) verifiedStock100AvgCo = Math.round(sv * 100) / 100;
+      }
+    }
+  }
+
+  const scoreCo = isEclkOverclock ? equiv100AvgCo : yourAvgCo;
+  const fmtSignedCo = (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
 
   const exactRes = await db
-    .prepare('SELECT chip_hash, profile_name, submitted_utc, avg_final_co, temp_delta_c, allcore_gain_pct FROM submissions WHERE cpu_name = ?1 AND status = ?2')
+    .prepare("SELECT chip_hash, profile_name, submitted_utc, avg_final_co, temp_delta_c, allcore_gain_pct FROM submissions WHERE cpu_name = ?1 AND status = ?2 AND (bclk_mode = 'STOCK_100' OR bclk_mode IS NULL)")
     .bind(cpuName, 'COMPLETED')
     .all();
   const exactChips = pickBestRowPerChip(exactRes.results || []);
@@ -299,12 +329,12 @@ async function computeSiliconLottery(db, payload) {
   if (exactLiveCount >= 5) {
     const vals = exactVals;
     const n = vals.length;
-    // More negative CO = stronger undervolt -> chips with v > yourAvgCo are worse than you
+    // More negative CO = stronger undervolt -> chips with v > scoreCo are worse than you
     let worse = 0;
     let ties = 0;
     for (const v of vals) {
-      if (v > yourAvgCo + 0.05) worse++;
-      else if (Math.abs(v - yourAvgCo) <= 0.05) ties++;
+      if (v > scoreCo + 0.05) worse++;
+      else if (Math.abs(v - scoreCo) <= 0.05) ties++;
     }
     const rawPct = ((worse + 0.5 * ties) / Math.max(1, n)) * 100;
     const percentile = Math.max(1, Math.min(99, Math.round(rawPct)));
@@ -314,12 +344,23 @@ async function computeSiliconLottery(db, payload) {
     // Ascending sorted negative numbers: 10th percentile of negative array is the MOST negative (top 10%!)
     const top10Co = percentileFromSortedAsc(vals, 10);
     const bottom10Co = percentileFromSortedAsc(vals, 90);
-    const tier = assignTier(percentile);
+    const baseTier = assignTier(percentile);
+    const vfTier = isEclkOverclock ? baseTier.replace(' Silicon', ' V/F') : undefined;
+    const tier = isEclkOverclock ? `eCLK Overclock (${bclkMhz.toFixed(1)} MHz)` : baseTier;
 
-    return {
+    const fmaxPart = truePeakFmaxMhz ? ` (~${truePeakFmaxMhz} MHz peak)` : '';
+    const stockPart = verifiedStock100AvgCo !== null ? ` Verified 100 MHz baseline: ${fmtSignedCo(verifiedStock100AvgCo)} CO.` : '';
+    const summary = isEclkOverclock
+      ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile among ${n} verified 100 MHz ${cpuName} chips, mean ${fmtSignedCo(mean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
+      : `Top ${topPercent}% (${formatOrdinal(percentile)} percentile) among ${n} verified ${cpuName} chips (avg CO ${yourAvgCo.toFixed(1)} vs cohort mean ${mean.toFixed(1)}).`;
+
+    const result = {
       percentile,
       topPercent,
       tier,
+      isEclkOverclock,
+      bclkMhz: Math.round(bclkMhz * 100) / 100,
+      truePeakFmaxMhz,
       yourAvgCo: Math.round(yourAvgCo * 100) / 100,
       yourMinCo: payload.minFinalCo,
       yourMaxCo: payload.maxFinalCo,
@@ -332,13 +373,19 @@ async function computeSiliconLottery(db, payload) {
       cohortBottom10Co: Math.round(bottom10Co * 100) / 100,
       cohortP10Co: Math.round(top10Co * 100) / 100,
       cohortP90Co: Math.round(bottom10Co * 100) / 100,
-      summary: `Top ${topPercent}% (${formatOrdinal(percentile)} percentile) among ${n} verified ${cpuName} chips (avg CO ${yourAvgCo.toFixed(1)} vs cohort mean ${mean.toFixed(1)}).`,
+      summary,
     };
+    if (isEclkOverclock) {
+      result.vfTier = vfTier;
+      result.equiv100AvgCo = equiv100AvgCo;
+      result.verifiedStock100AvgCo = verifiedStock100AvgCo;
+    }
+    return result;
   }
 
   // Fewer than 5 exact-SKU chips in D1 yet -> blend available family chips with calibrated AM5 prior
   const famRes = await db
-    .prepare('SELECT chip_hash, profile_name, submitted_utc, avg_final_co FROM submissions WHERE arch_gen = ?1 AND is_x3d = ?2 AND status = ?3')
+    .prepare("SELECT chip_hash, profile_name, submitted_utc, avg_final_co FROM submissions WHERE arch_gen = ?1 AND is_x3d = ?2 AND status = ?3 AND (bclk_mode = 'STOCK_100' OR bclk_mode IS NULL)")
     .bind(archGen || 'Zen4', isX3d, 'COMPLETED')
     .all();
   const famChips = pickBestRowPerChip(famRes.results || []);
@@ -355,18 +402,29 @@ async function computeSiliconLottery(db, payload) {
     }
   }
 
-  // z > 0 means yourAvgCo is MORE NEGATIVE (stronger) than cohort mean
-  const z = (effectiveMean - yourAvgCo) / effectiveSd;
+  // z > 0 means scoreCo is MORE NEGATIVE (stronger) than cohort mean
+  const z = (effectiveMean - scoreCo) / effectiveSd;
   const percentile = Math.max(1, Math.min(99, Math.round(normalCdf(z) * 100)));
   const topPercent = Math.max(1, 100 - percentile);
   const top10Co = effectiveMean - 1.2816 * effectiveSd;
   const bottom10Co = effectiveMean + 1.2816 * effectiveSd;
-  const tier = assignTier(percentile);
+  const baseTier = assignTier(percentile);
+  const vfTier = isEclkOverclock ? baseTier.replace(' Silicon', ' V/F') : undefined;
+  const tier = isEclkOverclock ? `eCLK Overclock (${bclkMhz.toFixed(1)} MHz)` : baseTier;
 
-  return {
+  const fmaxPart = truePeakFmaxMhz ? ` (~${truePeakFmaxMhz} MHz peak)` : '';
+  const stockPart = verifiedStock100AvgCo !== null ? ` Verified 100 MHz baseline: ${fmtSignedCo(verifiedStock100AvgCo)} CO.` : '';
+  const summary = isEclkOverclock
+    ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile vs ${prior.label}, mean ${fmtSignedCo(effectiveMean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
+    : `Top ${topPercent}% (${formatOrdinal(percentile)} percentile, ${tier}) vs ${prior.label} (avg CO ${yourAvgCo.toFixed(1)} vs ${effectiveMean.toFixed(1)} mean; switches to 100% live ${cpuName} cohort at 5+ chips, currently ${exactLiveCount}).`;
+
+  const result = {
     percentile,
     topPercent,
     tier,
+    isEclkOverclock,
+    bclkMhz: Math.round(bclkMhz * 100) / 100,
+    truePeakFmaxMhz,
     yourAvgCo: Math.round(yourAvgCo * 100) / 100,
     yourMinCo: payload.minFinalCo,
     yourMaxCo: payload.maxFinalCo,
@@ -380,8 +438,14 @@ async function computeSiliconLottery(db, payload) {
     cohortBottom10Co: Math.round(bottom10Co * 100) / 100,
     cohortP10Co: Math.round(top10Co * 100) / 100,
     cohortP90Co: Math.round(bottom10Co * 100) / 100,
-    summary: `Top ${topPercent}% (${formatOrdinal(percentile)} percentile, ${tier}) vs ${prior.label} (avg CO ${yourAvgCo.toFixed(1)} vs ${effectiveMean.toFixed(1)} mean; switches to 100% live ${cpuName} cohort at 5+ chips, currently ${exactLiveCount}).`,
+    summary,
   };
+  if (isEclkOverclock) {
+    result.vfTier = vfTier;
+    result.equiv100AvgCo = equiv100AvgCo;
+    result.verifiedStock100AvgCo = verifiedStock100AvgCo;
+  }
+  return result;
 }
 
 async function handlePostTelemetry(request, env, url) {
@@ -436,11 +500,16 @@ async function handlePostTelemetry(request, env, url) {
     return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..30) are required.' }, 400);
   }
 
+  const bclkMhz = clampPositiveOptional(body.bclkMhz, 90, 135) ?? 100.0;
+  const isEclkOc = bclkMhz > 100.5 || bclkMhz < 99.5;
+  const bclkMode = isEclkOc ? 'ECLK_OC' : 'STOCK_100';
+  const truePeakFmaxMhz = clampPositiveOptional(body.truePeakFmaxMhz, 2000, 8000, true);
+
   const clean = {
     chipHash,
     profileName,
     upgradedFrom: ALLOWED_PROFILES.has(body.upgradedFrom) ? body.upgradedFrom : null,
-    appVersion: sanitizeStr(body.appVersion, 24) || '2.1.0',
+    appVersion: sanitizeStr(body.appVersion, 24) || '2.7.0',
     submittedUtc: new Date().toISOString(),
     status: sanitizeStr(body.status, 40) || 'COMPLETED',
     cpuName,
@@ -495,6 +564,9 @@ async function handlePostTelemetry(request, env, url) {
     phaseTempsJson: JSON.stringify(sanitizePhaseTemps(body.phaseTemps)),
     coresJson: JSON.stringify(sanitizeCoresArray(body.cores)),
     failureBreakdownJson: JSON.stringify(sanitizeFailureBreakdown(body.failureBreakdown)),
+    bclkMode,
+    bclkMhz,
+    truePeakFmaxMhz,
   };
 
   if (!dryRun) {
@@ -512,7 +584,8 @@ async function handlePostTelemetry(request, env, url) {
         base_yc_multi_sec, final_yc_multi_sec, yc_gain_pct,
         base_cb_multi, final_cb_multi, cb_gain_pct,
         base_peak_temp_c, final_peak_temp_c, temp_delta_c,
-        phase_temps_json, cores_json, failure_breakdown_json
+        phase_temps_json, cores_json, failure_breakdown_json,
+        bclk_mode, bclk_mhz, true_peak_fmax_mhz
       ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6,
         ?7, ?8, ?9, ?10, ?11, ?12,
@@ -526,9 +599,10 @@ async function handlePostTelemetry(request, env, url) {
         ?47, ?48, ?49,
         ?50, ?51, ?52,
         ?53, ?54, ?55,
-        ?56, ?57, ?58
+        ?56, ?57, ?58,
+        ?59, ?60, ?61
       )
-      ON CONFLICT(chip_hash, profile_name) DO UPDATE SET
+      ON CONFLICT(chip_hash, profile_name, bclk_mode) DO UPDATE SET
         upgraded_from = excluded.upgraded_from,
         app_version = excluded.app_version,
         submitted_utc = excluded.submitted_utc,
@@ -584,7 +658,9 @@ async function handlePostTelemetry(request, env, url) {
         temp_delta_c = excluded.temp_delta_c,
         phase_temps_json = excluded.phase_temps_json,
         cores_json = excluded.cores_json,
-        failure_breakdown_json = excluded.failure_breakdown_json
+        failure_breakdown_json = excluded.failure_breakdown_json,
+        bclk_mhz = excluded.bclk_mhz,
+        true_peak_fmax_mhz = excluded.true_peak_fmax_mhz
     `).bind(
       clean.chipHash, clean.profileName, clean.upgradedFrom, clean.appVersion, clean.submittedUtc, clean.status,
       clean.cpuName, clean.archGen, clean.codeName, clean.cpuid, clean.smuVersion, clean.isX3d,
@@ -598,7 +674,8 @@ async function handlePostTelemetry(request, env, url) {
       clean.baseYcMultiSec, clean.finalYcMultiSec, clean.ycGainPct,
       clean.baseCbMulti, clean.finalCbMulti, clean.cbGainPct,
       clean.basePeakTempC, clean.finalPeakTempC, clean.tempDeltaC,
-      clean.phaseTempsJson, clean.coresJson, clean.failureBreakdownJson
+      clean.phaseTempsJson, clean.coresJson, clean.failureBreakdownJson,
+      clean.bclkMode, clean.bclkMhz, clean.truePeakFmaxMhz
     ).run();
   }
 
@@ -626,13 +703,16 @@ async function handleGetStats(env, url) {
   const res = await stmt.all();
   const rows = res.results || [];
 
-  const uniqueChipsAll = new Set(rows.map((r) => r.chip_hash));
-  const completedRows = rows.filter((r) => r.status === 'COMPLETED');
+  const stockRows = rows.filter((r) => !isEclkRow(r));
+  const eclkRows = rows.filter((r) => isEclkRow(r));
+
+  const uniqueChipsStock = new Set(stockRows.map((r) => r.chip_hash));
+  const completedRows = stockRows.filter((r) => r.status === 'COMPLETED');
   const uniqueCompleted = pickBestRowPerChip(completedRows);
 
-  // Per-CPU leaderboard
+  // Per-CPU leaderboard (strictly STOCK_100 rows so eCLK positive CO never skews stock undervolt stats)
   const byCpu = new Map();
-  for (const r of rows) {
+  for (const r of stockRows) {
     if (!byCpu.has(r.cpu_name)) {
       byCpu.set(r.cpu_name, {
         cpuName: r.cpu_name,
@@ -696,19 +776,53 @@ async function handleGetStats(env, url) {
     };
   }).sort((a, b) => b.uniqueChips - a.uniqueChips || a.cpuName.localeCompare(b.cpuName));
 
-  // Global summary aggregates across current filter
+  // Separate showcase for completed eCLK / Asynchronous BCLK overclock runs (deduped per chip + rounded 0.1 MHz BCLK)
+  const completedEclkRows = eclkRows.filter((r) => r.status === 'COMPLETED');
+  const eclkMap = new Map();
+  for (const r of completedEclkRows) {
+    const bclk = toFiniteNum(r.bclk_mhz) ?? 100.0;
+    const key = `${r.chip_hash}|${bclk.toFixed(1)}`;
+    const depth = PROFILE_DEPTH[r.profile_name] || 1;
+    const existing = eclkMap.get(key);
+    if (
+      !existing ||
+      depth > existing._depth ||
+      (depth === existing._depth && String(r.submitted_utc) > String(existing.submitted_utc))
+    ) {
+      eclkMap.set(key, { ...r, _depth: depth, _bclk: bclk });
+    }
+  }
+  const eclkRuns = Array.from(eclkMap.values())
+    .map((r) => ({
+      cpuName: r.cpu_name,
+      archGen: r.arch_gen,
+      isX3d: Boolean(r.is_x3d),
+      profileName: r.profile_name,
+      bclkMhz: Math.round(r._bclk * 100) / 100,
+      truePeakFmaxMhz: toFiniteNum(r.true_peak_fmax_mhz),
+      avgFinalCo: toFiniteNum(r.avg_final_co),
+      minFinalCo: toFiniteNum(r.min_final_co),
+      maxFinalCo: toFiniteNum(r.max_final_co),
+      soakHours: toFiniteNum(r.soak_hours) ?? 0,
+      allCoreGainPct: toFiniteNum(r.allcore_gain_pct),
+      ycGainPct: toFiniteNum(r.yc_gain_pct),
+      submittedUtc: r.submitted_utc,
+    }))
+    .sort((a, b) => (b.bclkMhz - a.bclkMhz) || ((a.avgFinalCo ?? 999) - (b.avgFinalCo ?? 999)));
+
+  // Global summary aggregates across current filter (strictly STOCK_100)
   const allCompletedCos = finiteNums(uniqueCompleted, (r) => r.avg_final_co).sort((a, b) => a - b);
   const allSpreads = finiteNums(uniqueCompleted, (r) => r.co_spread);
   const allAcGains = finiteNums(uniqueCompleted, (r) => r.allcore_gain_pct);
   const allYcGains = finiteNums(uniqueCompleted, (r) => r.yc_gain_pct);
   const allTempDeltas = finiteNums(uniqueCompleted, (r) => r.temp_delta_c);
-  const ramPassAll = rows.filter((r) => Boolean(r.phase0_ram_gate_passed)).length;
-  const stretchAll = rows.filter((r) => Number(r.stretch_knees_capped || 0) > 0).length;
-  const deepenedRuns = rows.filter((r) => Boolean(r.upgraded_from)).length;
+  const ramPassAll = stockRows.filter((r) => Boolean(r.phase0_ram_gate_passed)).length;
+  const stretchAll = stockRows.filter((r) => Number(r.stretch_knees_capped || 0) > 0).length;
+  const deepenedRuns = stockRows.filter((r) => Boolean(r.upgraded_from)).length;
 
-  // Curve Optimizer histogram (8 buckets, deduplicated per chip)
+  // Curve Optimizer histogram (8 buckets, deduplicated per STOCK_100 chip)
   const bucketDefs = [
-    { label: '>= -5', min: -5, max: 15 },
+    { label: '>= -5', min: -5, max: 30 },
     { label: '-6..-10', min: -10, max: -5.001 },
     { label: '-11..-15', min: -15, max: -10.001 },
     { label: '-16..-20', min: -20, max: -15.001 },
@@ -727,7 +841,7 @@ async function handleGetStats(env, url) {
   // Profile distribution & DDR5 speed stability
   const profileDistribution = { Express: 0, Standard: 0, Overnight: 0, FullWeek: 0, Quick: 0, deepenedRuns };
   const ramAcc = new Map();
-  for (const r of rows) {
+  for (const r of stockRows) {
     if (r.profile_name && Object.prototype.hasOwnProperty.call(profileDistribution, r.profile_name)) {
       profileDistribution[r.profile_name]++;
     }
@@ -751,7 +865,7 @@ async function handleGetStats(env, url) {
   // Aggregate stage average temperatures & workload failure counts
   const stageAcc = {};
   const failureTotals = {};
-  for (const r of rows) {
+  for (const r of stockRows) {
     try {
       const pt = JSON.parse(r.phase_temps_json || '{}');
       for (const [phase, val] of Object.entries(pt)) {
@@ -783,10 +897,11 @@ async function handleGetStats(env, url) {
     generatedUtc: new Date().toISOString(),
     filterCpu: cpuFilter,
     totals: {
-      uniqueChips: uniqueChipsAll.size,
+      uniqueChips: uniqueChipsStock.size,
       completedChips: uniqueCompleted.length,
-      totalRuns: rows.length,
+      totalRuns: stockRows.length,
       deepenedRuns,
+      eclkOverclockRuns: eclkRuns.length,
       globalMeanCo: avgOf(allCompletedCos),
       globalMedianCo: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 50) * 100) / 100 : null,
       globalTop10Co: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 10) * 100) / 100 : null,
@@ -795,13 +910,14 @@ async function handleGetStats(env, url) {
       globalAvgAllCoreGainPct: avgOf(allAcGains),
       globalAvgYcGainPct: avgOf(allYcGains),
       globalAvgTempDeltaC: avgOf(allTempDeltas),
-      globalRamGatePassRatePct: rows.length ? Math.round((ramPassAll / rows.length) * 1000) / 10 : null,
-      globalStretchKneeRatePct: rows.length ? Math.round((stretchAll / rows.length) * 1000) / 10 : null,
+      globalRamGatePassRatePct: stockRows.length ? Math.round((ramPassAll / stockRows.length) * 1000) / 10 : null,
+      globalStretchKneeRatePct: stockRows.length ? Math.round((stretchAll / stockRows.length) * 1000) / 10 : null,
     },
     coHistogram,
     profileDistribution,
     ramSpeedDistribution,
     cpus,
+    eclkRuns,
     stageTemperatures,
     failureTotals,
   }, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -1092,7 +1208,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '2.5.0',
+          version: '2.7.0',
           endpoints: [
             'GET /',
             'GET /stats',

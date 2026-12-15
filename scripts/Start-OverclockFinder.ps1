@@ -21,6 +21,7 @@
     .\scripts\Start-OverclockFinder.ps1 -Profile Standard
     .\scripts\Start-OverclockFinder.ps1 -Profile Overnight -StartFromCurrentCo
     .\scripts\Start-OverclockFinder.ps1 -Profile FullWeek -IncludeCinebench
+    .\scripts\Start-OverclockFinder.ps1 -BenchmarkAbOnly
     .\scripts\Start-OverclockFinder.ps1 -Profile Express -Fresh -Simulate
 #>
 [CmdletBinding()]
@@ -34,6 +35,7 @@ param(
     [switch]$ResumeOnly,
     [switch]$SkipBootGrace,
     [switch]$IncludeCinebench,
+    [switch]$BenchmarkAbOnly,
     [switch]$StartFromCurrentCo,
     [switch]$Simulate,
     [switch]$SimIsX3d,
@@ -241,6 +243,7 @@ function Write-BootResumeLog {
 
 $script:OrchMutex = $null
 $script:OrchMutexOwned = $false
+$script:TouchedSmuInAbRun = $false
 
 if ($Simulate) {
     if (-not (Test-SmuSimulationActive)) {
@@ -301,7 +304,8 @@ else {
     [void](Clear-OrphanedTempFiles -StateDir $cfg.Paths.StateDir)
 
     # Publish cross-elevation active-run heartbeat immediately (even during first-run Auto-Setup!)
-    Set-ActiveRunHeartbeat -Config $cfg -ProfileName $Profile -Stage $(if ($ResumeOnly) { 'Post-crash recovery: inspecting state' } else { 'Initializing / Auto-Setup' })
+    $initHeartbeatStage = if ($BenchmarkAbOnly) { 'Desktop A/B Benchmark: Initializing...' } elseif ($ResumeOnly) { 'Post-crash recovery: inspecting state' } else { 'Initializing / Auto-Setup' }
+    Set-ActiveRunHeartbeat -Config $cfg -ProfileName $Profile -Stage $initHeartbeatStage
 }
 
 # --- Helpers ---
@@ -2463,63 +2467,98 @@ function Wait-BootGraceCountdown {
 # PHASE IMPLEMENTATIONS
 # ==============================================================================
 
-function Invoke-BenchmarkSuite {
+function Invoke-VerificationBenchmarkSuite {
     param(
         [Parameter(Mandatory)][hashtable]$State,
         [int]$CbRepeats = 0,
         [int]$MicroBenchSec = 8,
         [int]$AllCoreBenchSec = 8,
         [bool]$EnableCinebench = $false,
+        [switch]$ForceIncludeCinebenchIfInstalled,
         [string]$Label = 'Baseline'
     )
     $physCores = [int]$State.hardware.physicalCores
-    $tpc = [int]$State.hardware.threadsPerCore
+    $tpc = [int](Get-Prop $State.hardware 'threadsPerCore' 2)
+    $benchPhase = [string](Get-Prop $State 'currentPhase' 'Phase7_FinalBenchmarkAndReport')
 
-    $wantCinebench = ($EnableCinebench -or $IncludeCinebench)
+    $curSessionId = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 1 }
+    $isInteractiveDesktop = ($curSessionId -gt 0) -and [Environment]::UserInteractive
+    $wantCinebench = ($EnableCinebench -or $IncludeCinebench -or $ForceIncludeCinebenchIfInstalled)
     $cbExePath = [string](Get-Prop $cfg.Paths 'CinebenchExe' '')
     $cbInstalled = ($Simulate -or ((-not [string]::IsNullOrWhiteSpace($cbExePath)) -and (Test-Path $cbExePath)))
-    $effCbRepeats = if ($wantCinebench) { [Math]::Max(1, $CbRepeats) } else { 0 }
+    $effCbRepeats = if ($ForceIncludeCinebenchIfInstalled) {
+        if ($Simulate -or ($cbInstalled -and $isInteractiveDesktop)) { [Math]::Max(1, $CbRepeats) } elseif ($cbInstalled) { 1 } else { 0 }
+    } elseif ($wantCinebench) {
+        [Math]::Max(1, $CbRepeats)
+    } else {
+        0
+    }
     $runCinebench = ($wantCinebench -and $cbInstalled -and $effCbRepeats -gt 0)
 
-    $suiteDesc = if ($runCinebench) {
+    $suiteDesc = if ($runCinebench -and ($Simulate -or $isInteractiveDesktop)) {
         "All-Core MicroBench (${AllCoreBenchSec}s), y-cruncher MC/1T, per-core MicroBench, + Cinebench 2024 x$effCbRepeats"
     } else {
         "All-Core MicroBench (${AllCoreBenchSec}s), y-cruncher MC/1T, + per-core MicroBench (fast built-in suite)"
     }
-    Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_START' `
+    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_START' `
         -Message "Running $Label benchmark suite ($suiteDesc)..."
 
     if ($wantCinebench -and (-not $cbInstalled)) {
-        Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_SKIP' -Level 'INFO' `
+        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIP' -Level 'INFO' `
             -Message "Cinebench 2024 not found at '$cbExePath'; skipping Cinebench cleanly and using built-in benchmark suite."
     }
 
     # 1. Fast Built-In All-Core Multi-Core Benchmark (SmuCtl bench --all-cores)
     $allCore = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $AllCoreBenchSec
-    Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
+    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
         -Message "$Label All-Core MicroBench = $($allCore.TotalScoreOpsPerSec) ops/s (peak $($allCore.PeakTempC)C, checksum=$($allCore.ChecksumValid))"
 
-    # 2. Optional Cinebench 2024 Multi & Single (ONLY when enabled AND installed/simulated)
+    # 2. Optional Cinebench 2024 Multi & Single (ONLY when enabled AND installed/simulated; immediately skips Session 0 / idle stalls with zero retries)
     $cbMultiObj = $null
     $cbSingleObj = $null
     if ($runCinebench) {
+        $cbAbortedSuite = $false
         $mcScores = [System.Collections.Generic.List[double]]::new()
         $mcPeak = 0.0
         for ($r = 1; $r -le $effCbRepeats; $r++) {
             $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+            if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                    -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                $cbAbortedSuite = $true
+                break
+            }
+            if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                    -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                $cbAbortedSuite = $true
+                break
+            }
             if (-not $cb.Ok) {
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
                     -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
                 $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
+                if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
             }
             if ($cb.Ok) {
                 $mcScores.Add([double]$cb.Score)
                 if ([double]$cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
                     -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
             }
             else {
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
                     -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats retry failed ($(Get-Prop $cb 'Reason' 'no score')); skipping pass."
             }
         }
@@ -2527,22 +2566,48 @@ function Invoke-BenchmarkSuite {
 
         $scScores = [System.Collections.Generic.List[double]]::new()
         $scPeak = 0.0
-        for ($r = 1; $r -le $effCbRepeats; $r++) {
-            $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
-            if (-not $cb1.Ok) {
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+        if (-not $cbAbortedSuite) {
+            for ($r = 1; $r -le $effCbRepeats; $r++) {
                 $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
-            }
-            if ($cb1.Ok) {
-                $scScores.Add([double]$cb1.Score)
-                if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_STEP' `
-                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
-            }
-            else {
-                Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats retry failed ($(Get-Prop $cb1 'Reason' 'no score')); skipping pass."
+                if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
+                if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
+                if (-not $cb1.Ok) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+                    $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+                    if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
+                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                        $cbAbortedSuite = $true
+                        break
+                    }
+                    if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
+                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                        $cbAbortedSuite = $true
+                        break
+                    }
+                }
+                if ($cb1.Ok) {
+                    $scScores.Add([double]$cb1.Score)
+                    if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
+                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
+                }
+                else {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats retry failed ($(Get-Prop $cb1 'Reason' 'no score')); skipping pass."
+                }
             }
         }
         $scAvg = if ($scScores.Count -gt 0) { [Math]::Round(($scScores | Measure-Object -Average).Average, 1) } else { 0.0 }
@@ -2575,7 +2640,7 @@ function Invoke-BenchmarkSuite {
     $cbSummary = if ($null -ne $cbMultiObj -or $null -ne $cbSingleObj) {
         " | CB24 Multi=$(Get-Prop $cbMultiObj 'avgScore' 0) pts, Single=$(Get-Prop $cbSingleObj 'avgScore' 0) pts"
     } else { '' }
-    Write-RunEvent -Config $cfg -Phase $State.currentPhase -EventType 'BENCH_DONE' -Level 'SUCCESS' `
+    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_DONE' -Level 'SUCCESS' `
         -Message "$Label results: AllCoreBench=$($allCore.TotalScoreOpsPerSec) ops/s | yC-250m=$($ycMc.ComputeTimeSec)s, yC-50m-1T=$($ycSc.ComputeTimeSec)s$cbSummary"
 
     return [ordered]@{
@@ -2702,7 +2767,7 @@ function Invoke-Phase0Baseline {
     Save-State -State $State
 
     $benchLabel = if ([bool](Get-Prop $State 'startFromCurrentCo' $false)) { "Baseline (Current BIOS CO)" } else { "Baseline (CO=0)" }
-    $State['baseline'] = Invoke-BenchmarkSuite -State $State `
+    $State['baseline'] = Invoke-VerificationBenchmarkSuite -State $State `
         -CbRepeats ([int](Get-Prop $cfg.Profile 'baselineCinebenchRepeats' 0)) `
         -MicroBenchSec ([int](Get-Prop $cfg.Profile 'baselineMicroBenchSec' 5)) `
         -AllCoreBenchSec ([int](Get-Prop $cfg.Profile 'baselineAllCoreBenchSec' 8)) `
@@ -3935,7 +4000,7 @@ function Invoke-Phase7FinalReport {
     $finalMap = Get-CombinedOffsetMap -State $State -UseFinal
     Set-SmuCoMap -Config $cfg -OffsetMap $finalMap | Out-Null
 
-    $State['finalBench'] = Invoke-BenchmarkSuite -State $State `
+    $State['finalBench'] = Invoke-VerificationBenchmarkSuite -State $State `
         -CbRepeats ([int](Get-Prop $cfg.Profile 'finalCinebenchRepeats' 0)) `
         -MicroBenchSec ([int](Get-Prop $cfg.Profile 'baselineMicroBenchSec' 5)) `
         -AllCoreBenchSec ([int](Get-Prop $cfg.Profile 'baselineAllCoreBenchSec' 8)) `
@@ -3955,8 +4020,13 @@ function Invoke-Phase7FinalReport {
                 $tRes = Send-UndervoltyTelemetry -Config $cfg -State $State
                 if ($tRes.Ok -and $null -ne $tRes.SiliconLottery) {
                     $sl = $tRes.SiliconLottery
+                    $slMsg = if ([bool](Get-Prop $sl 'isEclkOverclock' $false)) {
+                        "eCLK Overclock Telemetry: $($sl['tier']) ($(Get-Prop $sl 'vfTier' 'V/F Ranked'), Top $($sl['topPercent'])% V/F) vs $($sl['cohortLabel'])."
+                    } else {
+                        "Silicon Lottery Percentile: Top $($sl['topPercent'])% ($($sl['percentile'])th percentile - $($sl['tier'])) vs $($sl['cohortLabel'])."
+                    }
                     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_SUBMITTED' -Level 'SUCCESS' `
-                        -Message "Silicon Lottery Percentile: Top $($sl['topPercent'])% ($($sl['percentile'])th percentile - $($sl['tier'])) vs $($sl['cohortLabel'])."
+                        -Message $slMsg
                 }
                 elseif (-not $tRes.Ok) {
                     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
@@ -4003,6 +4073,217 @@ function Invoke-Phase7FinalReport {
     }
 }
 
+function Invoke-InteractiveAbBenchmarkRun {
+    $stateFile = $cfg.Paths.StateFile
+    if (-not (Test-Path -Path $stateFile)) {
+        throw "No saved tuning state found at '$stateFile'. Complete a tuning run first before running Desktop A/B Benchmarks."
+    }
+
+    $abState = Read-JsonShared -Path $stateFile -AsHashtable
+    if ($null -eq $abState) {
+        throw "Existing state file '$stateFile' could not be parsed as JSON."
+    }
+
+    $abStatus = [string](Get-Prop $abState 'status' '')
+    if ($abStatus -ne 'COMPLETED') {
+        throw "Desktop A/B Benchmark requires a COMPLETED tuning state (current status='$abStatus')."
+    }
+
+    $abProfName = [string](Get-Prop $abState 'profileName' $Profile)
+    if (-not [string]::IsNullOrWhiteSpace($abProfName) -and $abProfName -ne $Profile -and $abProfName -in @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')) {
+        $script:cfg = if ($ConfigPath) {
+            Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $abProfName -RuntimeRootOverride $RuntimeRootOverride
+        } else {
+            Get-UndervoltConfig -ProfileName $abProfName -RuntimeRootOverride $RuntimeRootOverride
+        }
+        if ($StatePathOverride) {
+            $script:cfg.Paths.StateFile = $StatePathOverride
+        }
+    }
+
+    $liveHwInfo = $null
+    $hwMatch = $null
+    if (-not $Simulate) {
+        $liveHwInfo = Get-SmuInfoWithRetry -MaxAttempts 5 -DelaySec 3
+        $liveId = Convert-SmuInfoToIdentity -HwInfo $liveHwInfo
+        $hwMatch = Test-StateMatchesHardware -State $abState -LiveIdentity $liveId
+        if ($hwMatch.IsCpuMismatch) {
+            throw "CPU mismatch detected ($($hwMatch.Reason)) — refusing to apply saved CO offsets during Desktop A/B Benchmark."
+        }
+        $savedBclkAb = [double](Get-Prop $abState.hardware 'bclkMhz' (Get-Prop $abState 'bclkMhz' 100.0))
+        if ($savedBclkAb -ge 95.0) {
+            $liveBclkAb = Get-LiveEffectiveBclkMhz
+            if ([Math]::Abs($liveBclkAb - $savedBclkAb) -ge 0.5) {
+                Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'AB_BENCH_BCLK_WARN' -Level 'WARN' `
+                    -Message ("Live effective BCLK ({0:F2} MHz) differs from saved state ({1:F2} MHz) by >= 0.5 MHz." -f $liveBclkAb, $savedBclkAb)
+            }
+        }
+    }
+
+    $priorLiveCoSummary = ''
+    if (-not $Simulate) {
+        try {
+            $liveCoObj = Get-SmuCo -Config $cfg
+            $offsetsObj = if ($null -ne $liveCoObj) { Get-Prop $liveCoObj 'offsetsByLogical' $null } else { $null }
+            if ($null -ne $offsetsObj) {
+                $priorPairs = [System.Collections.Generic.List[string]]::new()
+                if ($offsetsObj -is [System.Collections.IDictionary]) {
+                    foreach ($okKey in ($offsetsObj.Keys | Sort-Object { [int]$_ })) {
+                        $priorPairs.Add("${okKey}:$([int]$offsetsObj[$okKey])")
+                    }
+                } else {
+                    foreach ($p in ($offsetsObj.PSObject.Properties | Sort-Object { [int]$_.Name })) {
+                        $priorPairs.Add("$($p.Name):$([int]$p.Value)")
+                    }
+                }
+                $priorLiveCoSummary = $priorPairs -join ','
+            }
+        } catch {}
+    }
+
+    $hw = Get-Prop $abState 'hardware' $null
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $coresMap = Get-Prop $abState 'cores' $null
+    if ($physCores -le 0 -or $null -eq $coresMap) {
+        throw "Saved state has no physical core map for Desktop A/B Benchmark."
+    }
+
+    $coMaxAb = [int](Get-Prop $hw 'coMax' ([int]$cfg.Safety.coMax))
+    $bufAb = [int](Get-Prop $abState 'safetyBufferCo' (Get-EffectiveSafetyBufferCo))
+    $userSafetyAddAb = [int](Get-Prop $abState 'userSafetyAddCo' 0)
+
+    $fullEffectiveMap = @{}
+    $slotEffectiveMap = @{}
+    for ($i = 0; $i -lt $physCores; $i++) {
+        $cs = Get-Prop $coresMap "$i" $null
+        if ($null -eq $cs) { continue }
+        $discRaw = Get-Prop $cs 'discoveredFinalCo' $null
+        $finRaw = Get-Prop $cs 'finalRecommendedCo' $null
+        $userAdj = [int](Get-Prop $cs 'userAdjustCo' 0)
+        $effCo = if ($null -ne $discRaw) {
+            Resolve-EffectiveCoreCo -DiscoveredFinalCo ([int]$discRaw) -UserSafetyAddCo $userSafetyAddAb -UserAdjustCo $userAdj
+        } elseif ($null -ne $finRaw) {
+            Resolve-EffectiveCoreCo -DiscoveredFinalCo ([int]$finRaw) -UserSafetyAddCo 0 -UserAdjustCo 0
+        } else {
+            $combRaw = Get-Prop $cs 'combinedLimit' $null
+            $deepRaw = Get-Prop $cs 'deepIsolatedLimit' $null
+            $fallbackBase = if ($null -ne $combRaw) { [Math]::Min($coMaxAb, [int]$combRaw + $bufAb) }
+                            elseif ($null -ne $deepRaw) { [Math]::Min($coMaxAb, [int]$deepRaw + $bufAb) }
+                            else { 0 }
+            Resolve-EffectiveCoreCo -DiscoveredFinalCo $fallbackBase -UserSafetyAddCo $userSafetyAddAb -UserAdjustCo $userAdj
+        }
+        $fullEffectiveMap["$i"] = [int]$effCo
+        $slotKey = "$([int](Get-Prop $cs 'ccd' 0)):$([int](Get-Prop $cs 'physicalSlot' $i))"
+        $slotEffectiveMap[$slotKey] = [int]$effCo
+    }
+
+    $targetCoMap = $fullEffectiveMap
+    if ((-not $Simulate) -and $null -ne $hwMatch -and $hwMatch.IsGameModeSubset -and $null -ne $liveHwInfo) {
+        $gmMap = @{}
+        foreach ($lc in @(Get-Prop $liveHwInfo 'cores' @() | Sort-Object { [int](Get-Prop $_ 'logicalCore' 0) })) {
+            $lcIdx = [int](Get-Prop $lc 'logicalCore' 0)
+            $lcKey = "$([int](Get-Prop $lc 'ccd' 0)):$([int](Get-Prop $lc 'physicalSlot' $lcIdx))"
+            if ($slotEffectiveMap.ContainsKey($lcKey)) {
+                $gmMap["$lcIdx"] = [int]$slotEffectiveMap[$lcKey]
+            }
+        }
+        if ($gmMap.Count -gt 0) { $targetCoMap = $gmMap }
+    }
+    if ($targetCoMap.Count -eq 0) {
+        throw "Could not compute target Curve Optimizer map from saved state."
+    }
+    $targetCoStr = Format-CoMapString -Map $targetCoMap
+
+    if ($Simulate) {
+        $minTarget = [int](($targetCoMap.Values | Measure-Object -Minimum).Minimum)
+        $kneeFloor = [Math]::Min(-45, $minTarget - 2)
+        $simLimits = @(for ($si = 0; $si -lt $physCores; $si++) { $kneeFloor })
+        $simKnees  = @(for ($si = 0; $si -lt $physCores; $si++) { $kneeFloor })
+        $simPen    = @(for ($si = 0; $si -lt $physCores; $si++) { 0 })
+        Initialize-SmuSimulation -TrueCrashLimits $simLimits -ClockStretchKnees $simKnees -CombinedPenalty $simPen
+    }
+
+    Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+
+    $priorNote = if (-not [string]::IsNullOrWhiteSpace($priorLiveCoSummary)) { " (prior live SMU CO: $priorLiveCoSummary)" } else { '' }
+    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'AB_BENCH_START' -Level 'INFO' `
+        -Message "Starting Desktop A/B Benchmark: Stock CO=0 vs Verified Tuned CO [$targetCoStr]$priorNote..."
+
+    $abMicroSec = [int](Get-Prop $cfg.Profile 'baselineMicroBenchSec' 5)
+    $abAllCoreSec = [int](Get-Prop $cfg.Profile 'baselineAllCoreBenchSec' 8)
+
+    # Pass 1: Stock Baseline (CO = 0)
+    if (-not $Simulate) {
+        Set-ActiveRunHeartbeat -Config $cfg -ProfileName $abProfName -Stage 'Desktop A/B Benchmark: Stock CO = 0...'
+    }
+    $script:TouchedSmuInAbRun = $true
+    Reset-SmuCo -Config $cfg | Out-Null
+    $newBaseline = Invoke-VerificationBenchmarkSuite -State $abState `
+        -CbRepeats 1 `
+        -MicroBenchSec $abMicroSec `
+        -AllCoreBenchSec $abAllCoreSec `
+        -ForceIncludeCinebenchIfInstalled `
+        -Label 'Baseline (CO=0)'
+
+    if (Test-StopRequested) {
+        Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+        Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'AB_BENCH_CANCELLED' -Level 'WARN' `
+            -Message 'Desktop A/B Benchmark stopped by user request after Baseline pass; saved state preserved untouched and SMU held at CO=0.'
+        return
+    }
+
+    # Pass 2: Verified Tuned CO + Active PBO Envelope
+    if (-not $Simulate) {
+        Set-ActiveRunHeartbeat -Config $cfg -ProfileName $abProfName -Stage 'Desktop A/B Benchmark: Verified Tuned CO...'
+    }
+    Apply-ActivePboEnvelope -State $abState
+    Set-SmuCoMap -Config $cfg -OffsetMap $targetCoMap | Out-Null
+    $newFinalBench = Invoke-VerificationBenchmarkSuite -State $abState `
+        -CbRepeats 1 `
+        -MicroBenchSec $abMicroSec `
+        -AllCoreBenchSec $abAllCoreSec `
+        -ForceIncludeCinebenchIfInstalled `
+        -Label "Final Optimized ($targetCoStr)"
+
+    if (Test-StopRequested) {
+        Remove-Item -Path (Join-Path $cfg.Paths.StateDir 'stop.requested') -Force -ErrorAction SilentlyContinue
+        if (-not $Simulate) { try { Reset-SmuCo -Config $cfg | Out-Null } catch {} }
+        Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'AB_BENCH_CANCELLED' -Level 'WARN' `
+            -Message 'Desktop A/B Benchmark stopped by user request during Tuned pass; saved state preserved untouched and SMU reset to CO=0.'
+        return
+    }
+
+    # Commit paired A/B benchmark results while preserving discoveredFinalCo, finalRecommendedCo & COMPLETED status; keep tuned CO active on silicon!
+    $abState['baseline'] = $newBaseline
+    $abState['finalBench'] = $newFinalBench
+    Save-State -State $abState
+    $artifacts = Export-FinalArtifacts -Config $cfg -State $abState
+    if (-not $Simulate -and (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue)) {
+        try { Sync-CompletedRunHistory -Config $cfg -CurrentState $abState -Artifacts $artifacts | Out-Null } catch {}
+    }
+
+    $acB = [double](Get-Prop (Get-Prop $newBaseline 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    $acF = [double](Get-Prop (Get-Prop $newFinalBench 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    $cbMcB = [double](Get-Prop (Get-Prop $newBaseline 'cinebenchMulti' $null) 'avgScore' 0)
+    $cbMcF = [double](Get-Prop (Get-Prop $newFinalBench 'cinebenchMulti' $null) 'avgScore' 0)
+    $cbScB = [double](Get-Prop (Get-Prop $newBaseline 'cinebenchSingle' $null) 'avgScore' 0)
+    $cbScF = [double](Get-Prop (Get-Prop $newFinalBench 'cinebenchSingle' $null) 'avgScore' 0)
+    $cbPart = if ($cbMcB -gt 0 -and $cbMcF -gt 0) {
+        " | CB24 Multi: $cbMcB -> $cbMcF ($(Format-PctDelta -Base $cbMcB -Final $cbMcF)), Single: $cbScB -> $cbScF ($(Format-PctDelta -Base $cbScB -Final $cbScF))"
+    } else { '' }
+    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'AB_BENCH_COMPLETED' -Level 'SUCCESS' `
+        -Message "Desktop A/B Benchmark COMPLETE! All-Core: $([Math]::Round($acB, 0)) -> $([Math]::Round($acF, 0)) ops/s ($(Format-PctDelta -Base $acB -Final $acF))$cbPart. Verified CO [$targetCoStr] remains active on silicon. Report: $($artifacts.HtmlDashboard)"
+
+    if (-not $Simulate) {
+        $openedMarkerPath = Join-Path $cfg.Paths.StateDir 'last_completion_opened.txt'
+        Remove-Item -Path $openedMarkerPath -Force -ErrorAction SilentlyContinue
+        Ensure-BackgroundWebDashboard -Port 8484
+        if (Open-CompletedResultsInBrowser -Config $cfg -State $abState -Port 8484) {
+            Write-Host "Opened your updated A/B Benchmark Dashboard in your browser!" -ForegroundColor Green
+        }
+    }
+}
+
 # ==============================================================================
 # MAIN ENTRYPOINT
 # ==============================================================================
@@ -4013,6 +4294,11 @@ $state = $null
 try {
     Enable-UnattendedSleepGuard
     Ensure-BackgroundWebDashboard -Port 8484
+
+    if ($BenchmarkAbOnly) {
+        Invoke-InteractiveAbBenchmarkRun
+        exit 0
+    }
 
     $stateFile = $cfg.Paths.StateFile
     if ($Fresh) {
@@ -4236,14 +4522,39 @@ try {
                 -Message "Capturing missing Baseline (CO=0) Cinebench 2024 Multi & Single (x$cbReps) before resuming $($state.currentPhase)..."
             Reset-SmuCo -Config $cfg | Out-Null
 
+            $cbAbortedBackfill = $false
             $mcScores = [System.Collections.Generic.List[double]]::new()
             $mcPeak = 0.0
             for ($r = 1; $r -le $cbReps; $r++) {
                 $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                    $cbAbortedBackfill = $true
+                    break
+                }
+                if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                    $cbAbortedBackfill = $true
+                    break
+                }
                 if (-not $cb.Ok) {
                     Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_FAIL' -Level 'WARN' `
                         -Message "Baseline (CO=0) Cinebench 2024 Multi $r/$cbReps failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
                     $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                    if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                        $cbAbortedBackfill = $true
+                        break
+                    }
+                    if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                        $cbAbortedBackfill = $true
+                        break
+                    }
                 }
                 if ($cb.Ok) {
                     $mcScores.Add([double]$cb.Score)
@@ -4254,18 +4565,44 @@ try {
             }
             $scScores = [System.Collections.Generic.List[double]]::new()
             $scPeak = 0.0
-            for ($r = 1; $r -le $cbReps; $r++) {
-                $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
-                if (-not $cb1.Ok) {
-                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_FAIL' -Level 'WARN' `
-                        -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+            if (-not $cbAbortedBackfill) {
+                for ($r = 1; $r -le $cbReps; $r++) {
                     $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
-                }
-                if ($cb1.Ok) {
-                    $scScores.Add([double]$cb1.Score)
-                    if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
-                    Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_STEP' `
-                        -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
+                    if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                        $cbAbortedBackfill = $true
+                        break
+                    }
+                    if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                        $cbAbortedBackfill = $true
+                        break
+                    }
+                    if (-not $cb1.Ok) {
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_FAIL' -Level 'WARN' `
+                            -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
+                        $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+                        if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
+                            Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                                -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                            $cbAbortedBackfill = $true
+                            break
+                        }
+                        if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
+                            Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                                -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                            $cbAbortedBackfill = $true
+                            break
+                        }
+                    }
+                    if ($cb1.Ok) {
+                        $scScores.Add([double]$cb1.Score)
+                        if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
+                        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_STEP' `
+                            -Message "Baseline (CO=0) Cinebench 2024 Single $r/$cbReps = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
+                    }
                 }
             }
             $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
@@ -4276,9 +4613,11 @@ try {
             if ($scAvg -gt 0) {
                 $baseDict['cinebenchSingle'] = [ordered]@{ avgScore = $scAvg; runs = $scScores.ToArray(); peakTempC = $scPeak }
             }
-            Save-State -State $state
-            Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_DONE' -Level 'SUCCESS' `
-                -Message "Backfilled Baseline (CO=0) Cinebench 2024: Multi=$mcAvg pts, Single=$scAvg pts."
+            if ((-not $cbAbortedBackfill) -and ($mcAvg -gt 0 -or $scAvg -gt 0)) {
+                Save-State -State $state
+                Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'BENCH_DONE' -Level 'SUCCESS' `
+                    -Message "Backfilled Baseline (CO=0) Cinebench 2024: Multi=$mcAvg pts, Single=$scAvg pts."
+            }
             Apply-ActivePboEnvelope -State $state
         }
     }
@@ -4309,9 +4648,13 @@ catch {
     Write-RunEvent -Config $cfg -EventType 'FATAL_ERROR' -Level 'ERROR' `
         -Message "Unhandled exception in Start-OverclockFinder.ps1: $fatalMsg"
     if (-not $Simulate) {
-        try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
-        try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
-        try { if ($null -ne $state) { Resume-BootProfileTaskAfterRun -State $state } } catch {}
+        if ((-not $BenchmarkAbOnly) -or $script:TouchedSmuInAbRun) {
+            try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+        }
+        if (-not $BenchmarkAbOnly) {
+            try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
+            try { if ($null -ne $state) { Resume-BootProfileTaskAfterRun -State $state } } catch {}
+        }
     }
     if ($null -ne $state -and [string](Get-Prop $state 'status' '') -eq 'RUNNING') {
         $state['activeTest'] = $null

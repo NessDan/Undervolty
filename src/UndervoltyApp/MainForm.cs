@@ -25,8 +25,8 @@ namespace Undervolty.App
         private string _selectedTuneProfile;
         private bool _deepenMode;
         private bool _resumeInterruptedMode;
-        private bool _includeCinebench;
-        private bool _userToggledCinebench;
+        private UiPreferences _uiPrefs;
+        private bool _restoringFromTray;
         private bool _isExitRequested;
         private string _statusMessage;
         private Color _statusMessageColor;
@@ -124,7 +124,7 @@ namespace Undervolty.App
         private DoubleBufferedPanel _tuneOptionsCard;
         private PillButton _btnModeDeepen;
         private PillButton _btnModeFresh;
-        private PillButton _btnToggleCinebench;
+        private PillButton _btnRunAbBench;
         private PillButton _btnLaunchTune;
         private PillButton _btnStopRun;
         private PillButton _btnOpenWebCharts;
@@ -154,10 +154,16 @@ namespace Undervolty.App
         private TuneHistoryControl _historyControl;
 
         public event EventHandler<AppSnapshot> SnapshotRefreshed;
+        public event EventHandler<UiPreferences> UiPreferencesChanged;
 
         public AppSnapshot CurrentSnapshot
         {
             get { return _snapshot; }
+        }
+
+        public UiPreferences CurrentUiPreferences
+        {
+            get { return _uiPrefs; }
         }
 
         public bool HasLanQrMatrix
@@ -165,9 +171,19 @@ namespace Undervolty.App
             get { return _lanQrDisplay != null && _lanQrDisplay.HasMatrix; }
         }
 
-        public bool IncludeCinebenchSelected
+        public bool IsRunAbBenchEnabled
         {
-            get { return _includeCinebench; }
+            get { return _btnRunAbBench != null && _btnRunAbBench.Enabled; }
+        }
+
+        public string RunAbBenchButtonText
+        {
+            get { return _btnRunAbBench != null ? _btnRunAbBench.Text : string.Empty; }
+        }
+
+        public string HeroProfileSubText
+        {
+            get { return _heroProfile != null ? _heroProfile.SubText : string.Empty; }
         }
 
         public bool IsResumeInterruptedSelected
@@ -232,13 +248,6 @@ namespace Undervolty.App
             get { return _lblTuneBanner != null ? _lblTuneBanner.ForeColor : Color.Empty; }
         }
 
-        public void ToggleCinebenchOption()
-        {
-            _includeCinebench = !_includeCinebench;
-            _userToggledCinebench = true;
-            SyncTuneModeButtons();
-        }
-
         public void SelectTuneProfileByKey(string profileKey)
         {
             SelectTuneProfile(profileKey);
@@ -251,6 +260,7 @@ namespace Undervolty.App
             _allowSampleFallback = allowSampleFallback;
             _hideOnClose = hideOnClose;
             _pendingCoreAdjust = new Dictionary<int, int>();
+            _uiPrefs = new UiPreferences();
             _selectedTuneProfile = "Standard";
             _statusMessage = "Changes require UAC once to apply to Ryzen SMU & Startup Guard.";
             _statusMessageColor = DarkTheme.TextSecondary;
@@ -317,7 +327,49 @@ namespace Undervolty.App
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            if (!_restoringFromTray &&
+                Visible &&
+                WindowState == FormWindowState.Minimized &&
+                !_allowSampleFallback &&
+                _hideOnClose)
+            {
+                ReloadUiPreferences();
+                if (_uiPrefs != null && _uiPrefs.MinimizeToTray)
+                {
+                    HideToSystemTray();
+                    return;
+                }
+            }
             UpdateTimerActiveState();
+        }
+
+        public void ReloadUiPreferences()
+        {
+            string dir = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.StateDir))
+                ? _snapshot.StateDir
+                : _stateDirOverride;
+            _uiPrefs = StateService.LoadUiPreferences(dir);
+        }
+
+        public void HideToSystemTray()
+        {
+            if (_refreshTimer != null) _refreshTimer.Stop();
+            Hide();
+            NativeMethods.TrimWorkingSet();
+        }
+
+        private void NotifyUiPreferencesChanged()
+        {
+            EventHandler<UiPreferences> handler = UiPreferencesChanged;
+            if (handler != null)
+            {
+                handler(this, _uiPrefs);
+            }
+        }
+
+        public static string CloseChoiceToAction(CloseDialogChoice choice)
+        {
+            return CloseUndervoltyDialog.ChoiceToActionString(choice);
         }
 
         private void UpdateTimerActiveState()
@@ -350,31 +402,155 @@ namespace Undervolty.App
         {
             if (_hideOnClose && !_isExitRequested && e.CloseReason == CloseReason.UserClosing)
             {
-                e.Cancel = true;
+                if (!_allowSampleFallback)
+                {
+                    RefreshData(false);
+                }
+
+                if (_snapshot != null && _snapshot.IsRunActive)
+                {
+                    DialogResult activeChoice = MessageBox.Show(
+                        this,
+                        "A Curve Optimizer tuning run is currently active.\n\n" +
+                        "• Click YES to STOP & PAUSE the run (resets CO = 0 and disables auto-resume) before exiting.\n" +
+                        "• Click NO to minimize Undervolty to the System Tray while the tuning run continues.\n" +
+                        "• Click CANCEL to stay open.",
+                        "Undervolty — Tuning Run Active",
+                        MessageBoxButtons.YesNoCancel,
+                        MessageBoxIcon.Question);
+                    if (activeChoice == DialogResult.Cancel)
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
+                    if (activeChoice == DialogResult.No)
+                    {
+                        e.Cancel = true;
+                        HideToSystemTray();
+                        return;
+                    }
+                    try
+                    {
+                        StateService.RequestGracefulStop(_snapshot.StateDir);
+                        Thread.Sleep(250);
+                    }
+                    catch
+                    {
+                    }
+                    _isExitRequested = true;
+                    if (_refreshTimer != null) _refreshTimer.Stop();
+                    base.OnFormClosing(e);
+                    return;
+                }
+
+                ReloadUiPreferences();
+                string action = StateService.NormalizeCloseAction(_uiPrefs != null ? _uiPrefs.CloseAction : UiPreferences.CloseActionAsk);
+
+                if (string.Equals(action, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                    HideToSystemTray();
+                    return;
+                }
+
+                if (string.Equals(action, UiPreferences.CloseActionAsk, StringComparison.OrdinalIgnoreCase))
+                {
+                    bool hasCompletedTune = _snapshot != null && _snapshot.State != null && _snapshot.State.HasState &&
+                        string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+                    bool hasBootAutoApply = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                    if (!hasCompletedTune && !hasBootAutoApply)
+                    {
+                        _isExitRequested = true;
+                        if (_refreshTimer != null) _refreshTimer.Stop();
+                        base.OnFormClosing(e);
+                        return;
+                    }
+
+                    using (CloseUndervoltyDialog dlg = new CloseUndervoltyDialog(_snapshot, false))
+                    {
+                        dlg.ShowDialog(this);
+                        if (dlg.Choice == CloseDialogChoice.Cancel)
+                        {
+                            e.Cancel = true;
+                            return;
+                        }
+                        string chosenAction = CloseChoiceToAction(dlg.Choice);
+                        if (dlg.RememberChoice && _snapshot != null && !string.IsNullOrEmpty(_snapshot.StateDir))
+                        {
+                            if (_uiPrefs == null) _uiPrefs = new UiPreferences();
+                            _uiPrefs.CloseAction = chosenAction;
+                            try
+                            {
+                                _uiPrefs = StateService.SaveUiPreferences(_snapshot.StateDir, _uiPrefs);
+                                NotifyUiPreferencesChanged();
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        action = chosenAction;
+                    }
+                }
+
+                if (string.Equals(action, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                    HideToSystemTray();
+                    return;
+                }
+
+                if (string.Equals(action, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase))
+                {
+                    SetStatusMessage("Resetting live CPU to Stock CO = 0 via UAC before exiting...", DarkTheme.AccentAmber);
+                    Update();
+                    string err;
+                    bool resetOk = StateService.LaunchElevatedBootOverclock(_repoRoot, "-PauseAtStockNow", true, out err);
+                    if (!resetOk)
+                    {
+                        e.Cancel = true;
+                        SetStatusMessage(
+                            string.IsNullOrEmpty(err)
+                                ? "Reset to Stock CO = 0 was cancelled — Undervolty stayed open."
+                                : ("Reset to Stock CO = 0 cancelled: " + err),
+                            DarkTheme.AccentAmber);
+                        return;
+                    }
+                }
+
+                _isExitRequested = true;
                 if (_refreshTimer != null) _refreshTimer.Stop();
-                Hide();
-                NativeMethods.TrimWorkingSet();
-                return;
             }
             base.OnFormClosing(e);
         }
 
         public void BringToFrontAndFocus()
         {
-            if (!Visible)
+            _restoringFromTray = true;
+            try
             {
-                Show();
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal;
+                }
+                if (!Visible)
+                {
+                    Show();
+                }
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal;
+                }
+                if (NativeMethods.IsIconic(Handle))
+                {
+                    NativeMethods.ShowWindow(Handle, NativeMethods.SW_RESTORE);
+                }
+                Activate();
+                NativeMethods.SetForegroundWindow(Handle);
             }
-            if (WindowState == FormWindowState.Minimized)
+            finally
             {
-                WindowState = FormWindowState.Normal;
+                _restoringFromTray = false;
             }
-            if (NativeMethods.IsIconic(Handle))
-            {
-                NativeMethods.ShowWindow(Handle, NativeMethods.SW_RESTORE);
-            }
-            Activate();
-            NativeMethods.SetForegroundWindow(Handle);
             RefreshData(false);
             UpdateTimerActiveState();
             MaybeEnsureLanDashboardForTab1();
@@ -1151,7 +1327,7 @@ namespace Undervolty.App
                 { "Express",   "~25-35 min (6-8C)", "+2 CO Safety Buffer", "Fast per-core discovery & PBO tune. Ideal first pass or new CPU check." },
                 { "Standard",  "~1.8-2.5 hrs",      "+2 CO Safety Buffer", "Recommended daily-driver stability with deep 5-stage per-core gauntlet." },
                 { "Overnight", "~8-10 hrs",         "+1 CO Enthusiast",    "Deep multi-workload validation while you sleep with 3h soak." },
-                { "FullWeek",  "~5-6 days",         "+1 CO Maximum",       "Ultimate 42h thermal & idle soak plus Cinebench 2024 verification." }
+                { "FullWeek",  "~5-6 days",         "+1 CO Maximum",       "Ultimate 42h thermal & idle soak for absolute workstation stability." }
             };
 
             _speedCards = new SpeedProfileCard[4];
@@ -1248,17 +1424,14 @@ namespace Undervolty.App
             };
             _tuneOptionsCard.Controls.Add(_btnModeFresh);
 
-            _btnToggleCinebench = new PillButton();
-            _btnToggleCinebench.Text = "Cinebench 2024: Off";
-            _btnToggleCinebench.Font = _smallFont;
-            _btnToggleCinebench.AccentColor = DarkTheme.AccentPurple;
-            _btnToggleCinebench.Location = new Point(386, 22);
-            _btnToggleCinebench.Size = new Size(150, 38);
-            _btnToggleCinebench.Click += delegate
-            {
-                ToggleCinebenchOption();
-            };
-            _tuneOptionsCard.Controls.Add(_btnToggleCinebench);
+            _btnRunAbBench = new PillButton();
+            _btnRunAbBench.Text = "Run A/B Bench";
+            _btnRunAbBench.Font = _smallFont;
+            _btnRunAbBench.AccentColor = DarkTheme.AccentPurple;
+            _btnRunAbBench.Location = new Point(386, 22);
+            _btnRunAbBench.Size = new Size(154, 38);
+            _btnRunAbBench.Click += OnRunAbBenchClicked;
+            _tuneOptionsCard.Controls.Add(_btnRunAbBench);
 
             _btnLaunchTune = new PillButton();
             _btnLaunchTune.Text = "▶ Start Standard";
@@ -1895,6 +2068,7 @@ namespace Undervolty.App
         public void RefreshData(bool resetPendingEdits)
         {
             _snapshot = StateService.LoadSnapshot(_repoRoot, _stateDirOverride, _allowSampleFallback);
+            _uiPrefs = StateService.LoadUiPreferences(_snapshot.StateDir);
 
             if (resetPendingEdits)
             {
@@ -1911,21 +2085,12 @@ namespace Undervolty.App
                     _selectedTuneProfile = _snapshot.State.ProfileName;
                     _resumeInterruptedMode = true;
                     _deepenMode = false;
-                    if (!_userToggledCinebench)
-                    {
-                        _includeCinebench = _snapshot.State.IncludeCinebench ||
-                            string.Equals(_selectedTuneProfile, "FullWeek", StringComparison.OrdinalIgnoreCase);
-                    }
                 }
                 else
                 {
                     _selectedTuneProfile = _snapshot.NextRecommendedProfile;
                     _resumeInterruptedMode = false;
                     _deepenMode = _snapshot.CanDeepenRecommended && _snapshot.CpuMatch.Matches;
-                    if (!_userToggledCinebench)
-                    {
-                        _includeCinebench = string.Equals(_selectedTuneProfile, "FullWeek", StringComparison.OrdinalIgnoreCase);
-                    }
                 }
             }
 
@@ -2178,7 +2343,40 @@ namespace Undervolty.App
 
             // Hero Card 4: Verified Profile & Rank
             _heroProfile.ValueText = string.IsNullOrEmpty(st.ProfileName) ? "Ready" : st.ProfileName;
-            if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
+            bool isEclkProfile = st.SiliconLottery.IsEclkOverclock || (st.Hardware.BclkMhz > 100.5 && isCompleted);
+            if (isEclkProfile)
+            {
+                double displayBclk = (st.SiliconLottery.BclkMhz.HasValue && st.SiliconLottery.BclkMhz.Value >= 95.0)
+                    ? st.SiliconLottery.BclkMhz.Value
+                    : st.Hardware.BclkMhz;
+                if (st.Hardware.TruePeakFmaxMhz > 0)
+                {
+                    _heroProfile.SubText = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "eCLK {0:F1} MHz • {1} MHz • {2:F2}h",
+                        displayBclk,
+                        st.Hardware.TruePeakFmaxMhz,
+                        st.SoakHours);
+                }
+                else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) &&
+                         st.SiliconLottery.Tier.IndexOf("Bronze", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    _heroProfile.SubText = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0} • {1:F2}h",
+                        st.SiliconLottery.Tier,
+                        st.SoakHours);
+                }
+                else
+                {
+                    _heroProfile.SubText = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "eCLK {0:F1} MHz • {1:F2}h soak",
+                        displayBclk,
+                        st.SoakHours);
+                }
+            }
+            else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
             {
                 _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
             }
@@ -2424,6 +2622,9 @@ namespace Undervolty.App
             }
             SyncTuneModeButtons();
 
+            _btnRunAbBench.Enabled = !_snapshot.IsRunActive &&
+                (_snapshot.State.IsSampleShowcase ||
+                 (_snapshot.State.HasState && string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase)));
             _btnLaunchTune.Enabled = !_snapshot.IsRunActive;
             _btnStopRun.Enabled = _snapshot.IsRunActive;
             _liveProgressCard.Invalidate();
@@ -2493,11 +2694,6 @@ namespace Undervolty.App
             bool canDeepenThis = !canResumeThis && CanDeepenSelectedProfile();
             _resumeInterruptedMode = canResumeThis;
             _deepenMode = canDeepenThis;
-            if (!_userToggledCinebench)
-            {
-                _includeCinebench = (canResumeThis && _snapshot != null && _snapshot.State != null && _snapshot.State.IncludeCinebench) ||
-                    string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase);
-            }
             BindTab1();
         }
 
@@ -2537,8 +2733,6 @@ namespace Undervolty.App
                 _btnModeFresh.Text = (!_deepenMode ? "● " : "○ ") + "Start Fresh (CO = 0)";
             }
             _btnModeFresh.Selected = (!_deepenMode && !_resumeInterruptedMode);
-            _btnToggleCinebench.Selected = _includeCinebench;
-            _btnToggleCinebench.Text = _includeCinebench ? "✓ Cinebench 2024: On" : "Cinebench 2024: Off";
 
             if (_btnLaunchTune != null)
             {
@@ -2609,7 +2803,7 @@ namespace Undervolty.App
             Update();
 
             string err;
-            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, isResume, _includeCinebench, out err);
+            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, isResume, false, out err);
             if (ok)
             {
                 StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
@@ -2628,6 +2822,49 @@ namespace Undervolty.App
                 _btnLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
                 ShowTab1TransientBanner(
                     "Run did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
+                    DarkTheme.AccentAmber,
+                    6000);
+            }
+        }
+
+        private void OnRunAbBenchClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _snapshot.IsRunActive) return;
+            if (_snapshot.State.IsSampleShowcase)
+            {
+                ShowTab1TransientBanner(
+                    "Sample preview active — complete a real tuning run first to run Stock (CO=0) vs Tuned A/B Benchmarks.",
+                    DarkTheme.AccentAmber,
+                    5000);
+                return;
+            }
+            if (!_snapshot.State.HasState || !string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            ShowTab1TransientBanner(
+                "Approve UAC to run Desktop Stock (CO=0) vs Tuned A/B Benchmarks (auto-includes Cinebench 2024 if installed)...",
+                DarkTheme.AccentPurple,
+                8000);
+            _btnRunAbBench.ShowTransientFeedback("Approve UAC...", DarkTheme.AccentPurple, 4000);
+            Update();
+
+            string err;
+            bool ok = StateService.LaunchElevatedAbBenchmark(_repoRoot, out err);
+            if (ok)
+            {
+                _btnRunAbBench.ShowTransientFeedback("✓ Launched!", DarkTheme.AccentGreen, 2600);
+                ShowTab1TransientBanner(
+                    "LAUNCHED A/B Benchmark — Elevated PowerShell 7 window opened for Stock (CO=0) vs Tuned desktop comparison.",
+                    DarkTheme.AccentGreen,
+                    7000);
+            }
+            else
+            {
+                _btnRunAbBench.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                ShowTab1TransientBanner(
+                    "A/B Benchmark did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
                     DarkTheme.AccentAmber,
                     6000);
             }

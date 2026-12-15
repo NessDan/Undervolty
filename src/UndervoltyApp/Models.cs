@@ -103,10 +103,31 @@ namespace Undervolty.App
         public string Tier { get; set; }
         public double? TopPercent { get; set; }
         public double? Percentile { get; set; }
+        public double? YourAvgCo { get; set; }
+        public bool IsEclkOverclock { get; set; }
+        public double? BclkMhz { get; set; }
+        public double? Equiv100AvgCo { get; set; }
 
         public SiliconLotteryInfo()
         {
             Tier = string.Empty;
+        }
+    }
+
+    public sealed class UiPreferences
+    {
+        public const string CloseActionAsk = "Ask";
+        public const string CloseActionExitResetCo = "ExitResetCo";
+        public const string CloseActionExitKeepCo = "ExitKeepCo";
+        public const string CloseActionMinimizeToTray = "MinimizeToTray";
+
+        public bool MinimizeToTray { get; set; }
+        public string CloseAction { get; set; }
+
+        public UiPreferences()
+        {
+            MinimizeToTray = true;
+            CloseAction = CloseActionAsk;
         }
     }
 

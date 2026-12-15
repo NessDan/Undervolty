@@ -778,12 +778,21 @@ function Invoke-TelemetrySubmitApi {
         if (-not $dryRun) {
             try { Export-FinalArtifacts -Config $cfg -State $st | Out-Null } catch {}
         }
+        $slResp = $res.SiliconLottery
+        $slIsEclk = [bool](Get-Prop $slResp 'isEclkOverclock' $false)
+        $slMsg = if ($slIsEclk) {
+            $vfT = [string](Get-Prop $slResp 'vfTier' '')
+            $vfSuffix = if (-not [string]::IsNullOrWhiteSpace($vfT)) { " — $vfT (Top $($slResp['topPercent'])% V/F)" } else { '' }
+            "eCLK Overclock recorded: $($slResp['tier'])$vfSuffix!"
+        } else {
+            "Silicon Lottery Rank unlocked: $($slResp['tier']) — Top $($slResp['topPercent'])%!"
+        }
         return @{
             StatusCode = 200
             Payload    = [ordered]@{
                 ok             = $true
-                siliconLottery = $res.SiliconLottery
-                message        = "Silicon Lottery Rank unlocked: $($res.SiliconLottery['tier']) — Top $($res.SiliconLottery['topPercent'])%!"
+                siliconLottery = $slResp
+                message        = $slMsg
             }
         }
     }
@@ -1270,13 +1279,13 @@ $script:SpaHtml = @'
       <div class="prof-opt" data-profile="FullWeek" onclick="selectProfile('FullWeek')">
         <div class="prof-name">FullWeek <span class="prof-live-tag">RUNNING NOW</span><span class="prof-done-tag">Completed</span><span class="prof-next-tag">Next Step</span></div>
         <div class="prof-time">~5 - 6 days</div>
-        <div class="prof-desc">Enthusiast 42h soak + Cinebench</div>
+        <div class="prof-desc">Enthusiast 42h soak (+1 buffer)</div>
       </div>
     </div>
     <div class="toggles" id="launchToggles">
       <label id="optUpgradeWrap" style="display:none;color:var(--green);font-weight:600;"><input type="checkbox" id="optUpgrade" checked onchange="syncUpgradeFresh('upgrade')" /> Build on completed <span id="upgSrcName">Express</span> tune (<code>-UpgradeFromPrevious</code>, skips Phases 0-3!)</label>
       <label><input type="checkbox" id="optFresh" onchange="syncUpgradeFresh('fresh')" /> Start Fresh (<code>-Fresh</code>, archives old state)</label>
-      <label><input type="checkbox" id="optCb" /> Include Cinebench 2024 (<code>-IncludeCinebench</code>)</label>
+      <label><input type="checkbox" id="optCb" /> Include Cinebench 2024 (desktop only; auto-skipped in Session 0)</label>
       <label id="optRefineWrap"><input type="checkbox" id="optRefine" /> Refine from current BIOS CO (<code>-StartFromCurrentCo</code>)</label>
     </div>
     <div class="actions">
@@ -1331,6 +1340,19 @@ $script:SpaHtml = @'
         </tr>
       </thead>
       <tbody><tr><td colspan="11" style="text-align:center;color:var(--muted);padding:18px;">No active or saved run state yet.</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="benchCard" style="margin-bottom:18px;overflow-x:auto;display:none;">
+    <h2>
+      <span>Baseline (CO=0) vs Final Benchmarks</span>
+      <span class="subtitle">Run 'A/B Bench' on desktop anytime for matched Stock vs Tuned scores</span>
+    </h2>
+    <table id="benchTable">
+      <thead>
+        <tr><th>Workload</th><th class="num">Baseline (CO=0)</th><th class="num">Final Optimized</th><th class="num">Delta</th></tr>
+      </thead>
+      <tbody></tbody>
     </table>
   </div>
 
@@ -1906,21 +1928,58 @@ async function loadStatus() {
   const slBtn = document.getElementById('slSubmitBtn');
   const optOutBtn = document.getElementById('slOptOutBtn');
   optOutBtn.style.display = (isLocalHost && tc.optedIn) ? 'inline-flex' : 'none';
-  if (sl && sl.percentile !== undefined) {
+  const liveBclkSl = Number(sl?.bclkMhz || d.hardware?.bclkMhz || 100);
+  const isEclkSl = !!(sl && (sl.isEclkOverclock || liveBclkSl > 100.5));
+  if (sl && (sl.percentile !== undefined || isEclkSl)) {
     const pctNum = Math.max(1, Math.min(99, Number(sl.percentile) || 50));
     const topPct = sl.topPercent ?? Math.max(1, 100 - pctNum);
     const top10Co = sl.cohortTop10Co ?? sl.cohortP10Co ?? '—';
-    slBody.innerHTML = `
-      <div style="font-size:19px;font-weight:800;color:#fde68a;margin-bottom:4px;">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
-      <div class="sl-gauge"><div class="sl-dot" style="left:${pctNum}%"></div></div>
-      <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:#cbd5e1;margin-top:6px;">
-        <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
-        <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
-        <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
-        <span>Cohort: <strong>${esc(sl.cohortLabel || '')}</strong> (live chips: ${esc(sl.liveSampleCount ?? 0)})</span>
-      </div>
-      <div style="font-size:12px;color:#94a3b8;margin-top:5px;">${esc(sl.summary || '')}</div>`;
-    slBtn.textContent = 'Refresh Silicon Lottery Rank';
+    if (isEclkSl) {
+      const peakFmax = Number(sl.truePeakFmaxMhz || d.hardware?.truePeakFmaxMhz || 0);
+      const avgCoNum = Number(sl.yourAvgCo ?? 0);
+      const avgCoFmt = (avgCoNum > 0 ? '+' : '') + avgCoNum.toFixed(2);
+      const equiv100 = (sl.equiv100AvgCo !== undefined && sl.equiv100AvgCo !== null)
+        ? Number(sl.equiv100AvgCo)
+        : Math.max(-50, Math.min(30, Math.round((avgCoNum - (liveBclkSl - 100.0) * 8.5) * 100) / 100));
+      const equivFmt = (equiv100 > 0 ? '+' : '') + equiv100.toFixed(1);
+      const eclkTier = (sl.isEclkOverclock && sl.tier) ? sl.tier : (`eCLK Overclock (${liveBclkSl.toFixed(1)} MHz)`);
+      const vfSuffix = sl.vfTier
+        ? ` &mdash; ${esc(sl.vfTier)} (Top ${esc(topPct)}% V/F)`
+        : (sl.isEclkOverclock && sl.percentile !== undefined ? ` &mdash; Top ${esc(topPct)}% V/F` : (peakFmax ? ` &mdash; ~${esc(peakFmax)} MHz Peak Boost` : ''));
+      const gaugeHtml = (sl.isEclkOverclock && sl.percentile !== undefined)
+        ? `<div class="sl-gauge"><div class="sl-dot" style="left:${pctNum}%"></div></div>`
+        : '';
+      const stockRefSpan = (sl.verifiedStock100AvgCo !== undefined && sl.verifiedStock100AvgCo !== null)
+        ? `<span>Stock 100 MHz CO: <strong class="mono">${esc(sl.verifiedStock100AvgCo)}</strong></span>`
+        : '';
+      const sumTxt = (sl.isEclkOverclock && sl.summary)
+        ? sl.summary
+        : `Positive Curve Optimizer (${avgCoFmt}) supplies required V/F voltage headroom for ${liveBclkSl.toFixed(1)} MHz asynchronous eCLK overclocking${peakFmax ? ' (~' + peakFmax + ' MHz peak)' : ''} and is tracked separately from stock 100 MHz undervolt averages.`;
+      slBody.innerHTML = `
+        <div style="font-size:19px;font-weight:800;color:#e9d5ff;margin-bottom:4px;">${esc(eclkTier)}${vfSuffix}</div>
+        ${gaugeHtml}
+        <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:#cbd5e1;margin-top:6px;">
+          <span>eCLK: <strong class="mono">${esc(liveBclkSl.toFixed(2))} MHz</strong>${peakFmax ? ' (~' + esc(peakFmax) + ' MHz)' : ''}</span>
+          <span>Verified Avg CO: <strong class="mono">${esc(avgCoFmt)}</strong></span>
+          <span>100 MHz V/F Equiv: <strong class="mono">${esc(equivFmt)}</strong></span>
+          ${stockRefSpan}
+          <span>Stock Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo ?? '—')}</strong> (live chips: ${esc(sl.liveSampleCount ?? 0)})</span>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:5px;">${esc(sumTxt)}</div>`;
+      slBtn.textContent = 'Refresh eCLK V/F Rank';
+    } else {
+      slBody.innerHTML = `
+        <div style="font-size:19px;font-weight:800;color:#fde68a;margin-bottom:4px;">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
+        <div class="sl-gauge"><div class="sl-dot" style="left:${pctNum}%"></div></div>
+        <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;color:#cbd5e1;margin-top:6px;">
+          <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
+          <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
+          <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
+          <span>Cohort: <strong>${esc(sl.cohortLabel || '')}</strong> (live chips: ${esc(sl.liveSampleCount ?? 0)})</span>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:5px;">${esc(sl.summary || '')}</div>`;
+      slBtn.textContent = 'Refresh Silicon Lottery Rank';
+    }
     slBtn.style.display = (isLocalHost && d.canSubmitTelemetry) ? 'inline-flex' : 'none';
     slBtn.onclick = () => submitTelemetry(true);
   } else {
@@ -2109,6 +2168,46 @@ async function loadStatus() {
     tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:18px;">No active or saved run state yet.</td></tr>';
   }
 
+  const benchCard = document.getElementById('benchCard');
+  if (benchCard) {
+    const bAcBase = Number(d.baseline?.allCoreBench?.totalScoreOpsPerSec || d.baseline?.allCoreBench?.scoreOpsPerSec || 0);
+    const bAcFin = Number(d.finalBench?.allCoreBench?.totalScoreOpsPerSec || d.finalBench?.allCoreBench?.scoreOpsPerSec || 0);
+    const bCbBase = Number(d.baseline?.cinebenchMulti?.avgScore || 0);
+    const bCbFin = Number(d.finalBench?.cinebenchMulti?.avgScore || 0);
+    const bCb1Base = Number(d.baseline?.cinebenchSingle?.avgScore || 0);
+    const bCb1Fin = Number(d.finalBench?.cinebenchSingle?.avgScore || 0);
+    const bYcBase = Number(d.baseline?.ycruncherMulti?.computeTimeSec || 0);
+    const bYcFin = Number(d.finalBench?.ycruncherMulti?.computeTimeSec || 0);
+    const bYc1Base = Number(d.baseline?.ycruncherSingle?.computeTimeSec || 0);
+    const bYc1Fin = Number(d.finalBench?.ycruncherSingle?.computeTimeSec || 0);
+    const bRows = [];
+    if (bAcBase > 0 || bAcFin > 0) bRows.push(['Built-in All-Core MicroBench (ops/s)', bAcBase, bAcFin, false, true, false]);
+    if (bCbBase > 0 || bCbFin > 0) bRows.push(['Cinebench 2024 Multi-Core (pts)', bCbBase, bCbFin, false, false, true]);
+    if (bCb1Base > 0 || bCb1Fin > 0) bRows.push(['Cinebench 2024 Single-Core (pts)', bCb1Base, bCb1Fin, false, false, true]);
+    if (bYcBase > 0 || bYcFin > 0) bRows.push(['y-cruncher 250m Multi (s)', bYcBase, bYcFin, true, false, false]);
+    if (bYc1Base > 0 || bYc1Fin > 0) bRows.push(['y-cruncher 50m Single (s)', bYc1Base, bYc1Fin, true, false, false]);
+    if (bRows.length > 0) {
+      benchCard.style.display = 'block';
+      const fmtBenchPct = (b, f, low) => {
+        if (!(b > 0) || !(f > 0)) return '—';
+        const delta = low ? ((b - f) / b) * 100 : ((f - b) / b) * 100;
+        return (delta >= 0 ? '+' : '') + delta.toFixed(2) + '%';
+      };
+      document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low, isInt, isCb]) => {
+        const fmtVal = v => v > 0 ? (isInt ? Math.round(v).toLocaleString() : Number(v).toFixed(2)) : '—';
+        const finHtml = (isCb && b > 0 && !(f > 0))
+          ? `<span style="color:var(--amber)">Deferred (Session 0)</span>`
+          : fmtVal(f);
+        const deltaHtml = (isCb && (!(b > 0) || !(f > 0)))
+          ? `<span style="color:var(--muted);font-weight:500">Run &#39;A/B Bench&#39; on desktop</span>`
+          : `<span style="color:var(--green);font-weight:600">${fmtBenchPct(b, f, low)}</span>`;
+        return `<tr><td>${esc(name)}</td><td class="num mono">${fmtVal(b)}</td><td class="num mono">${finHtml}</td><td class="num">${deltaHtml}</td></tr>`;
+      }).join('');
+    } else {
+      benchCard.style.display = 'none';
+    }
+  }
+
   const histCard = document.getElementById('historyCard');
   const histRows = Array.isArray(d.runHistory) ? d.runHistory : [];
   if (histCard && histRows.length > 0) {
@@ -2119,9 +2218,17 @@ async function loadStatus() {
       const profLbl = h.upgradedFromProfile
         ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>`
         : esc(h.profileName || '');
-      const rankLbl = (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && h.siliconTier)
-        ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(h.siliconTier)})</span>`
-        : (h.siliconTier ? `<span class="badge">${esc(h.siliconTier)}</span>` : '—');
+      const hTierStr = String(h.siliconTier || '');
+      const hAvgNum = Number(h.avgFinalCo || 0);
+      const hStaleEclk = (hAvgNum > 0) && (/bronze silicon/i.test(hTierStr) || (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && Number(h.siliconTopPercent) >= 95));
+      const hIsEclkTier = /^eCLK/i.test(hTierStr);
+      const rankLbl = hStaleEclk
+        ? `<span class="badge">eCLK Overclock</span>`
+        : (hIsEclkTier
+            ? `<span class="badge ok">${esc(hTierStr)}${(h.siliconTopPercent !== null && h.siliconTopPercent !== undefined) ? (' (Top ' + esc(h.siliconTopPercent) + '% V/F)') : ''}</span>`
+            : ((h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && hTierStr)
+                ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(hTierStr)})</span>`
+                : (hTierStr ? `<span class="badge">${esc(hTierStr)}</span>` : '—')));
       const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
       const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
       return `<tr>

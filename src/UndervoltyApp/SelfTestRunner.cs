@@ -480,32 +480,32 @@ namespace Undervolty.App
                         check(tab1Form.HasLanQrMatrix && tab1Bmp != null && tab1Bmp.Width >= 1040 && tab1Bmp.Height >= 680, "tab1_phone_monitor_qr_renders");
                     }
 
-                    // 14. Manual Cinebench toggle must survive switching profile cards
+                    // 14. Tab 1 Run A/B Bench replaces pre-run Cinebench toggle and stays enabled on showcase across profile switches
                     tab1Form.SelectTuneProfileByKey("Standard");
-                    bool defaultOffOnStandard = !tab1Form.IncludeCinebenchSelected;
-                    tab1Form.ToggleCinebenchOption();
+                    bool abTextOk = string.Equals(tab1Form.RunAbBenchButtonText, "Run A/B Bench", StringComparison.Ordinal);
+                    bool abOnStandard = tab1Form.IsRunAbBenchEnabled;
                     tab1Form.SelectTuneProfileByKey("Overnight");
-                    bool keptOnOvernight = tab1Form.IncludeCinebenchSelected;
+                    bool abOnOvernight = tab1Form.IsRunAbBenchEnabled;
                     tab1Form.SelectTuneProfileByKey("Express");
-                    bool keptOnExpress = tab1Form.IncludeCinebenchSelected;
-                    check(defaultOffOnStandard && keptOnOvernight && keptOnExpress, "cinebench_toggle_preserved_across_profile_switch");
+                    bool abOnExpress = tab1Form.IsRunAbBenchEnabled;
+                    check(abTextOk && abOnStandard && abOnOvernight && abOnExpress, "tab1_ab_bench_replaces_cinebench_toggle");
                 }
 
-                // 15. ABORTED_ERROR state matching live CPU defaults to Resume Interrupted Run mode
+                // 15. ABORTED_ERROR state matching live CPU defaults to Resume Interrupted Run mode and disables Run A/B Bench
                 CpuIdentity liveCpuNow = StateService.GetLiveCpuIdentity();
                 string errStateDir = Path.Combine(tempRoot, "aborted_err_resume");
                 Directory.CreateDirectory(errStateDir);
                 string escapedCpu = (liveCpuNow.CpuName ?? "AMD Ryzen 5 8400F 6-Core Processor").Replace("\\", "\\\\").Replace("\"", "\\\"");
                 string errStateJson = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\"status\":\"ABORTED_ERROR\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase2_BinarySearch\",\"includeCinebench\":true,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":1.2,\"activeStageLabel\":\"Phase 2: Core 0 Binary Search (CO=-5)\"}},\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"finalRecommendedCo\":0}}}}}}",
+                    "{{\"status\":\"ABORTED_ERROR\",\"profileName\":\"Overnight\",\"currentPhase\":\"Phase2_BinarySearch\",\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false}},\"progress\":{{\"percentComplete\":1.2,\"activeStageLabel\":\"Phase 2: Core 0 Binary Search (CO=-5)\"}},\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"finalRecommendedCo\":0}}}}}}",
                     escapedCpu,
                     liveCpuNow.Cpuid ?? string.Empty,
                     liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6);
                 File.WriteAllText(Path.Combine(errStateDir, "state.json"), errStateJson, Encoding.UTF8);
                 using (MainForm resumeForm = new MainForm(tempRoot, errStateDir, false, true))
                 {
-                    check(resumeForm.IsResumeInterruptedSelected && resumeForm.IncludeCinebenchSelected, "interrupted_aborted_error_defaults_to_resume_mode");
+                    check(resumeForm.IsResumeInterruptedSelected && !resumeForm.IsRunAbBenchEnabled, "interrupted_aborted_error_defaults_to_resume_mode");
                 }
 
                 // 16. Tray menu Exit item is bright primary (never muted grey), Reset Windows is enabled, and Startup Auto-Apply is gated before a tune finishes
@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.6.2 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.7.0 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,15 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.6.2.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.6.2", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.6.2", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.6.2 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.6.2 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.6.2", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.7.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.7.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v262_version_badge_and_channel_detection");
+                    "v270_version_badge_and_channel_detection");
 
                 // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
                 bool resumeCtaOk = false;
@@ -964,6 +964,151 @@ namespace Undervolty.App
                 uint gdiBtnAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
                 int gdiBtnDelta = (int)gdiBtnAfter - (int)gdiBtnBefore;
                 check(resumeCtaOk && tactileHoverPressOk && gdiBtnDelta <= 2, "v262_resume_cta_and_selected_button_hover_press_feedback");
+
+                // 29. v2.7.0 UiPreferences roundtrip, Run A/B Bench gating, eCLK 105.5 MHz Hero Card 4, CloseUndervoltyDialog & TrayManager submenu
+                string prefsDir = Path.Combine(tempRoot, "v270_prefs_state");
+                Directory.CreateDirectory(prefsDir);
+                UiPreferences defPrefs = StateService.LoadUiPreferences(prefsDir);
+                UiPreferences customPrefs = new UiPreferences();
+                customPrefs.MinimizeToTray = false;
+                customPrefs.CloseAction = UiPreferences.CloseActionExitResetCo;
+                StateService.SaveUiPreferences(prefsDir, customPrefs);
+                UiPreferences loadedPrefs = StateService.LoadUiPreferences(prefsDir);
+
+                UiPreferences badPrefs = new UiPreferences();
+                badPrefs.MinimizeToTray = true;
+                badPrefs.CloseAction = "InvalidActionValue";
+                StateService.SaveUiPreferences(prefsDir, badPrefs);
+                UiPreferences normPrefs = StateService.LoadUiPreferences(prefsDir);
+
+                UiPreferences trayCheckPrefs = new UiPreferences();
+                trayCheckPrefs.MinimizeToTray = false;
+                trayCheckPrefs.CloseAction = UiPreferences.CloseActionExitKeepCo;
+                StateService.SaveUiPreferences(prefsDir, trayCheckPrefs);
+
+                bool uiPrefsRoundtripOk =
+                    defPrefs.MinimizeToTray &&
+                    string.Equals(defPrefs.CloseAction, "Ask", StringComparison.Ordinal) &&
+                    File.Exists(Path.Combine(prefsDir, "ui_preferences.json")) &&
+                    !loadedPrefs.MinimizeToTray &&
+                    string.Equals(loadedPrefs.CloseAction, "ExitResetCo", StringComparison.Ordinal) &&
+                    normPrefs.MinimizeToTray &&
+                    string.Equals(normPrefs.CloseAction, "Ask", StringComparison.Ordinal);
+
+                // eCLK 105.5 MHz (+14.3 CO) legacy state.json (with stale "Bronze Silicon" / "Top 99%") + new v2.7.0 explicit fields
+                string eclkCompDir = Path.Combine(tempRoot, "v270_eclk_completed");
+                Directory.CreateDirectory(eclkCompDir);
+                string eclkLegacyJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"userSafetyAddCo\":0,\"bclkMhz\":105.5," +
+                    "\"soak\":{{\"cleanSecondsElapsed\":10800}}," +
+                    "\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":2,\"ccds\":1,\"isX3d\":false,\"coMax\":15,\"bclkMhz\":105.5,\"truePeakFmaxMhz\":5222,\"effectiveMaxTempC\":92}}," +
+                    "\"siliconLottery\":{{\"tier\":\"Bronze Silicon\",\"percentile\":1,\"topPercent\":99,\"yourAvgCo\":14.33}}," +
+                    "\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":15,\"userAdjustCo\":0,\"finalRecommendedCo\":15}}," +
+                    "\"1\":{{\"logicalCore\":1,\"physicalSlot\":1,\"ccd\":0,\"cppcPerfRank\":196,\"discoveredFinalCo\":14,\"userAdjustCo\":0,\"finalRecommendedCo\":14}}}}}}",
+                    escapedCpu,
+                    liveCpuNow.Cpuid ?? string.Empty);
+                StateService.WriteTextAtomic(Path.Combine(eclkCompDir, "state.json"), eclkLegacyJson);
+                UndervoltyState parsedEclkLegacy = StateService.LoadStateFile(Path.Combine(eclkCompDir, "state.json"));
+
+                string eclkExplicitPath = Path.Combine(tempRoot, "v270_eclk_explicit.json");
+                string eclkExplicitJson =
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"bclkMhz\":105.5," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F\",\"physicalCores\":2,\"bclkMhz\":105.5,\"truePeakFmaxMhz\":5222}," +
+                    "\"siliconLottery\":{\"tier\":\"eCLK Overclock (105.5 MHz)\",\"isEclkOverclock\":true,\"bclkMhz\":105.5,\"equiv100AvgCo\":-32.42,\"yourAvgCo\":14.33}}";
+                StateService.WriteTextAtomic(eclkExplicitPath, eclkExplicitJson);
+                UndervoltyState parsedEclkExplicit = StateService.LoadStateFile(eclkExplicitPath);
+
+                bool eclkParseOk =
+                    parsedEclkLegacy.SiliconLottery.IsEclkOverclock &&
+                    parsedEclkLegacy.SiliconLottery.BclkMhz.HasValue && Math.Abs(parsedEclkLegacy.SiliconLottery.BclkMhz.Value - 105.5) < 0.01 &&
+                    parsedEclkExplicit.SiliconLottery.IsEclkOverclock &&
+                    parsedEclkExplicit.SiliconLottery.Equiv100AvgCo.HasValue && Math.Abs(parsedEclkExplicit.SiliconLottery.Equiv100AvgCo.Value - (-32.42)) < 0.01;
+
+                bool abEmptyDisabled = false;
+                bool abPausedDisabled = false;
+                bool abCompletedEnabled = false;
+                bool eclkHeroOk = false;
+                AppSnapshot eclkSnapForDialog = null;
+
+                using (MainForm abEmptyForm = new MainForm(tempRoot, emptyTrayStateDir, false, true))
+                {
+                    abEmptyDisabled = !abEmptyForm.IsRunAbBenchEnabled;
+                }
+                using (MainForm abPausedForm = new MainForm(tempRoot, pausedStateDir, false, true))
+                {
+                    abPausedDisabled = !abPausedForm.IsRunAbBenchEnabled;
+                }
+                using (MainForm eclkForm = new MainForm(tempRoot, eclkCompDir, false, true))
+                {
+                    abCompletedEnabled = eclkForm.IsRunAbBenchEnabled &&
+                        string.Equals(eclkForm.RunAbBenchButtonText, "Run A/B Bench", StringComparison.Ordinal);
+                    string heroSub = eclkForm.HeroProfileSubText ?? string.Empty;
+                    eclkHeroOk =
+                        heroSub.IndexOf("eCLK 105.5 MHz", StringComparison.Ordinal) >= 0 &&
+                        heroSub.IndexOf("5222 MHz", StringComparison.Ordinal) >= 0 &&
+                        heroSub.IndexOf("3.00h", StringComparison.Ordinal) >= 0 &&
+                        heroSub.IndexOf("Bronze", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        heroSub.IndexOf("Top 99%", StringComparison.OrdinalIgnoreCase) < 0;
+                    eclkSnapForDialog = eclkForm.CurrentSnapshot;
+                }
+
+                // CloseUndervoltyDialog offscreen DrawToBitmap + TrayManager Window & Close submenu + GDI leak check
+                uint gdiV270Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool closeDlgOk = false;
+                bool traySubmenuOk = false;
+                using (CloseUndervoltyDialog closeDlg = new CloseUndervoltyDialog(eclkSnapForDialog, false))
+                {
+                    using (Bitmap dlgBmp = closeDlg.RenderOffscreenBitmap())
+                    {
+                        int nonBg = 0;
+                        int cyanPixels = 0;
+                        for (int dy = 48; dy < dlgBmp.Height - 24; dy += 12)
+                        {
+                            for (int dx = 28; dx < dlgBmp.Width - 28; dx += 16)
+                            {
+                                Color px = dlgBmp.GetPixel(dx, dy);
+                                if (px.R > 40 || px.G > 50 || px.B > 70) nonBg++;
+                                if (px.B > 200 && px.G > 150 && px.R < 90) cyanPixels++;
+                            }
+                        }
+                        closeDlgOk =
+                            closeDlg.Choice == CloseDialogChoice.Cancel &&
+                            !closeDlg.RememberChoice &&
+                            closeDlg.Controls.Count >= 9 &&
+                            dlgBmp.Width >= 540 && dlgBmp.Height >= 450 &&
+                            nonBg > 40 &&
+                            cyanPixels > 10;
+                    }
+                }
+                using (TrayManager tmPrefs = new TrayManager(tempRoot, prefsDir, true, false))
+                {
+                    string[] subItems = tmPrefs.WindowBehaviorItemTexts;
+                    traySubmenuOk =
+                        string.Equals(tmPrefs.WindowBehaviorMenuTitle, "Window && Close Behavior", StringComparison.Ordinal) &&
+                        subItems.Length == 5 &&
+                        string.Equals(subItems[0], "Minimize [_] to System Tray", StringComparison.Ordinal) &&
+                        string.Equals(subItems[1], "Close [X]: Ask Every Time (Default)", StringComparison.Ordinal) &&
+                        string.Equals(subItems[2], "Close [X]: Exit && Reset CPU to Stock (CO = 0)", StringComparison.Ordinal) &&
+                        string.Equals(subItems[3], "Close [X]: Exit && Keep CO Active in Silicon", StringComparison.Ordinal) &&
+                        string.Equals(subItems[4], "Close [X]: Minimize to System Tray", StringComparison.Ordinal) &&
+                        !tmPrefs.PrefMinimizeToTrayChecked &&
+                        string.Equals(tmPrefs.PrefCloseActionChecked, UiPreferences.CloseActionExitKeepCo, StringComparison.Ordinal);
+                }
+                uint gdiV270After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV270Delta = (int)gdiV270After - (int)gdiV270Before;
+
+                check(
+                    uiPrefsRoundtripOk &&
+                    eclkParseOk &&
+                    abEmptyDisabled &&
+                    abPausedDisabled &&
+                    abCompletedEnabled &&
+                    eclkHeroOk &&
+                    closeDlgOk &&
+                    traySubmenuOk &&
+                    gdiV270Delta <= 2,
+                    "v270_close_prefs_ab_bench_and_eclk_badge");
             }
             catch (Exception ex)
             {

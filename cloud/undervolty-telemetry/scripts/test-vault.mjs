@@ -146,12 +146,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 2.5.0 with all 3 vault endpoints', async () => {
+test('GET /health returns version 2.7.0 with all 3 vault endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '2.5.0');
+  assert.equal(r.json.version, '2.7.0');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
@@ -618,6 +618,236 @@ test('Sequential D1 fallback (without batch()) works identically and existing te
   assert.equal(tel.json.ok, true);
   assert.equal(tel.json.recorded, true);
   assert.ok(tel.json.siliconLottery.percentile >= 1);
+});
+
+test('STOCK_100 and ECLK_OC coexist for same chipHash/profileName without skewing stock stats', async () => {
+  const env = { DB: createMockD1() };
+  const chip8400f = '8af4ad87cecf18007671b4184084e32e';
+  const chip7800x3d = 'dbe1fa51eaee6b4e061ae20636ba7aa1';
+  const chip9800x3d = 'ddf21348fd52f8f4c797b80a23e9ff63';
+
+  // 1. Submit verified STOCK_100 Overnight (-36.0 CO) for 8400F
+  const rStock = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip8400f,
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    isX3d: false,
+    physicalCores: 6,
+    bclkMhz: 100.0,
+    truePeakFmaxMhz: 4950,
+    avgFinalCo: -36.0,
+    minFinalCo: -36,
+    maxFinalCo: -36,
+    coSpread: 0,
+    soakHours: 3.0,
+    allCoreGainPct: 7.52,
+    ycGainPct: 20.71,
+    status: 'COMPLETED',
+  });
+  assert.equal(rStock.status, 200);
+  assert.equal(rStock.json.siliconLottery.isEclkOverclock, false);
+  assert.equal(rStock.json.siliconLottery.tier, 'Diamond Silicon');
+
+  // 2. Submit ECLK_OC Overnight (105.5 MHz, +14.33 CO, 5222 MHz) for the EXACT same chipHash + profileName
+  const rEclk = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip8400f,
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    isX3d: false,
+    physicalCores: 6,
+    bclkMhz: 105.5,
+    truePeakFmaxMhz: 5222,
+    avgFinalCo: 14.33,
+    minFinalCo: 11,
+    maxFinalCo: 15,
+    coSpread: 4,
+    soakHours: 3.0,
+    allCoreGainPct: -3.27,
+    ycGainPct: -0.03,
+    status: 'COMPLETED',
+  });
+  assert.equal(rEclk.status, 200);
+  const sl = rEclk.json.siliconLottery;
+  assert.equal(sl.isEclkOverclock, true);
+  assert.equal(sl.bclkMhz, 105.5);
+  assert.equal(sl.truePeakFmaxMhz, 5222);
+  assert.equal(sl.equiv100AvgCo, -32.42);
+  assert.equal(sl.verifiedStock100AvgCo, -36);
+  assert.equal(sl.tier, 'eCLK Overclock (105.5 MHz)');
+  assert.ok(sl.vfTier.endsWith(' V/F'), `expected V/F tier, got ${sl.vfTier}`);
+  assert.ok(sl.percentile >= 80, `expected high V/F percentile for -32.42 equiv, got ${sl.percentile}`);
+  assert.ok(!sl.summary.includes('Bronze Silicon'), `eCLK summary must never say Bronze Silicon: ${sl.summary}`);
+  assert.ok(sl.summary.includes('105.5') && sl.summary.includes('5222'), `summary should include BCLK & FMax: ${sl.summary}`);
+
+  // Confirm BOTH rows exist in SQLite submissions table
+  const countRows = env.DB._sqlite.prepare('SELECT bclk_mode, bclk_mhz, avg_final_co, true_peak_fmax_mhz FROM submissions WHERE chip_hash = ? ORDER BY bclk_mode').all(chip8400f);
+  assert.equal(countRows.length, 2);
+  assert.equal(countRows[0].bclk_mode, 'ECLK_OC');
+  assert.equal(countRows[0].bclk_mhz, 105.5);
+  assert.equal(countRows[0].avg_final_co, 14.33);
+  assert.equal(countRows[0].true_peak_fmax_mhz, 5222);
+  assert.equal(countRows[1].bclk_mode, 'STOCK_100');
+  assert.equal(countRows[1].bclk_mhz, 100);
+  assert.equal(countRows[1].avg_final_co, -36);
+
+  // 3. Submit community 7800X3D (-22.38) and 9800X3D (-35) STOCK_100 rows
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip7800x3d,
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 7 7800X3D 8-Core Processor',
+    archGen: 'Zen4',
+    isX3d: true,
+    physicalCores: 8,
+    avgFinalCo: -22.38,
+    soakHours: 3.0,
+    status: 'COMPLETED',
+  });
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip9800x3d,
+    profileName: 'Express',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    avgFinalCo: -35.0,
+    soakHours: 0.07,
+    status: 'COMPLETED',
+  });
+
+  // 4. Verify /api/v1/stats keeps STOCK_100 metrics pure and exposes eclkRuns separately
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.status, 200);
+  assert.equal(stats.json.totals.completedChips, 3);
+  assert.equal(stats.json.totals.eclkOverclockRuns, 1);
+  assert.equal(stats.json.totals.globalMeanCo, -31.13);
+  assert.equal(stats.json.totals.globalBestChipCo, -36);
+
+  const cpu8400f = stats.json.cpus.find((c) => c.cpuName.includes('8400F'));
+  assert.ok(cpu8400f);
+  assert.equal(cpu8400f.meanAvgCo, -36);
+  assert.equal(cpu8400f.completedChips, 1);
+
+  const histTotal = stats.json.coHistogram.reduce((acc, b) => acc + b.count, 0);
+  assert.equal(histTotal, 3);
+  assert.equal(stats.json.coHistogram[0].count, 0, 'positive eCLK CO must not appear in >= -5 histogram bucket');
+
+  assert.equal(stats.json.eclkRuns.length, 1);
+  assert.equal(stats.json.eclkRuns[0].cpuName, 'AMD Ryzen 5 8400F 6-Core Processor');
+  assert.equal(stats.json.eclkRuns[0].bclkMhz, 105.5);
+  assert.equal(stats.json.eclkRuns[0].truePeakFmaxMhz, 5222);
+  assert.equal(stats.json.eclkRuns[0].avgFinalCo, 14.33);
+  assert.equal(stats.json.eclkRuns[0].profileName, 'Overnight');
+  assert.equal(stats.json.eclkRuns[0].soakHours, 3);
+});
+
+test('eCLK dedupe, sorting, bclkMhz=0 fallback, exact-cohort eCLK scoring, and /stats page HTML', async () => {
+  const env = { DB: createMockD1() };
+
+  // bclkMhz: 0 must fall back to STOCK_100 (100.0), NOT clamp to 90.0 ECLK_OC
+  const zeroBclk = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: '11111111111111111111111111111111',
+    profileName: 'Standard',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    bclkMhz: 0,
+    avgFinalCo: -25,
+    status: 'COMPLETED',
+  });
+  assert.equal(zeroBclk.status, 200);
+  assert.equal(zeroBclk.json.siliconLottery.isEclkOverclock, false);
+  assert.equal(zeroBclk.json.siliconLottery.bclkMhz, 100);
+
+  // Add 4 more STOCK_100 9800X3D chips to reach exact_cpu cohort (>= 5)
+  const stockCos = [-18, -20, -24, -30];
+  for (let i = 0; i < stockCos.length; i++) {
+    const ch = String(i + 2).repeat(32);
+    const r = await reqJson(env, 'POST', '/api/v1/telemetry', {
+      chipHash: ch,
+      profileName: 'Overnight',
+      cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+      archGen: 'Zen5',
+      isX3d: true,
+      physicalCores: 8,
+      bclkMhz: 100.0,
+      avgFinalCo: stockCos[i],
+      status: 'COMPLETED',
+    });
+    assert.equal(r.status, 200);
+  }
+
+  // Submit Express + Overnight ECLK_OC at ~105.5 MHz for same chip (should dedupe to Overnight)
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: '22222222222222222222222222222222',
+    profileName: 'Express',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    bclkMhz: 105.52,
+    truePeakFmaxMhz: 5720,
+    avgFinalCo: 16.0,
+    soakHours: 0.1,
+    status: 'COMPLETED',
+  });
+  const eclkExact = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: '22222222222222222222222222222222',
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    bclkMhz: 105.5,
+    truePeakFmaxMhz: 5725,
+    avgFinalCo: 14.0,
+    soakHours: 3.0,
+    status: 'COMPLETED',
+  });
+  assert.equal(eclkExact.status, 200);
+  assert.equal(eclkExact.json.siliconLottery.cohortType, 'exact_cpu');
+  assert.equal(eclkExact.json.siliconLottery.liveSampleCount, 5);
+  assert.equal(eclkExact.json.siliconLottery.isEclkOverclock, true);
+  assert.equal(eclkExact.json.siliconLottery.tier, 'eCLK Overclock (105.5 MHz)');
+  assert.equal(eclkExact.json.siliconLottery.equiv100AvgCo, -32.75);
+  assert.equal(eclkExact.json.siliconLottery.verifiedStock100AvgCo, -18);
+  assert.equal(eclkExact.json.siliconLottery.cohortMeanCo, -23.4);
+
+  // Add second chip at lower BCLK (103.0 MHz) to test sorting bclkMhz DESC, avgFinalCo ASC
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: '33333333333333333333333333333333',
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    bclkMhz: 103.0,
+    truePeakFmaxMhz: 5588,
+    avgFinalCo: -5.0,
+    soakHours: 3.0,
+    status: 'COMPLETED',
+  });
+
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.json.totals.completedChips, 5);
+  assert.equal(stats.json.totals.eclkOverclockRuns, 2);
+  assert.equal(stats.json.eclkRuns.length, 2);
+  assert.equal(stats.json.eclkRuns[0].bclkMhz, 105.5);
+  assert.equal(stats.json.eclkRuns[0].profileName, 'Overnight');
+  assert.equal(stats.json.eclkRuns[1].bclkMhz, 103);
+
+  // Verify /stats HTML renders cleanly with valid inline JS, eCLK showcase card, and calcBclkNum input
+  const statsPage = await worker.fetch(new Request('https://undervolty-api.undervolty.workers.dev/stats'), env);
+  assert.equal(statsPage.status, 200);
+  const html = await statsPage.text();
+  assert.ok(html.includes('eCLK / Asynchronous BCLK Overclock Showcase'));
+  assert.ok(html.includes('id="calcBclkNum"'));
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'Expected inline <script> block in /stats HTML');
+  // Parse inline script syntax via Function constructor (does not execute)
+  new Function(scriptMatch[1]);
 });
 
 let passed = 0;

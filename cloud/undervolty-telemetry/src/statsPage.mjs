@@ -115,6 +115,7 @@ export function renderPublicStatsHtml() {
   .badge.x3d { color: var(--amber); background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.4); }
   .badge.zen5 { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); }
   .badge.zen4 { color: var(--accent); background: rgba(56,189,248,.12); border-color: rgba(56,189,248,.38); }
+  .badge.eclk { color: #fb923c; background: rgba(249,115,22,.15); border-color: rgba(249,115,22,.42); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
@@ -124,6 +125,18 @@ export function renderPublicStatsHtml() {
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .mono { font-family: Consolas, 'Cascadia Mono', monospace; }
   .co-pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.15); color: var(--green); }
+  .co-pill.pos { background: rgba(249,115,22,.16); color: #fb923c; }
+  .eclk-card {
+    margin-top: 18px;
+    border-color: rgba(249,115,22,.38);
+    background: linear-gradient(135deg, rgba(249,115,22,.08), rgba(17,24,39,.98) 46%);
+    display: none;
+  }
+  .eclk-note {
+    font-size: 12px; color: #fed7aa; background: rgba(249,115,22,.10);
+    border: 1px solid rgba(249,115,22,.28); border-radius: 9px;
+    padding: 8px 12px; margin-bottom: 12px;
+  }
   .bar-list { display: flex; flex-direction: column; gap: 9px; }
   .bar-item { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
   .bar-meta { display: flex; justify-content: space-between; color: #cbd5e1; }
@@ -188,13 +201,18 @@ export function renderPublicStatsHtml() {
     <div class="calc-grid">
       <div class="calc-controls">
         <div class="calc-row">
-          <label for="calcCohort" class="sub" style="margin:0;min-width:92px;">Cohort:</label>
+          <label for="calcCohort" class="sub" style="margin:0;min-width:118px;">Cohort:</label>
           <select id="calcCohort" onchange="updateCalculator()" style="flex:1;"></select>
         </div>
         <div class="calc-row">
-          <label for="calcCoRange" class="sub" style="margin:0;min-width:92px;">Avg Final CO:</label>
-          <input type="range" id="calcCoRange" min="-45" max="5" step="0.5" value="-30" oninput="syncCalcInput('range')" />
-          <input type="number" id="calcCoNum" min="-45" max="5" step="0.5" value="-30" oninput="syncCalcInput('num')" style="width:76px;text-align:right;" class="mono" />
+          <label for="calcCoRange" class="sub" style="margin:0;min-width:118px;">Avg Final CO:</label>
+          <input type="range" id="calcCoRange" min="-50" max="30" step="0.5" value="-30" oninput="syncCalcInput('range')" />
+          <input type="number" id="calcCoNum" min="-50" max="30" step="0.1" value="-30" oninput="syncCalcInput('num')" style="width:82px;text-align:right;" class="mono" />
+        </div>
+        <div class="calc-row">
+          <label for="calcBclkNum" class="sub" style="margin:0;min-width:118px;">eCLK / BCLK (MHz):</label>
+          <input type="number" id="calcBclkNum" min="95" max="115" step="0.1" value="100.0" oninput="updateCalculator()" style="width:92px;text-align:right;" class="mono" />
+          <span class="sub" style="margin:0;">Default <code>100.0</code> MHz &mdash; raise for V/F-adjusted eCLK overclock rank</span>
         </div>
         <div class="sub">
           Slide to test any verified per-core average Curve Optimizer offset. Runs submitted via <code>Run-Undervolty.bat &rarr; S</code> or the local Web Control Center automatically calculate your exact rank.
@@ -271,6 +289,29 @@ export function renderPublicStatsHtml() {
       <tbody>
         <tr><td colspan="12" class="empty-note">Loading live AM5 community leaderboard...</td></tr>
       </tbody>
+    </table>
+  </div>
+
+  <div class="card eclk-card" id="eclkCard" style="overflow-x:auto;">
+    <h2>
+      <span>eCLK / Asynchronous BCLK Overclock Showcase</span>
+      <span class="badge eclk" id="eclkCountBadge">0 runs</span>
+    </h2>
+    <div class="eclk-note">
+      <strong>Tracked separately from 100 MHz Curve Optimizer averages:</strong> Asynchronous BCLK / eCLK overclocking raises boost clocks above fused FMax (often requiring positive CO voltage headroom), so verified eCLK runs are showcased here instead of skewing stock 100 MHz undervolt rankings.
+    </div>
+    <table id="eclkTable">
+      <thead>
+        <tr>
+          <th>CPU</th>
+          <th class="num">eCLK MHz</th>
+          <th class="num">Peak FMax MHz</th>
+          <th class="num">Verified Avg CO</th>
+          <th class="num">100 MHz V/F Equiv</th>
+          <th>Profile &amp; Soak</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
     </table>
   </div>
 
@@ -361,6 +402,7 @@ function setArchFilter(arch) {
     p.classList.toggle('active', p.dataset.arch === arch);
   });
   renderLeaderboard();
+  renderEclkShowcase(filteredStats || allStats);
 }
 
 function onCpuSelectChange() {
@@ -431,14 +473,27 @@ function syncCalcInput(src) {
   const num = document.getElementById('calcCoNum');
   if (src === 'range') num.value = rng.value;
   else {
-    const v = Math.max(-45, Math.min(5, Number(num.value) || 0));
-    rng.value = v;
+    const parsed = Number(num.value);
+    if (Number.isFinite(parsed)) {
+      rng.value = Math.max(-50, Math.min(30, parsed));
+    }
   }
   updateCalculator();
 }
 
 function updateCalculator() {
-  const val = Number(document.getElementById('calcCoRange').value);
+  const numEl = document.getElementById('calcCoNum');
+  const rngEl = document.getElementById('calcCoRange');
+  const bclkEl = document.getElementById('calcBclkNum');
+  const rawNum = (numEl && numEl.value !== '') ? Number(numEl.value) : NaN;
+  const val = Number.isFinite(rawNum) ? Math.max(-50, Math.min(30, rawNum)) : Number(rngEl.value);
+  const rawBclk = (bclkEl && bclkEl.value !== '') ? Number(bclkEl.value) : 100.0;
+  const bclkMhz = (Number.isFinite(rawBclk) && rawBclk > 0) ? Math.max(95, Math.min(115, rawBclk)) : 100.0;
+  const isEclk = bclkMhz > 100.5 || bclkMhz < 99.5;
+  const equiv100 = isEclk
+    ? Math.max(-50, Math.min(30, Math.round((val - (bclkMhz - 100.0) * 8.5) * 100) / 100))
+    : val;
+
   const key = document.getElementById('calcCohort').value || 'prior:zen4_std';
   let mean = -24.5, sd = 6.5, label = PRIORS.zen4_std.label, liveNote = 'Reference prior';
   if (key.startsWith('live:') && allStats) {
@@ -454,17 +509,28 @@ function updateCalculator() {
     const p = PRIORS[key.slice(6)] || PRIORS.zen4_std;
     mean = p.mean; sd = p.sd; label = p.label;
   }
-  const z = (mean - val) / sd;
+  const z = (mean - equiv100) / sd;
   const pct = Math.max(1, Math.min(99, Math.round(normalCdf(z) * 100)));
   const topPct = Math.max(1, 100 - pct);
-  const tier = tierFor(pct);
+  const baseTier = tierFor(pct);
   const top10 = (mean - 1.2816 * sd).toFixed(1);
 
-  document.getElementById('calcCohortBadge').textContent = liveNote;
-  document.getElementById('calcTierText').textContent = tier + ' — Top ' + topPct + '% (' + formatOrdinal(pct) + ' Percentile)';
+  document.getElementById('calcCohortBadge').textContent = isEclk ? ('eCLK ' + bclkMhz.toFixed(1) + ' MHz V/F Adjusted • ' + liveNote) : liveNote;
+  if (isEclk) {
+    const vfTier = baseTier.replace(' Silicon', ' V/F');
+    document.getElementById('calcTierText').textContent =
+      'eCLK Overclock (' + bclkMhz.toFixed(1) + ' MHz) — ' + vfTier + ' • Top ' + topPct + '% (' + formatOrdinal(pct) + ' Percentile)';
+  } else {
+    document.getElementById('calcTierText').textContent =
+      baseTier + ' — Top ' + topPct + '% (' + formatOrdinal(pct) + ' Percentile)';
+  }
   document.getElementById('calcDot').style.left = pct + '%';
   document.getElementById('calcStatsRow').innerHTML =
     '<span>Input Avg CO: <strong class="mono">' + esc(fmtCo(val)) + '</strong></span>' +
+    (isEclk
+      ? ('<span>eCLK: <strong class="mono">' + esc(bclkMhz.toFixed(1)) + ' MHz</strong></span>' +
+         '<span>100 MHz V/F Equiv: <strong class="mono">' + esc(fmtCo(equiv100)) + '</strong></span>')
+      : '') +
     '<span>Cohort Mean: <strong class="mono">' + esc(fmtCo(mean)) + '</strong></span>' +
     '<span>Top 10% Threshold: <strong class="mono">' + esc(top10) + '</strong></span>' +
     '<span>Cohort: <strong>' + esc(label) + '</strong></span>';
@@ -479,8 +545,9 @@ function renderKpis(stats) {
     ? ('Peak temp delta: ' + fmtTempDelta(t.globalAvgTempDeltaC))
     : 'Awaiting completed runs';
 
+  const eclkSub = (t.eclkOverclockRuns || 0) > 0 ? (' • ' + t.eclkOverclockRuns + ' eCLK OC') : '';
   const cards = [
-    { l: 'Verified AM5 Chips', v: String(t.completedChips ?? 0), s: (t.totalRuns ?? 0) + ' total runs • ' + (t.deepenedRuns ?? 0) + ' deepened' },
+    { l: 'Verified AM5 Chips', v: String(t.completedChips ?? 0), s: (t.totalRuns ?? 0) + ' stock runs • ' + (t.deepenedRuns ?? 0) + ' deepened' + eclkSub },
     { l: 'Community Mean CO', v: fmtCo(t.globalMeanCo), s: 'Median: ' + fmtCo(t.globalMedianCo) + ' • Top 10%: ' + fmtCo(t.globalTop10Co) },
     { l: 'Avg Core-to-Core Spread', v: t.globalMeanCoSpread !== null && t.globalMeanCoSpread !== undefined ? (t.globalMeanCoSpread.toFixed(1) + ' CO') : '—', s: 'Best chip avg: ' + fmtCo(t.globalBestChipCo) },
     { l: 'Avg Perf Gain vs Stock', v: perfStr, s: tempSub },
@@ -654,6 +721,56 @@ function renderLeaderboard() {
   }).join('');
 }
 
+function renderEclkShowcase(stats) {
+  const card = document.getElementById('eclkCard');
+  const tbody = document.querySelector('#eclkTable tbody');
+  const badge = document.getElementById('eclkCountBadge');
+  const rawRuns = Array.isArray(stats?.eclkRuns) ? stats.eclkRuns : [];
+  if (!rawRuns.length) {
+    card.style.display = 'none';
+    tbody.innerHTML = '';
+    return;
+  }
+  const runs = rawRuns.filter(r => {
+    if (activeArch === 'Zen5') return String(r.archGen || '').toLowerCase().includes('zen5');
+    if (activeArch === 'Zen4') return String(r.archGen || '').toLowerCase().includes('zen4');
+    if (activeArch === 'x3d') return !!r.isX3d;
+    return true;
+  });
+  card.style.display = 'block';
+  badge.textContent = runs.length + ' verified eCLK run' + (runs.length === 1 ? '' : 's');
+  if (!runs.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-note">No eCLK runs match the current architecture filter.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = runs.map(r => {
+    const archTag = (String(r.archGen || '').toLowerCase().includes('zen5') ? '<span class="badge zen5">Zen 5</span>' : '<span class="badge zen4">' + esc(r.archGen || 'AM5') + '</span>') +
+      (r.isX3d ? ' <span class="badge x3d">X3D</span>' : '');
+    const bclk = Number(r.bclkMhz || 100);
+    const fmaxStr = (r.truePeakFmaxMhz !== null && r.truePeakFmaxMhz !== undefined && Number(r.truePeakFmaxMhz) > 0)
+      ? (Math.round(Number(r.truePeakFmaxMhz)).toLocaleString('en-US') + ' MHz')
+      : '—';
+    const avgCo = Number(r.avgFinalCo);
+    const coCls = avgCo > 0 ? 'co-pill pos mono' : 'co-pill mono';
+    const rangeTxt = (r.minFinalCo !== null && r.minFinalCo !== undefined && r.maxFinalCo !== null && r.maxFinalCo !== undefined && r.minFinalCo !== r.maxFinalCo)
+      ? (' <span class="sub mono">(' + esc(fmtCo(r.minFinalCo)) + '..' + esc(fmtCo(r.maxFinalCo)) + ')</span>')
+      : '';
+    const equiv100 = Number.isFinite(avgCo)
+      ? Math.max(-50, Math.min(30, Math.round((avgCo - (bclk - 100.0) * 8.5) * 100) / 100))
+      : null;
+    const soakNum = Number(r.soakHours || 0);
+    const soakStr = soakNum >= 1 ? (soakNum.toFixed(1) + 'h') : (soakNum.toFixed(2) + 'h');
+    return '<tr>' +
+      '<td><strong>' + esc(r.cpuName) + '</strong> ' + archTag + '</td>' +
+      '<td class="num"><span class="badge eclk mono">' + esc(bclk.toFixed(1)) + ' MHz</span></td>' +
+      '<td class="num mono"><strong>' + esc(fmaxStr) + '</strong></td>' +
+      '<td class="num"><span class="' + coCls + '">' + esc(fmtCo(r.avgFinalCo)) + '</span>' + rangeTxt + '</td>' +
+      '<td class="num mono" style="color:var(--accent);font-weight:600;">' + esc(fmtCo(equiv100)) + '</td>' +
+      '<td><strong>' + esc(r.profileName || 'Custom') + '</strong> <span class="sub">&bull; ' + esc(soakStr) + ' soak</span></td>' +
+    '</tr>';
+  }).join('');
+}
+
 async function loadStats(forceAll) {
   try {
     if (!allStats || forceAll) {
@@ -691,6 +808,7 @@ async function loadStats(forceAll) {
     renderFailures(active);
     renderRamAndProfiles(active);
     renderLeaderboard();
+    renderEclkShowcase(active);
   } catch (err) {
     document.getElementById('updatedLine').textContent = 'Error loading live stats: ' + err.message;
   }

@@ -423,11 +423,34 @@ function Build-AnonymousTelemetryPayload {
     $statusStr = [string](Get-Prop $State 'status' 'COMPLETED')
     $ramGatePassed = ($statusStr -ne 'ABORTED_BASELINE_UNSTABLE')
 
+    $bclkVal = 100.0
+    $bclkCandidate = $null
+    foreach ($rawB in @((Get-Prop $hw 'bclkMhz' $null), (Get-Prop $State 'bclkMhz' $null))) {
+        if ($null -eq $rawB) { continue }
+        $parsedB = 0.0
+        if ([double]::TryParse([string]$rawB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedB) -and (-not [double]::IsNaN($parsedB)) -and (-not [double]::IsInfinity($parsedB)) -and $parsedB -gt 0.0) {
+            $bclkCandidate = $parsedB
+            break
+        }
+    }
+    if ($null -ne $bclkCandidate) {
+        $bclkVal = [Math]::Round([Math]::Max(90.0, [Math]::Min(135.0, $bclkCandidate)), 2)
+    }
+
+    $truePeakFmax = $null
+    $tpfRaw = Get-Prop $hw 'truePeakFmaxMhz' $null
+    if ($null -ne $tpfRaw) {
+        $parsedTpf = 0.0
+        if ([double]::TryParse([string]$tpfRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedTpf) -and (-not [double]::IsNaN($parsedTpf)) -and (-not [double]::IsInfinity($parsedTpf)) -and $parsedTpf -gt 0.0) {
+            $truePeakFmax = [int][Math]::Round($parsedTpf)
+        }
+    }
+
     $payload = [ordered]@{
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '2.5.0'
+        appVersion          = '2.7.0'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
@@ -436,6 +459,8 @@ function Build-AnonymousTelemetryPayload {
         cpuid               = [string](Get-Prop $hw 'cpuid' '')
         smuVersion          = [string](Get-Prop $hw 'smuVersion' '')
         isX3d               = [bool](Get-Prop $hw 'isX3d' $false)
+        bclkMhz             = $bclkVal
+        truePeakFmaxMhz     = $truePeakFmax
         physicalCores       = $physCores
         logicalThreads      = [int](Get-Prop $hw 'logicalThreads' ($physCores * 2))
         ccds                = [int](Get-Prop $hw 'ccds' 1)
@@ -611,7 +636,7 @@ function Send-UndervoltyTelemetry {
             $profNameRaw = [string](Get-Prop $State 'profileName' $Config.ProfileName)
             $autoSlug = ConvertTo-ProfileSlug -Name ("auto-" + $profNameRaw.ToLowerInvariant())
             $autoLabel = "Auto-Backup: $profNameRaw"
-            $vRes = Save-CloudVaultProfile -Config $Config -State $State -ProfileSlug $autoSlug -ProfileLabel $autoLabel
+            $vRes = Save-CloudVaultProfile -Config $Config -State $State -ProfileSlug $autoSlug -ProfileLabel $autoLabel -BclkMhz ([double](Get-Prop $payload 'bclkMhz' 100.0))
             if ($null -ne $vRes -and $vRes.Ok -and $vRes.Saved) {
                 $vaultSynced = $true
                 $vaultSlug = $vRes.ProfileSlug

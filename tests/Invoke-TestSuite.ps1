@@ -132,7 +132,7 @@ Assert-True ($cfg.Safety.safetyBufferCo -eq 1) "Base Enthusiast safetyBufferCo =
 Assert-True ($cfgExpress.EffectiveSafetyBufferCo -eq 2 -and (-not $cfgExpress.IncludeCinebench)) "Express profile uses +2 safety buffer and skips Cinebench"
 Assert-True ($cfgStandard.EffectiveSafetyBufferCo -eq 2 -and (-not $cfgStandard.IncludeCinebench)) "Standard profile uses +2 safety buffer and skips Cinebench"
 Assert-True ($cfgOvernight.EffectiveSafetyBufferCo -eq 1 -and (-not $cfgOvernight.IncludeCinebench)) "Overnight profile uses +1 safety buffer and skips Cinebench"
-Assert-True ($cfgFullWeek.EffectiveSafetyBufferCo -eq 1 -and $cfgFullWeek.IncludeCinebench) "FullWeek profile uses +1 safety buffer and enables Cinebench"
+Assert-True ($cfgFullWeek.EffectiveSafetyBufferCo -eq 1 -and (-not $cfgFullWeek.IncludeCinebench) -and (-not $cfg.IncludeCinebench)) "FullWeek & Quick profiles default includeCinebench to false (Session-0 safe; +1 safety buffer on FullWeek)"
 
 # Verify nominal profile duration math (matching Update-RunProgress) stays genuinely fast: Express <= 40m, Standard <= 160m on 6C & 8C
 function Measure-NominalProfileMinutes {
@@ -332,8 +332,8 @@ $simEventsLog = Join-Path $simRuntimeDir 'logs\events.jsonl'
 $simReportsDir = Join-Path $simRuntimeDir 'reports'
 
 try {
-    # Process 1: Start fresh Quick run, inject simulated hard reboot inside Phase 4 Deep Gauntlet!
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate `
+    # Process 1: Start fresh Quick run with explicit -IncludeCinebench, inject simulated hard reboot inside Phase 4 Deep Gauntlet!
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Quick -Fresh -Simulate -IncludeCinebench `
         -SimInjectRebootPhase 'Phase4_DeepIsolated' -RuntimeRootOverride $simRuntimeDir | Out-Null
     $p1Exit = $LASTEXITCODE
     Assert-True ($p1Exit -eq 99) "Process 1 exited with simulated hard-reboot code 99 (actual=$p1Exit)"
@@ -2323,6 +2323,189 @@ return [PSCustomObject]@{
 }
 finally {
     Remove-Item -Path $simV260Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10h. Session 0 Cinebench Guards, Desktop A/B Bench, Deferred Reports & eCLK Telemetry (v2.7.0)
+# ==============================================================================
+Write-Host "`n=== 10h. Session 0 Cinebench Guards, A/B Bench, Deferred Reports & eCLK Telemetry (v2.7.0) ===" -ForegroundColor Cyan
+
+$simV270Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v270-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV270Root | Out-Null
+    $v270Cfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $simV270Root
+    Initialize-WorkingDirectories -Config $v270Cfg
+
+    # 1. Session 0 / non-interactive Cinebench guard (0ms skip) + idle CPU watchdog (StuckNoCpu)
+    Assert-True ((Test-CinebenchHeadlessSession0 -SessionIdOverride 0 -UserInteractiveOverride $true) -and (Test-CinebenchHeadlessSession0 -SessionIdOverride 1 -UserInteractiveOverride $false) -and (-not (Test-CinebenchHeadlessSession0 -SessionIdOverride 1 -UserInteractiveOverride $true))) "Test-CinebenchHeadlessSession0 flags Session 0 or non-interactive and allows interactive Session > 0"
+
+    $cbSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $cbS0 = Invoke-Cinebench2024 -Config $v270Cfg -Mode Multi -SessionIdOverride 0 -UserInteractiveOverride $true
+    $cbSw.Stop()
+    Assert-True ((-not $cbS0.Ok) -and $cbS0.SkippedSession0 -and (-not $cbS0.StuckNoCpu) -and $cbS0.Mode -eq 'Multi' -and $cbS0.Score -eq 0.0 -and $cbS0.PeakTempC -eq 0.0 -and $cbS0.Reason -match 'Session 0' -and $cbS0.Reason -match 'Run A/B Bench' -and $cbSw.Elapsed.TotalSeconds -lt 2.0) "Invoke-Cinebench2024 returns immediately in Session 0 with SkippedSession0=true and zero launch (elapsed=$([Math]::Round($cbSw.Elapsed.TotalMilliseconds, 0))ms)"
+
+    $mockIdleCb = Join-Path $simV270Root 'mock-idle-cb.cmd'
+    Set-Content -Path $mockIdleCb -Value "@echo off`r`nping -n 8 127.0.0.1 >nul`r`nexit /b 0" -Encoding ascii
+    $v270IdleCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $simV270Root
+    $v270IdleCfg.Paths.CinebenchExe = $mockIdleCb
+    $cbIdleSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $cbIdle = Invoke-Cinebench2024 -Config $v270IdleCfg -Mode Multi -SessionIdOverride 1 -UserInteractiveOverride $true -IdleWatchdogSec 2 -IdleWatchdogMinCpuSec 2.0
+    $cbIdleSw.Stop()
+    Assert-True ((-not $cbIdle.Ok) -and (-not $cbIdle.SkippedSession0) -and $cbIdle.StuckNoCpu -and $cbIdle.Reason -match 'stalled with <2s CPU activity' -and $cbIdleSw.Elapsed.TotalSeconds -lt 7.0) "Invoke-Cinebench2024 CPU-activity watchdog kills idle/hung process cleanly with StuckNoCpu=true (elapsed=$([Math]::Round($cbIdleSw.Elapsed.TotalSeconds, 1))s)"
+
+    # 2. -BenchmarkAbOnly -Simulate preserves discoveredFinalCo/userAdjustCo while updating baseline & finalBench (with auto-included Cinebench)
+    $simAbRoot = Join-Path $simV270Root 'ab_bench_sim'
+    $abCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $simAbRoot
+    Initialize-WorkingDirectories -Config $abCfg
+    $abSeedCores = [ordered]@{}
+    for ($aci = 0; $aci -lt 6; $aci++) {
+        $discSeed = -30 - $aci
+        $uAdjSeed = if ($aci -eq 0) { 1 } else { 0 }
+        $effSeed = Resolve-EffectiveCoreCo -DiscoveredFinalCo $discSeed -UserSafetyAddCo 2 -UserAdjustCo $uAdjSeed
+        $abSeedCores["$aci"] = [ordered]@{
+            logicalCore = $aci; physicalSlot = $aci; ccd = 0; ccx = 0; cppcPerfRank = (200 - $aci * 4)
+            roughLimit = ($discSeed - 2); perfKnee = $discSeed; deepIsolatedLimit = ($discSeed - 1); combinedLimit = ($discSeed - 1)
+            discoveredFinalCo = $discSeed; userAdjustCo = $uAdjSeed; finalRecommendedCo = $effSeed
+            hardCrashes = 0; softErrors = 0; failedOffsets = @()
+        }
+    }
+    $abSeedState = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 2
+        bclkMhz = 100.0; simulated = $true; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+        startedUtc = '2026-12-14T01:00:00Z'; updatedUtc = '2026-12-14T05:00:00Z'; completedUtc = '2026-12-14T05:00:00Z'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; threadsPerCore = 2; ccds = 1
+            isX3d = $false; archGeneration = 'Zen4'; coMin = -40; coMax = 5; bclkMhz = 100.0; initialFmaxMhz = 4750; truePeakFmaxMhz = 4750; effectiveMaxTempC = 92.0
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'Tuned_105W'; ppt = 105; tdc = 85; edc = 155; fmaxMhz = 4750; fmaxSteppedDown = $false; scalar = 1 }
+        cores = $abSeedCores
+        baseline = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 11111.0; peakTempC = 70.0 }
+            cinebenchMulti = [ordered]@{ avgScore = 700.0; runs = @(700.0); peakTempC = 71.0 }
+            cinebenchSingle = [ordered]@{ avgScore = 100.0; runs = @(100.0); peakTempC = 58.0 }
+        }
+        finalBench = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 11112.0; peakTempC = 68.0 }
+            cinebenchMulti = $null; cinebenchSingle = $null
+        }
+        soak = [ordered]@{ cleanSecondsElapsed = 10800; adjustments = 0; done = $true }
+        crashHistory = @()
+    }
+    Save-JsonAtomic -Path $abCfg.Paths.StateFile -Data $abSeedState
+
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -BenchmarkAbOnly -Simulate -RuntimeRootOverride $simAbRoot *> $null
+    $abExit = $LASTEXITCODE
+    $abAfter = Read-JsonShared -Path $abCfg.Paths.StateFile -AsHashtable
+    $abEvents = @(Get-Content -Path $abCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $abDoneEv = $abEvents | Where-Object { $_.eventType -eq 'AB_BENCH_COMPLETED' -and $_.level -eq 'SUCCESS' } | Select-Object -First 1
+    $abBaseAc = [double](Get-Prop (Get-Prop $abAfter.baseline 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    $abFinAc  = [double](Get-Prop (Get-Prop $abAfter.finalBench 'allCoreBench' $null) 'totalScoreOpsPerSec' 0)
+    $abBaseCb = [double](Get-Prop (Get-Prop $abAfter.baseline 'cinebenchMulti' $null) 'avgScore' 0)
+    $abFinCb  = [double](Get-Prop (Get-Prop $abAfter.finalBench 'cinebenchMulti' $null) 'avgScore' 0)
+    $abBaseCb1 = [double](Get-Prop (Get-Prop $abAfter.baseline 'cinebenchSingle' $null) 'avgScore' 0)
+    $abFinCb1  = [double](Get-Prop (Get-Prop $abAfter.finalBench 'cinebenchSingle' $null) 'avgScore' 0)
+    Assert-True ($abExit -eq 0 -and $abAfter.status -eq 'COMPLETED' -and [int]$abAfter.cores.'0'.discoveredFinalCo -eq -30 -and [int]$abAfter.cores.'0'.userAdjustCo -eq 1 -and [int]$abAfter.cores.'0'.finalRecommendedCo -eq -27 -and [int]$abAfter.userSafetyAddCo -eq 2) "-BenchmarkAbOnly -Simulate preserves discoveredFinalCo, userAdjustCo, userSafetyAddCo & COMPLETED status (exit=$abExit)"
+    Assert-True ($null -ne $abDoneEv -and $abBaseAc -ne 11111.0 -and $abFinAc -gt $abBaseAc -and $abBaseCb -gt 0 -and $abFinCb -gt $abBaseCb -and $abBaseCb1 -gt 0 -and $abFinCb1 -gt $abBaseCb1) "-BenchmarkAbOnly -Simulate updates baseline & finalBench (AllCore $abBaseAc->$abFinAc, CB24 MC $abBaseCb->$abFinCb, SC $abBaseCb1->$abFinCb1) and logs AB_BENCH_COMPLETED"
+
+    # 3. ReportGenerator Deferred (Session 0) Cinebench rows + eCLK-aware Silicon Lottery banners (legacy & v2.7.0)
+    $repV270Dir = Join-Path $simV270Root 'report_v270'
+    $repV270Cfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $repV270Dir
+    Initialize-WorkingDirectories -Config $repV270Cfg
+    $deferredState = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0
+        bclkMhz = 105.5; simulated = $true; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+        startedUtc = '2026-12-14T01:00:00Z'; updatedUtc = '2026-12-14T05:00:00Z'; completedUtc = '2026-12-14T05:00:00Z'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 2; logicalThreads = 4; ccds = 1
+            isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 105.5; initialFmaxMhz = 4950; truePeakFmaxMhz = 5222; effectiveMaxTempC = 92.0
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 4950; scalar = 1 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; discoveredFinalCo = 14; finalRecommendedCo = 14; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 200; discoveredFinalCo = 15; finalRecommendedCo = 15; hardCrashes = 0; softErrors = 0 }
+        }
+        baseline = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 35000.0; peakTempC = 64.0 }
+            cinebenchMulti = [ordered]@{ avgScore = 790.0; runs = @(790.0); peakTempC = 68.0 }
+            cinebenchSingle = [ordered]@{ avgScore = 109.0; runs = @(109.0); peakTempC = 54.0 }
+            ycruncherMulti = [ordered]@{ computeTimeSec = 6.20; peakTempC = 65.0 }
+            ycruncherSingle = [ordered]@{ computeTimeSec = 5.10; peakTempC = 55.0 }
+        }
+        finalBench = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 36500.0; peakTempC = 66.0 }
+            cinebenchMulti = $null; cinebenchSingle = $null
+            ycruncherMulti = [ordered]@{ computeTimeSec = 5.95; peakTempC = 66.0 }
+            ycruncherSingle = [ordered]@{ computeTimeSec = 4.90; peakTempC = 56.0 }
+        }
+        # Stale pre-v2.7.0 Bronze Silicon entry on a 105.5 MHz eCLK run must still render eCLK-aware without Bronze Silicon!
+        siliconLottery = [ordered]@{
+            percentile = 1; topPercent = 99; tier = 'Bronze Silicon'; yourAvgCo = 14.5; cohortMeanCo = -24.5; cohortLabel = 'AMD Ryzen 5 8400F'
+            summary = 'Top 99% (1st percentile, Bronze Silicon)'
+        }
+        soak = [ordered]@{ cleanSecondsElapsed = 10800 }
+        crashHistory = @()
+    }
+    $defArt = Export-FinalArtifacts -Config $repV270Cfg -State $deferredState
+    $defMd = Get-Content -Path $defArt.MarkdownReport -Raw
+    $defHtml = Get-Content -Path $defArt.HtmlDashboard -Raw
+    Assert-True ($defMd -match '\| Cinebench 2024 Multi-Core \(pts\) \| 790 \| Deferred \(Session 0\) \| Run ''A/B Bench'' on desktop \|' -and $defMd -match '\| Cinebench 2024 Single-Core \(pts\) \| 109 \| Deferred \(Session 0\) \| Run ''A/B Bench'' on desktop \|' -and $defMd -notmatch '\| 790 \| 0 \|') "ReportGenerator FINAL_REPORT.md renders Deferred (Session 0) + Run 'A/B Bench' on desktop for incomplete Cinebench rows (never Final=0)"
+    Assert-True ($defHtml -match 'Deferred \(Session 0\)' -and $defHtml -match 'Run &#39;A/B Bench&#39; on desktop') "ReportGenerator dashboard.html renders Deferred (Session 0) and desktop A/B hint cleanly"
+    Assert-True ($defMd -match 'eCLK Overclock \(105\.5 MHz\)' -and $defMd -notmatch 'Bronze Silicon' -and $defMd -notmatch 'Top 99%') "ReportGenerator FINAL_REPORT.md suppresses misleading Bronze Silicon / Top 99% on legacy 105.5 MHz eCLK state"
+
+    # Also verify v2.7.0 API eCLK siliconLottery payload renders eCLK Overclock tier & Gold V/F cleanly
+    $deferredState['siliconLottery'] = [ordered]@{
+        isEclkOverclock = $true; bclkMhz = 105.5; truePeakFmaxMhz = 5222; equiv100AvgCo = -32.25
+        percentile = 89; topPercent = 11; vfTier = 'Gold V/F'; tier = 'eCLK Overclock (105.5 MHz)'
+        yourAvgCo = 14.5; cohortMeanCo = -24.5; cohortLabel = 'AMD Ryzen 5 8400F'; liveSampleCount = 3
+        summary = 'eCLK Overclock (105.5 MHz, ~5222 MHz peak) at +14.5 CO (~-32.3 100 MHz V/F equiv, Gold V/F).'
+    }
+    $eclkArt2 = Export-FinalArtifacts -Config $repV270Cfg -State $deferredState
+    $eclkMd2 = Get-Content -Path $eclkArt2.MarkdownReport -Raw
+    Assert-True ($eclkMd2 -match 'eCLK Overclock \(105\.5 MHz\)' -and $eclkMd2 -match 'Gold V/F' -and $eclkMd2 -match '89th V/F Percentile') "ReportGenerator renders v2.7.0 isEclkOverclock tier & V/F percentile cleanly"
+
+    # 4. Build-AnonymousTelemetryPayload bclkMhz (clamped 90..135, 2 decimals, default 100.0), truePeakFmaxMhz, appVersion='2.7.0', zero PII
+    $telemEclkState = [ordered]@{
+        status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $true; bclkMhz = 105.526
+        startedUtc = '2026-12-14T01:00:00Z'; completedUtc = '2026-12-14T05:00:00Z'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 2; logicalThreads = 4; ccds = 1
+            isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 105.526; truePeakFmaxMhz = 5222
+        }
+        cores = [ordered]@{
+            '0' = [ordered]@{ ccd = 0; cppcPerfRank = 208; finalRecommendedCo = 14; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ ccd = 0; cppcPerfRank = 200; finalRecommendedCo = 15; hardCrashes = 0; softErrors = 0 }
+        }
+    }
+    $tpEclk = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemEclkState
+    $tpEclkJson = $tpEclk | ConvertTo-Json -Depth 8 -Compress
+    $tpPiiOk = $true
+    try { Assert-TelemetryPayloadHasNoPii -JsonText $tpEclkJson } catch { $tpPiiOk = $false }
+
+    $telemDefState = [ordered]@{
+        status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 7 9800X3D'; cpuid = '0x00B40F40'; physicalCores = 1; ccds = 1; isX3d = $true; archGeneration = 'Zen5' }
+        cores = [ordered]@{ '0' = [ordered]@{ ccd = 0; cppcPerfRank = 200; finalRecommendedCo = -30; hardCrashes = 0; softErrors = 0 } }
+    }
+    $tpDef = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemDefState
+
+    $telemLowState = [ordered]@{ status = 'COMPLETED'; profileName = 'Standard'; simulated = $true; hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; physicalCores = 1; bclkMhz = 80.0 }; cores = [ordered]@{ '0' = [ordered]@{ finalRecommendedCo = -20 } } }
+    $telemHighState = [ordered]@{ status = 'COMPLETED'; profileName = 'Standard'; simulated = $true; hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; physicalCores = 1; bclkMhz = 180.0 }; cores = [ordered]@{ '0' = [ordered]@{ finalRecommendedCo = 10 } } }
+    $telemFbState = [ordered]@{ status = 'COMPLETED'; profileName = 'Standard'; simulated = $true; bclkMhz = 103.456; hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; physicalCores = 1 }; cores = [ordered]@{ '0' = [ordered]@{ finalRecommendedCo = 5 } } }
+    $tpLow  = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemLowState
+    $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
+    $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
+
+    Assert-True ($tpEclk.appVersion -eq '2.7.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '2.7.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+
+    # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
+    $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
+    Assert-True ($webRawV270 -match 'Deferred \(Session 0\)' -and $webRawV270 -match 'isEclkOverclock' -and $webRawV270 -match 'equiv100AvgCo') "Start-WebDashboard.ps1 renders Deferred (Session 0) Cinebench rows and eCLK-aware Silicon Lottery V/F summary"
+}
+finally {
+    Remove-Item -Path $simV270Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

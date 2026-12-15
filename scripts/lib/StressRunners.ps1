@@ -1057,13 +1057,36 @@ function Invoke-YCruncherBench {
     }
 }
 
+function Test-CinebenchHeadlessSession0 {
+    param(
+        [Nullable[int]]$SessionIdOverride = $null,
+        [Nullable[bool]]$UserInteractiveOverride = $null
+    )
+    $curSessionId = if ($null -ne $SessionIdOverride) {
+        [int]$SessionIdOverride
+    } else {
+        try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 1 }
+    }
+    $isInteractive = if ($null -ne $UserInteractiveOverride) {
+        [bool]$UserInteractiveOverride
+    } else {
+        [Environment]::UserInteractive
+    }
+    return ($curSessionId -eq 0 -or (-not $isInteractive))
+}
+
 function Invoke-Cinebench2024 {
     param(
         [Parameter(Mandatory)]$Config,
         [ValidateSet('Multi', 'Single')]
-        [string]$Mode = 'Multi'
+        [string]$Mode = 'Multi',
+        [Nullable[int]]$SessionIdOverride = $null,
+        [Nullable[bool]]$UserInteractiveOverride = $null,
+        [int]$IdleWatchdogSec = 45,
+        [double]$IdleWatchdogMinCpuSec = 2.0
     )
-    if (Test-SmuSimulationActive) {
+    $hasSessionOverride = ($null -ne $SessionIdOverride) -or ($null -ne $UserInteractiveOverride)
+    if ((Test-SmuSimulationActive) -and (-not $hasSessionOverride)) {
         $s = Get-SmuSimulationState
         $avgCo = 0.0
         for ($i = 0; $i -lt $s.CoreCount; $i++) { $avgCo += $s.CurrentOffsets["$i"] }
@@ -1081,16 +1104,40 @@ function Invoke-Cinebench2024 {
             $score = [Math]::Round(104 + (($s.CurrentFmaxMhz - 4750) * 0.025) + ((-$bestCo) * 0.09), 1)
         }
         return [PSCustomObject]@{
-            Ok        = $true
-            Mode      = $Mode
-            Score     = $score
-            PeakTempC = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+            Ok              = $true
+            SkippedSession0 = $false
+            StuckNoCpu      = $false
+            Mode            = $Mode
+            Score           = $score
+            PeakTempC       = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+            Reason          = ''
+        }
+    }
+
+    # Immediately guard headless Windows Session 0 / non-interactive desktop before launching Cinebench.exe (0ms return)
+    if (Test-CinebenchHeadlessSession0 -SessionIdOverride $SessionIdOverride -UserInteractiveOverride $UserInteractiveOverride) {
+        return [PSCustomObject]@{
+            Ok              = $false
+            SkippedSession0 = $true
+            StuckNoCpu      = $false
+            Mode            = $Mode
+            Score           = 0.0
+            PeakTempC       = 0.0
+            Reason          = "Skipped Cinebench 2024 in headless Windows Session 0 (lock-screen crash recovery has no interactive GUI desktop). Use 'Run A/B Bench' from Undervolty on your desktop anytime."
         }
     }
 
     $cbExe = [string](Get-Prop $Config.Paths 'CinebenchExe' '')
     if ([string]::IsNullOrWhiteSpace($cbExe) -or (-not (Test-Path $cbExe))) {
-        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; PeakTempC = 0.0; Reason = "Cinebench 2024 not found at $cbExe" }
+        return [PSCustomObject]@{
+            Ok              = $false
+            SkippedSession0 = $false
+            StuckNoCpu      = $false
+            Mode            = $Mode
+            Score           = 0.0
+            PeakTempC       = 0.0
+            Reason          = "Cinebench 2024 not found at $cbExe"
+        }
     }
 
     $flag = if ($Mode -eq 'Multi') { 'g_CinebenchCpuXTest=true' } else { 'g_CinebenchCpu1Test=true' }
@@ -1105,33 +1152,139 @@ function Invoke-Cinebench2024 {
         $psi.ArgumentList.Add($a)
     }
 
+    $launchStartLocal = [DateTime]::Now
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
+    $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
+    $cpuActivityVerified = $false
+    $stuckNoCpu = $false
+    $userStopped = $false
+    $timedOut = $false
+    $sleepMs = if ($IdleWatchdogSec -lt 10) { 250 } else { 2000 }
+    $out = ''
+    $err = ''
+    $exitCode = -1
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $proc.HasExited -and $sw.Elapsed.TotalMinutes -lt 25) {
-        try {
-            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
-            $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
-            $tVal = Get-MaxDieTempC -TelemetryLatest $lat
-            if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
-                $peakTemp = [double]$tVal
+
+    try {
+        while (-not $proc.HasExited -and $sw.Elapsed.TotalMinutes -lt 25) {
+            if (Test-Path -Path $stopSentinel) {
+                $userStopped = $true
+                Stop-ProcessTreeSafe -Process $proc
+                break
             }
-        } catch {}
-        Start-Sleep -Seconds 2
+
+            # 45-second CPU-activity liveness watchdog across $proc and newly-spawned child Cinebench* processes
+            if ((-not $cpuActivityVerified) -and ($IdleWatchdogSec -gt 0) -and ($sw.Elapsed.TotalSeconds -ge $IdleWatchdogSec)) {
+                $seenPids = [System.Collections.Generic.HashSet[int]]::new()
+                $totalCpuSec = 0.0
+                $spawnedChildProcs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+                try {
+                    $proc.Refresh()
+                    if (-not $proc.HasExited) {
+                        [void]$seenPids.Add($proc.Id)
+                        $totalCpuSec += [double]$proc.TotalProcessorTime.TotalSeconds
+                    }
+                } catch {}
+                try {
+                    foreach ($cp in @(Get-Process -Name 'Cinebench*' -ErrorAction SilentlyContinue)) {
+                        $keepCp = $false
+                        try {
+                            $cpStart = $cp.StartTime
+                            if ($cpStart -ge $launchStartLocal.AddSeconds(-2) -and $seenPids.Add($cp.Id)) {
+                                $totalCpuSec += [double]$cp.TotalProcessorTime.TotalSeconds
+                                $spawnedChildProcs.Add($cp)
+                                $keepCp = $true
+                            }
+                        } catch {}
+                        if (-not $keepCp) {
+                            try { $cp.Dispose() } catch {}
+                        }
+                    }
+                } catch {}
+
+                if ($totalCpuSec -ge $IdleWatchdogMinCpuSec) {
+                    $cpuActivityVerified = $true
+                    foreach ($cpDone in $spawnedChildProcs) {
+                        try { $cpDone.Dispose() } catch {}
+                    }
+                }
+                else {
+                    $stuckNoCpu = $true
+                    Stop-ProcessTreeSafe -Process $proc
+                    foreach ($cpKill in $spawnedChildProcs) {
+                        try { Stop-ProcessTreeSafe -Process $cpKill } catch {}
+                        try { $cpKill.Dispose() } catch {}
+                    }
+                    break
+                }
+            }
+
+            if ($IdleWatchdogSec -ge 10) {
+                try {
+                    $tel = Get-SmuTelemetry -Config $Config -IntervalMs 500
+                    $lat = if ($null -ne $tel -and (Get-Prop $tel 'ok' $false)) { Get-Prop $tel 'latest' } else { $null }
+                    $tVal = Get-MaxDieTempC -TelemetryLatest $lat
+                    if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
+                        $peakTemp = [double]$tVal
+                    }
+                } catch {}
+            }
+            Start-Sleep -Milliseconds $sleepMs
+        }
+
+        if ((-not $stuckNoCpu) -and (-not $userStopped) -and (-not $proc.HasExited)) {
+            $timedOut = $true
+            Stop-ProcessTreeSafe -Process $proc
+        }
+
+        if ((-not $stuckNoCpu) -and (-not $userStopped) -and (-not $timedOut) -and $proc.HasExited) {
+            $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
+            $err = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
+            $exitCode = [int]$proc.ExitCode
+        }
     }
-    $sw.Stop()
-    if (-not $proc.HasExited) {
-        Stop-ProcessTreeSafe -Process $proc
+    finally {
+        $sw.Stop()
+        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
         $proc.Dispose()
-        return [PSCustomObject]@{ Ok = $false; Mode = $Mode; Score = 0.0; PeakTempC = [Math]::Round($peakTemp, 2); Reason = 'Cinebench timed out after 25m' }
     }
 
-    $out = if ($outTask.Wait(5000)) { $outTask.Result } else { '' }
-    $err = if ($errTask.Wait(2000)) { $errTask.Result } else { '' }
-    $exitCode = $proc.ExitCode
-    $proc.Dispose()
+    if ($stuckNoCpu) {
+        return [PSCustomObject]@{
+            Ok              = $false
+            SkippedSession0 = $false
+            StuckNoCpu      = $true
+            Mode            = $Mode
+            Score           = 0.0
+            PeakTempC       = [Math]::Round($peakTemp, 2)
+            Reason          = "Cinebench 2024 stalled with <2s CPU activity after 45s (GUI/Redshift init blocked); skipped without retry."
+        }
+    }
+    if ($userStopped) {
+        return [PSCustomObject]@{
+            Ok              = $false
+            SkippedSession0 = $false
+            StuckNoCpu      = $false
+            Mode            = $Mode
+            Score           = 0.0
+            PeakTempC       = [Math]::Round($peakTemp, 2)
+            Reason          = 'Graceful stop requested via stop.requested sentinel.'
+        }
+    }
+    if ($timedOut) {
+        return [PSCustomObject]@{
+            Ok              = $false
+            SkippedSession0 = $false
+            StuckNoCpu      = $false
+            Mode            = $Mode
+            Score           = 0.0
+            PeakTempC       = [Math]::Round($peakTemp, 2)
+            Reason          = 'Cinebench timed out after 25m'
+        }
+    }
 
     $score = 0.0
     if ($out -match 'CB\s+([\d\.]+)') {
@@ -1145,10 +1298,12 @@ function Invoke-Cinebench2024 {
         if ($tailRaw) { $reason += " (tail: $tailRaw)" }
     }
     return [PSCustomObject]@{
-        Ok        = ($score -gt 0)
-        Mode      = $Mode
-        Score     = $score
-        PeakTempC = [Math]::Round($peakTemp, 2)
-        Reason    = $reason
+        Ok              = ($score -gt 0)
+        SkippedSession0 = $false
+        StuckNoCpu      = $false
+        Mode            = $Mode
+        Score           = $score
+        PeakTempC       = [Math]::Round($peakTemp, 2)
+        Reason          = $reason
     }
 }

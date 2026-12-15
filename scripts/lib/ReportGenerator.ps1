@@ -396,19 +396,64 @@ function Export-FinalArtifacts {
 
     $slInfo = Get-Prop $State 'siliconLottery' $null
     if ($null -ne $slInfo) {
-        $slTier = [string](Get-Prop $slInfo 'tier' 'Ranked')
-        $slTop = Get-Prop $slInfo 'topPercent' '?'
-        $slPct = Get-Prop $slInfo 'percentile' '?'
-        $slAvg = Get-Prop $slInfo 'yourAvgCo' '?'
-        $slMean = Get-Prop $slInfo 'cohortMeanCo' '?'
-        $slTop10 = Get-Prop $slInfo 'cohortTop10Co' (Get-Prop $slInfo 'cohortP10Co' '?')
-        $slCohort = [string](Get-Prop $slInfo 'cohortLabel' $cpuName)
-        $slLive = Get-Prop $slInfo 'liveSampleCount' 0
+        $slIsEclkFlag = [bool](Get-Prop $slInfo 'isEclkOverclock' $false)
+        $slBclkRaw = Get-Prop $slInfo 'bclkMhz' $null
+        $slBclk = if ($null -ne $slBclkRaw -and [double]$slBclkRaw -gt 0) { [double]$slBclkRaw } else { $bclkMhz }
+        $slIsEclk = $slIsEclkFlag -or ($slBclk -gt 100.5)
         $pubStatsUrl = [string](Get-Prop $Config.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-        [void]$md.AppendLine("")
-        [void]$md.AppendLine("> [!TIP]")
-        [void]$md.AppendLine("> **Silicon Lottery Community Ranking — $slTier (Top ${slTop}% / ${slPct}th Percentile)**")
-        [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``) — [Live Public AM5 Stats Leaderboard]($pubStatsUrl).")
+        if ($slIsEclk) {
+            $slAvgRaw = Get-Prop $slInfo 'yourAvgCo' $null
+            $slAvgNum = if ($null -ne $slAvgRaw) { [double]$slAvgRaw } else { 0.0 }
+            $slAvgFmt = if ($slAvgNum -gt 0) { '+' + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $slAvgNum) } else { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $slAvgNum) }
+            $slPeakFmax = [int](Get-Prop $slInfo 'truePeakFmaxMhz' $truePeakFmaxMhz)
+            $slBclkFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $slBclk)
+            $slTierDisp = if ($slIsEclkFlag -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $slInfo 'tier' '')))) {
+                [string](Get-Prop $slInfo 'tier' '')
+            } else {
+                "eCLK Overclock (${slBclkFmt} MHz)"
+            }
+            $slEquivRaw = Get-Prop $slInfo 'equiv100AvgCo' $null
+            $slEquiv = if ($null -ne $slEquivRaw) {
+                [double]$slEquivRaw
+            } else {
+                [Math]::Max(-50.0, [Math]::Min(30.0, [Math]::Round($slAvgNum - (($slBclk - 100.0) * 8.5), 2)))
+            }
+            $slEquivFmt = if ($slEquiv -gt 0) { '+' + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $slEquiv) } else { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $slEquiv) }
+            $slPeakTag = if ($slPeakFmax -gt 0) { " (~${slPeakFmax} MHz peak)" } else { '' }
+            $slVfTier = [string](Get-Prop $slInfo 'vfTier' '')
+            $slTop = Get-Prop $slInfo 'topPercent' $null
+            $slPct = Get-Prop $slInfo 'percentile' $null
+            $slCohort = [string](Get-Prop $slInfo 'cohortLabel' $cpuName)
+            $slSummaryText = if ($slIsEclkFlag -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $slInfo 'summary' '')))) {
+                [string](Get-Prop $slInfo 'summary' '')
+            } else {
+                "Positive CO (``$slAvgFmt``) provides required V/F voltage headroom for ``${slBclkFmt} MHz`` asynchronous eCLK overclocking$slPeakTag (est. 100 MHz V/F equivalent: ``$slEquivFmt`` CO) and is tracked separately from stock 100 MHz undervolt averages in *$slCohort*."
+            }
+            $hdrSuffix = if ($slIsEclkFlag -and $null -ne $slTop -and $null -ne $slPct) {
+                $vfLbl = if (-not [string]::IsNullOrWhiteSpace($slVfTier)) { "$slVfTier | " } else { '' }
+                " (${vfLbl}Top ${slTop}% / ${slPct}th V/F Percentile)"
+            } else {
+                $slPeakTag
+            }
+            [void]$md.AppendLine("")
+            [void]$md.AppendLine("> [!TIP]")
+            [void]$md.AppendLine("> **eCLK Overclock V/F Profile — $slTierDisp$hdrSuffix**")
+            [void]$md.AppendLine("> $slSummaryText — [Live Public AM5 Stats & eCLK Showcase]($pubStatsUrl).")
+        }
+        else {
+            $slTier = [string](Get-Prop $slInfo 'tier' 'Ranked')
+            $slTop = Get-Prop $slInfo 'topPercent' '?'
+            $slPct = Get-Prop $slInfo 'percentile' '?'
+            $slAvg = Get-Prop $slInfo 'yourAvgCo' '?'
+            $slMean = Get-Prop $slInfo 'cohortMeanCo' '?'
+            $slTop10 = Get-Prop $slInfo 'cohortTop10Co' (Get-Prop $slInfo 'cohortP10Co' '?')
+            $slCohort = [string](Get-Prop $slInfo 'cohortLabel' $cpuName)
+            $slLive = Get-Prop $slInfo 'liveSampleCount' 0
+            [void]$md.AppendLine("")
+            [void]$md.AppendLine("> [!TIP]")
+            [void]$md.AppendLine("> **Silicon Lottery Community Ranking — $slTier (Top ${slTop}% / ${slPct}th Percentile)**")
+            [void]$md.AppendLine("> Your average verified Curve Optimizer is **``$slAvg``** vs cohort mean **``$slMean``** (Top 10% threshold: ``$slTop10``) in *$slCohort* (live community chips: ``$slLive``) — [Live Public AM5 Stats Leaderboard]($pubStatsUrl).")
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($upgFrom) -and (-not $isAborted)) {
@@ -497,10 +542,16 @@ function Export-FinalArtifacts {
         [void]$md.AppendLine("| Built-in All-Core MicroBench (ops/s) | $acBaseFmt | $acFinFmt | **$(Format-PctDelta -Base $acBase -Final $acFin)** | $(& $fmtTemp $acBaseT) | $(& $fmtTemp $acFinT) |")
     }
     if ($cbMcBase -gt 0 -or $cbMcFin -gt 0) {
-        [void]$md.AppendLine("| Cinebench 2024 Multi-Core (pts) | $cbMcBase | $cbMcFin | **$(Format-PctDelta -Base $cbMcBase -Final $cbMcFin)** | $(& $fmtTemp $cbMcBaseT) | $(& $fmtTemp $cbMcFinT) |")
+        $cbMcBaseCell = if ($cbMcBase -gt 0) { "$cbMcBase" } else { '—' }
+        $cbMcFinCell = if ($cbMcFin -gt 0) { "$cbMcFin" } else { 'Deferred (Session 0)' }
+        $cbMcDeltaCell = if ($cbMcBase -gt 0 -and $cbMcFin -gt 0) { "**$(Format-PctDelta -Base $cbMcBase -Final $cbMcFin)**" } else { "Run 'A/B Bench' on desktop" }
+        [void]$md.AppendLine("| Cinebench 2024 Multi-Core (pts) | $cbMcBaseCell | $cbMcFinCell | $cbMcDeltaCell | $(& $fmtTemp $cbMcBaseT) | $(& $fmtTemp $cbMcFinT) |")
     }
     if ($cbScBase -gt 0 -or $cbScFin -gt 0) {
-        [void]$md.AppendLine("| Cinebench 2024 Single-Core (pts) | $cbScBase | $cbScFin | **$(Format-PctDelta -Base $cbScBase -Final $cbScFin)** | $(& $fmtTemp $cbScBaseT) | $(& $fmtTemp $cbScFinT) |")
+        $cbScBaseCell = if ($cbScBase -gt 0) { "$cbScBase" } else { '—' }
+        $cbScFinCell = if ($cbScFin -gt 0) { "$cbScFin" } else { 'Deferred (Session 0)' }
+        $cbScDeltaCell = if ($cbScBase -gt 0 -and $cbScFin -gt 0) { "**$(Format-PctDelta -Base $cbScBase -Final $cbScFin)**" } else { "Run 'A/B Bench' on desktop" }
+        [void]$md.AppendLine("| Cinebench 2024 Single-Core (pts) | $cbScBaseCell | $cbScFinCell | $cbScDeltaCell | $(& $fmtTemp $cbScBaseT) | $(& $fmtTemp $cbScFinT) |")
     }
     $ycMcBaseStr = if ($ycMcBase -gt 0) { "${ycMcBase}s" } else { '—' }
     $ycMcFinStr = if ($ycMcFin -gt 0) { "${ycMcFin}s" } else { '—' }
@@ -573,7 +624,12 @@ function Export-FinalArtifacts {
             $hProfDisp = if ($hFrom) { "$hProf *(from $hFrom)*" } else { $hProf }
             $hTier = [string](Get-Prop $h 'siliconTier' '')
             $hTopPct = Get-Prop $h 'siliconTopPercent' $null
-            $hRankStr = if ($null -ne $hTopPct -and $hTier) { "Top ${hTopPct}% ($hTier)" }
+            $hAvgCoNum = [double](Get-Prop $h 'avgFinalCo' 0)
+            $hIsStaleEclkBronze = ($hAvgCoNum -gt 0.0) -and ($hTier -imatch 'Bronze Silicon' -or ($null -ne $hTopPct -and [int]$hTopPct -ge 95))
+            $hIsEclkTier = ($hTier -imatch '^eCLK')
+            $hRankStr = if ($hIsStaleEclkBronze) { 'eCLK Overclock' }
+                        elseif ($hIsEclkTier) { if ($null -ne $hTopPct) { "$hTier (Top ${hTopPct}% V/F)" } else { $hTier } }
+                        elseif ($null -ne $hTopPct -and $hTier) { "Top ${hTopPct}% ($hTier)" }
                         elseif ($null -ne $hTopPct) { "Top ${hTopPct}%" }
                         elseif ($hTier) { $hTier }
                         else { '—' }
@@ -1204,30 +1260,72 @@ if (STATE.status === 'COMPLETED' && ROWS.length > 0) {
     </div>`;
 }
 
-// 0b. Silicon Lottery Community Ranking banner (when user opted in)
-if (STATE.siliconLottery && STATE.siliconLottery.percentile !== undefined) {
+// 0b. Silicon Lottery Community Ranking / eCLK Overclock V/F banner (when user opted in)
+if (STATE.siliconLottery && (STATE.siliconLottery.percentile !== undefined || STATE.siliconLottery.isEclkOverclock || Number(STATE.siliconLottery.bclkMhz || META.bclkMhz || STATE.hardware?.bclkMhz || 100) > 100.5)) {
   const sl = STATE.siliconLottery;
+  const slBclk = Number(sl.bclkMhz || META.bclkMhz || STATE.hardware?.bclkMhz || 100);
+  const isEclkSl = Boolean(sl.isEclkOverclock) || (slBclk > 100.5);
   const pctNum = Math.max(1, Math.min(99, Number(sl.percentile) || 50));
   const topPct = sl.topPercent ?? Math.max(1, 100 - pctNum);
   const top10Co = sl.cohortTop10Co ?? sl.cohortP10Co ?? '—';
-  document.getElementById('siliconLotteryBanner').innerHTML = `
-    <div class="sl-card">
-      <div class="sl-top">
-        <div>
-          <div class="kpi-label" style="color:#fde68a;">Silicon Lottery Community Ranking</div>
-          <div class="sl-tier">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
+  if (isEclkSl) {
+    const peakFmax = Number(sl.truePeakFmaxMhz || META.truePeakFmaxMhz || STATE.hardware?.truePeakFmaxMhz || 0);
+    const avgCoNum = Number(sl.yourAvgCo ?? 0);
+    const avgCoFmt = (avgCoNum > 0 ? '+' : '') + avgCoNum.toFixed(2);
+    const equiv100 = (sl.equiv100AvgCo !== undefined && sl.equiv100AvgCo !== null)
+      ? Number(sl.equiv100AvgCo)
+      : Math.max(-50, Math.min(30, Math.round((avgCoNum - (slBclk - 100.0) * 8.5) * 100) / 100));
+    const equivFmt = (equiv100 > 0 ? '+' : '') + equiv100.toFixed(1);
+    const eclkTier = (sl.isEclkOverclock && sl.tier) ? sl.tier : (`eCLK Overclock (${slBclk.toFixed(1)} MHz)`);
+    const vfTierTxt = sl.vfTier ? ` &mdash; ${esc(sl.vfTier)} (Top ${esc(topPct)}% V/F)` : (sl.isEclkOverclock && sl.percentile !== undefined ? ` &mdash; Top ${esc(topPct)}% V/F` : (peakFmax ? ` &mdash; ~${esc(peakFmax)} MHz Peak Boost` : ''));
+    const gaugeHtml = (sl.isEclkOverclock && sl.percentile !== undefined)
+      ? `<div class="sl-gauge"><div class="sl-marker" style="left:${pctNum}%"></div></div>`
+      : '';
+    const stockRefHtml = (sl.verifiedStock100AvgCo !== undefined && sl.verifiedStock100AvgCo !== null)
+      ? `<span>Verified Stock 100 MHz CO: <strong class="mono">${esc(sl.verifiedStock100AvgCo)}</strong></span>`
+      : '';
+    const summaryTxt = (sl.isEclkOverclock && sl.summary)
+      ? sl.summary
+      : `Positive Curve Optimizer (${avgCoFmt}) provides required V/F voltage headroom for ${slBclk.toFixed(1)} MHz asynchronous eCLK overclocking${peakFmax ? ' (~' + peakFmax + ' MHz peak)' : ''} and is tracked separately from stock 100 MHz undervolt averages.`;
+    document.getElementById('siliconLotteryBanner').innerHTML = `
+      <div class="sl-card" style="background:linear-gradient(135deg, rgba(167,139,250,.14), rgba(56,189,248,.12));border-color:rgba(167,139,250,.48);">
+        <div class="sl-top">
+          <div>
+            <div class="kpi-label" style="color:#c4b5fd;">eCLK / Asynchronous BCLK Overclock Profile</div>
+            <div class="sl-tier" style="color:#e9d5ff;">${esc(eclkTier)}${vfTierTxt}</div>
+          </div>
+          <span class="badge ok">eCLK ${esc(slBclk.toFixed(2))} MHz${peakFmax ? ' &bull; ~' + esc(peakFmax) + ' MHz' : ''}</span>
         </div>
-        <span class="badge ok">Cohort: ${esc(sl.cohortLabel || STATE.hardware?.cpuName || 'AM5')}</span>
-      </div>
-      <div class="sl-gauge"><div class="sl-marker" style="left:${pctNum}%"></div></div>
-      <div class="sl-meta">
-        <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
-        <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
-        <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
-        <span>Live Community Chips: <strong>${esc(sl.liveSampleCount ?? 0)}</strong></span>
-      </div>
-      <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(sl.summary || '')} &bull; <a href="https://undervolty-api.undervolty.workers.dev/stats" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">View Live Public AM5 Community Stats &rarr;</a></div>
-    </div>`;
+        ${gaugeHtml}
+        <div class="sl-meta">
+          <span>Verified Avg CO: <strong class="mono">${esc(avgCoFmt)}</strong></span>
+          <span>100 MHz V/F Equiv: <strong class="mono">${esc(equivFmt)}</strong></span>
+          ${stockRefHtml}
+          <span>Stock Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo ?? '—')}</strong></span>
+          <span>Live Stock Chips: <strong>${esc(sl.liveSampleCount ?? 0)}</strong></span>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(summaryTxt)} &bull; <a href="https://undervolty-api.undervolty.workers.dev/stats" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">View Live Public AM5 Stats &amp; eCLK Showcase &rarr;</a></div>
+      </div>`;
+  } else {
+    document.getElementById('siliconLotteryBanner').innerHTML = `
+      <div class="sl-card">
+        <div class="sl-top">
+          <div>
+            <div class="kpi-label" style="color:#fde68a;">Silicon Lottery Community Ranking</div>
+            <div class="sl-tier">${esc(sl.tier || 'Ranked')} &mdash; Top ${esc(topPct)}% (${esc(pctNum)}th Percentile)</div>
+          </div>
+          <span class="badge ok">Cohort: ${esc(sl.cohortLabel || STATE.hardware?.cpuName || 'AM5')}</span>
+        </div>
+        <div class="sl-gauge"><div class="sl-marker" style="left:${pctNum}%"></div></div>
+        <div class="sl-meta">
+          <span>Your Avg CO: <strong class="mono">${esc(sl.yourAvgCo)}</strong></span>
+          <span>Cohort Mean: <strong class="mono">${esc(sl.cohortMeanCo)}</strong></span>
+          <span>Top 10% Threshold: <strong class="mono">${esc(top10Co)}</strong></span>
+          <span>Live Community Chips: <strong>${esc(sl.liveSampleCount ?? 0)}</strong></span>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:6px;">${esc(sl.summary || '')} &bull; <a href="https://undervolty-api.undervolty.workers.dev/stats" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">View Live Public AM5 Community Stats &rarr;</a></div>
+      </div>`;
+  }
 }
 
 // 1. KPIs (smartly displays All-Core MicroBench & y-cruncher when Cinebench is skipped!)
@@ -1251,10 +1349,10 @@ const kpiData = [
   { label: 'Average Final CO', val: avgCo !== null ? avgCo.toFixed(1) : '—', sub: coRangeSub }
 ];
 
-if (cbBase > 0 || cbFin > 0) {
+if (cbBase > 0 && cbFin > 0) {
   kpiData.push(
-    { label: 'Cinebench 2024 Multi', val: cbFin ? cbFin.toFixed(0) + ' pts' : cbBase.toFixed(0) + ' (base)', sub: 'Delta vs CO=0: ' + pct(cbBase, cbFin, false) },
-    { label: 'Cinebench 2024 Single', val: cb1Fin ? cb1Fin.toFixed(0) + ' pts' : (cb1Base ? cb1Base.toFixed(0) + ' (base)' : 'Pending'), sub: 'Delta vs CO=0: ' + pct(cb1Base, cb1Fin, false) }
+    { label: 'Cinebench 2024 Multi', val: cbFin.toFixed(0) + ' pts', sub: 'Delta vs CO=0: ' + pct(cbBase, cbFin, false) },
+    { label: 'Cinebench 2024 Single', val: cb1Fin ? cb1Fin.toFixed(0) + ' pts' : (cb1Base ? cb1Base.toFixed(0) + ' (base)' : 'Deferred (Session 0)'), sub: (cb1Base > 0 && cb1Fin > 0) ? ('Delta vs CO=0: ' + pct(cb1Base, cb1Fin, false)) : "Run 'A/B Bench' on desktop" }
   );
 } else {
   kpiData.push(
@@ -1379,23 +1477,30 @@ document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => {
   </tr>`;
 }).join('');
 
-// 5. Benchmarks Table (cleanly hides Cinebench rows when skipped!)
+// 5. Benchmarks Table (omits Cinebench when neither >0; clearly labels Session 0 deferred Cinebench!)
 const bRows = [];
 if (acBase > 0 || acFin > 0) {
-  bRows.push(['Built-in All-Core MicroBench (ops/s)', acBase, acFin, false, true]);
+  bRows.push(['Built-in All-Core MicroBench (ops/s)', acBase, acFin, false, true, false]);
 }
 if (cbBase > 0 || cbFin > 0) {
-  bRows.push(['Cinebench 2024 Multi-Core (pts)', cbBase, cbFin, false, false]);
+  bRows.push(['Cinebench 2024 Multi-Core (pts)', cbBase, cbFin, false, false, true]);
 }
 if (cb1Base > 0 || cb1Fin > 0) {
-  bRows.push(['Cinebench 2024 Single-Core (pts)', cb1Base, cb1Fin, false, false]);
+  bRows.push(['Cinebench 2024 Single-Core (pts)', cb1Base, cb1Fin, false, false, true]);
 }
-bRows.push(['y-cruncher 250m Multi (s)', ycBase, ycFin, true, false]);
-bRows.push(['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec || 0, STATE.finalBench?.ycruncherSingle?.computeTimeSec || 0, true, false]);
+bRows.push(['y-cruncher 250m Multi (s)', ycBase, ycFin, true, false, false]);
+bRows.push(['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec || 0, STATE.finalBench?.ycruncherSingle?.computeTimeSec || 0, true, false, false]);
 
-document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low, isInt]) => {
-  const fmtVal = v => v ? (isInt ? Math.round(v).toLocaleString() : Number(v).toFixed(2)) : '—';
-  return `<tr><td>${esc(name)}</td><td class="num mono">${fmtVal(b)}</td><td class="num mono">${fmtVal(f)}</td><td class="num" style="color:var(--green);font-weight:600">${pct(b, f, low)}</td></tr>`;
+document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low, isInt, isCb]) => {
+  const fmtVal = v => v > 0 ? (isInt ? Math.round(v).toLocaleString() : Number(v).toFixed(2)) : '—';
+  const baseHtml = fmtVal(b);
+  const finHtml = (isCb && b > 0 && !(f > 0))
+    ? `<span style="color:var(--amber)">Deferred (Session 0)</span>`
+    : fmtVal(f);
+  const deltaHtml = (isCb && (!(b > 0) || !(f > 0)))
+    ? `<span style="color:var(--muted);font-weight:500">Run &#39;A/B Bench&#39; on desktop</span>`
+    : `<span style="color:var(--green);font-weight:600">${pct(b, f, low)}</span>`;
+  return `<tr><td>${esc(name)}</td><td class="num mono">${baseHtml}</td><td class="num mono">${finHtml}</td><td class="num">${deltaHtml}</td></tr>`;
 }).join('');
 
 // 6. Crash Table
@@ -1413,9 +1518,17 @@ if (histRows.length > 0) {
     const dt = fmtLocalDateTime(h.completedUtc);
     const cpuLbl = esc(h.cpuName || '—');
     const profLbl = h.upgradedFromProfile ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>` : esc(h.profileName || '');
-    const rankLbl = (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && h.siliconTier)
-      ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(h.siliconTier)})</span>`
-      : (h.siliconTier ? `<span class="badge">${esc(h.siliconTier)}</span>` : '—');
+    const hTierStr = String(h.siliconTier || '');
+    const hAvgNum = Number(h.avgFinalCo || 0);
+    const hStaleEclk = (hAvgNum > 0) && (/bronze silicon/i.test(hTierStr) || (h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && Number(h.siliconTopPercent) >= 95));
+    const hIsEclkTier = /^eCLK/i.test(hTierStr);
+    const rankLbl = hStaleEclk
+      ? `<span class="badge">eCLK Overclock</span>`
+      : (hIsEclkTier
+          ? `<span class="badge ok">${esc(hTierStr)}${(h.siliconTopPercent !== null && h.siliconTopPercent !== undefined) ? (' (Top ' + esc(h.siliconTopPercent) + '% V/F)') : ''}</span>`
+          : ((h.siliconTopPercent !== null && h.siliconTopPercent !== undefined && hTierStr)
+              ? `<span class="badge ok">Top ${esc(h.siliconTopPercent)}% (${esc(hTierStr)})</span>`
+              : (hTierStr ? `<span class="badge">${esc(hTierStr)}</span>` : '—')));
     const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
     const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
     return `<tr>

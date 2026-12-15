@@ -13,6 +13,7 @@ namespace Undervolty.App
         private readonly Control _uiMarshaler;
         private MainForm _mainForm;
         private AppSnapshot _latestSnapshot;
+        private UiPreferences _uiPrefs;
 
         private readonly NotifyIcon _notifyIcon;
         private readonly ContextMenuStrip _menu;
@@ -28,6 +29,12 @@ namespace Undervolty.App
         private ToolStripMenuItem[] _marginItems;
         private ToolStripMenuItem _pauseStockItem;
         private ToolStripMenuItem _startupToggleItem;
+        private ToolStripMenuItem _windowBehaviorMenu;
+        private ToolStripMenuItem _prefMinimizeToTrayItem;
+        private ToolStripMenuItem _prefCloseAskItem;
+        private ToolStripMenuItem _prefCloseExitResetItem;
+        private ToolStripMenuItem _prefCloseExitKeepItem;
+        private ToolStripMenuItem _prefCloseMinimizeItem;
         private ToolStripMenuItem _webItem;
         private ToolStripMenuItem _resetWindowsItem;
         private ToolStripMenuItem _exitItem;
@@ -66,6 +73,42 @@ namespace Undervolty.App
             get { return _resetWindowsItem != null && _resetWindowsItem.Enabled; }
         }
 
+        public string WindowBehaviorMenuTitle
+        {
+            get { return _windowBehaviorMenu != null ? _windowBehaviorMenu.Text : string.Empty; }
+        }
+
+        public string[] WindowBehaviorItemTexts
+        {
+            get
+            {
+                if (_windowBehaviorMenu == null) return new string[0];
+                System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
+                for (int i = 0; i < _windowBehaviorMenu.DropDownItems.Count; i++)
+                {
+                    ToolStripMenuItem mi = _windowBehaviorMenu.DropDownItems[i] as ToolStripMenuItem;
+                    if (mi != null) list.Add(mi.Text);
+                }
+                return list.ToArray();
+            }
+        }
+
+        public bool PrefMinimizeToTrayChecked
+        {
+            get { return _prefMinimizeToTrayItem != null && _prefMinimizeToTrayItem.Checked; }
+        }
+
+        public string PrefCloseActionChecked
+        {
+            get
+            {
+                if (_prefCloseExitResetItem != null && _prefCloseExitResetItem.Checked) return UiPreferences.CloseActionExitResetCo;
+                if (_prefCloseExitKeepItem != null && _prefCloseExitKeepItem.Checked) return UiPreferences.CloseActionExitKeepCo;
+                if (_prefCloseMinimizeItem != null && _prefCloseMinimizeItem.Checked) return UiPreferences.CloseActionMinimizeToTray;
+                return UiPreferences.CloseActionAsk;
+            }
+        }
+
         public TrayManager(string repoRoot, string stateDirOverride, bool startHiddenInTray)
             : this(repoRoot, stateDirOverride, startHiddenInTray, true, -1)
         {
@@ -80,6 +123,7 @@ namespace Undervolty.App
         {
             _repoRoot = repoRoot;
             _stateDirOverride = stateDirOverride;
+            _uiPrefs = new UiPreferences();
             _uiMarshaler = new Control();
             _uiMarshaler.CreateControl();
 
@@ -140,9 +184,16 @@ namespace Undervolty.App
             {
                 _mainForm = new MainForm(_repoRoot, _stateDirOverride, false, true);
                 _mainForm.SnapshotRefreshed += OnSnapshotRefreshed;
+                _mainForm.UiPreferencesChanged += OnMainFormUiPreferencesChanged;
                 _mainForm.FormClosed += OnMainFormClosed;
             }
             return _mainForm;
+        }
+
+        private void OnMainFormUiPreferencesChanged(object sender, UiPreferences prefs)
+        {
+            _uiPrefs = prefs ?? new UiPreferences();
+            SyncWindowBehaviorMenu();
         }
 
         private void RefreshSnapshotLightweight()
@@ -203,6 +254,53 @@ namespace Undervolty.App
             _startupToggleItem.ForeColor = DarkTheme.TextPrimary;
             _startupToggleItem.Click += delegate { ToggleStartupQuick(); };
 
+            _windowBehaviorMenu = new ToolStripMenuItem("Window && Close Behavior");
+            _windowBehaviorMenu.ForeColor = DarkTheme.TextPrimary;
+
+            _prefMinimizeToTrayItem = new ToolStripMenuItem("Minimize [_] to System Tray");
+            _prefMinimizeToTrayItem.ForeColor = DarkTheme.TextPrimary;
+            _prefMinimizeToTrayItem.Click += delegate
+            {
+                if (_uiPrefs == null) _uiPrefs = new UiPreferences();
+                _uiPrefs.MinimizeToTray = !_uiPrefs.MinimizeToTray;
+                SaveAndSyncUiPreferences();
+            };
+
+            _prefCloseAskItem = new ToolStripMenuItem("Close [X]: Ask Every Time (Default)");
+            _prefCloseAskItem.ForeColor = DarkTheme.TextPrimary;
+            _prefCloseAskItem.Click += delegate
+            {
+                SetCloseActionPreference(UiPreferences.CloseActionAsk);
+            };
+
+            _prefCloseExitResetItem = new ToolStripMenuItem("Close [X]: Exit && Reset CPU to Stock (CO = 0)");
+            _prefCloseExitResetItem.ForeColor = DarkTheme.AccentAmber;
+            _prefCloseExitResetItem.Click += delegate
+            {
+                SetCloseActionPreference(UiPreferences.CloseActionExitResetCo);
+            };
+
+            _prefCloseExitKeepItem = new ToolStripMenuItem("Close [X]: Exit && Keep CO Active in Silicon");
+            _prefCloseExitKeepItem.ForeColor = DarkTheme.TextPrimary;
+            _prefCloseExitKeepItem.Click += delegate
+            {
+                SetCloseActionPreference(UiPreferences.CloseActionExitKeepCo);
+            };
+
+            _prefCloseMinimizeItem = new ToolStripMenuItem("Close [X]: Minimize to System Tray");
+            _prefCloseMinimizeItem.ForeColor = DarkTheme.TextPrimary;
+            _prefCloseMinimizeItem.Click += delegate
+            {
+                SetCloseActionPreference(UiPreferences.CloseActionMinimizeToTray);
+            };
+
+            _windowBehaviorMenu.DropDownItems.Add(_prefMinimizeToTrayItem);
+            _windowBehaviorMenu.DropDownItems.Add(new ToolStripSeparator());
+            _windowBehaviorMenu.DropDownItems.Add(_prefCloseAskItem);
+            _windowBehaviorMenu.DropDownItems.Add(_prefCloseExitResetItem);
+            _windowBehaviorMenu.DropDownItems.Add(_prefCloseExitKeepItem);
+            _windowBehaviorMenu.DropDownItems.Add(_prefCloseMinimizeItem);
+
             _webItem = new ToolStripMenuItem("Open Web Charts && LAN QR");
             _webItem.ForeColor = DarkTheme.TextPrimary;
             _webItem.Click += delegate { StateService.OpenWebChartsInBrowser(_repoRoot, 8484); };
@@ -222,10 +320,58 @@ namespace Undervolty.App
             _menu.Items.Add(_safetyMenu);
             _menu.Items.Add(_switchProfileMenu);
             _menu.Items.Add(_startupToggleItem);
+            _menu.Items.Add(_windowBehaviorMenu);
             _menu.Items.Add(_webItem);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_resetWindowsItem);
             _menu.Items.Add(_exitItem);
+        }
+
+        private string ResolveStateDirForPrefs()
+        {
+            if (_latestSnapshot != null && !string.IsNullOrEmpty(_latestSnapshot.StateDir))
+            {
+                return _latestSnapshot.StateDir;
+            }
+            return _stateDirOverride ?? string.Empty;
+        }
+
+        private void SetCloseActionPreference(string action)
+        {
+            if (_uiPrefs == null) _uiPrefs = new UiPreferences();
+            _uiPrefs.CloseAction = StateService.NormalizeCloseAction(action);
+            SaveAndSyncUiPreferences();
+        }
+
+        private void SaveAndSyncUiPreferences()
+        {
+            string stateDir = ResolveStateDirForPrefs();
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                try
+                {
+                    _uiPrefs = StateService.SaveUiPreferences(stateDir, _uiPrefs);
+                }
+                catch
+                {
+                }
+            }
+            SyncWindowBehaviorMenu();
+            if (_mainForm != null && !_mainForm.IsDisposed)
+            {
+                _mainForm.ReloadUiPreferences();
+            }
+        }
+
+        private void SyncWindowBehaviorMenu()
+        {
+            if (_uiPrefs == null) _uiPrefs = new UiPreferences();
+            string act = StateService.NormalizeCloseAction(_uiPrefs.CloseAction);
+            if (_prefMinimizeToTrayItem != null) _prefMinimizeToTrayItem.Checked = _uiPrefs.MinimizeToTray;
+            if (_prefCloseAskItem != null) _prefCloseAskItem.Checked = string.Equals(act, UiPreferences.CloseActionAsk, StringComparison.OrdinalIgnoreCase);
+            if (_prefCloseExitResetItem != null) _prefCloseExitResetItem.Checked = string.Equals(act, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase);
+            if (_prefCloseExitKeepItem != null) _prefCloseExitKeepItem.Checked = string.Equals(act, UiPreferences.CloseActionExitKeepCo, StringComparison.OrdinalIgnoreCase);
+            if (_prefCloseMinimizeItem != null) _prefCloseMinimizeItem.Checked = string.Equals(act, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase);
         }
 
         private void OnExitTrayClicked()
@@ -254,6 +400,76 @@ namespace Undervolty.App
                     }
                     catch
                     {
+                    }
+                }
+            }
+            else
+            {
+                string stateDir = ResolveStateDirForPrefs();
+                _uiPrefs = StateService.LoadUiPreferences(stateDir);
+                SyncWindowBehaviorMenu();
+
+                string action = StateService.NormalizeCloseAction(_uiPrefs.CloseAction);
+                bool hasCompletedTune = _latestSnapshot != null && _latestSnapshot.State != null && _latestSnapshot.State.HasState &&
+                    string.Equals(_latestSnapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+                bool hasBootAutoApply = _latestSnapshot != null && _latestSnapshot.StartupAutoApplyEffective;
+
+                if (string.Equals(action, UiPreferences.CloseActionAsk, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(action, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (hasCompletedTune || hasBootAutoApply)
+                    {
+                        bool hasVisibleForm = (_mainForm != null && !_mainForm.IsDisposed && _mainForm.Visible);
+                        using (CloseUndervoltyDialog dlg = new CloseUndervoltyDialog(_latestSnapshot, !hasVisibleForm))
+                        {
+                            dlg.ShowDialog(hasVisibleForm ? (IWin32Window)_mainForm : null);
+                            if (dlg.Choice == CloseDialogChoice.Cancel)
+                            {
+                                return;
+                            }
+                            string chosenAction = CloseUndervoltyDialog.ChoiceToActionString(dlg.Choice);
+                            if (dlg.RememberChoice && !string.IsNullOrEmpty(stateDir))
+                            {
+                                _uiPrefs.CloseAction = chosenAction;
+                                SaveAndSyncUiPreferences();
+                            }
+                            if (dlg.Choice == CloseDialogChoice.MinimizeToTray)
+                            {
+                                if (hasVisibleForm)
+                                {
+                                    _mainForm.HideToSystemTray();
+                                }
+                                return;
+                            }
+                            action = chosenAction;
+                        }
+                    }
+                    else
+                    {
+                        action = UiPreferences.CloseActionExitKeepCo;
+                    }
+                }
+
+                if (string.Equals(action, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase))
+                {
+                    string err;
+                    bool ok = StateService.LaunchElevatedBootOverclock(_repoRoot, "-PauseAtStockNow", true, out err);
+                    if (!ok)
+                    {
+                        try
+                        {
+                            _notifyIcon.ShowBalloonTip(
+                                4500,
+                                "Undervolty — Exit Cancelled",
+                                string.IsNullOrEmpty(err)
+                                    ? "Reset to Stock CO = 0 was cancelled; Undervolty stayed active."
+                                    : ("Reset to Stock CO = 0 cancelled: " + err),
+                                ToolTipIcon.Warning);
+                        }
+                        catch
+                        {
+                        }
+                        return;
                     }
                 }
             }
@@ -635,6 +851,9 @@ namespace Undervolty.App
             }
             _pauseStockItem.Enabled = snap.State.HasState;
             RebuildSwitchProfileSubmenu(snap);
+
+            _uiPrefs = StateService.LoadUiPreferences(snap.StateDir);
+            SyncWindowBehaviorMenu();
 
             bool canToggleStartup = snap.HasApplyScript || snap.StartupAutoApplyEffective;
             _startupToggleItem.Enabled = canToggleStartup;

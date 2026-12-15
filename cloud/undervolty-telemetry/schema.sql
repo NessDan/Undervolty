@@ -62,11 +62,15 @@ CREATE TABLE IF NOT EXISTS submissions (
   phase_temps_json TEXT,
   cores_json TEXT,
   failure_breakdown_json TEXT,
-  UNIQUE(chip_hash, profile_name)
+  bclk_mode TEXT NOT NULL DEFAULT 'STOCK_100',
+  bclk_mhz REAL NOT NULL DEFAULT 100.0,
+  true_peak_fmax_mhz INTEGER,
+  UNIQUE(chip_hash, profile_name, bclk_mode)
 );
 
 CREATE INDEX IF NOT EXISTS idx_submissions_cpu_status ON submissions(cpu_name, status);
 CREATE INDEX IF NOT EXISTS idx_submissions_arch_status ON submissions(arch_gen, is_x3d, status);
+CREATE INDEX IF NOT EXISTS idx_submissions_bclk_status ON submissions(bclk_mode, status);
 CREATE INDEX IF NOT EXISTS idx_submissions_utc ON submissions(submitted_utc DESC);
 
 -- Opt-in Cloud Profile Vault (zero PII, zero client IP logging)

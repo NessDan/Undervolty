@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v2.6.2";
+            if (v == null) return "v2.7.0";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -1259,6 +1259,22 @@ namespace Undervolty.App
                 st.SiliconLottery.Tier = GetString(sl, "tier", string.Empty);
                 st.SiliconLottery.TopPercent = GetNullableDouble(sl, "topPercent");
                 st.SiliconLottery.Percentile = GetNullableDouble(sl, "percentile");
+                st.SiliconLottery.YourAvgCo = GetNullableDouble(sl, "yourAvgCo");
+                st.SiliconLottery.IsEclkOverclock = GetBool(sl, "isEclkOverclock", false);
+                st.SiliconLottery.BclkMhz = GetNullableDouble(sl, "bclkMhz");
+                st.SiliconLottery.Equiv100AvgCo = GetNullableDouble(sl, "equiv100AvgCo");
+            }
+            if (!st.SiliconLottery.IsEclkOverclock &&
+                st.Hardware.BclkMhz > 100.5 &&
+                st.SiliconLottery.YourAvgCo.HasValue &&
+                st.SiliconLottery.YourAvgCo.Value > 0.0)
+            {
+                st.SiliconLottery.IsEclkOverclock = true;
+            }
+            if (st.SiliconLottery.IsEclkOverclock &&
+                (!st.SiliconLottery.BclkMhz.HasValue || st.SiliconLottery.BclkMhz.Value < 90.0))
+            {
+                st.SiliconLottery.BclkMhz = st.Hardware.BclkMhz;
             }
 
             IDictionary<string, object> fb = GetDict(root, "finalBench");
@@ -1407,6 +1423,32 @@ namespace Undervolty.App
 
                 st.CoSummary = (!isAbortedState && anyVerifiedCo) ? BuildCoSummaryFromCores(st.Cores) : string.Empty;
                 st.SiliconVector = BuildSiliconVectorFromCores(st.Cores);
+
+                if (!st.SiliconLottery.IsEclkOverclock &&
+                    !isAbortedState &&
+                    anyVerifiedCo &&
+                    st.Hardware.BclkMhz > 100.5 &&
+                    st.Cores.Count > 0)
+                {
+                    double coSum = 0.0;
+                    for (int ci = 0; ci < st.Cores.Count; ci++)
+                    {
+                        coSum += st.Cores[ci].FinalRecommendedCo;
+                    }
+                    double coAvg = coSum / st.Cores.Count;
+                    if (!st.SiliconLottery.YourAvgCo.HasValue)
+                    {
+                        st.SiliconLottery.YourAvgCo = Math.Round(coAvg, 2);
+                    }
+                    if (coAvg > 0.0)
+                    {
+                        st.SiliconLottery.IsEclkOverclock = true;
+                        if (!st.SiliconLottery.BclkMhz.HasValue || st.SiliconLottery.BclkMhz.Value < 90.0)
+                        {
+                            st.SiliconLottery.BclkMhz = st.Hardware.BclkMhz;
+                        }
+                    }
+                }
             }
 
             return st;
@@ -1789,6 +1831,47 @@ namespace Undervolty.App
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = ResolvePwshExecutable();
                 psi.Arguments = args.ToString();
+                psi.WorkingDirectory = repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Normal;
+                using (Process p = Process.Start(psi))
+                {
+                }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool LaunchElevatedAbBenchmark(string repoRoot, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string scriptPath = Path.Combine(repoRoot, "scripts", "Start-OverclockFinder.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "Start-OverclockFinder.ps1 was not found in scripts\\.";
+                return false;
+            }
+
+            string args = string.Format(
+                CultureInfo.InvariantCulture,
+                "-NoProfile -ExecutionPolicy Bypass -NoExit -File \"{0}\" -BenchmarkAbOnly",
+                scriptPath);
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolvePwshExecutable();
+                psi.Arguments = args;
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
@@ -2423,6 +2506,68 @@ namespace Undervolty.App
                 WriteTextAtomic(Path.Combine(stateDir, "telemetry_consent.json"), json);
             }
             return info;
+        }
+
+        public static string NormalizeCloseAction(string closeAction)
+        {
+            if (string.IsNullOrEmpty(closeAction))
+            {
+                return UiPreferences.CloseActionAsk;
+            }
+            string trimmed = closeAction.Trim();
+            if (string.Equals(trimmed, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiPreferences.CloseActionExitResetCo;
+            }
+            if (string.Equals(trimmed, UiPreferences.CloseActionExitKeepCo, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiPreferences.CloseActionExitKeepCo;
+            }
+            if (string.Equals(trimmed, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiPreferences.CloseActionMinimizeToTray;
+            }
+            return UiPreferences.CloseActionAsk;
+        }
+
+        public static UiPreferences LoadUiPreferences(string stateDir)
+        {
+            UiPreferences prefs = new UiPreferences();
+            if (string.IsNullOrEmpty(stateDir))
+            {
+                return prefs;
+            }
+            string path = Path.Combine(stateDir, "ui_preferences.json");
+            IDictionary<string, object> d = ParseJsonObject(ReadTextShared(path));
+            if (d == null)
+            {
+                return prefs;
+            }
+
+            prefs.MinimizeToTray = GetBool(d, "minimizeToTray", true);
+            prefs.CloseAction = NormalizeCloseAction(GetString(d, "closeAction", UiPreferences.CloseActionAsk));
+            return prefs;
+        }
+
+        public static UiPreferences SaveUiPreferences(string stateDir, UiPreferences prefs)
+        {
+            UiPreferences normalized = new UiPreferences();
+            if (prefs != null)
+            {
+                normalized.MinimizeToTray = prefs.MinimizeToTray;
+                normalized.CloseAction = NormalizeCloseAction(prefs.CloseAction);
+            }
+
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                Dictionary<string, object> data = new Dictionary<string, object>();
+                data["minimizeToTray"] = normalized.MinimizeToTray;
+                data["closeAction"] = normalized.CloseAction;
+                data["updatedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                string json = CreateSerializer().Serialize(data);
+                WriteTextAtomic(Path.Combine(stateDir, "ui_preferences.json"), json);
+            }
+            return normalized;
         }
 
         public static List<SavedProfileEntry> LoadSavedProfiles(string profilesDir, CpuIdentity liveCpu)
