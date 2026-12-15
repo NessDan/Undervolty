@@ -1012,29 +1012,31 @@ startValues = $ccValues
     --red: #f87171; --purple: #a78bfa;
   }
   * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
   body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px; }
-  .wrap { max-width: 1320px; margin: 0 auto; }
+  .wrap { max-width: 1320px; width: 100%; margin: 0 auto; }
   h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
-  .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); max-width: 100%; overflow-wrap: anywhere; }
   .badge.ok { color: var(--green); border-color: rgba(52,211,153,.4); }
   .badge.run { color: var(--accent); border-color: rgba(56,189,248,.4); }
   .badge.err { color: var(--red); border-color: rgba(248,113,113,.5); }
   .badge.x3d { color: var(--amber); background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.45); }
   .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 2px 7px; }
   .progress-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; margin-bottom: 18px; }
-  .progress-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 8px; color: var(--muted); }
+  .progress-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; margin-bottom: 8px; color: var(--muted); }
   .progress-bar { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }
   .progress-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius: 999px; transition: width .3s ease; }
-  .alert-err { background: rgba(248,113,113,.12); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 14px 18px; margin-bottom: 20px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 22px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .alert-err { background: rgba(248,113,113,.12); border: 1px solid rgba(248,113,113,.45); color: #fecaca; border-radius: 12px; padding: 14px 18px; margin-bottom: 20px; overflow-wrap: anywhere; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; margin-bottom: 22px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; min-width: 0; max-width: 100%; }
   .kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .kpi-val { font-size: 25px; font-weight: 700; margin-top: 4px; }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  h2 { font-size: 17px; margin: 0 0 12px; color: #f8fafc; }
-  .two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 22px; }
-  @media (max-width: 920px) { .two-col { grid-template-columns: 1fr; } }
+  .kpi-val { font-size: 25px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+  h2 { font-size: 17px; margin: 0 0 12px; color: #f8fafc; overflow-wrap: anywhere; }
+  .two-col { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; margin-bottom: 22px; }
+  @media (max-width: 920px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
+  .table-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
@@ -1043,10 +1045,10 @@ startValues = $ccValues
   .co-pill { display: inline-block; padding: 2px 9px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.14); color: var(--green); }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
-  select { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 13px; }
+  select { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 13px; max-width: 100%; }
   svg { width: 100%; height: auto; display: block; }
   .mono { font-family: Consolas, 'Cascadia Mono', monospace; }
-  .bios-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #cbd5e1; }
+  .bios-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #cbd5e1; overflow-wrap: anywhere; word-break: break-word; }
   .bios-box ol { margin: 8px 0 0; padding-left: 20px; }
   .bios-box li { margin-bottom: 6px; }
   .sl-card { background: linear-gradient(135deg, rgba(56,189,248,.12), rgba(251,191,36,.12)); border: 1px solid rgba(251,191,36,.42); border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; }
@@ -1056,9 +1058,9 @@ startValues = $ccValues
   .sl-marker { position: absolute; top: -4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 3px solid #0b0f17; box-shadow: 0 0 12px rgba(255,255,255,.8); transform: translateX(-50%); }
   .sl-meta { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; color: #cbd5e1; }
   .next-card { background: linear-gradient(135deg, rgba(52,211,153,.11), rgba(56,189,248,.10)); border: 1px solid rgba(52,211,153,.45); border-radius: 12px; padding: 16px 18px; margin-bottom: 20px; }
-  .next-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; margin-top: 10px; }
-  @media (max-width: 920px) { .next-grid { grid-template-columns: 1fr; } }
-  .path-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; font-size: 13px; color: #cbd5e1; }
+  .next-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 16px; margin-top: 10px; }
+  @media (max-width: 920px) { .next-grid { grid-template-columns: minmax(0, 1fr); } }
+  .path-box { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; font-size: 13px; color: #cbd5e1; min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
   .path-box h3 { margin: 0 0 6px; font-size: 14px; color: #f8fafc; }
   .path-box ol { margin: 8px 0 0; padding-left: 18px; }
   .path-box li { margin-bottom: 5px; }
@@ -1068,7 +1070,8 @@ startValues = $ccValues
   .qr-cap { font-size: 10.5px; color: var(--muted); line-height: 1.3; }
   .co-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .co-chip { font-family: Consolas, monospace; font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: rgba(52,211,153,.14); border: 1px solid rgba(52,211,153,.35); color: #a7f3d0; }
-  code { background: #1e293b; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; }
+  code { background: #1e293b; color: #7dd3fc; padding: 1px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; word-break: break-word; }
+  @media (max-width: 600px) { body { padding: 12px; } .card { padding: 13px 14px; } h1 { font-size: 20px; } }
 </style>
 </head>
 <body>
@@ -1122,49 +1125,57 @@ startValues = $ccValues
 
   <div class="card" style="margin-bottom:22px;">
     <h2>Per-Core Summary &amp; __VENDOR__ BIOS Entry Table</h2>
-    <table id="coreTable">
-      <thead>
-        <tr>
-          <th>Core</th><th>CCD</th><th class="num">Slot</th><th class="num">CPPC</th>
-          <th class="num">Rough</th><th class="num">Stretch Knee</th>
-          <th class="num">Deep Isol.</th><th class="num">Combined</th>
-          <th class="num">Final (+__BUF__)</th><th>BIOS Entry</th>
-          <th class="num">1T Gain</th><th class="num">Crashes / Errors</th>
-        </tr>
-      </thead>
-      <tbody></tbody>
-    </table>
+    <div class="table-scroll">
+      <table id="coreTable">
+        <thead>
+          <tr>
+            <th>Core</th><th>CCD</th><th class="num">Slot</th><th class="num">CPPC</th>
+            <th class="num">Rough</th><th class="num">Stretch Knee</th>
+            <th class="num">Deep Isol.</th><th class="num">Combined</th>
+            <th class="num">Final (+__BUF__)</th><th>BIOS Entry</th>
+            <th class="num">1T Gain</th><th class="num">Crashes / Errors</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="two-col">
     <div class="card">
       <h2>Baseline vs Final Benchmarks</h2>
-      <table id="benchTable">
-        <thead><tr><th>Workload</th><th class="num">Baseline</th><th class="num">Final</th><th class="num">Delta</th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-scroll">
+        <table id="benchTable">
+          <thead><tr><th>Workload</th><th class="num">Baseline</th><th class="num">Final</th><th class="num">Delta</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
     <div class="card">
       <h2>Crash &amp; WHEA Recovery Log</h2>
-      <table id="crashTable">
-        <thead><tr><th>Time (UTC)</th><th>Phase</th><th>Core / CO</th><th>Cause</th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-scroll">
+        <table id="crashTable">
+          <thead><tr><th>Time (UTC)</th><th>Phase</th><th>Core / CO</th><th>Cause</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </div>
 
   <div class="card" id="historyCard" style="margin-bottom:22px;display:none;">
     <h2>Saved Local Tune History (<code>state\run_history.json</code>)</h2>
-    <table id="historyTable">
-      <thead>
-        <tr>
-          <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
-          <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
-          <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
-        </tr>
-      </thead>
-      <tbody></tbody>
-    </table>
+    <div class="table-scroll">
+      <table id="historyTable">
+        <thead>
+          <tr>
+            <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
+            <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
+            <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="card">

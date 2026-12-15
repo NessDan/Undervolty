@@ -450,7 +450,7 @@ function Build-AnonymousTelemetryPayload {
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '2.7.2'
+        appVersion          = '2.7.3'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
