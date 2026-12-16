@@ -1367,7 +1367,8 @@ namespace Undervolty.App
                 StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "state", "state.json"), abortNoiseJson);
                 StateService.WriteTextAtomic(
                     Path.Combine(vfThreeRoot, "state", "run_history.json"),
-                    "[{\"id\":\"h1\",\"completedUtc\":\"2026-12-10T11:49:14Z\",\"profileName\":\"Express\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"coMap\":\"0:-35,1:-35,2:-35,3:-35,4:-35,5:-35\",\"siliconTier\":\"Diamond Silicon\"}]");
+                    "[{\"id\":\"h-dup-1035\",\"completedUtc\":\"2026-12-16T16:57:18Z\",\"profileName\":\"Overnight\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"coMap\":\"0:-5,1:-10,2:-8,3:-10,4:-9,5:-7\",\"siliconTier\":\"eCLK Overclock (103.5 MHz)\"}," +
+                    "{\"id\":\"h1\",\"completedUtc\":\"2026-12-10T11:49:14Z\",\"profileName\":\"Express\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"coMap\":\"0:-35,1:-35,2:-35,3:-35,4:-35,5:-35\",\"siliconTier\":\"Diamond Silicon\"}]");
 
                 SiliconVfModel threeModel = SiliconPredictor.BuildModelFromDataRoot(vfThreeRoot, null, null, cpu8400, 103.5, -50, 5, 0, false);
                 SiliconVfPrediction pred1040 = SiliconPredictor.PredictAtBclk(threeModel, 104.0);
@@ -1382,6 +1383,9 @@ namespace Undervolty.App
                     pred1040.PredictedCores[3].PredFinal == -4 &&
                     pred1040.PredictedCores[4].PredFinal == -4 &&
                     pred1040.PredictedCores[5].PredFinal == -2 &&
+                    pred1040.PredictedCores[0].KillerStageIdx == 3 &&
+                    pred1040.PredictedCores[1].KillerStageIdx == 3 &&
+                    pred1040.PredictedCores[2].KillerStageIdx == 3 &&
                     pred1040.PredictedPeakFmaxMhz == 5148 &&
                     pred1040.ExceedsCeilingCores == 0 &&
                     string.Equals(pred1040.Confidence, "High", StringComparison.Ordinal);
@@ -1389,6 +1393,7 @@ namespace Undervolty.App
                 check(
                     threeModel.HasHistory &&
                     threeModel.KnotCount == 3 &&
+                    threeModel.RunCount == 4 &&
                     threeModel.InitialFmaxMhz == 4950 &&
                     vec1040Ok &&
                     Math.Abs(threeModel.SweetSpotZeroWeakestBclk - 104.0) < 0.01 &&

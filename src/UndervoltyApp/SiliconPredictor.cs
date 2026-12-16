@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Undervolty.App
@@ -735,6 +736,40 @@ namespace Undervolty.App
             return BuildModel(obs, targetCpu, liveBclkMhz, coMin, coMax, initialFmaxMhz, includeSimulated);
         }
 
+        private static string BuildObservationDedupKey(SiliconVfObservation o)
+        {
+            string tsKey = string.Empty;
+            if (!string.IsNullOrEmpty(o.TimestampUtc))
+            {
+                DateTime dt;
+                if (StateService.TryParseUtcTimestamp(o.TimestampUtc, out dt))
+                {
+                    tsKey = dt.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    string trimmed = o.TimestampUtc.Trim();
+                    tsKey = trimmed.Length >= 19 ? trimmed.Substring(0, 19) : trimmed;
+                }
+            }
+            StringBuilder coSig = new StringBuilder();
+            if (o.Cores != null)
+            {
+                for (int i = 0; i < o.Cores.Count; i++)
+                {
+                    if (i > 0) coSig.Append(',');
+                    coSig.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", o.Cores[i].LogicalCore, o.Cores[i].FinalCo);
+                }
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0:F2}|{1}|{2}|{3}",
+                o.BclkMhz,
+                (o.ProfileName ?? string.Empty).Trim().ToUpperInvariant(),
+                tsKey,
+                coSig.ToString());
+        }
+
         public static SiliconVfModel BuildModel(
             List<SiliconVfObservation> rawObservations,
             CpuIdentity targetCpu,
@@ -770,9 +805,9 @@ namespace Undervolty.App
                 }
             }
 
-            model.RunCount = filtered.Count;
             if (filtered.Count == 0)
             {
+                model.RunCount = 0;
                 model.HasHistory = false;
                 model.LivePrediction = PredictAtBclk(model, model.LiveBclkMhz, coMin, coMax, initialFmaxMhz);
                 return model;
@@ -787,12 +822,27 @@ namespace Undervolty.App
             // Sort candidates by priority (full stage data > profile depth > newest timestamp)
             filtered.Sort(CompareObservationPriority);
 
-            // Consolidate knots within |Δbclk| <= 0.12 MHz
-            List<SiliconVfObservation> knots = new List<SiliconVfObservation>();
+            // Deduplicate identical runs across state.json, profiles\*.json, and run_history.json
+            List<SiliconVfObservation> deduped = new List<SiliconVfObservation>(filtered.Count);
+            HashSet<string> seenRunKeys = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < filtered.Count; i++)
             {
                 SiliconVfObservation cand = filtered[i];
                 if (cand.PhysicalCores != model.PhysicalCores) continue;
+                string dedupKey = BuildObservationDedupKey(cand);
+                if (seenRunKeys.Add(dedupKey))
+                {
+                    deduped.Add(cand);
+                }
+            }
+
+            model.RunCount = deduped.Count;
+
+            // Consolidate knots within |Δbclk| <= 0.12 MHz
+            List<SiliconVfObservation> knots = new List<SiliconVfObservation>();
+            for (int i = 0; i < deduped.Count; i++)
+            {
+                SiliconVfObservation cand = deduped[i];
                 bool merged = false;
                 for (int k = 0; k < knots.Count; k++)
                 {
@@ -845,14 +895,22 @@ namespace Undervolty.App
 
             int nCores = model.PhysicalCores;
 
+            // Pre-parse knot UTC timestamps once for killer-stage tie-breaking
+            long[] knotTicks = new long[knots.Count];
+            for (int m = 0; m < knots.Count; m++)
+            {
+                DateTime dt;
+                knotTicks[m] = StateService.TryParseUtcTimestamp(knots[m].TimestampUtc, out dt) ? dt.Ticks : 0L;
+            }
+
             // Per-core relative strength ranking: coreRelDelta[i] = avg_m(finalCo[m,i] - avgFinal[m])
-            // and killerStage[i]: most frequent valid lastFailedStageIdx in 0..4 across knots
+            // and killerStage[i]: most frequent valid lastFailedStageIdx in 0..4 across knots (tie-break: newest UTC timestamp)
             for (int i = 0; i < nCores; i++)
             {
                 double relSum = 0.0;
                 int[] stageCounts = new int[5];
-                int[] stageLastKnot = new int[5];
-                for (int s = 0; s < 5; s++) stageLastKnot[s] = -1;
+                long[] stageLatestTicks = new long[5];
+                for (int s = 0; s < 5; s++) stageLatestTicks[s] = long.MinValue;
 
                 for (int m = 0; m < knots.Count; m++)
                 {
@@ -862,7 +920,10 @@ namespace Undervolty.App
                     if (fIdx >= 0 && fIdx <= 4)
                     {
                         stageCounts[fIdx]++;
-                        stageLastKnot[fIdx] = m;
+                        if (knotTicks[m] > stageLatestTicks[fIdx])
+                        {
+                            stageLatestTicks[fIdx] = knotTicks[m];
+                        }
                     }
                 }
 
@@ -870,14 +931,14 @@ namespace Undervolty.App
 
                 int bestStage = -1;
                 int bestCount = 0;
-                int bestKnot = -1;
+                long bestTicks = long.MinValue;
                 for (int s = 0; s < 5; s++)
                 {
                     if (stageCounts[s] > bestCount ||
-                        (stageCounts[s] > 0 && stageCounts[s] == bestCount && stageLastKnot[s] > bestKnot))
+                        (stageCounts[s] > 0 && stageCounts[s] == bestCount && stageLatestTicks[s] > bestTicks))
                     {
                         bestCount = stageCounts[s];
-                        bestKnot = stageLastKnot[s];
+                        bestTicks = stageLatestTicks[s];
                         bestStage = s;
                     }
                 }
