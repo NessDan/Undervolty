@@ -2497,12 +2497,54 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '2.7.3' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.3, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '2.7.3' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '2.7.4' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.4, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '2.7.4' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
     Assert-True ($webRawV270 -match 'Deferred \(Session 0\)' -and $webRawV270 -match 'isEclkOverclock' -and $webRawV270 -match 'equiv100AvgCo') "Start-WebDashboard.ps1 renders Deferred (Session 0) Cinebench rows and eCLK-aware Silicon Lottery V/F summary"
+
+    # 6. v2.7.4 Select-Phase2NextProbe: stock 100 MHz step taper at <= -20, eCLK 103.5 MHz immediate -5 taper, and conservative post-HARD_CRASH bisection
+    $s100_0  = Select-Phase2NextProbe -FailBound -41 -PassBound 5  -ZeroVerified $false -PassVerified $false -BclkMhz 100.0 -CoMin -40 -CoMax 5 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    $s100_1  = Select-Phase2NextProbe -FailBound -41 -PassBound 0  -ZeroVerified $true  -PassVerified $true  -BclkMhz 100.0 -CoMin -40 -CoMax 5 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    $s100_2  = Select-Phase2NextProbe -FailBound -41 -PassBound -10 -ZeroVerified $true -PassVerified $true  -BclkMhz 100.0 -CoMin -40 -CoMax 5 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    $s100_3  = Select-Phase2NextProbe -FailBound -41 -PassBound -20 -ZeroVerified $true -PassVerified $true  -BclkMhz 100.0 -CoMin -40 -CoMax 5 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    $s100_4  = Select-Phase2NextProbe -FailBound -41 -PassBound -25 -ZeroVerified $true -PassVerified $true  -BclkMhz 100.0 -CoMin -40 -CoMax 5 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    Assert-True ($s100_0.Probe -eq 0 -and $s100_0.IsZeroAnchor -and $s100_1.Probe -eq -10 -and $s100_2.Probe -eq -20 -and $s100_3.Probe -eq -25 -and $s100_4.Probe -eq -30) `
+        "Select-Phase2NextProbe on stock 100.0 MHz keeps 0 -> -10 -> -20 and tapers to -5 steps below -20 (got $($s100_0.Probe), $($s100_1.Probe), $($s100_2.Probe), $($s100_3.Probe), $($s100_4.Probe))"
+
+    $sEclk_1 = Select-Phase2NextProbe -FailBound -41 -PassBound 0   -ZeroVerified $true -PassVerified $true -BclkMhz 103.5 -CoMin -40 -CoMax 15 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    $sEclk_2 = Select-Phase2NextProbe -FailBound -41 -PassBound -20 -ZeroVerified $true -PassVerified $true -BclkMhz 103.5 -CoMin -40 -CoMax 15 -InitialProbe -10 -MaxStep 10 -Granularity 2
+    Assert-True ($sEclk_1.Probe -eq -5 -and $sEclk_1.EffectiveVfPass -eq -30 -and $sEclk_2.Probe -eq -25) `
+        "Select-Phase2NextProbe on eCLK 103.5 MHz tapers immediately to -5 steps (0 -> -5, -20 -> -25; got $($sEclk_1.Probe), $($sEclk_2.Probe))"
+
+    $sHardBisect = Select-Phase2NextProbe -FailBound -30 -PassBound -20 -ZeroVerified $true -PassVerified $true -FailWasHard $true  -BclkMhz 103.5 -CoMin -40 -CoMax 15 -MaxStep 10 -Granularity 2
+    $sSoftBisect = Select-Phase2NextProbe -FailBound -30 -PassBound -20 -ZeroVerified $true -PassVerified $true -FailWasHard $false -BclkMhz 103.5 -CoMin -40 -CoMax 15 -MaxStep 10 -Granularity 2
+    # Verify guaranteed convergence from (-30 [HARD], -20] when true stability sits at -23
+    $fSim = -30; $pSim = -20; $iters = 0; $hardTrace = @()
+    while (($pSim - $fSim) -gt 2 -and $iters -lt 10) {
+        $stepRes = Select-Phase2NextProbe -FailBound $fSim -PassBound $pSim -ZeroVerified $true -PassVerified $true -FailWasHard $true -BclkMhz 103.5 -CoMin -40 -CoMax 15 -MaxStep 10 -Granularity 2
+        $hardTrace += $stepRes.Probe
+        if ($stepRes.Probe -ge -23) { $pSim = $stepRes.Probe } else { $fSim = $stepRes.Probe }
+        $iters++
+    }
+    Assert-True ($sHardBisect.Probe -eq -23 -and $sSoftBisect.Probe -eq -25 -and $pSim -eq -23 -and ($pSim - $fSim) -le 2 -and $iters -le 5) `
+        "Select-Phase2NextProbe biases post-HARD_CRASH bisection conservatively (-23 vs soft -25) and terminates cleanly (trace=$($hardTrace -join ','), final=($fSim,$pSim])"
+
+    # 7. v2.7.4 Crash-safe telemetry flush & NUL-byte (\0) log sanitization
+    $nulTsRaw = ([string][char]0) * 16 + '2026-12-15T23:06:40.5879880Z'
+    $parsedNulTs = ConvertFrom-UtcTimestamp -Value $nulTsRaw
+    $nulCsvPath = $repV270Cfg.Paths.TelemetryCsv
+    New-Item -ItemType Directory -Force -Path (Split-Path -Path $nulCsvPath -Parent) | Out-Null
+    $corruptSeed = "TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV`n" +
+        (([string][char]0) * 12) + '2026-12-15T13:27:43.7748288Z,Phase2_BinarySearch,BS-Core3-CO-25,3,"isolated:3:-25",49.88,4950.0,4913.6,0.9927,1.2100'
+    [System.IO.File]::WriteAllText($nulCsvPath, $corruptSeed, [System.Text.UTF8Encoding]::new($false))
+    Write-TelemetryRow -Config $repV270Cfg -Phase 'Phase2_BinarySearch' -TestName 'BS-Core3-CO-23' -TargetCore '3' `
+        -CoMapStr 'isolated:3:-23' -TctlC 50.25 -ReportedMhz 4950.0 -EffectiveMhz 4914.0 -StretchRatio 0.9927 -VcoreV 1.2200
+    $phaseTempSum = Get-PhaseTemperatureSummary -Config $repV270Cfg -SinceUtc '2026-12-15T11:00:00Z'
+    $p2Stats = Get-Prop $phaseTempSum 'Phase2_BinarySearch' $null
+    Assert-True ($parsedNulTs.Year -eq 2026 -and $parsedNulTs.Hour -eq 23 -and $null -ne $p2Stats -and [int]$p2Stats.samples -eq 2 -and [double]$p2Stats.peakTempC -ge 50.2) `
+        "ConvertFrom-UtcTimestamp, Write-TelemetryRow (newline+flush), and Get-PhaseTemperatureSummary recover cleanly from crash-truncated NUL bytes (samples=$(Get-Prop $p2Stats 'samples' 0), peak=$(Get-Prop $p2Stats 'peakTempC' 0)C)"
 }
 finally {
     Remove-Item -Path $simV270Root -Recurse -Force -ErrorAction SilentlyContinue

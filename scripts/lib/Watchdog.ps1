@@ -853,6 +853,96 @@ function Get-NextSafeOffsetAboveFailedFloor {
     }
 }
 
+function Select-Phase2NextProbe {
+    param(
+        [Parameter(Mandatory)][int]$FailBound,
+        [Parameter(Mandatory)][int]$PassBound,
+        [bool]$ZeroVerified = $false,
+        [bool]$PassVerified = $false,
+        [bool]$BsInitialized = $false,
+        [bool]$IsNegSeeded = $false,
+        [Nullable[int]]$SeedOffset = $null,
+        [bool]$FailWasHard = $false,
+        [double]$BclkMhz = 100.0,
+        [int]$CoMin = -40,
+        [int]$CoMax = 5,
+        [int]$InitialProbe = -10,
+        [int]$MaxStep = 10,
+        [int]$Granularity = 2
+    )
+    $gran = [Math]::Max(1, $Granularity)
+    $effMaxStep = [Math]::Max(2, $MaxStep)
+    $taperStep = [Math]::Max($gran, [int][Math]::Ceiling($effMaxStep / 2.0))
+    $safeBclk = if ($BclkMhz -ge 95.0 -and $BclkMhz -le 135.0) { $BclkMhz } else { 100.0 }
+    $eclkShiftCo = if ($safeBclk -gt 100.25) { [int][Math]::Round(($safeBclk - 100.0) * 8.5) } else { 0 }
+    $effectiveVfPass = $PassBound - $eclkShiftCo
+    $effStepCap = if ($effectiveVfPass -le -20) { $taperStep } else { $effMaxStep }
+
+    $isZeroAnchor = $false
+    $markInitialized = $false
+
+    if (((-not $IsNegSeeded) -or (-not $PassVerified)) -and (-not $ZeroVerified) -and $FailBound -lt 0 -and $PassBound -ge 0) {
+        $probe = 0
+        $isZeroAnchor = $true
+        $markInitialized = $true
+    }
+    elseif (-not $PassVerified -and $FailBound -ge 0) {
+        $probe = $CoMax
+        $markInitialized = $true
+    }
+    elseif (-not $BsInitialized -and $IsNegSeeded -and $null -ne $SeedOffset) {
+        $seedVal = [int]$SeedOffset
+        $probe = if ($seedVal -le $CoMin) {
+            $CoMin
+        } else {
+            [Math]::Max($CoMin, [Math]::Min($PassBound - 1, $seedVal - $gran))
+        }
+        if ($probe -lt ($PassBound - $effStepCap)) {
+            $probe = [Math]::Max($CoMin, $PassBound - $effStepCap)
+        }
+        $markInitialized = $true
+    }
+    elseif ($FailBound -lt $CoMin) {
+        $baseStepDown = if ($PassBound -eq 0 -and $InitialProbe -lt 0) {
+            [Math]::Min($effMaxStep, [Math]::Max(2, [Math]::Abs($InitialProbe)))
+        } else {
+            $effMaxStep
+        }
+        $stepDown = [Math]::Min($baseStepDown, $effStepCap)
+        $probe = [Math]::Max($CoMin, $PassBound - $stepDown)
+        $markInitialized = $true
+    }
+    else {
+        $span = $PassBound - $FailBound
+        if (-not $PassVerified -and $span -le $gran) {
+            $probe = $PassBound
+        }
+        elseif ($FailWasHard -and $PassVerified -and $span -ge 4) {
+            $thirdStep = [Math]::Max([Math]::Min($gran, $span - 1), [int][Math]::Floor($span / 3.0))
+            $stepFromPass = [Math]::Min($span - 1, [Math]::Min($effStepCap, $thirdStep))
+            $probe = $PassBound - $stepFromPass
+        }
+        else {
+            $mid = [int][Math]::Floor(($FailBound + $PassBound) / 2.0)
+            if ($PassVerified -and $mid -lt ($PassBound - $effStepCap)) {
+                $probe = [Math]::Max($FailBound + 1, $PassBound - $effStepCap)
+            }
+            else {
+                $probe = $mid
+            }
+        }
+    }
+
+    $probe = [Math]::Max($FailBound + 1, [Math]::Min($CoMax, $probe))
+    return [PSCustomObject]@{
+        Probe           = [int]$probe
+        IsZeroAnchor    = [bool]$isZeroAnchor
+        MarkInitialized = [bool]$markInitialized
+        EffectiveVfPass = [int]$effectiveVfPass
+        EffectiveStep   = [int]$effStepCap
+    }
+}
+
 function Get-RapidRebootCooldownPlan {
     param(
         [AllowNull()][AllowEmptyCollection()][object[]]$CrashHistory = @(),

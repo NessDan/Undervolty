@@ -81,7 +81,7 @@ function Read-TextShared {
     $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
     try {
         $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
-        try { return $sr.ReadToEnd() }
+        try { return ($sr.ReadToEnd()).Replace([string][char]0, '') }
         finally { $sr.Dispose() }
     }
     finally {

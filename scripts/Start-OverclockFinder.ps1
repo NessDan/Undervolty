@@ -1487,6 +1487,7 @@ function New-InitialState {
             bsInitialized         = $false
             bsZeroVerified        = $false
             bsPassVerified        = $false
+            bsFailWasHard         = $false
             bsDone                = $false
             roughLimit            = $null
             # Phase 3 clock stretching map
@@ -2007,6 +2008,7 @@ function Record-FailureAndBackoff {
             Write-RunEvent -Config $cfg -Phase $Phase -EventType 'ANTI_BOOTLOOP' -Level 'WARN' `
                 -Message "Core $coreIdx reached $($cs.consecutiveCrashes) consecutive crashes; jumping safely upward toward CO=+$coMax (step=+$bootloopJump when >= 0)."
             $cs['bsFailBound'] = [Math]::Max(-1, [int](Get-Prop $cs 'bsFailBound' -1))
+            $cs['bsFailWasHard'] = $false
             $cs['bsPassBound'] = & $safeUp (Get-Prop $cs 'bsPassBound' 0)
             $cs['bsPassVerified'] = $false
             $cs['roughLimit'] = & $safeUp (Get-Prop $cs 'roughLimit' 0)
@@ -2065,7 +2067,14 @@ function Record-FailureAndBackoff {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed isolated Phase 2 probe even at maximum positive offset CO=$coMax ($Reason)"
                 }
-                if ($effFail -gt [int]$cs.bsFailBound) { $cs['bsFailBound'] = $effFail }
+                $prevFailB = [int](Get-Prop $cs 'bsFailBound' ([int]$State.hardware.coMin - 1))
+                if ($effFail -gt $prevFailB) { $cs['bsFailBound'] = $effFail }
+                if ($off -ge $effFail) {
+                    $cs['bsFailWasHard'] = [bool]$isHard
+                }
+                elseif ($effFail -gt $prevFailB -and (-not (Get-Prop $cs 'bsFailWasHard' $false))) {
+                    $cs['bsFailWasHard'] = $false
+                }
                 if ($effFail -ge [int]$cs.bsPassBound) {
                     $cs['bsPassBound'] = $coMax
                     $cs['bsPassVerified'] = $false
@@ -3000,6 +3009,8 @@ function Invoke-Phase2BinarySearch {
     $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -10)
     $maxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchMaxStep' 10))
     $isStartFromCurrent = [bool](Get-Prop $State 'startFromCurrentCo' $false)
+    $bclkRaw = [double](Get-Prop $State.hardware 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
+    $bclkVal = if ($bclkRaw -ge 95.0 -and $bclkRaw -le 135.0) { $bclkRaw } else { 100.0 }
 
     if ($Simulate -and $SimInjectPhase2ZeroFail) {
         $simS = Get-SmuSimulationState
@@ -3019,6 +3030,9 @@ function Invoke-Phase2BinarySearch {
         }
         if ($null -eq (Get-Prop $cs 'bsPassVerified' $null)) {
             $cs['bsPassVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $coMax) -lt $coMax))
+        }
+        if ($null -eq (Get-Prop $cs 'bsFailWasHard' $null)) {
+            $cs['bsFailWasHard'] = $false
         }
 
         Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
@@ -3055,57 +3069,19 @@ function Invoke-Phase2BinarySearch {
 
             $seedOff = Get-Prop $cs 'bsSeedOffset' $null
             $isNegSeeded = $isStartFromCurrent -and ($null -ne $seedOff) -and ([int]$seedOff -le 0)
-            $isZeroAnchor = $false
+            $failWasHard = [bool](Get-Prop $cs 'bsFailWasHard' $false)
 
-            # 3. Probe selection
-            if (-not $isNegSeeded -and (-not $zeroVerified) -and $failB -lt 0 -and $passB -ge 0) {
-                # Isolated CO=0 sanity anchor before probing negative offsets
-                $probe = 0
-                $isZeroAnchor = $true
-                $cs['bsInitialized'] = $true
-            }
-            elseif (-not $passVerified -and $failB -ge 0) {
-                # CO=0 (or positive offset) failed: anchor upper ceiling [1..coMax] in 1 shot with 0 negative crashes
-                $probe = $coMax
-                $cs['bsInitialized'] = $true
-            }
-            elseif (-not [bool](Get-Prop $cs 'bsInitialized' $false) -and $isNegSeeded) {
-                $seedVal = [int]$seedOff
-                $probe = if ($seedVal -le $coMin) {
-                    $coMin
-                } else {
-                    [Math]::Max($coMin, [Math]::Min($passB - 1, $seedVal - $gran))
-                }
-                if ($probe -lt ($passB - $maxStep)) {
-                    $probe = [Math]::Max($coMin, $passB - $maxStep)
-                }
-                $cs['bsInitialized'] = $true
-            }
-            elseif ($failB -lt $coMin) {
-                # Bounded descending staircase (never jumps deeper than maxStep before hitting a failure floor)
-                $stepDown = if ($passB -eq 0 -and $initProbe -lt 0) {
-                    [Math]::Min($maxStep, [Math]::Max(2, [Math]::Abs($initProbe)))
-                } else {
-                    $maxStep
-                }
-                $probe = [Math]::Max($coMin, $passB - $stepDown)
-                $cs['bsInitialized'] = $true
-            }
-            else {
-                # Bisection within (failB, passB]
-                if (-not $passVerified -and ($passB - $failB) -le $gran) {
-                    $probe = $passB
-                }
-                else {
-                    $mid = [int][Math]::Floor(($failB + $passB) / 2.0)
-                    if ($passVerified -and $mid -lt ($passB - $maxStep)) {
-                        $probe = [Math]::Max($failB + 1, $passB - $maxStep)
-                    }
-                    else {
-                        $probe = $mid
-                    }
-                }
-            }
+            # 3. Probe selection (V/F-aware descending step taper + conservative post-hard-crash bisection)
+            $sel = Select-Phase2NextProbe -FailBound $failB -PassBound $passB `
+                -ZeroVerified $zeroVerified -PassVerified $passVerified `
+                -BsInitialized ([bool](Get-Prop $cs 'bsInitialized' $false)) `
+                -IsNegSeeded $isNegSeeded -SeedOffset $seedOff `
+                -FailWasHard $failWasHard -BclkMhz $bclkVal `
+                -CoMin $coMin -CoMax $coMax -InitialProbe $initProbe `
+                -MaxStep $maxStep -Granularity $gran
+            $probe = [int]$sel.Probe
+            $isZeroAnchor = [bool]$sel.IsZeroAnchor
+            if ($sel.MarkInitialized) { $cs['bsInitialized'] = $true }
 
             # 4. Final clamp strictly above failB and within coMax
             $probe = [Math]::Max($failB + 1, [Math]::Min($coMax, $probe))

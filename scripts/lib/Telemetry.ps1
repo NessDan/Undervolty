@@ -165,6 +165,8 @@ function Get-PhaseTemperatureSummary {
             try { $sr.ReadToEnd() } finally { $sr.Dispose() }
         } finally { $fs.Dispose() }
         if ([string]::IsNullOrWhiteSpace($rawText)) { return $result }
+        $rawText = $rawText.Replace([string][char]0, '')
+        if ([string]::IsNullOrWhiteSpace($rawText)) { return $result }
 
         $rows = @($rawText | ConvertFrom-Csv)
         $acc = @{}
@@ -450,7 +452,7 @@ function Build-AnonymousTelemetryPayload {
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '2.7.3'
+        appVersion          = '2.7.4'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()

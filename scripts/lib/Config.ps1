@@ -330,7 +330,7 @@ function ConvertFrom-UtcTimestamp {
         return $Value.ToUniversalTime()
     }
     if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
-    $s = ([string]$Value).Trim()
+    $s = ([string]$Value).Replace([string][char]0, '').Trim()
     if ([string]::IsNullOrWhiteSpace($s)) { return $Default }
     try {
         $dto = [DateTimeOffset]::MinValue
@@ -455,8 +455,15 @@ function Write-TelemetryRow {
         [double]$VcoreV
     )
     $csvPath = $Config.Paths.TelemetryCsv
-    if (-not (Test-Path $csvPath)) {
-        Set-Content -Path $csvPath -Value 'TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV' -Encoding utf8NoBOM
+    $parent = Split-Path -Path $csvPath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and (-not (Test-Path -Path $parent))) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    if (Test-Path -Path $csvPath) {
+        $csvAttrs = [System.IO.File]::GetAttributes($csvPath)
+        if (($csvAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to append through NTFS reparse point/symlink: $csvPath"
+        }
     }
     $row = [string]::Format(
         [System.Globalization.CultureInfo]::InvariantCulture,
@@ -464,7 +471,27 @@ function Write-TelemetryRow {
         ([DateTime]::UtcNow.ToString('O')), $Phase, $TestName, $TargetCore, $CoMapStr,
         $TctlC, $ReportedMhz, $EffectiveMhz, $StretchRatio, $VcoreV
     )
-    Add-Content -Path $csvPath -Value $row -Encoding utf8NoBOM
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $fs = [System.IO.FileStream]::new($csvPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($fs.Length -eq 0) {
+            $payload = "TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV`n$row`n"
+            $bytes = $utf8NoBom.GetBytes($payload)
+            $fs.Write($bytes, 0, $bytes.Length)
+        }
+        else {
+            [void]$fs.Seek(-1, [System.IO.SeekOrigin]::End)
+            $lastByte = $fs.ReadByte()
+            [void]$fs.Seek(0, [System.IO.SeekOrigin]::End)
+            $prefix = if ($lastByte -ne 10) { "`n" } else { '' }
+            $bytes = $utf8NoBom.GetBytes("$prefix$row`n")
+            $fs.Write($bytes, 0, $bytes.Length)
+        }
+        $fs.Flush($true)
+    }
+    finally {
+        $fs.Dispose()
+    }
 }
 
 function Test-IsStoreMsixPwshPath {
