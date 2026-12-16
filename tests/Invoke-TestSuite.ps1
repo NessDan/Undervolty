@@ -26,6 +26,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1')
 . (Join-Path $repoRoot 'scripts\lib\Telemetry.ps1')
 . (Join-Path $repoRoot 'scripts\lib\ProfileVault.ps1')
+. (Join-Path $repoRoot 'scripts\lib\SiliconIntelligence.ps1')
 
 $script:Passed = 0
 $script:Failed = 0
@@ -2497,8 +2498,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '2.7.4' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.7.4, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '2.7.4' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '2.8.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.8.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '2.8.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
@@ -2548,6 +2549,283 @@ try {
 }
 finally {
     Remove-Item -Path $simV270Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10i. Silicon V/F Memory Engine, BCLK2 Sweet-Spot Solver & 4-Phase Smart Seeding (v2.8.0)
+# ==============================================================================
+Write-Host "`n=== 10i. Silicon V/F Memory Engine, Sweet-Spot Solver & 4-Phase Smart Seeding (v2.8.0) ===" -ForegroundColor Cyan
+
+$simV280Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v280-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV280Root | Out-Null
+
+    # 1. Physics V/F demand basis function Phi(b) exact values & Build-UndervoltyInstaller default v2.8.0 check
+    $phi100   = Get-VfDemandBasisCo -BclkMhz 100.0
+    $phi1025  = Get-VfDemandBasisCo -BclkMhz 102.5
+    $phi1035  = Get-VfDemandBasisCo -BclkMhz 103.5
+    $phi1055  = Get-VfDemandBasisCo -BclkMhz 105.5
+    Assert-True ([Math]::Abs($phi100 - 0.0) -lt 1e-9 -and [Math]::Abs($phi1025 - 20.0) -lt 1e-9 -and [Math]::Abs($phi1035 - 28.45) -lt 1e-9 -and [Math]::Abs($phi1055 - 48.05) -lt 1e-9) `
+        "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
+
+    $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'2\.8\.0'" -and $instRaw280 -match "'2\.8\.0\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 2.8.0 / 2.8.0.0"
+
+    # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
+    $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
+    $vfEmptyCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $vfEmptyDir
+    Initialize-WorkingDirectories -Config $vfEmptyCfg
+    $id8400Vf = [PSCustomObject]@{ CpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; Cpuid = '0x00A70F52'; PhysicalCores = 6 }
+
+    $mEmpty = Get-SiliconIntelligenceModel -Config $vfEmptyCfg -TargetIdentity $id8400Vf -TargetBclkMhz 104.0 -InitialFmaxMhz 4950
+    Assert-True ((-not $mEmpty.hasHistory) -and $mEmpty.knotCount -eq 0 -and $mEmpty.runCount -eq 0 -and $mEmpty.confidence -eq 'None' -and $mEmpty.predictedPeakFmaxMhz -eq 5148) `
+        "Get-SiliconIntelligenceModel returns HasHistory=false cleanly on 0 runs and computes 4950*1.04=5148 MHz"
+
+    $mkVfState = {
+        param([string]$cpuName, [string]$cpuid, [int[]]$finalCos, [double]$bclk, [string]$profName, [int]$buf, [string]$ts, [bool]$sim = $false, [string]$status = 'COMPLETED', [int]$killerIdx = -1, [Nullable[int]]$pptVal = 105)
+        $cDict = [ordered]@{}
+        for ($ci = 0; $ci -lt $finalCos.Count; $ci++) {
+            $fv = [int]$finalCos[$ci]
+            $cv = $fv - $buf
+            $dv = $cv - 1
+            $rv = $dv - 3
+            $cDict["$ci"] = [ordered]@{
+                logicalCore = $ci; ccd = 0; physicalSlot = $ci; cppcPerfRank = (200 - $ci * 4)
+                roughLimit = $rv; perfKnee = $dv; deepIsolatedLimit = $dv; combinedLimit = $cv
+                discoveredFinalCo = $fv; userAdjustCo = 0; finalRecommendedCo = $fv
+                lastFailedStageIdx = $killerIdx; hardCrashes = 0; softErrors = 0
+            }
+        }
+        return [ordered]@{
+            schemaVersion = 2; status = $status; profileName = $profName; safetyBufferCo = $buf; userSafetyAddCo = 0
+            bclkMhz = $bclk; simulated = $sim; startedUtc = $ts; updatedUtc = $ts; completedUtc = $ts
+            hardware = [ordered]@{
+                cpuName = $cpuName; cpuid = $cpuid; physicalCores = $finalCos.Count; logicalThreads = ($finalCos.Count * 2); ccds = 1
+                isX3d = $false; archGeneration = 'Zen4'; coMin = -40; coMax = $(if ($bclk -gt 100.5) { 15 } else { 5 })
+                bclkMhz = $bclk; initialFmaxMhz = 4950; truePeakFmaxMhz = [int][Math]::Round(4950 * ($bclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+                effectiveMaxTempC = 92.0; mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E'
+            }
+            pboEnvelope = [ordered]@{ selectedName = 'Tuned_105W'; ppt = $pptVal; tdc = 85; edc = 155; fmaxMhz = 4950; scalar = 1 }
+            cores = $cDict
+            finalBench = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 36500.0; peakTempC = 71.4 }; ycruncherMulti = [ordered]@{ computeTimeSec = 5.92; peakTempC = 73.6 } }
+            soak = [ordered]@{ cleanSecondsElapsed = 7200 }
+        }
+    }
+
+    $histTestState = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor' '0x00A70F52' @(15,13,13,13,12,13) 105.5 'Overnight' 1 '2026-12-15T10:00:00Z' $false 'COMPLETED' 3 105
+    $histEntry280 = Build-RunHistoryEntry -State $histTestState
+    Assert-True ($null -ne $histEntry280 -and [Math]::Abs([double]$histEntry280['bclkMhz'] - 105.5) -lt 0.001 -and [int]$histEntry280['truePeakFmaxMhz'] -eq 5222 -and [Math]::Abs([double]$histEntry280['peakTempC'] - 73.6) -lt 0.01 -and [int]$histEntry280['pboPpt'] -eq 105) `
+        "Build-RunHistoryEntry persists explicit bclkMhz=105.5, truePeakFmaxMhz=5222, peakTempC=73.6, pboPpt=105"
+
+    # 3. 1-run physics projection (100.0 -> 103.5 MHz within +-1 CO)
+    $vfOneDir = Join-Path $simV280Root 'vf_one'
+    $vfOneCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $vfOneDir
+    Initialize-WorkingDirectories -Config $vfOneCfg
+    $st100 = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor' '0x00A70F52' @(-36,-36,-36,-36,-36,-36) 100.0 'Overnight' 1 '2026-12-10T10:00:00Z' $false 'COMPLETED' 2 105
+    Save-JsonAtomic -Path $vfOneCfg.Paths.StateFile -Data $st100
+    $mOne100 = Get-SiliconIntelligenceModel -Config $vfOneCfg -TargetIdentity $id8400Vf -TargetBclkMhz 100.0
+    $pOne1035 = Get-SiliconCurvePrediction -Model $mOne100 -TargetBclkMhz 103.5 -InitialFmaxMhz 4950
+    Assert-True ($mOne100.hasHistory -and $mOne100.knotCount -eq 1 -and $mOne100.confidence -eq 'High' -and $mOne100.uncertaintyCo -eq 2 -and $pOne1035.confidence -eq 'Medium' -and $pOne1035.uncertaintyCo -eq 4 -and $pOne1035.predictedFinalCo[0] -eq -8 -and [Math]::Abs($pOne1035.predictedFinalCo[0] - (-7.55)) -le 1.0) `
+        "1-run single-knot physics model gives High/+-2 at 100.0 and projects 100.0(-36)->103.5(-8, Medium/+-4)"
+
+    # 4. 3-run multi-BCLK parity (100.0 / 103.5 / 105.5 -> 104.0 MHz), consolidation, hardware swap rejection, ABORTED/simulated filtering & ReportGenerator output
+    $vfMultiDir = Join-Path $simV280Root 'vf_multi'
+    $vfMultiCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $vfMultiDir
+    Initialize-WorkingDirectories -Config $vfMultiCfg
+
+    # (a) profiles\*.json: Overnight 100.0 MHz (full stage data, killer=2) + Express 100.05 MHz (should consolidate under Overnight 100.0!)
+    #     + Different CPU (9950X3D) profile (must be rejected!) + Simulated profile at 102.0 MHz (must be excluded when -IncludeSimulated is unset!)
+    $st100Exp = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor' '0x00A70F52' @(-34,-34,-34,-34,-34,-34) 100.05 'Express' 2 '2026-12-11T12:00:00Z' $false 'COMPLETED' 1 88
+    $stOtherCpu = & $mkVfState 'AMD Ryzen 9 9950X3D 16-Core Processor' '0x00B40F40' @(-20,-20,-20,-20,-20,-20) 104.0 'Overnight' 1 '2026-12-12T12:00:00Z' $false 'COMPLETED' 0 170
+    $stSimOnly = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor' '0x00A70F52' @(-10,-10,-10,-10,-10,-10) 102.0 'Overnight' 1 '2026-12-12T14:00:00Z' $true 'COMPLETED' 0 105
+    Save-NamedProfile -Config $vfMultiCfg -State $st100 -Name 'Stock 100 Overnight' -BclkMhz 100.0 | Out-Null
+    Save-NamedProfile -Config $vfMultiCfg -State $st100Exp -Name 'Stock 100.05 Express' -BclkMhz 100.05 | Out-Null
+    Save-NamedProfile -Config $vfMultiCfg -State $stOtherCpu -Name 'Other 9950X3D' -BclkMhz 104.0 | Out-Null
+    Save-NamedProfile -Config $vfMultiCfg -State $stSimOnly -Name 'Sim 102 Only' -BclkMhz 102.0 | Out-Null
+
+    # (b) state\run_history.json: legacy 103.5 MHz entry (no explicit bclkMhz -> parsed from siliconTier regex!) + ABORTED entry (must be rejected!)
+    $hist1035 = @(
+        [ordered]@{
+            id = 'Overnight|2026-12-13T10:00:00|1035'
+            completedUtc = '2026-12-13T10:00:00Z'; profileName = 'Overnight'
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6
+            safetyBufferCo = 1; avgFinalCo = -7.7; coMap = '0:-5,1:-9,2:-8,3:-9,4:-9,5:-6'
+            siliconTier = 'eCLK Overclock (103.5 MHz)'; soakHours = 3.0; hardCrashes = 0; softErrors = 0
+        },
+        [ordered]@{
+            id = 'Aborted|2026-12-14T10:00:00|bad'
+            status = 'ABORTED_BASELINE_UNSTABLE'; completedUtc = '2026-12-14T10:00:00Z'; profileName = 'Overnight'
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6
+            bclkMhz = 104.5; safetyBufferCo = 1; avgFinalCo = 0.0; coMap = '0:0,1:0,2:0,3:0,4:0,5:0'
+        }
+    )
+    Save-JsonAtomic -Path (Join-Path $vfMultiCfg.Paths.StateDir 'run_history.json') -Data $hist1035
+
+    # (c) current state\state.json: COMPLETED 105.5 MHz Overnight (killer=2 so frequency 2x wins across knots)
+    $st1055 = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor' '0x00A70F52' @(15,13,13,13,12,13) 105.5 'Overnight' 1 '2026-12-15T10:00:00Z' $false 'COMPLETED' 2 105
+    Save-JsonAtomic -Path $vfMultiCfg.Paths.StateFile -Data $st1055
+
+    $mMulti = Get-SiliconIntelligenceModel -Config $vfMultiCfg -TargetIdentity $id8400Vf -TargetBclkMhz 104.0 -InitialFmaxMhz 4950
+    $pMulti1040Alias = Predict-SiliconCurveAtBclk -Model $mMulti -TargetBclkMhz 104.0 -InitialFmaxMhz 4950
+    $pMulti1060 = Get-SiliconCurvePrediction -Model $mMulti -TargetBclkMhz 106.0 -InitialFmaxMhz 4950
+
+    $pred1040Str = ($mMulti.predictedFinalCo -join ',')
+    $strongStr = ($mMulti.strongestCores -join ',')
+    $bottleStr = ($mMulti.bottleneckCores -join ',')
+    $bclksStr = ($mMulti.sourceBclks -join ',')
+
+    Assert-True ($mMulti.hasHistory -and $mMulti.knotCount -eq 3 -and $mMulti.runCount -eq 4 -and $bclksStr -eq '100,103.5,105.5' -and $mMulti.killerStageByCore[0] -eq 2) `
+        "3-BCLK consolidation keeps 3 knots [100,103.5,105.5] across 4 runs, filters 9950X3D/ABORTED/simulated, and tracks killerStage=2 (knots=$($mMulti.knotCount), runs=$($mMulti.runCount), bclks=[$bclksStr])"
+    Assert-True ($pred1040Str -eq '0,-4,-3,-4,-4,-2' -and $mMulti.confidence -eq 'High' -and $mMulti.uncertaintyCo -eq 2 -and $mMulti.predictedPeakFmaxMhz -eq 5148 -and (($pMulti1040Alias.predictedFinalCo -join ',') -eq $pred1040Str)) `
+        "Multi-knot interpolation at 104.0 MHz matches exact cross-language parity [0,-4,-3,-4,-4,-2], High/+-2, 5148 MHz (got [$pred1040Str])"
+    Assert-True ($mMulti.sweetSpotZeroWeakestBclk -eq 104.0 -and $mMulti.sweetSpotZeroMeanBclk -ge 104.2 -and $mMulti.sweetSpotZeroMeanBclk -le 104.3 -and $mMulti.ceilingLimitBclk -eq 105.6 -and $strongStr -eq '4,1' -and $bottleStr -eq '0') `
+        "Sweet-spot solver & core ranking match cross-language parity (weakest=$($mMulti.sweetSpotZeroWeakestBclk), mean=$($mMulti.sweetSpotZeroMeanBclk), ceil=$($mMulti.ceilingLimitBclk), strong=[$strongStr], bottle=[$bottleStr])"
+    Assert-True ($pMulti1060.confidence -eq 'Medium-High' -and $pMulti1060.uncertaintyCo -eq 3 -and $pMulti1060.exceedsCeilingCores -ge 1 -and $pMulti1060.predictedCores[0].unclampedFinal -gt 15 -and $pMulti1060.predictedCores[0].predFinal -eq 15) `
+        "Extrapolation at 106.0 MHz flags ExceedsCeilingCores=$($pMulti1060.exceedsCeilingCores) with Medium-High/+-3 and clamps SMU target to +15"
+
+    # CPU-swap rejection: querying model for 9800X3D against 8400F history must return HasHistory=false!
+    $mSwapReject = Get-SiliconIntelligenceModel -Config $vfMultiCfg -TargetIdentity ([PSCustomObject]@{ CpuName = 'AMD Ryzen 7 9800X3D 8-Core Processor'; Cpuid = '0x00B40F40'; PhysicalCores = 8 }) -TargetBclkMhz 100.0
+    Assert-True ((-not $mSwapReject.hasHistory) -and $mSwapReject.knotCount -eq 0) `
+        "Get-SiliconIntelligenceModel strictly rejects mismatched CPU identity (9800X3D vs 8400F -> HasHistory=false)"
+
+    # ReportGenerator.ps1 renders Silicon V/F Memory & Sweet-Spot section in FINAL_REPORT.md & dashboard.html when >= 1 run exists, and omits when 0 runs exist
+    $vfRepArt = Export-FinalArtifacts -Config $vfMultiCfg -State $st1055
+    $vfRepMd = Get-Content -Path $vfRepArt.MarkdownReport -Raw
+    $vfRepHtml = Get-Content -Path $vfRepArt.HtmlDashboard -Raw
+    Assert-True ($vfRepMd -match 'Silicon V/F Memory & BCLK2 Sweet-Spot Summary' -and $vfRepMd -match '104\.0 MHz' -and $vfRepMd -match '104\.3 MHz' -and $vfRepHtml -match 'siliconVfCard' -and $vfRepHtml -match '"sweetSpotZeroWeakestBclk":104') `
+        "ReportGenerator.ps1 embeds Silicon V/F Memory & BCLK2 Sweet-Spot summary in FINAL_REPORT.md and dashboard.html when >= 1 run exists"
+
+    $vfZeroRepDir = Join-Path $simV280Root 'vf_zero_rep'
+    $vfZeroRepCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $vfZeroRepDir
+    Initialize-WorkingDirectories -Config $vfZeroRepCfg
+    $stZeroSim = & $mkVfState 'AMD Ryzen 7 9800X3D 8-Core Processor' '0x00B40F40' @(-30,-30,-30,-30,-30,-30,-30,-30) 100.0 'Overnight' 1 '2026-12-15T10:00:00Z' $true 'COMPLETED' -1 125
+    $vfZeroArt = Export-FinalArtifacts -Config $vfZeroRepCfg -State $stZeroSim
+    $vfZeroMd = Get-Content -Path $vfZeroArt.MarkdownReport -Raw
+    Assert-True ($vfZeroMd -notmatch 'Silicon V/F Memory & BCLK2 Sweet-Spot Summary') `
+        "ReportGenerator.ps1 omits Silicon V/F Memory section when 0 prior runs exist on disk for this CPU"
+
+    # 5. AST-extracted Record-FailureAndBackoff tests: Phase 4 bonus deeper probe zero-retest lock & Phase 5 VF-aware unattributed backoff
+    $orchAst280 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $recFailAst280 = $orchAst280.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst280 = $orchAst280.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $vfBackoffScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($addFailAst280.Extent.Text)
+$($recFailAst280.Extent.Text)
+
+# Case A: Phase 4 bonus deeper probe at -30 fails (HARD_CRASH +2 -> -28 >= vfLastVerifiedDeepCo -28) -> locks -28 immediately!
+`$stBonus = @{
+    hardware = @{ coMax = 5; physicalCores = 1 }; crashHistory = @()
+    cores = @{ '0' = @{ hardCrashes = 0; consecutiveCrashes = 0; softErrors = 0; deepCandidate = -30; deepStageIdx = 0; stageOrder = @(0,1,2,3,4); deepDone = `$false; deepIsolatedLimit = `$null; combinedCandidate = `$null; vfDeepRaisedFromKnee = `$true; vfLastVerifiedDeepCo = -28; failedOffsets = @() } }
+}
+Record-FailureAndBackoff -State `$stBonus -Phase 'Phase4_DeepIsolated' -Reason 'bonus deeper fail' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset -30 -FailedStageIdx 0
+
+# Case B: Phase 5 unattributed failure sorts eligible cores by (combinedCandidate - vfPredComb) asc, tie-break raw combinedCandidate asc
+`$stP5 = @{
+    hardware = @{ coMax = 5; physicalCores = 3 }; crashHistory = @()
+    combined = @{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0 }
+    cores = @{
+        '0' = @{ combinedCandidate = -20; vfPredComb = -15; failedOffsets = @() } # diff = -5 (pushed furthest past V/F!)
+        '1' = @{ combinedCandidate = -30; vfPredComb = -31; failedOffsets = @() } # diff = +1 (safer than V/F!)
+        '2' = @{ combinedCandidate = -26; vfPredComb = -24; failedOffsets = @() } # diff = -2 (2nd furthest)
+    }
+}
+Record-FailureAndBackoff -State `$stP5 -Phase 'Phase5_CombinedValidation' -Reason 'unattributed combined fail' -ErrorType 'CALC_ERROR' -AttributedCore -1
+
+return [PSCustomObject]@{
+    BonusLocked = [bool]`$stBonus.cores['0'].deepDone
+    BonusLimit  = [int]`$stBonus.cores['0'].deepIsolatedLimit
+    BonusRaised = [bool]`$stBonus.cores['0'].vfDeepRaisedFromKnee
+    P5Core0     = [int]`$stP5.cores['0'].combinedCandidate
+    P5Core1     = [int]`$stP5.cores['1'].combinedCandidate
+    P5Core2     = [int]`$stP5.cores['2'].combinedCandidate
+}
+"@
+    $vfBoRes = & ([scriptblock]::Create($vfBackoffScript)) $cfgStandard
+    Assert-True ($vfBoRes.BonusLocked -and $vfBoRes.BonusLimit -eq -28 -and (-not $vfBoRes.BonusRaised)) `
+        "Phase 4 bonus deeper probe failure immediately locks vfLastVerifiedDeepCo=-28 with zero redundant re-test"
+    Assert-True ($vfBoRes.P5Core0 -eq -19 -and $vfBoRes.P5Core2 -eq -25 -and $vfBoRes.P5Core1 -eq -30) `
+        "Phase 5 unattributed failure backs off cores pushed furthest past vfPredComb (Core 0: -20->-19, Core 2: -26->-25, Core 1 untouched at -30)"
+
+    # 6. End-to-End -Simulate 4-Phase Smart Seeding (negative/stock prediction + killer-first pre-order + Phase 2 safeEntry jump + Phase 4 deep seed/bonus + -IgnoreSiliconHistory)
+    $vfSimNegDir = Join-Path $simV280Root 'vf_sim_neg'
+    $vfSimNegCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $vfSimNegDir
+    Initialize-WorkingDirectories -Config $vfSimNegCfg
+    # Seed prior simulated run on exact simulated 8400F CPU (true sim limits: -32,-26,-38,-22,-35,-28; knees: -30,-26,-32,-22,-34,-28; combinedPenalty: 2,0,2,0,1,0)
+    # Give Core 0 lastFailedStageIdx=3, Core 4 intentionally optimistic deep/comb (-28/-24 vs knee -34) to exercise Phase 4 SILICON_VF_DEEP_SEED + bonus deeper probe + Phase 5 SILICON_VF_COMBINED_SEED!
+    $priorSimNeg = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]' '0x00A70F52' @(-28,-24,-30,-20,-22,-26) 100.0 'Overnight' 1 '2026-12-14T08:00:00Z' $true 'COMPLETED' 3 105
+    $priorSimNeg.cores['4']['deepIsolatedLimit'] = -28
+    $priorSimNeg.cores['4']['combinedLimit'] = -24
+    $priorSimNeg.cores['4']['roughLimit'] = -34
+    Save-NamedProfile -Config $vfSimNegCfg -State $priorSimNeg -Name 'Sim 8400F Stock Seed' -BclkMhz 100.0 | Out-Null
+
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Standard -Fresh -Simulate -SkipBootGrace `
+        -RuntimeRootOverride $vfSimNegDir *> $null
+    $vfNegExit = $LASTEXITCODE
+    $vfNegState = Read-JsonShared -Path $vfSimNegCfg.Paths.StateFile -AsHashtable
+    $vfNegEvents = @(Get-Content -Path $vfSimNegCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+
+    $hadModelLoaded = @($vfNegEvents | Where-Object { $_.eventType -eq 'SILICON_VF_MODEL_LOADED' }).Count -ge 1
+    $hadDeepSeed    = @($vfNegEvents | Where-Object { $_.eventType -eq 'SILICON_VF_DEEP_SEED' }).Count -ge 1
+    $hadBonusProbe  = @($vfNegEvents | Where-Object { $_.eventType -eq 'SILICON_VF_DEEP_BONUS_PROBE' }).Count -ge 1
+    $hadCombSeed    = @($vfNegEvents | Where-Object { $_.eventType -eq 'SILICON_VF_COMBINED_SEED' }).Count -ge 1
+    $c2VfProbes = @($vfNegEvents |
+        Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 2 isolated probe at CO=(-?\d+)' } |
+        ForEach-Object { [int]$Matches[1] })
+    # Core 2 predicted final ~ -29 (Standard +2 buf vs Overnight +1) -> safeEntry = -26 -> jumps straight 0 -> -26 (skipping -10 and -20!)
+    $c2JumpedDirect = ($c2VfProbes.Count -ge 2 -and $c2VfProbes[0] -eq 0 -and $c2VfProbes[1] -le -20)
+    $c0PreOrdered = ([int]$vfNegState.cores.'0'.vfKillerStageIdx -eq 3 -and [int]@($vfNegState.cores.'0'.stageOrder)[0] -eq 3)
+
+    Assert-True ($vfNegExit -eq 0 -and $vfNegState.status -eq 'COMPLETED' -and [bool]$vfNegState.siliconVfSeed.enabled -and $hadModelLoaded -and $c0PreOrdered) `
+        "4-phase simulated run loads Silicon V/F Memory (SILICON_VF_MODEL_LOADED), pre-orders stageOrder[0]=3, and completes (exit=$vfNegExit)"
+    Assert-True ($c2JumpedDirect) `
+        "Phase 2 smart seeding verifies CO=0 anchor then jumps straight to safeEntry (Core 2 probes: $($c2VfProbes -join ', '))"
+    Assert-True ($hadDeepSeed -and $hadBonusProbe -and $hadCombSeed -and [int]$vfNegState.cores.'4'.deepIsolatedLimit -le -32) `
+        "Phase 4 smart deep seed + zero-loss bonus deeper probe & Phase 5 combined seed execute cleanly (deepSeed=$hadDeepSeed, bonus=$hadBonusProbe, combSeed=$hadCombSeed, Core4 deep=$($vfNegState.cores.'4'.deepIsolatedLimit))"
+
+    # 6b. -IgnoreSiliconHistory disables seeding in the same directory and restores stock 0 -> -10 Phase 2 staircase!
+    $evCountBeforeIgnore = @(Get-Content -Path $vfSimNegCfg.Paths.EventsLog).Count
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate -SkipBootGrace `
+        -IgnoreSiliconHistory -RuntimeRootOverride $vfSimNegDir *> $null
+    $vfIgnExit = $LASTEXITCODE
+    $vfIgnState = Read-JsonShared -Path $vfSimNegCfg.Paths.StateFile -AsHashtable
+    $allIgnLines = @(Get-Content -Path $vfSimNegCfg.Paths.EventsLog)
+    $ignNewEvents = @($allIgnLines[$evCountBeforeIgnore..($allIgnLines.Count - 1)] | ForEach-Object { $_ | ConvertFrom-Json })
+    $ignHadModelLoaded = @($ignNewEvents | Where-Object { $_.eventType -eq 'SILICON_VF_MODEL_LOADED' }).Count -gt 0
+    $ignC2Probes = @($ignNewEvents |
+        Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 2 isolated probe at CO=(-?\d+)' } |
+        ForEach-Object { [int]$Matches[1] })
+    Assert-True ($vfIgnExit -eq 0 -and (-not [bool]$vfIgnState.siliconVfSeed.enabled) -and (-not $ignHadModelLoaded) -and $ignC2Probes.Count -ge 2 -and $ignC2Probes[0] -eq 0 -and $ignC2Probes[1] -eq -10) `
+        "-IgnoreSiliconHistory cleanly bypasses V/F seeding and restores stock 0 -> -10 Phase 2 staircase (Core 2 probes: $($ignC2Probes -join ', '))"
+
+    # 6c. High-eCLK positive prediction (vfPredFinal > 2): Phase 2 anchors at safePosAnchor > 0 BEFORE CO=0 (0 CO=0 crashes!)
+    $vfSimPosDir = Join-Path $simV280Root 'vf_sim_pos'
+    $vfSimPosCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $vfSimPosDir
+    Initialize-WorkingDirectories -Config $vfSimPosCfg
+    $priorSimPos = & $mkVfState 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]' '0x00A70F52' @(10,8,9,8,8,9) 105.5 'Express' 2 '2026-12-15T08:00:00Z' $true 'COMPLETED' -1 105
+    Save-NamedProfile -Config $vfSimPosCfg -State $priorSimPos -Name 'Sim 8400F eCLK 105.5' -BclkMhz 105.5 | Out-Null
+
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate -SkipBootGrace `
+        -SimBclkMhz 105.5 -RuntimeRootOverride $vfSimPosDir *> $null
+    $vfPosExit = $LASTEXITCODE
+    $vfPosState = Read-JsonShared -Path $vfSimPosCfg.Paths.StateFile -AsHashtable
+    $vfPosEvents = @(Get-Content -Path $vfSimPosCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $posC0Probes = @($vfPosEvents |
+        Where-Object { $_.phase -eq 'Phase2_BinarySearch' -and $_.eventType -eq 'PROBE' -and $_.message -match '^Core 0 isolated probe at CO=(-?\d+)' } |
+        ForEach-Object { [int]$Matches[1] })
+    Assert-True ($vfPosExit -eq 0 -and $vfPosState.status -eq 'COMPLETED' -and [bool]$vfPosState.siliconVfSeed.enabled -and $posC0Probes.Count -ge 1 -and $posC0Probes[0] -gt 0 -and ($posC0Probes -notcontains 0)) `
+        "High-eCLK positive V/F prediction anchors Phase 2 at safePosAnchor=$($posC0Probes[0]) (>0) with ZERO CO=0 probes (Core 0 probes: $($posC0Probes -join ', '), exit=$vfPosExit)"
+}
+finally {
+    Remove-Item -Path $simV280Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

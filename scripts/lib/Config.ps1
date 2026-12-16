@@ -1345,9 +1345,51 @@ function Build-RunHistoryEntry {
     $soakObj = Get-Prop $State 'soak' $null
     $soakHrs = [Math]::Round(([double](Get-Prop $soakObj 'cleanSecondsElapsed' 0.0)) / 3600.0, 2)
     $finBench = Get-Prop $State 'finalBench' $null
-    $acOps = Get-Prop (Get-Prop $finBench 'allCoreBench' $null) 'totalScoreOpsPerSec' $null
-    $yc250 = Get-Prop (Get-Prop $finBench 'ycruncherMulti' $null) 'computeTimeSec' $null
+    $acObj = Get-Prop $finBench 'allCoreBench' $null
+    $ycObj = Get-Prop $finBench 'ycruncherMulti' $null
+    $acOps = Get-Prop $acObj 'totalScoreOpsPerSec' $null
+    $yc250 = Get-Prop $ycObj 'computeTimeSec' $null
+    $peakTempRaw = Get-Prop $ycObj 'peakTempC' (Get-Prop $acObj 'peakTempC' $null)
+    $peakTempC = if ($null -ne $peakTempRaw -and [double]$peakTempRaw -gt 0.0) { [Math]::Round([double]$peakTempRaw, 1) } else { $null }
+    $pboObj = Get-Prop $State 'pboEnvelope' $null
+    $pboPptRaw = if ($null -ne $pboObj) { Get-Prop $pboObj 'ppt' $null } else { $null }
+    $pboPpt = if ($null -ne $pboPptRaw) { [int]$pboPptRaw } else { $null }
     $slObj = Get-Prop $State 'siliconLottery' $null
+    $slTierStr = [string](Get-Prop $slObj 'tier' '')
+
+    $bclkVal = 100.0
+    $bclkResolved = $false
+    foreach ($rawB in @((Get-Prop $hw 'bclkMhz' $null), (Get-Prop $State 'bclkMhz' $null), (Get-Prop $slObj 'bclkMhz' $null))) {
+        if ($null -eq $rawB) { continue }
+        $parsedB = 0.0
+        if ([double]::TryParse([string]$rawB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedB) -and
+            (-not [double]::IsNaN($parsedB)) -and (-not [double]::IsInfinity($parsedB)) -and $parsedB -ge 95.0 -and $parsedB -le 120.0) {
+            $bclkVal = [Math]::Round($parsedB, 3)
+            $bclkResolved = $true
+            break
+        }
+    }
+    if ((-not $bclkResolved) -and (-not [string]::IsNullOrWhiteSpace($slTierStr))) {
+        $mTierBclk = [regex]::Match($slTierStr, 'eCLK Overclock \(([0-9]+(?:\.[0-9]+)?)\s*MHz\)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($mTierBclk.Success) {
+            $parsedTB = 0.0
+            if ([double]::TryParse($mTierBclk.Groups[1].Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedTB) -and $parsedTB -ge 95.0 -and $parsedTB -le 120.0) {
+                $bclkVal = [Math]::Round($parsedTB, 3)
+            }
+        }
+    }
+
+    $truePeakFmax = $null
+    $tpfRaw = Get-Prop $hw 'truePeakFmaxMhz' (Get-Prop $slObj 'truePeakFmaxMhz' $null)
+    if ($null -ne $tpfRaw -and [double]$tpfRaw -gt 0.0) {
+        $truePeakFmax = [int][Math]::Round([double]$tpfRaw, [System.MidpointRounding]::AwayFromZero)
+    }
+    else {
+        $initFmaxRaw = Get-Prop $hw 'initialFmaxMhz' (Get-Prop $pboObj 'fmaxMhz' $null)
+        if ($null -ne $initFmaxRaw -and [double]$initFmaxRaw -gt 0.0) {
+            $truePeakFmax = [int][Math]::Round(([double]$initFmaxRaw) * ($bclkVal / 100.0), [System.MidpointRounding]::AwayFromZero)
+        }
+    }
 
     $keyTs = if ($completedIso.Length -ge 19) { $completedIso.Substring(0, 19) } else { $completedIso }
     $entryKey = "$profName|$keyTs|$($coPairs -join ',')"
@@ -1361,15 +1403,19 @@ function Build-RunHistoryEntry {
         cpuName             = $cpuName
         cpuid               = $cpuid
         physicalCores       = $physCores
+        bclkMhz             = $bclkVal
+        truePeakFmaxMhz     = $truePeakFmax
         safetyBufferCo      = $buf
         avgFinalCo          = $avgCo
         coMap               = ($coPairs -join ',')
         soakHours           = $soakHrs
         allCoreOpsPerSec    = if ($null -ne $acOps) { [Math]::Round([double]$acOps, 1) } else { $null }
         yc250mSec           = if ($null -ne $yc250) { [Math]::Round([double]$yc250, 3) } else { $null }
+        peakTempC           = $peakTempC
+        pboPpt              = $pboPpt
         hardCrashes         = $totHard
         softErrors          = $totSoft
-        siliconTier         = [string](Get-Prop $slObj 'tier' '')
+        siliconTier         = $slTierStr
         siliconTopPercent   = Get-Prop $slObj 'topPercent' $null
         archivedApplyScript = $ArchivedApplyScript
     }

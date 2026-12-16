@@ -37,6 +37,7 @@ param(
     [switch]$IncludeCinebench,
     [switch]$BenchmarkAbOnly,
     [switch]$StartFromCurrentCo,
+    [switch]$IgnoreSiliconHistory,
     [switch]$Simulate,
     [switch]$SimIsX3d,
     [switch]$SimDualCcd,
@@ -65,6 +66,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 . (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
+. (Join-Path $PSScriptRoot 'lib\SiliconIntelligence.ps1')
 
 $cfg = if ($ConfigPath) {
     Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
@@ -808,7 +810,8 @@ function Ensure-BackgroundWebDashboard {
                     (Join-Path $PSScriptRoot 'lib\QrCode.ps1'),
                     (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1'),
                     (Join-Path $PSScriptRoot 'lib\Telemetry.ps1'),
-                    (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
+                    (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1'),
+                    (Join-Path $PSScriptRoot 'lib\SiliconIntelligence.ps1')
                 )
                 $newestScriptUtc = [DateTime]::MinValue
                 foreach ($wp in $watchedPaths) {
@@ -1053,6 +1056,10 @@ function Convert-StateForProfileUpgrade {
         $cs['discoveredFinalCo'] = $null
         $cs['userAdjustCo'] = 0
         $cs['finalRecommendedCo'] = $null
+        $cs['vfDeepSeedEvaluated'] = $true
+        $cs['vfDeepRaisedFromKnee'] = $false
+        $cs['vfLastVerifiedDeepCo'] = $null
+        $cs['vfCombSeedEvaluated'] = $true
         $cs['consecutiveCrashes'] = 0
     }
 
@@ -1115,6 +1122,7 @@ function Ensure-ResumeScheduledTask {
         $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptFull`" -Profile $Profile -ResumeOnly"
         if ($IncludeCinebench -or (Get-EffectiveIncludeCinebench -State $State)) { $argStr += ' -IncludeCinebench' }
         if ($StartFromCurrentCo) { $argStr += ' -StartFromCurrentCo' }
+        if ($IgnoreSiliconHistory) { $argStr += ' -IgnoreSiliconHistory' }
 
         $taskAction = New-ScheduledTaskAction -Execute $quotedPwsh `
             -Argument $argStr `
@@ -1443,6 +1451,46 @@ function New-InitialState {
             -Message ("Non-100 MHz eCLK/BCLK detected ({0:F2} MHz): effective peak FMax = {1} MHz (SMU FMax {2} MHz x {0:F2}/100); positive CO ceiling = +{3}." -f $liveBclk, $truePeakFmaxMhz, $initialFmax, $coMax)
     }
 
+    # Query Silicon V/F Memory from prior completed tunes on this exact CPU (unless -IgnoreSiliconHistory or -StartFromCurrentCo)
+    $vfModel = $null
+    $vfPredByCore = @{}
+    $siliconVfSeedObj = [ordered]@{
+        enabled       = $false
+        ignoredByUser = [bool]$IgnoreSiliconHistory
+    }
+    if ((-not $IgnoreSiliconHistory) -and (-not $StartFromCurrentCo) -and (Get-Command Get-SiliconIntelligenceModel -ErrorAction SilentlyContinue)) {
+        try {
+            $vfTargetId = Convert-SmuInfoToIdentity -HwInfo $HwInfo
+            $vfModel = Get-SiliconIntelligenceModel -Config $cfg -TargetIdentity $vfTargetId `
+                -TargetBclkMhz $liveBclk -TargetSafetyBufferCo $bufCo `
+                -CoMin $coMin -CoMax $coMax -InitialFmaxMhz $initialFmax `
+                -IncludeSimulated:$Simulate
+            if ($null -ne $vfModel -and $vfModel.hasHistory -and @($vfModel.predictedCores).Count -eq $physCores) {
+                foreach ($pc in @($vfModel.predictedCores)) {
+                    $vfPredByCore["$([int]$pc.logicalCore)"] = $pc
+                }
+                $siliconVfSeedObj = [ordered]@{
+                    enabled                  = $true
+                    knotCount                = [int]$vfModel.knotCount
+                    runCount                 = [int]$vfModel.runCount
+                    confidence               = [string]$vfModel.confidence
+                    uncertaintyCo            = [int]$vfModel.uncertaintyCo
+                    sourceBclks              = @($vfModel.sourceBclks)
+                    sweetSpotZeroWeakestBclk = $vfModel.sweetSpotZeroWeakestBclk
+                    sweetSpotZeroMeanBclk    = $vfModel.sweetSpotZeroMeanBclk
+                    ceilingLimitBclk         = $vfModel.ceilingLimitBclk
+                    strongestCores           = @($vfModel.strongestCores)
+                    bottleneckCores          = @($vfModel.bottleneckCores)
+                    predictedFinalCo         = @($vfModel.predictedFinalCo)
+                    predictedPeakFmaxMhz     = [int]$vfModel.predictedPeakFmaxMhz
+                }
+            }
+        }
+        catch {
+            $vfModel = $null
+        }
+    }
+
     # Build exact hardware x2APIC -> logical core map from SmuCtl info cores[].apicIds
     $apicToCoreMap = @{}
     $detectedCoPairs = [System.Collections.Generic.List[string]]::new()
@@ -1472,6 +1520,18 @@ function New-InitialState {
             $bsPass = if ($clampedInit -le $coMin) { [Math]::Min($coMax, $clampedInit + 2) } else { $clampedInit }
         }
 
+        $vfPredCore = if ($vfPredByCore.ContainsKey($idx)) { $vfPredByCore[$idx] } else { $null }
+        $vfKillerIdx = if ($null -ne $vfPredCore) { [int]$vfPredCore.killerStageIdx } else { -1 }
+        $initStageOrder = @(0, 1, 2, 3, 4)
+        if ($vfKillerIdx -ge 0 -and $vfKillerIdx -le 4) {
+            $ordList = [System.Collections.Generic.List[int]]::new()
+            $ordList.Add($vfKillerIdx)
+            for ($si = 0; $si -lt 5; $si++) {
+                if ($si -ne $vfKillerIdx) { $ordList.Add($si) }
+            }
+            $initStageOrder = $ordList.ToArray()
+        }
+
         $coresDict[$idx] = [ordered]@{
             logicalCore           = $lCore
             physicalSlot          = [int]$c.physicalSlot
@@ -1498,7 +1558,7 @@ function New-InitialState {
             deepCandidate         = $null
             deepStageIdx          = 0
             lastFailedStageIdx    = -1
-            stageOrder            = @(0, 1, 2, 3, 4)
+            stageOrder            = $initStageOrder
             completedStageNames   = @()
             fastScreenPassedForCo = $null
             canaryPassedForCo     = $null
@@ -1511,12 +1571,35 @@ function New-InitialState {
             discoveredFinalCo     = $null
             userAdjustCo          = 0
             finalRecommendedCo    = $null
+            # Silicon V/F Memory smart seeding (v2.8.0)
+            vfPredRough           = if ($null -ne $vfPredCore) { [int]$vfPredCore.predRough } else { $null }
+            vfPredDeep            = if ($null -ne $vfPredCore) { [int]$vfPredCore.predDeep } else { $null }
+            vfPredComb            = if ($null -ne $vfPredCore) { [int]$vfPredCore.predComb } else { $null }
+            vfPredFinal           = if ($null -ne $vfPredCore) { [int]$vfPredCore.predFinal } else { $null }
+            vfUncertaintyCo       = if ($null -ne $vfPredCore) { [int]$vfModel.uncertaintyCo } else { $null }
+            vfKillerStageIdx      = $vfKillerIdx
+            vfDeepSeedEvaluated   = $false
+            vfDeepRaisedFromKnee  = $false
+            vfLastVerifiedDeepCo  = $null
+            vfCombSeedEvaluated   = $false
             # Counters & anti-bootloop tracking
             hardCrashes           = 0
             softErrors            = 0
             consecutiveCrashes    = 0
             failedOffsets         = @()
         }
+    }
+
+    if ($siliconVfSeedObj['enabled']) {
+        $srcBclkTxt = (@($siliconVfSeedObj['sourceBclks'] | ForEach-Object { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', [double]$_) })) -join ', '
+        $predCurveTxt = (0..($physCores - 1) | ForEach-Object { "C${_}:$($siliconVfSeedObj['predictedFinalCo'][$_])" }) -join ' '
+        $strongTxt = if (@($siliconVfSeedObj['strongestCores']).Count -gt 0) { (@($siliconVfSeedObj['strongestCores'] | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
+        $bottleTxt = if (@($siliconVfSeedObj['bottleneckCores']).Count -gt 0) { (@($siliconVfSeedObj['bottleneckCores'] | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
+        $ssWeakTxt = if ($null -ne $siliconVfSeedObj['sweetSpotZeroWeakestBclk']) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', [double]$siliconVfSeedObj['sweetSpotZeroWeakestBclk']) } else { 'N/A' }
+        $liveBclkTxt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2} MHz', $liveBclk)
+        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'SILICON_VF_MODEL_LOADED' -Level 'SUCCESS' `
+            -Message "Silicon V/F Memory loaded ($($siliconVfSeedObj['runCount']) run(s), $($siliconVfSeedObj['knotCount']) BCLK knot(s): [$srcBclkTxt] | Strongest: $strongTxt, Bottleneck: $bottleTxt | Predicted @ ${liveBclkTxt} ($($siliconVfSeedObj['confidence']), +/-$($siliconVfSeedObj['uncertaintyCo'])): $predCurveTxt | Zero-CO Sweet Spot: ~$ssWeakTxt)." `
+            -Data $siliconVfSeedObj
     }
 
     $hasNonZeroCo = [bool](Get-Prop $HwInfo.pbo 'hasNonZeroCo' $false) -or $anyNonZeroCore
@@ -1542,6 +1625,7 @@ function New-InitialState {
         bclkMhz            = $liveBclk
         includeCinebench   = $includeCb
         startFromCurrentCo = [bool]$StartFromCurrentCo
+        siliconVfSeed      = $siliconVfSeedObj
         simulated          = [bool]$Simulate
         startedUtc         = $nowUtcIso
         attemptStartedUtc  = $nowUtcIso
@@ -2118,41 +2202,62 @@ function Record-FailureAndBackoff {
                 }
                 $next = [int]$fl4.Offset
 
-                # Killer-First Stage Ordering: put the stage that just killed this core FIRST on the next CO attempt
-                # (skipped when PreserveStageOrder is set, e.g., pre-stress canary catch before Stage 0)
-                if (-not $PreserveStageOrder) {
-                    $curOrder = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
-                    $curPos = [int](Get-Prop $cs 'deepStageIdx' 0)
-                    $killerIdx = if ($FailedStageIdx -ge 0 -and $FailedStageIdx -lt 5) {
-                        $FailedStageIdx
-                    }
-                    elseif ($curPos -ge 0 -and $curPos -lt $curOrder.Count) {
-                        [int]$curOrder[$curPos]
-                    }
-                    else {
-                        -1
-                    }
-
-                    if ($killerIdx -ge 0 -and $killerIdx -lt 5) {
-                        $newOrder = [System.Collections.Generic.List[int]]::new()
-                        $newOrder.Add($killerIdx)
-                        for ($si = 0; $si -lt 5; $si++) {
-                            if ($si -ne $killerIdx) { $newOrder.Add($si) }
-                        }
-                        $cs['lastFailedStageIdx'] = $killerIdx
-                        $cs['stageOrder'] = $newOrder.ToArray()
-                    }
+                # Zero-loss optimality lock: if a bonus deeper probe fails and backoff reaches or exceeds
+                # an already 5-stage verified deep CO, immediately lock that verified CO with zero redundant re-test!
+                $vfVerifiedDeep = Get-Prop $cs 'vfLastVerifiedDeepCo' $null
+                $maxFailBonusCheck = Get-CoreMaxFailedOffset -CoreObj $cs
+                if ($null -ne $vfVerifiedDeep -and $next -ge [int]$vfVerifiedDeep -and ($null -eq $maxFailBonusCheck -or [int]$vfVerifiedDeep -gt [int]$maxFailBonusCheck)) {
+                    $lockedDeep = [int]$vfVerifiedDeep
+                    $cs['deepCandidate'] = $lockedDeep
+                    $cs['deepIsolatedLimit'] = $lockedDeep
+                    $cs['combinedCandidate'] = $lockedDeep
+                    $cs['deepDone'] = $true
+                    $cs['vfDeepRaisedFromKnee'] = $false
+                    $cs['consecutiveCrashes'] = 0
+                    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SILICON_VF_DEEP_BONUS_LOCK' -Level 'SUCCESS' `
+                        -Message "Core $coreIdx bonus deeper probe at CO=$failedAt failed (backoff=$next >= verified CO=$lockedDeep); locking deepIsolatedLimit=$lockedDeep immediately with zero redundant re-test."
                 }
+                else {
+                    if ($null -eq $vfVerifiedDeep) {
+                        $cs['vfDeepRaisedFromKnee'] = $false
+                    }
 
-                $cs['deepCandidate'] = $next
-                $cs['deepStageIdx'] = 0
-                $cs['completedStageNames'] = @()
-                $cs['fastScreenPassedForCo'] = $null
-                $cs['canaryPassedForCo'] = $null
+                    # Killer-First Stage Ordering: put the stage that just killed this core FIRST on the next CO attempt
+                    # (skipped when PreserveStageOrder is set, e.g., pre-stress canary catch before Stage 0)
+                    if (-not $PreserveStageOrder) {
+                        $curOrder = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
+                        $curPos = [int](Get-Prop $cs 'deepStageIdx' 0)
+                        $killerIdx = if ($FailedStageIdx -ge 0 -and $FailedStageIdx -lt 5) {
+                            $FailedStageIdx
+                        }
+                        elseif ($curPos -ge 0 -and $curPos -lt $curOrder.Count) {
+                            [int]$curOrder[$curPos]
+                        }
+                        else {
+                            -1
+                        }
 
-                $orderStr = (@(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))) -join ','
-                Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CORE_BACKOFF' -Level 'WARN' `
-                    -Message "Core $coreIdx backed off by +$step -> new deepCandidate = $next (killer-first stage order: [$orderStr])."
+                        if ($killerIdx -ge 0 -and $killerIdx -lt 5) {
+                            $newOrder = [System.Collections.Generic.List[int]]::new()
+                            $newOrder.Add($killerIdx)
+                            for ($si = 0; $si -lt 5; $si++) {
+                                if ($si -ne $killerIdx) { $newOrder.Add($si) }
+                            }
+                            $cs['lastFailedStageIdx'] = $killerIdx
+                            $cs['stageOrder'] = $newOrder.ToArray()
+                        }
+                    }
+
+                    $cs['deepCandidate'] = $next
+                    $cs['deepStageIdx'] = 0
+                    $cs['completedStageNames'] = @()
+                    $cs['fastScreenPassedForCo'] = $null
+                    $cs['canaryPassedForCo'] = $null
+
+                    $orderStr = (@(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))) -join ','
+                    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CORE_BACKOFF' -Level 'WARN' `
+                        -Message "Core $coreIdx backed off by +$step -> new deepCandidate = $next (killer-first stage order: [$orderStr])."
+                }
             }
         }
         'Phase5_CombinedValidation' {
@@ -2183,9 +2288,25 @@ function Record-FailureAndBackoff {
                 } else {
                     @(0..($physCores - 1))
                 }
-                $eligible = @($scopeCores | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                $sortEligibleP5 = {
+                    param([int[]]$Pool)
+                    $cPool = @($Pool | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax })
+                    if ($cPool.Count -eq 0) { return @() }
+                    $hasVfPredComb = @($cPool | Where-Object { $null -ne (Get-Prop $State.cores["$_"] 'vfPredComb' $null) }).Count -gt 0
+                    if ($hasVfPredComb) {
+                        return @($cPool | Sort-Object `
+                            @{ Expression = {
+                                $coObj = $State.cores["$_"]
+                                $pComb = Get-Prop $coObj 'vfPredComb' $null
+                                if ($null -ne $pComb) { [int]$coObj.combinedCandidate - [int]$pComb } else { 0 }
+                            }; Ascending = $true }, `
+                            @{ Expression = { [int]$State.cores["$_"].combinedCandidate }; Ascending = $true })
+                    }
+                    return @($cPool | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                }
+                $eligible = @(& $sortEligibleP5 $scopeCores)
                 if ($eligible.Count -eq 0 -and @($CandidateCores).Count -gt 0) {
-                    $eligible = @(0..($physCores - 1) | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax } | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                    $eligible = @(& $sortEligibleP5 @(0..($physCores - 1)))
                 }
                 if ($eligible.Count -eq 0) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
@@ -3011,6 +3132,8 @@ function Invoke-Phase2BinarySearch {
     $isStartFromCurrent = [bool](Get-Prop $State 'startFromCurrentCo' $false)
     $bclkRaw = [double](Get-Prop $State.hardware 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
     $bclkVal = if ($bclkRaw -ge 95.0 -and $bclkRaw -le 135.0) { $bclkRaw } else { 100.0 }
+    $vfSeedEnabledP2 = [bool](Get-Prop (Get-Prop $State 'siliconVfSeed' $null) 'enabled' $false)
+    $vfStepDown = [Math]::Max($gran, 3)
 
     if ($Simulate -and $SimInjectPhase2ZeroFail) {
         $simS = Get-SmuSimulationState
@@ -3035,8 +3158,19 @@ function Invoke-Phase2BinarySearch {
             $cs['bsFailWasHard'] = $false
         }
 
+        $vfPredFinalRaw = Get-Prop $cs 'vfPredFinal' $null
+        $vfPredDeepRaw  = Get-Prop $cs 'vfPredDeep' $null
+        $vfPredRoughRaw = Get-Prop $cs 'vfPredRough' $null
+        $vfUncRaw       = Get-Prop $cs 'vfUncertaintyCo' $null
+        $hasVfCore = $vfSeedEnabledP2 -and ($null -ne $vfPredFinalRaw) -and ($null -ne $vfPredDeepRaw) -and ($null -ne $vfPredRoughRaw)
+        $vfPredFinal = if ($hasVfCore) { [int]$vfPredFinalRaw } else { 0 }
+        $vfPredDeep  = if ($hasVfCore) { [int]$vfPredDeepRaw } else { 0 }
+        $vfPredRough = if ($hasVfCore) { [int]$vfPredRoughRaw } else { 0 }
+        $vfUnc       = if ($hasVfCore -and $null -ne $vfUncRaw) { [Math]::Max(1, [int]$vfUncRaw) } else { 3 }
+        $vfPhase2StopFloor = if ($hasVfCore) { [Math]::Max($coMin, [Math]::Min($vfPredRough, $vfPredDeep - 4)) } else { $coMin }
+
         Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
-            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep)..."
+            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep$(if ($hasVfCore) { ", vfSeed: final=$vfPredFinal, deep=$vfPredDeep, rough=$vfPredRough, floor=$vfPhase2StopFloor" } else { '' }))..."
 
         while ($true) {
             # 1. Enforce monotonic failedOffsets floor before selecting next probe
@@ -3066,22 +3200,77 @@ function Invoke-Phase2BinarySearch {
             if ($passVerified -and (($passB - $failB) -le $gran -or $passB -le $coMin)) {
                 break
             }
+            if ($hasVfCore -and $passVerified -and $passB -le $vfPhase2StopFloor) {
+                Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'SILICON_VF_PHASE2_FLOOR_STOP' -Level 'INFO' `
+                    -Message "Core $k reached deep-aware Silicon V/F stop floor CO=$passB (<= floor $vfPhase2StopFloor; predRough=$vfPredRough, predDeep=$vfPredDeep); stopping Phase 2 cleanly."
+                break
+            }
 
             $seedOff = Get-Prop $cs 'bsSeedOffset' $null
             $isNegSeeded = $isStartFromCurrent -and ($null -ne $seedOff) -and ([int]$seedOff -le 0)
             $failWasHard = [bool](Get-Prop $cs 'bsFailWasHard' $false)
 
-            # 3. Probe selection (V/F-aware descending step taper + conservative post-hard-crash bisection)
-            $sel = Select-Phase2NextProbe -FailBound $failB -PassBound $passB `
-                -ZeroVerified $zeroVerified -PassVerified $passVerified `
-                -BsInitialized ([bool](Get-Prop $cs 'bsInitialized' $false)) `
-                -IsNegSeeded $isNegSeeded -SeedOffset $seedOff `
-                -FailWasHard $failWasHard -BclkMhz $bclkVal `
-                -CoMin $coMin -CoMax $coMax -InitialProbe $initProbe `
-                -MaxStep $maxStep -Granularity $gran
-            $probe = [int]$sel.Probe
-            $isZeroAnchor = [bool]$sel.IsZeroAnchor
-            if ($sel.MarkInitialized) { $cs['bsInitialized'] = $true }
+            # 3. Probe selection (Silicon V/F smart feel-it-out seeding when history exists, else standard V/F-aware taper)
+            $probe = 0
+            $isZeroAnchor = $false
+            $isVfPosAnchor = $false
+            $usedVfSelector = $false
+
+            if ($hasVfCore) {
+                if ($vfPredFinal -gt 2) {
+                    $safePosAnchor = [Math]::Min($coMax, $vfPredFinal + $vfUnc + 1)
+                    if ((-not $passVerified) -and (-not $zeroVerified) -and ($failB -lt $safePosAnchor)) {
+                        $probe = $safePosAnchor
+                        $isVfPosAnchor = $true
+                        $cs['bsInitialized'] = $true
+                        $usedVfSelector = $true
+                    }
+                    elseif ((-not $passVerified) -and ($failB -ge $safePosAnchor)) {
+                        $probe = $coMax
+                        $cs['bsInitialized'] = $true
+                        $usedVfSelector = $true
+                    }
+                    elseif ($passVerified -and ($failB -lt $coMin)) {
+                        $probe = [Math]::Max($vfPhase2StopFloor, [Math]::Max($coMin, $passB - $vfStepDown))
+                        $usedVfSelector = $true
+                    }
+                }
+                else {
+                    $safeEntry = [Math]::Min(0, [Math]::Max($coMin, $vfPredFinal + $vfUnc + 1))
+                    if ((-not $zeroVerified) -and ($failB -lt 0) -and ($passB -ge 0)) {
+                        $probe = 0
+                        $isZeroAnchor = $true
+                        $cs['bsInitialized'] = $true
+                        $usedVfSelector = $true
+                    }
+                    elseif ((-not $passVerified) -and ($failB -ge 0)) {
+                        $probe = $coMax
+                        $cs['bsInitialized'] = $true
+                        $usedVfSelector = $true
+                    }
+                    elseif ($zeroVerified -and $passVerified -and ($passB -eq 0) -and ($failB -lt $coMin) -and ($safeEntry -lt 0) -and ($safeEntry -gt $failB)) {
+                        $probe = $safeEntry
+                        $usedVfSelector = $true
+                    }
+                    elseif ($zeroVerified -and $passVerified -and ($failB -lt $coMin)) {
+                        $probe = [Math]::Max($vfPhase2StopFloor, [Math]::Max($coMin, $passB - $vfStepDown))
+                        $usedVfSelector = $true
+                    }
+                }
+            }
+
+            if (-not $usedVfSelector) {
+                $sel = Select-Phase2NextProbe -FailBound $failB -PassBound $passB `
+                    -ZeroVerified $zeroVerified -PassVerified $passVerified `
+                    -BsInitialized ([bool](Get-Prop $cs 'bsInitialized' $false)) `
+                    -IsNegSeeded $isNegSeeded -SeedOffset $seedOff `
+                    -FailWasHard $failWasHard -BclkMhz $bclkVal `
+                    -CoMin $coMin -CoMax $coMax -InitialProbe $initProbe `
+                    -MaxStep $maxStep -Granularity $gran
+                $probe = [int]$sel.Probe
+                $isZeroAnchor = [bool]$sel.IsZeroAnchor
+                if ($sel.MarkInitialized) { $cs['bsInitialized'] = $true }
+            }
 
             # 4. Final clamp strictly above failB and within coMax
             $probe = [Math]::Max($failB + 1, [Math]::Min($coMax, $probe))
@@ -3095,7 +3284,10 @@ function Invoke-Phase2BinarySearch {
                     -Reason "Core $k exhausted valid Phase 2 bracket (failB=$failB, passB=$passB, coMax=$coMax)."
             }
 
-            $stageLbl = if ($isZeroAnchor) {
+            $stageLbl = if ($isVfPosAnchor) {
+                "Phase 2: Core $k Silicon V/F Positive Anchor (CO=+$probe)"
+            }
+            elseif ($isZeroAnchor) {
                 "Phase 2: Core $k CO=0 Sanity Anchor"
             }
             elseif ($probe -gt 0) {
@@ -3130,7 +3322,7 @@ function Invoke-Phase2BinarySearch {
             elseif ($res.Passed) {
                 $cs['bsPassBound'] = $probe
                 $cs['bsPassVerified'] = $true
-                if ($probe -le 0) { $cs['bsZeroVerified'] = $true }
+                if ($probe -le 0 -or $isVfPosAnchor) { $cs['bsZeroVerified'] = $true }
                 $cs['consecutiveCrashes'] = 0
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PROBE_PASS' -Level 'SUCCESS' `
                     -Message "Core $k PASSED CO=$probe (peakTemp=$($res.PeakTempC)C, stretch=$($res.MinStretchRatio))."
@@ -3316,12 +3508,31 @@ function Invoke-Phase4DeepIsolated {
 
     $maxStageSec = ($stages | ForEach-Object { [int]$_.Sec } | Measure-Object -Maximum).Maximum
     $useFastFailScreen = ($maxStageSec -gt 300)
+    $vfSeedEnabledP4 = [bool](Get-Prop (Get-Prop $State 'siliconVfSeed' $null) 'enabled' $false)
+    $coMinP4 = [int](Get-Prop $State.hardware 'coMin' ([int]$cfg.Safety.coMin))
 
     for ($k = 0; $k -lt $physCores; $k++) {
         $cs = $State.cores["$k"]
         if ([bool](Get-Prop $cs 'deepDone' $false)) { continue }
+        $kneeFloorP4 = [Math]::Max([int](Get-Prop $cs 'roughLimit' 0), [int](Get-Prop $cs 'perfKnee' 0))
         if ($null -eq (Get-Prop $cs 'deepCandidate' $null)) {
-            $cs['deepCandidate'] = [Math]::Max([int](Get-Prop $cs 'roughLimit' 0), [int](Get-Prop $cs 'perfKnee' 0))
+            $cs['deepCandidate'] = $kneeFloorP4
+        }
+        # Silicon V/F smart Phase 4 seeding (start closer to predicted deep limit, with zero-loss deeper probe if it passes!)
+        if ($vfSeedEnabledP4 -and (-not [bool](Get-Prop $cs 'vfDeepSeedEvaluated' $false)) -and ([int](Get-Prop $cs 'deepStageIdx' 0) -eq 0) -and ($null -eq (Get-Prop $cs 'vfLastVerifiedDeepCo' $null))) {
+            $cs['vfDeepSeedEvaluated'] = $true
+            $vfPredDeepRaw4 = Get-Prop $cs 'vfPredDeep' $null
+            if ($null -ne $vfPredDeepRaw4) {
+                $coMaxP4Init = [int]$State.hardware.coMax
+                $smartDeepStart = [Math]::Max($kneeFloorP4, [Math]::Min($coMaxP4Init, [int]$vfPredDeepRaw4 - 1))
+                if ($smartDeepStart -gt $kneeFloorP4 -and $smartDeepStart -gt [int]$cs.deepCandidate) {
+                    $cs['deepCandidate'] = $smartDeepStart
+                    $cs['vfDeepRaisedFromKnee'] = $true
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'SILICON_VF_DEEP_SEED' -Level 'INFO' `
+                        -Message "Core $k Silicon V/F Phase 4 seed: starting deep gauntlet at CO=$smartDeepStart (kneeFloor=$kneeFloorP4, predDeep=$vfPredDeepRaw4; zero-loss deeper probe armed)."
+                }
+            }
         }
         # Migrate older state.json cleanly
         if ($null -eq (Get-Prop $cs 'stageOrder' $null) -or @(Get-Prop $cs 'stageOrder' @()).Count -ne $stages.Count) {
@@ -3358,9 +3569,32 @@ function Invoke-Phase4DeepIsolated {
             $order = @(Get-Prop $cs 'stageOrder' @(0, 1, 2, 3, 4))
 
             if ($stagePos -ge $order.Count) {
+                $cs['vfLastVerifiedDeepCo'] = $cand
+                $maxFailP4 = Get-CoreMaxFailedOffset -CoreObj $cs
+                $bonusTargetP4 = [Math]::Max($kneeFloorP4, $cand - 2)
+                $canProbeDeeperP4 = [bool](Get-Prop $cs 'vfDeepRaisedFromKnee' $false) -and
+                                    ($cand -gt $kneeFloorP4) -and
+                                    ($cand -gt $coMinP4) -and
+                                    ($bonusTargetP4 -lt $cand) -and
+                                    ($null -eq $maxFailP4 -or $bonusTargetP4 -gt [int]$maxFailP4)
+                if ($canProbeDeeperP4) {
+                    $cs['deepCandidate'] = $bonusTargetP4
+                    $cs['deepStageIdx'] = 0
+                    $cs['completedStageNames'] = @()
+                    $cs['fastScreenPassedForCo'] = $null
+                    $cs['canaryPassedForCo'] = $null
+                    $cs['vfDeepRaisedFromKnee'] = $true
+                    Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k bonus deeper probe CO=$bonusTargetP4 (verified CO=$cand)"
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase4_DeepIsolated' -EventType 'SILICON_VF_DEEP_BONUS_PROBE' -Level 'INFO' `
+                        -Message "Core $k PASSED 5-stage deep gauntlet at CO=$cand (saved as vfLastVerifiedDeepCo); probing deeper at CO=$bonusTargetP4 toward kneeFloor=$kneeFloorP4."
+                    continue
+                }
+
                 $cs['deepIsolatedLimit'] = $cand
                 $cs['combinedCandidate'] = $cand
                 $cs['deepDone'] = $true
+                $cs['vfDeepRaisedFromKnee'] = $false
                 $cs['consecutiveCrashes'] = 0
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k verified at CO=$cand"
                 Save-State -State $State
@@ -3413,6 +3647,10 @@ function Invoke-Phase4DeepIsolated {
             $screenDoneCo = Get-Prop $cs 'fastScreenPassedForCo' $null
             if ($useFastFailScreen -and $stagePos -eq 0 -and ($null -eq $screenDoneCo -or [int]$screenDoneCo -ne $cand)) {
                 $lastKiller = [int](Get-Prop $cs 'lastFailedStageIdx' -1)
+                if ($lastKiller -lt 0 -or $lastKiller -ge $stages.Count) {
+                    $vfKill = [int](Get-Prop $cs 'vfKillerStageIdx' -1)
+                    if ($vfKill -ge 0 -and $vfKill -lt $stages.Count) { $lastKiller = $vfKill }
+                }
                 $fastProbes = [System.Collections.Generic.List[object]]::new()
                 if ($lastKiller -ge 0 -and $lastKiller -lt $stages.Count) {
                     $kStage = $stages[$lastKiller]
@@ -3584,10 +3822,27 @@ function Invoke-Phase5CombinedValidation {
 
     # Ensure combinedCandidate initialized and strictly above monotonic failedOffsets floor
     $coMaxP5 = [int]$State.hardware.coMax
+    $vfSeedEnabledP5 = [bool](Get-Prop (Get-Prop $State 'siliconVfSeed' $null) 'enabled' $false)
+    $combRoundsInit = [int](Get-Prop $State.combined 'rounds' 0)
+    $combStageInit = [int](Get-Prop $State.combined 'stageIdx' 0)
     for ($i = 0; $i -lt $physCores; $i++) {
         $csInit = $State.cores["$i"]
         if ($null -eq (Get-Prop $csInit 'combinedCandidate' $null)) {
             $csInit['combinedCandidate'] = [int](Get-Prop $csInit 'deepIsolatedLimit' 0)
+        }
+        if ($vfSeedEnabledP5 -and (-not [bool](Get-Prop $csInit 'vfCombSeedEvaluated' $false)) -and $combRoundsInit -eq 0 -and $combStageInit -eq 0) {
+            $csInit['vfCombSeedEvaluated'] = $true
+            $deepLim5 = [int](Get-Prop $csInit 'deepIsolatedLimit' (Get-Prop $csInit 'combinedCandidate' 0))
+            $vfPredCombRaw5 = Get-Prop $csInit 'vfPredComb' $null
+            if ($null -ne $vfPredCombRaw5 -and [int]$vfPredCombRaw5 -gt ($deepLim5 + 2)) {
+                $smartComb5 = [Math]::Min($coMaxP5, [Math]::Max($deepLim5, [int]$vfPredCombRaw5 - 1))
+                if ($smartComb5 -gt [int]$csInit.combinedCandidate) {
+                    $oldComb5 = [int]$csInit.combinedCandidate
+                    $csInit['combinedCandidate'] = $smartComb5
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'SILICON_VF_COMBINED_SEED' -Level 'INFO' `
+                        -Message "Core $i Silicon V/F Phase 5 pre-seed: combinedCandidate $oldComb5 -> $smartComb5 (deepIsolatedLimit=$deepLim5, predComb=$vfPredCombRaw5)."
+                }
+            }
         }
         $fl5Init = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csInit -ProposedOffset ([int]$csInit.combinedCandidate) -CoMax $coMaxP5
         if ($fl5Init.CeilingExhausted) {

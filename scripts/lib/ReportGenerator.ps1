@@ -5,6 +5,10 @@ if (-not (Get-Command Get-QrCodeSvg -ErrorAction SilentlyContinue)) {
     $qrLib = Join-Path $PSScriptRoot 'QrCode.ps1'
     if (Test-Path -Path $qrLib) { . $qrLib }
 }
+if (-not (Get-Command Get-SiliconIntelligenceModel -ErrorAction SilentlyContinue)) {
+    $siLib = Join-Path $PSScriptRoot 'SiliconIntelligence.ps1'
+    if (Test-Path -Path $siLib) { . $siLib }
+}
 
 function Format-SignedCo {
     param([Nullable[int]]$Val)
@@ -608,9 +612,11 @@ function Export-FinalArtifacts {
     if (-not [bool](Get-Prop $State 'simulated' $false) -and (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue)) {
         try { $runHistoryList = @(Sync-CompletedRunHistory -Config $Config -CurrentState $State) } catch {}
     }
+    $nextMdSecNum = 5
     if ($runHistoryList.Count -gt 0) {
         [void]$md.AppendLine("")
-        [void]$md.AppendLine("## 5. Saved Local Tune History (``state\run_history.json``)")
+        [void]$md.AppendLine("## $nextMdSecNum. Saved Local Tune History (``state\run_history.json``)")
+        $nextMdSecNum++
         [void]$md.AppendLine("")
         [void]$md.AppendLine("| Completed (UTC) | CPU | Profile | Soak | Avg CO | Per-Core CO Map | Rank | All-Core (ops/s) | yC-250m | Crashes/Err |")
         [void]$md.AppendLine("|---|---|---|---:|---:|---|---|---:|---:|---:|")
@@ -638,6 +644,84 @@ function Export-FinalArtifacts {
             $hAcStr = if ($null -ne $hAc) { ([Math]::Round([double]$hAc, 0)).ToString('N0', [System.Globalization.CultureInfo]::InvariantCulture) } else { '—' }
             $hYcStr = if ($null -ne $hYc) { "$([Math]::Round([double]$hYc, 3))s" } else { '—' }
             [void]$md.AppendLine("| $hTs | $hCpu | $hProfDisp | $(Get-Prop $h 'soakHours' 0)h | **$(Get-Prop $h 'avgFinalCo' 0)** | ``$(Get-Prop $h 'coMap' '')`` | $hRankStr | $hAcStr | $hYcStr | $(Get-Prop $h 'hardCrashes' 0) / $(Get-Prop $h 'softErrors' 0) |")
+        }
+    }
+
+    # --- Silicon V/F Memory & BCLK2 Sweet-Spot Summary (when >= 1 completed run exists on this CPU) ---
+    $vfReportObj = $null
+    if ($coreCount -gt 0 -and (Get-Command Get-SiliconIntelligenceModel -ErrorAction SilentlyContinue)) {
+        try {
+            $vfId = [PSCustomObject]@{
+                CpuName       = $cpuName
+                Cpuid         = if ($cpuid -ne 'N/A') { $cpuid } else { '' }
+                PhysicalCores = $coreCount
+            }
+            $coMinRep = [int](Get-Prop $hw 'coMin' ([int](Get-Prop $Config.Safety 'coMin' -40)))
+            $vfMod = Get-SiliconIntelligenceModel -Config $Config -TargetIdentity $vfId `
+                -TargetBclkMhz $bclkMhz -CoMin $coMinRep -CoMax $coMax `
+                -InitialFmaxMhz $initFmaxHw -IncludeSimulated:([bool](Get-Prop $State 'simulated' $false))
+            if ($null -ne $vfMod -and $vfMod.hasHistory -and $vfMod.runCount -ge 1) {
+                $ssBclk = if ($null -ne $vfMod.sweetSpotZeroWeakestBclk) { [double]$vfMod.sweetSpotZeroWeakestBclk } else { 100.0 }
+                $vfSweetPred = Get-SiliconCurvePrediction -Model $vfMod -TargetBclkMhz $ssBclk `
+                    -CoMin $coMinRep -CoMax $coMax -InitialFmaxMhz $initFmaxHw
+                $vfSeedState = Get-Prop $State 'siliconVfSeed' $null
+                $vfSeedUsed = [bool](Get-Prop $vfSeedState 'enabled' $false)
+
+                $vfReportObj = [ordered]@{
+                    hasHistory               = $true
+                    knotCount                = [int]$vfMod.knotCount
+                    runCount                 = [int]$vfMod.runCount
+                    sourceBclks              = @($vfMod.sourceBclks)
+                    liveBclkMhz              = [double]$vfMod.liveBclkMhz
+                    confidence               = [string]$vfMod.confidence
+                    uncertaintyCo            = [int]$vfMod.uncertaintyCo
+                    sweetSpotZeroWeakestBclk = $vfMod.sweetSpotZeroWeakestBclk
+                    sweetSpotZeroMeanBclk    = $vfMod.sweetSpotZeroMeanBclk
+                    ceilingLimitBclk         = $vfMod.ceilingLimitBclk
+                    strongestCores           = @($vfMod.strongestCores)
+                    bottleneckCores          = @($vfMod.bottleneckCores)
+                    predictedAvgFinalCo      = [double]$vfMod.predictedAvgFinalCo
+                    predictedPeakFmaxMhz     = [int]$vfMod.predictedPeakFmaxMhz
+                    exceedsCeilingCores      = [int]$vfMod.exceedsCeilingCores
+                    predictedCores           = @($vfMod.predictedCores)
+                    sweetSpotPeakFmaxMhz     = [int]$vfSweetPred.predictedPeakFmaxMhz
+                    sweetSpotAvgFinalCo      = [double]$vfSweetPred.predictedAvgFinalCo
+                    sweetSpotCores           = @($vfSweetPred.predictedCores)
+                    seedEnabled              = $vfSeedUsed
+                }
+
+                $srcBclkStr = (@($vfMod.sourceBclks | ForEach-Object { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2} MHz', [double]$_) })) -join ', '
+                $ssWeakFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', $ssBclk)
+                $ssMeanFmt = if ($null -ne $vfMod.sweetSpotZeroMeanBclk) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', [double]$vfMod.sweetSpotZeroMeanBclk) } else { 'N/A' }
+                $ceilFmt = if ($null -ne $vfMod.ceilingLimitBclk) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '~{0:F1} MHz', [double]$vfMod.ceilingLimitBclk) } else { '> 107.0 MHz' }
+                $ssPeakTag = if ([int]$vfSweetPred.predictedPeakFmaxMhz -gt 0) { " (~$($vfSweetPred.predictedPeakFmaxMhz) MHz peak)" } else { '' }
+                $strongStr = if (@($vfMod.strongestCores).Count -gt 0) { (@($vfMod.strongestCores | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
+                $bottleStr = if (@($vfMod.bottleneckCores).Count -gt 0) { (@($vfMod.bottleneckCores | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
+                $curBclkFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2} MHz', $bclkMhz)
+
+                [void]$md.AppendLine("")
+                [void]$md.AppendLine("## $nextMdSecNum. Silicon V/F Memory & BCLK2 Sweet-Spot Summary")
+                [void]$md.AppendLine("")
+                [void]$md.AppendLine("- **Learned Silicon History:** **$($vfMod.runCount)** completed run(s) consolidated into **$($vfMod.knotCount)** BCLK knot(s): ``$srcBclkStr``")
+                [void]$md.AppendLine("- **Zero-CO Sweet-Spot BCLK (Weakest Core <= 0 CO):** ``$ssWeakFmt``$ssPeakTag | **Mean Zero-CO BCLK:** ``$ssMeanFmt`` | **+15 CO Ceiling:** ``$ceilFmt``")
+                [void]$md.AppendLine("- **Per-Core Silicon Strength:** Strongest: **$strongStr** | Bottleneck: **$bottleStr**")
+                if ($vfSeedUsed) {
+                    [void]$md.AppendLine("- **Smart V/F Seeding (This Run):** Active (``$($vfMod.confidence)`` confidence, ``+/-$($vfMod.uncertaintyCo)`` CO uncertainty)")
+                }
+                [void]$md.AppendLine("")
+                [void]$md.AppendLine("| Logical Core | Relative Strength | Predicted CO @ Sweet Spot ($ssWeakFmt) | Predicted CO @ Current ($curBclkFmt) |")
+                [void]$md.AppendLine("|---:|---:|---:|---:|")
+                for ($vi = 0; $vi -lt @($vfMod.predictedCores).Count; $vi++) {
+                    $curPc = $vfMod.predictedCores[$vi]
+                    $ssPc = if ($vi -lt @($vfSweetPred.predictedCores).Count) { $vfSweetPred.predictedCores[$vi] } else { $curPc }
+                    $rdNum = [double]$curPc.relDelta
+                    $rdStr = if ($rdNum -gt 0) { '+' + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $rdNum) } else { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $rdNum) }
+                    [void]$md.AppendLine("| Core $($curPc.logicalCore) | ``$rdStr`` CO | **$(Format-SignedCo $ssPc.predFinal)** | $(Format-SignedCo $curPc.predFinal) |")
+                }
+            }
+        }
+        catch {
+            $vfReportObj = $null
         }
     }
 
@@ -968,6 +1052,7 @@ startValues = $ccValues
         biosCheatSheetQrUrl = $cheatQrUrl
         biosCheatSheetQrSvg = $cheatQrSvg
         runHistory          = @($runHistoryList)
+        siliconIntelligence = $vfReportObj
         progress          = [ordered]@{
             phaseIndex            = $progressInfo.PhaseIndex
             totalPhases           = $progressInfo.TotalPhases
@@ -1160,6 +1245,16 @@ startValues = $ccValues
         </table>
       </div>
     </div>
+  </div>
+
+  <div class="card" id="siliconVfCard" style="margin-bottom:22px;display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <h2 style="margin:0;">Silicon V/F Memory &amp; BCLK2 Sweet-Spot Summary</h2>
+      <span class="badge ok" id="vfLearnedBadge"></span>
+    </div>
+    <div class="grid" id="vfKpis" style="margin-bottom:12px;"></div>
+    <div id="vfStrengthNote" style="font-size:13px;color:var(--muted);margin-bottom:10px;overflow-wrap:anywhere;"></div>
+    <div class="co-chips" id="vfSweetChips"></div>
   </div>
 
   <div class="card" id="historyCard" style="margin-bottom:22px;display:none;">
@@ -1555,6 +1650,34 @@ if (histRows.length > 0) {
       <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
     </tr>`;
   }).join('');
+}
+
+// 6c. Silicon V/F Memory & BCLK2 Sweet-Spot Card (when >= 1 run exists on this CPU)
+const vf = META.siliconIntelligence;
+if (vf && vf.hasHistory) {
+  const vfCard = document.getElementById('siliconVfCard');
+  if (vfCard) vfCard.style.display = 'block';
+  const bclks = Array.isArray(vf.sourceBclks) ? vf.sourceBclks : [];
+  const bRange = bclks.length > 1
+    ? `${Number(bclks[0]).toFixed(1)}–${Number(bclks[bclks.length - 1]).toFixed(1)} MHz`
+    : (bclks.length === 1 ? `${Number(bclks[0]).toFixed(1)} MHz` : '100.0 MHz');
+  const badgeEl = document.getElementById('vfLearnedBadge');
+  if (badgeEl) badgeEl.textContent = `${vf.knotCount} BCLK${vf.knotCount === 1 ? '' : 's'} Learned (${bRange}) • ${vf.runCount} Run${vf.runCount === 1 ? '' : 's'}`;
+  const ssW = vf.sweetSpotZeroWeakestBclk != null ? `${Number(vf.sweetSpotZeroWeakestBclk).toFixed(1)} MHz` : '—';
+  const ssM = vf.sweetSpotZeroMeanBclk != null ? `${Number(vf.sweetSpotZeroMeanBclk).toFixed(1)} MHz` : '—';
+  const ceilB = vf.ceilingLimitBclk != null ? `~${Number(vf.ceilingLimitBclk).toFixed(1)} MHz` : '> 107.0 MHz';
+  const ssPeakSub = vf.sweetSpotPeakFmaxMhz > 0 ? `Est. ~${vf.sweetSpotPeakFmaxMhz} MHz peak boost` : 'Weakest core <= 0 CO';
+  document.getElementById('vfKpis').innerHTML = [
+    { label: 'Zero-CO Sweet Spot', val: ssW, sub: ssPeakSub },
+    { label: 'Mean Zero-CO BCLK', val: ssM, sub: 'Chip average CO ~ 0' },
+    { label: '+15 CO Ceiling', val: ceilB, sub: vf.exceedsCeilingCores > 0 ? `${vf.exceedsCeilingCores} core(s) exceed ceiling at live BCLK` : 'Within +15 CO voltage ceiling' },
+    { label: 'Model Confidence', val: vf.confidence || 'Medium', sub: `±${vf.uncertaintyCo ?? 2} CO${vf.seedEnabled ? ' • Smart Seed ON' : ''}` }
+  ].map(k => `<div class="card" style="background:#0f172a;"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val" style="font-size:20px;">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join('');
+  const sCores = Array.isArray(vf.strongestCores) && vf.strongestCores.length ? vf.strongestCores.map(c => 'Core ' + c).join(', ') : 'Uniform across cores';
+  const bCores = Array.isArray(vf.bottleneckCores) && vf.bottleneckCores.length ? vf.bottleneckCores.map(c => 'Core ' + c).join(', ') : 'Uniform across cores';
+  document.getElementById('vfStrengthNote').innerHTML = `<strong>Strongest Silicon:</strong> ${esc(sCores)} &bull; <strong>Bottleneck Core(s):</strong> ${esc(bCores)} &bull; <strong>Predicted CO @ Sweet Spot (${esc(ssW)}):</strong>`;
+  const ssCores = Array.isArray(vf.sweetSpotCores) ? vf.sweetSpotCores : (Array.isArray(vf.predictedCores) ? vf.predictedCores : []);
+  document.getElementById('vfSweetChips').innerHTML = ssCores.map(c => `<span class="co-chip">C${esc(c.logicalCore)}: ${esc(fmtCo(c.predFinal))}</span>`).join('');
 }
 
 // 7. Vendor BIOS Guide Box
