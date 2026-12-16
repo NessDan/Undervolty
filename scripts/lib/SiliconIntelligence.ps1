@@ -592,7 +592,7 @@ function Get-SiliconRawHorizonDoublesAtBclk {
         confidence  = $confidence
         uncertainty = $uncertainty
         method      = $method
-        chipAlpha   = [Math]::Round($chipAlpha, 4)
+        chipAlpha   = [Math]::Round($chipAlpha, 4, [System.MidpointRounding]::AwayFromZero)
     }
 }
 
@@ -746,13 +746,13 @@ function Get-SiliconCurvePrediction {
             unclampedDeep  = $uDeep
             unclampedComb  = $uComb
             unclampedFinal = $uFinal
-            relDelta       = [Math]::Round($rd, 2)
+            relDelta       = [Math]::Round($rd, 2, [System.MidpointRounding]::AwayFromZero)
             killerStageIdx = $ks
             exceedsCeiling = $exceeds
         })
     }
 
-    $avgPredFinal = [Math]::Round(($finalSum / [double]$physCores), 2)
+    $avgPredFinal = [Math]::Round(($finalSum / [double]$physCores), 2, [System.MidpointRounding]::AwayFromZero)
 
     return [PSCustomObject]@{
         hasHistory               = $true
@@ -896,7 +896,7 @@ function Get-SiliconIntelligenceModel {
                 }
             }
         }
-        $coreRelDelta[$i] = [Math]::Round(($relSum / [double]$knots.Count), 4)
+        $coreRelDelta[$i] = [Math]::Round(($relSum / [double]$knots.Count), 4, [System.MidpointRounding]::AwayFromZero)
 
         $bestStage = -1
         $bestCnt = 0

@@ -2689,6 +2689,16 @@ try {
     Assert-True ((-not $mSwapReject.hasHistory) -and $mSwapReject.knotCount -eq 0) `
         "Get-SiliconIntelligenceModel strictly rejects mismatched CPU identity (9800X3D vs 8400F -> HasHistory=false)"
 
+    # 8C midpoint (.xx5) AwayFromZero rounding parity guard for predictedAvgFinalCo & relDelta (e.g. -81/8 = -10.125 -> -10.13, -10 - (-10.125) = +0.125 -> +0.13)
+    $vf8cDir = Join-Path $simV280Root 'vf_8c_round'
+    $vf8cCfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $vf8cDir
+    Initialize-WorkingDirectories -Config $vf8cCfg
+    $st8cRound = & $mkVfState 'AMD Ryzen 7 9800X3D 8-Core Processor' '0x00B40F40' @(-10,-10,-10,-10,-10,-10,-10,-11) 100.0 'Overnight' 1 '2026-12-15T10:00:00Z' $false 'COMPLETED' -1 125
+    Save-JsonAtomic -Path $vf8cCfg.Paths.StateFile -Data $st8cRound
+    $m8cRound = Get-SiliconIntelligenceModel -Config $vf8cCfg -TargetIdentity ([PSCustomObject]@{ CpuName = 'AMD Ryzen 7 9800X3D 8-Core Processor'; Cpuid = '0x00B40F40'; PhysicalCores = 8 }) -TargetBclkMhz 100.0
+    Assert-True ($m8cRound.hasHistory -and [Math]::Abs($m8cRound.predictedAvgFinalCo - (-10.13)) -lt 1e-6 -and [Math]::Abs($m8cRound.predictedCores[0].relDelta - 0.13) -lt 1e-6) `
+        "8C midpoint (.xx5) rounds AwayFromZero identically to C# (avg=$($m8cRound.predictedAvgFinalCo) == -10.13, C0 relDelta=$($m8cRound.predictedCores[0].relDelta) == 0.13)"
+
     # ReportGenerator.ps1 renders Silicon V/F Memory & Sweet-Spot section in FINAL_REPORT.md & dashboard.html when >= 1 run exists, and omits when 0 runs exist
     $vfRepArt = Export-FinalArtifacts -Config $vfMultiCfg -State $st1055
     $vfRepMd = Get-Content -Path $vfRepArt.MarkdownReport -Raw
