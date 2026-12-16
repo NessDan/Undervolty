@@ -20,6 +20,7 @@ namespace Undervolty.App
         public double EffectiveMaxTempC { get; set; }
         public int CoMax { get; set; }
         public double BclkMhz { get; set; }
+        public int InitialFmaxMhz { get; set; }
         public int TruePeakFmaxMhz { get; set; }
 
         public HardwareInfo()
@@ -38,6 +39,7 @@ namespace Undervolty.App
             EffectiveMaxTempC = 92.0;
             CoMax = 5;
             BclkMhz = 100.0;
+            InitialFmaxMhz = 0;
             TruePeakFmaxMhz = 0;
         }
     }
@@ -59,6 +61,7 @@ namespace Undervolty.App
         public bool HasVerifiedCo { get; set; }
         public int HardCrashes { get; set; }
         public int SoftErrors { get; set; }
+        public int? LastFailedStageIdx { get; set; }
 
         public CoreRecord()
         {
@@ -135,6 +138,7 @@ namespace Undervolty.App
     {
         public bool HasState { get; set; }
         public bool IsSampleShowcase { get; set; }
+        public bool IsSimulated { get; set; }
         public string Status { get; set; }
         public string ProfileName { get; set; }
         public string UpgradedFromProfile { get; set; }
@@ -288,6 +292,10 @@ namespace Undervolty.App
         public double SoakHours { get; set; }
         public string SiliconTier { get; set; }
         public double? SiliconTopPercent { get; set; }
+        public double? BclkMhz { get; set; }
+        public int? TruePeakFmaxMhz { get; set; }
+        public double? PeakTempC { get; set; }
+        public int? PboPpt { get; set; }
 
         public RunHistoryEntry()
         {
@@ -545,6 +553,133 @@ namespace Undervolty.App
         }
     }
 
+    public sealed class SiliconCoreObservation
+    {
+        public int LogicalCore { get; set; }
+        public int RoughCo { get; set; }
+        public int DeepCo { get; set; }
+        public int CombCo { get; set; }
+        public int FinalCo { get; set; }
+        public int LastFailedStageIdx { get; set; }
+
+        public SiliconCoreObservation()
+        {
+            LastFailedStageIdx = -1;
+        }
+    }
+
+    public sealed class SiliconVfObservation
+    {
+        public string Source { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public double BclkMhz { get; set; }
+        public string ProfileName { get; set; }
+        public int ProfileDepth { get; set; }
+        public int SafetyBufferCo { get; set; }
+        public bool HasFullStageData { get; set; }
+        public bool Simulated { get; set; }
+        public string TimestampUtc { get; set; }
+        public int InitialFmaxMhz { get; set; }
+        public int TruePeakFmaxMhz { get; set; }
+        public double AvgFinalCo { get; set; }
+        public List<SiliconCoreObservation> Cores { get; set; }
+
+        public SiliconVfObservation()
+        {
+            Source = string.Empty;
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            BclkMhz = 100.0;
+            ProfileName = string.Empty;
+            SafetyBufferCo = 2;
+            TimestampUtc = string.Empty;
+            Cores = new List<SiliconCoreObservation>();
+        }
+    }
+
+    public sealed class SiliconCorePrediction
+    {
+        public int LogicalCore { get; set; }
+        public int PredRough { get; set; }
+        public int PredDeep { get; set; }
+        public int PredComb { get; set; }
+        public int PredFinal { get; set; }
+        public int UnclampedRough { get; set; }
+        public int UnclampedDeep { get; set; }
+        public int UnclampedComb { get; set; }
+        public int UnclampedFinal { get; set; }
+        public double RelDelta { get; set; }
+        public int KillerStageIdx { get; set; }
+
+        public SiliconCorePrediction()
+        {
+            KillerStageIdx = -1;
+        }
+    }
+
+    public sealed class SiliconVfPrediction
+    {
+        public bool HasHistory { get; set; }
+        public double TargetBclkMhz { get; set; }
+        public string Confidence { get; set; }
+        public int UncertaintyCo { get; set; }
+        public int EffectiveCoMax { get; set; }
+        public int ExceedsCeilingCores { get; set; }
+        public double PredictedAvgFinalCo { get; set; }
+        public int PredictedPeakFmaxMhz { get; set; }
+        public List<SiliconCorePrediction> PredictedCores { get; set; }
+
+        public SiliconVfPrediction()
+        {
+            TargetBclkMhz = 100.0;
+            Confidence = "None";
+            EffectiveCoMax = 5;
+            PredictedCores = new List<SiliconCorePrediction>();
+        }
+    }
+
+    public sealed class SiliconVfModel
+    {
+        public bool HasHistory { get; set; }
+        public string CpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public int InitialFmaxMhz { get; set; }
+        public int CoMin { get; set; }
+        public int CoMax { get; set; }
+        public double LiveBclkMhz { get; set; }
+        public int RunCount { get; set; }
+        public int KnotCount { get; set; }
+        public List<double> SourceBclks { get; set; }
+        public List<SiliconVfObservation> Knots { get; set; }
+        public double SweetSpotZeroWeakestBclk { get; set; }
+        public double SweetSpotZeroMeanBclk { get; set; }
+        public double CeilingLimitBclk { get; set; }
+        public List<int> StrongestCores { get; set; }
+        public List<int> BottleneckCores { get; set; }
+        public Dictionary<int, double> CoreRelDelta { get; set; }
+        public Dictionary<int, int> CoreKillerStageIdx { get; set; }
+        public SiliconVfPrediction LivePrediction { get; set; }
+
+        public SiliconVfModel()
+        {
+            CpuName = string.Empty;
+            Cpuid = string.Empty;
+            CoMin = -50;
+            CoMax = 5;
+            LiveBclkMhz = 100.0;
+            SourceBclks = new List<double>();
+            Knots = new List<SiliconVfObservation>();
+            StrongestCores = new List<int>();
+            BottleneckCores = new List<int>();
+            CoreRelDelta = new Dictionary<int, double>();
+            CoreKillerStageIdx = new Dictionary<int, int>();
+            LivePrediction = new SiliconVfPrediction();
+        }
+    }
+
     public sealed class AppSnapshot
     {
         public string RepoRoot { get; set; }
@@ -583,6 +718,7 @@ namespace Undervolty.App
         public string CloudVaultHashPrefix { get; set; }
         public List<CloudVaultProfile> CloudProfiles { get; set; }
         public bool IsCloudShowcaseSynced { get; set; }
+        public SiliconVfModel SiliconModel { get; set; }
 
         public AppSnapshot()
         {
@@ -613,6 +749,7 @@ namespace Undervolty.App
             TelemetryConsent = new TelemetryConsentInfo();
             CloudVaultHashPrefix = string.Empty;
             CloudProfiles = new List<CloudVaultProfile>();
+            SiliconModel = new SiliconVfModel();
         }
     }
 }

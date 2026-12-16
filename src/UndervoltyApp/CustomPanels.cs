@@ -662,15 +662,15 @@ namespace Undervolty.App
             {
                 using (SolidBrush bb = new SolidBrush(Color.FromArgb(34, BadgeColor)))
                 {
-                    DarkTheme.FillRoundedRect(g, bb, new Rectangle(14, 12 + py, Math.Min(Width - 28, 146), 20), 5);
+                    DarkTheme.FillRoundedRect(g, bb, new Rectangle(14, 10 + py, Math.Min(Width - 28, 152), 20), 5);
                 }
-                TextRenderer.DrawText(g, BadgeText, _badgeFont, new Rectangle(18, 12 + py, Math.Min(Width - 36, 140), 20), BadgeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, BadgeText, _badgeFont, new Rectangle(18, 10 + py, Math.Min(Width - 36, 146), 20), BadgeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
 
-            TextRenderer.DrawText(g, ProfileKey, _titleFont, new Rectangle(14, 38 + py, Width - 28, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, DurationText, _timeFont, new Rectangle(14, 66 + py, Width - 28, 22), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, BufferText, _badgeFont, new Rectangle(14, 88 + py, Width - 28, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, DescriptionText, _descFont, new Rectangle(14, 110 + py, Width - 28, Height - 122), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, ProfileKey, _titleFont, new Rectangle(14, 34 + py, Width - 28, 25), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, DurationText, _timeFont, new Rectangle(14, 60 + py, Width - 28, 20), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, BufferText, _badgeFont, new Rectangle(14, 81 + py, Width - 28, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, DescriptionText, _descFont, new Rectangle(14, 101 + py, Width - 28, Math.Max(20, Height - 110)), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
 
         protected override void Dispose(bool disposing)

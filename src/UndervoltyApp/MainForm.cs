@@ -25,6 +25,9 @@ namespace Undervolty.App
         private string _selectedTuneProfile;
         private bool _deepenMode;
         private bool _resumeInterruptedMode;
+        private bool _useSmartVfSeed;
+        private double _previewBclkMhz;
+        private bool _previewBclkUserAdjusted;
         private UiPreferences _uiPrefs;
         private bool _restoringFromTray;
         private bool _isExitRequested;
@@ -121,6 +124,12 @@ namespace Undervolty.App
         private DoubleBufferedPanel _tuneBannerPanel;
         private Label _lblTuneBanner;
         private SpeedProfileCard[] _speedCards;
+        private DoubleBufferedPanel _siliconVfCard;
+        private PillButton _btnVfBclkMinus;
+        private PillButton _btnVfBclkLive;
+        private PillButton _btnVfBclkPlus;
+        private PillButton _btnVfSweetSpot;
+        private PillButton _btnSmartSeedToggle;
         private DoubleBufferedPanel _tuneOptionsCard;
         private PillButton _btnModeDeepen;
         private PillButton _btnModeFresh;
@@ -263,6 +272,49 @@ namespace Undervolty.App
             SelectTuneProfile(profileKey);
         }
 
+        public bool IsSiliconVfCardVisible
+        {
+            get { return _siliconVfCard != null && !_siliconVfCard.IsDisposed && _siliconVfCard.Width > 0 && _siliconVfCard.Height > 0; }
+        }
+
+        public bool UseSmartVfSeed
+        {
+            get { return _useSmartVfSeed; }
+        }
+
+        public double PreviewBclkMhz
+        {
+            get { return _previewBclkMhz; }
+        }
+
+        public string SmartSeedToggleText
+        {
+            get { return _btnSmartSeedToggle != null ? _btnSmartSeedToggle.Text : string.Empty; }
+        }
+
+        public void SetPreviewBclkForTest(double bclkMhz)
+        {
+            _previewBclkUserAdjusted = true;
+            _previewBclkMhz = Math.Round(SiliconPredictor.ClampBclk(bclkMhz), 2, MidpointRounding.AwayFromZero);
+            UpdateSiliconVfCardUi();
+        }
+
+        public void ToggleSmartVfSeedForTest()
+        {
+            _useSmartVfSeed = !_useSmartVfSeed;
+            UpdateSiliconVfCardUi();
+        }
+
+        public void JumpToSweetSpotForTest()
+        {
+            if (_snapshot != null && _snapshot.SiliconModel != null && _snapshot.SiliconModel.HasHistory)
+            {
+                _previewBclkUserAdjusted = true;
+                _previewBclkMhz = _snapshot.SiliconModel.SweetSpotZeroWeakestBclk;
+                UpdateSiliconVfCardUi();
+            }
+        }
+
         public MainForm(string repoRoot, string stateDirOverride, bool allowSampleFallback, bool hideOnClose)
         {
             _repoRoot = repoRoot;
@@ -272,6 +324,9 @@ namespace Undervolty.App
             _pendingCoreAdjust = new Dictionary<int, int>();
             _uiPrefs = new UiPreferences();
             _selectedTuneProfile = "Standard";
+            _useSmartVfSeed = true;
+            _previewBclkMhz = 100.0;
+            _previewBclkUserAdjusted = false;
             _statusMessage = "Apply to Silicon runs until reboot • Startup Auto-Apply persists.";
             _statusMessageColor = DarkTheme.TextSecondary;
             _vaultStatusMessage = "Local only until you opt in or check Cloud Backup.";
@@ -608,6 +663,10 @@ namespace Undervolty.App
             _vaultStatusColor = DarkTheme.AccentGreen;
             _pendingSafetyAddCo = _snapshot.State.UserSafetyAddCo;
             _previewStockZero = false;
+            _previewBclkUserAdjusted = false;
+            _previewBclkMhz = (_snapshot.SiliconModel != null && _snapshot.SiliconModel.LiveBclkMhz >= 95.0)
+                ? _snapshot.SiliconModel.LiveBclkMhz
+                : 100.0;
             _pendingCoreAdjust.Clear();
             BindSnapshotToUi();
             SelectTab(2);
@@ -1385,10 +1444,10 @@ namespace Undervolty.App
 
         private void BuildTab1()
         {
-            // Smart Context / CPU Mismatch Banner (y = 0..54)
+            // Smart Context / CPU Mismatch Banner (y = 0..50)
             _tuneBannerPanel = new DoubleBufferedPanel();
             _tuneBannerPanel.Location = new Point(0, 0);
-            _tuneBannerPanel.Size = new Size(1040, 54);
+            _tuneBannerPanel.Size = new Size(1040, 50);
             _tuneBannerPanel.Paint += PaintTuneBanner;
             _tab1Panel.Controls.Add(_tuneBannerPanel);
 
@@ -1398,12 +1457,12 @@ namespace Undervolty.App
             _lblTuneBanner.Font = _bodyFont;
             _lblTuneBanner.ForeColor = DarkTheme.TextPrimary;
             _lblTuneBanner.BackColor = Color.Transparent;
-            _lblTuneBanner.Location = new Point(18, 6);
+            _lblTuneBanner.Location = new Point(18, 4);
             _lblTuneBanner.Size = new Size(1004, 42);
             _lblTuneBanner.TextAlign = ContentAlignment.MiddleLeft;
             _tuneBannerPanel.Controls.Add(_lblTuneBanner);
 
-            // 4 Speed Profile Cards (y = 66..234)
+            // 4 Speed Profile Cards (y = 58..210)
             string[,] defs = new string[,]
             {
                 { "Express",   "~25-35 min (6-8C)", "+2 CO Safety Buffer", "Fast per-core discovery & PBO tune. Ideal first pass or new CPU check." },
@@ -1421,17 +1480,110 @@ namespace Undervolty.App
                 card.DurationText = defs[i, 1];
                 card.BufferText = defs[i, 2];
                 card.DescriptionText = defs[i, 3];
-                card.Location = new Point(i * 263, 66);
-                card.Size = new Size(i == 3 ? 251 : 249, 168);
+                card.Location = new Point(i * 263, 58);
+                card.Size = new Size(i == 3 ? 251 : 249, 152);
                 card.Click += delegate { SelectTuneProfile(key); };
                 _speedCards[i] = card;
                 _tab1Panel.Controls.Add(card);
             }
 
-            // Options & Launch Card (y = 246..328)
+            // Silicon V/F Memory & BCLK2 Sweet-Spot Predictor Card (y = 218..296)
+            _siliconVfCard = new DoubleBufferedPanel();
+            _siliconVfCard.Location = new Point(0, 218);
+            _siliconVfCard.Size = new Size(1040, 78);
+            _siliconVfCard.Paint += PaintSiliconVfCard;
+            _tab1Panel.Controls.Add(_siliconVfCard);
+
+            _btnVfBclkMinus = new PillButton();
+            _btnVfBclkMinus.Text = "-0.25";
+            _btnVfBclkMinus.Font = _smallFont;
+            _btnVfBclkMinus.AccentColor = DarkTheme.AccentCyan;
+            _btnVfBclkMinus.CornerRadius = 6;
+            _btnVfBclkMinus.Location = new Point(602, 10);
+            _btnVfBclkMinus.Size = new Size(54, 28);
+            _btnVfBclkMinus.Click += delegate
+            {
+                _previewBclkUserAdjusted = true;
+                _previewBclkMhz = Math.Round(SiliconPredictor.ClampBclk(_previewBclkMhz - 0.25), 2, MidpointRounding.AwayFromZero);
+                UpdateSiliconVfCardUi();
+            };
+            _siliconVfCard.Controls.Add(_btnVfBclkMinus);
+
+            _btnVfBclkLive = new PillButton();
+            _btnVfBclkLive.Text = "100.00 MHz (Live)";
+            _btnVfBclkLive.Font = _smallFont;
+            _btnVfBclkLive.AccentColor = DarkTheme.AccentCyan;
+            _btnVfBclkLive.CornerRadius = 6;
+            _btnVfBclkLive.Location = new Point(660, 10);
+            _btnVfBclkLive.Size = new Size(146, 28);
+            _btnVfBclkLive.Click += delegate
+            {
+                _previewBclkUserAdjusted = false;
+                _previewBclkMhz = ResolveLiveBclkForPreview();
+                UpdateSiliconVfCardUi();
+            };
+            _siliconVfCard.Controls.Add(_btnVfBclkLive);
+
+            _btnVfBclkPlus = new PillButton();
+            _btnVfBclkPlus.Text = "+0.25";
+            _btnVfBclkPlus.Font = _smallFont;
+            _btnVfBclkPlus.AccentColor = DarkTheme.AccentCyan;
+            _btnVfBclkPlus.CornerRadius = 6;
+            _btnVfBclkPlus.Location = new Point(810, 10);
+            _btnVfBclkPlus.Size = new Size(54, 28);
+            _btnVfBclkPlus.Click += delegate
+            {
+                _previewBclkUserAdjusted = true;
+                _previewBclkMhz = Math.Round(SiliconPredictor.ClampBclk(_previewBclkMhz + 0.25), 2, MidpointRounding.AwayFromZero);
+                UpdateSiliconVfCardUi();
+            };
+            _siliconVfCard.Controls.Add(_btnVfBclkPlus);
+
+            _btnVfSweetSpot = new PillButton();
+            _btnVfSweetSpot.Text = "Sweet Spot";
+            _btnVfSweetSpot.Font = _smallFont;
+            _btnVfSweetSpot.AccentColor = DarkTheme.AccentGreen;
+            _btnVfSweetSpot.CornerRadius = 6;
+            _btnVfSweetSpot.Location = new Point(868, 10);
+            _btnVfSweetSpot.Size = new Size(156, 28);
+            _btnVfSweetSpot.Click += delegate
+            {
+                if (_snapshot != null && _snapshot.SiliconModel != null && _snapshot.SiliconModel.HasHistory)
+                {
+                    _previewBclkUserAdjusted = true;
+                    _previewBclkMhz = _snapshot.SiliconModel.SweetSpotZeroWeakestBclk;
+                    UpdateSiliconVfCardUi();
+                }
+            };
+            _siliconVfCard.Controls.Add(_btnVfSweetSpot);
+
+            _btnSmartSeedToggle = new PillButton();
+            _btnSmartSeedToggle.Text = "● Smart V/F Seed: ON (Faster, Fewer Crashes)";
+            _btnSmartSeedToggle.Font = _smallFont;
+            _btnSmartSeedToggle.AccentColor = DarkTheme.AccentGreen;
+            _btnSmartSeedToggle.CornerRadius = 6;
+            _btnSmartSeedToggle.Location = new Point(602, 42);
+            _btnSmartSeedToggle.Size = new Size(422, 28);
+            _btnSmartSeedToggle.Click += delegate
+            {
+                if (_snapshot != null && _snapshot.SiliconModel != null && _snapshot.SiliconModel.HasHistory)
+                {
+                    _useSmartVfSeed = !_useSmartVfSeed;
+                    UpdateSiliconVfCardUi();
+                    ShowTab1TransientBanner(
+                        _useSmartVfSeed
+                            ? "Smart V/F Seed enabled — Fresh runs will seed Phase 2/4/5 from your learned per-core V/F curve."
+                            : "Smart V/F Seed disabled — Fresh runs will pass -IgnoreSiliconHistory and discover from scratch.",
+                        _useSmartVfSeed ? DarkTheme.AccentGreen : DarkTheme.AccentAmber,
+                        4500);
+                }
+            };
+            _siliconVfCard.Controls.Add(_btnSmartSeedToggle);
+
+            // Options & Launch Card (y = 304..368)
             _tuneOptionsCard = new DoubleBufferedPanel();
-            _tuneOptionsCard.Location = new Point(0, 246);
-            _tuneOptionsCard.Size = new Size(1040, 82);
+            _tuneOptionsCard.Location = new Point(0, 304);
+            _tuneOptionsCard.Size = new Size(1040, 64);
             _tuneOptionsCard.Paint += PaintRoundedCardPanel;
             _tab1Panel.Controls.Add(_tuneOptionsCard);
 
@@ -1439,7 +1591,7 @@ namespace Undervolty.App
             _btnModeDeepen.Text = "Deepen Existing (Skip Ph 0-3)";
             _btnModeDeepen.Font = _smallFont;
             _btnModeDeepen.AccentColor = DarkTheme.AccentGreen;
-            _btnModeDeepen.Location = new Point(16, 22);
+            _btnModeDeepen.Location = new Point(16, 13);
             _btnModeDeepen.Size = new Size(204, 38);
             _btnModeDeepen.Click += delegate
             {
@@ -1488,7 +1640,7 @@ namespace Undervolty.App
             _btnModeFresh.Text = "Start Fresh (CO = 0)";
             _btnModeFresh.Font = _smallFont;
             _btnModeFresh.AccentColor = DarkTheme.AccentCyan;
-            _btnModeFresh.Location = new Point(228, 22);
+            _btnModeFresh.Location = new Point(228, 13);
             _btnModeFresh.Size = new Size(150, 38);
             _btnModeFresh.Click += delegate
             {
@@ -1510,7 +1662,7 @@ namespace Undervolty.App
             _btnRunAbBench.Text = "Run A/B Bench";
             _btnRunAbBench.Font = _smallFont;
             _btnRunAbBench.AccentColor = DarkTheme.AccentPurple;
-            _btnRunAbBench.Location = new Point(386, 22);
+            _btnRunAbBench.Location = new Point(386, 13);
             _btnRunAbBench.Size = new Size(154, 38);
             _btnRunAbBench.Click += OnRunAbBenchClicked;
             _tuneOptionsCard.Controls.Add(_btnRunAbBench);
@@ -1520,7 +1672,7 @@ namespace Undervolty.App
             _btnLaunchTune.Font = _btnFont;
             _btnLaunchTune.IsPrimary = true;
             _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
-            _btnLaunchTune.Location = new Point(550, 21);
+            _btnLaunchTune.Location = new Point(550, 12);
             _btnLaunchTune.Size = new Size(180, 40);
             _btnLaunchTune.Click += OnLaunchTuneClicked;
             _tuneOptionsCard.Controls.Add(_btnLaunchTune);
@@ -1529,7 +1681,7 @@ namespace Undervolty.App
             _btnStopRun.Text = "Stop Active Run";
             _btnStopRun.Font = _btnFont;
             _btnStopRun.AccentColor = DarkTheme.AccentRed;
-            _btnStopRun.Location = new Point(738, 21);
+            _btnStopRun.Location = new Point(738, 12);
             _btnStopRun.Size = new Size(138, 40);
             _btnStopRun.Click += OnStopRunClicked;
             _tuneOptionsCard.Controls.Add(_btnStopRun);
@@ -1538,7 +1690,7 @@ namespace Undervolty.App
             _btnOpenWebCharts.Text = "Open Web Charts";
             _btnOpenWebCharts.Font = _btnFont;
             _btnOpenWebCharts.AccentColor = DarkTheme.AccentCyan;
-            _btnOpenWebCharts.Location = new Point(884, 21);
+            _btnOpenWebCharts.Location = new Point(884, 12);
             _btnOpenWebCharts.Size = new Size(140, 40);
             _btnOpenWebCharts.Click += delegate
             {
@@ -1547,16 +1699,16 @@ namespace Undervolty.App
             };
             _tuneOptionsCard.Controls.Add(_btnOpenWebCharts);
 
-            // Live Progress & Recent Events Card (left, x = 0..766, y = 340..576)
+            // Live Progress & Recent Events Card (left, x = 0..766, y = 376..576)
             _liveProgressCard = new DoubleBufferedPanel();
-            _liveProgressCard.Location = new Point(0, 340);
-            _liveProgressCard.Size = new Size(766, 236);
+            _liveProgressCard.Location = new Point(0, 376);
+            _liveProgressCard.Size = new Size(766, 200);
             _liveProgressCard.Paint += PaintLiveProgressCard;
             _tab1Panel.Controls.Add(_liveProgressCard);
 
             _eventsListBox = new ListBox();
-            _eventsListBox.Location = new Point(16, 76);
-            _eventsListBox.Size = new Size(734, 146);
+            _eventsListBox.Location = new Point(16, 72);
+            _eventsListBox.Size = new Size(734, 116);
             _eventsListBox.BackColor = DarkTheme.BgInput;
             _eventsListBox.ForeColor = DarkTheme.TextSecondary;
             _eventsListBox.BorderStyle = BorderStyle.None;
@@ -1566,17 +1718,17 @@ namespace Undervolty.App
             _eventsListBox.DrawItem += DrawEventItem;
             _liveProgressCard.Controls.Add(_eventsListBox);
 
-            // Phone Live Monitor LAN QR Card (right, x = 780..1040, y = 340..576)
+            // Phone Live Monitor LAN QR Card (right, x = 780..1040, y = 376..576)
             _lanQrCard = new DoubleBufferedPanel();
-            _lanQrCard.Location = new Point(780, 340);
-            _lanQrCard.Size = new Size(260, 236);
+            _lanQrCard.Location = new Point(780, 376);
+            _lanQrCard.Size = new Size(260, 200);
             _lanQrCard.Paint += PaintLanQrCard;
             _tab1Panel.Controls.Add(_lanQrCard);
 
             _lanQrDisplay = new QrDisplayControl();
             _lanQrDisplay.EmptyText = "Connect PC to Wi-Fi / LAN\nto show Phone Monitor QR";
-            _lanQrDisplay.Location = new Point(66, 35);
-            _lanQrDisplay.Size = new Size(128, 128);
+            _lanQrDisplay.Location = new Point(74, 28);
+            _lanQrDisplay.Size = new Size(112, 112);
             _lanQrDisplay.Cursor = Cursors.Hand;
             _lanQrDisplay.Click += delegate { CopyLanMonitorUrl(); };
             _lanQrCard.Controls.Add(_lanQrDisplay);
@@ -1588,18 +1740,335 @@ namespace Undervolty.App
             _lblLanQrUrl.ForeColor = DarkTheme.AccentCyan;
             _lblLanQrUrl.BackColor = Color.Transparent;
             _lblLanQrUrl.TextAlign = ContentAlignment.MiddleCenter;
-            _lblLanQrUrl.Location = new Point(8, 166);
-            _lblLanQrUrl.Size = new Size(244, 22);
+            _lblLanQrUrl.Location = new Point(8, 142);
+            _lblLanQrUrl.Size = new Size(244, 20);
             _lanQrCard.Controls.Add(_lblLanQrUrl);
 
             _btnCopyLanQrUrl = new PillButton();
             _btnCopyLanQrUrl.Text = "Copy Phone Link";
             _btnCopyLanQrUrl.Font = _smallFont;
             _btnCopyLanQrUrl.AccentColor = DarkTheme.AccentCyan;
-            _btnCopyLanQrUrl.Location = new Point(38, 193);
-            _btnCopyLanQrUrl.Size = new Size(184, 30);
+            _btnCopyLanQrUrl.Location = new Point(38, 164);
+            _btnCopyLanQrUrl.Size = new Size(184, 28);
             _btnCopyLanQrUrl.Click += delegate { CopyLanMonitorUrl(); };
             _lanQrCard.Controls.Add(_btnCopyLanQrUrl);
+        }
+
+        private double ResolveLiveBclkForPreview()
+        {
+            if (_snapshot != null && _snapshot.SiliconModel != null && _snapshot.SiliconModel.LiveBclkMhz >= 95.0)
+            {
+                return _snapshot.SiliconModel.LiveBclkMhz;
+            }
+            if (_snapshot != null && _snapshot.LiveCpu != null && _snapshot.LiveCpu.BclkMhz >= 95.0)
+            {
+                return _snapshot.LiveCpu.BclkMhz;
+            }
+            return 100.0;
+        }
+
+        private static string FormatCompactBclkLabel(double bclkMhz)
+        {
+            double scaled = bclkMhz * 10.0;
+            bool hasHundredths = Math.Abs(scaled - Math.Round(scaled)) > 0.01;
+            return string.Format(CultureInfo.InvariantCulture, hasHundredths ? "{0:F2}" : "{0:F1}", bclkMhz);
+        }
+
+        private void UpdateSiliconVfCardUi()
+        {
+            if (_siliconVfCard == null) return;
+            SiliconVfModel model = (_snapshot != null) ? _snapshot.SiliconModel : null;
+            bool hasHistory = (model != null && model.HasHistory);
+            double liveBclk = ResolveLiveBclkForPreview();
+            if (!hasHistory || !_previewBclkUserAdjusted)
+            {
+                _previewBclkMhz = liveBclk;
+            }
+
+            if (_btnVfBclkMinus != null) _btnVfBclkMinus.Enabled = hasHistory;
+            if (_btnVfBclkPlus != null) _btnVfBclkPlus.Enabled = hasHistory;
+            if (_btnVfBclkLive != null)
+            {
+                bool isLive = Math.Abs(_previewBclkMhz - liveBclk) < 0.01;
+                _btnVfBclkLive.Enabled = hasHistory;
+                _btnVfBclkLive.Selected = hasHistory && !isLive;
+                _btnVfBclkLive.Text = isLive
+                    ? string.Format(CultureInfo.InvariantCulture, "{0:F2} MHz (Live)", _previewBclkMhz)
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F2} MHz ↺ Live", _previewBclkMhz);
+            }
+            if (_btnVfSweetSpot != null)
+            {
+                _btnVfSweetSpot.Enabled = hasHistory;
+                if (hasHistory)
+                {
+                    _btnVfSweetSpot.Text = string.Format(CultureInfo.InvariantCulture, "Sweet Spot ({0:F1})", model.SweetSpotZeroWeakestBclk);
+                    _btnVfSweetSpot.Selected = Math.Abs(_previewBclkMhz - model.SweetSpotZeroWeakestBclk) < 0.05;
+                    _btnVfSweetSpot.AccentColor = DarkTheme.AccentGreen;
+                }
+                else
+                {
+                    _btnVfSweetSpot.Text = "Sweet Spot";
+                    _btnVfSweetSpot.Selected = false;
+                    _btnVfSweetSpot.AccentColor = DarkTheme.TextMuted;
+                }
+            }
+            if (_btnSmartSeedToggle != null)
+            {
+                _btnSmartSeedToggle.Enabled = hasHistory;
+                if (!hasHistory)
+                {
+                    _btnSmartSeedToggle.Text = "○ Smart V/F Seed: Learns After 1st Completed Run";
+                    _btnSmartSeedToggle.Selected = false;
+                    _btnSmartSeedToggle.AccentColor = DarkTheme.TextMuted;
+                }
+                else if (_useSmartVfSeed)
+                {
+                    _btnSmartSeedToggle.Text = "● Smart V/F Seed: ON (Faster, Fewer Crashes)";
+                    _btnSmartSeedToggle.Selected = true;
+                    _btnSmartSeedToggle.AccentColor = DarkTheme.AccentGreen;
+                }
+                else
+                {
+                    _btnSmartSeedToggle.Text = "○ Smart V/F Seed: OFF (-IgnoreSiliconHistory)";
+                    _btnSmartSeedToggle.Selected = false;
+                    _btnSmartSeedToggle.AccentColor = DarkTheme.AccentAmber;
+                }
+            }
+            _siliconVfCard.Invalidate();
+        }
+
+        private void PaintSiliconVfCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            SiliconVfModel model = (_snapshot != null) ? _snapshot.SiliconModel : null;
+            bool hasHistory = (model != null && model.HasHistory);
+            SiliconVfPrediction pred = hasHistory ? SiliconPredictor.PredictAtBclk(model, _previewBclkMhz) : null;
+            bool exceedsCeiling = (pred != null && pred.HasHistory && pred.ExceedsCeilingCores > 0);
+
+            Color accentCol = !hasHistory
+                ? DarkTheme.Border
+                : (exceedsCeiling ? DarkTheme.AccentAmber : DarkTheme.AccentCyan);
+            Color borderCol = !hasHistory
+                ? DarkTheme.Border
+                : (exceedsCeiling ? Color.FromArgb(155, DarkTheme.AccentAmber) : Color.FromArgb(115, DarkTheme.AccentCyan));
+
+            Rectangle card = new Rectangle(0, 0, _siliconVfCard.Width - 1, _siliconVfCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(borderCol, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 10);
+                DarkTheme.DrawRoundedRect(g, bp, card, 10);
+            }
+
+            using (SolidBrush bar = new SolidBrush(hasHistory ? accentCol : DarkTheme.TextMuted))
+            {
+                DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 3, _siliconVfCard.Height - 24), 2);
+            }
+
+            // Row 1 (Left x=16..592, y=10..34): Title + Learned Badge + Emerald Sweet-Spot Pill
+            string hdrText = "Silicon V/F Memory";
+            Size hdrSize = TextRenderer.MeasureText(g, hdrText, _sectionTitleFont, new Size(200, 24), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int curX = 16;
+            TextRenderer.DrawText(
+                g,
+                hdrText,
+                _sectionTitleFont,
+                new Rectangle(curX, 10, hdrSize.Width + 4, 24),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            curX += hdrSize.Width + 10;
+
+            string learnedText;
+            Color learnedCol;
+            if (hasHistory)
+            {
+                if (model.KnotCount == 1 && model.SourceBclks.Count > 0)
+                {
+                    learnedText = string.Format(CultureInfo.InvariantCulture, "1 BCLK Learned ({0:F1} MHz)", model.SourceBclks[0]);
+                }
+                else if (model.SourceBclks.Count >= 2)
+                {
+                    learnedText = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0} BCLKs Learned ({1:F1}–{2:F1} MHz)",
+                        model.KnotCount,
+                        model.SourceBclks[0],
+                        model.SourceBclks[model.SourceBclks.Count - 1]);
+                }
+                else
+                {
+                    learnedText = string.Format(CultureInfo.InvariantCulture, "{0} BCLKs Learned", model.KnotCount);
+                }
+                learnedCol = DarkTheme.AccentCyan;
+            }
+            else
+            {
+                learnedText = "Cold Start — 1st Run Learns Your Chip";
+                learnedCol = DarkTheme.TextSecondary;
+            }
+
+            int maxLeftRight = 592;
+            Size learnedSize = TextRenderer.MeasureText(g, learnedText, _badgeFont, new Size(340, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int learnedW = Math.Min(maxLeftRight - curX, Math.Max(110, learnedSize.Width + 18));
+            if (learnedW > 40)
+            {
+                Rectangle learnedRect = new Rectangle(curX, 11, learnedW, 22);
+                using (SolidBrush lb = new SolidBrush(Color.FromArgb(hasHistory ? 28 : 22, learnedCol)))
+                using (Pen lp = new Pen(Color.FromArgb(hasHistory ? 130 : 90, learnedCol), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, lb, learnedRect, 11);
+                    DarkTheme.DrawRoundedRect(g, lp, learnedRect, 11);
+                }
+                DarkTheme.DrawCenteredPillText(g, learnedText, _badgeFont, learnedRect, learnedCol, TextFormatFlags.EndEllipsis);
+                curX += learnedW + 8;
+            }
+
+            if (hasHistory && curX < maxLeftRight - 90)
+            {
+                string sweetText = string.Format(CultureInfo.InvariantCulture, "Sweet Spot: ~{0:F1} MHz", model.SweetSpotZeroWeakestBclk);
+                Size sweetSize = TextRenderer.MeasureText(g, sweetText, _badgeFont, new Size(210, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int sweetW = Math.Min(maxLeftRight - curX, Math.Max(104, sweetSize.Width + 18));
+                Rectangle sweetRect = new Rectangle(curX, 11, sweetW, 22);
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentGreen)))
+                using (Pen sp = new Pen(Color.FromArgb(145, DarkTheme.AccentGreen), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, sb, sweetRect, 11);
+                    DarkTheme.DrawRoundedRect(g, sp, sweetRect, 11);
+                }
+                DarkTheme.DrawCenteredPillText(g, sweetText, _badgeFont, sweetRect, DarkTheme.AccentGreen, TextFormatFlags.EndEllipsis);
+            }
+
+            // Row 2 (Left x=16..592, y=42..68): Predicted Per-Core CO Strip
+            Rectangle stripRect = new Rectangle(16, 42, 576, 26);
+            using (SolidBrush stripBg = new SolidBrush(DarkTheme.BgInput))
+            using (Pen stripPen = new Pen(exceedsCeiling ? Color.FromArgb(120, DarkTheme.AccentAmber) : DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, stripBg, stripRect, 6);
+                DarkTheme.DrawRoundedRect(g, stripPen, stripRect, 6);
+            }
+
+            Rectangle stripTextRect = new Rectangle(stripRect.X + 8, stripRect.Y, stripRect.Width - 16, stripRect.Height);
+            if (!hasHistory || pred == null || !pred.HasHistory)
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "Complete any tuning run on this CPU to model its V/F curve and solve its Zero-CO BCLK2 sweet spot.",
+                    _smallFont,
+                    stripTextRect,
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            string bclkLbl = FormatCompactBclkLabel(pred.TargetBclkMhz);
+            string peakLbl = pred.PredictedPeakFmaxMhz > 0
+                ? string.Format(CultureInfo.InvariantCulture, " (~{0} MHz)", pred.PredictedPeakFmaxMhz)
+                : string.Empty;
+
+            if (exceedsCeiling)
+            {
+                bool severe = pred.PredictedCores.Count > 0 && (pred.ExceedsCeilingCores * 2 >= pred.PredictedCores.Count);
+                Color warnCol = severe ? DarkTheme.AccentRed : DarkTheme.AccentAmber;
+                string limitSuffix = (model.CeilingLimitBclk > 0.0)
+                    ? string.Format(CultureInfo.InvariantCulture, " • Cap ~{0:F1} MHz", model.CeilingLimitBclk)
+                    : string.Empty;
+                string warnText = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "⚠ {0} MHz{1} → Exceeds +{2} CO ceiling on {3} core{4}{5}",
+                    bclkLbl,
+                    peakLbl,
+                    pred.EffectiveCoMax,
+                    pred.ExceedsCeilingCores,
+                    pred.ExceedsCeilingCores == 1 ? string.Empty : "s",
+                    limitSuffix);
+                TextRenderer.DrawText(
+                    g,
+                    warnText,
+                    _monoFont,
+                    stripTextRect,
+                    warnCol,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            string lineText = BuildVfPredictionSummaryLine(pred, bclkLbl, peakLbl, g, stripTextRect.Width);
+            TextRenderer.DrawText(
+                g,
+                lineText,
+                _monoFont,
+                stripTextRect,
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private string BuildVfPredictionSummaryLine(SiliconVfPrediction pred, string bclkLbl, string peakLbl, Graphics g, int maxWidth)
+        {
+            int n = pred.PredictedCores.Count;
+            if (n > 0 && n <= 8)
+            {
+                StringBuilder coresSb = new StringBuilder();
+                for (int i = 0; i < n; i++)
+                {
+                    if (i > 0) coresSb.Append(' ');
+                    SiliconCorePrediction cp = pred.PredictedCores[i];
+                    coresSb.AppendFormat(CultureInfo.InvariantCulture, "C{0}:{1}", cp.LogicalCore, cp.PredFinal);
+                }
+                string full = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Preview {0} MHz{1} → {2} (Avg {3:F1} • {4})",
+                    bclkLbl,
+                    peakLbl,
+                    coresSb.ToString(),
+                    pred.PredictedAvgFinalCo,
+                    pred.Confidence);
+                Size szFull = TextRenderer.MeasureText(g, full, _monoFont, new Size(2000, 24), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (szFull.Width <= maxWidth)
+                {
+                    return full;
+                }
+
+                string compact = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} MHz{1} → {2} (Avg {3:F1} • {4})",
+                    bclkLbl,
+                    peakLbl,
+                    coresSb.ToString(),
+                    pred.PredictedAvgFinalCo,
+                    pred.Confidence);
+                Size szCompact = TextRenderer.MeasureText(g, compact, _monoFont, new Size(2000, 24), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (szCompact.Width <= maxWidth)
+                {
+                    return compact;
+                }
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} MHz → {1} (Avg {2:F1})",
+                    bclkLbl,
+                    coresSb.ToString(),
+                    pred.PredictedAvgFinalCo);
+            }
+
+            int minCo = 999;
+            int maxCo = -999;
+            for (int i = 0; i < n; i++)
+            {
+                int v = pred.PredictedCores[i].PredFinal;
+                if (v < minCo) minCo = v;
+                if (v > maxCo) maxCo = v;
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "Preview {0} MHz{1} → {2}C Avg {3:F1} CO (Range {4}..{5} • {6})",
+                bclkLbl,
+                peakLbl,
+                n,
+                pred.PredictedAvgFinalCo,
+                minCo,
+                maxCo,
+                pred.Confidence);
         }
 
         private void CopyLanMonitorUrl()
@@ -1636,7 +2105,7 @@ namespace Undervolty.App
                 g,
                 "Phone Live Monitor",
                 _sectionTitleFont,
-                new Rectangle(12, 8, 174, 24),
+                new Rectangle(12, 5, 174, 21),
                 DarkTheme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
@@ -1647,20 +2116,14 @@ namespace Undervolty.App
                 ? "LIVE"
                 : (hasUrl ? "WI-FI" : "OFFLINE");
 
-            Rectangle pillRect = new Rectangle(190, 10, 58, 20);
+            Rectangle pillRect = new Rectangle(190, 6, 58, 19);
             using (SolidBrush pb = new SolidBrush(Color.FromArgb(32, pillCol)))
             using (Pen pp = new Pen(Color.FromArgb(145, pillCol), 1))
             {
-                DarkTheme.FillRoundedRect(g, pb, pillRect, 10);
-                DarkTheme.DrawRoundedRect(g, pp, pillRect, 10);
+                DarkTheme.FillRoundedRect(g, pb, pillRect, 9);
+                DarkTheme.DrawRoundedRect(g, pp, pillRect, 9);
             }
-            TextRenderer.DrawText(
-                g,
-                pillText,
-                _badgeFont,
-                pillRect,
-                pillCol,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DarkTheme.DrawCenteredPillText(g, pillText, _badgeFont, pillRect, pillCol);
         }
 
         private void PaintRoundedCardPanel(object sender, PaintEventArgs e)
@@ -1760,18 +2223,18 @@ namespace Undervolty.App
                 g,
                 stageText,
                 _sectionTitleFont,
-                new Rectangle(16, 12, leftW, 22),
+                new Rectangle(16, 10, leftW, 22),
                 isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(
                 g,
                 rightMeta,
                 _badgeFont,
-                new Rectangle(16 + leftW + 8, 12, rightW, 22),
+                new Rectangle(16 + leftW + 8, 10, rightW, 22),
                 isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.AccentCyan,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            Rectangle barTrack = new Rectangle(16, 42, innerW, 12);
+            Rectangle barTrack = new Rectangle(16, 38, innerW, 12);
             using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
             {
                 DarkTheme.FillRoundedRect(g, tb, barTrack, 6);
@@ -1788,7 +2251,7 @@ namespace Undervolty.App
                 }
             }
 
-            TextRenderer.DrawText(g, "Recent Events", _smallFont, new Rectangle(16, 56, 200, 18), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Recent Events", _smallFont, new Rectangle(16, 53, 200, 17), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
         private void DrawEventItem(object sender, DrawItemEventArgs e)
@@ -1947,7 +2410,20 @@ namespace Undervolty.App
             }
 
             TextRenderer.DrawText(g, "Named Profile Vault & Portable Importer", _sectionTitleFont, new Rectangle(16, 10, 386, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "Save BCLK2 / BIOS variants, compare ops/s, or import portable tunes", _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            SiliconVfModel vf = (_snapshot != null) ? _snapshot.SiliconModel : null;
+            if (vf != null && vf.HasHistory)
+            {
+                string sweetSub = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Zero-CO Sweet Spot: ~{0:F1} MHz • Mean 0 CO: ~{1:F1} MHz",
+                    vf.SweetSpotZeroWeakestBclk,
+                    vf.SweetSpotZeroMeanBclk);
+                TextRenderer.DrawText(g, sweetSub, _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+            else
+            {
+                TextRenderer.DrawText(g, "Save BCLK2 / BIOS variants, compare ops/s, or import portable tunes", _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
         }
 
         private void PaintCloudVaultCard(object sender, PaintEventArgs e)
@@ -2156,6 +2632,8 @@ namespace Undervolty.App
             {
                 _pendingSafetyAddCo = _snapshot.State.UserSafetyAddCo;
                 _previewStockZero = false;
+                _previewBclkUserAdjusted = false;
+                _previewBclkMhz = ResolveLiveBclkForPreview();
                 _pendingCoreAdjust.Clear();
                 for (int i = 0; i < _snapshot.State.Cores.Count; i++)
                 {
@@ -2746,6 +3224,7 @@ namespace Undervolty.App
                 _deepenMode = false;
             }
             SyncTuneModeButtons();
+            UpdateSiliconVfCardUi();
 
             _btnRunAbBench.Enabled = !_snapshot.IsRunActive &&
                 (_snapshot.State.IsSampleShowcase ||
@@ -2928,7 +3407,7 @@ namespace Undervolty.App
             Update();
 
             string err;
-            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, isResume, false, out err);
+            bool ok = StateService.LaunchElevatedTuningRun(_repoRoot, _selectedTuneProfile, isDeepen, forceFresh, isResume, false, _useSmartVfSeed, out err);
             if (ok)
             {
                 StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
@@ -3133,6 +3612,7 @@ namespace Undervolty.App
                 ? "No cloud backups found for this Motherboard + CPU hash yet. Save a profile and click 'Sync Profiles to Cloud'."
                 : "Click 'Check / Restore Cloud Backups' to query anonymous backups for this Motherboard + CPU on Cloudflare.";
             _cloudBackupsList.SetCloudProfiles(_fetchedCloudProfiles, emptyCloudMsg);
+            if (_vaultActionCard != null) _vaultActionCard.Invalidate();
             _cloudVaultCard.Invalidate();
         }
 

@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.7.4 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.8.0 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,15 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.7.4.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.7.4", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.7.4", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.7.4 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.7.4 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.7.4", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.8.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.8.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.8.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.8.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.8.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.8.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v274_version_badge_and_channel_detection");
+                    "v280_version_badge_and_channel_detection");
 
                 // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
                 bool resumeCtaOk = false;
@@ -1258,6 +1258,247 @@ namespace Undervolty.App
                     bootOnButtonsOk &&
                     gdiV272Delta <= 2,
                     "v272_active_badge_row_and_text_centering_and_startup_buttons");
+
+                // 31. v2.8.0 SiliconPredictor: 0-run cold start, 1-run physics projection, 3-run multi-BCLK + sweet spot + ceiling + CPU-swap rejection
+                CpuIdentity cpu8400 = new CpuIdentity
+                {
+                    CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                    Cpuid = "178BFBFF00A70F52",
+                    PhysicalCores = 6,
+                    LogicalThreads = 12,
+                    BclkMhz = 103.5
+                };
+                CpuIdentity cpu9950Swap = new CpuIdentity
+                {
+                    CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
+                    Cpuid = "178BFBFF00B40F40",
+                    PhysicalCores = 16,
+                    LogicalThreads = 32,
+                    BclkMhz = 100.0
+                };
+                CpuIdentity cpu8400DiffId = new CpuIdentity
+                {
+                    CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                    Cpuid = "178BFBFF00B40F99",
+                    PhysicalCores = 6,
+                    LogicalThreads = 12,
+                    BclkMhz = 100.0
+                };
+
+                string vfColdRoot = Path.Combine(tempRoot, "vf_cold");
+                Directory.CreateDirectory(Path.Combine(vfColdRoot, "state"));
+                Directory.CreateDirectory(Path.Combine(vfColdRoot, "profiles"));
+                SiliconVfModel coldModel = SiliconPredictor.BuildModelFromDataRoot(vfColdRoot, null, null, cpu8400, 100.0, -50, 5, 4950, false);
+                SiliconVfPrediction coldPred = SiliconPredictor.PredictAtBclk(coldModel, 104.0);
+                check(!coldModel.HasHistory && coldModel.KnotCount == 0 && !coldPred.HasHistory, "v280_vf_cold_start");
+
+                // 1-run physics projection (100.0 -> 103.5 within +/-1 CO of -8)
+                string vfOneRoot = Path.Combine(tempRoot, "vf_one");
+                Directory.CreateDirectory(Path.Combine(vfOneRoot, "state"));
+                Directory.CreateDirectory(Path.Combine(vfOneRoot, "profiles"));
+                string oneKnotProfileJson =
+                    "{\"schemaVersion\":1,\"id\":\"bclk-100\",\"name\":\"BCLK 100\",\"bclkMhz\":100.0,\"savedUtc\":\"2026-12-11T04:33:53Z\"," +
+                    "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                    "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"completedUtc\":\"2026-12-11T04:33:52Z\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"initialFmaxMhz\":4950}," +
+                    "\"cores\":{\"0\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                    "\"1\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                    "\"2\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                    "\"3\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                    "\"4\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                    "\"5\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}}}}";
+                StateService.WriteTextAtomic(Path.Combine(vfOneRoot, "profiles", "bclk-100.json"), oneKnotProfileJson);
+                SiliconVfModel oneModel = SiliconPredictor.BuildModelFromDataRoot(vfOneRoot, null, null, cpu8400, 103.5, -50, 5, 0, false);
+                SiliconVfPrediction onePred1035 = SiliconPredictor.PredictAtBclk(oneModel, 103.5);
+                SiliconVfPrediction onePred1000 = SiliconPredictor.PredictAtBclk(oneModel, 100.0);
+                check(
+                    oneModel.HasHistory &&
+                    oneModel.KnotCount == 1 &&
+                    onePred1035.HasHistory &&
+                    onePred1035.PredictedCores.Count == 6 &&
+                    Math.Abs(onePred1035.PredictedCores[0].PredFinal - (-8)) <= 1 &&
+                    string.Equals(onePred1035.Confidence, "Medium", StringComparison.Ordinal) &&
+                    onePred1035.UncertaintyCo == 4 &&
+                    string.Equals(onePred1000.Confidence, "High", StringComparison.Ordinal) &&
+                    onePred1000.UncertaintyCo == 2,
+                    "v280_vf_single_run_physics_projection");
+
+                // 3-run multi-BCLK (100.0 / 103.5 / 105.5 -> 104.0 MHz exact vector, sweet spots, ceiling, filtering)
+                string vfThreeRoot = Path.Combine(tempRoot, "vf_three");
+                Directory.CreateDirectory(Path.Combine(vfThreeRoot, "state"));
+                Directory.CreateDirectory(Path.Combine(vfThreeRoot, "profiles"));
+                StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "profiles", "bclk-100.json"), oneKnotProfileJson);
+                string knot1035Json =
+                    "{\"schemaVersion\":1,\"id\":\"bclk-103-5\",\"name\":\"BCLK 103.5\",\"bclkMhz\":103.5,\"savedUtc\":\"2026-12-16T20:45:39Z\"," +
+                    "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                    "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":103.5,\"completedUtc\":\"2026-12-16T16:57:18Z\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"bclkMhz\":103.5,\"initialFmaxMhz\":4950,\"truePeakFmaxMhz\":5123}," +
+                    "\"cores\":{\"0\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-6,\"combinedLimit\":-6,\"discoveredFinalCo\":-5,\"finalRecommendedCo\":-5,\"lastFailedStageIdx\":3}," +
+                    "\"1\":{\"roughLimit\":-27,\"deepIsolatedLimit\":-20,\"combinedLimit\":-11,\"discoveredFinalCo\":-10,\"finalRecommendedCo\":-10,\"lastFailedStageIdx\":3}," +
+                    "\"2\":{\"roughLimit\":-27,\"deepIsolatedLimit\":-19,\"combinedLimit\":-9,\"discoveredFinalCo\":-8,\"finalRecommendedCo\":-8,\"lastFailedStageIdx\":3}," +
+                    "\"3\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-16,\"combinedLimit\":-11,\"discoveredFinalCo\":-10,\"finalRecommendedCo\":-10,\"lastFailedStageIdx\":3}," +
+                    "\"4\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-18,\"combinedLimit\":-10,\"discoveredFinalCo\":-9,\"finalRecommendedCo\":-9,\"lastFailedStageIdx\":3}," +
+                    "\"5\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-8,\"combinedLimit\":-8,\"discoveredFinalCo\":-7,\"finalRecommendedCo\":-7,\"lastFailedStageIdx\":3}}}}";
+                string knot1055Json =
+                    "{\"schemaVersion\":1,\"id\":\"bclk-105-5\",\"name\":\"BCLK 105.5\",\"bclkMhz\":105.5,\"savedUtc\":\"2026-12-15T04:45:28Z\"," +
+                    "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                    "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":105.5,\"completedUtc\":\"2026-12-14T22:51:18Z\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"bclkMhz\":105.5,\"initialFmaxMhz\":4950,\"truePeakFmaxMhz\":5222}," +
+                    "\"cores\":{\"0\":{\"roughLimit\":-4,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                    "\"1\":{\"roughLimit\":-20,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                    "\"2\":{\"roughLimit\":-12,\"deepIsolatedLimit\":15,\"combinedLimit\":15,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                    "\"3\":{\"roughLimit\":-14,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":3}," +
+                    "\"4\":{\"roughLimit\":-15,\"deepIsolatedLimit\":10,\"combinedLimit\":10,\"discoveredFinalCo\":11,\"finalRecommendedCo\":11,\"lastFailedStageIdx\":3}," +
+                    "\"5\":{\"roughLimit\":-10,\"deepIsolatedLimit\":15,\"combinedLimit\":15,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":3}}}}";
+                // Plant simulated & aborted noise to prove they are excluded
+                string simNoiseJson =
+                    "{\"schemaVersion\":1,\"id\":\"sim-noise\",\"name\":\"Sim\",\"bclkMhz\":104.0,\"savedUtc\":\"2026-12-16T21:00:00Z\"," +
+                    "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"FullWeek\"," +
+                    "\"state\":{\"status\":\"COMPLETED\",\"simulated\":true,\"profileName\":\"FullWeek\",\"bclkMhz\":104.0," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6}," +
+                    "\"cores\":{\"0\":{\"discoveredFinalCo\":-50},\"1\":{\"discoveredFinalCo\":-50},\"2\":{\"discoveredFinalCo\":-50},\"3\":{\"discoveredFinalCo\":-50},\"4\":{\"discoveredFinalCo\":-50},\"5\":{\"discoveredFinalCo\":-50}}}}";
+                string abortNoiseJson =
+                    "{\"status\":\"ABORTED_BASELINE_UNSTABLE\",\"profileName\":\"Overnight\",\"bclkMhz\":104.5," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6}," +
+                    "\"cores\":{\"0\":{\"discoveredFinalCo\":5},\"1\":{\"discoveredFinalCo\":5},\"2\":{\"discoveredFinalCo\":5},\"3\":{\"discoveredFinalCo\":5},\"4\":{\"discoveredFinalCo\":5},\"5\":{\"discoveredFinalCo\":5}}}";
+                StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "profiles", "bclk-103-5.json"), knot1035Json);
+                StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "profiles", "bclk-105-5.json"), knot1055Json);
+                StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "profiles", "sim-noise.json"), simNoiseJson);
+                StateService.WriteTextAtomic(Path.Combine(vfThreeRoot, "state", "state.json"), abortNoiseJson);
+                StateService.WriteTextAtomic(
+                    Path.Combine(vfThreeRoot, "state", "run_history.json"),
+                    "[{\"id\":\"h1\",\"completedUtc\":\"2026-12-10T11:49:14Z\",\"profileName\":\"Express\",\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"coMap\":\"0:-35,1:-35,2:-35,3:-35,4:-35,5:-35\",\"siliconTier\":\"Diamond Silicon\"}]");
+
+                SiliconVfModel threeModel = SiliconPredictor.BuildModelFromDataRoot(vfThreeRoot, null, null, cpu8400, 103.5, -50, 5, 0, false);
+                SiliconVfPrediction pred1040 = SiliconPredictor.PredictAtBclk(threeModel, 104.0);
+                SiliconVfPrediction pred1060 = SiliconPredictor.PredictAtBclk(threeModel, 106.0);
+                SiliconVfModel swapModel = SiliconPredictor.BuildModelFromDataRoot(vfThreeRoot, null, null, cpu9950Swap, 100.0, -50, 5, 0, false);
+                SiliconVfModel diffIdModel = SiliconPredictor.BuildModelFromDataRoot(vfThreeRoot, null, null, cpu8400DiffId, 100.0, -50, 5, 0, false);
+
+                bool vec1040Ok = pred1040.HasHistory && pred1040.PredictedCores.Count == 6 &&
+                    pred1040.PredictedCores[0].PredFinal == 0 &&
+                    pred1040.PredictedCores[1].PredFinal == -4 &&
+                    pred1040.PredictedCores[2].PredFinal == -3 &&
+                    pred1040.PredictedCores[3].PredFinal == -4 &&
+                    pred1040.PredictedCores[4].PredFinal == -4 &&
+                    pred1040.PredictedCores[5].PredFinal == -2 &&
+                    pred1040.PredictedPeakFmaxMhz == 5148 &&
+                    pred1040.ExceedsCeilingCores == 0 &&
+                    string.Equals(pred1040.Confidence, "High", StringComparison.Ordinal);
+
+                check(
+                    threeModel.HasHistory &&
+                    threeModel.KnotCount == 3 &&
+                    threeModel.InitialFmaxMhz == 4950 &&
+                    vec1040Ok &&
+                    Math.Abs(threeModel.SweetSpotZeroWeakestBclk - 104.0) < 0.01 &&
+                    threeModel.SweetSpotZeroMeanBclk >= 104.2 && threeModel.SweetSpotZeroMeanBclk <= 104.3 &&
+                    Math.Abs(threeModel.CeilingLimitBclk - 105.6) < 0.01 &&
+                    threeModel.StrongestCores.Contains(4) &&
+                    threeModel.BottleneckCores.Contains(0) &&
+                    pred1060.ExceedsCeilingCores > 0 &&
+                    !swapModel.HasHistory &&
+                    !diffIdModel.HasHistory,
+                    "v280_vf_multi_bclk_sweet_spot_ceiling_and_cpu_swap_rejection");
+
+                // 32. v2.8.0 Tab 1 Silicon V/F Memory offscreen render (normal + ceiling warning) & zero GDI leak
+                string vfGuiRoot = Path.Combine(tempRoot, "vf_gui_live");
+                string vfGuiStateDir = Path.Combine(vfGuiRoot, "state");
+                string vfGuiProfilesDir = Path.Combine(vfGuiRoot, "profiles");
+                Directory.CreateDirectory(vfGuiStateDir);
+                Directory.CreateDirectory(vfGuiProfilesDir);
+                int liveN = liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6;
+                StringBuilder guiC100 = new StringBuilder();
+                StringBuilder guiC1035 = new StringBuilder();
+                StringBuilder guiC1055 = new StringBuilder();
+                guiC100.Append("{"); guiC1035.Append("{"); guiC1055.Append("{");
+                for (int ci = 0; ci < liveN; ci++)
+                {
+                    if (ci > 0) { guiC100.Append(","); guiC1035.Append(","); guiC1055.Append(","); }
+                    int c1035 = (ci == 0) ? -5 : ((ci % 2 == 1) ? -10 : -8);
+                    int c1055 = (ci == liveN - 1) ? 11 : 15;
+                    guiC100.AppendFormat(CultureInfo.InvariantCulture, "\"{0}\":{{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36}}", ci);
+                    guiC1035.AppendFormat(CultureInfo.InvariantCulture, "\"{0}\":{{\"roughLimit\":-23,\"deepIsolatedLimit\":-10,\"combinedLimit\":{1},\"discoveredFinalCo\":{2},\"finalRecommendedCo\":{2}}}", ci, c1035 - 1, c1035);
+                    guiC1055.AppendFormat(CultureInfo.InvariantCulture, "\"{0}\":{{\"roughLimit\":-10,\"deepIsolatedLimit\":{1},\"combinedLimit\":{1},\"discoveredFinalCo\":{2},\"finalRecommendedCo\":{2}}}", ci, c1055 - 1, c1055);
+                }
+                guiC100.Append("}"); guiC1035.Append("}"); guiC1055.Append("}");
+
+                string liveCpuidEsc = liveCpuNow.Cpuid ?? string.Empty;
+                StateService.WriteTextAtomic(
+                    Path.Combine(vfGuiProfilesDir, "p100.json"),
+                    string.Format(CultureInfo.InvariantCulture, "{{\"schemaVersion\":1,\"id\":\"p100\",\"name\":\"100\",\"bclkMhz\":100.0,\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"state\":{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":100.0,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"initialFmaxMhz\":4950}},\"cores\":{3}}}}}", escapedCpu, liveCpuidEsc, liveN, guiC100.ToString()));
+                StateService.WriteTextAtomic(
+                    Path.Combine(vfGuiProfilesDir, "p1035.json"),
+                    string.Format(CultureInfo.InvariantCulture, "{{\"schemaVersion\":1,\"id\":\"p1035\",\"name\":\"103.5\",\"bclkMhz\":103.5,\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"state\":{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":103.5,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"initialFmaxMhz\":4950}},\"cores\":{3}}}}}", escapedCpu, liveCpuidEsc, liveN, guiC1035.ToString()));
+                StateService.WriteTextAtomic(
+                    Path.Combine(vfGuiProfilesDir, "p1055.json"),
+                    string.Format(CultureInfo.InvariantCulture, "{{\"schemaVersion\":1,\"id\":\"p1055\",\"name\":\"105.5\",\"bclkMhz\":105.5,\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"state\":{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":105.5,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"initialFmaxMhz\":4950}},\"cores\":{3}}}}}", escapedCpu, liveCpuidEsc, liveN, guiC1055.ToString()));
+                StateService.WriteTextAtomic(
+                    Path.Combine(vfGuiStateDir, "state.json"),
+                    string.Format(CultureInfo.InvariantCulture, "{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":103.5,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"initialFmaxMhz\":4950,\"bclkMhz\":103.5}},\"cores\":{3}}}", escapedCpu, liveCpuidEsc, liveN, guiC1035.ToString()));
+
+                uint gdiVfBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool vfTab1RenderOk = false;
+                bool vfToggleUiOk = false;
+                using (MainForm vfForm = new MainForm(resolvedRepo, vfGuiStateDir, false, true))
+                {
+                    vfForm.SelectTab(1);
+                    vfForm.JumpToSweetSpotForTest();
+                    bool jumpOk = vfForm.CurrentSnapshot != null &&
+                        vfForm.CurrentSnapshot.SiliconModel != null &&
+                        vfForm.CurrentSnapshot.SiliconModel.HasHistory &&
+                        vfForm.CurrentSnapshot.SiliconModel.KnotCount == 3 &&
+                        Math.Abs(vfForm.PreviewBclkMhz - vfForm.CurrentSnapshot.SiliconModel.SweetSpotZeroWeakestBclk) < 0.05;
+
+                    using (Bitmap vfShot1 = vfForm.RenderFullScreenshotBitmap())
+                    {
+                        vfForm.SetPreviewBclkForTest(106.0);
+                        using (Bitmap vfShot2 = vfForm.RenderFullScreenshotBitmap())
+                        {
+                            int vfCardBrightPx = 0;
+                            for (int vy = 345; vy < 412; vy += 4)
+                            {
+                                for (int vx = 30; vx < 1030; vx += 12)
+                                {
+                                    Color p = vfShot1.GetPixel(vx, vy);
+                                    if (p.R > 60 || p.G > 80 || p.B > 100) vfCardBrightPx++;
+                                }
+                            }
+                            vfTab1RenderOk = vfForm.IsSiliconVfCardVisible &&
+                                jumpOk &&
+                                vfCardBrightPx > 15 &&
+                                vfShot1 != null && vfShot1.Width == 1080 && vfShot1.Height == 720 &&
+                                vfShot2 != null && vfShot2.Width == 1080 && vfShot2.Height == 720;
+                        }
+                    }
+
+                    bool initSeedOn = vfForm.UseSmartVfSeed &&
+                        vfForm.SmartSeedToggleText.IndexOf("Smart V/F Seed: ON", StringComparison.Ordinal) >= 0;
+                    vfForm.ToggleSmartVfSeedForTest();
+                    bool toggledSeedOff = !vfForm.UseSmartVfSeed &&
+                        vfForm.SmartSeedToggleText.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) >= 0;
+                    vfToggleUiOk = initSeedOn && toggledSeedOff;
+                }
+                uint gdiVfAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiVfDelta = (int)gdiVfAfter - (int)gdiVfBefore;
+                check(vfTab1RenderOk && gdiVfDelta <= 2, "v280_tab1_silicon_vf_card_render_and_no_gdi_leak");
+
+                // 33. v2.8.0 -IgnoreSiliconHistory launch argument toggling
+                string argFreshSmartOn = StateService.BuildTuneLaunchArguments("C:\\Undervolty\\Start-OverclockFinder.ps1", "Overnight", false, true, false, false, true);
+                string argFreshSmartOff = StateService.BuildTuneLaunchArguments("C:\\Undervolty\\Start-OverclockFinder.ps1", "Overnight", false, true, false, false, false);
+                string argResumeSmartOff = StateService.BuildTuneLaunchArguments("C:\\Undervolty\\Start-OverclockFinder.ps1", "Overnight", false, false, true, false, false);
+                string argDeepenSmartOff = StateService.BuildTuneLaunchArguments("C:\\Undervolty\\Start-OverclockFinder.ps1", "Overnight", true, false, false, false, false);
+                check(
+                    vfToggleUiOk &&
+                    argFreshSmartOn.IndexOf("-Fresh", StringComparison.Ordinal) >= 0 &&
+                    argFreshSmartOn.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) < 0 &&
+                    argFreshSmartOff.IndexOf("-Fresh", StringComparison.Ordinal) >= 0 &&
+                    argFreshSmartOff.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) >= 0 &&
+                    argResumeSmartOff.IndexOf("-Resume", StringComparison.Ordinal) >= 0 &&
+                    argResumeSmartOff.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) < 0 &&
+                    argDeepenSmartOff.IndexOf("-UpgradeFromPrevious", StringComparison.Ordinal) >= 0 &&
+                    argDeepenSmartOff.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) < 0,
+                    "v280_ignore_silicon_history_launch_arg_toggle");
             }
             catch (Exception ex)
             {

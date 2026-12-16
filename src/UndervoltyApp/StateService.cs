@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v2.7.4";
+            if (v == null) return "v2.8.0";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -911,7 +911,119 @@ namespace Undervolty.App
 
             ComputeNextRecommendedProfile(snap);
             ComputeHealthState(snap);
+            PopulateSiliconModel(snap);
             return snap;
+        }
+
+        private static void PopulateSiliconModel(AppSnapshot snap)
+        {
+            if (snap == null) return;
+
+            if (snap.State != null && snap.State.IsSampleShowcase)
+            {
+                snap.SiliconModel = BuildShowcaseSiliconModel(snap);
+                return;
+            }
+
+            CpuIdentity targetCpu = snap.LiveCpu;
+            if ((targetCpu == null || string.IsNullOrEmpty(targetCpu.CpuName)) &&
+                snap.State != null && snap.State.HasState && snap.State.Hardware != null)
+            {
+                targetCpu = new CpuIdentity();
+                targetCpu.CpuName = snap.State.Hardware.CpuName;
+                targetCpu.Cpuid = snap.State.Hardware.Cpuid;
+                targetCpu.PhysicalCores = snap.State.Hardware.PhysicalCores;
+                targetCpu.LogicalThreads = snap.State.Hardware.LogicalThreads;
+                targetCpu.BclkMhz = snap.State.Hardware.BclkMhz;
+            }
+
+            double liveBclk = 100.0;
+            if (snap.LiveCpu != null && snap.LiveCpu.BclkMhz >= 95.0 && snap.LiveCpu.BclkMhz <= 120.0)
+            {
+                liveBclk = snap.LiveCpu.BclkMhz;
+            }
+            else if (snap.State != null && snap.State.HasState && snap.State.Hardware != null &&
+                     snap.State.Hardware.BclkMhz >= 95.0 && snap.State.Hardware.BclkMhz <= 120.0)
+            {
+                liveBclk = snap.State.Hardware.BclkMhz;
+            }
+
+            int coMax = (snap.State != null && snap.State.HasState && snap.State.Hardware != null && snap.State.Hardware.CoMax > 0)
+                ? snap.State.Hardware.CoMax
+                : 5;
+            int initFmax = (snap.State != null && snap.State.HasState && snap.State.Hardware != null)
+                ? snap.State.Hardware.InitialFmaxMhz
+                : 0;
+            bool includeSim = (snap.State != null && snap.State.IsSimulated);
+
+            snap.SiliconModel = SiliconPredictor.BuildModelFromDataRoot(
+                snap.DataRoot,
+                snap.StateDir,
+                snap.ProfilesDir,
+                targetCpu,
+                liveBclk,
+                -50,
+                coMax,
+                initFmax,
+                includeSim);
+        }
+
+        private static SiliconVfModel BuildShowcaseSiliconModel(AppSnapshot snap)
+        {
+            List<SiliconVfObservation> obsList = new List<SiliconVfObservation>();
+            CpuIdentity targetCpu = snap.LiveCpu;
+            int initFmax = (snap.State != null && snap.State.Hardware != null && snap.State.Hardware.InitialFmaxMhz > 0)
+                ? snap.State.Hardware.InitialFmaxMhz
+                : 4950;
+
+            if (snap.SavedProfiles != null)
+            {
+                for (int i = 0; i < snap.SavedProfiles.Count; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (p == null || string.IsNullOrEmpty(p.CoSummary)) continue;
+                    int pFmax = (p.FmaxMhz.HasValue && p.FmaxMhz.Value > 0 && Math.Abs(p.BclkMhz - 100.0) < 0.25)
+                        ? p.FmaxMhz.Value
+                        : initFmax;
+                    SiliconVfObservation o = SiliconPredictor.CreateObservationFromSummary(
+                        "profile",
+                        p.CpuName,
+                        p.Cpuid,
+                        p.PhysicalCores,
+                        p.BclkMhz,
+                        p.TuningProfile,
+                        p.CoSummary,
+                        p.SavedUtc,
+                        pFmax,
+                        true);
+                    if (o != null) obsList.Add(o);
+                }
+            }
+
+            if (snap.State != null && snap.State.HasState && snap.State.Cores.Count > 0 &&
+                string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                string coSum = !string.IsNullOrEmpty(snap.State.CoSummary)
+                    ? snap.State.CoSummary
+                    : BuildCoSummaryFromCores(snap.State.Cores);
+                SiliconVfObservation stObs = SiliconPredictor.CreateObservationFromSummary(
+                    "state",
+                    snap.State.Hardware.CpuName,
+                    snap.State.Hardware.Cpuid,
+                    snap.State.Hardware.PhysicalCores,
+                    snap.State.Hardware.BclkMhz,
+                    snap.State.ProfileName,
+                    coSum,
+                    snap.State.CompletedUtc,
+                    initFmax,
+                    true);
+                if (stObs != null) obsList.Add(stObs);
+            }
+
+            double liveBclk = (snap.LiveCpu != null && snap.LiveCpu.BclkMhz >= 95.0 && snap.LiveCpu.BclkMhz <= 120.0)
+                ? snap.LiveCpu.BclkMhz
+                : 100.0;
+            return SiliconPredictor.BuildModel(obsList, targetCpu, liveBclk, -50, 5, initFmax, true);
         }
 
         private static void DetectActiveRun(AppSnapshot snap)
@@ -1203,6 +1315,7 @@ namespace Undervolty.App
             st.ActiveProfileId = GetString(root, "activeProfileId", string.Empty);
             st.ActiveProfileName = GetString(root, "activeProfileName", string.Empty);
             st.IncludeCinebench = GetBool(root, "includeCinebench", false);
+            st.IsSimulated = GetBool(root, "simulated", false);
 
             double topBclk = GetDouble(root, "bclkMhz", 0.0);
             IDictionary<string, object> hw = GetDict(root, "hardware");
@@ -1226,6 +1339,7 @@ namespace Undervolty.App
                 st.Hardware.CoMax = GetInt(hw, "coMax", 5);
                 double hwBclk = GetDouble(hw, "bclkMhz", topBclk);
                 st.Hardware.BclkMhz = (hwBclk >= 95.0 && hwBclk <= 120.0) ? Math.Round(hwBclk, 3) : 100.0;
+                st.Hardware.InitialFmaxMhz = GetInt(hw, "initialFmaxMhz", 0);
                 st.Hardware.TruePeakFmaxMhz = GetInt(hw, "truePeakFmaxMhz", 0);
             }
             else if (topBclk >= 95.0 && topBclk <= 120.0)
@@ -1356,6 +1470,7 @@ namespace Undervolty.App
                         cr.CombinedLimit = GetNullableInt(cd, "combinedLimit");
                         cr.HardCrashes = GetInt(cd, "hardCrashes", 0);
                         cr.SoftErrors = GetInt(cd, "softErrors", 0);
+                        cr.LastFailedStageIdx = GetNullableInt(cd, "lastFailedStageIdx");
 
                         int? discVal = GetNullableInt(cd, "discoveredFinalCo");
                         int? finRec = GetNullableInt(cd, "finalRecommendedCo");
@@ -1538,6 +1653,10 @@ namespace Undervolty.App
                 entry.SoakHours = GetDouble(d, "soakHours", 0.0);
                 entry.SiliconTier = GetString(d, "siliconTier", string.Empty);
                 entry.SiliconTopPercent = GetNullableDouble(d, "siliconTopPercent");
+                entry.BclkMhz = GetNullableDouble(d, "bclkMhz");
+                entry.TruePeakFmaxMhz = GetNullableInt(d, "truePeakFmaxMhz");
+                entry.PeakTempC = GetNullableDouble(d, "peakTempC");
+                entry.PboPpt = GetNullableInt(d, "pboPpt");
                 list.Add(entry);
             }
             return list;
@@ -1767,46 +1886,15 @@ namespace Undervolty.App
             }
         }
 
-        public static bool LaunchElevatedTuningRun(
-            string repoRoot,
-            string profileName,
-            bool deepenExisting,
-            bool forceFresh,
-            bool includeCinebench,
-            out string errorMsg)
-        {
-            return LaunchElevatedTuningRun(
-                repoRoot,
-                profileName,
-                deepenExisting,
-                forceFresh,
-                (!deepenExisting && !forceFresh),
-                includeCinebench,
-                out errorMsg);
-        }
-
-        public static bool LaunchElevatedTuningRun(
-            string repoRoot,
+        public static string BuildTuneLaunchArguments(
+            string scriptPath,
             string profileName,
             bool deepenExisting,
             bool forceFresh,
             bool resumeExisting,
             bool includeCinebench,
-            out string errorMsg)
+            bool useSmartVfSeed)
         {
-            errorMsg = string.Empty;
-            string scriptPath = Path.Combine(repoRoot, "scripts", "Start-OverclockFinder.ps1");
-            if (!File.Exists(scriptPath))
-            {
-                errorMsg = "Start-OverclockFinder.ps1 was not found in scripts\\.";
-                return false;
-            }
-            if (GetProfileRank(profileName) <= 0)
-            {
-                errorMsg = "Invalid tuning profile name.";
-                return false;
-            }
-
             StringBuilder args = new StringBuilder();
             args.AppendFormat("-NoProfile -ExecutionPolicy Bypass -NoExit -File \"{0}\" -Profile {1} -SkipBootGrace", scriptPath, profileName);
             if (forceFresh)
@@ -1825,12 +1913,89 @@ namespace Undervolty.App
             {
                 args.Append(" -IncludeCinebench");
             }
+            if (!useSmartVfSeed && !deepenExisting && !resumeExisting)
+            {
+                args.Append(" -IgnoreSiliconHistory");
+            }
+            return args.ToString();
+        }
+
+        public static bool LaunchElevatedTuningRun(
+            string repoRoot,
+            string profileName,
+            bool deepenExisting,
+            bool forceFresh,
+            bool includeCinebench,
+            out string errorMsg)
+        {
+            return LaunchElevatedTuningRun(
+                repoRoot,
+                profileName,
+                deepenExisting,
+                forceFresh,
+                (!deepenExisting && !forceFresh),
+                includeCinebench,
+                true,
+                out errorMsg);
+        }
+
+        public static bool LaunchElevatedTuningRun(
+            string repoRoot,
+            string profileName,
+            bool deepenExisting,
+            bool forceFresh,
+            bool resumeExisting,
+            bool includeCinebench,
+            out string errorMsg)
+        {
+            return LaunchElevatedTuningRun(
+                repoRoot,
+                profileName,
+                deepenExisting,
+                forceFresh,
+                resumeExisting,
+                includeCinebench,
+                true,
+                out errorMsg);
+        }
+
+        public static bool LaunchElevatedTuningRun(
+            string repoRoot,
+            string profileName,
+            bool deepenExisting,
+            bool forceFresh,
+            bool resumeExisting,
+            bool includeCinebench,
+            bool useSmartVfSeed,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string scriptPath = Path.Combine(repoRoot, "scripts", "Start-OverclockFinder.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "Start-OverclockFinder.ps1 was not found in scripts\\.";
+                return false;
+            }
+            if (GetProfileRank(profileName) <= 0)
+            {
+                errorMsg = "Invalid tuning profile name.";
+                return false;
+            }
+
+            string argString = BuildTuneLaunchArguments(
+                scriptPath,
+                profileName,
+                deepenExisting,
+                forceFresh,
+                resumeExisting,
+                includeCinebench,
+                useSmartVfSeed);
 
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = args.ToString();
+                psi.Arguments = argString;
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
@@ -4406,6 +4571,7 @@ namespace Undervolty.App
             snap.BootMeta.UserSafetyAddCo = 0;
 
             PopulateSampleVaultProfiles(snap, true);
+            snap.SiliconModel = BuildShowcaseSiliconModel(snap);
         }
 
         private static void PopulateSampleVaultProfiles(AppSnapshot snap, bool bclkShowcaseActive)
