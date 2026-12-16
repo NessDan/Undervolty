@@ -164,6 +164,7 @@ function Get-WebSiliconContinuousPrediction {
     $phiT = Get-WebVfDemandBasisCo -BclkMhz $TargetBclkMhz
     $confidence = 'None'
     $uncertainty = 0
+    $baseBufDbl = 1.0
 
     if ($m -eq 1) {
         $k0 = $Knots[0]
@@ -174,6 +175,7 @@ function Get-WebSiliconContinuousPrediction {
             $combDbl[$i]  = [double]$k0.Comb[$i] + $dPhi
             $finalDbl[$i] = [double]$k0.Final[$i] + $dPhi
         }
+        $baseBufDbl = [double]$k0.SafetyBufferCo
         $dist = [Math]::Abs($TargetBclkMhz - [double]$k0.BclkMhz)
         $confidence = if ($dist -le 0.15) { 'High' } else { 'Medium' }
         $uncertainty = if ($dist -le 0.15) { 2 } else { 4 }
@@ -198,6 +200,7 @@ function Get-WebSiliconContinuousPrediction {
                 $combDbl[$i]  = [double]$ka.Comb[$i]  + $t * ([double]$kb.Comb[$i]  - [double]$ka.Comb[$i])
                 $finalDbl[$i] = [double]$ka.Final[$i] + $t * ([double]$kb.Final[$i] - [double]$ka.Final[$i])
             }
+            $baseBufDbl = [double]$ka.SafetyBufferCo + $t * ([double]$kb.SafetyBufferCo - [double]$ka.SafetyBufferCo)
             $confidence = 'High'
             $uncertainty = 2
         }
@@ -216,6 +219,7 @@ function Get-WebSiliconContinuousPrediction {
                 $combDbl[$i]  = [double]$edge.Comb[$i]  + ($chipAlpha * $dPhi)
                 $finalDbl[$i] = [double]$edge.Final[$i] + ($chipAlpha * $dPhi)
             }
+            $baseBufDbl = [double]$edge.SafetyBufferCo
             $dist = [Math]::Abs($TargetBclkMhz - [double]$edge.BclkMhz)
             $confidence = if ($dist -le 1.5) { 'Medium-High' } else { 'Medium' }
             $uncertainty = if ($dist -le 1.5) { 3 } else { 4 }
@@ -227,6 +231,7 @@ function Get-WebSiliconContinuousPrediction {
         DeepDbl       = $deepDbl
         CombDbl       = $combDbl
         FinalDbl      = $finalDbl
+        BaseBufDbl    = $baseBufDbl
         Confidence    = $confidence
         UncertaintyCo = $uncertainty
     }
@@ -238,7 +243,7 @@ function Get-WebSiliconIntelligenceFallback {
         $TargetIdentity = $null,
         [double]$TargetBclkMhz = 100.0,
         [double]$LiveBclkMhz = 100.0,
-        [int]$TargetSafetyBufferCo = 1,
+        [Nullable[int]]$TargetSafetyBufferCo = $null,
         [int]$CoMin = -40,
         [int]$CoMax = 5,
         [int]$InitialFmaxMhz = 0,
@@ -338,6 +343,7 @@ function Get-WebSiliconIntelligenceFallback {
             BclkMhz          = $bVal
             ProfileName      = $pName
             ProfileDepth     = Get-UndervoltProfileRank -ProfileName $pName
+            SafetyBufferCo   = $bufVal
             HasFullStageData = $hasStage
             TimestampTicks   = $tsDt.Ticks
             InitialFmaxMhz   = $fmaxVal
@@ -436,6 +442,7 @@ function Get-WebSiliconIntelligenceFallback {
                 BclkMhz          = $hBclk
                 ProfileName      = $hProf
                 ProfileDepth     = Get-UndervoltProfileRank -ProfileName $hProf
+                SafetyBufferCo   = $hBuf
                 HasFullStageData = $false
                 TimestampTicks   = $tsDt.Ticks
                 InitialFmaxMhz   = $hFmax
@@ -621,6 +628,7 @@ function Get-WebSiliconIntelligenceFallback {
 
     # Final integer prediction at TargetBclkMhz
     $pred = Get-WebSiliconContinuousPrediction -Knots $knots -TargetBclkMhz $clampedTargetBclk -CoreCount $nCores
+    $bufShift = if ($null -ne $TargetSafetyBufferCo) { [double]([int]$TargetSafetyBufferCo) - [double]$pred.BaseBufDbl } else { 0.0 }
     $predCores = [System.Collections.Generic.List[object]]::new()
     $exceedsCnt = 0
     $clampedSum = 0.0
@@ -628,7 +636,7 @@ function Get-WebSiliconIntelligenceFallback {
         $uRough = [int][Math]::Round($pred.RoughDbl[$i], [System.MidpointRounding]::AwayFromZero)
         $uDeep  = [int][Math]::Round($pred.DeepDbl[$i],  [System.MidpointRounding]::AwayFromZero)
         $uComb  = [int][Math]::Round($pred.CombDbl[$i],  [System.MidpointRounding]::AwayFromZero)
-        $uFinal = [int][Math]::Round($pred.FinalDbl[$i], [System.MidpointRounding]::AwayFromZero)
+        $uFinal = [int][Math]::Round(([double]$pred.FinalDbl[$i] + $bufShift), [System.MidpointRounding]::AwayFromZero)
         if ($uFinal -gt $effectiveCoMax) { $exceedsCnt++ }
 
         $cRough = [Math]::Max($CoMin, [Math]::Min($effectiveCoMax, $uRough))
@@ -885,14 +893,10 @@ function Get-WebSiliconIntelligence {
         $liveBclk
     }
 
-    $resolvedProf = if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
-        $ProfileName
-    } elseif ($null -ne $State -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $State 'profileName' '')))) {
-        [string](Get-Prop $State 'profileName' 'Standard')
-    } else {
-        'Standard'
+    $targetBuf = $null
+    if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
+        $targetBuf = Get-WebProfileSafetyBuffer -ProfileName $ProfileName
     }
-    $targetBuf = Get-WebProfileSafetyBuffer -ProfileName $resolvedProf
     $coMin = [int](Get-Prop $cfg.Safety 'coMin' -40)
     $coMax = [int](Get-Prop $cfg.Safety 'coMax' 5)
 
@@ -919,7 +923,7 @@ function Get-WebSiliconIntelligence {
         if ($siModelCmd.Parameters.ContainsKey('Config')) { $modelSplat['Config'] = $cfg }
         if ($siModelCmd.Parameters.ContainsKey('TargetIdentity')) { $modelSplat['TargetIdentity'] = $targetIdent }
         if ($siModelCmd.Parameters.ContainsKey('TargetBclkMhz')) { $modelSplat['TargetBclkMhz'] = $targetBclk }
-        if ($siModelCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $modelSplat['TargetSafetyBufferCo'] = $targetBuf }
+        if ($null -ne $targetBuf -and $siModelCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $modelSplat['TargetSafetyBufferCo'] = [int]$targetBuf }
         if ($siModelCmd.Parameters.ContainsKey('CoMin')) { $modelSplat['CoMin'] = $coMin }
         if ($siModelCmd.Parameters.ContainsKey('CoMax')) { $modelSplat['CoMax'] = $coMax }
         if ($siModelCmd.Parameters.ContainsKey('InitialFmaxMhz') -and $initFmax -gt 0) { $modelSplat['InitialFmaxMhz'] = $initFmax }
@@ -938,7 +942,7 @@ function Get-WebSiliconIntelligence {
                 $predSplat = @{}
                 if ($siPredCmd.Parameters.ContainsKey('Model')) { $predSplat['Model'] = $rawModel }
                 if ($siPredCmd.Parameters.ContainsKey('TargetBclkMhz')) { $predSplat['TargetBclkMhz'] = $targetBclk }
-                if ($siPredCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $predSplat['TargetSafetyBufferCo'] = $targetBuf }
+                if ($null -ne $targetBuf -and $siPredCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $predSplat['TargetSafetyBufferCo'] = [int]$targetBuf }
                 if ($siPredCmd.Parameters.ContainsKey('CoMin')) { $predSplat['CoMin'] = $coMin }
                 if ($siPredCmd.Parameters.ContainsKey('CoMax')) { $predSplat['CoMax'] = $coMax }
                 $modelInitFmax = [int](Get-WebSiliconFirstProp $rawModel @('initialFmaxMhz', 'baseFmaxMhz') 0)
@@ -1014,7 +1018,7 @@ function Invoke-PredictApi {
         Payload    = [ordered]@{
             ok                       = $true
             targetBclkMhz            = $si.targetBclkMhz
-            profileName              = if ($canonicalProfile) { $canonicalProfile } else { 'Standard' }
+            profileName              = if ($canonicalProfile) { $canonicalProfile } else { $null }
             hasHistory               = $si.hasHistory
             knotCount                = $si.knotCount
             runCount                 = $si.runCount
@@ -1065,7 +1069,7 @@ function Get-StatusApiPayload {
         $initStatus = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
         $initProf   = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
         $initStage  = if ($isRunActive -and $activeInfo.Stage) { $activeInfo.Stage } else { 'Ready to start' }
-        $siNoState  = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw -ProfileName $initProf
+        $siNoState  = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -1350,7 +1354,7 @@ function Get-StatusApiPayload {
         runHistory                = $runHistoryList
         telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
         siliconLottery            = Get-Prop $state 'siliconLottery' $null
-        siliconIntelligence       = Get-WebSiliconIntelligence -State $state -LiveIdentity $liveHw -ProfileName ([string](Get-Prop $state 'profileName' ''))
+        siliconIntelligence       = Get-WebSiliconIntelligence -State $state -LiveIdentity $liveHw
         canSubmitTelemetry        = $canSubmitTelem
         publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
         ramAdvisory               = Get-CachedRamAdvisory
@@ -2761,9 +2765,6 @@ function selectProfile(name, isSystemSync) {
     el.classList.toggle('active', el.dataset.profile === name);
   });
   updateUpgradeToggleUi();
-  if (!isSystemSync && latestVfModel && latestVfModel.hasHistory && Number.isFinite(vfPreviewBclk)) {
-    fetchVfPredictionAt(vfPreviewBclk);
-  }
 }
 
 function showSlToast(msg, isOk) {
@@ -3104,9 +3105,8 @@ async function fetchVfPredictionAt(bclkNum) {
   const b = Math.max(95.0, Math.min(120.0, Math.round(Number(bclkNum) * 100) / 100));
   vfPreviewBclk = b;
   const seq = ++vfPredictSeq;
-  const profParam = selectedProfile ? ('&profile=' + encodeURIComponent(selectedProfile)) : '';
   try {
-    const data = await fetchJsonWithTimeout(`/api/predict?bclk=${encodeURIComponent(b.toFixed(2))}${profParam}`, 4500);
+    const data = await fetchJsonWithTimeout(`/api/predict?bclk=${encodeURIComponent(b.toFixed(2))}`, 4500);
     if (seq !== vfPredictSeq) return;
     if (data && data.ok) {
       renderVfPredictionDetails(data);
@@ -4295,12 +4295,67 @@ if ($SelfTest) {
                 throw "SelfTest multi-BCLK /api/status siliconIntelligence check failed: body=$($rVfStatus.Body)"
             }
 
-            $rVfPred104 = & $invokeTest 'GET' '/api/predict?bclk=104.0&profile=Overnight'
+            $rVfPred104 = & $invokeTest 'GET' '/api/predict?bclk=104.0'
             $jVfPred104 = $rVfPred104.Body | ConvertFrom-Json
             $pCores104 = @(Get-Prop $jVfPred104 'predictedCores' @())
             $finMap104 = ($pCores104 | ForEach-Object { [int]$_.predFinal }) -join ','
-            if ($rVfPred104.StatusCode -ne 200 -or (-not [bool](Get-Prop $jVfPred104 'ok' $false)) -or (-not [bool](Get-Prop $jVfPred104 'hasHistory' $false)) -or [int](Get-Prop $jVfPred104 'predictedPeakFmaxMhz' 0) -ne 5148 -or [string](Get-Prop $jVfPred104 'confidence' '') -ne 'High' -or [int](Get-Prop $jVfPred104 'exceedsCeilingCores' -1) -ne 0 -or $finMap104 -ne '0,-4,-3,-4,-4,-2') {
-                throw "SelfTest /api/predict?bclk=104.0 expected finMap='0,-4,-3,-4,-4,-2', peakFmax=5148, High, got finMap='$finMap104', body=$($rVfPred104.Body)"
+            if ($rVfPred104.StatusCode -ne 200 -or (-not [bool](Get-Prop $jVfPred104 'ok' $false)) -or (-not [bool](Get-Prop $jVfPred104 'hasHistory' $false)) -or ($null -ne (Get-Prop $jVfPred104 'profileName' $null)) -or [int](Get-Prop $jVfPred104 'predictedPeakFmaxMhz' 0) -ne 5148 -or [string](Get-Prop $jVfPred104 'confidence' '') -ne 'High' -or [int](Get-Prop $jVfPred104 'exceedsCeilingCores' -1) -ne 0 -or $finMap104 -ne '0,-4,-3,-4,-4,-2') {
+                throw "SelfTest /api/predict?bclk=104.0 (no profile) expected finMap='0,-4,-3,-4,-4,-2', profileName=null, peakFmax=5148, High, got finMap='$finMap104', body=$($rVfPred104.Body)"
+            }
+
+            # Verify Standard-profile state.json does NOT shift default /api/predict?bclk=104.0 (+1 CO), while explicit &profile=Standard DOES shift +1 CO!
+            $stStdPaused = [ordered]@{
+                status = 'PAUSED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true; bclkMhz = 103.5
+                startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 103.5; initialFmaxMhz = 4950; truePeakFmaxMhz = 5123; effectiveMaxTempC = 92.0 }
+                cores = [ordered]@{}
+            }
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data $stStdPaused
+            $rVfPredNoShift = & $invokeTest 'GET' '/api/predict?bclk=104.0'
+            $jVfPredNoShift = $rVfPredNoShift.Body | ConvertFrom-Json
+            $finMapNoShift = (@(Get-Prop $jVfPredNoShift 'predictedCores' @()) | ForEach-Object { [int]$_.predFinal }) -join ','
+            if ($rVfPredNoShift.StatusCode -ne 200 -or $finMapNoShift -ne '0,-4,-3,-4,-4,-2') {
+                throw "SelfTest /api/predict?bclk=104.0 under Standard state.json must stay unshifted '0,-4,-3,-4,-4,-2', got '$finMapNoShift'"
+            }
+            $rVfPredStd = & $invokeTest 'GET' '/api/predict?bclk=104.0&profile=Standard'
+            $jVfPredStd = $rVfPredStd.Body | ConvertFrom-Json
+            $finMapStd = (@(Get-Prop $jVfPredStd 'predictedCores' @()) | ForEach-Object { [int]$_.predFinal }) -join ','
+            if ($rVfPredStd.StatusCode -ne 200 -or [string](Get-Prop $jVfPredStd 'profileName' '') -ne 'Standard' -or $finMapStd -ne '1,-3,-2,-3,-3,-1') {
+                throw "SelfTest /api/predict?bclk=104.0&profile=Standard expected shifted '1,-3,-2,-3,-3,-1', got '$finMapStd', body=$($rVfPredStd.Body)"
+            }
+
+            # Verify absent state.json with live-matching Overnight profiles also stays unshifted (C0 == 0 at 104.0)
+            $liveIdentSt = Get-LiveProcessorIdentity
+            if ($null -ne $liveIdentSt -and (-not [string]::IsNullOrWhiteSpace($liveIdentSt.CpuName)) -and $liveIdentSt.PhysicalCores -gt 0) {
+                Remove-Item -Path $cfg.Paths.StateFile -Force -ErrorAction SilentlyContinue
+                Get-ChildItem -Path $cfg.Paths.ProfilesDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                $liveN = [int]$liveIdentSt.PhysicalCores
+                $pat100 = @(-33, -38, -35, -38, -37, -35)
+                $pat103 = @(-5, -9, -8, -9, -10, -7)
+                $pat105 = @(15, 14, 14, 14, 15, 14)
+                $mkLiveProf = {
+                    param([double]$bclk, [int[]]$pat)
+                    $cDict = [ordered]@{}
+                    for ($ci = 0; $ci -lt $liveN; $ci++) {
+                        $fv = $pat[$ci % $pat.Length]
+                        $cDict["$ci"] = [ordered]@{ logicalCore = $ci; ccd = 0; physicalSlot = $ci; cppcPerfRank = (200 - $ci); roughLimit = ($fv - 4); deepIsolatedLimit = ($fv - 1); combinedLimit = ($fv - 1); discoveredFinalCo = $fv; finalRecommendedCo = $fv; hardCrashes = 0; softErrors = 0 }
+                    }
+                    return [ordered]@{
+                        status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $false; bclkMhz = $bclk
+                        startedUtc = [DateTime]::UtcNow.AddHours(-4).ToString('O'); completedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                        hardware = [ordered]@{ cpuName = $liveIdentSt.CpuName; cpuid = $liveIdentSt.Cpuid; physicalCores = $liveN; logicalThreads = $liveIdentSt.LogicalThreads; isX3d = [bool]$liveIdentSt.IsX3d; archGeneration = 'Zen4'; coMax = $(if ($bclk -gt 100.5) { 15 } else { 5 }); bclkMhz = $bclk; initialFmaxMhz = 4950; effectiveMaxTempC = 92.0 }
+                        cores = $cDict
+                    }
+                }
+                Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'live-100.json') -Data ([ordered]@{ id = 'live-100'; name = 'Live 100'; bclkMhz = 100.0; savedUtc = [DateTime]::UtcNow.AddHours(-6).ToString('O'); state = (& $mkLiveProf 100.0 $pat100) })
+                Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'live-1035.json') -Data ([ordered]@{ id = 'live-1035'; name = 'Live 103.5'; bclkMhz = 103.5; savedUtc = [DateTime]::UtcNow.AddHours(-3).ToString('O'); state = (& $mkLiveProf 103.5 $pat103) })
+                Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'live-1055.json') -Data ([ordered]@{ id = 'live-1055'; name = 'Live 105.5'; bclkMhz = 105.5; savedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); state = (& $mkLiveProf 105.5 $pat105) })
+                $rAbsent = & $invokeTest 'GET' '/api/predict?bclk=104.0'
+                $jAbsent = $rAbsent.Body | ConvertFrom-Json
+                $absCores = @(Get-Prop $jAbsent 'predictedCores' @())
+                if ($rAbsent.StatusCode -ne 200 -or (-not [bool](Get-Prop $jAbsent 'hasHistory' $false)) -or ($null -ne (Get-Prop $jAbsent 'profileName' $null)) -or $absCores.Count -ne $liveN -or [int]$absCores[0].predFinal -ne 0) {
+                    throw "SelfTest /api/predict?bclk=104.0 with absent state.json expected C0=0 (unshifted), got body=$($rAbsent.Body)"
+                }
             }
 
             $rVfPred106 = & $invokeTest 'GET' '/api/predict?bclk=106.0'
