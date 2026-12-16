@@ -5,7 +5,8 @@
 .DESCRIPTION
     Starts a loopback-only (http://127.0.0.1:<Port>/) System.Net.HttpListener web server serving:
       - GET  /              : Sleek dark AM5 Ryzen Control Center SPA (live telemetry, per-core CO, Doctor, Launch/Stop)
-      - GET  /api/status    : Live state.json + hardware/X3D/CCD/progress/ETA + active run detection
+      - GET  /api/status    : Live state.json + hardware/X3D/CCD/progress/ETA + active run detection + Silicon V/F model
+      - GET  /api/predict   : Read-only Silicon V/F per-core CO & Peak FMax prediction at target BCLK (?bclk=&profile=)
       - GET  /api/events    : Last 80 entries from logs\events.jsonl
       - GET  /api/telemetry : Last 120 rows from logs\telemetry.csv (temp/clock sparklines)
       - GET  /api/doctor    : Cached/on-demand JSON output from scripts\Test-SystemDoctor.ps1 -Json
@@ -37,6 +38,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 . (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
+$script:SiliconIntelligenceLibPath = Join-Path $PSScriptRoot 'lib\SiliconIntelligence.ps1'
+if (Test-Path -Path $script:SiliconIntelligenceLibPath) {
+    . $script:SiliconIntelligenceLibPath
+}
 
 $cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
@@ -93,6 +98,944 @@ function Get-ActiveOrchestratorProcesses {
     return @(Get-LiveOrchestratorWmiProcesses -Config $cfg)
 }
 
+function Get-WebVfDemandBasisCo {
+    param([double]$BclkMhz = 100.0)
+    $b = [double]$BclkMhz
+    return (8.0 * ($b - 100.0) + 0.45 * [Math]::Pow([Math]::Max(0.0, $b - 102.5), 2.0))
+}
+
+function Get-WebSiliconFirstProp {
+    param(
+        $Obj,
+        [Parameter(Mandatory)][string[]]$Names,
+        $Default = $null
+    )
+    if ($null -eq $Obj) { return $Default }
+    foreach ($n in $Names) {
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($n) -and $null -ne $Obj[$n]) { return $Obj[$n] }
+        }
+        else {
+            $p = $Obj.PSObject.Properties[$n]
+            if ($null -ne $p -and $null -ne $p.Value) { return $p.Value }
+        }
+    }
+    return $Default
+}
+
+function ConvertFrom-WebCoMapString {
+    param([string]$CoMap = '')
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($CoMap)) { return $map }
+    foreach ($tok in ($CoMap -split ',')) {
+        $t = $tok.Trim()
+        if ($t -match '^(\d+)\s*:\s*(-?\d+)$') {
+            $map[[int]$Matches[1]] = [int]$Matches[2]
+        }
+    }
+    return $map
+}
+
+function Get-WebProfileSafetyBuffer {
+    param([string]$ProfileName = 'Standard')
+    if (-not [string]::IsNullOrWhiteSpace($ProfileName) -and $null -ne $cfg -and $null -ne $cfg.Raw) {
+        $profs = Get-Prop $cfg.Raw 'profiles' $null
+        $pObj = Get-Prop $profs $ProfileName $null
+        if ($null -ne $pObj) {
+            $bufVal = Get-Prop $pObj 'safetyBufferCo' $null
+            if ($null -ne $bufVal) { return [int]$bufVal }
+        }
+    }
+    if ($ProfileName -in @('Overnight', 'FullWeek', 'Quick')) { return 1 }
+    return 2
+}
+
+function Get-WebSiliconContinuousPrediction {
+    param(
+        [Parameter(Mandatory)][object[]]$Knots,
+        [Parameter(Mandatory)][double]$TargetBclkMhz,
+        [Parameter(Mandatory)][int]$CoreCount
+    )
+    $m = $Knots.Count
+    $roughDbl = [double[]]::new($CoreCount)
+    $deepDbl  = [double[]]::new($CoreCount)
+    $combDbl  = [double[]]::new($CoreCount)
+    $finalDbl = [double[]]::new($CoreCount)
+    $phiT = Get-WebVfDemandBasisCo -BclkMhz $TargetBclkMhz
+    $confidence = 'None'
+    $uncertainty = 0
+
+    if ($m -eq 1) {
+        $k0 = $Knots[0]
+        $dPhi = $phiT - (Get-WebVfDemandBasisCo -BclkMhz ([double]$k0.BclkMhz))
+        for ($i = 0; $i -lt $CoreCount; $i++) {
+            $roughDbl[$i] = [double]$k0.Rough[$i] + $dPhi
+            $deepDbl[$i]  = [double]$k0.Deep[$i] + $dPhi
+            $combDbl[$i]  = [double]$k0.Comb[$i] + $dPhi
+            $finalDbl[$i] = [double]$k0.Final[$i] + $dPhi
+        }
+        $dist = [Math]::Abs($TargetBclkMhz - [double]$k0.BclkMhz)
+        $confidence = if ($dist -le 0.15) { 'High' } else { 'Medium' }
+        $uncertainty = if ($dist -le 0.15) { 2 } else { 4 }
+    }
+    elseif ($m -ge 2) {
+        $bracketIdx = -1
+        for ($k = 0; $k -lt ($m - 1); $k++) {
+            if ($TargetBclkMhz -ge [double]$Knots[$k].BclkMhz -and $TargetBclkMhz -le [double]$Knots[$k + 1].BclkMhz) {
+                $bracketIdx = $k
+                break
+            }
+        }
+        if ($bracketIdx -ge 0) {
+            $ka = $Knots[$bracketIdx]
+            $kb = $Knots[$bracketIdx + 1]
+            $phiA = Get-WebVfDemandBasisCo -BclkMhz ([double]$ka.BclkMhz)
+            $phiB = Get-WebVfDemandBasisCo -BclkMhz ([double]$kb.BclkMhz)
+            $t = ($phiT - $phiA) / [Math]::Max(0.01, ($phiB - $phiA))
+            for ($i = 0; $i -lt $CoreCount; $i++) {
+                $roughDbl[$i] = [double]$ka.Rough[$i] + $t * ([double]$kb.Rough[$i] - [double]$ka.Rough[$i])
+                $deepDbl[$i]  = [double]$ka.Deep[$i]  + $t * ([double]$kb.Deep[$i]  - [double]$ka.Deep[$i])
+                $combDbl[$i]  = [double]$ka.Comb[$i]  + $t * ([double]$kb.Comb[$i]  - [double]$ka.Comb[$i])
+                $finalDbl[$i] = [double]$ka.Final[$i] + $t * ([double]$kb.Final[$i] - [double]$ka.Final[$i])
+            }
+            $confidence = 'High'
+            $uncertainty = 2
+        }
+        else {
+            $kFirst = $Knots[0]
+            $kLast = $Knots[$m - 1]
+            $phiFirst = Get-WebVfDemandBasisCo -BclkMhz ([double]$kFirst.BclkMhz)
+            $phiLast = Get-WebVfDemandBasisCo -BclkMhz ([double]$kLast.BclkMhz)
+            $rawAlpha = ([double]$kLast.AvgFinal - [double]$kFirst.AvgFinal) / [Math]::Max(1.0, ($phiLast - $phiFirst))
+            $chipAlpha = [Math]::Max(0.65, [Math]::Min(1.45, $rawAlpha))
+            $edge = if ($TargetBclkMhz -lt [double]$kFirst.BclkMhz) { $kFirst } else { $kLast }
+            $dPhi = $phiT - (Get-WebVfDemandBasisCo -BclkMhz ([double]$edge.BclkMhz))
+            for ($i = 0; $i -lt $CoreCount; $i++) {
+                $roughDbl[$i] = [double]$edge.Rough[$i] + ($chipAlpha * $dPhi)
+                $deepDbl[$i]  = [double]$edge.Deep[$i]  + ($chipAlpha * $dPhi)
+                $combDbl[$i]  = [double]$edge.Comb[$i]  + ($chipAlpha * $dPhi)
+                $finalDbl[$i] = [double]$edge.Final[$i] + ($chipAlpha * $dPhi)
+            }
+            $dist = [Math]::Abs($TargetBclkMhz - [double]$edge.BclkMhz)
+            $confidence = if ($dist -le 1.5) { 'Medium-High' } else { 'Medium' }
+            $uncertainty = if ($dist -le 1.5) { 3 } else { 4 }
+        }
+    }
+
+    return [PSCustomObject]@{
+        RoughDbl      = $roughDbl
+        DeepDbl       = $deepDbl
+        CombDbl       = $combDbl
+        FinalDbl      = $finalDbl
+        Confidence    = $confidence
+        UncertaintyCo = $uncertainty
+    }
+}
+
+function Get-WebSiliconIntelligenceFallback {
+    param(
+        [Parameter(Mandatory)]$Config,
+        $TargetIdentity = $null,
+        [double]$TargetBclkMhz = 100.0,
+        [double]$LiveBclkMhz = 100.0,
+        [int]$TargetSafetyBufferCo = 1,
+        [int]$CoMin = -40,
+        [int]$CoMax = 5,
+        [int]$InitialFmaxMhz = 0,
+        [switch]$IncludeSimulated
+    )
+
+    $clampedTargetBclk = [Math]::Round([Math]::Max(95.0, [Math]::Min(120.0, $TargetBclkMhz)), 3)
+    $clampedLiveBclk = [Math]::Round([Math]::Max(95.0, [Math]::Min(120.0, $LiveBclkMhz)), 3)
+    $effectiveCoMax = if ($clampedTargetBclk -gt 100.5) { [Math]::Max($CoMax, 15) } else { $CoMax }
+
+    $ident = if ($null -ne $TargetIdentity) { $TargetIdentity } else { Get-LiveProcessorIdentity }
+    $tgtCpu = Convert-NormalizedCpuName ([string](Get-Prop $ident 'CpuName' (Get-Prop $ident 'cpuName' '')))
+    $tgtCpuid = Convert-NormalizedCpuid ([string](Get-Prop $ident 'Cpuid' (Get-Prop $ident 'cpuid' '')))
+    $tgtCores = [int](Get-Prop $ident 'PhysicalCores' (Get-Prop $ident 'physicalCores' 0))
+
+    $rawObs = [System.Collections.Generic.List[object]]::new()
+
+    $extractFromState = {
+        param($stObj, [double]$bclkOverride, [string]$tsFallback)
+        if ($null -eq $stObj) { return $null }
+        $stStatus = [string](Get-Prop $stObj 'status' '')
+        if ($stStatus -ne 'COMPLETED') { return $null }
+        if ([bool](Get-Prop $stObj 'simulated' $false) -and (-not $IncludeSimulated)) { return $null }
+        $hwObj = Get-Prop $stObj 'hardware' $null
+        $cName = Convert-NormalizedCpuName ([string](Get-Prop $hwObj 'cpuName' ''))
+        $cId = Convert-NormalizedCpuid ([string](Get-Prop $hwObj 'cpuid' ''))
+        $nCores = [int](Get-Prop $hwObj 'physicalCores' 0)
+        $cMap = Get-Prop $stObj 'cores' $null
+        if ($nCores -le 0 -or $null -eq $cMap) { return $null }
+
+        $bVal = if ($bclkOverride -ge 95.0 -and $bclkOverride -le 120.0) {
+            [Math]::Round($bclkOverride, 3)
+        } else {
+            ConvertTo-SafeBclkMhz -Value (Get-Prop $hwObj 'bclkMhz' (Get-Prop $stObj 'bclkMhz' 100.0)) -Default 100.0
+        }
+        $pName = [string](Get-Prop $stObj 'profileName' 'Standard')
+        $bufRaw = Get-Prop $stObj 'safetyBufferCo' $null
+        $bufVal = if ($null -ne $bufRaw) { [int]$bufRaw } else { Get-WebProfileSafetyBuffer -ProfileName $pName }
+        $defaultObsCoMax = if ($bVal -gt 100.5) { 15 } else { 5 }
+        $obsCoMax = [int](Get-Prop $hwObj 'coMax' $defaultObsCoMax)
+
+        $fmaxVal = [int](Get-Prop $hwObj 'initialFmaxMhz' 0)
+        if ($fmaxVal -le 0) {
+            $tpVal = [int](Get-Prop $hwObj 'truePeakFmaxMhz' 0)
+            if ($tpVal -gt 0 -and $bVal -gt 0) {
+                $fmaxVal = [int][Math]::Round($tpVal / ($bVal / 100.0), [System.MidpointRounding]::AwayFromZero)
+            }
+        }
+        if ($fmaxVal -le 0) {
+            $pboObj = Get-Prop $stObj 'pboEnvelope' $null
+            $pfVal = [int](Get-Prop $pboObj 'fmaxMhz' 0)
+            if ($pfVal -gt 0) { $fmaxVal = $pfVal }
+        }
+
+        $roughArr = [int[]]::new($nCores)
+        $deepArr  = [int[]]::new($nCores)
+        $combArr  = [int[]]::new($nCores)
+        $finalArr = [int[]]::new($nCores)
+        $coParts  = [System.Collections.Generic.List[string]]::new()
+        $hasStage = $false
+        $sumFin   = 0.0
+
+        for ($i = 0; $i -lt $nCores; $i++) {
+            $cs = Get-Prop $cMap "$i" $null
+            if ($null -eq $cs) { return $null }
+            $disc = Get-Prop $cs 'discoveredFinalCo' $null
+            $finRec = Get-Prop $cs 'finalRecommendedCo' $null
+            $combRaw = Get-Prop $cs 'combinedLimit' $null
+            $deepRaw = Get-Prop $cs 'deepIsolatedLimit' $null
+            $roughRaw = Get-Prop $cs 'roughLimit' $null
+
+            $fVal = if ($null -ne $disc) { [int]$disc }
+                    elseif ($null -ne $finRec) { [int]$finRec }
+                    elseif ($null -ne $combRaw) { [Math]::Min($obsCoMax, [int]$combRaw + $bufVal) }
+                    elseif ($null -ne $deepRaw) { [Math]::Min($obsCoMax, [int]$deepRaw + $bufVal) }
+                    else { $null }
+            if ($null -eq $fVal) { return $null }
+
+            $cVal = if ($null -ne $combRaw) { [int]$combRaw } else { $fVal - $bufVal }
+            $dVal = if ($null -ne $deepRaw) { [int]$deepRaw } else { $cVal }
+            $rVal = if ($null -ne $roughRaw) { [int]$roughRaw } else { [Math]::Min($dVal, $cVal - 3) }
+            if ($null -ne $roughRaw -or $null -ne $deepRaw -or $null -ne $combRaw) { $hasStage = $true }
+
+            $roughArr[$i] = $rVal
+            $deepArr[$i]  = $dVal
+            $combArr[$i]  = $cVal
+            $finalArr[$i] = $fVal
+            $sumFin += [double]$fVal
+            $coParts.Add("${i}:${fVal}")
+        }
+
+        $tsDt = ConvertFrom-UtcTimestamp -Value (Get-Prop $stObj 'completedUtc' (Get-Prop $stObj 'updatedUtc' $tsFallback))
+        return [PSCustomObject]@{
+            CpuName          = $cName
+            Cpuid            = $cId
+            PhysicalCores    = $nCores
+            BclkMhz          = $bVal
+            ProfileName      = $pName
+            ProfileDepth     = Get-UndervoltProfileRank -ProfileName $pName
+            HasFullStageData = $hasStage
+            TimestampTicks   = $tsDt.Ticks
+            InitialFmaxMhz   = $fmaxVal
+            Rough            = $roughArr
+            Deep             = $deepArr
+            Comb             = $combArr
+            Final            = $finalArr
+            AvgFinal         = ($sumFin / [double]$nCores)
+            CoKey            = ($coParts -join ',')
+        }
+    }
+
+    # (a) Saved profiles (profiles\*.json)
+    foreach ($sp in @(Get-SavedProfiles -Config $Config)) {
+        $spState = Get-Prop $sp 'state' $null
+        if ($null -eq $spState) { continue }
+        $spBclkRaw = Get-Prop $sp 'bclkMhz' $null
+        $spBclk = if ($null -ne $spBclkRaw) { ConvertTo-SafeBclkMhz -Value $spBclkRaw -Default 0.0 } else { 0.0 }
+        $spSaved = [string](Get-Prop $sp 'savedUtc' '')
+        $obs = & $extractFromState $spState $spBclk $spSaved
+        if ($null -ne $obs) {
+            if ($obs.InitialFmaxMhz -le 0) {
+                $pfM = [int](Get-Prop $sp 'fmaxMhz' 0)
+                if ($pfM -gt 0) { $obs.InitialFmaxMhz = $pfM }
+            }
+            $rawObs.Add($obs)
+        }
+    }
+
+    # (b) Completed run history (state\run_history.json) - strictly read-only
+    $histPath = Join-Path $Config.Paths.StateDir 'run_history.json'
+    if (Test-Path -Path $histPath) {
+        $histItems = Read-JsonShared -Path $histPath
+        foreach ($h in @($histItems)) {
+            if ($null -eq $h) { continue }
+            if ([bool](Get-Prop $h 'simulated' $false) -and (-not $IncludeSimulated)) { continue }
+            $hCpu = Convert-NormalizedCpuName ([string](Get-Prop $h 'cpuName' ''))
+            $hCpuid = Convert-NormalizedCpuid ([string](Get-Prop $h 'cpuid' ''))
+            $hCores = [int](Get-Prop $h 'physicalCores' 0)
+            $coMapDict = ConvertFrom-WebCoMapString -CoMap ([string](Get-Prop $h 'coMap' ''))
+            if ($hCores -le 0 -and $coMapDict.Count -gt 0) { $hCores = $coMapDict.Count }
+            if ($hCores -le 0 -or $coMapDict.Count -lt $hCores) { continue }
+
+            $validAll = $true
+            for ($i = 0; $i -lt $hCores; $i++) {
+                if (-not $coMapDict.ContainsKey($i)) { $validAll = $false; break }
+            }
+            if (-not $validAll) { continue }
+
+            $hBclkRaw = Get-Prop $h 'bclkMhz' $null
+            $hBclk = 100.0
+            if ($null -ne $hBclkRaw) {
+                $hBclk = ConvertTo-SafeBclkMhz -Value $hBclkRaw -Default 100.0
+            }
+            else {
+                $tierStr = [string](Get-Prop $h 'siliconTier' '')
+                if ($tierStr -match 'eCLK Overclock \(([0-9]+(?:\.[0-9]+)?)\s*MHz\)') {
+                    $hBclk = ConvertTo-SafeBclkMhz -Value $Matches[1] -Default 100.0
+                }
+            }
+
+            $hProf = [string](Get-Prop $h 'profileName' 'Standard')
+            $hBufRaw = Get-Prop $h 'safetyBufferCo' $null
+            $hBuf = if ($null -ne $hBufRaw) { [int]$hBufRaw } else { Get-WebProfileSafetyBuffer -ProfileName $hProf }
+
+            $hFmax = [int](Get-Prop $h 'initialFmaxMhz' 0)
+            if ($hFmax -le 0) {
+                $hTp = [int](Get-Prop $h 'truePeakFmaxMhz' 0)
+                if ($hTp -gt 0 -and $hBclk -gt 0) {
+                    $hFmax = [int][Math]::Round($hTp / ($hBclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+                }
+            }
+
+            $roughArr = [int[]]::new($hCores)
+            $deepArr  = [int[]]::new($hCores)
+            $combArr  = [int[]]::new($hCores)
+            $finalArr = [int[]]::new($hCores)
+            $coParts  = [System.Collections.Generic.List[string]]::new()
+            $sumFin   = 0.0
+            for ($i = 0; $i -lt $hCores; $i++) {
+                $fVal = [int]$coMapDict[$i]
+                $cVal = $fVal - $hBuf
+                $finalArr[$i] = $fVal
+                $combArr[$i]  = $cVal
+                $deepArr[$i]  = $cVal
+                $roughArr[$i] = $cVal - 3
+                $sumFin += [double]$fVal
+                $coParts.Add("${i}:${fVal}")
+            }
+
+            $tsDt = ConvertFrom-UtcTimestamp -Value (Get-Prop $h 'completedUtc' '')
+            $rawObs.Add([PSCustomObject]@{
+                CpuName          = $hCpu
+                Cpuid            = $hCpuid
+                PhysicalCores    = $hCores
+                BclkMhz          = $hBclk
+                ProfileName      = $hProf
+                ProfileDepth     = Get-UndervoltProfileRank -ProfileName $hProf
+                HasFullStageData = $false
+                TimestampTicks   = $tsDt.Ticks
+                InitialFmaxMhz   = $hFmax
+                Rough            = $roughArr
+                Deep             = $deepArr
+                Comb             = $combArr
+                Final            = $finalArr
+                AvgFinal         = ($sumFin / [double]$hCores)
+                CoKey            = ($coParts -join ',')
+            })
+        }
+    }
+
+    # (c) Current state\state.json if COMPLETED
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config.Paths.StateFile) -and (Test-Path -Path $Config.Paths.StateFile)) {
+        $curSt = Read-JsonShared -Path $Config.Paths.StateFile -AsHashtable
+        if ($null -ne $curSt) {
+            $obs = & $extractFromState $curSt 0.0 ''
+            if ($null -ne $obs) { $rawObs.Add($obs) }
+        }
+    }
+
+    # Strict hardware match + deduplicate identical runs across sources
+    $dedup = @{}
+    foreach ($o in $rawObs) {
+        if ($o.PhysicalCores -le 0) { continue }
+        if (-not [string]::IsNullOrWhiteSpace($tgtCpu)) {
+            if ([string]::IsNullOrWhiteSpace($o.CpuName) -or ($o.CpuName -ine $tgtCpu)) { continue }
+        }
+        if ((-not [string]::IsNullOrWhiteSpace($tgtCpuid)) -and (-not [string]::IsNullOrWhiteSpace($o.Cpuid)) -and ($o.Cpuid -ine $tgtCpuid)) {
+            continue
+        }
+        if ($tgtCores -gt 0 -and $o.PhysicalCores -ne $tgtCores) { continue }
+
+        $key = "$($o.ProfileName.ToLowerInvariant())|$([Math]::Round($o.BclkMhz, 2))|$($o.CoKey)"
+        if (-not $dedup.ContainsKey($key)) {
+            $dedup[$key] = $o
+        }
+        else {
+            $prev = $dedup[$key]
+            $better = ($o.HasFullStageData -and (-not $prev.HasFullStageData)) -or
+                      ($o.HasFullStageData -eq $prev.HasFullStageData -and $o.TimestampTicks -gt $prev.TimestampTicks)
+            if ($better) {
+                if ($o.InitialFmaxMhz -le 0 -and $prev.InitialFmaxMhz -gt 0) { $o.InitialFmaxMhz = $prev.InitialFmaxMhz }
+                $dedup[$key] = $o
+            }
+            elseif ($prev.InitialFmaxMhz -le 0 -and $o.InitialFmaxMhz -gt 0) {
+                $prev.InitialFmaxMhz = $o.InitialFmaxMhz
+            }
+        }
+    }
+
+    $matchedObs = @($dedup.Values | Sort-Object -Property BclkMhz)
+    $resolvedFmax = $InitialFmaxMhz
+    if ($resolvedFmax -le 0) {
+        foreach ($mo in $matchedObs) {
+            if ($mo.InitialFmaxMhz -gt 0) { $resolvedFmax = [int]$mo.InitialFmaxMhz; break }
+        }
+    }
+    $peakFmaxEmpty = if ($resolvedFmax -gt 0) {
+        [int][Math]::Round($resolvedFmax * ($clampedTargetBclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+    } else { 0 }
+
+    if ($matchedObs.Count -eq 0) {
+        return [ordered]@{
+            hasHistory               = $false
+            knotCount                = 0
+            runCount                 = 0
+            sourceBclks              = @()
+            liveBclkMhz              = $clampedLiveBclk
+            targetBclkMhz            = $clampedTargetBclk
+            confidence               = 'None'
+            uncertaintyCo            = 0
+            effectiveCoMax           = $effectiveCoMax
+            sweetSpotZeroWeakestBclk = $null
+            sweetSpotZeroMeanBclk    = $null
+            ceilingLimitBclk         = $null
+            strongestCores           = @()
+            bottleneckCores          = @()
+            predictedAvgFinalCo      = $null
+            predictedPeakFmaxMhz     = $peakFmaxEmpty
+            exceedsCeilingCores      = 0
+            predictedCores           = @()
+        }
+    }
+
+    # Consolidate knots within |delta bclk| <= 0.12 MHz
+    $clusters = [System.Collections.Generic.List[object]]::new()
+    foreach ($mo in $matchedObs) {
+        if ($clusters.Count -eq 0) {
+            $cList = [System.Collections.Generic.List[object]]::new()
+            $cList.Add($mo)
+            $clusters.Add($cList)
+        }
+        else {
+            $curCluster = $clusters[$clusters.Count - 1]
+            $refBclk = [double]$curCluster[0].BclkMhz
+            if ([Math]::Abs([double]$mo.BclkMhz - $refBclk) -le 0.12) {
+                $curCluster.Add($mo)
+            }
+            else {
+                $cList = [System.Collections.Generic.List[object]]::new()
+                $cList.Add($mo)
+                $clusters.Add($cList)
+            }
+        }
+    }
+
+    $knotsList = [System.Collections.Generic.List[object]]::new()
+    foreach ($cl in $clusters) {
+        $winner = $cl | Sort-Object -Property `
+            @{ Expression = { if ($_.HasFullStageData) { 1 } else { 0 } }; Descending = $true }, `
+            @{ Expression = { [int]$_.ProfileDepth }; Descending = $true }, `
+            @{ Expression = { [long]$_.TimestampTicks }; Descending = $true } | Select-Object -First 1
+        $knotsList.Add($winner)
+    }
+    $knots = @($knotsList | Sort-Object -Property BclkMhz)
+    $nCores = [int]$knots[0].PhysicalCores
+    $srcBclks = @($knots | ForEach-Object { [Math]::Round([double]$_.BclkMhz, 2) })
+
+    # Per-core relative strength ranking across knots
+    $relDeltas = [double[]]::new($nCores)
+    for ($i = 0; $i -lt $nCores; $i++) {
+        $dSum = 0.0
+        foreach ($kn in $knots) {
+            $dSum += ([double]$kn.Final[$i] - [double]$kn.AvgFinal)
+        }
+        $relDeltas[$i] = [Math]::Round(($dSum / [double]$knots.Count), 2, [System.MidpointRounding]::AwayFromZero)
+    }
+    $minRel = ($relDeltas | Measure-Object -Minimum).Minimum
+    $maxRel = ($relDeltas | Measure-Object -Maximum).Maximum
+    $strongest = [System.Collections.Generic.List[int]]::new()
+    $bottlenecks = [System.Collections.Generic.List[int]]::new()
+    if (($maxRel - $minRel) -ge 0.5) {
+        $capN = [Math]::Min(2, [Math]::Max(1, [int][Math]::Floor($nCores / 2)))
+        $rankedItems = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $nCores; $i++) {
+            $rankedItems.Add([PSCustomObject]@{ Core = $i; Delta = $relDeltas[$i] })
+        }
+        $rankedAsc = @($rankedItems | Sort-Object -Property @{ Expression = { $_.Delta }; Ascending = $true }, @{ Expression = { $_.Core }; Ascending = $true })
+        foreach ($r in $rankedAsc) {
+            if ($r.Delta -le ($minRel + 0.35) -and $strongest.Count -lt $capN) {
+                $strongest.Add([int]$r.Core)
+            }
+        }
+        $rankedDesc = @($rankedItems | Sort-Object -Property @{ Expression = { $_.Delta }; Descending = $true }, @{ Expression = { $_.Core }; Ascending = $true })
+        foreach ($r in $rankedDesc) {
+            if ($r.Delta -ge ($maxRel - 0.35) -and $bottlenecks.Count -lt $capN) {
+                $bottlenecks.Add([int]$r.Core)
+            }
+        }
+    }
+
+    # BCLK2 Zero-CO Sweet-Spot Solver (continuous double evaluation across 100.00..107.00 step 0.05)
+    $bestWeakBclk = 100.0
+    $bestMeanBclk = 100.0
+    $bestMeanAbs = [double]::MaxValue
+    $ceilBclk = $null
+    for ($stepIdx = 0; $stepIdx -le 140; $stepIdx++) {
+        $b = [Math]::Round(100.0 + ($stepIdx * 0.05), 2)
+        $cp = Get-WebSiliconContinuousPrediction -Knots $knots -TargetBclkMhz $b -CoreCount $nCores
+        $maxCoreDbl = [double]::MinValue
+        $sumCoreDbl = 0.0
+        for ($i = 0; $i -lt $nCores; $i++) {
+            $v = [double]$cp.FinalDbl[$i]
+            if ($v -gt $maxCoreDbl) { $maxCoreDbl = $v }
+            $sumCoreDbl += $v
+        }
+        $meanCoreDbl = $sumCoreDbl / [double]$nCores
+        if ($maxCoreDbl -le 0.0) { $bestWeakBclk = $b }
+        $absMean = [Math]::Abs($meanCoreDbl)
+        if ($absMean -lt $bestMeanAbs) {
+            $bestMeanAbs = $absMean
+            $bestMeanBclk = $b
+        }
+        if ($null -eq $ceilBclk -and $maxCoreDbl -gt 15.0) {
+            $ceilBclk = $b
+        }
+    }
+    $sweetWeak = [Math]::Round($bestWeakBclk, 1, [System.MidpointRounding]::AwayFromZero)
+    $sweetMean = [Math]::Round($bestMeanBclk, 1, [System.MidpointRounding]::AwayFromZero)
+    $ceilLimit = if ($null -ne $ceilBclk) { [Math]::Round([double]$ceilBclk, 1, [System.MidpointRounding]::AwayFromZero) } else { $null }
+
+    # Final integer prediction at TargetBclkMhz
+    $pred = Get-WebSiliconContinuousPrediction -Knots $knots -TargetBclkMhz $clampedTargetBclk -CoreCount $nCores
+    $predCores = [System.Collections.Generic.List[object]]::new()
+    $exceedsCnt = 0
+    $clampedSum = 0.0
+    for ($i = 0; $i -lt $nCores; $i++) {
+        $uRough = [int][Math]::Round($pred.RoughDbl[$i], [System.MidpointRounding]::AwayFromZero)
+        $uDeep  = [int][Math]::Round($pred.DeepDbl[$i],  [System.MidpointRounding]::AwayFromZero)
+        $uComb  = [int][Math]::Round($pred.CombDbl[$i],  [System.MidpointRounding]::AwayFromZero)
+        $uFinal = [int][Math]::Round($pred.FinalDbl[$i], [System.MidpointRounding]::AwayFromZero)
+        if ($uFinal -gt $effectiveCoMax) { $exceedsCnt++ }
+
+        $cRough = [Math]::Max($CoMin, [Math]::Min($effectiveCoMax, $uRough))
+        $cDeep  = [Math]::Max($CoMin, [Math]::Min($effectiveCoMax, $uDeep))
+        $cComb  = [Math]::Max($CoMin, [Math]::Min($effectiveCoMax, $uComb))
+        $cFinal = [Math]::Max($CoMin, [Math]::Min($effectiveCoMax, $uFinal))
+        $clampedSum += [double]$cFinal
+
+        $predCores.Add([ordered]@{
+            logicalCore    = $i
+            predRough      = $cRough
+            predDeep       = $cDeep
+            predComb       = $cComb
+            predFinal      = $cFinal
+            unclampedFinal = $uFinal
+            relDelta       = $relDeltas[$i]
+        })
+    }
+
+    $avgPredFinal = [Math]::Round(($clampedSum / [double]$nCores), 1, [System.MidpointRounding]::AwayFromZero)
+    $peakFmaxOut = if ($resolvedFmax -gt 0) {
+        [int][Math]::Round($resolvedFmax * ($clampedTargetBclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+    } else { 0 }
+
+    return [ordered]@{
+        hasHistory               = $true
+        knotCount                = $knots.Count
+        runCount                 = $matchedObs.Count
+        sourceBclks              = $srcBclks
+        liveBclkMhz              = $clampedLiveBclk
+        targetBclkMhz            = $clampedTargetBclk
+        confidence               = $pred.Confidence
+        uncertaintyCo            = [int]$pred.UncertaintyCo
+        effectiveCoMax           = $effectiveCoMax
+        sweetSpotZeroWeakestBclk = $sweetWeak
+        sweetSpotZeroMeanBclk    = $sweetMean
+        ceilingLimitBclk         = $ceilLimit
+        strongestCores           = $strongest.ToArray()
+        bottleneckCores          = $bottlenecks.ToArray()
+        predictedAvgFinalCo      = $avgPredFinal
+        predictedPeakFmaxMhz     = $peakFmaxOut
+        exceedsCeilingCores      = $exceedsCnt
+        predictedCores           = $predCores.ToArray()
+    }
+}
+
+function ConvertTo-WebSiliconIntelligenceDto {
+    param(
+        [Parameter(Mandatory)]$ModelObj,
+        $PredictionObj = $null,
+        [double]$LiveBclkMhz = 100.0,
+        [double]$TargetBclkMhz = 100.0,
+        [int]$CoMax = 5
+    )
+    $predSrc = if ($null -ne $PredictionObj) {
+        $PredictionObj
+    } else {
+        $nested = Get-WebSiliconFirstProp $ModelObj @('prediction', 'currentPrediction') $null
+        if ($null -ne $nested) { $nested } else { $ModelObj }
+    }
+
+    $hasHist = [bool](Get-WebSiliconFirstProp $ModelObj @('hasHistory') $false)
+    $srcBclksRaw = Get-WebSiliconFirstProp $ModelObj @('sourceBclks') $null
+    $srcBclksList = [System.Collections.Generic.List[double]]::new()
+    if ($null -ne $srcBclksRaw) {
+        foreach ($sb in @($srcBclksRaw)) {
+            if ($null -ne $sb) { $srcBclksList.Add([Math]::Round([double]$sb, 2)) }
+        }
+    }
+    else {
+        $knotsRaw = Get-WebSiliconFirstProp $ModelObj @('knots') @()
+        foreach ($kn in @($knotsRaw)) {
+            $kb = Get-WebSiliconFirstProp $kn @('bclkMhz', 'bclk') $null
+            if ($null -ne $kb) { $srcBclksList.Add([Math]::Round([double]$kb, 2)) }
+        }
+    }
+
+    $knotCount = [int](Get-WebSiliconFirstProp $ModelObj @('knotCount') $srcBclksList.Count)
+    $runCount = [int](Get-WebSiliconFirstProp $ModelObj @('runCount', 'observationCount') $knotCount)
+    $defaultEffCoMax = if ($TargetBclkMhz -gt 100.5) { [Math]::Max($CoMax, 15) } else { $CoMax }
+    $effCoMax = [int](Get-WebSiliconFirstProp $predSrc @('effectiveCoMax') $defaultEffCoMax)
+
+    $strongRaw = Get-WebSiliconFirstProp $ModelObj @('strongestCores') @()
+    $bottRaw   = Get-WebSiliconFirstProp $ModelObj @('bottleneckCores') @()
+    $strongArr = @($strongRaw | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+    $bottArr   = @($bottRaw   | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+
+    $relMap = @{}
+    $relArrRaw = Get-WebSiliconFirstProp $ModelObj @('coreRelDeltas', 'coreRelDelta', 'relDeltas') $null
+    if ($null -ne $relArrRaw) {
+        if ($relArrRaw -is [System.Collections.IDictionary]) {
+            foreach ($rk in $relArrRaw.Keys) { $relMap[[int]$rk] = [Math]::Round([double]$relArrRaw[$rk], 2) }
+        }
+        else {
+            $rList = @($relArrRaw)
+            for ($ri = 0; $ri -lt $rList.Count; $ri++) {
+                if ($null -ne $rList[$ri]) { $relMap[$ri] = [Math]::Round([double]$rList[$ri], 2) }
+            }
+        }
+    }
+
+    $rawCores = Get-WebSiliconFirstProp $predSrc @('predictedCores', 'cores', 'perCore') $null
+    if ($rawCores -is [System.Collections.IDictionary]) {
+        $orderedKeys = @($rawCores.Keys | Sort-Object { $n = 0; if ([int]::TryParse([string]$_, [ref]$n)) { $n } else { 999 } })
+        $rawCores = @($orderedKeys | ForEach-Object { $rawCores[$_] })
+    }
+    $normCores = [System.Collections.Generic.List[object]]::new()
+    $clampedSum = 0.0
+    $idxFallback = 0
+    if ($null -ne $rawCores) {
+        foreach ($rc in @($rawCores)) {
+            if ($null -eq $rc) { continue }
+            $lc = [int](Get-WebSiliconFirstProp $rc @('logicalCore', 'core', 'coreIndex') $idxFallback)
+            $pFin = [int](Get-WebSiliconFirstProp $rc @('predFinal', 'final', 'vfPredFinal', 'finalCo') 0)
+            $pComb = [int](Get-WebSiliconFirstProp $rc @('predComb', 'comb', 'vfPredComb', 'combinedLimit') $pFin)
+            $pDeep = [int](Get-WebSiliconFirstProp $rc @('predDeep', 'deep', 'vfPredDeep', 'deepIsolatedLimit') $pComb)
+            $pRough = [int](Get-WebSiliconFirstProp $rc @('predRough', 'rough', 'vfPredRough', 'roughLimit') $pDeep)
+            $uFin = [int](Get-WebSiliconFirstProp $rc @('unclampedFinal', 'rawFinal', 'unclampedFinalCo') $pFin)
+            $rDelRaw = Get-WebSiliconFirstProp $rc @('relDelta', 'coreRelDelta', 'relativeDelta') $null
+            $rDel = if ($null -ne $rDelRaw) {
+                [Math]::Round([double]$rDelRaw, 2)
+            } elseif ($relMap.ContainsKey($lc)) {
+                $relMap[$lc]
+            } else {
+                0.0
+            }
+            $clampedSum += [double]$pFin
+            $normCores.Add([ordered]@{
+                logicalCore    = $lc
+                predRough      = $pRough
+                predDeep       = $pDeep
+                predComb       = $pComb
+                predFinal      = $pFin
+                unclampedFinal = $uFin
+                relDelta       = $rDel
+            })
+            $idxFallback++
+        }
+    }
+    if ($normCores.Count -eq 0 -and $hasHist) {
+        $finArr = @(Get-WebSiliconFirstProp $predSrc @('predictedFinalCo', 'predFinal') @())
+        $combArr = @(Get-WebSiliconFirstProp $predSrc @('predictedCombCo', 'predComb') @())
+        $deepArr = @(Get-WebSiliconFirstProp $predSrc @('predictedDeepCo', 'predDeep') @())
+        $roughArr = @(Get-WebSiliconFirstProp $predSrc @('predictedRoughCo', 'predRough') @())
+        $unclArr = @(Get-WebSiliconFirstProp $predSrc @('unclampedFinalCo', 'unclampedFinal') @())
+        for ($ci = 0; $ci -lt $finArr.Count; $ci++) {
+            $pFin = [int]$finArr[$ci]
+            $pComb = if ($ci -lt $combArr.Count) { [int]$combArr[$ci] } else { $pFin }
+            $pDeep = if ($ci -lt $deepArr.Count) { [int]$deepArr[$ci] } else { $pComb }
+            $pRough = if ($ci -lt $roughArr.Count) { [int]$roughArr[$ci] } else { $pDeep }
+            $uFin = if ($ci -lt $unclArr.Count) { [int]$unclArr[$ci] } else { $pFin }
+            $rDel = if ($relMap.ContainsKey($ci)) { $relMap[$ci] } else { 0.0 }
+            $clampedSum += [double]$pFin
+            $normCores.Add([ordered]@{
+                logicalCore    = $ci
+                predRough      = $pRough
+                predDeep       = $pDeep
+                predComb       = $pComb
+                predFinal      = $pFin
+                unclampedFinal = $uFin
+                relDelta       = $rDel
+            })
+        }
+    }
+
+    $avgRaw = Get-WebSiliconFirstProp $predSrc @('predictedAvgFinalCo', 'avgFinalCo', 'avgPredictedFinalCo') $null
+    $avgOut = if ($null -ne $avgRaw) {
+        [Math]::Round([double]$avgRaw, 1, [System.MidpointRounding]::AwayFromZero)
+    } elseif ($hasHist -and $normCores.Count -gt 0) {
+        [Math]::Round(($clampedSum / [double]$normCores.Count), 1, [System.MidpointRounding]::AwayFromZero)
+    } else {
+        $null
+    }
+
+    $peakRaw = Get-WebSiliconFirstProp $predSrc @('predictedPeakFmaxMhz', 'peakFmaxMhz') (Get-WebSiliconFirstProp $ModelObj @('predictedPeakFmaxMhz', 'peakFmaxMhz') 0)
+    $peakOut = if ($null -ne $peakRaw) { [int]$peakRaw } else { 0 }
+    if ($peakOut -le 0) {
+        $modelBaseFmax = [int](Get-WebSiliconFirstProp $ModelObj @('initialFmaxMhz', 'baseFmaxMhz') 0)
+        if ($modelBaseFmax -gt 0) {
+            $peakOut = [int][Math]::Round($modelBaseFmax * ($TargetBclkMhz / 100.0), [System.MidpointRounding]::AwayFromZero)
+        }
+    }
+
+    $swWeakRaw = Get-WebSiliconFirstProp $ModelObj @('sweetSpotZeroWeakestBclk') $null
+    $swMeanRaw = Get-WebSiliconFirstProp $ModelObj @('sweetSpotZeroMeanBclk') $null
+    $ceilRaw   = Get-WebSiliconFirstProp $ModelObj @('ceilingLimitBclk') $null
+    $swWeakOut = if ($hasHist -and $null -ne $swWeakRaw -and [double]$swWeakRaw -gt 0) { [Math]::Round([double]$swWeakRaw, 1, [System.MidpointRounding]::AwayFromZero) } else { $null }
+    $swMeanOut = if ($hasHist -and $null -ne $swMeanRaw -and [double]$swMeanRaw -gt 0) { [Math]::Round([double]$swMeanRaw, 1, [System.MidpointRounding]::AwayFromZero) } else { $null }
+    $ceilOut   = if ($hasHist -and $null -ne $ceilRaw -and [double]$ceilRaw -gt 0) { [Math]::Round([double]$ceilRaw, 1, [System.MidpointRounding]::AwayFromZero) } else { $null }
+
+    $defaultConf = if ($hasHist) { 'Medium' } else { 'None' }
+    $confOut = [string](Get-WebSiliconFirstProp $predSrc @('confidence') $defaultConf)
+    $uncRaw = Get-WebSiliconFirstProp $predSrc @('uncertaintyCo') 0
+    $uncOut = if ($null -ne $uncRaw) { [int]$uncRaw } else { 0 }
+    $excOut = [int](Get-WebSiliconFirstProp $predSrc @('exceedsCeilingCores') 0)
+
+    return [ordered]@{
+        hasHistory               = $hasHist
+        knotCount                = $knotCount
+        runCount                 = $runCount
+        sourceBclks              = $srcBclksList.ToArray()
+        liveBclkMhz              = [Math]::Round($LiveBclkMhz, 3)
+        targetBclkMhz            = [Math]::Round($TargetBclkMhz, 3)
+        confidence               = $confOut
+        uncertaintyCo            = $uncOut
+        effectiveCoMax           = $effCoMax
+        sweetSpotZeroWeakestBclk = $swWeakOut
+        sweetSpotZeroMeanBclk    = $swMeanOut
+        ceilingLimitBclk         = $ceilOut
+        strongestCores           = $strongArr
+        bottleneckCores          = $bottArr
+        predictedAvgFinalCo      = $avgOut
+        predictedPeakFmaxMhz     = $peakOut
+        exceedsCeilingCores      = $excOut
+        predictedCores           = $normCores.ToArray()
+    }
+}
+
+function Get-WebSiliconIntelligence {
+    param(
+        $State = $null,
+        $LiveIdentity = $null,
+        [Nullable[double]]$TargetBclkOverride = $null,
+        [string]$ProfileName = ''
+    )
+
+    $liveHw = if ($null -ne $LiveIdentity) { $LiveIdentity } else { Get-LiveProcessorIdentity }
+    $isSimState = ($null -ne $State -and [bool](Get-Prop $State 'simulated' $false))
+    $hwSt = if ($null -ne $State) { Get-Prop $State 'hardware' $null } else { $null }
+
+    $targetIdent = $liveHw
+    if ($isSimState -and $null -ne $hwSt) {
+        $targetIdent = [PSCustomObject]@{
+            CpuName        = Convert-NormalizedCpuName ([string](Get-Prop $hwSt 'cpuName' ''))
+            Cpuid          = Convert-NormalizedCpuid ([string](Get-Prop $hwSt 'cpuid' ''))
+            PhysicalCores  = [int](Get-Prop $hwSt 'physicalCores' 0)
+            LogicalThreads = [int](Get-Prop $hwSt 'logicalThreads' 0)
+        }
+    }
+
+    $stateBclk = if ($null -ne $State) {
+        ConvertTo-SafeBclkMhz -Value (Get-Prop $hwSt 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0)) -Default 100.0
+    } else { 100.0 }
+
+    $liveBclk = if ($isSimState) {
+        $stateBclk
+    } else {
+        ConvertTo-SafeBclkMhz -Value (Get-LiveEffectiveBclkMhz) -Default 100.0
+    }
+
+    $targetBclk = if ($null -ne $TargetBclkOverride) {
+        [Math]::Round([Math]::Max(95.0, [Math]::Min(120.0, [double]$TargetBclkOverride)), 3)
+    } else {
+        $liveBclk
+    }
+
+    $resolvedProf = if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
+        $ProfileName
+    } elseif ($null -ne $State -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $State 'profileName' '')))) {
+        [string](Get-Prop $State 'profileName' 'Standard')
+    } else {
+        'Standard'
+    }
+    $targetBuf = Get-WebProfileSafetyBuffer -ProfileName $resolvedProf
+    $coMin = [int](Get-Prop $cfg.Safety 'coMin' -40)
+    $coMax = [int](Get-Prop $cfg.Safety 'coMax' 5)
+
+    $initFmax = 0
+    if ($null -ne $hwSt) {
+        $initFmax = [int](Get-Prop $hwSt 'initialFmaxMhz' 0)
+        if ($initFmax -le 0) {
+            $tpNow = [int](Get-Prop $hwSt 'truePeakFmaxMhz' 0)
+            if ($tpNow -gt 0 -and $stateBclk -gt 0) {
+                $initFmax = [int][Math]::Round($tpNow / ($stateBclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+            }
+        }
+    }
+    if ($initFmax -le 0 -and $null -ne $State) {
+        $pboSt = Get-Prop $State 'pboEnvelope' $null
+        $pfSt = [int](Get-Prop $pboSt 'fmaxMhz' 0)
+        if ($pfSt -gt 0) { $initFmax = $pfSt }
+    }
+
+    # Automatically delegate to scripts/lib/SiliconIntelligence.ps1 once present/merged
+    $siModelCmd = Get-Command -Name 'Get-SiliconIntelligenceModel' -ErrorAction SilentlyContinue
+    if ($null -ne $siModelCmd) {
+        $modelSplat = @{}
+        if ($siModelCmd.Parameters.ContainsKey('Config')) { $modelSplat['Config'] = $cfg }
+        if ($siModelCmd.Parameters.ContainsKey('TargetIdentity')) { $modelSplat['TargetIdentity'] = $targetIdent }
+        if ($siModelCmd.Parameters.ContainsKey('TargetBclkMhz')) { $modelSplat['TargetBclkMhz'] = $targetBclk }
+        if ($siModelCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $modelSplat['TargetSafetyBufferCo'] = $targetBuf }
+        if ($siModelCmd.Parameters.ContainsKey('CoMin')) { $modelSplat['CoMin'] = $coMin }
+        if ($siModelCmd.Parameters.ContainsKey('CoMax')) { $modelSplat['CoMax'] = $coMax }
+        if ($siModelCmd.Parameters.ContainsKey('InitialFmaxMhz') -and $initFmax -gt 0) { $modelSplat['InitialFmaxMhz'] = $initFmax }
+        if ($siModelCmd.Parameters.ContainsKey('IncludeSimulated') -and $isSimState) { $modelSplat['IncludeSimulated'] = $true }
+
+        $rawModel = & $siModelCmd @modelSplat
+        if ($null -ne $rawModel) {
+            $rawPred = $null
+            $siPredCmd = Get-Command -Name 'Get-SiliconCurvePrediction' -ErrorAction SilentlyContinue
+            if ($null -eq $siPredCmd) {
+                $siPredCmd = Get-Command -Name 'Predict-SiliconCurveAtBclk' -ErrorAction SilentlyContinue
+            }
+            $modelHasPredCores = (@(Get-WebSiliconFirstProp $rawModel @('predictedCores', 'cores') @()).Count -gt 0) -or
+                                 ($null -ne (Get-WebSiliconFirstProp $rawModel @('prediction', 'currentPrediction') $null))
+            if ($null -ne $siPredCmd -and [bool](Get-WebSiliconFirstProp $rawModel @('hasHistory') $false) -and ($null -ne $TargetBclkOverride -or (-not $modelHasPredCores))) {
+                $predSplat = @{}
+                if ($siPredCmd.Parameters.ContainsKey('Model')) { $predSplat['Model'] = $rawModel }
+                if ($siPredCmd.Parameters.ContainsKey('TargetBclkMhz')) { $predSplat['TargetBclkMhz'] = $targetBclk }
+                if ($siPredCmd.Parameters.ContainsKey('TargetSafetyBufferCo')) { $predSplat['TargetSafetyBufferCo'] = $targetBuf }
+                if ($siPredCmd.Parameters.ContainsKey('CoMin')) { $predSplat['CoMin'] = $coMin }
+                if ($siPredCmd.Parameters.ContainsKey('CoMax')) { $predSplat['CoMax'] = $coMax }
+                $modelInitFmax = [int](Get-WebSiliconFirstProp $rawModel @('initialFmaxMhz', 'baseFmaxMhz') 0)
+                $predInitFmax = if ($initFmax -gt 0) { $initFmax } else { $modelInitFmax }
+                if ($siPredCmd.Parameters.ContainsKey('InitialFmaxMhz') -and $predInitFmax -gt 0) { $predSplat['InitialFmaxMhz'] = $predInitFmax }
+                $rawPred = & $siPredCmd @predSplat
+            }
+            return (ConvertTo-WebSiliconIntelligenceDto -ModelObj $rawModel -PredictionObj $rawPred -LiveBclkMhz $liveBclk -TargetBclkMhz $targetBclk -CoMax $coMax)
+        }
+    }
+
+    return (Get-WebSiliconIntelligenceFallback -Config $cfg -TargetIdentity $targetIdent `
+        -TargetBclkMhz $targetBclk -LiveBclkMhz $liveBclk -TargetSafetyBufferCo $targetBuf `
+        -CoMin $coMin -CoMax $coMax -InitialFmaxMhz $initFmax -IncludeSimulated:$isSimState)
+}
+
+function Invoke-PredictApi {
+    param(
+        [string]$BclkParam = '',
+        [string]$ProfileParam = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($BclkParam)) {
+        return @{
+            StatusCode = 400
+            Payload    = [ordered]@{
+                ok    = $false
+                error = "Missing required 'bclk' query parameter (expected a number in 95.0..120.0 MHz)."
+            }
+        }
+    }
+    $parsedBclk = 0.0
+    $okNum = [double]::TryParse(
+        $BclkParam.Trim(),
+        [System.Globalization.NumberStyles]::Float,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [ref]$parsedBclk
+    )
+    if (-not $okNum -or [double]::IsNaN($parsedBclk) -or [double]::IsInfinity($parsedBclk) -or $parsedBclk -lt 95.0 -or $parsedBclk -gt 120.0) {
+        return @{
+            StatusCode = 400
+            Payload    = [ordered]@{
+                ok    = $false
+                error = "Invalid 'bclk' parameter '$BclkParam'. Allowed range: 95.0 to 120.0 MHz."
+            }
+        }
+    }
+
+    $canonicalProfile = ''
+    if (-not [string]::IsNullOrWhiteSpace($ProfileParam)) {
+        $pTrim = $ProfileParam.Trim()
+        $matchedProf = @($script:AllowedProfiles | Where-Object { $_ -ieq $pTrim } | Select-Object -First 1)
+        if ($matchedProf.Count -eq 0) {
+            return @{
+                StatusCode = 400
+                Payload    = [ordered]@{
+                    ok    = $false
+                    error = "Invalid 'profile' parameter '$ProfileParam'. Allowed values: $($script:AllowedProfiles -join ', ')."
+                }
+            }
+        }
+        $canonicalProfile = [string]$matchedProf[0]
+    }
+
+    $stateObj = $null
+    if (-not [string]::IsNullOrWhiteSpace([string]$cfg.Paths.StateFile) -and (Test-Path -Path $cfg.Paths.StateFile)) {
+        $stateObj = Read-JsonShared -Path $cfg.Paths.StateFile -AsHashtable
+    }
+    $liveHw = Get-LiveProcessorIdentity
+    $si = Get-WebSiliconIntelligence -State $stateObj -LiveIdentity $liveHw -TargetBclkOverride $parsedBclk -ProfileName $canonicalProfile
+
+    return @{
+        StatusCode = 200
+        Payload    = [ordered]@{
+            ok                       = $true
+            targetBclkMhz            = $si.targetBclkMhz
+            profileName              = if ($canonicalProfile) { $canonicalProfile } else { 'Standard' }
+            hasHistory               = $si.hasHistory
+            knotCount                = $si.knotCount
+            runCount                 = $si.runCount
+            sourceBclks              = $si.sourceBclks
+            liveBclkMhz              = $si.liveBclkMhz
+            confidence               = $si.confidence
+            uncertaintyCo            = $si.uncertaintyCo
+            effectiveCoMax           = $si.effectiveCoMax
+            sweetSpotZeroWeakestBclk = $si.sweetSpotZeroWeakestBclk
+            sweetSpotZeroMeanBclk    = $si.sweetSpotZeroMeanBclk
+            ceilingLimitBclk         = $si.ceilingLimitBclk
+            strongestCores           = $si.strongestCores
+            bottleneckCores          = $si.bottleneckCores
+            predictedAvgFinalCo      = $si.predictedAvgFinalCo
+            predictedPeakFmaxMhz     = $si.predictedPeakFmaxMhz
+            exceedsCeilingCores      = $si.exceedsCeilingCores
+            predictedCores           = $si.predictedCores
+        }
+    }
+}
+
 function Get-StatusApiPayload {
     $statePath = $cfg.Paths.StateFile
     $dashPath = Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
@@ -122,6 +1065,7 @@ function Get-StatusApiPayload {
         $initStatus = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
         $initProf   = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
         $initStage  = if ($isRunActive -and $activeInfo.Stage) { $activeInfo.Stage } else { 'Ready to start' }
+        $siNoState  = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw -ProfileName $initProf
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -152,6 +1096,7 @@ function Get-StatusApiPayload {
             runHistory                = $runHistoryList
             telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
             siliconLottery            = $null
+            siliconIntelligence       = $siNoState
             canSubmitTelemetry        = $false
             publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
             ramAdvisory               = Get-CachedRamAdvisory
@@ -193,6 +1138,7 @@ function Get-StatusApiPayload {
         }
     }
     if ($null -eq $state) {
+        $siUnreadable = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -223,6 +1169,7 @@ function Get-StatusApiPayload {
             runHistory                = $runHistoryList
             telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
             siliconLottery            = $null
+            siliconIntelligence       = $siUnreadable
             canSubmitTelemetry        = $false
             publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
             ramAdvisory               = Get-CachedRamAdvisory
@@ -403,6 +1350,7 @@ function Get-StatusApiPayload {
         runHistory                = $runHistoryList
         telemetryConsent          = [ordered]@{ hasDecision = $consent.HasDecision; optedIn = $consent.OptedIn; decidedUtc = $consent.DecidedUtc }
         siliconLottery            = Get-Prop $state 'siliconLottery' $null
+        siliconIntelligence       = Get-WebSiliconIntelligence -State $state -LiveIdentity $liveHw -ProfileName ([string](Get-Prop $state 'profileName' ''))
         canSubmitTelemetry        = $canSubmitTelem
         publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
         ramAdvisory               = Get-CachedRamAdvisory
@@ -593,6 +1541,34 @@ function Test-PostCsrfSafe {
     return $true
 }
 
+function Get-LaunchArgumentsList {
+    param(
+        [Parameter(Mandatory)][string]$OrchestratorScriptPath,
+        [Parameter(Mandatory)][string]$ProfileName,
+        [bool]$Fresh = $false,
+        [bool]$UpgradeFromPrevious = $false,
+        [bool]$IncludeCinebench = $false,
+        [bool]$StartFromCurrentCo = $false,
+        [bool]$UseSmartVfSeed = $true
+    )
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('-NoProfile')
+    $argsList.Add('-ExecutionPolicy')
+    $argsList.Add('Bypass')
+    $argsList.Add('-NoExit')
+    $argsList.Add('-File')
+    $argsList.Add("`"$OrchestratorScriptPath`"")
+    $argsList.Add('-Profile')
+    $argsList.Add($ProfileName)
+    $argsList.Add('-SkipBootGrace')
+    if ($Fresh) { $argsList.Add('-Fresh') }
+    elseif ($UpgradeFromPrevious) { $argsList.Add('-UpgradeFromPrevious') }
+    if ($IncludeCinebench) { $argsList.Add('-IncludeCinebench') }
+    if ($StartFromCurrentCo -and (-not $UpgradeFromPrevious)) { $argsList.Add('-StartFromCurrentCo') }
+    if (-not $UseSmartVfSeed) { $argsList.Add('-IgnoreSiliconHistory') }
+    return ,$argsList.ToArray()
+}
+
 function Invoke-LaunchApi {
     param([Parameter(Mandatory)][string]$BodyText)
     if ([string]::IsNullOrWhiteSpace($BodyText)) {
@@ -621,6 +1597,20 @@ function Invoke-LaunchApi {
     $upgradeFromPrev = [bool](Get-Prop $req 'upgradeFromPrevious' $false)
     $includeCb = [bool](Get-Prop $req 'includeCinebench' $false)
     $startFromCo = [bool](Get-Prop $req 'startFromCurrentCo' $false)
+    $useSmartVfSeed = $true
+    $smartVfProp = $req.PSObject.Properties['useSmartVfSeed']
+    if ($null -ne $smartVfProp -and $null -ne $smartVfProp.Value) {
+        if ($smartVfProp.Value -isnot [bool]) {
+            return @{
+                StatusCode = 400
+                Payload    = [ordered]@{
+                    ok    = $false
+                    error = "Invalid 'useSmartVfSeed' value. Expected boolean true or false."
+                }
+            }
+        }
+        $useSmartVfSeed = [bool]$smartVfProp.Value
+    }
 
     $active = @(Get-ActiveOrchestratorProcesses)
     $activeRunCheck = Get-ActiveRunInfo -Config $cfg
@@ -643,20 +1633,9 @@ function Invoke-LaunchApi {
 
     $pwshPath = Resolve-PwshExecutable
     $orchScript = Join-Path $PSScriptRoot 'Start-OverclockFinder.ps1'
-    $argsList = [System.Collections.Generic.List[string]]::new()
-    $argsList.Add('-NoProfile')
-    $argsList.Add('-ExecutionPolicy')
-    $argsList.Add('Bypass')
-    $argsList.Add('-NoExit')
-    $argsList.Add('-File')
-    $argsList.Add("`"$orchScript`"")
-    $argsList.Add('-Profile')
-    $argsList.Add($profile)
-    $argsList.Add('-SkipBootGrace')
-    if ($fresh) { $argsList.Add('-Fresh') }
-    elseif ($upgradeFromPrev) { $argsList.Add('-UpgradeFromPrevious') }
-    if ($includeCb) { $argsList.Add('-IncludeCinebench') }
-    if ($startFromCo -and (-not $upgradeFromPrev)) { $argsList.Add('-StartFromCurrentCo') }
+    $argsList = Get-LaunchArgumentsList -OrchestratorScriptPath $orchScript -ProfileName $profile `
+        -Fresh $fresh -UpgradeFromPrevious $upgradeFromPrev -IncludeCinebench $includeCb `
+        -StartFromCurrentCo $startFromCo -UseSmartVfSeed $useSmartVfSeed
 
     # Clear any stale stop sentinel before starting a fresh/resumed run
     $staleStop = Join-Path $cfg.Paths.StateDir 'stop.requested'
@@ -669,10 +1648,11 @@ function Invoke-LaunchApi {
         return @{
             StatusCode = 200
             Payload    = [ordered]@{
-                ok      = $true
-                profile = $profile
-                fresh   = $fresh
-                message = "Launched elevated $profile run! Approve the Windows UAC prompt if shown."
+                ok             = $true
+                profile        = $profile
+                fresh          = $fresh
+                useSmartVfSeed = $useSmartVfSeed
+                message        = "Launched elevated $profile run! Approve the Windows UAC prompt if shown."
             }
         }
     }
@@ -1199,11 +2179,40 @@ $script:SpaHtml = @'
   .dial-pill:hover { border-color: var(--accent); background: #1e2c44; }
   .dial-pill.active { border-color: var(--green); background: rgba(52,211,153,.18); color: #a7f3d0; }
   .dial-pill.stock { border-color: rgba(251,191,36,.45); color: #fde68a; }
+  .vf-card { background: linear-gradient(135deg, rgba(16,185,129,.08), rgba(56,189,248,.09)); border: 1px solid rgba(56,189,248,.38); margin-bottom: 18px; min-width: 0; max-width: 100%; }
+  .vf-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 10px 0 12px; min-width: 0; }
+  @media (max-width: 680px) { .vf-stats { grid-template-columns: minmax(0, 1fr); } }
+  .vf-stat { background: rgba(11,17,30,.78); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; min-width: 0; max-width: 100%; }
+  .vf-stat-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .vf-stat-val { font-size: 17px; font-weight: 800; margin-top: 3px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .vf-stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+  .vf-callout { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; font-size: 12.5px; color: #cbd5e1; margin-bottom: 12px; min-width: 0; }
+  .vf-tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; border: 1px solid var(--border); background: var(--surface2); max-width: 100%; overflow-wrap: anywhere; }
+  .vf-tag.strong { color: #a7f3d0; background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.38); }
+  .vf-tag.weak { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.42); }
+  .vf-preview-box { background: rgba(9,14,24,.72); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; min-width: 0; max-width: 100%; }
+  .vf-preview-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; min-width: 0; }
+  .vf-preview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+  .vf-controls { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-bottom: 10px; min-width: 0; }
+  .vf-controls .btn { padding: 6px 11px; font-size: 12px; }
+  .vf-slider-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; min-width: 0; width: 100%; }
+  .vf-slider { width: 100%; min-width: 0; max-width: 100%; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .vf-slider-ticks { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .vf-warn { display: none; margin-bottom: 10px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; background: rgba(248,113,113,.13); border: 1px solid rgba(248,113,113,.45); color: #fecaca; overflow-wrap: anywhere; word-break: break-word; }
+  .vf-core-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 94px), 1fr)); gap: 7px; min-width: 0; }
+  .vf-core-pill { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 7px 6px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface2); min-width: 0; max-width: 100%; text-align: center; font-variant-numeric: tabular-nums; }
+  .vf-core-pill.neg { background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.38); color: #a7f3d0; }
+  .vf-core-pill.pos { background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.42); color: #fde68a; }
+  .vf-core-pill.ceil { background: rgba(248,113,113,.16); border-color: rgba(248,113,113,.55); color: #fecaca; }
+  .vf-core-main { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 13px; font-weight: 800; }
+  .vf-core-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
   @media (max-width: 600px) {
     .shell { padding: 12px 12px 28px; }
     .card { padding: 13px 14px; border-radius: 12px; }
     h1 { font-size: 18px; }
     .topbar { gap: 10px; padding-bottom: 14px; margin-bottom: 14px; }
+    .vf-preview-box { padding: 10px 11px; }
+    .vf-controls .btn { padding: 6px 9px; font-size: 11.5px; }
   }
 </style>
 </head>
@@ -1341,6 +2350,7 @@ $script:SpaHtml = @'
     </div>
     <div class="toggles" id="launchToggles">
       <label id="optUpgradeWrap" style="display:none;color:var(--green);font-weight:600;"><input type="checkbox" id="optUpgrade" checked onchange="syncUpgradeFresh('upgrade')" /> Build on completed <span id="upgSrcName">Express</span> tune (<code>-UpgradeFromPrevious</code>, skips Phases 0-3!)</label>
+      <label id="optSmartVfWrap" style="color:#a7f3d0;font-weight:600;"><input type="checkbox" id="optSmartVfSeed" checked /> Use Smart V/F Seed (learns per-core V/F curve from prior runs)</label>
       <label><input type="checkbox" id="optFresh" onchange="syncUpgradeFresh('fresh')" /> Start Fresh (<code>-Fresh</code>, archives old state)</label>
       <label><input type="checkbox" id="optCb" /> Include Cinebench 2024 (desktop only; auto-skipped in Session 0)</label>
       <label id="optRefineWrap"><input type="checkbox" id="optRefine" /> Refine from current BIOS CO (<code>-StartFromCurrentCo</code>)</label>
@@ -1351,6 +2361,65 @@ $script:SpaHtml = @'
       <span class="subtitle" id="runStateHint"></span>
     </div>
     <div class="toast" id="actionToast"></div>
+  </div>
+
+  <div class="card vf-card" id="siliconVfCard">
+    <h2>
+      <span>Silicon V/F Memory &amp; BCLK2 Sweet-Spot Predictor</span>
+      <span class="badge" id="vfHistoryBadge">Cold Start &mdash; First Run Learns Your Chip</span>
+    </h2>
+    <div class="subtitle" id="vfColdStartHint">
+      Complete your first tuning run on this CPU to learn its per-core voltage/frequency curve, unlock Smart V/F Seeding, and solve your Zero-CO BCLK2 Sweet Spot.
+    </div>
+    <div id="vfLearnedWrap" style="display:none;">
+      <div class="vf-stats" id="vfStatsGrid">
+        <div class="vf-stat">
+          <div class="vf-stat-lbl">Zero-CO Sweet Spot</div>
+          <div class="vf-stat-val" id="vfSweetWeakVal" style="color:var(--green);">Sweet Spot: —</div>
+          <div class="vf-stat-sub">Highest BCLK where every core stays &le; 0 CO</div>
+        </div>
+        <div class="vf-stat">
+          <div class="vf-stat-lbl">Mean Zero-CO Balance</div>
+          <div class="vf-stat-val" id="vfSweetMeanVal" style="color:var(--accent);">Mean 0 CO: —</div>
+          <div class="vf-stat-sub">Chip-wide average CO crosses 0</div>
+        </div>
+        <div class="vf-stat">
+          <div class="vf-stat-lbl">+15 CO Voltage Wall</div>
+          <div class="vf-stat-val" id="vfCeilingVal" style="color:var(--amber);">+15 Ceiling: —</div>
+          <div class="vf-stat-sub">First core exceeds +15 CO SMU ceiling</div>
+        </div>
+      </div>
+      <div class="vf-callout" id="vfCoreCallout"></div>
+      <div class="vf-preview-box">
+        <div class="vf-preview-head">
+          <div>
+            <strong style="font-size:13.5px;">Interactive Target BCLK Preview: <span class="mono" id="vfPreviewBclkLabel" style="color:var(--accent);">100.00 MHz</span></strong>
+          </div>
+          <div class="vf-preview-meta">
+            <span class="badge run" id="vfPeakFmaxBadge" style="display:none;">~— MHz Peak</span>
+            <span class="badge" id="vfAvgCoBadge">Avg: —</span>
+            <span class="badge" id="vfConfBadge">Confidence: —</span>
+          </div>
+        </div>
+        <div class="vf-controls">
+          <button class="btn" type="button" id="vfBtnMinus" onclick="stepVfPreviewBclk(-0.25)">-0.25</button>
+          <button class="btn" type="button" id="vfBtnLive" onclick="jumpVfPreviewLive()">Live BCLK</button>
+          <button class="btn" type="button" id="vfBtnPlus" onclick="stepVfPreviewBclk(0.25)">+0.25</button>
+          <button class="btn primary" type="button" id="vfBtnSweet" onclick="jumpVfPreviewSweetSpot()">Jump to Sweet Spot</button>
+        </div>
+        <div class="vf-slider-row">
+          <input class="vf-slider" type="range" id="vfBclkSlider" min="100.0" max="106.0" step="0.25" value="100.0" oninput="onVfSliderInput(this.value)" />
+          <div class="vf-slider-ticks">
+            <span>100.0 MHz</span>
+            <span>102.0</span>
+            <span>104.0</span>
+            <span>106.0 MHz</span>
+          </div>
+        </div>
+        <div class="vf-warn" id="vfCeilingWarn"></div>
+        <div class="vf-core-grid" id="vfCorePills"></div>
+      </div>
+    </div>
   </div>
 
   <div class="card sl-panel" id="siliconLotteryCard">
@@ -1480,6 +2549,11 @@ let cpuMismatchActive = false;
 let liveCpuNameStr = '';
 let latestUserSafetyAdd = 0;
 let latestCoresSnapshot = [];
+let latestVfModel = null;
+let vfPreviewBclk = null;
+let vfUserAdjustedBclk = false;
+let vfPredictSeq = 0;
+let vfPredictTimer = null;
 
 function getNextDeeperProfile(prof) {
   if (prof === 'Express') return 'Standard';
@@ -1687,6 +2761,9 @@ function selectProfile(name, isSystemSync) {
     el.classList.toggle('active', el.dataset.profile === name);
   });
   updateUpgradeToggleUi();
+  if (!isSystemSync && latestVfModel && latestVfModel.hasHistory && Number.isFinite(vfPreviewBclk)) {
+    fetchVfPredictionAt(vfPreviewBclk);
+  }
 }
 
 function showSlToast(msg, isOk) {
@@ -1874,7 +2951,8 @@ async function launchRun() {
     fresh: isFresh,
     upgradeFromPrevious: canUpg,
     includeCinebench: document.getElementById('optCb').checked,
-    startFromCurrentCo: canUpg ? false : document.getElementById('optRefine').checked
+    startFromCurrentCo: canUpg ? false : document.getElementById('optRefine').checked,
+    useSmartVfSeed: document.getElementById('optSmartVfSeed') ? document.getElementById('optSmartVfSeed').checked : true
   };
   try {
     const res = await fetch('/api/launch', {
@@ -1940,6 +3018,200 @@ function renderSparkline(containerId, values, opts) {
   svg += `<path d="${path}" fill="none" stroke="${opts.color||'#38bdf8'}" stroke-width="2.4"/>`;
   svg += `</svg>`;
   box.innerHTML = svg;
+}
+
+function renderVfPredictionDetails(pred) {
+  if (!pred || !pred.hasHistory) return;
+  const tgtBclk = Number(pred.targetBclkMhz ?? pred.liveBclkMhz ?? 100);
+  const bclkLbl = document.getElementById('vfPreviewBclkLabel');
+  if (bclkLbl) bclkLbl.textContent = tgtBclk.toFixed(2) + ' MHz';
+
+  const slider = document.getElementById('vfBclkSlider');
+  if (slider) {
+    const sVal = Math.max(100.0, Math.min(106.0, Math.round(tgtBclk * 4) / 4));
+    slider.value = sVal.toFixed(2);
+  }
+
+  const peakBadge = document.getElementById('vfPeakFmaxBadge');
+  const peakFmax = Number(pred.predictedPeakFmaxMhz || 0);
+  if (peakBadge) {
+    if (peakFmax > 0) {
+      peakBadge.style.display = 'inline-flex';
+      peakBadge.textContent = '~' + peakFmax + ' MHz Peak';
+    } else {
+      peakBadge.style.display = 'none';
+    }
+  }
+
+  const avgBadge = document.getElementById('vfAvgCoBadge');
+  if (avgBadge) {
+    const avgVal = (pred.predictedAvgFinalCo !== null && pred.predictedAvgFinalCo !== undefined)
+      ? Number(pred.predictedAvgFinalCo)
+      : null;
+    avgBadge.textContent = avgVal !== null ? ('Avg: ' + (avgVal > 0 ? '+' : '') + avgVal.toFixed(1) + ' CO') : 'Avg: —';
+    avgBadge.className = 'badge ' + (avgVal !== null && avgVal <= 0 ? 'ok' : (Number(pred.exceedsCeilingCores || 0) > 0 ? 'err' : 'warn'));
+  }
+
+  const confBadge = document.getElementById('vfConfBadge');
+  if (confBadge) {
+    const cName = pred.confidence || 'Medium';
+    const unc = Number(pred.uncertaintyCo || 0);
+    confBadge.textContent = unc > 0 ? `${cName} • ±${unc} CO` : cName;
+    confBadge.className = 'badge ' + (cName === 'High' ? 'ok' : (cName === 'Medium-High' ? 'run' : 'warn'));
+  }
+
+  const warnBox = document.getElementById('vfCeilingWarn');
+  const excCnt = Number(pred.exceedsCeilingCores || 0);
+  const effMax = Number(pred.effectiveCoMax ?? (tgtBclk > 100.5 ? 15 : 5));
+  if (warnBox) {
+    if (excCnt > 0) {
+      const swTxt = (pred.sweetSpotZeroWeakestBclk !== null && pred.sweetSpotZeroWeakestBclk !== undefined)
+        ? ` Consider stepping toward the ${Number(pred.sweetSpotZeroWeakestBclk).toFixed(1)} MHz sweet spot.`
+        : '';
+      warnBox.style.display = 'block';
+      warnBox.innerHTML = `<strong>Warning:</strong> ${excCnt} core${excCnt === 1 ? '' : 's'} exceed${excCnt === 1 ? 's' : ''} the +${effMax} CO SMU ceiling at ${tgtBclk.toFixed(2)} MHz (clamped in hardware).${esc(swTxt)}`;
+    } else {
+      warnBox.style.display = 'none';
+    }
+  }
+
+  const pillsBox = document.getElementById('vfCorePills');
+  const pCores = Array.isArray(pred.predictedCores) ? pred.predictedCores : [];
+  if (pillsBox) {
+    if (pCores.length > 0) {
+      pillsBox.innerHTML = pCores.map(c => {
+        const fin = Number(c.predFinal ?? 0);
+        const raw = Number(c.unclampedFinal ?? fin);
+        const deep = Number(c.predDeep ?? fin);
+        const rel = Number(c.relDelta ?? 0);
+        const overCeil = raw > effMax;
+        const cls = overCeil ? 'ceil' : (fin <= 0 ? 'neg' : 'pos');
+        const subTxt = overCeil
+          ? `req ${fmtCo(raw)}`
+          : `Deep ${fmtCo(deep)} • Δ${rel > 0 ? '+' : ''}${rel.toFixed(1)}`;
+        return `<div class="vf-core-pill ${cls}" title="Core ${c.logicalCore}: Final ${fmtCo(fin)} (unclamped ${fmtCo(raw)}), Deep ${fmtCo(deep)}, Rough ${fmtCo(c.predRough)}">
+          <div class="vf-core-main">C${esc(c.logicalCore)}: ${esc(fmtCo(fin))}</div>
+          <div class="vf-core-sub">${esc(subTxt)}</div>
+        </div>`;
+      }).join('');
+    } else {
+      pillsBox.innerHTML = '<div class="subtitle">No per-core predictions available.</div>';
+    }
+  }
+}
+
+async function fetchVfPredictionAt(bclkNum) {
+  const b = Math.max(95.0, Math.min(120.0, Math.round(Number(bclkNum) * 100) / 100));
+  vfPreviewBclk = b;
+  const seq = ++vfPredictSeq;
+  const profParam = selectedProfile ? ('&profile=' + encodeURIComponent(selectedProfile)) : '';
+  try {
+    const data = await fetchJsonWithTimeout(`/api/predict?bclk=${encodeURIComponent(b.toFixed(2))}${profParam}`, 4500);
+    if (seq !== vfPredictSeq) return;
+    if (data && data.ok) {
+      renderVfPredictionDetails(data);
+    }
+  } catch {}
+}
+
+function onVfSliderInput(val) {
+  const b = Number(val);
+  if (!Number.isFinite(b)) return;
+  vfUserAdjustedBclk = true;
+  vfPreviewBclk = b;
+  const lbl = document.getElementById('vfPreviewBclkLabel');
+  if (lbl) lbl.textContent = b.toFixed(2) + ' MHz';
+  if (vfPredictTimer) clearTimeout(vfPredictTimer);
+  vfPredictTimer = setTimeout(() => fetchVfPredictionAt(b), 75);
+}
+
+function stepVfPreviewBclk(delta) {
+  const cur = Number.isFinite(vfPreviewBclk) ? vfPreviewBclk : Number(latestVfModel?.liveBclkMhz || 100.0);
+  const next = Math.max(100.0, Math.min(106.0, Math.round((cur + delta) * 4) / 4));
+  vfUserAdjustedBclk = true;
+  fetchVfPredictionAt(next);
+}
+
+function jumpVfPreviewLive() {
+  const liveB = Number(latestVfModel?.liveBclkMhz || 100.0);
+  vfUserAdjustedBclk = false;
+  fetchVfPredictionAt(liveB);
+}
+
+function jumpVfPreviewSweetSpot() {
+  const sw = Number(latestVfModel?.sweetSpotZeroWeakestBclk);
+  if (!Number.isFinite(sw) || sw <= 0) return;
+  vfUserAdjustedBclk = true;
+  fetchVfPredictionAt(sw);
+}
+
+function renderSiliconIntelligence(si) {
+  const badge = document.getElementById('vfHistoryBadge');
+  const coldHint = document.getElementById('vfColdStartHint');
+  const learnedWrap = document.getElementById('vfLearnedWrap');
+  if (!badge || !coldHint || !learnedWrap) return;
+
+  latestVfModel = si || null;
+  if (!si || !si.hasHistory) {
+    badge.className = 'badge';
+    badge.textContent = 'Cold Start — First Run Learns Your Chip';
+    coldHint.style.display = 'block';
+    learnedWrap.style.display = 'none';
+    return;
+  }
+
+  const bclks = Array.isArray(si.sourceBclks) ? si.sourceBclks.map(Number).filter(Number.isFinite) : [];
+  const kCnt = Number(si.knotCount || bclks.length || 1);
+  const rCnt = Number(si.runCount || kCnt);
+  let rangeTxt = '';
+  if (bclks.length === 1) {
+    rangeTxt = `${bclks[0].toFixed(1)} MHz`;
+  } else if (bclks.length >= 2) {
+    rangeTxt = `${Math.min(...bclks).toFixed(1)}–${Math.max(...bclks).toFixed(1)} MHz`;
+  }
+  badge.className = 'badge ok';
+  badge.textContent = `${kCnt} BCLK${kCnt === 1 ? '' : 's'} Learned${rangeTxt ? ' • ' + rangeTxt : ''}`;
+  coldHint.style.display = 'none';
+  learnedWrap.style.display = 'block';
+
+  const swWeak = (si.sweetSpotZeroWeakestBclk !== null && si.sweetSpotZeroWeakestBclk !== undefined)
+    ? `${Number(si.sweetSpotZeroWeakestBclk).toFixed(1)} MHz` : '—';
+  const swMean = (si.sweetSpotZeroMeanBclk !== null && si.sweetSpotZeroMeanBclk !== undefined)
+    ? `${Number(si.sweetSpotZeroMeanBclk).toFixed(1)} MHz` : '—';
+  const ceilTxt = (si.ceilingLimitBclk !== null && si.ceilingLimitBclk !== undefined)
+    ? `~${Number(si.ceilingLimitBclk).toFixed(1)} MHz` : '> 107.0 MHz';
+
+  document.getElementById('vfSweetWeakVal').textContent = `Sweet Spot: ${swWeak}`;
+  document.getElementById('vfSweetMeanVal').textContent = `Mean 0 CO: ${swMean}`;
+  document.getElementById('vfCeilingVal').textContent = `+15 Ceiling: ${ceilTxt}`;
+
+  const strongList = Array.isArray(si.strongestCores) ? si.strongestCores : [];
+  const weakList = Array.isArray(si.bottleneckCores) ? si.bottleneckCores : [];
+  const liveBclk = Number(si.liveBclkMhz || 100.0);
+  const calloutParts = [];
+  if (strongList.length > 0) {
+    calloutParts.push(`<span class="vf-tag strong">Strongest: ${strongList.map(c => 'C' + esc(c)).join(', ')}</span>`);
+  }
+  if (weakList.length > 0) {
+    calloutParts.push(`<span class="vf-tag weak">Bottleneck: ${weakList.map(c => 'C' + esc(c)).join(', ')}</span>`);
+  }
+  calloutParts.push(`<span class="subtitle">${rCnt} verified run${rCnt === 1 ? '' : 's'} • Live BCLK ${liveBclk.toFixed(2)} MHz</span>`);
+  document.getElementById('vfCoreCallout').innerHTML = calloutParts.join('');
+
+  const btnLive = document.getElementById('vfBtnLive');
+  if (btnLive) btnLive.textContent = `Live BCLK (${liveBclk.toFixed(2)})`;
+  const btnSweet = document.getElementById('vfBtnSweet');
+  if (btnSweet) {
+    btnSweet.disabled = !(si.sweetSpotZeroWeakestBclk !== null && si.sweetSpotZeroWeakestBclk !== undefined);
+    btnSweet.textContent = (si.sweetSpotZeroWeakestBclk !== null && si.sweetSpotZeroWeakestBclk !== undefined)
+      ? `Jump to Sweet Spot (${Number(si.sweetSpotZeroWeakestBclk).toFixed(1)})`
+      : 'Jump to Sweet Spot';
+  }
+
+  if (!vfUserAdjustedBclk || !Number.isFinite(vfPreviewBclk)) {
+    vfPreviewBclk = liveBclk;
+    renderVfPredictionDetails(si);
+  }
 }
 
 async function loadStatus() {
@@ -2077,6 +3349,9 @@ async function loadStatus() {
     lb.style.cursor = 'pointer';
     updateUpgradeToggleUi();
   }
+
+  // Render Silicon V/F Memory & BCLK2 Sweet-Spot Predictor card
+  renderSiliconIntelligence(d.siliconIntelligence);
 
   // Render Silicon Lottery Rank & Opt-In Anonymous Analytics card
   const pubLink = document.getElementById('slPublicStatsLink');
@@ -2580,6 +3855,13 @@ function Invoke-HandleRequest {
             Send-HttpResponse -Response $res -StatusCode 200 -Body ($payload | ConvertTo-Json -Depth 10 -Compress)
             return
         }
+        if ($method -eq 'GET' -and $path -eq '/api/predict') {
+            $bclkQ = [string]$req.QueryString['bclk']
+            $profQ = [string]$req.QueryString['profile']
+            $result = Invoke-PredictApi -BclkParam $bclkQ -ProfileParam $profQ
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
+            return
+        }
         if ($method -eq 'GET' -and $path -eq '/api/events') {
             $payload = Get-EventsApiPayload
             Send-HttpResponse -Response $res -StatusCode 200 -Body ($payload | ConvertTo-Json -Depth 8 -Compress)
@@ -2773,9 +4055,9 @@ if ($SelfTest) {
         if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
-        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'syncSweepBar', 'manualPullNow')) {
+        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'syncSweepBar', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict')) {
             if ($rRoot.Body -notmatch [regex]::Escape($uiMarker)) {
-                throw "SelfTest GET / missing mobile/sync UI marker '$uiMarker'"
+                throw "SelfTest GET / missing mobile/sync/vf UI marker '$uiMarker'"
             }
         }
         if ((Get-Prop $rRoot.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rRoot.Headers 'Content-Security-Policy' '')) {
@@ -2784,8 +4066,32 @@ if ($SelfTest) {
 
         $rStatus = & $invokeTest 'GET' '/api/status'
         $jStatus = $rStatus.Body | ConvertFrom-Json
-        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc']) {
-            throw "SelfTest GET /api/status failed (HTTP $($rStatus.StatusCode))"
+        $jSi = Get-Prop $jStatus 'siliconIntelligence' $null
+        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc'] -or $null -eq $jSi -or $null -eq $jSi.PSObject.Properties['hasHistory']) {
+            throw "SelfTest GET /api/status failed or missing siliconIntelligence (HTTP $($rStatus.StatusCode))"
+        }
+
+        $rPredOk = & $invokeTest 'GET' '/api/predict?bclk=104.0'
+        $jPredOk = $rPredOk.Body | ConvertFrom-Json
+        if ($rPredOk.StatusCode -ne 200 -or -not (Get-Prop $jPredOk 'ok' $false) -or [Math]::Abs([double](Get-Prop $jPredOk 'targetBclkMhz' 0) - 104.0) -gt 0.01) {
+            throw "SelfTest GET /api/predict?bclk=104.0 failed (HTTP $($rPredOk.StatusCode), body=$($rPredOk.Body))"
+        }
+
+        $rPredBad = & $invokeTest 'GET' '/api/predict?bclk=999'
+        if ($rPredBad.StatusCode -ne 400) {
+            throw "SelfTest GET /api/predict?bclk=999 expected HTTP 400, got $($rPredBad.StatusCode)"
+        }
+        $rPredNaN = & $invokeTest 'GET' '/api/predict?bclk=abc'
+        if ($rPredNaN.StatusCode -ne 400) {
+            throw "SelfTest GET /api/predict?bclk=abc expected HTTP 400, got $($rPredNaN.StatusCode)"
+        }
+        $rPredMiss = & $invokeTest 'GET' '/api/predict'
+        if ($rPredMiss.StatusCode -ne 400) {
+            throw "SelfTest GET /api/predict (missing bclk) expected HTTP 400, got $($rPredMiss.StatusCode)"
+        }
+        $rPredBadProf = & $invokeTest 'GET' '/api/predict?bclk=104.0&profile=BadProfile'
+        if ($rPredBadProf.StatusCode -ne 400) {
+            throw "SelfTest GET /api/predict invalid profile expected HTTP 400, got $($rPredBadProf.StatusCode)"
         }
 
         $rEvents = & $invokeTest 'GET' '/api/events'
@@ -2872,22 +4178,33 @@ if ($SelfTest) {
             throw "SelfTest POST without CSRF header/Origin expected HTTP 403, got $($rNoCsrf.StatusCode)"
         }
 
-        # Security check 4: Strict allowlist rejects invalid launch profiles with HTTP 400
+        # Security check 4: Strict allowlist rejects invalid launch profiles & bad useSmartVfSeed types with HTTP 400
         $rBadLaunch = & $invokeTest 'POST' '/api/launch' '{"profile":"InvalidProfile"}' @{ 'X-Undervolty-UI' = '1' }
         if ($rBadLaunch.StatusCode -ne 400) {
             throw "SelfTest POST /api/launch invalid profile expected HTTP 400, got $($rBadLaunch.StatusCode)"
         }
+        $rBadSmartSeed = & $invokeTest 'POST' '/api/launch' '{"profile":"Standard","useSmartVfSeed":"notabool"}' @{ 'X-Undervolty-UI' = '1' }
+        if ($rBadSmartSeed.StatusCode -ne 400) {
+            throw "SelfTest POST /api/launch non-boolean useSmartVfSeed expected HTTP 400, got $($rBadSmartSeed.StatusCode)"
+        }
+        $argsDefaultSeed = Get-LaunchArgumentsList -OrchestratorScriptPath 'C:\test\Start-OverclockFinder.ps1' -ProfileName 'Standard' -UseSmartVfSeed $true
+        $argsNoSeed = Get-LaunchArgumentsList -OrchestratorScriptPath 'C:\test\Start-OverclockFinder.ps1' -ProfileName 'Standard' -UseSmartVfSeed $false
+        if (($argsDefaultSeed -contains '-IgnoreSiliconHistory') -or ($argsNoSeed -notcontains '-IgnoreSiliconHistory')) {
+            throw "SelfTest Get-LaunchArgumentsList failed -IgnoreSiliconHistory toggle check"
+        }
 
-        # Stop & Safety Dial check: isolated temp state dir (zero repo pollution!)
+        # Stop, Safety Dial & Multi-BCLK Silicon V/F Predictor checks: isolated temp state dir (zero repo pollution!)
         $origStateDir = $cfg.Paths.StateDir
         $origStateFile = $cfg.Paths.StateFile
         $origReportsDir = $cfg.Paths.ReportsDir
+        $origProfilesDir = $cfg.Paths.ProfilesDir
         $tmpStopDir = Join-Path ([System.IO.Path]::GetTempPath()) "uf-webstop-selftest-$PID"
         try {
             $cfg.Paths.StateDir = $tmpStopDir
             $cfg.Paths.StateFile = Join-Path $tmpStopDir 'state.json'
             $cfg.Paths.ReportsDir = Join-Path $tmpStopDir 'reports'
-            New-Item -ItemType Directory -Force -Path $tmpStopDir, $cfg.Paths.ReportsDir | Out-Null
+            $cfg.Paths.ProfilesDir = Join-Path $tmpStopDir 'profiles'
+            New-Item -ItemType Directory -Force -Path $tmpStopDir, $cfg.Paths.ReportsDir, $cfg.Paths.ProfilesDir | Out-Null
 
             $rStop = & $invokeTest 'POST' '/api/stop' '' @{ 'X-Undervolty-UI' = '1' }
             $jStop = $rStop.Body | ConvertFrom-Json
@@ -2938,15 +4255,69 @@ if ($SelfTest) {
             if ($rAbBoot.StatusCode -ne 400) {
                 throw "SelfTest POST /api/boot-profile install on ABORTED state expected HTTP 400, got $($rAbBoot.StatusCode)"
             }
+
+            # Verify multi-BCLK Silicon V/F Memory & Sweet-Spot Predictor via /api/status and /api/predict
+            $mkSimState = {
+                param([double]$bclk, [int[]]$cos, [string]$profName)
+                $cDict = [ordered]@{}
+                for ($ci = 0; $ci -lt $cos.Length; $ci++) {
+                    $fv = $cos[$ci]
+                    $cDict["$ci"] = [ordered]@{
+                        logicalCore = $ci; ccd = 0; physicalSlot = $ci; cppcPerfRank = (200 - ($ci * 5))
+                        roughLimit = ($fv - 4); deepIsolatedLimit = ($fv - 1); combinedLimit = ($fv - 1)
+                        discoveredFinalCo = $fv; finalRecommendedCo = $fv; hardCrashes = 0; softErrors = 0
+                    }
+                }
+                return [ordered]@{
+                    status = 'COMPLETED'; profileName = $profName; safetyBufferCo = 1; simulated = $true; bclkMhz = $bclk
+                    startedUtc = [DateTime]::UtcNow.AddHours(-4).ToString('O'); completedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                    hardware = [ordered]@{
+                        cpuName = 'AMD Ryzen 5 8400F'; cpuid = '0x00A70F52'; physicalCores = $cos.Length; logicalThreads = ($cos.Length * 2)
+                        isX3d = $false; archGeneration = 'Zen4'; coMax = $(if ($bclk -gt 100.5) { 15 } else { 5 })
+                        bclkMhz = $bclk; initialFmaxMhz = 4950; truePeakFmaxMhz = [int][Math]::Round(4950 * ($bclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+                        effectiveMaxTempC = 92.0
+                    }
+                    cores = $cDict
+                }
+            }
+            $st100 = & $mkSimState 100.0 @(-33, -38, -35, -38, -37, -35) 'Overnight'
+            $st103 = & $mkSimState 103.5 @(-5, -9, -8, -9, -10, -7) 'Overnight'
+            $st105 = & $mkSimState 105.5 @(15, 14, 14, 14, 15, 14) 'Overnight'
+            Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'sim-100.json') -Data ([ordered]@{ id = 'sim-100'; name = 'Stock 100'; bclkMhz = 100.0; savedUtc = [DateTime]::UtcNow.AddHours(-6).ToString('O'); state = $st100 })
+            Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'sim-1035.json') -Data ([ordered]@{ id = 'sim-1035'; name = 'eCLK 103.5'; bclkMhz = 103.5; savedUtc = [DateTime]::UtcNow.AddHours(-3).ToString('O'); state = $st103 })
+            Save-JsonAtomic -Path (Join-Path $cfg.Paths.ProfilesDir 'sim-1055.json') -Data ([ordered]@{ id = 'sim-1055'; name = 'eCLK 105.5'; bclkMhz = 105.5; savedUtc = [DateTime]::UtcNow.AddHours(-1).ToString('O'); state = $st105 })
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data $st105
+
+            $rVfStatus = & $invokeTest 'GET' '/api/status'
+            $jVfStatus = $rVfStatus.Body | ConvertFrom-Json
+            $vfSi = Get-Prop $jVfStatus 'siliconIntelligence' $null
+            if ($rVfStatus.StatusCode -ne 200 -or $null -eq $vfSi -or (-not [bool](Get-Prop $vfSi 'hasHistory' $false)) -or [int](Get-Prop $vfSi 'knotCount' 0) -ne 3 -or [Math]::Abs([double](Get-Prop $vfSi 'sweetSpotZeroWeakestBclk' 0) - 104.0) -gt 0.05) {
+                throw "SelfTest multi-BCLK /api/status siliconIntelligence check failed: body=$($rVfStatus.Body)"
+            }
+
+            $rVfPred104 = & $invokeTest 'GET' '/api/predict?bclk=104.0&profile=Overnight'
+            $jVfPred104 = $rVfPred104.Body | ConvertFrom-Json
+            $pCores104 = @(Get-Prop $jVfPred104 'predictedCores' @())
+            $finMap104 = ($pCores104 | ForEach-Object { [int]$_.predFinal }) -join ','
+            if ($rVfPred104.StatusCode -ne 200 -or (-not [bool](Get-Prop $jVfPred104 'ok' $false)) -or (-not [bool](Get-Prop $jVfPred104 'hasHistory' $false)) -or [int](Get-Prop $jVfPred104 'predictedPeakFmaxMhz' 0) -ne 5148 -or [string](Get-Prop $jVfPred104 'confidence' '') -ne 'High' -or [int](Get-Prop $jVfPred104 'exceedsCeilingCores' -1) -ne 0 -or $finMap104 -ne '0,-4,-3,-4,-4,-2') {
+                throw "SelfTest /api/predict?bclk=104.0 expected finMap='0,-4,-3,-4,-4,-2', peakFmax=5148, High, got finMap='$finMap104', body=$($rVfPred104.Body)"
+            }
+
+            $rVfPred106 = & $invokeTest 'GET' '/api/predict?bclk=106.0'
+            $jVfPred106 = $rVfPred106.Body | ConvertFrom-Json
+            if ($rVfPred106.StatusCode -ne 200 -or [int](Get-Prop $jVfPred106 'exceedsCeilingCores' 0) -le 0) {
+                throw "SelfTest /api/predict?bclk=106.0 expected exceedsCeilingCores > 0, got body=$($rVfPred106.Body)"
+            }
         }
         finally {
             $cfg.Paths.StateDir = $origStateDir
             $cfg.Paths.StateFile = $origStateFile
             $cfg.Paths.ReportsDir = $origReportsDir
+            $cfg.Paths.ProfilesDir = $origProfilesDir
             Remove-Item -Path $tmpStopDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
-        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, CSP/XFO, /api/status, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch 400 allowlist, POST /api/safety-dial, POST /api/stop sentinel)." -ForegroundColor Green
+        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, CSP/XFO, /api/status + siliconIntelligence, /api/predict 200/400 + multi-BCLK sweet-spot, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch allowlist + IgnoreSiliconHistory, POST /api/safety-dial, POST /api/stop sentinel)." -ForegroundColor Green
         exit 0
     }
     finally {
