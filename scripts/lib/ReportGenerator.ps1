@@ -694,9 +694,13 @@ function Export-FinalArtifacts {
                 $ssWeakFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', $ssBclk)
                 $ssMeanFmt = if ($null -ne $vfMod.sweetSpotZeroMeanBclk) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', [double]$vfMod.sweetSpotZeroMeanBclk) } else { 'N/A' }
                 $ceilFmt = if ($null -ne $vfMod.ceilingLimitBclk) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '~{0:F1} MHz', [double]$vfMod.ceilingLimitBclk) } else { '> 107.0 MHz' }
-                $ssPeakTag = if ([int]$vfSweetPred.predictedPeakFmaxMhz -gt 0) { " (~$($vfSweetPred.predictedPeakFmaxMhz) MHz peak)" } else { '' }
-                $strongStr = if (@($vfMod.strongestCores).Count -gt 0) { (@($vfMod.strongestCores | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
-                $bottleStr = if (@($vfMod.bottleneckCores).Count -gt 0) { (@($vfMod.bottleneckCores | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
+                $ssPeakTag = if ($null -ne $vfSweetPred -and [int](Get-Prop $vfSweetPred 'predictedPeakFmaxMhz' 0) -gt 0) { " (~$($vfSweetPred.predictedPeakFmaxMhz) MHz peak)" } else { '' }
+                $vfStrongClean = @(Get-Prop $vfMod 'strongestCores' @() | Where-Object { $null -ne $_ })
+                $vfBottleClean = @(Get-Prop $vfMod 'bottleneckCores' @() | Where-Object { $null -ne $_ })
+                $vfPredCoresClean = @(Get-Prop $vfMod 'predictedCores' @() | Where-Object { $null -ne $_ })
+                $vfSweetCoresClean = if ($null -ne $vfSweetPred) { @(Get-Prop $vfSweetPred 'predictedCores' @() | Where-Object { $null -ne $_ }) } else { @() }
+                $strongStr = if ($vfStrongClean.Count -gt 0) { (@($vfStrongClean | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
+                $bottleStr = if ($vfBottleClean.Count -gt 0) { (@($vfBottleClean | ForEach-Object { "Core $_" }) -join ', ') } else { 'Uniform across cores' }
                 $curBclkFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2} MHz', $bclkMhz)
 
                 [void]$md.AppendLine("")
@@ -711,9 +715,9 @@ function Export-FinalArtifacts {
                 [void]$md.AppendLine("")
                 [void]$md.AppendLine("| Logical Core | Relative Strength | Predicted CO @ Sweet Spot ($ssWeakFmt) | Predicted CO @ Current ($curBclkFmt) |")
                 [void]$md.AppendLine("|---:|---:|---:|---:|")
-                for ($vi = 0; $vi -lt @($vfMod.predictedCores).Count; $vi++) {
-                    $curPc = $vfMod.predictedCores[$vi]
-                    $ssPc = if ($vi -lt @($vfSweetPred.predictedCores).Count) { $vfSweetPred.predictedCores[$vi] } else { $curPc }
+                for ($vi = 0; $vi -lt $vfPredCoresClean.Count; $vi++) {
+                    $curPc = $vfPredCoresClean[$vi]
+                    $ssPc = if ($vi -lt $vfSweetCoresClean.Count) { $vfSweetCoresClean[$vi] } else { $curPc }
                     $rdNum = [double]$curPc.relDelta
                     $rdStr = if ($rdNum -gt 0) { '+' + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $rdNum) } else { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', $rdNum) }
                     [void]$md.AppendLine("| Core $($curPc.logicalCore) | ``$rdStr`` CO | **$(Format-SignedCo $ssPc.predFinal)** | $(Format-SignedCo $curPc.predFinal) |")

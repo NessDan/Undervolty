@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v2.8.0";
+            if (v == null) return "v2.8.1";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);

@@ -1611,7 +1611,7 @@ namespace Undervolty.App
                         SyncTuneModeButtons();
                         _btnLaunchTune.PulseAttention();
                         ShowTab1TransientBanner(
-                            string.Format(CultureInfo.InvariantCulture, "Resume mode selected (Phases 0-3 preserved) — click '▶ Resume {0}' (or click Resume again) to continue.", _selectedTuneProfile),
+                            string.Format(CultureInfo.InvariantCulture, "Resume mode selected (all completed progress preserved) — click '▶ Resume {0}' (or click Resume again) to continue.", _selectedTuneProfile),
                             DarkTheme.AccentGreen,
                             5000);
                     }
@@ -3165,9 +3165,11 @@ namespace Undervolty.App
                 }
                 else
                 {
+                    bool isAbortedErr = string.Equals(_snapshot.State.Status, "ABORTED_ERROR", StringComparison.OrdinalIgnoreCase);
                     _lblTuneBanner.Text = string.Format(
                         CultureInfo.InvariantCulture,
-                        "PAUSED {0} RUN ({1}) — Phases 0-3 preserved. Click '▶ Resume {0}' below to continue right where it left off.",
+                        "{0} {1} RUN ({2}) — All completed progress preserved. Click '▶ Resume {1}' below to continue right where it left off.",
+                        isAbortedErr ? "INTERRUPTED" : "PAUSED",
                         _snapshot.State.ProfileName,
                         StateService.ResolveDisplayStageLabel(_snapshot));
                 }

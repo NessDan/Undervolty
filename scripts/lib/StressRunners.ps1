@@ -102,8 +102,10 @@ function Invoke-SimulatedStressOutcome {
         }
         if ($co -lt $limit) {
             $coreApics = Get-Prop $s 'CoreApicIds' $null
-            $simApic = if ($null -ne $coreApics -and $c -lt @($coreApics).Count -and @($coreApics[$c]).Count -gt 0) {
-                [int]$coreApics[$c][0]
+            $coreApicsArr = if ($null -ne $coreApics) { @($coreApics) } else { @() }
+            $cApics = if ($c -lt $coreApicsArr.Count -and $null -ne $coreApicsArr[$c]) { @($coreApicsArr[$c] | Where-Object { $null -ne $_ }) } else { @() }
+            $simApic = if ($cApics.Count -gt 0) {
+                [int]$cApics[0]
             } else {
                 $c * [Math]::Max(1, [int](Get-Prop $s 'ThreadsPerCore' 2))
             }

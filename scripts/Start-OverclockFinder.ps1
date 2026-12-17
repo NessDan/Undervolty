@@ -1465,8 +1465,9 @@ function New-InitialState {
                 -TargetBclkMhz $liveBclk -TargetSafetyBufferCo $bufCo `
                 -CoMin $coMin -CoMax $coMax -InitialFmaxMhz $initialFmax `
                 -IncludeSimulated:$Simulate
-            if ($null -ne $vfModel -and $vfModel.hasHistory -and @($vfModel.predictedCores).Count -eq $physCores) {
-                foreach ($pc in @($vfModel.predictedCores)) {
+            $vfPredCoresClean = @(Get-Prop $vfModel 'predictedCores' @() | Where-Object { $null -ne $_ })
+            if ($null -ne $vfModel -and $vfModel.hasHistory -and $vfPredCoresClean.Count -eq $physCores) {
+                foreach ($pc in $vfPredCoresClean) {
                     $vfPredByCore["$([int]$pc.logicalCore)"] = $pc
                 }
                 $siliconVfSeedObj = [ordered]@{
@@ -1593,8 +1594,10 @@ function New-InitialState {
     if ($siliconVfSeedObj['enabled']) {
         $srcBclkTxt = (@($siliconVfSeedObj['sourceBclks'] | ForEach-Object { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2}', [double]$_) })) -join ', '
         $predCurveTxt = (0..($physCores - 1) | ForEach-Object { "C${_}:$($siliconVfSeedObj['predictedFinalCo'][$_])" }) -join ' '
-        $strongTxt = if (@($siliconVfSeedObj['strongestCores']).Count -gt 0) { (@($siliconVfSeedObj['strongestCores'] | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
-        $bottleTxt = if (@($siliconVfSeedObj['bottleneckCores']).Count -gt 0) { (@($siliconVfSeedObj['bottleneckCores'] | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
+        $strongList = @($siliconVfSeedObj['strongestCores'] | Where-Object { $null -ne $_ })
+        $bottleList = @($siliconVfSeedObj['bottleneckCores'] | Where-Object { $null -ne $_ })
+        $strongTxt = if ($strongList.Count -gt 0) { (@($strongList | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
+        $bottleTxt = if ($bottleList.Count -gt 0) { (@($bottleList | ForEach-Object { "C$_" }) -join ',') } else { 'uniform' }
         $ssWeakTxt = if ($null -ne $siliconVfSeedObj['sweetSpotZeroWeakestBclk']) { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} MHz', [double]$siliconVfSeedObj['sweetSpotZeroWeakestBclk']) } else { 'N/A' }
         $liveBclkTxt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F2} MHz', $liveBclk)
         Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'SILICON_VF_MODEL_LOADED' -Level 'SUCCESS' `
@@ -2263,13 +2266,14 @@ function Record-FailureAndBackoff {
         'Phase5_CombinedValidation' {
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
-                $failedAt = if ($null -ne $preJumpCombined) { [int]$preJumpCombined } else { [int]$cs.combinedCandidate }
+                $curComb = [int](Get-Prop $cs 'combinedCandidate' 0)
+                $failedAt = if ($null -ne $preJumpCombined) { [int]$preJumpCombined } else { $curComb }
                 if ($failedAt -ge $coMax) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed Phase 5 Combined Validation even at maximum positive offset CO=$coMax ($Reason)"
                 }
                 $next = if ($antiBootloopFired) {
-                    [Math]::Min($coMax, [Math]::Max([int]$cs.combinedCandidate, $failedAt + $step))
+                    [Math]::Min($coMax, [Math]::Max($curComb, $failedAt + $step))
                 } else {
                     [Math]::Min($coMax, $failedAt + $step)
                 }
@@ -2283,39 +2287,41 @@ function Record-FailureAndBackoff {
                     -Message "Attributed combined failure to Core $coreIdx -> backed off by +$step to $($fl5.Offset)."
             }
             else {
-                $scopeCores = if (@($CandidateCores).Count -gt 0) {
-                    @($CandidateCores | Where-Object { $_ -ge 0 -and $_ -lt $physCores })
+                $validCandidateCores = [int[]]@($CandidateCores | Where-Object { $null -ne $_ -and [int]$_ -ge 0 -and [int]$_ -lt $physCores } | ForEach-Object { [int]$_ })
+                $scopeCores = if ($validCandidateCores.Count -gt 0) {
+                    $validCandidateCores
                 } else {
-                    @(0..($physCores - 1))
+                    [int[]]@(0..($physCores - 1))
                 }
                 $sortEligibleP5 = {
                     param([int[]]$Pool)
-                    $cPool = @($Pool | Where-Object { [int]$State.cores["$_"].combinedCandidate -lt $coMax })
-                    if ($cPool.Count -eq 0) { return @() }
+                    $cleanPool = [int[]]@($Pool | Where-Object { $null -ne $_ -and $State.cores.Contains("$_") } | ForEach-Object { [int]$_ })
+                    $cPool = [int[]]@($cleanPool | Where-Object { [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) -lt $coMax })
+                    if ($cPool.Count -eq 0) { return [int[]]@() }
                     $hasVfPredComb = @($cPool | Where-Object { $null -ne (Get-Prop $State.cores["$_"] 'vfPredComb' $null) }).Count -gt 0
                     if ($hasVfPredComb) {
-                        return @($cPool | Sort-Object `
+                        return [int[]]@($cPool | Sort-Object `
                             @{ Expression = {
                                 $coObj = $State.cores["$_"]
                                 $pComb = Get-Prop $coObj 'vfPredComb' $null
-                                if ($null -ne $pComb) { [int]$coObj.combinedCandidate - [int]$pComb } else { 0 }
+                                if ($null -ne $pComb) { [int](Get-Prop $coObj 'combinedCandidate' 0) - [int]$pComb } else { 0 }
                             }; Ascending = $true }, `
-                            @{ Expression = { [int]$State.cores["$_"].combinedCandidate }; Ascending = $true })
+                            @{ Expression = { [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) }; Ascending = $true })
                     }
-                    return @($cPool | Sort-Object { [int]$State.cores["$_"].combinedCandidate })
+                    return [int[]]@($cPool | Sort-Object { [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) })
                 }
-                $eligible = @(& $sortEligibleP5 $scopeCores)
-                if ($eligible.Count -eq 0 -and @($CandidateCores).Count -gt 0) {
-                    $eligible = @(& $sortEligibleP5 @(0..($physCores - 1)))
+                $eligible = [int[]]@(& $sortEligibleP5 $scopeCores)
+                if ($eligible.Count -eq 0 -and $validCandidateCores.Count -gt 0) {
+                    $eligible = [int[]]@(& $sortEligibleP5 ([int[]]@(0..($physCores - 1))))
                 }
                 if ($eligible.Count -eq 0) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "All cores reached maximum positive offset CO=$coMax and Phase 5 Combined Validation still failed ($Reason)"
                 }
-                $toAdjust = @($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
+                $toAdjust = [int[]]@($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
                 foreach ($c in $toAdjust) {
                     $cs = $State.cores["$c"]
-                    $propNext = [Math]::Min($coMax, [int]$cs.combinedCandidate + $step)
+                    $propNext = [Math]::Min($coMax, [int](Get-Prop $cs 'combinedCandidate' 0) + $step)
                     $fl5u = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $propNext -CoMax $coMax
                     $cs['combinedCandidate'] = [int]$fl5u.Offset
                 }
@@ -2379,6 +2385,64 @@ function Record-FailureAndBackoff {
     try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
 }
 
+function Complete-InterruptedPhase5BackoffIfNeeded {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [string]$PrevAbortReason = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($PrevAbortReason)) { return $false }
+    if ($PrevAbortReason -notmatch "property 'combinedCandidate' cannot be found") { return $false }
+    if ([string](Get-Prop $State 'currentPhase' '') -ne 'Phase5_CombinedValidation') { return $false }
+    $comb = Get-Prop $State 'combined' $null
+    if ($null -eq $comb -or [bool](Get-Prop $comb 'done' $false)) { return $false }
+
+    $crashHist = @(Get-Prop $State 'crashHistory' @() | Where-Object { $null -ne $_ })
+    if ($crashHist.Count -eq 0) { return $false }
+    $lastCrash = $crashHist[$crashHist.Count - 1]
+    if ([string](Get-Prop $lastCrash 'phase' '') -ne 'Phase5_CombinedValidation') { return $false }
+    if ($null -ne (Get-Prop $lastCrash 'core' $null)) { return $false }
+
+    $physCores = [int]$State.hardware.physicalCores
+    $coMax = [int]$State.hardware.coMax
+    $recStep = if ([string](Get-Prop $lastCrash 'type' '') -eq 'HARD_CRASH') {
+        [int]$cfg.Safety.hardCrashBackoffStep
+    } else {
+        [int]$cfg.Safety.softErrorBackoffStep
+    }
+    $cPool = [int[]]@(0..($physCores - 1) | Where-Object {
+        $State.cores.Contains("$_") -and [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) -lt $coMax
+    })
+    if ($cPool.Count -eq 0) { return $false }
+
+    $hasVfPredComb = @($cPool | Where-Object { $null -ne (Get-Prop $State.cores["$_"] 'vfPredComb' $null) }).Count -gt 0
+    $eligible = if ($hasVfPredComb) {
+        [int[]]@($cPool | Sort-Object `
+            @{ Expression = {
+                $coObj = $State.cores["$_"]
+                $pComb = Get-Prop $coObj 'vfPredComb' $null
+                if ($null -ne $pComb) { [int](Get-Prop $coObj 'combinedCandidate' 0) - [int]$pComb } else { 0 }
+            }; Ascending = $true }, `
+            @{ Expression = { [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) }; Ascending = $true })
+    } else {
+        [int[]]@($cPool | Sort-Object { [int](Get-Prop $State.cores["$_"] 'combinedCandidate' 0) })
+    }
+
+    $toAdjust = [int[]]@($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
+    foreach ($c in $toAdjust) {
+        $cs = $State.cores["$c"]
+        $propNext = [Math]::Min($coMax, [int](Get-Prop $cs 'combinedCandidate' 0) + $recStep)
+        $flRec = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $propNext -CoMax $coMax
+        $cs['combinedCandidate'] = [int]$flRec.Offset
+    }
+    $State.combined['stageIdx'] = 0
+    $State.combined['rotateCoreIdx'] = 0
+    $State.combined['rounds'] = [int](Get-Prop $State.combined 'rounds' 0) + 1
+    $newMapStr = Format-CoMapString -Map (Get-CombinedOffsetMap -State $State)
+    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BACKOFF_RECOVERED' -Level 'WARN' `
+        -Message "Completed interrupted Phase 5 unattributed backoff on resume -> backed off cores ($($toAdjust -join ',')) by +$recStep to [$newMapStr]."
+    return $true
+}
+
 function Resolve-InterruptedTest {
     param([Parameter(Mandatory)][hashtable]$State)
     $act = Get-Prop $State 'activeTest' $null
@@ -2435,14 +2499,15 @@ function Resolve-InterruptedTest {
 
         $reason = "Hard reboot/crash during $($act.testName)"
         if ($forensics.HasWhea) { $reason += " (WHEA logged, attributedCore=$($forensics.AttributedCore))" }
-        if (@($forensics.BugChecks).Count -gt 0) { $reason += " (BugCheck: $($forensics.BugChecks[0].Message))" }
+        $bugChecksList = @(Get-Prop $forensics 'BugChecks' @() | Where-Object { $null -ne $_ })
+        if ($bugChecksList.Count -gt 0) { $reason += " (BugCheck: $($bugChecksList[0].Message))" }
 
         $failedStageIdx = [int](Get-Prop $act 'stageCanonicalIdx' -1)
         $actTestName = [string](Get-Prop $act 'testName' '')
         $isCanaryTest = ($actTestName -match '-Canary$')
-        $partialSubset = @()
+        $partialSubset = [int[]]@()
         if ($actTestName -match '^Combined-Partial-([\d_]+)$') {
-            $partialSubset = @($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+            $partialSubset = [int[]]@($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
         }
         Record-FailureAndBackoff -State $State -Phase $act.phase -Reason $reason -ErrorType 'HARD_CRASH' `
             -TargetCore (Get-Prop $act 'targetCore' $null) `
@@ -4022,7 +4087,11 @@ function Invoke-Phase5CombinedValidation {
         else {
             $attr = if ($res.OffendingCore -ge 0) { $res.OffendingCore } else { -1 }
             $candOff = if ($attr -ge 0) { $map["$attr"] } else { $null }
-            $subsetScope = if ($stage -eq 2 -and (Get-Variable -Name 'failedPartialSubset' -ErrorAction SilentlyContinue)) { @($failedPartialSubset) } else { @() }
+            $subsetScope = if ($stage -eq 2 -and (Get-Variable -Name 'failedPartialSubset' -ErrorAction SilentlyContinue) -and $null -ne $failedPartialSubset) {
+                [int[]]@($failedPartialSubset | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+            } else {
+                [int[]]@()
+            }
             Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
                 -Reason $res.Reason -ErrorType $res.Status -TargetCore $(if ($attr -ge 0) { $attr } else { $null }) `
                 -CandidateOffset $candOff -AttributedCore $attr -CandidateCores $subsetScope
@@ -4641,7 +4710,7 @@ try {
                 elseif (-not $ResumeOnly -and (-not [string]::IsNullOrWhiteSpace($savedProf)) -and ($savedProf -ne $Profile)) {
                     $autoArchiveReason = "profile switched ($savedProf -> $Profile)"
                 }
-                elseif (-not $ResumeOnly -and -not $Resume -and $ageHours -gt $(if ($savedStatus -eq 'PAUSED') { 168.0 } else { 24.0 })) {
+                elseif (-not $ResumeOnly -and -not $Resume -and $ageHours -gt $(if ($savedStatus -in @('PAUSED', 'ABORTED_ERROR')) { 168.0 } else { 24.0 })) {
                     $autoArchiveReason = "stale abandoned state ($([Math]::Round($ageHours, 1))h old)"
                 }
 
@@ -4696,6 +4765,9 @@ try {
                         $tmpState['abortCategory'] = ''
                         $tmpState['pauseReason'] = ''
                         $tmpState['activeTest'] = $null
+                        if ($curSavedStatus -eq 'ABORTED_ERROR') {
+                            [void](Complete-InterruptedPhase5BackoffIfNeeded -State $tmpState -PrevAbortReason $prevAbort)
+                        }
                         Save-State -State $tmpState
                         if ($curSavedStatus -eq 'ABORTED_ERROR') {
                             Write-RunEvent -Config $cfg -EventType 'STATE_RESUMED_FROM_ERROR' -Level 'INFO' `

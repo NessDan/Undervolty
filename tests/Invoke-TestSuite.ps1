@@ -2498,8 +2498,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '2.8.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.8.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '2.8.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '2.8.1' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.8.1, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '2.8.1' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
@@ -2569,8 +2569,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'2\.8\.0'" -and $instRaw280 -match "'2\.8\.0\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 2.8.0 / 2.8.0.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'2\.8\.1'" -and $instRaw280 -match "'2\.8\.1\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 2.8.1 / 2.8.1.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -2833,6 +2833,111 @@ return [PSCustomObject]@{
         ForEach-Object { [int]$Matches[1] })
     Assert-True ($vfPosExit -eq 0 -and $vfPosState.status -eq 'COMPLETED' -and [bool]$vfPosState.siliconVfSeed.enabled -and $posC0Probes.Count -ge 1 -and $posC0Probes[0] -gt 0 -and ($posC0Probes -notcontains 0)) `
         "High-eCLK positive V/F prediction anchors Phase 2 at safePosAnchor=$($posC0Probes[0]) (>0) with ZERO CO=0 probes (Core 0 probes: $($posC0Probes -join ', '), exit=$vfPosExit)"
+
+    # 7. v2.8.1 Regression Test A: Phase 5 unattributed CALC_ERROR when $subsetScope unrolls to $null (-CandidateCores $null)
+    $nullCandScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($addFailAst280.Extent.Text)
+$($recFailAst280.Extent.Text)
+
+`$stNullP5 = @{
+    hardware = @{ coMax = 15; physicalCores = 6 }; crashHistory = @()
+    combined = @{ stageIdx = 1; rotateCoreIdx = 0; rounds = 0; done = `$false }
+    cores = @{
+        '0' = @{ combinedCandidate = -2; vfPredComb = -1; failedOffsets = @() }
+        '1' = @{ combinedCandidate = -6; vfPredComb = -5; failedOffsets = @() }
+        '2' = @{ combinedCandidate = -4; vfPredComb = -3; failedOffsets = @() }
+        '3' = @{ combinedCandidate = -6; vfPredComb = -5; failedOffsets = @() }
+        '4' = @{ combinedCandidate = -6; vfPredComb = -5; failedOffsets = @() }
+        '5' = @{ combinedCandidate = -5; vfPredComb = -3; failedOffsets = @() }
+    }
+}
+`$nullSubset = if (`$false) { @(0, 1) } else { @() }
+Record-FailureAndBackoff -State `$stNullP5 -Phase 'Phase5_CombinedValidation' -Reason 'Prime95 rounding 0.5' -ErrorType 'CALC_ERROR' -TargetCore `$null -CandidateOffset `$null -AttributedCore -1 -CandidateCores `$nullSubset
+return [PSCustomObject]@{
+    C0 = [int]`$stNullP5.cores['0'].combinedCandidate
+    C1 = [int]`$stNullP5.cores['1'].combinedCandidate
+    C2 = [int]`$stNullP5.cores['2'].combinedCandidate
+    C3 = [int]`$stNullP5.cores['3'].combinedCandidate
+    C4 = [int]`$stNullP5.cores['4'].combinedCandidate
+    C5 = [int]`$stNullP5.cores['5'].combinedCandidate
+    StageIdx = [int]`$stNullP5.combined['stageIdx']
+    Rounds   = [int]`$stNullP5.combined['rounds']
+}
+"@
+    $nullCandRes = & ([scriptblock]::Create($nullCandScript)) $cfgStandard
+    Assert-True ($nullCandRes.C0 -eq -2 -and $nullCandRes.C1 -eq -5 -and $nullCandRes.C2 -eq -4 -and $nullCandRes.C3 -eq -6 -and $nullCandRes.C4 -eq -6 -and $nullCandRes.C5 -eq -4 -and $nullCandRes.StageIdx -eq 0 -and $nullCandRes.Rounds -eq 1) `
+        "v2.8.1 Phase 5 unattributed CALC_ERROR handles null -CandidateCores under StrictMode and backs off Core 5 (-5->-4) & Core 1 (-6->-5) cleanly (StageIdx=0, Rounds=1)"
+
+    # 8. v2.8.1 Regression Test B: End-to-end -Resume from ABORTED_ERROR at Phase5_CombinedValidation completes interrupted backoff and finishes COMPLETED
+    $vfP5ResDir = Join-Path $simV280Root 'vf_p5_resume'
+    $vfP5ResCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $vfP5ResDir
+    Initialize-WorkingDirectories -Config $vfP5ResCfg
+    $nowIsoRes = [DateTime]::UtcNow.ToString('O')
+    $p5SeedCos = @(-2, -6, -4, -6, -6, -5)
+    $p5PredCos = @(-1, -5, -3, -5, -5, -3)
+    $p5DeepCos = @(-2, -11, -14, -12, -16, -5)
+    $p5CoresDict = [ordered]@{}
+    $p5ApicMap = [ordered]@{}
+    for ($ci = 0; $ci -lt 6; $ci++) {
+        $p5ApicMap["$($ci * 2)"] = $ci
+        $p5ApicMap["$($ci * 2 + 1)"] = $ci
+        $p5CoresDict["$ci"] = [ordered]@{
+            logicalCore = $ci; physicalSlot = $ci; ccd = 0; ccx = 0; apicIds = @(($ci * 2), ($ci * 2 + 1)); cppcPerfRank = 200
+            initialCoOffset = 0; bsFailBound = -25; bsPassBound = -18; bsSeedOffset = $null; bsInitialized = $true
+            bsZeroVerified = $true; bsPassVerified = $true; bsFailWasHard = $false; bsDone = $true; roughLimit = -18
+            perfCurveDone = $true; perfCurve = @(); perfKnee = $p5DeepCos[$ci]
+            deepCandidate = $p5DeepCos[$ci]; deepStageIdx = 5; lastFailedStageIdx = 3; stageOrder = @(3,0,1,2,4)
+            completedStageNames = @(); fastScreenPassedForCo = $p5DeepCos[$ci]; canaryPassedForCo = $p5DeepCos[$ci]
+            deepDone = $true; deepIsolatedLimit = $p5DeepCos[$ci]
+            combinedCandidate = $p5SeedCos[$ci]; combinedLimit = $null
+            discoveredFinalCo = $null; userAdjustCo = 0; finalRecommendedCo = $null
+            vfPredRough = -18; vfPredDeep = $p5DeepCos[$ci]; vfPredComb = $p5PredCos[$ci]; vfPredFinal = ($p5PredCos[$ci] + 1)
+            vfUncertaintyCo = 1; vfKillerStageIdx = 3; vfDeepSeedEvaluated = $true; vfDeepRaisedFromKnee = $false
+            vfLastVerifiedDeepCo = $p5DeepCos[$ci]; vfCombSeedEvaluated = $true
+            hardCrashes = 0; softErrors = 1; consecutiveCrashes = 0; failedOffsets = @()
+        }
+    }
+    $abortedP5State = [ordered]@{
+        schemaVersion = 2; status = 'ABORTED_ERROR'; profileName = 'Express'; currentPhase = 'Phase5_CombinedValidation'
+        simulated = $true; bclkMhz = 100.0; safetyBufferCo = 2; userSafetyAddCo = 0
+        startedUtc = $nowIsoRes; attemptStartedUtc = $nowIsoRes; updatedUtc = $nowIsoRes
+        abortReason = "Unhandled script error: The property 'combinedCandidate' cannot be found on this object. Verify that the property exists."
+        abortCategory = ''; pauseReason = ''; activeTest = $null; includeCinebench = $false
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; threadsPerCore = 2
+            ccds = 1; isX3d = $false; archGeneration = 'Zen4'; codeName = 'Phoenix'; smuType = 'TYPE_APU2'; coMin = -40; coMax = 5; bclkMhz = 100.0
+            initialFmaxMhz = 4950; truePeakFmaxMhz = 4950; effectiveMaxTempC = 92.0; apicToCoreMap = $p5ApicMap
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 4950; scalar = 1 }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 35811.0; peakTempC = 70.75 } }
+        combined = [ordered]@{ stageIdx = 1; rotateCoreIdx = 0; rounds = 0; done = $false }
+        soak = [ordered]@{ cleanSecondsElapsed = 0.0; cycleIdx = 0; adjustments = 0; done = $false }
+        siliconVfSeed = [ordered]@{ enabled = $true; knotCount = 3; runCount = 4; confidence = 'High'; uncertaintyCo = 1 }
+        cores = $p5CoresDict
+        crashHistory = @(
+            [ordered]@{ timestampUtc = $nowIsoRes; phase = 'Phase5_CombinedValidation'; type = 'CALC_ERROR'; core = $null; offset = $null; reason = 'Prime95 error in results.txt: FATAL ERROR: Rounding was 0.5, expected less than 0.4' }
+        )
+    }
+    Save-JsonAtomic -Path $vfP5ResCfg.Paths.StateFile -Data $abortedP5State
+
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Resume -Simulate -SkipBootGrace `
+        -RuntimeRootOverride $vfP5ResDir *> $null
+    $p5ResExit = $LASTEXITCODE
+    $p5ResState = Read-JsonShared -Path $vfP5ResCfg.Paths.StateFile -AsHashtable
+    $p5ResEvents = @(Get-Content -Path $vfP5ResCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $hadBackoffRec = @($p5ResEvents | Where-Object { $_.eventType -eq 'COMBINED_BACKOFF_RECOVERED' -and $_.message -match 'cores \(5,1\)' -and $_.message -match '0:-2,1:-5,2:-4,3:-6,4:-6,5:-4' }).Count -eq 1
+    $hadResFromErr = @($p5ResEvents | Where-Object { $_.eventType -eq 'STATE_RESUMED_FROM_ERROR' }).Count -eq 1
+    Assert-True ($p5ResExit -eq 0 -and $p5ResState.status -eq 'COMPLETED' -and $hadBackoffRec -and $hadResFromErr -and [int]$p5ResState.cores.'5'.combinedLimit -eq -4 -and [int]$p5ResState.cores.'1'.combinedLimit -eq -5) `
+        "v2.8.1 -Resume from ABORTED_ERROR at Phase5_CombinedValidation completes interrupted backoff (5,1 -> -4,-5) and runs cleanly to COMPLETED (exit=$p5ResExit)"
 }
 finally {
     Remove-Item -Path $simV280Root -Recurse -Force -ErrorAction SilentlyContinue

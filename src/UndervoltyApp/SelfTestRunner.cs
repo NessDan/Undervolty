@@ -884,7 +884,7 @@ namespace Undervolty.App
                 check(cooldownRenderOk && p2RenderOk, "v260_tab1_offscreen_kagari_and_cooldown_render");
                 check(gdiTab1Delta <= 2, "v260_tab1_offscreen_render_no_gdi_leak");
 
-                // 27. v2.8.0 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
+                // 27. v2.8.1 AssemblyVersion, version tag, and Installed vs Dev/Portable GUI badge checks
                 Version asmVer = typeof(SelfTestRunner).Assembly.GetName().Version;
                 string verTagNow = StateService.GetAppVersionTag();
                 AppSnapshot instSnap = new AppSnapshot();
@@ -905,15 +905,15 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "2.8.0.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v2.8.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.8.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.8.0 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.8.0 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.8.0", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "2.8.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v2.8.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v2.8.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v2.8.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v2.8.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v2.8.1", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
-                    "v280_version_badge_and_channel_detection");
+                    "v281_version_badge_and_channel_detection");
 
                 // 28. v2.6.2 Dynamic Resume CTA label + Selected PillButton hover/press visual feedback + zero GDI leak
                 bool resumeCtaOk = false;
