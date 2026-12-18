@@ -374,6 +374,8 @@ namespace Undervolty.App
         private Color _accentColor;
         private bool _isPrimary;
         private bool _isMutedGated;
+        private bool _isConfirmedLocked;
+        private bool _showToggleSwitch;
         private int _cornerRadius;
         private string _transientText;
         private Color _transientAccent;
@@ -404,6 +406,31 @@ namespace Undervolty.App
         {
             get { return _isMutedGated; }
             set { if (_isMutedGated != value) { _isMutedGated = value; Invalidate(); } }
+        }
+
+        public bool IsConfirmedLocked
+        {
+            get { return _isConfirmedLocked; }
+            set
+            {
+                if (_isConfirmedLocked != value)
+                {
+                    _isConfirmedLocked = value;
+                    if (_isConfirmedLocked)
+                    {
+                        _hovered = false;
+                        _pressed = false;
+                    }
+                    Cursor = (Enabled && !_isConfirmedLocked) ? Cursors.Hand : Cursors.Default;
+                    Invalidate();
+                }
+            }
+        }
+
+        public bool ShowToggleSwitch
+        {
+            get { return _showToggleSwitch; }
+            set { if (_showToggleSwitch != value) { _showToggleSwitch = value; Invalidate(); } }
         }
 
         public int CornerRadius
@@ -540,7 +567,7 @@ namespace Undervolty.App
 
         protected override void OnEnabledChanged(EventArgs e)
         {
-            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Cursor = (Enabled && !_isConfirmedLocked) ? Cursors.Hand : Cursors.Default;
             if (!Enabled)
             {
                 _hovered = false;
@@ -550,9 +577,18 @@ namespace Undervolty.App
             base.OnEnabledChanged(e);
         }
 
+        protected override void OnClick(EventArgs e)
+        {
+            if (_isConfirmedLocked)
+            {
+                return;
+            }
+            base.OnClick(e);
+        }
+
         protected override void OnMouseEnter(EventArgs e)
         {
-            if (Enabled)
+            if (Enabled && !_isConfirmedLocked)
             {
                 _hovered = true;
                 Invalidate();
@@ -570,7 +606,7 @@ namespace Undervolty.App
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (Enabled && e.Button == MouseButtons.Left)
+            if (Enabled && !_isConfirmedLocked && e.Button == MouseButtons.Left)
             {
                 _pressed = true;
                 Invalidate();
@@ -596,10 +632,62 @@ namespace Undervolty.App
 
             Color effAccent = _hasTransient ? _transientAccent : _accentColor;
             string drawText = (_hasTransient && !string.IsNullOrEmpty(_transientText)) ? _transientText : Text;
-            bool pulseOn = Enabled && (_pulseTicksRemaining % 2 == 1);
-            int pressOffsetY = (Enabled && _pressed) ? 1 : 0;
+            bool pulseOn = Enabled && !_isConfirmedLocked && (_pulseTicksRemaining % 2 == 1);
+            int pressOffsetY = (Enabled && !_isConfirmedLocked && _pressed) ? 1 : 0;
 
             Rectangle r = new Rectangle(1, 1 + pressOffsetY, Math.Max(4, Width - 3), Math.Max(4, Height - 4));
+
+            if (_showToggleSwitch && !_hasTransient)
+            {
+                Color swFill = !Enabled
+                    ? Color.FromArgb(16, 22, 33)
+                    : (_pressed ? DarkTheme.BgElevated : (_hovered ? DarkTheme.BgCardHover : DarkTheme.BgCard));
+                Color swBorder = !Enabled
+                    ? DarkTheme.Border
+                    : (_hovered ? Color.FromArgb(170, effAccent) : DarkTheme.BorderBright);
+
+                using (SolidBrush fbSw = new SolidBrush(swFill))
+                using (Pen bpSw = new Pen(swBorder, 1.0f))
+                {
+                    DarkTheme.FillRoundedRect(g, fbSw, r, _cornerRadius);
+                    DarkTheme.DrawRoundedRect(g, bpSw, r, _cornerRadius);
+                }
+
+                TextRenderer.DrawText(
+                    g,
+                    drawText ?? string.Empty,
+                    Font,
+                    new Rectangle(r.X + 14, r.Y, Math.Max(40, r.Width - 68), r.Height),
+                    Enabled ? DarkTheme.TextPrimary : DarkTheme.TextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                Rectangle track = new Rectangle(r.Right - 50, r.Y + (r.Height - 20) / 2, 38, 20);
+                Color trackFill = !Enabled
+                    ? DarkTheme.BgInput
+                    : (_selected ? DarkTheme.AccentGreen : Color.FromArgb(30, 41, 59));
+                Color trackBorder = !Enabled
+                    ? DarkTheme.Border
+                    : (_selected ? DarkTheme.AccentGreen : DarkTheme.BorderBright);
+                using (SolidBrush tb = new SolidBrush(trackFill))
+                using (Pen tp = new Pen(trackBorder, 1.0f))
+                {
+                    DarkTheme.FillRoundedRect(g, tb, track, 10);
+                    DarkTheme.DrawRoundedRect(g, tp, track, 10);
+                }
+
+                Rectangle thumb = _selected
+                    ? new Rectangle(track.Right - 17, track.Y + 3, 14, 14)
+                    : new Rectangle(track.X + 3, track.Y + 3, 14, 14);
+                Color thumbCol = _selected
+                    ? Color.White
+                    : (Enabled ? DarkTheme.TextSecondary : DarkTheme.TextMuted);
+                using (SolidBrush thb = new SolidBrush(thumbCol))
+                {
+                    g.FillEllipse(thb, thumb);
+                }
+                return;
+            }
+
             Color fill;
             Color border;
             Color textCol;
@@ -617,6 +705,13 @@ namespace Undervolty.App
                 border = DarkTheme.BlendColor(effAccent, Color.White, 0.25f);
                 textCol = Color.White;
                 penWidth = 1.6f;
+            }
+            else if (_isConfirmedLocked)
+            {
+                fill = Color.FromArgb(16, 38, 29);
+                border = Color.FromArgb(105, DarkTheme.AccentGreen);
+                textCol = DarkTheme.AccentGreen;
+                penWidth = 1.0f;
             }
             else if (_isMutedGated)
             {
@@ -710,7 +805,7 @@ namespace Undervolty.App
                 penWidth = 2.0f;
             }
 
-            if (Enabled && !_isMutedGated && !_pressed && (_hovered || pulseOn))
+            if (Enabled && !_isMutedGated && !_isConfirmedLocked && !_pressed && (_hovered || pulseOn))
             {
                 Rectangle haloRect = new Rectangle(0, 0, Math.Max(4, Width - 1), Math.Max(4, Height - 2));
                 using (Pen halo = new Pen(Color.FromArgb(_isPrimary ? 60 : 38, effAccent), 1.0f))

@@ -1030,14 +1030,7 @@ namespace Undervolty.App
                 s2.WhyShort = "7000X3D locks max boost; undervolting still helps.";
             }
 
-            if (report.HasThermalPptCap && !report.ThermalPptCapBypassed)
-            {
-                s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
-                s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "{0}W cap — unlock Auto", report.ThermalPptCapW);
-                s2.PlainStatusText = string.Format(CultureInfo.InvariantCulture, "Capped at {0}W — unlock full power", report.ThermalPptCapW);
-                s2.NeedsBiosChange = true;
-            }
-            else if (configuredPptW > 0 && fusedPptW > 0 && configuredPptW > fusedPptW)
+            if (configuredPptW > 0 && fusedPptW > 0 && configuredPptW > fusedPptW)
             {
                 s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "✓ PBO ({0}W)", configuredPptW);

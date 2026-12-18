@@ -3074,13 +3074,13 @@ return [PSCustomObject]@{
         "Get-Am5HardwareAdvisorReport 9800X3D + Gigabyte (Blissful Ignorance): 3 unlocks with zen5_curve_shaper, zero async_eclk/x3d_dual_ccd_parking, flags 1:2 penalty"
 
     # 3c. 8400F + ASUS X870E-E (async board, Zen 4, 1-CCD): 3 unlocks (contains async_eclk; omits zen5_curve_shaper & x3d_dual_ccd_parking)
-    $adv8400 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 5 8400F 6-Core Processor' -ArchGeneration 'Zen4' -IsX3d $false -Ccds 1 `
+    $adv8400 = Get-Am5HardwareAdvisorReport -State @{ status = 'COMPLETED' } -CpuName 'AMD Ryzen 5 8400F 6-Core Processor' -ArchGeneration 'Zen4' -IsX3d $false -Ccds 1 `
         -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 104.0 `
         -UclkMode '1:1' -MclkMhz 2700 -UclkMhz 2700 -FclkMhz 2000 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 5400 `
         -PboSelectedName 'ThermalStepped_73W' -PboPptW 73 -SkipLiveSystemQueries
     $ids8400 = @($adv8400.unlocks | ForEach-Object { $_.id })
-    Assert-True ((($ids8400 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,pbo_power_envelope') -and $adv8400.hasAsyncEclk -and ($ids8400 -contains 'async_eclk') -and ($ids8400 -notcontains 'zen5_curve_shaper') -and ($ids8400 -notcontains 'x3d_dual_ccd_parking') -and $adv8400.vendor -eq 'ASUS' -and $adv8400.asyncEclk.boardSupported -and $adv8400.asyncEclk.isActive -and $adv8400.asyncEclk.status -eq 'Active' -and $adv8400.hasThermalPptCap -and $adv8400.thermalPptCapW -eq 73 -and $adv8400.pboAndPower.status -eq 'Warning' -and $adv8400.pboAndPower.isActionable -and $adv8400.pboAndPower.badgeText -match '73W') `
-        "Get-Am5HardwareAdvisorReport 8400F + ASUS X870E-E (Blissful Ignorance): 3 unlocks with async_eclk & 73W PPT cap, zero zen5_curve_shaper/x3d_dual_ccd_parking"
+    Assert-True ((($ids8400 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,pbo_power_envelope') -and $adv8400.hasAsyncEclk -and ($ids8400 -contains 'async_eclk') -and ($ids8400 -notcontains 'zen5_curve_shaper') -and ($ids8400 -notcontains 'x3d_dual_ccd_parking') -and $adv8400.vendor -eq 'ASUS' -and $adv8400.asyncEclk.boardSupported -and $adv8400.asyncEclk.isActive -and $adv8400.asyncEclk.status -eq 'Active' -and $adv8400.hasThermalPptCap -and $adv8400.thermalPptCapW -eq 73 -and (-not $adv8400.needsAnyBiosChange) -and (-not $adv8400.biosChecklist[1].needsBiosChange) -and $adv8400.pboAndPower.status -eq 'Warning' -and $adv8400.pboAndPower.isActionable -and $adv8400.pboAndPower.badgeText -match '73W') `
+        "Get-Am5HardwareAdvisorReport 8400F + ASUS X870E-E (Blissful Ignorance): 3 unlocks with async_eclk & 73W PPT cap (not a BIOS change), zero zen5_curve_shaper/x3d_dual_ccd_parking"
 
     # 3d. 9950X3D + ASUS X870E-E (async board, Zen 5, Dual-CCD X3D): all 5 unlocks + beginner 4800 RAM NeedsBiosChange filtering
     $adv9950 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `

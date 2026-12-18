@@ -257,6 +257,11 @@ namespace Undervolty.App
             get { return _btnToggleStartup != null ? _btnToggleStartup.Text : string.Empty; }
         }
 
+        public bool IsStartupSwitchOn
+        {
+            get { return _btnToggleStartup != null && _btnToggleStartup.Selected; }
+        }
+
         public bool IsResetWindowsButtonEnabled
         {
             get { return _btnResetWindows != null && _btnResetWindows.Enabled; }
@@ -265,6 +270,11 @@ namespace Undervolty.App
         public bool IsApplyCurveEnabled
         {
             get { return _btnApplyCurve != null && _btnApplyCurve.Enabled; }
+        }
+
+        public bool IsApplyCurveConfirmedLocked
+        {
+            get { return _btnApplyCurve != null && _btnApplyCurve.IsConfirmedLocked; }
         }
 
         public string ApplyCurveButtonText
@@ -1137,12 +1147,12 @@ namespace Undervolty.App
             {
                 RunElevatedActionAsync(
                     "-Uninstall -RemoveTrayStartup",
-                    "Disabling Run at Startup & resetting CPU to CO = 0 (UAC)...",
+                    "Disabling Apply on Startup & resetting CPU to CO = 0 (UAC)...",
                     delegate { StateService.UnregisterUserTrayStartup(); },
                     delegate
                     {
                         _appliedInCurrentSession = false;
-                        SetStatusMessage("Run at Startup disabled (live CPU reset to CO = 0).", DarkTheme.AccentAmber);
+                        SetStatusMessage("Apply on Startup disabled (live CPU reset to CO = 0).", DarkTheme.AccentAmber);
                         if (_btnToggleStartup != null)
                         {
                             _btnToggleStartup.ShowTransientFeedback("✓ Disabled", DarkTheme.AccentAmber, 2200);
@@ -1157,12 +1167,12 @@ namespace Undervolty.App
                 string args = "-Install" + sidArg + " -RegisterTrayStartup -ApplyImmediately";
                 RunElevatedActionAsync(
                     args,
-                    "Enabling Run at Startup & applying undervolt now (UAC)...",
+                    "Enabling Apply on Startup & applying undervolt now (UAC)...",
                     delegate { StateService.RegisterUserTrayStartup(_repoRoot, exePath); },
                     delegate
                     {
                         _appliedInCurrentSession = true;
-                        SetStatusMessage("Run at Startup enabled & undervolt applied to live CPU.", DarkTheme.AccentGreen);
+                        SetStatusMessage("Apply on Startup enabled & undervolt applied to live CPU.", DarkTheme.AccentGreen);
                         if (_btnToggleStartup != null)
                         {
                             _btnToggleStartup.ShowTransientFeedback("✓ Enabled!", DarkTheme.AccentGreen, 2200);
@@ -2325,21 +2335,22 @@ namespace Undervolty.App
 
             // Footer Action Bar (y = 532..574)
             _btnApplyCurve = new PillButton();
-            _btnApplyCurve.Text = "Apply Undervolt Now";
+            _btnApplyCurve.Text = "Apply Undervolt";
             _btnApplyCurve.Font = _btnFont;
             _btnApplyCurve.IsPrimary = true;
             _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             _btnApplyCurve.Location = new Point(0, 532);
-            _btnApplyCurve.Size = new Size(216, 42);
+            _btnApplyCurve.Size = new Size(196, 42);
             _btnApplyCurve.Click += OnApplyCurveClicked;
             _tab0Panel.Controls.Add(_btnApplyCurve);
 
             _btnToggleStartup = new PillButton();
-            _btnToggleStartup.Text = "○ Run at Startup: OFF";
+            _btnToggleStartup.ShowToggleSwitch = true;
+            _btnToggleStartup.Text = "Apply on Startup";
             _btnToggleStartup.Font = _btnFont;
-            _btnToggleStartup.AccentColor = DarkTheme.TextMuted;
-            _btnToggleStartup.Location = new Point(224, 532);
-            _btnToggleStartup.Size = new Size(214, 42);
+            _btnToggleStartup.AccentColor = DarkTheme.AccentCyan;
+            _btnToggleStartup.Location = new Point(204, 532);
+            _btnToggleStartup.Size = new Size(204, 42);
             _btnToggleStartup.Click += delegate { ToggleStartupAutoApply(); };
             _tab0Panel.Controls.Add(_btnToggleStartup);
 
@@ -2347,8 +2358,8 @@ namespace Undervolty.App
             _btnQuickSaveProfile.Text = "Save Profile";
             _btnQuickSaveProfile.Font = _btnFont;
             _btnQuickSaveProfile.AccentColor = DarkTheme.AccentPurple;
-            _btnQuickSaveProfile.Location = new Point(446, 532);
-            _btnQuickSaveProfile.Size = new Size(126, 42);
+            _btnQuickSaveProfile.Location = new Point(416, 532);
+            _btnQuickSaveProfile.Size = new Size(124, 42);
             _btnQuickSaveProfile.Click += OnSaveCurrentProfileClicked;
             _tab0Panel.Controls.Add(_btnQuickSaveProfile);
 
@@ -2356,8 +2367,8 @@ namespace Undervolty.App
             _btnResetWindows.Text = "Reset to Stock...";
             _btnResetWindows.Font = _btnFont;
             _btnResetWindows.AccentColor = DarkTheme.AccentAmber;
-            _btnResetWindows.Location = new Point(580, 532);
-            _btnResetWindows.Size = new Size(152, 42);
+            _btnResetWindows.Location = new Point(548, 532);
+            _btnResetWindows.Size = new Size(148, 42);
             _btnResetWindows.Click += delegate { PromptAndResetWindowsDefaults(); };
             _tab0Panel.Controls.Add(_btnResetWindows);
 
@@ -2366,8 +2377,8 @@ namespace Undervolty.App
             _btnReviewCrash.Font = _btnFont;
             _btnReviewCrash.IsPrimary = true;
             _btnReviewCrash.AccentColor = DarkTheme.AccentAmber;
-            _btnReviewCrash.Location = new Point(740, 532);
-            _btnReviewCrash.Size = new Size(162, 42);
+            _btnReviewCrash.Location = new Point(704, 532);
+            _btnReviewCrash.Size = new Size(198, 42);
             _btnReviewCrash.Visible = false;
             _btnReviewCrash.Click += delegate { ShowCrashDialogIfNeeded(true); };
             _tab0Panel.Controls.Add(_btnReviewCrash);
@@ -2378,8 +2389,8 @@ namespace Undervolty.App
             _lblFooterStatus.Font = _smallFont;
             _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
             _lblFooterStatus.TextAlign = ContentAlignment.MiddleRight;
-            _lblFooterStatus.Location = new Point(740, 532);
-            _lblFooterStatus.Size = new Size(300, 42);
+            _lblFooterStatus.Location = new Point(704, 532);
+            _lblFooterStatus.Size = new Size(336, 42);
             _tab0Panel.Controls.Add(_lblFooterStatus);
         }
 
@@ -4441,40 +4452,23 @@ namespace Undervolty.App
             UpdateFreshInstallBannerVisibility();
             UpdateCurvePreviewUi();
 
-            // Startup toggle button, Quick Save, Reset to Stock, & Crash button
+            // Startup toggle switch, Quick Save, Reset to Stock, & Crash button
             bool canToggleStartup = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
-            if (_snapshot.StartupAutoApplyEffective)
-            {
-                _btnToggleStartup.Text = "● Run at Startup: ON";
-                _btnToggleStartup.AccentColor = DarkTheme.AccentGreen;
-                _btnToggleStartup.IsPrimary = false;
-                _btnToggleStartup.Selected = true;
-                _btnToggleStartup.Enabled = true;
-            }
-            else if (canToggleStartup)
-            {
-                _btnToggleStartup.Text = "○ Run at Startup: OFF";
-                _btnToggleStartup.AccentColor = DarkTheme.AccentCyan;
-                _btnToggleStartup.IsPrimary = false;
-                _btnToggleStartup.Selected = false;
-                _btnToggleStartup.Enabled = true;
-            }
-            else
-            {
-                _btnToggleStartup.Text = "○ Run at Startup: OFF";
-                _btnToggleStartup.AccentColor = DarkTheme.TextMuted;
-                _btnToggleStartup.IsPrimary = false;
-                _btnToggleStartup.Selected = false;
-                _btnToggleStartup.Enabled = false;
-            }
+            _btnToggleStartup.ShowToggleSwitch = true;
+            _btnToggleStartup.Text = "Apply on Startup";
+            _btnToggleStartup.IsPrimary = false;
+            _btnToggleStartup.Selected = _snapshot.StartupAutoApplyEffective;
+            _btnToggleStartup.AccentColor = _snapshot.StartupAutoApplyEffective ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
+            _btnToggleStartup.Enabled = canToggleStartup;
+
             bool canSaveCurrent = (_snapshot.State.IsSampleShowcase || stateIsCompleted) && _snapshot.State.Cores.Count > 0;
             _btnQuickSaveProfile.Enabled = canSaveCurrent;
             _btnResetWindows.Enabled = true;
 
             bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
             _btnReviewCrash.Visible = showCrashBtn;
-            _lblFooterStatus.Location = showCrashBtn ? new Point(910, 532) : new Point(740, 532);
-            _lblFooterStatus.Size = showCrashBtn ? new Size(130, 42) : new Size(300, 42);
+            _lblFooterStatus.Location = showCrashBtn ? new Point(910, 532) : new Point(704, 532);
+            _lblFooterStatus.Size = showCrashBtn ? new Size(130, 42) : new Size(336, 42);
             UpdateFooterHelperStatus();
 
             // Guided Setup Onboarding view
@@ -4832,51 +4826,57 @@ namespace Undervolty.App
 
             if (isAborted && !_previewStockZero)
             {
-                _btnApplyCurve.Text = "Run Aborted — Held at 0";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentRed;
+                _btnApplyCurve.Text = "Aborted (Held at 0)";
+                _btnApplyCurve.IsConfirmedLocked = false;
                 _btnApplyCurve.IsPrimary = false;
                 _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = false;
+                _btnApplyCurve.AccentColor = DarkTheme.AccentRed;
             }
             else if (_previewStockZero)
             {
-                _btnApplyCurve.Text = "Pause Undervolt (CO = 0)";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentAmber;
+                _btnApplyCurve.Text = "Pause (Reset to 0)";
+                _btnApplyCurve.IsConfirmedLocked = false;
                 _btnApplyCurve.IsPrimary = true;
                 _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = (st.HasState || st.IsSampleShowcase);
+                _btnApplyCurve.AccentColor = DarkTheme.AccentAmber;
             }
             else if (!canApplyCurve)
             {
                 _btnApplyCurve.Text = "Apply Undervolt";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
+                _btnApplyCurve.IsConfirmedLocked = false;
                 _btnApplyCurve.IsPrimary = false;
                 _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = false;
+                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             }
             else if (hasPending)
             {
-                _btnApplyCurve.Text = "Save & Apply Changes";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
+                _btnApplyCurve.Text = "Apply Changes";
+                _btnApplyCurve.IsConfirmedLocked = false;
                 _btnApplyCurve.IsPrimary = true;
                 _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = true;
+                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             }
             else if (startupActive || _appliedInCurrentSession)
             {
-                _btnApplyCurve.Text = "✓ Active on CPU";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentGreen;
+                _btnApplyCurve.Text = "✓ Applied";
+                _btnApplyCurve.IsConfirmedLocked = true;
                 _btnApplyCurve.IsPrimary = false;
-                _btnApplyCurve.Selected = true;
+                _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = true;
+                _btnApplyCurve.AccentColor = DarkTheme.AccentGreen;
             }
             else
             {
-                _btnApplyCurve.Text = "Apply Undervolt Now";
-                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
+                _btnApplyCurve.Text = "Apply Undervolt";
+                _btnApplyCurve.IsConfirmedLocked = false;
                 _btnApplyCurve.IsPrimary = true;
                 _btnApplyCurve.Selected = false;
                 _btnApplyCurve.Enabled = true;
+                _btnApplyCurve.AccentColor = DarkTheme.AccentCyan;
             }
             UpdateFooterHelperStatus();
         }
@@ -4907,8 +4907,8 @@ namespace Undervolty.App
             else if (HasPendingCurveChanges())
             {
                 _lblFooterStatus.Text = _previewStockZero
-                    ? "Previewing stock CO = 0 — click Pause Undervolt to apply."
-                    : "Unsaved edits — click Save & Apply Changes.";
+                    ? "Previewing stock CO = 0 — click Pause (Reset to 0) to apply."
+                    : "Unsaved edits — click Apply Changes.";
                 _lblFooterStatus.ForeColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
             }
             else if (_snapshot.StartupAutoApplyEffective)
@@ -4918,7 +4918,7 @@ namespace Undervolty.App
             }
             else
             {
-                _lblFooterStatus.Text = "Startup is Off — turn on Run at Startup to keep.";
+                _lblFooterStatus.Text = "Startup is Off — turn on Apply on Startup to keep.";
                 _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
             }
         }
@@ -5075,7 +5075,7 @@ namespace Undervolty.App
             int safetyToApply = _pendingSafetyAddCo;
             string adjMapStr = adjMap.ToString();
             string busyMsg = snap.StartupAutoApplyEffective
-                ? "Applying undervolt to CPU & Run at Startup guard (UAC)..."
+                ? "Applying undervolt to CPU & Apply on Startup guard (UAC)..."
                 : "Applying undervolt to live CPU (UAC)...";
             SetStatusMessage(busyMsg, DarkTheme.AccentCyan);
             ThreadPool.QueueUserWorkItem(delegate
@@ -5095,12 +5095,12 @@ namespace Undervolty.App
                                 bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
                                 SetStatusMessage(
                                     startupOn
-                                        ? "Undervolt applied to live CPU & Run at Startup updated."
-                                        : "Undervolt applied to live CPU (until reboot). Run at Startup is Off.",
+                                        ? "Undervolt applied to live CPU & Apply on Startup updated."
+                                        : "Undervolt applied to live CPU (until reboot). Apply on Startup is Off.",
                                     DarkTheme.AccentGreen);
                                 if (_btnApplyCurve != null)
                                 {
-                                    _btnApplyCurve.ShowTransientFeedback("✓ Active on CPU!", DarkTheme.AccentGreen, 2200);
+                                    _btnApplyCurve.ShowTransientFeedback("✓ Applied!", DarkTheme.AccentGreen, 2200);
                                 }
                             }
                             else
@@ -6272,7 +6272,7 @@ namespace Undervolty.App
                 this,
                 string.Format(
                     CultureInfo.InvariantCulture,
-                    "Restore '{0}' (Avg {1:F1} CO) from Cloud Vault into your local Profile Vault and load it with +{2} Safety Margin?\n\nNothing is applied to your CPU until you click 'Apply Undervolt Now' (or turn on 'Run at Startup') and approve UAC.",
+                    "Restore '{0}' (Avg {1:F1} CO) from Cloud Vault into your local Profile Vault and load it with +{2} Safety Margin?\n\nNothing is applied to your CPU until you click 'Apply Undervolt' (or turn on 'Apply on Startup') and approve UAC.",
                     e.Profile.ProfileLabel,
                     e.Profile.AvgFinalCo,
                     e.AddSafetyMargin),

@@ -842,12 +842,7 @@ function Get-Am5HardwareAdvisorReport {
         default    { @('Advanced', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
     }
 
-    if ($hasThermalPptCap) {
-        $pboVerifyStatus = 'ActionNeeded'
-        $pboVerifyText = "${thermalPptCapW}W cap — unlock Auto"
-        $pboPlainStatus = "Capped at ${thermalPptCapW}W — unlock full power"
-        $pboNeedsBios = $true
-    } elseif ($null -ne $cfgPptOut -and $null -ne $fusedPptOut -and $cfgPptOut -gt $fusedPptOut) {
+    if ($null -ne $cfgPptOut -and $null -ne $fusedPptOut -and $cfgPptOut -gt $fusedPptOut) {
         $pboVerifyStatus = 'Verified'
         $pboVerifyText = "✓ PBO (${cfgPptOut}W)"
         $pboPlainStatus = 'Ready'

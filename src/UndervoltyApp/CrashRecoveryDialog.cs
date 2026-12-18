@@ -262,8 +262,8 @@ namespace Undervolty.App
             SkipConfirmed = false;
 
             _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
-            _titleFont = DarkTheme.CreateFont(18f, FontStyle.Bold);
-            _bulletFont = DarkTheme.CreateFont(12.5f, FontStyle.Regular);
+            _titleFont = DarkTheme.CreateFont(20f, FontStyle.Bold);
+            _bulletFont = DarkTheme.CreateFont(13.5f, FontStyle.Regular);
             _btnFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
 
             Text = "Undervolty — Recommended BIOS Setup";
@@ -275,14 +275,14 @@ namespace Undervolty.App
             BackColor = DarkTheme.BgCanvas;
             ForeColor = DarkTheme.TextPrimary;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(520, 268);
+            ClientSize = new Size(496, 214);
 
             _windowIcon = DarkTheme.CreateBoltIcon(32, DarkTheme.AccentAmber, true);
             Icon = _windowIcon;
 
             _rootPanel = new DoubleBufferedPanel();
             _rootPanel.Location = new Point(0, 0);
-            _rootPanel.Size = new Size(520, 268);
+            _rootPanel.Size = new Size(496, 214);
             _rootPanel.BackColor = DarkTheme.BgCanvas;
             _rootPanel.Paint += PaintRootPanel;
             Controls.Add(_rootPanel);
@@ -292,8 +292,8 @@ namespace Undervolty.App
             btnSkip.Font = _btnFont;
             btnSkip.IsMutedGated = true;
             btnSkip.CornerRadius = 9;
-            btnSkip.Location = new Point(28, 204);
-            btnSkip.Size = new Size(152, 40);
+            btnSkip.Location = new Point(28, 150);
+            btnSkip.Size = new Size(140, 40);
             btnSkip.Click += delegate
             {
                 SkipConfirmed = true;
@@ -308,8 +308,8 @@ namespace Undervolty.App
             btnStay.IsPrimary = true;
             btnStay.AccentColor = DarkTheme.AccentCyan;
             btnStay.CornerRadius = 9;
-            btnStay.Location = new Point(192, 204);
-            btnStay.Size = new Size(298, 40);
+            btnStay.Location = new Point(180, 150);
+            btnStay.Size = new Size(288, 40);
             btnStay.Click += delegate
             {
                 SkipConfirmed = false;
@@ -354,16 +354,16 @@ namespace Undervolty.App
             if (ramUnfixed)
             {
                 info.BadgeText = "⚠ MEMORY SPEED (EXPO) NOT SET";
-                info.TitleText = "Restart & Turn On EXPO First?";
-                info.Bullet1 = "• Your RAM is still running at slow stock speed instead of full EXPO speed.";
-                info.Bullet2 = "• If you undervolt now, you'll have to re-do your tune later once you turn on EXPO.";
+                info.TitleText = "Your RAM is still running slow!";
+                info.Bullet1 = "You'll have to re-do your tune later.";
+                info.Bullet2 = string.Empty;
             }
             else
             {
                 info.BadgeText = "⚠ QUICK BIOS SETTINGS WAITING";
-                info.TitleText = "Restart Into BIOS First?";
-                info.Bullet1 = "• You have quick BIOS settings waiting (like AMD Boost or 3D V-Cache).";
-                info.Bullet2 = "• Restarting into BIOS takes 1 minute and unlocks noticeably better results.";
+                info.TitleText = "Quick BIOS boost still turned off!";
+                info.Bullet1 = "Restarting takes 1 minute and gives you better results.";
+                info.Bullet2 = string.Empty;
             }
 
             info.StayButtonText = isLaunchingTune
@@ -387,7 +387,7 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle card = new Rectangle(16, 14, 488, 240);
+            Rectangle card = new Rectangle(16, 14, 464, 186);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
             using (Pen bd = new Pen(Color.FromArgb(165, DarkTheme.AccentAmber), 1.5f))
             {
@@ -395,8 +395,8 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, bd, card, 12);
             }
 
-            Size badgeSz = TextRenderer.MeasureText(g, _gateInfo.BadgeText, _badgeFont, new Size(456, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            int badgeW = Math.Min(456, Math.Max(140, badgeSz.Width + 22));
+            Size badgeSz = TextRenderer.MeasureText(g, _gateInfo.BadgeText, _badgeFont, new Size(436, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int badgeW = Math.Min(436, Math.Max(140, badgeSz.Width + 22));
             Rectangle badgeRect = new Rectangle(30, 28, badgeW, 24);
             using (SolidBrush bb = new SolidBrush(Color.FromArgb(34, DarkTheme.AccentAmber)))
             using (Pen bp = new Pen(Color.FromArgb(150, DarkTheme.AccentAmber), 1.0f))
@@ -410,7 +410,7 @@ namespace Undervolty.App
                 g,
                 _gateInfo.TitleText,
                 _titleFont,
-                new Rectangle(30, 60, 460, 28),
+                new Rectangle(30, 62, 436, 30),
                 DarkTheme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -418,21 +418,24 @@ namespace Undervolty.App
                 g,
                 _gateInfo.Bullet1,
                 _bulletFont,
-                new Rectangle(30, 96, 460, 40),
-                DarkTheme.TextPrimary,
-                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
-
-            TextRenderer.DrawText(
-                g,
-                _gateInfo.Bullet2,
-                _bulletFont,
-                new Rectangle(30, 140, 460, 42),
+                new Rectangle(30, 96, 436, 28),
                 DarkTheme.TextSecondary,
-                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            if (!string.IsNullOrEmpty(_gateInfo.Bullet2))
+            {
+                TextRenderer.DrawText(
+                    g,
+                    _gateInfo.Bullet2,
+                    _bulletFont,
+                    new Rectangle(30, 122, 436, 16),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
 
             using (Pen div = new Pen(Color.FromArgb(26, 255, 255, 255), 1.0f))
             {
-                g.DrawLine(div, 28, 192, 492, 192);
+                g.DrawLine(div, 28, 138, 468, 138);
             }
         }
 

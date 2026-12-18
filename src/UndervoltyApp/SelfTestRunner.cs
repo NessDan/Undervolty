@@ -523,13 +523,14 @@ namespace Undervolty.App
                         "tray_menu_exit_bright_and_startup_gated");
                 }
 
-                // 17. Tab 0 Run at Startup is gated OFF before completion, and Reset to Stock... is always enabled
+                // 17. Tab 0 Apply on Startup switch is gated OFF before completion, and Reset to Stock... is always enabled
                 using (MainForm emptyForm = new MainForm(tempRoot, emptyTrayStateDir, false, true))
                 {
                     Control resetBtn = FindChildByText(emptyForm, "Reset to Stock...");
                     check(
                         !emptyForm.IsStartupButtonEnabled &&
-                        string.Equals(emptyForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal) &&
+                        string.Equals(emptyForm.StartupButtonText, "Apply on Startup", StringComparison.Ordinal) &&
+                        !emptyForm.IsStartupSwitchOn &&
                         emptyForm.IsResetWindowsButtonEnabled &&
                         resetBtn != null &&
                         emptyForm.FooterStatusText.IndexOf("Complete a tune first", StringComparison.OrdinalIgnoreCase) >= 0,
@@ -1220,12 +1221,17 @@ namespace Undervolty.App
                     bool initialOffOk =
                         offForm.CurrentSnapshot != null &&
                         !offForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                        string.Equals(offForm.ApplyCurveButtonText, "Apply Undervolt Now", StringComparison.Ordinal) &&
-                        string.Equals(offForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal) &&
+                        string.Equals(offForm.ApplyCurveButtonText, "Apply Undervolt", StringComparison.Ordinal) &&
+                        !offForm.IsApplyCurveConfirmedLocked &&
+                        string.Equals(offForm.StartupButtonText, "Apply on Startup", StringComparison.Ordinal) &&
+                        !offForm.IsStartupSwitchOn &&
                         offResetBtn != null &&
-                        offForm.FooterStatusText.IndexOf("Run at Startup", StringComparison.Ordinal) >= 0;
+                        offForm.FooterStatusText.IndexOf("Apply on Startup", StringComparison.Ordinal) >= 0;
                     InvokeControlClick(offPlus2Btn);
-                    bool pendingOffOk = string.Equals(offForm.ApplyCurveButtonText, "Save & Apply Changes", StringComparison.Ordinal);
+                    bool pendingOffOk =
+                        string.Equals(offForm.ApplyCurveButtonText, "Apply Changes", StringComparison.Ordinal) &&
+                        !offForm.IsApplyCurveConfirmedLocked &&
+                        offForm.FooterStatusText.IndexOf("Apply Changes", StringComparison.Ordinal) >= 0;
                     bootOffButtonsOk = initialOffOk && pendingOffOk;
                 }
 
@@ -1246,10 +1252,14 @@ namespace Undervolty.App
                     {
                         bool initialOnOk =
                             onForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                            string.Equals(onForm.ApplyCurveButtonText, "✓ Active on CPU", StringComparison.Ordinal) &&
-                            string.Equals(onForm.StartupButtonText, "● Run at Startup: ON", StringComparison.Ordinal);
+                            string.Equals(onForm.ApplyCurveButtonText, "✓ Applied", StringComparison.Ordinal) &&
+                            onForm.IsApplyCurveConfirmedLocked &&
+                            string.Equals(onForm.StartupButtonText, "Apply on Startup", StringComparison.Ordinal) &&
+                            onForm.IsStartupSwitchOn;
                         InvokeControlClick(onPlus2Btn);
-                        bool pendingOnOk = string.Equals(onForm.ApplyCurveButtonText, "Save & Apply Changes", StringComparison.Ordinal);
+                        bool pendingOnOk =
+                            string.Equals(onForm.ApplyCurveButtonText, "Apply Changes", StringComparison.Ordinal) &&
+                            !onForm.IsApplyCurveConfirmedLocked;
                         bootOnButtonsOk = initialOnOk && pendingOnOk;
                     }
                     else
@@ -1257,9 +1267,43 @@ namespace Undervolty.App
                         bootOnButtonsOk =
                             onForm.CurrentSnapshot != null &&
                             !onForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                            string.Equals(onForm.ApplyCurveButtonText, "Apply Undervolt Now", StringComparison.Ordinal) &&
-                            string.Equals(onForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal);
+                            string.Equals(onForm.ApplyCurveButtonText, "Apply Undervolt", StringComparison.Ordinal) &&
+                            !onForm.IsApplyCurveConfirmedLocked &&
+                            string.Equals(onForm.StartupButtonText, "Apply on Startup", StringComparison.Ordinal) &&
+                            !onForm.IsStartupSwitchOn;
                     }
+                }
+
+                bool lockedClickBlockedAndSwitchRenderOk = false;
+                using (PillButton lockedBtn = new PillButton())
+                using (PillButton swBtn = new PillButton())
+                {
+                    int lockedClicks = 0;
+                    lockedBtn.Size = new Size(196, 42);
+                    lockedBtn.Text = "✓ Applied";
+                    lockedBtn.IsConfirmedLocked = true;
+                    lockedBtn.Click += delegate { lockedClicks++; };
+                    InvokeControlClick(lockedBtn);
+
+                    swBtn.Size = new Size(204, 42);
+                    swBtn.Text = "Apply on Startup";
+                    swBtn.ShowToggleSwitch = true;
+                    Color pxOff;
+                    Color pxOn;
+                    using (Bitmap bmpOff = new Bitmap(204, 42))
+                    using (Bitmap bmpOn = new Bitmap(204, 42))
+                    {
+                        swBtn.Selected = false;
+                        swBtn.DrawToBitmap(bmpOff, new Rectangle(0, 0, 204, 42));
+                        pxOff = bmpOff.GetPixel(170, 20);
+                        swBtn.Selected = true;
+                        swBtn.DrawToBitmap(bmpOn, new Rectangle(0, 0, 204, 42));
+                        pxOn = bmpOn.GetPixel(170, 20);
+                    }
+                    lockedClickBlockedAndSwitchRenderOk =
+                        lockedClicks == 0 &&
+                        lockedBtn.Cursor == Cursors.Default &&
+                        pxOff != pxOn;
                 }
 
                 uint gdiV272After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
@@ -1269,6 +1313,7 @@ namespace Undervolty.App
                     vaultRowActiveCenteredOk &&
                     bootOffButtonsOk &&
                     bootOnButtonsOk &&
+                    lockedClickBlockedAndSwitchRenderOk &&
                     gdiV272Delta <= 2,
                     "v272_active_badge_row_and_text_centering_and_startup_buttons");
 
@@ -1651,6 +1696,7 @@ namespace Undervolty.App
                 AdvisorUnlockItem u8400Cs = rep8400Capped.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
                 AdvisorUnlockItem u8400X3d = rep8400Capped.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
                 AdvisorUnlockItem u8400PboCapped = rep8400Capped.FindUnlock(HardwareAdvisor.UnlockIdPboPower);
+                OnboardingChecklistStep s8400PboCapped = FindOnboardingStep(rep8400Capped, HardwareAdvisor.StepIdPboBoost);
 
                 string pptErr;
                 bool uncapOk = StateService.SetIgnoreThermalPptCapAndApply(snap8400Asus, true, false, out pptErr);
@@ -1709,6 +1755,8 @@ namespace Undervolty.App
                     rep8400Capped.HasThermalPptCap &&
                     rep8400Capped.ThermalPptCapW == 73 &&
                     !rep8400Capped.ThermalPptCapBypassed &&
+                    !rep8400Capped.NeedsAnyBiosChange &&
+                    s8400PboCapped != null && !s8400PboCapped.NeedsBiosChange && string.Equals(s8400PboCapped.LiveVerifyStatus, OnboardingChecklistStep.VerifyVerified, StringComparison.Ordinal) &&
                     u8400PboCapped != null && u8400PboCapped.IsActionable && string.Equals(u8400PboCapped.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
                     uncapOk &&
                     pptPrefsAfterUncap.IgnoreThermalPptCapOnApply &&
@@ -2140,15 +2188,19 @@ namespace Undervolty.App
                 bool v32GateInfoOk =
                     gateRam.ShouldWarn &&
                     gateRam.IsRamUnfixed &&
-                    gateRam.BadgeText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    gateRam.TitleText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    gateRam.Bullet1.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    string.Equals(gateRam.BadgeText, "⚠ MEMORY SPEED (EXPO) NOT SET", StringComparison.Ordinal) &&
+                    string.Equals(gateRam.TitleText, "Your RAM is still running slow!", StringComparison.Ordinal) &&
+                    string.Equals(gateRam.Bullet1, "You'll have to re-do your tune later.", StringComparison.Ordinal) &&
+                    string.IsNullOrEmpty(gateRam.Bullet2) &&
                     gateRamLaunch.ShouldWarn &&
                     gateRamLaunch.IsRamUnfixed &&
                     gateRamLaunch.SkipButtonText.IndexOf("Start Tune", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     gateNonRam.ShouldWarn &&
                     !gateNonRam.IsRamUnfixed &&
-                    gateNonRam.BadgeText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    string.Equals(gateNonRam.BadgeText, "⚠ QUICK BIOS SETTINGS WAITING", StringComparison.Ordinal) &&
+                    string.Equals(gateNonRam.TitleText, "Quick BIOS boost still turned off!", StringComparison.Ordinal) &&
+                    string.Equals(gateNonRam.Bullet1, "Restarting takes 1 minute and gives you better results.", StringComparison.Ordinal) &&
+                    string.IsNullOrEmpty(gateNonRam.Bullet2) &&
                     !gateAllGreen.ShouldWarn &&
                     !gateAllGreen.IsRamUnfixed;
 
@@ -2156,7 +2208,7 @@ namespace Undervolty.App
                 using (BiosSkipWarningDialog warmDlg = new BiosSkipWarningDialog(rep9950Beg, false))
                 using (Bitmap warmDlgBmp = warmDlg.RenderDialogBitmap())
                 {
-                    if (warmDlgBmp == null || warmDlgBmp.Width != 520 || warmDlgBmp.Height != 268)
+                    if (warmDlgBmp == null || warmDlgBmp.Width != 496 || warmDlgBmp.Height != 214)
                     {
                         throw new InvalidOperationException("Unexpected BiosSkipWarningDialog bitmap size.");
                     }
@@ -2169,8 +2221,8 @@ namespace Undervolty.App
                 using (Bitmap nonRamDlgBmp = nonRamDlg.RenderDialogBitmap())
                 {
                     v32SkipDlgRenderOk = !ramDlg.SkipConfirmed &&
-                        HasDialogRenderedContent(ramDlgBmp, 520, 268) &&
-                        HasDialogRenderedContent(nonRamDlgBmp, 520, 268);
+                        HasDialogRenderedContent(ramDlgBmp, 496, 214) &&
+                        HasDialogRenderedContent(nonRamDlgBmp, 496, 214);
                 }
                 uint gdiSkipDlgAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
                 int gdiSkipDlgDelta = (int)gdiSkipDlgAfter - (int)gdiSkipDlgBefore;
