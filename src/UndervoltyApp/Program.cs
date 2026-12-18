@@ -246,41 +246,43 @@ namespace Undervolty.App
 
                 AppSnapshot snap9950FirstRun = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, false, simplePrefs);
                 AppSnapshot snap8400Eclk = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, simplePrefs);
-                AppSnapshot snap9950Completed = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, simplePrefs);
+                AppSnapshot snap9950Completed = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, expertPrefs);
 
-                string p1 = Path.Combine(fullOutDir, "01_guided_setup_9950x3d.png");
-                string p2 = Path.Combine(fullOutDir, "02_my_curve_simple_104bclk.png");
-                string p3 = Path.Combine(fullOutDir, "03_bios_and_am5_unlocks.png");
-                string p4 = Path.Combine(fullOutDir, "04_tune_simple_mode.png");
-                string p5 = Path.Combine(fullOutDir, "05_tune_expert_mode.png");
+                string p1 = Path.Combine(fullOutDir, "01_wizard_step1_check.png");
+                string p2 = Path.Combine(fullOutDir, "02_wizard_step2_bios_qr.png");
+                string p3 = Path.Combine(fullOutDir, "03_wizard_step3_pick_tune.png");
+                string p4 = Path.Combine(fullOutDir, "04_my_curve_simple.png");
+                string p5 = Path.Combine(fullOutDir, "05_bios_guide_simple.png");
+                string p6 = Path.Combine(fullOutDir, "06_expert_bios_unlocks.png");
 
                 using (MainForm form = new MainForm(repoRoot, tempStateDir, true, true))
                 {
-                    // 1) First-Run Guided BIOS Onboarding Wizard (9950X3D on ASUS ROG STRIX X870E-E)
+                    // 1) Wizard Step 1: Hardware Pre-Check (9950X3D + ASUS X870E-E, stock 4800 RAM / EXPO off + PBO off -> green ✓ + amber !)
                     form.ApplyCustomSnapshotForPreview(snap9950FirstRun, simplePrefs);
-                    form.ShowGuidedSetup();
+                    form.SetWizardStep(1);
                     SaveFramedPreview(form, p1, DarkTheme.AccentCyan);
 
-                    // 2) Simple Mode My Curve Dashboard (8400F @ 104.0 MHz, -3.5 CO, PPT: 73W Cap -> Unlock Auto)
-                    form.ApplyCustomSnapshotForPreview(snap8400Eclk, simplePrefs);
-                    form.SelectTab(0);
-                    SaveFramedPreview(form, p2, DarkTheme.AccentGreen);
+                    // 2) Wizard Step 2: Quick BIOS Setup + Phone QR (ONLY items needing BIOS change + big Phone QR)
+                    form.SetWizardStep(2);
+                    SaveFramedPreview(form, p2, DarkTheme.AccentCyan);
 
-                    // 3) BIOS & Unlocks (ASUS Breadcrumbs + all 5 AM5 Performance Unlocks on 9950X3D)
-                    form.ApplyCustomSnapshotForPreview(snap9950Completed, simplePrefs);
-                    form.SelectTab(3);
+                    // 3) Wizard Step 3: Pick Your Time Span (Quick / Standard ★ / Overnight / Full Week + Let It Rip)
+                    form.SetWizardStep(3);
                     SaveFramedPreview(form, p3, DarkTheme.AccentCyan);
 
-                    // 4) Simple Mode Tune Screen (3 clear choices, Smart Silicon Memory pill, Phone Monitor QR)
+                    // 4) Simplified Simple Mode My Curve (8400F @ 104.0 MHz -3.5 CO, 3 hero cards, slim crash helper)
                     form.ApplyCustomSnapshotForPreview(snap8400Eclk, simplePrefs);
-                    form.SelectTab(1);
-                    SaveFramedPreview(form, p4, DarkTheme.AccentCyan);
+                    form.SelectTab(0);
+                    SaveFramedPreview(form, p4, DarkTheme.AccentGreen);
 
-                    // 5) Expert Mode Tune Screen (FullWeek + Silicon V/F BCLK2 stepper + Run A/B Bench)
-                    form.ApplyCustomSnapshotForPreview(snap8400Eclk, expertPrefs);
-                    form.SelectTab(1);
-                    form.JumpToSweetSpotForTest();
+                    // 5) Simplified Simple Mode BIOS Guide Tab (3 numbered steps + visual core cards + Phone QR, zero 5-banner wall)
+                    form.SelectTab(3);
                     SaveFramedPreview(form, p5, DarkTheme.AccentCyan);
+
+                    // 6) Expert Mode BIOS & Unlocks (9950X3D applicable unlocks + Tune History 1 click away)
+                    form.ApplyCustomSnapshotForPreview(snap9950Completed, expertPrefs);
+                    form.SelectTab(3);
+                    SaveFramedPreview(form, p6, DarkTheme.AccentCyan);
                 }
 
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p1));
@@ -288,6 +290,7 @@ namespace Undervolty.App
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p3));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p4));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p5));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p6));
                 return 0;
             }
             catch (Exception ex)
@@ -482,17 +485,17 @@ namespace Undervolty.App
             live.FusedPowerLimitW = 200;
             live.ConfiguredPowerLimitW = completedTune ? 230 : 200;
             live.HasNonZeroInitialCo = false;
-            live.MclkMhz = 3000.0;
-            live.UclkMhz = 3000.0;
-            live.FclkMhz = 2000.0;
-            live.VddcrSocV = 1.22;
+            live.MclkMhz = completedTune ? 3000.0 : 2400.0;
+            live.UclkMhz = completedTune ? 3000.0 : 2400.0;
+            live.FclkMhz = completedTune ? 2000.0 : 1800.0;
+            live.VddcrSocV = completedTune ? 1.22 : 1.05;
             live.UclkMode = "1:1";
-            live.ExpoActive = true;
+            live.ExpoActive = completedTune;
             live.CurveShaperSupported = true;
             live.CurveShaperHasNonZero = false;
             live.DimmCount = 2;
             live.TotalRamGb = 64;
-            live.RamSpeedMts = 6000;
+            live.RamSpeedMts = completedTune ? 6000 : 4800;
             live.IsDualRankRam = true;
             snap.LiveCpu = live;
 
@@ -516,17 +519,17 @@ namespace Undervolty.App
             hw.FusedPowerLimitW = 200;
             hw.ConfiguredPowerLimitW = live.ConfiguredPowerLimitW;
             hw.HasNonZeroInitialCo = false;
-            hw.MclkMhz = 3000.0;
-            hw.UclkMhz = 3000.0;
-            hw.FclkMhz = 2000.0;
-            hw.VddcrSocV = 1.22;
-            hw.UclkMode = "1:1";
-            hw.ExpoActive = true;
+            hw.MclkMhz = live.MclkMhz;
+            hw.UclkMhz = live.UclkMhz;
+            hw.FclkMhz = live.FclkMhz;
+            hw.VddcrSocV = live.VddcrSocV;
+            hw.UclkMode = live.UclkMode;
+            hw.ExpoActive = live.ExpoActive;
             hw.CurveShaperSupported = true;
             hw.CurveShaperHasNonZero = false;
             hw.DimmCount = 2;
             hw.TotalRamGb = 64;
-            hw.RamSpeedMts = 6000;
+            hw.RamSpeedMts = live.RamSpeedMts;
             hw.IsDualRankRam = true;
 
             snap.State.Hardware = hw;

@@ -44,6 +44,7 @@ namespace Undervolty.App
         private List<CloudVaultProfile> _fetchedCloudProfiles;
         private bool _hasQueriedCloud;
         private bool _isGuidedSetupVisible;
+        private int _wizardStep;
         private string _onboardingSelectedProfile;
         private bool _tab3ShowingHistory;
 
@@ -60,12 +61,16 @@ namespace Undervolty.App
         private readonly Font _smallFont;
         private readonly Font _monoFont;
         private readonly Font _btnFont;
+        private readonly Font _wizardTitleFont;
+        private readonly Font _wizardSubFont;
+        private readonly Font _wizardCtaFont;
 
         // Top nav controls
         private DoubleBufferedPanel _rootPanel;
         private DoubleBufferedPanel _headerPanel;
         private SetupGuidePillButton _btnSetupGuide;
         private ExperienceModeToggle _experienceToggle;
+        private PillButton _btnWizardSkip;
         private PillButton _tabBtn0;
         private PillButton _tabBtn1;
         private PillButton _tabBtn2;
@@ -76,19 +81,25 @@ namespace Undervolty.App
         private Label _lblTransientBanner;
         private PillButton _btnInstallToPc;
 
-        // Onboarding & Tab containers
+        // 3-Step First-Run Wizard & Tab containers
         private DoubleBufferedPanel _onboardingPanel;
-        private DoubleBufferedPanel _onboardingHeaderCard;
+        private DoubleBufferedPanel _wizardStep1Panel;
+        private DoubleBufferedPanel _wizardStep2Panel;
+        private DoubleBufferedPanel _wizardStep3Panel;
         private GuidedSetupControl _guidedSetupControl;
+        private PillButton _btnWizardStep1Primary;
+        private PillButton _btnWizardStep1Skip;
+        private WizardBiosGuideControl _wizardBiosGuide;
         private DoubleBufferedPanel _onboardingQrCard;
         private QrDisplayControl _onboardingQrDisplay;
         private Label _lblOnboardingQrUrl;
         private PillButton _btnOnboardingCopyQr;
         private string _currentOnboardingQrPayload;
-        private DoubleBufferedPanel _onboardingActionCard;
-        private DoubleBufferedPanel[] _onboardingPresetCards;
+        private PillButton _btnWizardStep2Back;
+        private PillButton _btnWizardStep2Next;
+        private WizardTimeSpanCard[] _wizardTimeCards;
         private PillButton _btnOnboardingStart;
-        private PillButton _btnOnboardingDashboard;
+        private PillButton _btnWizardStep3Back;
 
         private DoubleBufferedPanel _tab0Panel;
         private DoubleBufferedPanel _tab1Panel;
@@ -101,6 +112,8 @@ namespace Undervolty.App
         private HeroMetricCard _heroThermal;
         private HeroMetricCard _heroProfile;
         private DoubleBufferedPanel _dialCard;
+        private PillButton _btnSimpleMakeSafer;
+        private PillButton _btnSimpleResetSafe;
         private DoubleBufferedPanel _freshRestoreBanner;
         private Label _lblFreshTitle;
         private Label _lblFreshSub;
@@ -164,11 +177,13 @@ namespace Undervolty.App
         private PillButton _btnCopyLanQrUrl;
         private string _currentLanQrUrl;
 
-        // Tab 3 (BIOS & Unlocks) controls
+        // Tab 3 (BIOS Guide / BIOS & Unlocks) controls
         private BiosBreadcrumbCard _biosBreadcrumbCard;
         private PillButton _btnCopyBios;
         private PillButton _btnOpenOfflineReport;
         private DoubleBufferedPanel _qrCard;
+        private Label _lblQrTitle;
+        private Label _lblQrSub;
         private QrDisplayControl _qrDisplay;
         private Label _lblQrCaption;
         private PillButton _btnCopyQrUrl;
@@ -338,6 +353,57 @@ namespace Undervolty.App
             get { return _isGuidedSetupVisible; }
         }
 
+        public int CurrentWizardStep
+        {
+            get { return _wizardStep; }
+        }
+
+        public bool IsTabBarVisible
+        {
+            get { return _tabBtn0 != null && !_isGuidedSetupVisible && (!Visible || _tabBtn0.Visible); }
+        }
+
+        public bool IsExperienceToggleVisible
+        {
+            get { return _experienceToggle != null && !_isGuidedSetupVisible && (!Visible || _experienceToggle.Visible); }
+        }
+
+        public bool IsBiosSimplePocketLayout
+        {
+            get { return !IsExpertMode() && _biosBreadcrumbCard != null && _biosBreadcrumbCard.SimpleMode && (!Visible || _am5UnlocksControl == null || !_am5UnlocksControl.Visible); }
+        }
+
+        public bool IsHeroThermalVisible
+        {
+            get { return _heroThermal != null && IsExpertMode() && (!Visible || _heroThermal.Visible); }
+        }
+
+        public int VisibleSpeedCardCount
+        {
+            get
+            {
+                if (_speedCards == null) return 0;
+                if (!Visible) return _speedCards.Length;
+                int cnt = 0;
+                for (int i = 0; i < _speedCards.Length; i++)
+                {
+                    if (_speedCards[i] != null && _speedCards[i].Visible) cnt++;
+                }
+                return cnt;
+            }
+        }
+
+        public string WizardPrimaryCtaText
+        {
+            get
+            {
+                if (_wizardStep == 1 && _btnWizardStep1Primary != null) return _btnWizardStep1Primary.Text;
+                if (_wizardStep == 2 && _btnWizardStep2Next != null) return _btnWizardStep2Next.Text;
+                if (_wizardStep == 3 && _btnOnboardingStart != null) return _btnOnboardingStart.Text;
+                return string.Empty;
+            }
+        }
+
         public string CurrentExperienceMode
         {
             get { return IsExpertMode() ? UiPreferences.ExperienceModeExpert : UiPreferences.ExperienceModeSimple; }
@@ -360,23 +426,78 @@ namespace Undervolty.App
 
         public void ShowGuidedSetup()
         {
+            SetWizardStep(1);
+        }
+
+        public void SetWizardStep(int step)
+        {
+            if (step < 1) step = 1;
+            if (step > 3) step = 3;
+            _wizardStep = step;
             _isGuidedSetupVisible = true;
+
             if (_tabBtn0 != null) _tabBtn0.Selected = false;
             if (_tabBtn1 != null) _tabBtn1.Selected = false;
             if (_tabBtn2 != null) _tabBtn2.Selected = false;
             if (_tabBtn3 != null) _tabBtn3.Selected = false;
             if (_btnSetupGuide != null) _btnSetupGuide.Selected = true;
 
-            if (_tab0Panel != null) _tab0Panel.Visible = false;
-            if (_tab1Panel != null) _tab1Panel.Visible = false;
-            if (_tab2Panel != null) _tab2Panel.Visible = false;
-            if (_tab3Panel != null) _tab3Panel.Visible = false;
-            if (_onboardingPanel != null)
-            {
-                _onboardingPanel.Visible = true;
-                _onboardingPanel.BringToFront();
-            }
+            SyncChromeForWizardMode();
             BindOnboardingUi();
+            if (_headerPanel != null) _headerPanel.Invalidate();
+            MaybeEnsureLanDashboardForTab1();
+        }
+
+        private void SyncChromeForWizardMode()
+        {
+            bool wiz = _isGuidedSetupVisible;
+            bool expert = IsExpertMode();
+
+            if (_btnSetupGuide != null) _btnSetupGuide.Visible = !wiz;
+            if (_experienceToggle != null) _experienceToggle.Visible = !wiz;
+            if (_btnWizardSkip != null) _btnWizardSkip.Visible = wiz;
+
+            if (_tabBtn0 != null) _tabBtn0.Visible = !wiz;
+            if (_tabBtn1 != null) _tabBtn1.Visible = !wiz;
+            if (_tabBtn2 != null) _tabBtn2.Visible = !wiz;
+            if (_tabBtn3 != null) _tabBtn3.Visible = !wiz;
+            if (_lblNavContext != null) _lblNavContext.Visible = (!wiz && expert);
+            if (_btnQuickWeb != null) _btnQuickWeb.Visible = (!wiz && expert);
+
+            if (wiz)
+            {
+                if (_transientInstallBanner != null) _transientInstallBanner.Visible = false;
+                if (_tab0Panel != null) _tab0Panel.Visible = false;
+                if (_tab1Panel != null) _tab1Panel.Visible = false;
+                if (_tab2Panel != null) _tab2Panel.Visible = false;
+                if (_tab3Panel != null) _tab3Panel.Visible = false;
+
+                if (_rootPanel != null && _rootPanel.Height != 720)
+                {
+                    _rootPanel.Size = new Size(1080, 720);
+                    ClientSize = new Size(1080, 720);
+                }
+
+                if (_onboardingPanel != null)
+                {
+                    _onboardingPanel.Location = new Point(0, 64);
+                    _onboardingPanel.Size = new Size(1080, 656);
+                    _onboardingPanel.Visible = true;
+                    _onboardingPanel.BringToFront();
+                }
+
+                if (_wizardStep1Panel != null) _wizardStep1Panel.Visible = (_wizardStep == 1);
+                if (_wizardStep2Panel != null) _wizardStep2Panel.Visible = (_wizardStep == 2);
+                if (_wizardStep3Panel != null) _wizardStep3Panel.Visible = (_wizardStep == 3);
+            }
+            else
+            {
+                if (_onboardingPanel != null) _onboardingPanel.Visible = false;
+                if (_tab0Panel != null) _tab0Panel.Visible = (_activeTab == 0);
+                if (_tab1Panel != null) _tab1Panel.Visible = (_activeTab == 1);
+                if (_tab2Panel != null) _tab2Panel.Visible = (_activeTab == 2);
+                if (_tab3Panel != null) _tab3Panel.Visible = (_activeTab == 3);
+            }
         }
 
         public void SetExperienceMode(string mode)
@@ -469,6 +590,7 @@ namespace Undervolty.App
             _hideOnClose = hideOnClose;
             _pendingCoreAdjust = new Dictionary<int, int>();
             _uiPrefs = new UiPreferences();
+            _wizardStep = 1;
             _selectedTuneProfile = "Standard";
             _onboardingSelectedProfile = "Standard";
             _useSmartVfSeed = true;
@@ -492,6 +614,9 @@ namespace Undervolty.App
             _smallFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
             _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Regular);
             _btnFont = DarkTheme.CreateFont(12f, FontStyle.Bold);
+            _wizardTitleFont = DarkTheme.CreateFont(26f, FontStyle.Bold);
+            _wizardSubFont = DarkTheme.CreateFont(13.5f, FontStyle.Regular);
+            _wizardCtaFont = DarkTheme.CreateFont(14.5f, FontStyle.Bold);
 
             Text = StateService.BuildMainWindowTitle(null);
             BackColor = DarkTheme.BgCanvas;
@@ -784,24 +909,23 @@ namespace Undervolty.App
             _isGuidedSetupVisible = false;
 
             if (_btnSetupGuide != null) _btnSetupGuide.Selected = false;
-            if (_onboardingPanel != null) _onboardingPanel.Visible = false;
 
             _tabBtn0.Selected = (_activeTab == 0);
             _tabBtn1.Selected = (_activeTab == 1);
             _tabBtn2.Selected = (_activeTab == 2);
             _tabBtn3.Selected = (_activeTab == 3);
 
-            _tab0Panel.Visible = (_activeTab == 0);
-            _tab1Panel.Visible = (_activeTab == 1);
-            _tab2Panel.Visible = (_activeTab == 2);
-            _tab3Panel.Visible = (_activeTab == 3);
-
+            SyncChromeForWizardMode();
+            UpdateTransientBannerLayout();
+            if (_headerPanel != null) _headerPanel.Invalidate();
             MaybeEnsureLanDashboardForTab1();
         }
 
         private void MaybeEnsureLanDashboardForTab1()
         {
-            if (_activeTab == 1 && Visible && Opacity > 0.5 &&
+            bool needsLanQrServer = (_isGuidedSetupVisible && _wizardStep == 2) ||
+                (!_isGuidedSetupVisible && (_activeTab == 1 || _activeTab == 3));
+            if (needsLanQrServer && Visible && Opacity > 0.5 &&
                 string.IsNullOrEmpty(_stateDirOverride) &&
                 (_snapshot == null || _snapshot.State == null || !_snapshot.State.IsSampleShowcase))
             {
@@ -1115,6 +1239,21 @@ namespace Undervolty.App
             };
             _headerPanel.Controls.Add(_experienceToggle);
 
+            _btnWizardSkip = new PillButton();
+            _btnWizardSkip.Text = "Skip Setup →";
+            _btnWizardSkip.Font = _smallFont;
+            _btnWizardSkip.AccentColor = DarkTheme.TextMuted;
+            _btnWizardSkip.CornerRadius = 8;
+            _btnWizardSkip.Location = new Point(936, 17);
+            _btnWizardSkip.Size = new Size(124, 30);
+            _btnWizardSkip.Visible = false;
+            _btnWizardSkip.Click += delegate
+            {
+                DismissOnboardingPreference();
+                SelectTab(0);
+            };
+            _headerPanel.Controls.Add(_btnWizardSkip);
+
             // 2. Segmented Tab Bar (74..112) — 4 crisp human tabs + context + Web Charts
             _tabBtn0 = CreateNavTab("My Curve", 20, 74, 110, 0);
             _tabBtn1 = CreateNavTab("Tune", 138, 74, 90, 1);
@@ -1188,10 +1327,10 @@ namespace Undervolty.App
             _btnInstallToPc.Click += OnInstallToPcClicked;
             _transientInstallBanner.Controls.Add(_btnInstallToPc);
 
-            // 3. Guided Onboarding & Tab Content Containers (20, 122, 1040, 582)
+            // 3. Guided 3-Step First-Run Wizard & Tab Content Containers
             _onboardingPanel = new DoubleBufferedPanel();
-            _onboardingPanel.Location = new Point(20, 122);
-            _onboardingPanel.Size = new Size(1040, 582);
+            _onboardingPanel.Location = new Point(0, 64);
+            _onboardingPanel.Size = new Size(1080, 656);
             _onboardingPanel.Visible = false;
             _rootPanel.Controls.Add(_onboardingPanel);
 
@@ -1249,6 +1388,55 @@ namespace Undervolty.App
                 g.DrawImage(_headerBoltBmp, 20, 15, 34, 34);
             }
 
+            // Bottom subtle divider
+            using (Pen div = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(div, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
+            }
+
+            if (_isGuidedSetupVisible)
+            {
+                // Minimal calm Wizard top bar: Undervolty logo left, clean 3-dot step indicator center, Skip Setup right
+                TextRenderer.DrawText(
+                    g,
+                    "Undervolty",
+                    _brandTitleFont,
+                    new Rectangle(64, 18, 170, 28),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                string stepTxt = string.Format(CultureInfo.InvariantCulture, "Step {0} of 3", _wizardStep);
+                Size txtSz = TextRenderer.MeasureText(g, stepTxt, _badgeFont, new Size(120, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int dotsW = 54; // 22px active pill + two 8px dots + two 8px gaps
+                int totalW = dotsW + 14 + txtSz.Width;
+                int sx = (_headerPanel.Width - totalW) / 2;
+                int dotY = 28;
+
+                int dx = sx;
+                for (int s = 1; s <= 3; s++)
+                {
+                    bool isCurrent = (s == _wizardStep);
+                    bool isDone = (s < _wizardStep);
+                    int w = isCurrent ? 22 : 8;
+                    Color dotCol = isCurrent ? DarkTheme.AccentCyan : (isDone ? DarkTheme.AccentGreen : DarkTheme.BorderBright);
+                    Rectangle dRect = new Rectangle(dx, dotY, w, 8);
+                    using (SolidBrush db = new SolidBrush(dotCol))
+                    {
+                        DarkTheme.FillRoundedRect(g, db, dRect, 4);
+                    }
+                    dx += w + 8;
+                }
+
+                TextRenderer.DrawText(
+                    g,
+                    stepTxt,
+                    _badgeFont,
+                    new Rectangle(sx + dotsW + 14, 21, txtSz.Width + 6, 22),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                return;
+            }
+
             string brandTitle = "Undervolty";
             Size brandSize = TextRenderer.MeasureText(g, brandTitle, _brandTitleFont, new Size(200, 26), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, brandTitle, _brandTitleFont, new Rectangle(64, 11, brandSize.Width + 6, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
@@ -1269,12 +1457,6 @@ namespace Undervolty.App
             DarkTheme.DrawCenteredPillText(g, verBadgeText, _badgeFont, verRect, verCol);
 
             TextRenderer.DrawText(g, "AMD AM5 Curve Optimizer", _brandSubFont, new Rectangle(65, 37, 290, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-
-            // Bottom subtle divider
-            using (Pen div = new Pen(DarkTheme.Border, 1))
-            {
-                g.DrawLine(div, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
-            }
 
             if (_snapshot == null) return;
 
@@ -1340,30 +1522,70 @@ namespace Undervolty.App
 
         private void BuildOnboardingPanel()
         {
-            // 1. Top Welcome Strip (0..52)
-            _onboardingHeaderCard = new DoubleBufferedPanel();
-            _onboardingHeaderCard.Location = new Point(0, 0);
-            _onboardingHeaderCard.Size = new Size(1040, 52);
-            _onboardingHeaderCard.Paint += PaintOnboardingHeaderCard;
-            _onboardingPanel.Controls.Add(_onboardingHeaderCard);
+            // True 3-Page Step-by-Step First-Run Wizard (centered 820px canvas inside 1080x656 dark stage)
+            // --- STEP 1: Hardware Pre-Check ("Let's Check Your PC") ---
+            _wizardStep1Panel = new DoubleBufferedPanel();
+            _wizardStep1Panel.Location = new Point(0, 0);
+            _wizardStep1Panel.Size = new Size(1080, 656);
+            _wizardStep1Panel.Paint += PaintWizardStep1Panel;
+            _onboardingPanel.Controls.Add(_wizardStep1Panel);
 
-            // 2. Left/Center Card: Step 1 BIOS Prep (0..744, y=62..432)
             _guidedSetupControl = new GuidedSetupControl();
-            _guidedSetupControl.Location = new Point(0, 62);
-            _guidedSetupControl.Size = new Size(744, 370);
-            _onboardingPanel.Controls.Add(_guidedSetupControl);
+            _guidedSetupControl.Location = new Point(130, 134);
+            _guidedSetupControl.Size = new Size(820, 344);
+            _wizardStep1Panel.Controls.Add(_guidedSetupControl);
 
-            // 3. Right Card: Phone BIOS Pocket Card (758..1040, y=62..432)
+            _btnWizardStep1Primary = new PillButton();
+            _btnWizardStep1Primary.Text = "Show Me How to Fix in BIOS →";
+            _btnWizardStep1Primary.Font = _wizardCtaFont;
+            _btnWizardStep1Primary.IsPrimary = true;
+            _btnWizardStep1Primary.AccentColor = DarkTheme.AccentCyan;
+            _btnWizardStep1Primary.CornerRadius = 10;
+            _btnWizardStep1Primary.Location = new Point(380, 512);
+            _btnWizardStep1Primary.Size = new Size(320, 48);
+            _btnWizardStep1Primary.Click += delegate
+            {
+                HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
+                bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+                SetWizardStep(needsBios ? 2 : 3);
+            };
+            _wizardStep1Panel.Controls.Add(_btnWizardStep1Primary);
+
+            _btnWizardStep1Skip = new PillButton();
+            _btnWizardStep1Skip.Text = "Skip — Continue As-Is →";
+            _btnWizardStep1Skip.Font = _smallFont;
+            _btnWizardStep1Skip.AccentColor = DarkTheme.TextMuted;
+            _btnWizardStep1Skip.CornerRadius = 8;
+            _btnWizardStep1Skip.Location = new Point(425, 572);
+            _btnWizardStep1Skip.Size = new Size(230, 32);
+            _btnWizardStep1Skip.Click += delegate { SetWizardStep(3); };
+            _wizardStep1Panel.Controls.Add(_btnWizardStep1Skip);
+
+            // --- STEP 2: Quick BIOS Setup + Phone QR ---
+            _wizardStep2Panel = new DoubleBufferedPanel();
+            _wizardStep2Panel.Location = new Point(0, 0);
+            _wizardStep2Panel.Size = new Size(1080, 656);
+            _wizardStep2Panel.Visible = false;
+            _wizardStep2Panel.Paint += PaintWizardStep2Panel;
+            _onboardingPanel.Controls.Add(_wizardStep2Panel);
+
+            // Left 58% (466px of 820px)
+            _wizardBiosGuide = new WizardBiosGuideControl();
+            _wizardBiosGuide.Location = new Point(130, 110);
+            _wizardBiosGuide.Size = new Size(466, 416);
+            _wizardStep2Panel.Controls.Add(_wizardBiosGuide);
+
+            // Right 42% (336px of 820px)
             _onboardingQrCard = new DoubleBufferedPanel();
-            _onboardingQrCard.Location = new Point(758, 62);
-            _onboardingQrCard.Size = new Size(282, 370);
+            _onboardingQrCard.Location = new Point(614, 110);
+            _onboardingQrCard.Size = new Size(336, 416);
             _onboardingQrCard.Paint += PaintOnboardingQrCard;
-            _onboardingPanel.Controls.Add(_onboardingQrCard);
+            _wizardStep2Panel.Controls.Add(_onboardingQrCard);
 
             _onboardingQrDisplay = new QrDisplayControl();
-            _onboardingQrDisplay.EmptyText = "BIOS Pocket QR\nready on LAN";
-            _onboardingQrDisplay.Location = new Point(45, 82);
-            _onboardingQrDisplay.Size = new Size(192, 192);
+            _onboardingQrDisplay.EmptyText = "Phone BIOS QR\nready on Wi-Fi";
+            _onboardingQrDisplay.Location = new Point(66, 106);
+            _onboardingQrDisplay.Size = new Size(204, 204);
             _onboardingQrDisplay.Cursor = Cursors.Hand;
             _onboardingQrDisplay.Click += delegate { CopyOnboardingQrPayload(); };
             _onboardingQrCard.Controls.Add(_onboardingQrDisplay);
@@ -1375,68 +1597,86 @@ namespace Undervolty.App
             _lblOnboardingQrUrl.ForeColor = DarkTheme.AccentCyan;
             _lblOnboardingQrUrl.BackColor = Color.Transparent;
             _lblOnboardingQrUrl.TextAlign = ContentAlignment.MiddleCenter;
-            _lblOnboardingQrUrl.Location = new Point(12, 282);
-            _lblOnboardingQrUrl.Size = new Size(258, 22);
+            _lblOnboardingQrUrl.Location = new Point(16, 320);
+            _lblOnboardingQrUrl.Size = new Size(304, 22);
             _onboardingQrCard.Controls.Add(_lblOnboardingQrUrl);
 
             _btnOnboardingCopyQr = new PillButton();
             _btnOnboardingCopyQr.Text = "Copy Phone Link";
             _btnOnboardingCopyQr.Font = _smallFont;
             _btnOnboardingCopyQr.AccentColor = DarkTheme.AccentCyan;
-            _btnOnboardingCopyQr.Location = new Point(41, 314);
-            _btnOnboardingCopyQr.Size = new Size(200, 36);
+            _btnOnboardingCopyQr.CornerRadius = 8;
+            _btnOnboardingCopyQr.Location = new Point(78, 354);
+            _btnOnboardingCopyQr.Size = new Size(180, 36);
             _btnOnboardingCopyQr.Click += delegate { CopyOnboardingQrPayload(); };
             _onboardingQrCard.Controls.Add(_btnOnboardingCopyQr);
 
-            // 4. Bottom Action Strip: Step 2 Pick First Run (0..1040, y=444..580)
-            _onboardingActionCard = new DoubleBufferedPanel();
-            _onboardingActionCard.Location = new Point(0, 444);
-            _onboardingActionCard.Size = new Size(1040, 136);
-            _onboardingActionCard.Paint += PaintOnboardingActionCard;
-            _onboardingPanel.Controls.Add(_onboardingActionCard);
+            _btnWizardStep2Back = new PillButton();
+            _btnWizardStep2Back.Text = "← Back";
+            _btnWizardStep2Back.Font = _btnFont;
+            _btnWizardStep2Back.AccentColor = DarkTheme.TextSecondary;
+            _btnWizardStep2Back.CornerRadius = 9;
+            _btnWizardStep2Back.Location = new Point(130, 556);
+            _btnWizardStep2Back.Size = new Size(124, 44);
+            _btnWizardStep2Back.Click += delegate { SetWizardStep(1); };
+            _wizardStep2Panel.Controls.Add(_btnWizardStep2Back);
 
-            string[,] presets = new string[,]
+            _btnWizardStep2Next = new PillButton();
+            _btnWizardStep2Next.Text = "Next: Pick Your Undervolt →";
+            _btnWizardStep2Next.Font = _btnFont;
+            _btnWizardStep2Next.IsPrimary = true;
+            _btnWizardStep2Next.AccentColor = DarkTheme.AccentCyan;
+            _btnWizardStep2Next.CornerRadius = 9;
+            _btnWizardStep2Next.Location = new Point(682, 556);
+            _btnWizardStep2Next.Size = new Size(268, 44);
+            _btnWizardStep2Next.Click += delegate { SetWizardStep(3); };
+            _wizardStep2Panel.Controls.Add(_btnWizardStep2Next);
+
+            // --- STEP 3: Pick Your Time Span ("What Kind of Undervolt Would You Like?") ---
+            _wizardStep3Panel = new DoubleBufferedPanel();
+            _wizardStep3Panel.Location = new Point(0, 0);
+            _wizardStep3Panel.Size = new Size(1080, 656);
+            _wizardStep3Panel.Visible = false;
+            _wizardStep3Panel.Paint += PaintWizardStep3Panel;
+            _onboardingPanel.Controls.Add(_wizardStep3Panel);
+
+            string[,] spans = new string[,]
             {
-                { "Express",   "Quick",          "~30m", "Fast first curve" },
-                { "Standard",  "Daily Driver ★", "~2h",  "Recommended balance" },
-                { "Overnight", "Overnight",      "~8h",  "Deep stability soak" }
+                { "Express",   "Quick",     "~30 min",  "Fast safe boost",          "" },
+                { "Standard",  "Standard",  "~2 hours", "Best for daily gaming",    "★ Popular" },
+                { "Overnight", "Overnight", "~8 hours", "Deep tune while you sleep","" },
+                { "FullWeek",  "Full Week", "~5 days",  "Maximum marathon test",    "" }
             };
-            int[] pWidths = new int[] { 206, 234, 206 };
-            int px = 16;
-            _onboardingPresetCards = new DoubleBufferedPanel[3];
-            for (int i = 0; i < 3; i++)
+            _wizardTimeCards = new WizardTimeSpanCard[4];
+            for (int i = 0; i < 4; i++)
             {
-                string pKey = presets[i, 0];
-                string pTitle = presets[i, 1];
-                string pTime = presets[i, 2];
-                string pDesc = presets[i, 3];
-                DoubleBufferedPanel pCard = new DoubleBufferedPanel();
-                pCard.Location = new Point(px, 36);
-                pCard.Size = new Size(pWidths[i], 86);
-                pCard.Cursor = Cursors.Hand;
-                pCard.Tag = pKey;
-                pCard.Paint += delegate(object s, PaintEventArgs pe)
-                {
-                    PaintOnboardingPresetCard((Control)s, pe.Graphics, pKey, pTitle, pTime, pDesc);
-                };
-                pCard.Click += delegate
+                string pKey = spans[i, 0];
+                WizardTimeSpanCard tc = new WizardTimeSpanCard();
+                tc.ProfileKey = pKey;
+                tc.DisplayTitle = spans[i, 1];
+                tc.DurationText = spans[i, 2];
+                tc.SubtitleText = spans[i, 3];
+                tc.BadgeText = spans[i, 4];
+                tc.Location = new Point(130 + (i * 208), 152);
+                tc.Size = new Size(194, 232);
+                tc.Click += delegate
                 {
                     _onboardingSelectedProfile = pKey;
                     _selectedTuneProfile = pKey;
                     UpdateOnboardingPresetSelection();
                 };
-                _onboardingPresetCards[i] = pCard;
-                _onboardingActionCard.Controls.Add(pCard);
-                px += pWidths[i] + 10;
+                _wizardTimeCards[i] = tc;
+                _wizardStep3Panel.Controls.Add(tc);
             }
 
             _btnOnboardingStart = new PillButton();
-            _btnOnboardingStart.Text = "▶ Start Daily Driver";
-            _btnOnboardingStart.Font = _sectionTitleFont;
+            _btnOnboardingStart.Text = "▶ Let It Rip — Start Standard";
+            _btnOnboardingStart.Font = _wizardCtaFont;
             _btnOnboardingStart.IsPrimary = true;
             _btnOnboardingStart.AccentColor = DarkTheme.AccentCyan;
-            _btnOnboardingStart.Location = new Point(700, 36);
-            _btnOnboardingStart.Size = new Size(324, 46);
+            _btnOnboardingStart.CornerRadius = 12;
+            _btnOnboardingStart.Location = new Point(356, 434);
+            _btnOnboardingStart.Size = new Size(368, 54);
             _btnOnboardingStart.Click += delegate
             {
                 _selectedTuneProfile = _onboardingSelectedProfile;
@@ -1446,62 +1686,101 @@ namespace Undervolty.App
                 SelectTab(1);
                 OnLaunchTuneClicked(_btnLaunchTune, EventArgs.Empty);
             };
-            _onboardingActionCard.Controls.Add(_btnOnboardingStart);
+            _wizardStep3Panel.Controls.Add(_btnOnboardingStart);
 
-            _btnOnboardingDashboard = new PillButton();
-            _btnOnboardingDashboard.Text = "Open Dashboard →";
-            _btnOnboardingDashboard.Font = _smallFont;
-            _btnOnboardingDashboard.AccentColor = DarkTheme.TextSecondary;
-            _btnOnboardingDashboard.Location = new Point(700, 90);
-            _btnOnboardingDashboard.Size = new Size(324, 32);
-            _btnOnboardingDashboard.Click += delegate
+            _btnWizardStep3Back = new PillButton();
+            _btnWizardStep3Back.Text = "← Back";
+            _btnWizardStep3Back.Font = _btnFont;
+            _btnWizardStep3Back.AccentColor = DarkTheme.TextSecondary;
+            _btnWizardStep3Back.CornerRadius = 9;
+            _btnWizardStep3Back.Location = new Point(130, 556);
+            _btnWizardStep3Back.Size = new Size(124, 44);
+            _btnWizardStep3Back.Click += delegate
             {
-                DismissOnboardingPreference();
-                SelectTab(0);
+                HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
+                bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+                SetWizardStep(needsBios ? 2 : 1);
             };
-            _onboardingActionCard.Controls.Add(_btnOnboardingDashboard);
+            _wizardStep3Panel.Controls.Add(_btnWizardStep3Back);
         }
 
-        private void PaintOnboardingHeaderCard(object sender, PaintEventArgs e)
+        private void PaintWizardStep1Panel(object sender, PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            Rectangle r = new Rectangle(0, 0, _onboardingHeaderCard.Width - 1, _onboardingHeaderCard.Height - 1);
-            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
-            using (Pen bd = new Pen(Color.FromArgb(110, DarkTheme.AccentCyan), 1))
-            {
-                DarkTheme.FillRoundedRect(g, bg, r, 10);
-                DarkTheme.DrawRoundedRect(g, bd, r, 10);
-            }
-            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
-            {
-                DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 10, 4, _onboardingHeaderCard.Height - 20), 2);
-            }
+            TextRenderer.DrawText(
+                g,
+                "Let's Check Your PC",
+                _wizardTitleFont,
+                new Rectangle(130, 42, 820, 38),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
             string cpu = FormatShortCpuName(rep != null ? rep.CpuName : (_snapshot != null ? _snapshot.LiveCpu.CpuName : "Ryzen AM5"));
-            string board = (rep != null && !string.IsNullOrEmpty(rep.MbName)) ? rep.MbName : "AM5 Board";
-            string welcome = string.Format(CultureInfo.InvariantCulture, "Welcome — Prep Your {0} on {1}", cpu, board);
+            string board = (rep != null && !string.IsNullOrEmpty(rep.MbName)) ? rep.MbName : "AM5 Motherboard";
+            string hwSub = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}", cpu, board);
+            TextRenderer.DrawText(
+                g,
+                hwSub,
+                _wizardSubFont,
+                new Rectangle(130, 86, 820, 26),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
 
-            string badgeTxt = (rep != null && !string.IsNullOrEmpty(rep.ReadinessBadgeText)) ? rep.ReadinessBadgeText : "3 Quick BIOS Steps";
-            bool allReady = rep != null && rep.TotalStepCount > 0 && rep.ReadyStepCount >= rep.TotalStepCount;
-            Color badgeCol = allReady ? DarkTheme.AccentGreen : DarkTheme.AccentAmber;
-            Size bSz = TextRenderer.MeasureText(g, badgeTxt, _badgeFont, new Size(200, 26), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-            int bw = Math.Min(195, Math.Max(104, bSz.Width + 24));
-            Rectangle bRect = new Rectangle(_onboardingHeaderCard.Width - 16 - bw, 12, bw, 28);
-            using (SolidBrush bb = new SolidBrush(Color.FromArgb(34, badgeCol)))
-            using (Pen bp = new Pen(Color.FromArgb(150, badgeCol), 1))
-            {
-                DarkTheme.FillRoundedRect(g, bb, bRect, 14);
-                DarkTheme.DrawRoundedRect(g, bp, bRect, 14);
-            }
-            DarkTheme.DrawCenteredPillText(g, badgeTxt, _badgeFont, bRect, badgeCol, TextFormatFlags.EndEllipsis);
+        private void PaintWizardStep2Panel(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-            int textW = Math.Max(200, bRect.Left - 28);
-            TextRenderer.DrawText(g, welcome, _sectionTitleFont, new Rectangle(16, 5, textW, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "Check these BIOS settings once before your first tune.", _smallFont, new Rectangle(16, 28, textW, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                "Quick BIOS Setup",
+                _wizardTitleFont,
+                new Rectangle(130, 28, 820, 38),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
+            string vendor = (rep != null && !string.IsNullOrEmpty(rep.MbVendor)) ? rep.MbVendor : "AM5";
+            int n = rep != null ? rep.NeedsBiosChangeCount : 0;
+            string sub = n > 0
+                ? string.Format(CultureInfo.InvariantCulture, "{0}  •  {1} quick setting{2} to change", vendor, n, n == 1 ? string.Empty : "s")
+                : string.Format(CultureInfo.InvariantCulture, "{0}  •  Everything already looks great", vendor);
+            TextRenderer.DrawText(
+                g,
+                sub,
+                _wizardSubFont,
+                new Rectangle(130, 70, 820, 24),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void PaintWizardStep3Panel(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            TextRenderer.DrawText(
+                g,
+                "What Kind of Undervolt Would You Like?",
+                _wizardTitleFont,
+                new Rectangle(100, 42, 880, 38),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                "Pick a time span and hit Start. A few restarts are normal — it resumes automatically!",
+                _wizardSubFont,
+                new Rectangle(110, 88, 860, 28),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         private void PaintOnboardingQrCard(object sender, PaintEventArgs e)
@@ -1512,75 +1791,52 @@ namespace Undervolty.App
 
             Rectangle r = new Rectangle(0, 0, _onboardingQrCard.Width - 1, _onboardingQrCard.Height - 1);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
-            using (Pen bd = new Pen(DarkTheme.Border, 1))
+            using (Pen bd = new Pen(Color.FromArgb(95, DarkTheme.AccentCyan), 1))
             {
-                DarkTheme.FillRoundedRect(g, bg, r, 10);
-                DarkTheme.DrawRoundedRect(g, bd, r, 10);
+                DarkTheme.FillRoundedRect(g, bg, r, 14);
+                DarkTheme.DrawRoundedRect(g, bd, r, 14);
             }
 
-            TextRenderer.DrawText(g, "Phone BIOS Pocket Card", _sectionTitleFont, new Rectangle(12, 12, _onboardingQrCard.Width - 24, 22), DarkTheme.TextPrimary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "Scan before rebooting — keep\nsteps on your phone in BIOS", _smallFont, new Rectangle(14, 38, _onboardingQrCard.Width - 28, 36), DarkTheme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                "Scan With Your Phone First",
+                _wizardCtaFont,
+                new Rectangle(16, 20, _onboardingQrCard.Width - 32, 26),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                "This app closes when you restart — keep these steps on your phone.",
+                _bodyFont,
+                new Rectangle(20, 52, _onboardingQrCard.Width - 40, 42),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
 
-        private void PaintOnboardingActionCard(object sender, PaintEventArgs e)
+        private static string FormatWizardSpanName(string profileKey)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
-            Rectangle r = new Rectangle(0, 0, _onboardingActionCard.Width - 1, _onboardingActionCard.Height - 1);
-            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
-            using (Pen bd = new Pen(DarkTheme.Border, 1))
-            {
-                DarkTheme.FillRoundedRect(g, bg, r, 10);
-                DarkTheme.DrawRoundedRect(g, bd, r, 10);
-            }
-            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentGreen))
-            {
-                DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 14, 4, _onboardingActionCard.Height - 28), 2);
-            }
-
-            TextRenderer.DrawText(g, "Step 2: Pick First Run", _sectionTitleFont, new Rectangle(16, 8, 240, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "Stop or pause anytime — all progress saves safely.", _smallFont, new Rectangle(260, 10, _onboardingActionCard.Width - 276, 20), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        }
-
-        private void PaintOnboardingPresetCard(Control card, Graphics g, string pKey, string title, string duration, string desc)
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            bool selected = string.Equals(_onboardingSelectedProfile, pKey, StringComparison.OrdinalIgnoreCase);
-
-            Rectangle r = new Rectangle(1, 1, card.Width - 3, card.Height - 3);
-            Color fill = selected ? Color.FromArgb(24, 38, 58) : DarkTheme.BgInput;
-            Color border = selected ? DarkTheme.AccentCyan : DarkTheme.Border;
-            using (SolidBrush fb = new SolidBrush(fill))
-            using (Pen bp = new Pen(border, selected ? 2.0f : 1.0f))
-            {
-                DarkTheme.FillRoundedRect(g, fb, r, 8);
-                DarkTheme.DrawRoundedRect(g, bp, r, 8);
-            }
-
-            TextRenderer.DrawText(g, title, _sectionTitleFont, new Rectangle(12, 10, card.Width - 24, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, duration, _btnFont, new Rectangle(12, 35, card.Width - 24, 20), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, desc, _smallFont, new Rectangle(12, 58, card.Width - 24, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (string.Equals(profileKey, "Express", StringComparison.OrdinalIgnoreCase)) return "Quick";
+            if (string.Equals(profileKey, "Overnight", StringComparison.OrdinalIgnoreCase)) return "Overnight";
+            if (string.Equals(profileKey, "FullWeek", StringComparison.OrdinalIgnoreCase)) return "Full Week";
+            return "Standard";
         }
 
         private void UpdateOnboardingPresetSelection()
         {
-            if (_onboardingPresetCards != null)
+            if (_wizardTimeCards != null)
             {
-                for (int i = 0; i < _onboardingPresetCards.Length; i++)
+                for (int i = 0; i < _wizardTimeCards.Length; i++)
                 {
-                    if (_onboardingPresetCards[i] != null) _onboardingPresetCards[i].Invalidate();
+                    if (_wizardTimeCards[i] != null)
+                    {
+                        _wizardTimeCards[i].Selected = string.Equals(_wizardTimeCards[i].ProfileKey, _onboardingSelectedProfile, StringComparison.OrdinalIgnoreCase);
+                    }
                 }
             }
             if (_btnOnboardingStart != null)
             {
-                string label;
-                if (string.Equals(_onboardingSelectedProfile, "Express", StringComparison.OrdinalIgnoreCase)) label = "Quick";
-                else if (string.Equals(_onboardingSelectedProfile, "Overnight", StringComparison.OrdinalIgnoreCase)) label = "Overnight";
-                else label = "Daily Driver";
-                _btnOnboardingStart.Text = "▶ Start " + label;
+                _btnOnboardingStart.Text = "▶ Let It Rip — Start " + FormatWizardSpanName(_onboardingSelectedProfile);
             }
         }
 
@@ -1588,11 +1844,36 @@ namespace Undervolty.App
         {
             if (_snapshot == null || _onboardingPanel == null) return;
             HardwareAdvisorReport rep = _snapshot.AdvisorReport ?? HardwareAdvisor.BuildReport(_snapshot, _uiPrefs, false);
+
             if (_guidedSetupControl != null)
             {
                 _guidedSetupControl.SetReport(rep, _snapshot.BiosGuide);
             }
-            if (_onboardingHeaderCard != null) _onboardingHeaderCard.Invalidate();
+            if (_wizardBiosGuide != null)
+            {
+                _wizardBiosGuide.SetReport(rep);
+            }
+
+            bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+            if (_btnWizardStep1Primary != null)
+            {
+                if (needsBios)
+                {
+                    _btnWizardStep1Primary.Text = "Show Me How to Fix in BIOS →";
+                    _btnWizardStep1Primary.Location = new Point(380, 512);
+                    _btnWizardStep1Primary.Size = new Size(320, 48);
+                }
+                else
+                {
+                    _btnWizardStep1Primary.Text = "Continue →";
+                    _btnWizardStep1Primary.Location = new Point(420, 524);
+                    _btnWizardStep1Primary.Size = new Size(240, 48);
+                }
+            }
+            if (_btnWizardStep1Skip != null)
+            {
+                _btnWizardStep1Skip.Visible = needsBios;
+            }
 
             string lanIp = (_snapshot.State != null && _snapshot.State.IsSampleShowcase)
                 ? "192.168.1.66"
@@ -1607,13 +1888,17 @@ namespace Undervolty.App
             bool isUrl = !string.IsNullOrEmpty(payload) && payload.StartsWith("http", StringComparison.OrdinalIgnoreCase);
             if (_lblOnboardingQrUrl != null)
             {
-                _lblOnboardingQrUrl.Text = isUrl ? payload : "Offline BIOS Checklist QR";
+                _lblOnboardingQrUrl.Text = isUrl ? payload : "Offline BIOS Steps QR";
             }
             if (_btnOnboardingCopyQr != null)
             {
-                _btnOnboardingCopyQr.Text = isUrl ? "Copy Phone Link" : "Copy Checklist";
+                _btnOnboardingCopyQr.Text = isUrl ? "Copy Phone Link" : "Copy Steps";
                 _btnOnboardingCopyQr.Enabled = !string.IsNullOrEmpty(payload);
             }
+
+            if (_wizardStep1Panel != null) _wizardStep1Panel.Invalidate();
+            if (_wizardStep2Panel != null) _wizardStep2Panel.Invalidate();
+            if (_wizardStep3Panel != null) _wizardStep3Panel.Invalidate();
             UpdateOnboardingPresetSelection();
         }
 
@@ -1739,6 +2024,51 @@ namespace Undervolty.App
             _btnPptUnlock.Visible = false;
             _btnPptUnlock.Click += OnToggleThermalPptUnlockClicked;
             _dialCard.Controls.Add(_btnPptUnlock);
+
+            // Simple Mode slim crash-helper buttons inside _dialCard
+            _btnSimpleMakeSafer = new PillButton();
+            _btnSimpleMakeSafer.Text = "Had a crash? Make Safer (+1)";
+            _btnSimpleMakeSafer.Font = _smallFont;
+            _btnSimpleMakeSafer.AccentColor = DarkTheme.AccentAmber;
+            _btnSimpleMakeSafer.CornerRadius = 8;
+            _btnSimpleMakeSafer.Location = new Point(788, 11);
+            _btnSimpleMakeSafer.Size = new Size(236, 34);
+            _btnSimpleMakeSafer.Visible = false;
+            _btnSimpleMakeSafer.Click += delegate
+            {
+                _previewStockZero = false;
+                _pendingSafetyAddCo = StateService.ClampSafetyMargin(_pendingSafetyAddCo + 1);
+                UpdateCurvePreviewUi();
+                _btnSimpleMakeSafer.ShowTransientFeedback(
+                    string.Format(CultureInfo.InvariantCulture, "✓ Safer (+{0})", _pendingSafetyAddCo),
+                    DarkTheme.AccentGreen,
+                    1400);
+            };
+            _dialCard.Controls.Add(_btnSimpleMakeSafer);
+
+            _btnSimpleResetSafe = new PillButton();
+            _btnSimpleResetSafe.Text = "Reset";
+            _btnSimpleResetSafe.Font = _smallFont;
+            _btnSimpleResetSafe.AccentColor = DarkTheme.TextSecondary;
+            _btnSimpleResetSafe.CornerRadius = 8;
+            _btnSimpleResetSafe.Location = new Point(940, 11);
+            _btnSimpleResetSafe.Size = new Size(84, 34);
+            _btnSimpleResetSafe.Visible = false;
+            _btnSimpleResetSafe.Click += delegate
+            {
+                _previewStockZero = false;
+                _pendingSafetyAddCo = 0;
+                _pendingCoreAdjust.Clear();
+                if (_snapshot != null && _snapshot.State != null)
+                {
+                    for (int i = 0; i < _snapshot.State.Cores.Count; i++)
+                    {
+                        _pendingCoreAdjust[_snapshot.State.Cores[i].LogicalCore] = 0;
+                    }
+                }
+                UpdateCurvePreviewUi();
+            };
+            _dialCard.Controls.Add(_btnSimpleResetSafe);
 
             // Fresh Install Quick-Restore Banner (y = 96..166, shown when HasState == false)
             _freshRestoreBanner = new DoubleBufferedPanel();
@@ -1964,6 +2294,45 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, bp, r, 10);
             }
 
+            if (!IsExpertMode())
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "Everything stable?",
+                    _sectionTitleFont,
+                    new Rectangle(18, 0, 152, _dialCard.Height),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                string simpleHint;
+                Color hintCol;
+                if (_previewStockZero)
+                {
+                    simpleHint = "Previewing stock CO = 0 — click Apply below to pause.";
+                    hintCol = DarkTheme.AccentAmber;
+                }
+                else if (_pendingSafetyAddCo > 0)
+                {
+                    simpleHint = string.Format(CultureInfo.InvariantCulture, "Shifted +{0} safer — click Apply below to save.", _pendingSafetyAddCo);
+                    hintCol = DarkTheme.AccentCyan;
+                }
+                else
+                {
+                    simpleHint = "If a game or app ever crashes, tap Make Safer.";
+                    hintCol = DarkTheme.TextSecondary;
+                }
+
+                int maxRight = (_btnSimpleMakeSafer != null && _btnSimpleMakeSafer.Visible) ? (_btnSimpleMakeSafer.Left - 14) : (_dialCard.Width - 20);
+                TextRenderer.DrawText(
+                    g,
+                    simpleHint,
+                    _bodyFont,
+                    new Rectangle(174, 0, Math.Max(160, maxRight - 174), _dialCard.Height),
+                    hintCol,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
             bool compactLeft = (_btnPptUnlock != null && _btnPptUnlock.Visible);
             int leftW = compactLeft ? 222 : 342;
             string sub = compactLeft
@@ -1971,6 +2340,17 @@ namespace Undervolty.App
                 : "Shift all cores safer without re-tuning";
             TextRenderer.DrawText(g, "Safety Margin", _sectionTitleFont, new Rectangle(16, 12, leftW, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, sub, _smallFont, new Rectangle(16, 36, leftW, 20), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private bool ShouldShowTab1BannerInSimpleMode()
+        {
+            if (_snapshot == null) return false;
+            if (!_snapshot.IsRunActive && !string.IsNullOrEmpty(_tab1TransientBannerText)) return true;
+            if (_snapshot.State != null && _snapshot.State.HasState && _snapshot.CpuMatch != null && !_snapshot.CpuMatch.Matches) return true;
+            if (_snapshot.IsRunActive) return true;
+            if (_snapshot.HealthState == TrayHealthState.Aborted) return true;
+            if (IsInterruptedResumableState()) return true;
+            return false;
         }
 
         private void ApplyExperienceModeToUi()
@@ -1985,7 +2365,107 @@ namespace Undervolty.App
                 _coreMatrix.SimpleMode = !expert;
             }
 
-            // Tab 1: Simple (3 human speed cards, compact Smart Memory bar, spacious Progress+QR) vs Expert (4 cards + BCLK2 stepper + A/B Bench)
+            // Tab Bar & Sub-nav chrome (Tab 3 renamed BIOS Guide in Simple, BIOS & Unlocks in Expert)
+            if (_tabBtn3 != null)
+            {
+                _tabBtn3.Text = expert ? "BIOS & Unlocks" : "BIOS Guide";
+                _tabBtn3.Size = new Size(expert ? 146 : 118, 36);
+            }
+            if (!_isGuidedSetupVisible)
+            {
+                if (_lblNavContext != null) _lblNavContext.Visible = expert;
+                if (_btnQuickWeb != null) _btnQuickWeb.Visible = expert;
+            }
+
+            // Tab 0 (My Curve): 3 spacious Hero Cards + slim crash helper in Simple vs 4 Hero Cards + 8-button dial in Expert
+            if (_heroCoAvg != null && _heroStartup != null && _heroThermal != null && _heroProfile != null)
+            {
+                if (expert)
+                {
+                    _heroCoAvg.LabelText = "CURVE OFFSET";
+                    _heroCoAvg.Location = new Point(0, 0);
+                    _heroCoAvg.Size = new Size(249, 84);
+                    _heroStartup.LabelText = "STARTUP AUTO-APPLY";
+                    _heroStartup.Location = new Point(263, 0);
+                    _heroStartup.Size = new Size(249, 84);
+                    _heroThermal.LabelText = "POWER & TEMPS";
+                    _heroThermal.Location = new Point(526, 0);
+                    _heroThermal.Size = new Size(249, 84);
+                    _heroThermal.Visible = true;
+                    _heroProfile.LabelText = "STABILITY";
+                    _heroProfile.Location = new Point(789, 0);
+                    _heroProfile.Size = new Size(251, 84);
+                }
+                else
+                {
+                    _heroCoAvg.LabelText = "YOUR UNDERVOLT";
+                    _heroCoAvg.Location = new Point(0, 0);
+                    _heroCoAvg.Size = new Size(337, 86);
+                    _heroStartup.LabelText = "WINDOWS STARTUP";
+                    _heroStartup.Location = new Point(351, 0);
+                    _heroStartup.Size = new Size(337, 86);
+                    _heroThermal.Visible = false;
+                    _heroProfile.LabelText = "TESTED DEPTH";
+                    _heroProfile.Location = new Point(702, 0);
+                    _heroProfile.Size = new Size(338, 86);
+                }
+                _heroCoAvg.Invalidate();
+                _heroStartup.Invalidate();
+                _heroThermal.Invalidate();
+                _heroProfile.Invalidate();
+            }
+
+            if (_dialCard != null)
+            {
+                _dialCard.Location = new Point(0, expert ? 96 : 98);
+                _dialCard.Size = new Size(1040, expert ? 70 : 56);
+                if (_dialButtons != null)
+                {
+                    for (int i = 0; i < _dialButtons.Length; i++)
+                    {
+                        if (_dialButtons[i] != null) _dialButtons[i].Visible = expert;
+                    }
+                }
+                if (_btnDialStock != null) _btnDialStock.Visible = expert;
+                if (_btnResetNudges != null) _btnResetNudges.Visible = expert;
+                if (!expert && _btnPptUnlock != null) _btnPptUnlock.Visible = false;
+                if (_btnSimpleMakeSafer != null) _btnSimpleMakeSafer.Visible = !expert;
+                if (expert && _btnSimpleResetSafe != null) _btnSimpleResetSafe.Visible = false;
+                _dialCard.Invalidate();
+            }
+            if (_freshRestoreBanner != null)
+            {
+                _freshRestoreBanner.Location = new Point(0, expert ? 96 : 98);
+                _freshRestoreBanner.Size = new Size(1040, expert ? 70 : 58);
+                if (_lblFreshTitle != null) _lblFreshTitle.Location = new Point(16, expert ? 11 : 7);
+                if (_lblFreshSub != null) _lblFreshSub.Location = new Point(16, expert ? 36 : 31);
+                if (_btnFreshCheckCloud != null) _btnFreshCheckCloud.Location = new Point(652, expert ? 17 : 11);
+                if (_btnFreshImport != null) _btnFreshImport.Location = new Point(844, expert ? 17 : 11);
+            }
+            if (_abortedBanner != null)
+            {
+                _abortedBanner.Location = new Point(0, expert ? 96 : 98);
+                _abortedBanner.Size = new Size(1040, expert ? 70 : 58);
+                if (_lblAbortedTitle != null) _lblAbortedTitle.Location = new Point(16, expert ? 11 : 7);
+                if (_lblAbortedSub != null) _lblAbortedSub.Location = new Point(16, expert ? 36 : 31);
+                if (_btnAbortedOpenVault != null) _btnAbortedOpenVault.Location = new Point(712, expert ? 17 : 11);
+                if (_btnAbortedOpenTune != null) _btnAbortedOpenTune.Location = new Point(882, expert ? 17 : 11);
+            }
+            if (_coreMatrix != null)
+            {
+                _coreMatrix.Location = new Point(0, expert ? 178 : 166);
+                _coreMatrix.Size = new Size(1040, expert ? 340 : 352);
+            }
+
+            // Tab 1 (Tune): Simple (4 clean time-span cards, no green top banner/VfCard clutter, spacious Progress+QR) vs Expert
+            bool showBanner = expert || ShouldShowTab1BannerInSimpleMode();
+            if (_tuneBannerPanel != null)
+            {
+                _tuneBannerPanel.Visible = showBanner;
+            }
+            int cardsTop = showBanner ? 58 : 4;
+            int cardH = expert ? 152 : 148;
+
             if (_speedCards != null && _speedCards.Length == 4)
             {
                 if (expert)
@@ -2006,48 +2486,41 @@ namespace Undervolty.App
                     _speedCards[3].DurationText = "~5-6 days";
                     _speedCards[3].BufferText = "+1 CO Maximum";
                     _speedCards[3].DescriptionText = "Enthusiast 42h thermal & idle soak.";
-
-                    for (int i = 0; i < 4; i++)
-                    {
-                        _speedCards[i].Visible = true;
-                        _speedCards[i].Location = new Point(i * 263, 58);
-                        _speedCards[i].Size = new Size(i == 3 ? 251 : 249, 152);
-                        _speedCards[i].Invalidate();
-                    }
                 }
                 else
                 {
                     _speedCards[0].DisplayTitle = "Quick";
                     _speedCards[0].DurationText = "~30 min";
-                    _speedCards[0].BufferText = "Fast first pass";
-                    _speedCards[0].DescriptionText = "Quick curve and power check.";
-                    _speedCards[1].DisplayTitle = "Daily Driver ★";
+                    _speedCards[0].BufferText = string.Empty;
+                    _speedCards[0].DescriptionText = "Fast safe boost";
+                    _speedCards[1].DisplayTitle = "Standard";
                     _speedCards[1].DurationText = "~2 hours";
-                    _speedCards[1].BufferText = "Best daily balance";
-                    _speedCards[1].DescriptionText = "Recommended stability for gaming and work.";
+                    _speedCards[1].BufferText = string.Empty;
+                    _speedCards[1].DescriptionText = "Best for daily gaming";
                     _speedCards[2].DisplayTitle = "Overnight";
                     _speedCards[2].DurationText = "~8 hours";
-                    _speedCards[2].BufferText = "Deep stability soak";
-                    _speedCards[2].DescriptionText = "Long multi-workload test while you sleep.";
+                    _speedCards[2].BufferText = string.Empty;
+                    _speedCards[2].DescriptionText = "Deep tune while you sleep";
+                    _speedCards[3].DisplayTitle = "Full Week";
+                    _speedCards[3].DurationText = "~5 days";
+                    _speedCards[3].BufferText = string.Empty;
+                    _speedCards[3].DescriptionText = "Maximum marathon test";
+                }
 
-                    for (int i = 0; i < 3; i++)
-                    {
-                        _speedCards[i].Visible = true;
-                        _speedCards[i].Location = new Point(i * 352, 58);
-                        _speedCards[i].Size = new Size(336, 152);
-                        _speedCards[i].Invalidate();
-                    }
-                    _speedCards[3].Visible = false;
-                    if (string.Equals(_selectedTuneProfile, "FullWeek", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _selectedTuneProfile = "Overnight";
-                    }
+                for (int i = 0; i < 4; i++)
+                {
+                    _speedCards[i].Visible = true;
+                    _speedCards[i].Location = new Point(i * 263, cardsTop);
+                    _speedCards[i].Size = new Size(i == 3 ? 251 : 249, cardH);
+                    _speedCards[i].Invalidate();
                 }
             }
 
             if (_siliconVfCard != null)
             {
-                _siliconVfCard.Size = new Size(1040, expert ? 78 : 54);
+                _siliconVfCard.Visible = expert;
+                _siliconVfCard.Location = new Point(0, 218);
+                _siliconVfCard.Size = new Size(1040, 78);
                 if (_btnVfBclkMinus != null) _btnVfBclkMinus.Visible = expert;
                 if (_btnVfBclkLive != null) _btnVfBclkLive.Visible = expert;
                 if (_btnVfBclkPlus != null) _btnVfBclkPlus.Visible = expert;
@@ -2056,12 +2529,16 @@ namespace Undervolty.App
                 _siliconVfCard.Invalidate();
             }
 
+            int optionsY = expert ? 304 : (cardsTop + cardH + 12);
             if (_tuneOptionsCard != null)
             {
-                _tuneOptionsCard.Location = new Point(0, expert ? 304 : 280);
+                _tuneOptionsCard.Location = new Point(0, optionsY);
                 if (_btnRunAbBench != null) _btnRunAbBench.Visible = expert;
                 if (expert)
                 {
+                    _btnModeDeepen.Visible = true;
+                    _btnModeFresh.Visible = true;
+                    _btnStopRun.Text = "Stop Active Run";
                     _btnModeDeepen.Location = new Point(16, 13);
                     _btnModeDeepen.Size = new Size(204, 38);
                     _btnModeFresh.Location = new Point(228, 13);
@@ -2077,21 +2554,13 @@ namespace Undervolty.App
                 }
                 else
                 {
-                    _btnModeDeepen.Location = new Point(16, 13);
-                    _btnModeDeepen.Size = new Size(216, 38);
-                    _btnModeFresh.Location = new Point(242, 13);
-                    _btnModeFresh.Size = new Size(164, 38);
-                    _btnLaunchTune.Location = new Point(426, 12);
-                    _btnLaunchTune.Size = new Size(260, 40);
-                    _btnStopRun.Location = new Point(698, 12);
-                    _btnStopRun.Size = new Size(154, 40);
-                    _btnOpenWebCharts.Location = new Point(864, 12);
-                    _btnOpenWebCharts.Size = new Size(160, 40);
+                    _btnStopRun.Text = "■ Stop";
+                    LayoutSimpleTuneActionBar();
                 }
             }
 
-            int bottomY = expert ? 376 : 352;
-            int bottomH = 576 - bottomY;
+            int bottomY = optionsY + 74;
+            int bottomH = Math.Max(180, 576 - bottomY);
             if (_liveProgressCard != null)
             {
                 _liveProgressCard.Location = new Point(0, bottomY);
@@ -2107,16 +2576,185 @@ namespace Undervolty.App
             {
                 _lanQrCard.Location = new Point(780, bottomY);
                 _lanQrCard.Size = new Size(260, bottomH);
-                int qrSize = expert ? 112 : 126;
+                int qrSize = expert ? 112 : Math.Min(172, Math.Max(120, bottomH - 122));
+                int qrTop = expert ? 28 : Math.Max(34, (bottomH - qrSize - 68) / 2 + 12);
                 if (_lanQrDisplay != null)
                 {
-                    _lanQrDisplay.Location = new Point((260 - qrSize) / 2, 28);
+                    _lanQrDisplay.Location = new Point((260 - qrSize) / 2, qrTop);
                     _lanQrDisplay.Size = new Size(qrSize, qrSize);
                 }
-                if (_lblLanQrUrl != null) _lblLanQrUrl.Location = new Point(8, 28 + qrSize + 4);
-                if (_btnCopyLanQrUrl != null) _btnCopyLanQrUrl.Location = new Point(38, Math.Min(bottomH - 36, 28 + qrSize + 26));
+                if (_lblLanQrUrl != null) _lblLanQrUrl.Location = new Point(8, qrTop + qrSize + 8);
+                if (_btnCopyLanQrUrl != null) _btnCopyLanQrUrl.Location = new Point(38, Math.Min(bottomH - 38, qrTop + qrSize + 32));
                 _lanQrCard.Invalidate();
             }
+
+            // Tab 3 (BIOS Guide in Simple vs BIOS & Unlocks in Expert)
+            ApplyTab3ExperienceLayout(expert);
+        }
+
+        private void LayoutSimpleTuneActionBar()
+        {
+            if (_tuneOptionsCard == null || _btnLaunchTune == null || _btnStopRun == null || _btnOpenWebCharts == null) return;
+            bool canResume = CanResumeSelectedProfile();
+            bool canDeepen = !canResume && CanDeepenSelectedProfile();
+            bool hasPrior = _snapshot != null && _snapshot.State != null && _snapshot.State.HasState;
+
+            if (canResume || canDeepen)
+            {
+                _btnModeDeepen.Visible = true;
+                _btnModeFresh.Visible = true;
+                _btnModeDeepen.Location = new Point(16, 13);
+                _btnModeDeepen.Size = new Size(192, 38);
+                _btnModeFresh.Location = new Point(216, 13);
+                _btnModeFresh.Size = new Size(128, 38);
+                _btnLaunchTune.Location = new Point(360, 12);
+                _btnLaunchTune.Size = new Size(272, 40);
+                _btnStopRun.Location = new Point(644, 12);
+                _btnStopRun.Size = new Size(124, 40);
+                _btnOpenWebCharts.Location = new Point(852, 12);
+                _btnOpenWebCharts.Size = new Size(172, 40);
+            }
+            else if (hasPrior)
+            {
+                _btnModeDeepen.Visible = false;
+                _btnModeFresh.Visible = true;
+                _btnLaunchTune.Location = new Point(16, 12);
+                _btnLaunchTune.Size = new Size(268, 40);
+                _btnStopRun.Location = new Point(296, 12);
+                _btnStopRun.Size = new Size(124, 40);
+                _btnModeFresh.Location = new Point(432, 13);
+                _btnModeFresh.Size = new Size(134, 38);
+                _btnOpenWebCharts.Location = new Point(852, 12);
+                _btnOpenWebCharts.Size = new Size(172, 40);
+            }
+            else
+            {
+                _btnModeDeepen.Visible = false;
+                _btnModeFresh.Visible = false;
+                _btnLaunchTune.Location = new Point(16, 12);
+                _btnLaunchTune.Size = new Size(280, 40);
+                _btnStopRun.Location = new Point(308, 12);
+                _btnStopRun.Size = new Size(128, 40);
+                _btnOpenWebCharts.Location = new Point(852, 12);
+                _btnOpenWebCharts.Size = new Size(172, 40);
+            }
+        }
+
+        private void ApplyTab3ExperienceLayout(bool expert)
+        {
+            if (_biosBreadcrumbCard == null || _qrCard == null) return;
+            _biosBreadcrumbCard.SimpleMode = !expert;
+
+            if (expert)
+            {
+                _biosBreadcrumbCard.Location = new Point(0, 0);
+                _biosBreadcrumbCard.Size = new Size(692, 246);
+                if (_btnCopyBios != null)
+                {
+                    _btnCopyBios.Text = "Copy BIOS Values";
+                    _btnCopyBios.Location = new Point(16, 198);
+                    _btnCopyBios.Size = new Size(176, 36);
+                }
+                if (_btnOpenOfflineReport != null)
+                {
+                    _btnOpenOfflineReport.Text = "Open HTML Report";
+                    _btnOpenOfflineReport.Location = new Point(204, 198);
+                    _btnOpenOfflineReport.Size = new Size(178, 36);
+                }
+
+                _qrCard.Location = new Point(706, 0);
+                _qrCard.Size = new Size(334, 246);
+                if (_lblQrTitle != null)
+                {
+                    _lblQrTitle.Text = "Phone BIOS Pocket QR";
+                    _lblQrTitle.Font = _sectionTitleFont;
+                    _lblQrTitle.Location = new Point(12, 8);
+                    _lblQrTitle.Size = new Size(310, 22);
+                }
+                if (_lblQrSub != null) _lblQrSub.Visible = false;
+                if (_qrDisplay != null)
+                {
+                    _qrDisplay.Location = new Point(92, 34);
+                    _qrDisplay.Size = new Size(150, 150);
+                }
+                if (_lblQrCaption != null)
+                {
+                    _lblQrCaption.Location = new Point(12, 187);
+                    _lblQrCaption.Size = new Size(310, 20);
+                }
+                if (_btnCopyQrUrl != null)
+                {
+                    _btnCopyQrUrl.Location = new Point(67, 210);
+                    _btnCopyQrUrl.Size = new Size(200, 27);
+                }
+
+                if (_lblTab3BottomTitle != null) _lblTab3BottomTitle.Visible = true;
+                if (_lblTab3BottomHw != null) _lblTab3BottomHw.Visible = true;
+                if (_btnTab3ShowUnlocks != null) _btnTab3ShowUnlocks.Visible = true;
+                if (_btnTab3ShowHistory != null) _btnTab3ShowHistory.Visible = true;
+                if (_am5UnlocksControl != null) _am5UnlocksControl.Visible = !_tab3ShowingHistory;
+                if (_historyControl != null) _historyControl.Visible = _tab3ShowingHistory;
+            }
+            else
+            {
+                // Simple Mode: Calm, spacious 2-Card Pocket-Guide layout (62% Left + 38% Right), zero bottom 5-banner wall!
+                _biosBreadcrumbCard.Location = new Point(0, 0);
+                _biosBreadcrumbCard.Size = new Size(644, 576);
+                if (_btnCopyBios != null)
+                {
+                    _btnCopyBios.Text = "Copy Values";
+                    _btnCopyBios.Location = new Point(22, 514);
+                    _btnCopyBios.Size = new Size(156, 40);
+                }
+                if (_btnOpenOfflineReport != null)
+                {
+                    _btnOpenOfflineReport.Text = "Full Report";
+                    _btnOpenOfflineReport.Location = new Point(190, 514);
+                    _btnOpenOfflineReport.Size = new Size(150, 40);
+                }
+
+                _qrCard.Location = new Point(660, 0);
+                _qrCard.Size = new Size(380, 576);
+                if (_lblQrTitle != null)
+                {
+                    _lblQrTitle.Text = "Use Your Phone in BIOS";
+                    _lblQrTitle.Font = _brandTitleFont;
+                    _lblQrTitle.Location = new Point(20, 62);
+                    _lblQrTitle.Size = new Size(340, 28);
+                }
+                if (_lblQrSub != null)
+                {
+                    _lblQrSub.Text = "Scan before restarting to check off each core on your phone.";
+                    _lblQrSub.Location = new Point(32, 98);
+                    _lblQrSub.Size = new Size(316, 44);
+                    _lblQrSub.Visible = true;
+                }
+                if (_qrDisplay != null)
+                {
+                    _qrDisplay.Location = new Point(74, 164);
+                    _qrDisplay.Size = new Size(232, 232);
+                }
+                if (_lblQrCaption != null)
+                {
+                    _lblQrCaption.Location = new Point(20, 414);
+                    _lblQrCaption.Size = new Size(340, 22);
+                }
+                if (_btnCopyQrUrl != null)
+                {
+                    _btnCopyQrUrl.Location = new Point(90, 454);
+                    _btnCopyQrUrl.Size = new Size(200, 40);
+                }
+
+                if (_lblTab3BottomTitle != null) _lblTab3BottomTitle.Visible = false;
+                if (_lblTab3BottomHw != null) _lblTab3BottomHw.Visible = false;
+                if (_btnTab3ShowUnlocks != null) _btnTab3ShowUnlocks.Visible = false;
+                if (_btnTab3ShowHistory != null) _btnTab3ShowHistory.Visible = false;
+                if (_am5UnlocksControl != null) _am5UnlocksControl.Visible = false;
+                if (_historyControl != null) _historyControl.Visible = false;
+            }
+
+            _biosBreadcrumbCard.Invalidate();
+            _qrCard.Invalidate();
         }
 
         private void BuildTab1()
@@ -3218,23 +3856,35 @@ namespace Undervolty.App
             _btnOpenOfflineReport.Click += OnOpenOfflineReportClicked;
             _biosBreadcrumbCard.Controls.Add(_btnOpenOfflineReport);
 
-            // Top-Right: Phone BIOS QR Code Card (706..1040, height 246)
+            // Top-Right: Phone BIOS QR Code Card (706..1040 in Expert, 660..1040 full height in Simple)
             _qrCard = new DoubleBufferedPanel();
             _qrCard.Location = new Point(706, 0);
             _qrCard.Size = new Size(334, 246);
-            _qrCard.Paint += PaintRoundedCardPanel;
+            _qrCard.Paint += PaintTab3QrCard;
             _tab3Panel.Controls.Add(_qrCard);
 
-            Label qrTitle = new Label();
-            qrTitle.UseMnemonic = false;
-            qrTitle.Text = "Phone BIOS Pocket QR";
-            qrTitle.Font = _sectionTitleFont;
-            qrTitle.ForeColor = DarkTheme.TextPrimary;
-            qrTitle.BackColor = Color.Transparent;
-            qrTitle.TextAlign = ContentAlignment.MiddleCenter;
-            qrTitle.Location = new Point(12, 8);
-            qrTitle.Size = new Size(310, 22);
-            _qrCard.Controls.Add(qrTitle);
+            _lblQrTitle = new Label();
+            _lblQrTitle.UseMnemonic = false;
+            _lblQrTitle.Text = "Phone BIOS Pocket QR";
+            _lblQrTitle.Font = _sectionTitleFont;
+            _lblQrTitle.ForeColor = DarkTheme.TextPrimary;
+            _lblQrTitle.BackColor = Color.Transparent;
+            _lblQrTitle.TextAlign = ContentAlignment.MiddleCenter;
+            _lblQrTitle.Location = new Point(12, 8);
+            _lblQrTitle.Size = new Size(310, 22);
+            _qrCard.Controls.Add(_lblQrTitle);
+
+            _lblQrSub = new Label();
+            _lblQrSub.UseMnemonic = false;
+            _lblQrSub.Text = "Scan before restarting to check off each core on your phone.";
+            _lblQrSub.Font = _bodyFont;
+            _lblQrSub.ForeColor = DarkTheme.TextSecondary;
+            _lblQrSub.BackColor = Color.Transparent;
+            _lblQrSub.TextAlign = ContentAlignment.TopCenter;
+            _lblQrSub.Location = new Point(32, 78);
+            _lblQrSub.Size = new Size(316, 44);
+            _lblQrSub.Visible = false;
+            _qrCard.Controls.Add(_lblQrSub);
 
             _qrDisplay = new QrDisplayControl();
             _qrDisplay.Location = new Point(92, 34);
@@ -3329,9 +3979,31 @@ namespace Undervolty.App
             _tab3Panel.Controls.Add(_historyControl);
         }
 
+        private void PaintTab3QrCard(object sender, PaintEventArgs e)
+        {
+            Control c = (Control)sender;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            bool simple = !IsExpertMode();
+            int radius = simple ? 14 : 10;
+            Color bdCol = simple ? Color.FromArgb(95, DarkTheme.AccentCyan) : DarkTheme.Border;
+            Rectangle r = new Rectangle(0, 0, c.Width - 1, c.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(bdCol, 1))
+            {
+                DarkTheme.FillRoundedRect(e.Graphics, bg, r, radius);
+                DarkTheme.DrawRoundedRect(e.Graphics, bp, r, radius);
+            }
+        }
+
         private void SetTab3BottomMode(bool showHistory)
         {
             _tab3ShowingHistory = showHistory;
+            if (!IsExpertMode())
+            {
+                if (_am5UnlocksControl != null) _am5UnlocksControl.Visible = false;
+                if (_historyControl != null) _historyControl.Visible = false;
+                return;
+            }
             if (_am5UnlocksControl != null) _am5UnlocksControl.Visible = !showHistory;
             if (_historyControl != null) _historyControl.Visible = showHistory;
             if (_btnTab3ShowUnlocks != null) _btnTab3ShowUnlocks.Selected = !showHistory;
@@ -3520,68 +4192,96 @@ namespace Undervolty.App
             if (_btnResetNudges != null) _btnResetNudges.Enabled = canDialOffsets;
 
             HardwareAdvisorReport adv = _snapshot.AdvisorReport;
-            bool showPptUnlock = (adv != null && adv.HasThermalPptCap && (isCompleted || st.IsSampleShowcase));
-            bool pptBypassed = showPptUnlock && ((_uiPrefs != null && _uiPrefs.IgnoreThermalPptCapOnApply) || adv.ThermalPptCapBypassed);
+            bool expert = IsExpertMode();
+            bool showPptUnlock = expert && (adv != null && adv.HasThermalPptCap && (isCompleted || st.IsSampleShowcase));
+            bool pptBypassed = (adv != null && adv.HasThermalPptCap) && ((_uiPrefs != null && _uiPrefs.IgnoreThermalPptCapOnApply) || adv.ThermalPptCapBypassed);
             if (_btnPptUnlock != null)
             {
                 _btnPptUnlock.Visible = showPptUnlock;
-                if (showPptUnlock)
+                if (expert)
                 {
-                    int capW = adv.ThermalPptCapW > 0 ? adv.ThermalPptCapW : (st.PboEnvelope.Ppt.HasValue ? st.PboEnvelope.Ppt.Value : 73);
-                    if (pptBypassed)
+                    if (showPptUnlock)
                     {
-                        _btnPptUnlock.Text = "✓ PPT: Auto (Full Board)";
-                        _btnPptUnlock.AccentColor = DarkTheme.AccentGreen;
-                        _btnPptUnlock.Selected = true;
+                        int capW = adv.ThermalPptCapW > 0 ? adv.ThermalPptCapW : (st.PboEnvelope.Ppt.HasValue ? st.PboEnvelope.Ppt.Value : 73);
+                        if (pptBypassed)
+                        {
+                            _btnPptUnlock.Text = "✓ PPT: Auto (Full Board)";
+                            _btnPptUnlock.AccentColor = DarkTheme.AccentGreen;
+                            _btnPptUnlock.Selected = true;
+                        }
+                        else
+                        {
+                            _btnPptUnlock.Text = string.Format(CultureInfo.InvariantCulture, "PPT: {0}W Cap → Unlock Auto", capW);
+                            _btnPptUnlock.AccentColor = DarkTheme.AccentAmber;
+                            _btnPptUnlock.Selected = true;
+                        }
+
+                        int[] cw = new int[] { 76, 48, 76, 48, 48 };
+                        int dx = 248;
+                        for (int i = 0; i < _dialButtons.Length; i++)
+                        {
+                            _dialButtons[i].Location = new Point(dx, 17);
+                            _dialButtons[i].Size = new Size(cw[i], 36);
+                            dx += cw[i] + 5;
+                        }
+                        _btnDialStock.Text = "Stock 0";
+                        _btnDialStock.Location = new Point(dx + 1, 17);
+                        _btnDialStock.Size = new Size(104, 36);
+                        dx += 110;
+                        _btnResetNudges.Text = "Reset";
+                        _btnResetNudges.Location = new Point(dx, 17);
+                        _btnResetNudges.Size = new Size(76, 36);
+                        dx += 84;
+                        _btnPptUnlock.Location = new Point(dx, 17);
+                        _btnPptUnlock.Size = new Size(1026 - dx, 36);
                     }
                     else
                     {
-                        _btnPptUnlock.Text = string.Format(CultureInfo.InvariantCulture, "PPT: {0}W Cap → Unlock Auto", capW);
-                        _btnPptUnlock.AccentColor = DarkTheme.AccentAmber;
-                        _btnPptUnlock.Selected = true;
+                        int[] nw = new int[] { 88, 60, 90, 60, 60 };
+                        int dx = 370;
+                        for (int i = 0; i < _dialButtons.Length; i++)
+                        {
+                            _dialButtons[i].Location = new Point(dx, 17);
+                            _dialButtons[i].Size = new Size(nw[i], 36);
+                            dx += nw[i] + 8;
+                        }
+                        _btnDialStock.Text = "Stock 0 (Pause)";
+                        _btnDialStock.Location = new Point(dx + 4, 17);
+                        _btnDialStock.Size = new Size(134, 36);
+                        dx += 146;
+                        _btnResetNudges.Text = "Reset Nudges";
+                        _btnResetNudges.Location = new Point(dx + 2, 17);
+                        _btnResetNudges.Size = new Size(108, 36);
                     }
-
-                    int[] cw = new int[] { 76, 48, 76, 48, 48 };
-                    int dx = 248;
-                    for (int i = 0; i < _dialButtons.Length; i++)
-                    {
-                        _dialButtons[i].Location = new Point(dx, 17);
-                        _dialButtons[i].Size = new Size(cw[i], 36);
-                        dx += cw[i] + 5;
-                    }
-                    _btnDialStock.Text = "Stock 0";
-                    _btnDialStock.Location = new Point(dx + 1, 17);
-                    _btnDialStock.Size = new Size(104, 36);
-                    dx += 110;
-                    _btnResetNudges.Text = "Reset";
-                    _btnResetNudges.Location = new Point(dx, 17);
-                    _btnResetNudges.Size = new Size(76, 36);
-                    dx += 84;
-                    _btnPptUnlock.Location = new Point(dx, 17);
-                    _btnPptUnlock.Size = new Size(1026 - dx, 36);
                 }
-                else
-                {
-                    int[] nw = new int[] { 88, 60, 90, 60, 60 };
-                    int dx = 370;
-                    for (int i = 0; i < _dialButtons.Length; i++)
-                    {
-                        _dialButtons[i].Location = new Point(dx, 17);
-                        _dialButtons[i].Size = new Size(nw[i], 36);
-                        dx += nw[i] + 8;
-                    }
-                    _btnDialStock.Text = "Stock 0 (Pause)";
-                    _btnDialStock.Location = new Point(dx + 4, 17);
-                    _btnDialStock.Size = new Size(134, 36);
-                    dx += 146;
-                    _btnResetNudges.Text = "Reset Nudges";
-                    _btnResetNudges.Location = new Point(dx + 2, 17);
-                    _btnResetNudges.Size = new Size(108, 36);
-                }
-                if (_dialCard != null) _dialCard.Invalidate();
             }
 
-            // Hero Card 1: Curve Offset
+            if (!expert && _btnSimpleMakeSafer != null && _btnSimpleResetSafe != null)
+            {
+                bool hasCoreAdjust = false;
+                if (st.Cores != null)
+                {
+                    for (int i = 0; i < st.Cores.Count; i++)
+                    {
+                        CoreRecord cr = st.Cores[i];
+                        int adj = _pendingCoreAdjust.ContainsKey(cr.LogicalCore) ? _pendingCoreAdjust[cr.LogicalCore] : cr.UserAdjustCo;
+                        if (adj != 0)
+                        {
+                            hasCoreAdjust = true;
+                            break;
+                        }
+                    }
+                }
+                bool isAdjusted = _previewStockZero || _pendingSafetyAddCo > 0 || hasCoreAdjust;
+                _btnSimpleMakeSafer.Visible = true;
+                _btnSimpleMakeSafer.Enabled = canDialOffsets;
+                _btnSimpleResetSafe.Visible = isAdjusted && canDialOffsets;
+                _btnSimpleResetSafe.Enabled = canDialOffsets;
+                _btnSimpleMakeSafer.Location = new Point(_btnSimpleResetSafe.Visible ? 696 : 788, 11);
+            }
+            if (_dialCard != null) _dialCard.Invalidate();
+
+            // Hero Card 1: Curve Offset / Your Undervolt
             if (isAborted)
             {
                 _heroCoAvg.ValueText = "Aborted (CO=0)";
@@ -3607,9 +4307,20 @@ namespace Undervolty.App
                 _heroCoAvg.ValueText = _previewStockZero
                     ? "Stock CO = 0"
                     : string.Format(CultureInfo.InvariantCulture, "{0:F1} CO", effAvg);
-                _heroCoAvg.SubText = _previewStockZero
-                    ? "Preview: all cores paused at stock"
-                    : string.Format(CultureInfo.InvariantCulture, "Base {0:F1} • Safety +{1} • {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
+                if (_previewStockZero)
+                {
+                    _heroCoAvg.SubText = "Preview: all cores paused at stock";
+                }
+                else if (expert)
+                {
+                    _heroCoAvg.SubText = string.Format(CultureInfo.InvariantCulture, "Base {0:F1} • Safety +{1} • {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
+                }
+                else
+                {
+                    _heroCoAvg.SubText = _pendingSafetyAddCo > 0
+                        ? string.Format(CultureInfo.InvariantCulture, "{0} cores tuned • +{1} safer", st.Cores.Count, _pendingSafetyAddCo)
+                        : string.Format(CultureInfo.InvariantCulture, "{0} cores individually tuned", st.Cores.Count);
+                }
                 _heroCoAvg.AccentColor = _previewStockZero ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
             }
             else if (isPausedOnLogon)
@@ -3633,11 +4344,11 @@ namespace Undervolty.App
             else
             {
                 _heroCoAvg.ValueText = "No Tune";
-                _heroCoAvg.SubText = "Start a Quick or Daily Driver run";
+                _heroCoAvg.SubText = "Start a Quick or Standard run";
                 _heroCoAvg.AccentColor = DarkTheme.TextMuted;
             }
 
-            // Hero Card 2: Startup Auto-Apply
+            // Hero Card 2: Startup Auto-Apply / Windows Startup
             if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
             {
                 _heroStartup.ValueText = "Crash Hold";
@@ -3670,10 +4381,10 @@ namespace Undervolty.App
             }
             else if (_snapshot.StartupAutoApplyEffective)
             {
-                _heroStartup.ValueText = "Guarded";
+                _heroStartup.ValueText = expert ? "Guarded" : "Active";
                 string ver = !string.IsNullOrEmpty(_snapshot.BootMeta.LastVerifiedStableUtc)
                     ? "Verified " + StateService.FormatShortUtc(_snapshot.BootMeta.LastVerifiedStableUtc)
-                    : "Anti-bootloop & crash guard active";
+                    : (expert ? "Anti-bootloop & crash guard active" : "Auto-applies safely on boot");
                 _heroStartup.SubText = ver;
                 _heroStartup.AccentColor = DarkTheme.AccentGreen;
             }
@@ -4136,6 +4847,7 @@ namespace Undervolty.App
             _tuneBannerPanel.Invalidate();
 
             // Update 4 speed cards
+            bool expertTab1 = IsExpertMode();
             for (int i = 0; i < _speedCards.Length; i++)
             {
                 SpeedProfileCard card = _speedCards[i];
@@ -4146,14 +4858,14 @@ namespace Undervolty.App
                     card.BadgeText = "RESUME READY";
                     card.BadgeColor = DarkTheme.AccentAmber;
                 }
-                else if (!cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
+                else if (expertTab1 && !cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
                 {
                     card.BadgeText = "NEXT: DEEPEN PHASE 4";
                     card.BadgeColor = DarkTheme.AccentGreen;
                 }
                 else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
                 {
-                    card.BadgeText = "RECOMMENDED";
+                    card.BadgeText = expertTab1 ? "RECOMMENDED" : "★ POPULAR";
                     card.BadgeColor = DarkTheme.AccentCyan;
                 }
                 card.Invalidate();
@@ -4162,6 +4874,15 @@ namespace Undervolty.App
             if (cpuMismatch)
             {
                 _deepenMode = false;
+            }
+            if (!expertTab1)
+            {
+                bool shouldShowBanner = ShouldShowTab1BannerInSimpleMode();
+                if (_tuneBannerPanel != null && _tuneBannerPanel.Visible != shouldShowBanner)
+                {
+                    ApplyExperienceModeToUi();
+                }
+                LayoutSimpleTuneActionBar();
             }
             SyncTuneModeButtons();
             UpdateSiliconVfCardUi();
@@ -4281,17 +5002,21 @@ namespace Undervolty.App
                 _resumeInterruptedMode = false;
                 _btnModeFresh.Text = (!_deepenMode ? "● " : "○ ") + freshBase;
             }
-            _btnModeFresh.Selected = (!_deepenMode && !_resumeInterruptedMode);
+            bool showRadioToggle = expert || canResume || canDeepen;
+            if (!showRadioToggle)
+            {
+                _btnModeFresh.Text = freshBase;
+                _btnModeFresh.Selected = false;
+            }
+            else
+            {
+                _btnModeFresh.Selected = (!_deepenMode && !_resumeInterruptedMode);
+            }
 
             if (_btnLaunchTune != null)
             {
                 string prof = string.IsNullOrEmpty(_selectedTuneProfile) ? "Standard" : _selectedTuneProfile;
-                string displayProf = prof;
-                if (!IsExpertMode())
-                {
-                    if (string.Equals(prof, "Express", StringComparison.OrdinalIgnoreCase)) displayProf = "Quick";
-                    else if (string.Equals(prof, "Standard", StringComparison.OrdinalIgnoreCase)) displayProf = "Daily Driver";
-                }
+                string displayProf = IsExpertMode() ? prof : FormatWizardSpanName(prof);
                 if (_snapshot != null && _snapshot.IsRunActive)
                 {
                     _btnLaunchTune.Text = "Tuning Active...";
@@ -5242,7 +5967,9 @@ namespace Undervolty.App
                     st.PboEnvelope.Ppt,
                     (int)Math.Round(st.Hardware.EffectiveMaxTempC));
                 _qrDisplay.SetPayload(_currentQrPayload);
-                _lblQrCaption.Text = "Scan for BIOS steps & final CO values";
+                _lblQrCaption.Text = IsExpertMode()
+                    ? "Scan for BIOS steps & final CO values"
+                    : "Works on your phone even after restarting";
                 _btnCopyBios.Enabled = true;
                 _btnCopyQrUrl.Text = "Copy Phone Link";
                 _btnCopyQrUrl.Enabled = true;
@@ -5256,7 +5983,9 @@ namespace Undervolty.App
                 _currentQrPayload = HardwareAdvisor.BuildBiosPocketQrPayload(_snapshot, adv, lanBase);
                 _qrDisplay.SetPayload(_currentQrPayload);
                 bool isUrl = !string.IsNullOrEmpty(_currentQrPayload) && _currentQrPayload.StartsWith("http", StringComparison.OrdinalIgnoreCase);
-                _lblQrCaption.Text = isUrl ? "Scan for live mobile BIOS Pocket Guide" : "Scan for offline BIOS checklist";
+                _lblQrCaption.Text = isUrl
+                    ? (IsExpertMode() ? "Scan for live mobile BIOS Pocket Guide" : "Opens BIOS guide on your phone")
+                    : "Scan for offline BIOS checklist";
                 _btnCopyBios.Enabled = false;
                 _btnCopyQrUrl.Text = isUrl ? "Copy Phone Link" : "Copy Checklist";
                 _btnCopyQrUrl.Enabled = !string.IsNullOrEmpty(_currentQrPayload);
@@ -5265,6 +5994,7 @@ namespace Undervolty.App
             if (_biosBreadcrumbCard != null)
             {
                 _biosBreadcrumbCard.SetData(guide, boardLine, coSummaryText, pboSummaryText, hasVerifiedCo);
+                _biosBreadcrumbCard.SetSimpleGuideData(st.Cores, adv, !IsExpertMode());
             }
             if (_am5UnlocksControl != null)
             {
@@ -5298,6 +6028,11 @@ namespace Undervolty.App
         private void UpdateTransientBannerLayout()
         {
             if (_transientInstallBanner == null || _snapshot == null) return;
+            if (_isGuidedSetupVisible)
+            {
+                _transientInstallBanner.Visible = false;
+                return;
+            }
             bool show = _snapshot.IsRunningFromTransientFolder && !_allowSampleFallback;
             if (_transientInstallBanner.Visible == show) return;
 
@@ -5307,7 +6042,6 @@ namespace Undervolty.App
             _tab1Panel.Location = new Point(20, tabY);
             _tab2Panel.Location = new Point(20, tabY);
             _tab3Panel.Location = new Point(20, tabY);
-            if (_onboardingPanel != null) _onboardingPanel.Location = new Point(20, tabY);
             int targetH = show ? 768 : 720;
             _rootPanel.Size = new Size(1080, targetH);
             ClientSize = new Size(1080, targetH);
@@ -5552,6 +6286,9 @@ namespace Undervolty.App
                 _smallFont.Dispose();
                 _monoFont.Dispose();
                 _btnFont.Dispose();
+                _wizardTitleFont.Dispose();
+                _wizardSubFont.Dispose();
+                _wizardCtaFont.Dispose();
             }
             base.Dispose(disposing);
         }

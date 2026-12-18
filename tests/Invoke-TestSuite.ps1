@@ -3052,42 +3052,52 @@ return [PSCustomObject]@{
     Assert-True ($repV3Md -match 'PPT:\s*`100`,\s*TDC:\s*`Auto \(Motherboard\)`,\s*EDC:\s*`Auto \(Motherboard\)`' -and $repV3Md -notmatch 'TDC:\s*``,\s*EDC:\s*``' -and $repV3Md -notmatch 'TDC:\s*,\s*EDC:\s*' -and $repV3Md -match 'Prime95 small-FFT thermal mitigation' -and $repV3Html -match 'Auto \(Motherboard\)') `
         "ReportGenerator.ps1 formats null TDC/EDC as Auto (Motherboard) in MD & HTML and notes Prime95 small-FFT thermal mitigation"
 
-    # 3. Get-Am5HardwareAdvisorReport covers all 5 AM5 unlock checks across 7800X3D, 9800X3D, 8400F & 9950X3D with C# parity
-    $expectedUnlockIds = 'async_eclk,ddr5_uclk_fclk,x3d_dual_ccd_parking,zen5_curve_shaper,pbo_power_envelope'
-
+    # 3. Get-Am5HardwareAdvisorReport enforces Blissful Ignorance across 7800X3D, 9800X3D, 8400F & 9950X3D with C# parity
     Assert-True ((Test-Am5AsyncEclkBoard -MbName 'ROG STRIX X870E-E GAMING WIFI') -and (Test-Am5AsyncEclkBoard -MbName 'ROG CROSSHAIR X870E HERO') -and (Test-Am5AsyncEclkBoard -MbName 'X870E Taichi') -and (Test-Am5AsyncEclkBoard -MbName 'X870E AORUS MASTER') -and (Test-Am5AsyncEclkBoard -MbName 'MEG X870E GODLIKE') -and (-not (Test-Am5AsyncEclkBoard -MbName 'MAG B650 TOMAHAWK WIFI'))) `
         "Test-Am5AsyncEclkBoard matches verified async eCLK boards and rejects sync BCLK boards"
 
+    # 3a. 7800X3D + MSI B650 (sync board, Zen 4, 1-CCD): ONLY 2 unlocks (omits async_eclk, zen5_curve_shaper, x3d_dual_ccd_parking; zero BCLK/NVMe mentions)
     $adv7800 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 7 7800X3D 8-Core Processor' -ArchGeneration 'Zen4' -IsX3d $true -Ccds 1 `
         -MbVendor 'Micro-Star International Co., Ltd.' -MbName 'MAG B650 TOMAHAWK WIFI' -BclkMhz 100.0 `
-        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.21 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6000 -SkipLiveSystemQueries
-    $ids7800 = (@($adv7800.unlocks | ForEach-Object { $_.id })) -join ','
-    Assert-True ($ids7800 -eq $expectedUnlockIds -and $adv7800.vendor -eq 'MSI' -and (-not $adv7800.supportsBoostOverride) -and (-not $adv7800.asyncEclk.hasAsyncClockGen) -and $adv7800.asyncEclk.status -eq 'SafeInfo' -and $adv7800.asyncEclk.shortSummary -match 'NVMe' -and $adv7800.pboAndPower.status -eq 'SafeInfo' -and (-not $adv7800.zen5CurveShaper.applicable) -and $adv7800.biosChecklist.Count -eq 3 -and $adv7800.biosChecklist[1].targetValuePill -notmatch '\+200') `
-        "Get-Am5HardwareAdvisorReport 7800X3D + MSI: locked +200 MHz omitted, sync BCLK NVMe guard, 3 BIOS steps, 5 canonical unlocks"
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.21 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6000 -HasNonZeroCo $false -SkipLiveSystemQueries
+    $ids7800 = @($adv7800.unlocks | ForEach-Object { $_.id })
+    $adv7800Text = (@($adv7800.unlocks | ForEach-Object { "$($_.title) $($_.shortSummary) $($_.actionHint)" })) -join ' '
+    Assert-True ((($ids7800 -join ',') -eq 'ddr5_uclk_fclk,pbo_power_envelope') -and (-not $adv7800.hasAsyncEclk) -and ($ids7800 -notcontains 'async_eclk') -and ($ids7800 -notcontains 'zen5_curve_shaper') -and ($ids7800 -notcontains 'x3d_dual_ccd_parking') -and ($adv7800Text -notmatch 'BCLK|NVMe|Curve Shaper') -and $adv7800.vendor -eq 'MSI' -and $adv7800.biosEntryKey -eq 'Del' -and $adv7800.biosAdvancedHint -eq 'Press F7 for Advanced Mode' -and (-not $adv7800.supportsBoostOverride) -and (-not $adv7800.needsAnyBiosChange) -and $adv7800.biosChecklist.Count -eq 3 -and $adv7800.biosChecklist[1].plainTitle -eq 'AMD Boost' -and $adv7800.biosChecklist[1].targetValuePill -notmatch '\+200') `
+        "Get-Am5HardwareAdvisorReport 7800X3D + MSI (Blissful Ignorance): 2 unlocks only, zero async_eclk/zen5_curve_shaper/x3d_dual_ccd_parking or BCLK/NVMe mentions"
 
+    # 3b. 9800X3D + Gigabyte (sync board, Zen 5, 1-CCD): 3 unlocks (contains zen5_curve_shaper; omits async_eclk & x3d_dual_ccd_parking)
     $adv9800 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 7 9800X3D 8-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 1 `
         -MbVendor 'Gigabyte Technology Co., Ltd.' -MbName 'B650E AORUS ELITE AX ICE' -BclkMhz 100.0 `
         -UclkMode '1:2' -MclkMhz 3200 -UclkMhz 1600 -FclkMhz 2000 -VddcrSocV 1.24 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6400 -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
-    $ids9800 = (@($adv9800.unlocks | ForEach-Object { $_.id })) -join ','
-    Assert-True ($ids9800 -eq $expectedUnlockIds -and $adv9800.vendor -eq 'Gigabyte' -and $adv9800.supportsBoostOverride -and $adv9800.memoryAndFabric.hasGearPenalty -and $adv9800.memoryAndFabric.status -eq 'Warning' -and $adv9800.zen5CurveShaper.applicable -and $adv9800.zen5CurveShaper.status -eq 'Opportunity' -and (-not $adv9800.x3dDualCcdParking.applicable) -and $adv9800.biosChecklist.Count -eq 3 -and $adv9800.biosChecklist[1].targetValuePill -match '\+200 MHz') `
-        "Get-Am5HardwareAdvisorReport 9800X3D + Gigabyte: flags 1:2 UCLK penalty, enables Zen 5 Curve Shaper & +200 MHz boost"
+    $ids9800 = @($adv9800.unlocks | ForEach-Object { $_.id })
+    Assert-True ((($ids9800 -join ',') -eq 'ddr5_uclk_fclk,zen5_curve_shaper,pbo_power_envelope') -and (-not $adv9800.hasAsyncEclk) -and ($ids9800 -contains 'zen5_curve_shaper') -and ($ids9800 -notcontains 'async_eclk') -and ($ids9800 -notcontains 'x3d_dual_ccd_parking') -and $adv9800.vendor -eq 'Gigabyte' -and $adv9800.biosEntryKey -eq 'Del' -and [string]::IsNullOrEmpty($adv9800.biosAdvancedHint) -and $adv9800.needsAnyBiosChange -and $adv9800.supportsBoostOverride -and $adv9800.memoryAndFabric.hasGearPenalty -and $adv9800.memoryAndFabric.status -eq 'Warning' -and $adv9800.zen5CurveShaper.applicable -and $adv9800.zen5CurveShaper.status -eq 'Opportunity' -and $adv9800.biosChecklist.Count -eq 3 -and $adv9800.biosChecklist[1].targetValuePill -match '\+200 MHz') `
+        "Get-Am5HardwareAdvisorReport 9800X3D + Gigabyte (Blissful Ignorance): 3 unlocks with zen5_curve_shaper, zero async_eclk/x3d_dual_ccd_parking, flags 1:2 penalty"
 
+    # 3c. 8400F + ASUS X870E-E (async board, Zen 4, 1-CCD): 3 unlocks (contains async_eclk; omits zen5_curve_shaper & x3d_dual_ccd_parking)
     $adv8400 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 5 8400F 6-Core Processor' -ArchGeneration 'Zen4' -IsX3d $false -Ccds 1 `
         -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 104.0 `
         -UclkMode '1:1' -MclkMhz 2700 -UclkMhz 2700 -FclkMhz 2000 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 5400 `
         -PboSelectedName 'ThermalStepped_73W' -PboPptW 73 -SkipLiveSystemQueries
-    $ids8400 = (@($adv8400.unlocks | ForEach-Object { $_.id })) -join ','
-    Assert-True ($ids8400 -eq $expectedUnlockIds -and $adv8400.vendor -eq 'ASUS' -and $adv8400.asyncEclk.boardSupported -and $adv8400.asyncEclk.isActive -and $adv8400.asyncEclk.status -eq 'Active' -and $adv8400.hasThermalPptCap -and $adv8400.thermalPptCapW -eq 73 -and $adv8400.pboAndPower.status -eq 'Warning' -and $adv8400.pboAndPower.badgeText -match '73W') `
-        "Get-Am5HardwareAdvisorReport 8400F + ASUS X870E-E: detects active 104.0 MHz Async eCLK & ThermalStepped_73W PPT cap"
+    $ids8400 = @($adv8400.unlocks | ForEach-Object { $_.id })
+    Assert-True ((($ids8400 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,pbo_power_envelope') -and $adv8400.hasAsyncEclk -and ($ids8400 -contains 'async_eclk') -and ($ids8400 -notcontains 'zen5_curve_shaper') -and ($ids8400 -notcontains 'x3d_dual_ccd_parking') -and $adv8400.vendor -eq 'ASUS' -and $adv8400.asyncEclk.boardSupported -and $adv8400.asyncEclk.isActive -and $adv8400.asyncEclk.status -eq 'Active' -and $adv8400.hasThermalPptCap -and $adv8400.thermalPptCapW -eq 73 -and $adv8400.pboAndPower.status -eq 'Warning' -and $adv8400.pboAndPower.isActionable -and $adv8400.pboAndPower.badgeText -match '73W') `
+        "Get-Am5HardwareAdvisorReport 8400F + ASUS X870E-E (Blissful Ignorance): 3 unlocks with async_eclk & 73W PPT cap, zero zen5_curve_shaper/x3d_dual_ccd_parking"
 
+    # 3d. 9950X3D + ASUS X870E-E (async board, Zen 5, Dual-CCD X3D): all 5 unlocks + beginner 4800 RAM NeedsBiosChange filtering
     $adv9950 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
         -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
         -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.22 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 6000 `
         -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false `
         -MockVcacheServiceRunning $false -MockGameModeEnabled $true -SkipLiveSystemQueries
-    $ids9950 = (@($adv9950.unlocks | ForEach-Object { $_.id })) -join ','
-    Assert-True ($ids9950 -eq $expectedUnlockIds -and $adv9950.isDualCcdX3d -and $adv9950.asyncEclk.boardSupported -and $adv9950.asyncEclk.status -eq 'Opportunity' -and $adv9950.x3dDualCcdParking.applicable -and $adv9950.x3dDualCcdParking.status -eq 'Warning' -and $adv9950.zen5CurveShaper.applicable -and $adv9950.biosChecklist.Count -eq 4 -and $adv9950.biosChecklist[3].id -eq 'cppc_driver' -and $adv9950.biosChecklist[3].targetValuePill -eq 'Driver') `
-        "Get-Am5HardwareAdvisorReport 9950X3D + ASUS X870E-E: detects Async eCLK opportunity, Dual-CCD V-Cache parking, Zen 5 Curve Shaper & 4-step CPPC=Driver checklist"
+    $ids9950 = @($adv9950.unlocks | ForEach-Object { $_.id })
+    Assert-True ((($ids9950 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,x3d_dual_ccd_parking,zen5_curve_shaper,pbo_power_envelope') -and $adv9950.isDualCcdX3d -and $adv9950.hasAsyncEclk -and $adv9950.biosEntryKey -eq 'Del or F2' -and $adv9950.biosAdvancedHint -eq 'Press F7 for Advanced Mode' -and $adv9950.biosSaveKey -eq 'F10' -and $adv9950.asyncEclk.status -eq 'Opportunity' -and $adv9950.x3dDualCcdParking.status -eq 'Warning' -and $adv9950.zen5CurveShaper.applicable -and $adv9950.biosChecklist.Count -eq 4 -and $adv9950.biosChecklist[3].id -eq 'cppc_driver' -and $adv9950.biosChecklist[3].targetValuePill -eq 'Driver') `
+        "Get-Am5HardwareAdvisorReport 9950X3D + ASUS X870E-E: all 5 unlocks (async_eclk + zen5_curve_shaper + x3d_dual_ccd_parking) & 4-step CPPC=Driver checklist"
+
+    $adv9950Beg = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 2400 -UclkMhz 2400 -FclkMhz 1800 -VddcrSocV 1.05 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 4800 -ExpoActive $false `
+        -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
+    Assert-True ($adv9950Beg.needsAnyBiosChange -and $adv9950Beg.needsBiosChangeCount -eq 3 -and $adv9950Beg.biosChecklist[0].needsBiosChange -and $adv9950Beg.biosChecklist[0].plainStatusText -match '4800' -and $adv9950Beg.biosChecklist[1].needsBiosChange -and (-not $adv9950Beg.biosChecklist[2].needsBiosChange) -and $adv9950Beg.biosChecklist[3].needsBiosChange) `
+        "Get-Am5HardwareAdvisorReport 9950X3D beginner pre-check (4800 RAM, EXPO off, CO=0): flags 3/4 BIOS changes and keeps Starting Curve clean"
 }
 finally {
     Remove-Item -Path $simV3Root -Recurse -Force -ErrorAction SilentlyContinue

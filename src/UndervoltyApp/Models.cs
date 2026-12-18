@@ -750,6 +750,7 @@ namespace Undervolty.App
         public string ShortSummary { get; set; }
         public string BiosPath { get; set; }
         public string ActionHint { get; set; }
+        public bool IsActionable { get; set; }
 
         public AdvisorUnlockItem()
         {
@@ -760,6 +761,7 @@ namespace Undervolty.App
             ShortSummary = string.Empty;
             BiosPath = string.Empty;
             ActionHint = string.Empty;
+            IsActionable = false;
         }
     }
 
@@ -772,6 +774,9 @@ namespace Undervolty.App
         public int StepNumber { get; set; }
         public string Id { get; set; }
         public string Title { get; set; }
+        public string PlainTitle { get; set; }
+        public string PlainStatusText { get; set; }
+        public bool NeedsBiosChange { get; set; }
         public string[] BreadcrumbPills { get; set; }
         public string TargetValuePill { get; set; }
         public string WhyShort { get; set; }
@@ -782,6 +787,9 @@ namespace Undervolty.App
         {
             Id = string.Empty;
             Title = string.Empty;
+            PlainTitle = string.Empty;
+            PlainStatusText = string.Empty;
+            NeedsBiosChange = false;
             BreadcrumbPills = new string[0];
             TargetValuePill = string.Empty;
             WhyShort = string.Empty;
@@ -823,6 +831,11 @@ namespace Undervolty.App
         public bool HasThermalPptCap { get; set; }
         public int ThermalPptCapW { get; set; }
         public bool ThermalPptCapBypassed { get; set; }
+        public string BiosEntryKey { get; set; }
+        public string BiosAdvancedHint { get; set; }
+        public string BiosSaveKey { get; set; }
+        public bool NeedsAnyBiosChange { get; set; }
+        public int NeedsBiosChangeCount { get; set; }
         public List<OnboardingChecklistStep> OnboardingSteps { get; set; }
         public List<AdvisorUnlockItem> Unlocks { get; set; }
         public int ReadyStepCount { get; set; }
@@ -840,6 +853,11 @@ namespace Undervolty.App
             SupportsFmaxBoostOverride = true;
             LiveBclkMhz = 100.0;
             UclkMode = "Unknown";
+            BiosEntryKey = "Del or F2";
+            BiosAdvancedHint = string.Empty;
+            BiosSaveKey = "F10";
+            NeedsAnyBiosChange = false;
+            NeedsBiosChangeCount = 0;
             OnboardingSteps = new List<OnboardingChecklistStep>();
             Unlocks = new List<AdvisorUnlockItem>();
             ReadinessBadgeText = "Pre-Flight Guide";

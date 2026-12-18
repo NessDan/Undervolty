@@ -168,6 +168,7 @@ namespace Undervolty.App
 
             bool hasUclkPenalty = string.Equals(uclkMode, "1:2", StringComparison.Ordinal);
             bool hasHighVsoc = vddcrSocV > 1.28;
+            bool? expoActive = hw.ExpoActive.HasValue ? hw.ExpoActive : live.ExpoActive;
 
             bool csSupported = hw.CurveShaperSupported || live.CurveShaperSupported || isZen5;
             bool csHasNonZero = hw.CurveShaperHasNonZero || live.CurveShaperHasNonZero;
@@ -182,6 +183,8 @@ namespace Undervolty.App
             int thermalCapW;
             bool hasThermalPptCap = TryParseThermalSteppedPptW(pbo.Mode, pbo.Ppt, out thermalCapW);
             bool thermalCapBypassed = hasThermalPptCap && effPrefs.IgnoreThermalPptCapOnApply;
+            bool stateCompleted = state != null && state.HasState &&
+                string.Equals(state.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
 
             // 3. Optional live OS check for Dual-CCD 3D V-Cache parking
             bool vCacheProbed = false;
@@ -227,28 +230,52 @@ namespace Undervolty.App
             report.ThermalPptCapW = thermalCapW;
             report.ThermalPptCapBypassed = thermalCapBypassed;
 
-            // 4. Build the 5 AM5 Performance Unlocks
-            report.Unlocks.Add(BuildAsyncEclkUnlock(vendor, hasAsyncEclk, isEclkActive, liveBclk));
-            report.Unlocks.Add(BuildDdr5FabricUnlock(vendor, uclkMode, mclkMhz, uclkMhz, fclkMhz, vddcrSocV, dimmCount, ramSpeedMts, isDualRank, hasUclkPenalty, hasHighVsoc));
-            report.Unlocks.Add(BuildX3dParkingUnlock(vendor, isDualCcdX3d, vCacheProbed, vCacheRunning, gameModeEnabled));
-            report.Unlocks.Add(BuildZen5CurveShaperUnlock(vendor, guide, csSupported, csHasNonZero));
-            report.Unlocks.Add(BuildPboPowerUnlock(guide, pbo, hw.EffectiveMaxTempC, supportsFmaxBoost, configuredPptW, hasThermalPptCap, thermalCapW, thermalCapBypassed));
+            string biosEntryKey;
+            string biosAdvHint;
+            string biosSaveKey;
+            ResolveBiosEntryHelpers(vendor, out biosEntryKey, out biosAdvHint, out biosSaveKey);
+            report.BiosEntryKey = biosEntryKey;
+            report.BiosAdvancedHint = biosAdvHint;
+            report.BiosSaveKey = biosSaveKey;
+
+            // 4. Build Applicable AM5 Performance Unlocks (Blissful Ignorance filtering)
+            if (hasAsyncEclk)
+            {
+                report.Unlocks.Add(BuildAsyncEclkUnlock(vendor, isEclkActive, liveBclk));
+            }
+            report.Unlocks.Add(BuildDdr5FabricUnlock(vendor, uclkMode, vddcrSocV, dimmCount, ramSpeedMts, isDualRank, expoActive, hasUclkPenalty, hasHighVsoc));
+            if (isDualCcdX3d)
+            {
+                report.Unlocks.Add(BuildX3dParkingUnlock(vendor, vCacheProbed, vCacheRunning, gameModeEnabled));
+            }
+            if (isZen5)
+            {
+                report.Unlocks.Add(BuildZen5CurveShaperUnlock(vendor, csHasNonZero));
+            }
+            report.Unlocks.Add(BuildPboPowerUnlock(guide, pbo, hw.EffectiveMaxTempC, supportsFmaxBoost, configuredPptW, fusedPptW, stateCompleted, hasThermalPptCap, thermalCapW, thermalCapBypassed));
 
             // 5. Build Board- & CPU-Specific Pre-Flight BIOS Onboarding Checklist (3-4 steps)
             BuildOnboardingSteps(
                 report,
                 vendor,
-                state,
+                stateCompleted,
+                expoActive,
                 configuredPptW,
                 fusedPptW,
                 hasNonZeroInitialCo);
 
-            // 6. Compute readiness summary & default offline Pocket-Card QR payload
+            // 6. Compute readiness summary, NeedsBiosChange counts & default offline Pocket-Card QR payload
             int readyCount = 0;
             int actionCount = 0;
+            int needsBiosCount = 0;
             for (int i = 0; i < report.OnboardingSteps.Count; i++)
             {
-                string st = report.OnboardingSteps[i].LiveVerifyStatus;
+                OnboardingChecklistStep stepItem = report.OnboardingSteps[i];
+                if (stepItem.NeedsBiosChange)
+                {
+                    needsBiosCount++;
+                }
+                string st = stepItem.LiveVerifyStatus;
                 if (string.Equals(st, OnboardingChecklistStep.VerifyVerified, StringComparison.OrdinalIgnoreCase))
                 {
                     readyCount++;
@@ -261,6 +288,8 @@ namespace Undervolty.App
             report.ReadyStepCount = readyCount;
             report.ActionNeededStepCount = actionCount;
             report.TotalStepCount = report.OnboardingSteps.Count;
+            report.NeedsBiosChangeCount = needsBiosCount;
+            report.NeedsAnyBiosChange = (needsBiosCount > 0);
 
             if (report.TotalStepCount > 0 && readyCount == report.TotalStepCount)
             {
@@ -566,9 +595,39 @@ namespace Undervolty.App
             return 100.0;
         }
 
+        public static void ResolveBiosEntryHelpers(string vendor, out string entryKey, out string advancedHint, out string saveKey)
+        {
+            saveKey = "F10";
+            if (string.Equals(vendor, "ASUS", StringComparison.OrdinalIgnoreCase))
+            {
+                entryKey = "Del or F2";
+                advancedHint = "Press F7 for Advanced Mode";
+                return;
+            }
+            if (string.Equals(vendor, "MSI", StringComparison.OrdinalIgnoreCase))
+            {
+                entryKey = "Del";
+                advancedHint = "Press F7 for Advanced Mode";
+                return;
+            }
+            if (string.Equals(vendor, "Gigabyte", StringComparison.OrdinalIgnoreCase))
+            {
+                entryKey = "Del";
+                advancedHint = string.Empty;
+                return;
+            }
+            if (string.Equals(vendor, "ASRock", StringComparison.OrdinalIgnoreCase))
+            {
+                entryKey = "F2";
+                advancedHint = string.Empty;
+                return;
+            }
+            entryKey = "Del or F2";
+            advancedHint = string.Empty;
+        }
+
         private static AdvisorUnlockItem BuildAsyncEclkUnlock(
             string vendor,
-            bool hasAsyncEclk,
             bool isEclkActive,
             double liveBclkMhz)
         {
@@ -580,33 +639,21 @@ namespace Undervolty.App
             if (isEclkActive)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
+                item.IsActionable = false;
                 item.BadgeText = string.Format(CultureInfo.InvariantCulture, "✓ {0:F1} MHz", liveBclkMhz);
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Active at {0:F1} MHz — PCIe and NVMe stay at 100 MHz.",
+                    "Active at {0:F1} MHz; storage stays safe.",
                     liveBclkMhz);
-                item.ActionHint = "Save per-BCLK profiles so curves never mix across speeds.";
-            }
-            else if (hasAsyncEclk)
-            {
-                item.Status = AdvisorUnlockItem.StatusOpportunity;
-                item.BadgeText = "★ Free Boost";
-                item.ShortSummary = "External clock gen detected — safe +3-5% boost without touching PCIe.";
-                item.ActionHint = "Try Asynchronous eCLK 102-104 MHz after baseline tune.";
-            }
-            else if (liveBclkMhz > 100.25)
-            {
-                item.Status = AdvisorUnlockItem.StatusWarning;
-                item.BadgeText = "⚠ Sync BCLK";
-                item.ShortSummary = "Sync clock board above 100 MHz — reset BCLK to protect NVMe.";
-                item.ActionHint = "Return BCLK to 100.0 MHz; tune via Curve Optimizer instead.";
+                item.ActionHint = "Save separate profiles for each clock speed.";
             }
             else
             {
-                item.Status = AdvisorUnlockItem.StatusSafeInfo;
-                item.BadgeText = "Sync 100 MHz";
-                item.ShortSummary = "Sync clock board — keep BCLK at 100 MHz to protect NVMe.";
-                item.ActionHint = "Board lacks external clock gen; use Curve Optimizer for gains.";
+                item.Status = AdvisorUnlockItem.StatusOpportunity;
+                item.IsActionable = true;
+                item.BadgeText = "★ Free Boost";
+                item.ShortSummary = "External clock chip enables safe +3-5% boost.";
+                item.ActionHint = "Try Async eCLK 102-104 MHz after tuning.";
             }
             return item;
         }
@@ -614,13 +661,11 @@ namespace Undervolty.App
         private static AdvisorUnlockItem BuildDdr5FabricUnlock(
             string vendor,
             string uclkMode,
-            double mclkMhz,
-            double uclkMhz,
-            double fclkMhz,
             double vddcrSocV,
             int dimmCount,
             int ramSpeedMts,
             bool isDualRank,
+            bool? expoActive,
             bool hasUclkPenalty,
             bool hasHighVsoc)
         {
@@ -632,104 +677,93 @@ namespace Undervolty.App
             if (hasHighVsoc)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
+                item.IsActionable = true;
                 item.BadgeText = string.Format(CultureInfo.InvariantCulture, "⚠ VSOC {0:F2}V", vddcrSocV);
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "VSOC is {0:F2}V (>1.28V) — cap at 1.25V for safer memory thermals.",
+                    "Memory voltage is high ({0:F2}V); cap at 1.25V.",
                     vddcrSocV);
                 item.ActionHint = "Lower CPU SOC Voltage to 1.20-1.25V in BIOS.";
             }
             else if (hasUclkPenalty)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
-                item.BadgeText = "⚠ 1:2 Penalty";
-                item.ShortSummary = "Memory is in 1:2 gear — set 1:1 mode for lower latency.";
-                item.ActionHint = "Set UCLK DIV1 MODE = UCLK=MEMCLK at DDR5-6000.";
+                item.IsActionable = true;
+                item.BadgeText = "⚠ 1:2 Slow Mode";
+                item.ShortSummary = "Memory runs in slow 1:2 mode; hurts gaming.";
+                item.ActionHint = "Switch to 1:1 mode at 6000 in BIOS.";
             }
             else if (dimmCount >= 4 && ramSpeedMts >= 5600)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
-                item.BadgeText = "⚠ 4-DIMM Load";
+                item.IsActionable = true;
+                item.BadgeText = "⚠ 4-Stick Load";
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "4 sticks at {0} MT/s — drop to 5200-5400 if unstable.",
+                    "4 sticks at {0} can cause crashes.",
                     ramSpeedMts);
-                item.ActionHint = "Keep EXPO on and manually lower DRAM speed to 5200-5400.";
+                item.ActionHint = "Lower RAM speed to 5200-5400 if unstable.";
             }
-            else if (ramSpeedMts > 0 && ramSpeedMts <= 4800)
+            else if ((ramSpeedMts > 0 && ramSpeedMts <= 4800) || (expoActive.HasValue && !expoActive.Value && ramSpeedMts <= 4800))
             {
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
-                item.BadgeText = "★ Enable EXPO";
-                item.ShortSummary = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "RAM at stock {0} MT/s — enable EXPO before CPU tuning.",
-                    ramSpeedMts);
+                item.IsActionable = true;
+                item.BadgeText = "★ Turn On EXPO";
+                item.ShortSummary = ramSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "RAM stuck at slow {0}; turn on EXPO.", ramSpeedMts)
+                    : "RAM at slow stock speed; turn on EXPO.";
                 item.ActionHint = isDualRank
-                    ? "Enable EXPO (5400-6000 MT/s for 2x32GB Dual-Rank)."
-                    : "Enable EXPO 6000 MT/s (1:1) before undervolting.";
+                    ? "Turn on EXPO (5400-6000) in BIOS first."
+                    : "Turn on EXPO in BIOS for free speed.";
             }
             else if (string.Equals(uclkMode, "1:1", StringComparison.Ordinal))
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
-                item.BadgeText = isDualRank ? "✓ 1:1 Dual-Rank" : "✓ 1:1 Optimal";
-                if (isDualRank && ramSpeedMts >= 6000)
-                {
-                    item.ShortSummary = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "Dual-Rank {0} MT/s in 1:1 — drop to 5600 if unstable.",
-                        ramSpeedMts);
-                }
-                else if (fclkMhz >= 1600.0 && uclkMhz >= 1500.0)
-                {
-                    item.ShortSummary = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "1:1 memory clock ({0:F0} MHz) and FCLK {1:F0} MHz — ideal latency.",
-                        uclkMhz,
-                        fclkMhz);
-                }
-                else
-                {
-                    item.ShortSummary = "1:1 UCLK=MEMCLK active — optimal AM5 memory latency.";
-                }
+                item.IsActionable = false;
+                item.BadgeText = isDualRank ? "✓ 1:1 Dual-Rank" : "✓ 1:1 Fast";
+                item.ShortSummary = ramSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Running fast at {0} in ideal 1:1 mode.", ramSpeedMts)
+                    : "Memory running fast in ideal 1:1 mode.";
                 item.ActionHint = (vddcrSocV > 0.5)
-                    ? string.Format(CultureInfo.InvariantCulture, "VSOC {0:F2}V is safely within AM5 daily limits.", vddcrSocV)
-                    : "Keep VSOC at or below 1.25V for daily longevity.";
+                    ? string.Format(CultureInfo.InvariantCulture, "Memory voltage ({0:F2}V) is safe; all set.", vddcrSocV)
+                    : "Already optimal; no BIOS memory change needed.";
             }
             else if (isDualRank && ramSpeedMts >= 6000)
             {
                 item.Status = AdvisorUnlockItem.StatusSafeInfo;
+                item.IsActionable = false;
                 item.BadgeText = "Dual-Rank";
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Dual-Rank {0} MT/s — drop to 5600 if memory stress fails.",
+                    "Dual-Rank {0} active; lower to 5600 if unstable.",
                     ramSpeedMts);
-                item.ActionHint = "Confirm UCLK=MEMCLK (1:1) and keep VSOC <= 1.25V.";
+                item.ActionHint = "Confirm 1:1 mode and keep SOC <= 1.25V.";
             }
-            else if (ramSpeedMts > 4800)
+            else if (ramSpeedMts > 4800 || (expoActive.HasValue && expoActive.Value))
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
-                item.BadgeText = string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s", ramSpeedMts);
-                item.ShortSummary = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "DDR5-{0} active — confirm 1:1 memory ratio and FCLK 2000 MHz.",
-                    ramSpeedMts);
-                item.ActionHint = "Verify UCLK DIV1 MODE = UCLK=MEMCLK in BIOS.";
+                item.IsActionable = false;
+                item.BadgeText = ramSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s", ramSpeedMts)
+                    : "✓ EXPO Active";
+                item.ShortSummary = ramSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Fast {0} RAM active and ready to tune.", ramSpeedMts)
+                    : "Fast EXPO memory active and ready to tune.";
+                item.ActionHint = "No changes needed unless stability tests fail.";
             }
             else
             {
                 item.Status = AdvisorUnlockItem.StatusSafeInfo;
-                item.BadgeText = "Check 1:1";
-                item.ShortSummary = "Target DDR5-6000 with 1:1 memory ratio and FCLK 2000 MHz.";
-                item.ActionHint = isDualRank
-                    ? "For 2x32GB Dual-Rank kits, target 5400-6000 MT/s at 1:1."
-                    : "Enable EXPO and confirm UCLK=MEMCLK (1:1) in BIOS.";
+                item.IsActionable = false;
+                item.BadgeText = "Check EXPO";
+                item.ShortSummary = "Turn on EXPO in BIOS for full speed.";
+                item.ActionHint = "Target 6000 in 1:1 mode before tuning.";
             }
             return item;
         }
 
         private static AdvisorUnlockItem BuildX3dParkingUnlock(
             string vendor,
-            bool isDualCcdX3d,
             bool vCacheProbed,
             bool vCacheRunning,
             bool? gameModeEnabled)
@@ -739,77 +773,65 @@ namespace Undervolty.App
             item.Title = "Dual-CCD 3D V-Cache Parking";
             item.BiosPath = ResolveCppcBiosPath(vendor);
 
-            if (!isDualCcdX3d)
-            {
-                item.Status = AdvisorUnlockItem.StatusSafeInfo;
-                item.BadgeText = "1-CCD • N/A";
-                item.ShortSummary = "Single-CCD chip — games never need cross-CCD core parking.";
-                item.ActionHint = "No extra X3D core-parking setup needed on this CPU.";
-                return item;
-            }
-
             if (vCacheProbed && !vCacheRunning)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
+                item.IsActionable = true;
                 item.BadgeText = "⚠ Fix Parking";
-                item.ShortSummary = "AMD 3D V-Cache service stopped — games may miss V-Cache cores.";
-                item.ActionHint = "Install AMD Chipset Drivers and set BIOS CPPC = Driver.";
+                item.ShortSummary = "3D V-Cache service stopped; games lose speed.";
+                item.ActionHint = "Install AMD Chipset Driver and set BIOS Driver.";
             }
             else if (vCacheProbed && gameModeEnabled.HasValue && !gameModeEnabled.Value)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
+                item.IsActionable = true;
                 item.BadgeText = "⚠ Game Mode Off";
-                item.ShortSummary = "Windows Game Mode is off — turn on for V-Cache parking.";
-                item.ActionHint = "Enable Windows Game Mode and set BIOS CPPC = Driver.";
+                item.ShortSummary = "Windows Game Mode is off; turn it on.";
+                item.ActionHint = "Enable Windows Game Mode for 3D V-Cache games.";
             }
             else if (vCacheProbed && vCacheRunning)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
+                item.IsActionable = false;
                 item.BadgeText = "✓ Active";
-                item.ShortSummary = "3D V-Cache service running — confirm BIOS CPPC = Driver.";
-                item.ActionHint = "Keep Windows Game Mode On and Xbox Game Bar enabled.";
+                item.ShortSummary = "3D V-Cache gaming service is running smoothly.";
+                item.ActionHint = "Keep Windows Game Mode and Balanced power on.";
             }
             else
             {
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
+                item.IsActionable = true;
                 item.BadgeText = "★ X3D Parking";
-                item.ShortSummary = "Set BIOS CPPC = Driver so games stay on V-Cache cores.";
-                item.ActionHint = "Requires AMD Chipset Driver and Windows Game Mode On.";
+                item.ShortSummary = "Set CPPC to Driver for faster gaming.";
+                item.ActionHint = "Enable AMD Chipset Driver and Windows Game Mode.";
             }
             return item;
         }
 
         private static AdvisorUnlockItem BuildZen5CurveShaperUnlock(
             string vendor,
-            BiosGuideInfo guide,
-            bool csSupported,
             bool csHasNonZero)
         {
             AdvisorUnlockItem item = new AdvisorUnlockItem();
             item.Id = UnlockIdZen5CurveShaper;
             item.Title = "Zen 5 Curve Shaper";
-            item.BiosPath = csSupported ? ResolveCurveShaperBiosPath(vendor) : (guide != null ? guide.CurveOptimizerPath : "Advanced -> AMD Overclocking -> PBO");
+            item.BiosPath = ResolveCurveShaperBiosPath(vendor);
 
-            if (csSupported && csHasNonZero)
+            if (csHasNonZero)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
+                item.IsActionable = false;
                 item.BadgeText = "✓ Active";
-                item.ShortSummary = "Zen 5 Curve Shaper active — fine-tunes voltage by speed and temp.";
-                item.ActionHint = "Recipe: Min/Low = 0, Med/High = -5 to -15, Max = 0 to +5.";
-            }
-            else if (csSupported)
-            {
-                item.Status = AdvisorUnlockItem.StatusOpportunity;
-                item.BadgeText = "★ Zen 5 Ready";
-                item.ShortSummary = "Zen 5 bonus: add Curve Shaper after CO for extra headroom.";
-                item.ActionHint = "Recipe: Low = 0 (idle safe), High/Max Freq = -5 to -10.";
+                item.ShortSummary = "Zen 5 Curve Shaper is already active.";
+                item.ActionHint = "Keep Low at 0; tune Med/High negative.";
             }
             else
             {
-                item.Status = AdvisorUnlockItem.StatusSafeInfo;
-                item.BadgeText = "Zen 5 Only";
-                item.ShortSummary = "Curve Shaper needs Ryzen 9000 — Curve Optimizer covers this CPU.";
-                item.ActionHint = "Use per-core Curve Optimizer as your primary tuning lever.";
+                item.Status = AdvisorUnlockItem.StatusOpportunity;
+                item.IsActionable = true;
+                item.BadgeText = "★ Zen 5 Bonus";
+                item.ShortSummary = "Zen 5 bonus for extra voltage headroom.";
+                item.ActionHint = "Add after baseline tune: Low 0, High -10.";
             }
             return item;
         }
@@ -820,6 +842,8 @@ namespace Undervolty.App
             double effMaxTempC,
             bool supportsFmaxBoost,
             int configuredPptW,
+            int fusedPptW,
+            bool stateCompleted,
             bool hasThermalPptCap,
             int thermalCapW,
             bool thermalCapBypassed)
@@ -829,49 +853,58 @@ namespace Undervolty.App
             item.Title = "PBO Boost & Power Mode";
             item.BiosPath = guide != null ? guide.PboPath : "Advanced -> AMD Overclocking -> PBO";
 
+            bool pboExplicitMode = pbo != null && !string.IsNullOrEmpty(pbo.Mode) &&
+                !string.Equals(pbo.Mode, "BIOS_Current", StringComparison.OrdinalIgnoreCase);
+            bool pboPptBoosted = configuredPptW > 0 && (fusedPptW <= 0 || configuredPptW > fusedPptW);
+
             if (hasThermalPptCap && !thermalCapBypassed)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
+                item.IsActionable = true;
                 item.BadgeText = string.Format(CultureInfo.InvariantCulture, "⚠ {0}W Cap", thermalCapW);
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Power capped at {0}W from stress heat — unlock Auto for speed.",
+                    "Power capped at {0}W; unlock for full speed.",
                     thermalCapW);
-                item.ActionHint = "Click Unlock Auto on My Curve to restore full motherboard power.";
+                item.ActionHint = "Click Unlock Auto on My Curve if cool.";
             }
             else if (hasThermalPptCap && thermalCapBypassed)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
-                item.BadgeText = "✓ Auto PPT";
+                item.IsActionable = false;
+                item.BadgeText = "✓ Auto Power";
                 item.ShortSummary = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Full motherboard power active ({0}W stress cap safely bypassed).",
+                    "Full board power active ({0}W cap bypassed).",
                     thermalCapW);
                 item.ActionHint = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Thermal cap ({0:F0}C) still protects your CPU automatically.",
+                    "Built-in {0:F0}C thermal limit keeps CPU safe.",
                     effMaxTempC > 0.0 ? effMaxTempC : 92.0);
             }
             else if (!supportsFmaxBoost)
             {
                 item.Status = AdvisorUnlockItem.StatusSafeInfo;
+                item.IsActionable = false;
                 item.BadgeText = "Locked FMax";
-                item.ShortSummary = "7000X3D locks +200 MHz boost — use Motherboard limits plus CO.";
-                item.ActionHint = "Keep Boost Override Auto; Curve Optimizer unlocks peak boost.";
+                item.ShortSummary = "7000X3D locks boost; undervolting still adds speed.";
+                item.ActionHint = "Keep Boost Auto; let Undervolty tune cores.";
             }
-            else if (configuredPptW > 0 || (pbo != null && !string.IsNullOrEmpty(pbo.Mode) && !string.Equals(pbo.Mode, "BIOS_Current", StringComparison.OrdinalIgnoreCase)))
+            else if (pboPptBoosted || pboExplicitMode || stateCompleted)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
+                item.IsActionable = false;
                 item.BadgeText = "✓ +200 Ready";
-                item.ShortSummary = "Supports PBO +200 MHz boost with full motherboard power limits.";
-                item.ActionHint = "PBO Limits = Motherboard, Max Boost = +200 MHz.";
+                item.ShortSummary = "AMD boost and board power limits active.";
+                item.ActionHint = "Ready for tuning; no BIOS change needed.";
             }
             else
             {
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
+                item.IsActionable = true;
                 item.BadgeText = "★ +200 MHz";
-                item.ShortSummary = "Enable PBO +200 MHz boost in BIOS for free peak clocks.";
-                item.ActionHint = "Set PBO Limits = Motherboard and Max Boost = +200 MHz.";
+                item.ShortSummary = "Turn on AMD Boost for extra speed.";
+                item.ActionHint = "Set PBO Motherboard and +200 MHz Boost.";
             }
             return item;
         }
@@ -879,7 +912,8 @@ namespace Undervolty.App
         private static void BuildOnboardingSteps(
             HardwareAdvisorReport report,
             string vendor,
-            UndervoltyState state,
+            bool stateCompleted,
+            bool? expoActive,
             int configuredPptW,
             int fusedPptW,
             bool? hasNonZeroInitialCo)
@@ -889,59 +923,92 @@ namespace Undervolty.App
             s1.StepNumber = 1;
             s1.Id = StepIdRamExpo;
             s1.Title = "Enable EXPO / RAM Speed";
+            s1.PlainTitle = "Memory Speed";
             s1.BreadcrumbPills = ResolveExpoBreadcrumbs(vendor);
-            if (report.DimmCount >= 4)
+            if (report.HasUclkPenalty)
+            {
+                s1.TargetValuePill = "UCLK=MEMCLK (1:1)";
+                s1.WhyShort = "Switch memory to fast mode before tuning.";
+            }
+            else if (report.HasHighVsoc)
+            {
+                s1.TargetValuePill = "SOC <= 1.25V";
+                s1.WhyShort = "Keep memory voltage cool and safe daily.";
+            }
+            else if (report.DimmCount >= 4)
             {
                 s1.TargetValuePill = "EXPO • 5200-5400";
-                s1.WhyShort = "Stabilize 4 sticks before tuning CPU voltage.";
+                s1.WhyShort = "Keep 4 memory sticks stable before tuning.";
             }
             else if (report.IsDualRankRam)
             {
-                s1.TargetValuePill = "EXPO • 5400-6000";
-                s1.WhyShort = "Set daily Dual-Rank speed before tuning CPU.";
+                s1.TargetValuePill = "EXPO I • 5600-6000";
+                s1.WhyShort = "Set your fast RAM profile before tuning.";
             }
             else
             {
-                s1.TargetValuePill = "EXPO • 6000 (1:1)";
-                s1.WhyShort = "Set final RAM speed before tuning CPU.";
+                s1.TargetValuePill = "EXPO I";
+                s1.WhyShort = "Turn on full RAM speed before tuning.";
             }
 
             if (report.HasUclkPenalty)
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s1.LiveVerifyText = "1:2 gear — set 1:1";
+                s1.PlainStatusText = "Running in slow mode — fix in BIOS";
+                s1.NeedsBiosChange = true;
             }
             else if (report.HasHighVsoc)
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s1.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "VSOC {0:F2}V — cap 1.25V", report.VddcrSocV);
+                s1.PlainStatusText = "Memory voltage high — lower in BIOS";
+                s1.NeedsBiosChange = true;
             }
             else if (report.DimmCount >= 4 && report.RamSpeedMts >= 5600)
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s1.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "4-DIMM @ {0} — lower", report.RamSpeedMts);
+                s1.PlainStatusText = "4 memory sticks — lower speed slightly";
+                s1.NeedsBiosChange = true;
             }
-            else if (report.RamSpeedMts > 0 && report.RamSpeedMts <= 4800)
+            else if ((report.RamSpeedMts > 0 && report.RamSpeedMts <= 4800) || (expoActive.HasValue && !expoActive.Value && report.RamSpeedMts <= 4800))
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
-                s1.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "Stock {0} — set EXPO", report.RamSpeedMts);
-            }
-            else if (string.Equals(report.UclkMode, "1:1", StringComparison.Ordinal))
-            {
-                s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s1.LiveVerifyText = report.RamSpeedMts > 0
-                    ? string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s • 1:1", report.RamSpeedMts)
-                    : "✓ 1:1 Active";
+                    ? string.Format(CultureInfo.InvariantCulture, "Stock {0} — set EXPO", report.RamSpeedMts)
+                    : "EXPO off — enable";
+                s1.PlainStatusText = report.RamSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Running slow ({0}) — turn on EXPO", report.RamSpeedMts)
+                    : "Running slow — turn on EXPO";
+                s1.NeedsBiosChange = true;
             }
-            else if (report.RamSpeedMts > 4800)
+            else if (string.Equals(report.UclkMode, "1:1", StringComparison.Ordinal) || report.RamSpeedMts > 4800 || (expoActive.HasValue && expoActive.Value))
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
-                s1.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s", report.RamSpeedMts);
+                if (string.Equals(report.UclkMode, "1:1", StringComparison.Ordinal))
+                {
+                    s1.LiveVerifyText = report.RamSpeedMts > 0
+                        ? string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s • 1:1", report.RamSpeedMts)
+                        : "✓ 1:1 Active";
+                }
+                else
+                {
+                    s1.LiveVerifyText = report.RamSpeedMts > 0
+                        ? string.Format(CultureInfo.InvariantCulture, "✓ {0} MT/s", report.RamSpeedMts)
+                        : "✓ EXPO Active";
+                }
+                s1.PlainStatusText = report.RamSpeedMts > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Full speed active ({0})", report.RamSpeedMts)
+                    : "Full speed active";
+                s1.NeedsBiosChange = false;
             }
             else
             {
                 s1.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
                 s1.LiveVerifyText = "Set in BIOS";
+                s1.PlainStatusText = "Turn on EXPO in BIOS";
+                s1.NeedsBiosChange = true;
             }
             report.OnboardingSteps.Add(s1);
 
@@ -950,37 +1017,53 @@ namespace Undervolty.App
             s2.StepNumber = 2;
             s2.Id = StepIdPboBoost;
             s2.Title = report.SupportsFmaxBoostOverride ? "Enable PBO & Boost" : "Enable PBO (Motherboard)";
+            s2.PlainTitle = "AMD Boost";
             s2.BreadcrumbPills = ResolvePboBreadcrumbs(vendor);
             if (report.SupportsFmaxBoostOverride)
             {
                 s2.TargetValuePill = "Enabled • +200 MHz";
-                s2.WhyShort = "Unlocks full boost headroom before undervolting.";
+                s2.WhyShort = "Lets your CPU boost higher before undervolting.";
             }
             else
             {
                 s2.TargetValuePill = "Motherboard Limits";
-                s2.WhyShort = "7000X3D locks boost; board limits maximize clocks.";
+                s2.WhyShort = "7000X3D locks max boost; undervolting still helps.";
             }
 
             if (report.HasThermalPptCap && !report.ThermalPptCapBypassed)
             {
                 s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "{0}W cap — unlock Auto", report.ThermalPptCapW);
+                s2.PlainStatusText = string.Format(CultureInfo.InvariantCulture, "Capped at {0}W — unlock full power", report.ThermalPptCapW);
+                s2.NeedsBiosChange = true;
             }
             else if (configuredPptW > 0 && fusedPptW > 0 && configuredPptW > fusedPptW)
             {
                 s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "✓ PBO ({0}W)", configuredPptW);
+                s2.PlainStatusText = "Ready";
+                s2.NeedsBiosChange = false;
             }
-            else if (state != null && state.HasState && string.Equals(state.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            else if (stateCompleted)
             {
                 s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s2.LiveVerifyText = "✓ PBO Ready";
+                s2.PlainStatusText = "Ready";
+                s2.NeedsBiosChange = false;
+            }
+            else if (!report.SupportsFmaxBoostOverride)
+            {
+                s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
+                s2.LiveVerifyText = "✓ Auto Boost";
+                s2.PlainStatusText = "Ready (auto boost active)";
+                s2.NeedsBiosChange = false;
             }
             else
             {
-                s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
-                s2.LiveVerifyText = report.SupportsFmaxBoostOverride ? "Set in BIOS" : "Auto Boost";
+                s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
+                s2.LiveVerifyText = "Enable in BIOS";
+                s2.PlainStatusText = "Turn on in BIOS for extra boost";
+                s2.NeedsBiosChange = true;
             }
             report.OnboardingSteps.Add(s2);
 
@@ -989,23 +1072,30 @@ namespace Undervolty.App
             s3.StepNumber = 3;
             s3.Id = StepIdResetCo;
             s3.Title = "Reset Curve Optimizer to 0";
+            s3.PlainTitle = "Starting Curve";
             s3.BreadcrumbPills = ResolveCoBreadcrumbs(vendor);
             s3.TargetValuePill = "Disabled / 0";
-            s3.WhyShort = "Starts clean so Undervolty tests every core accurately.";
+            s3.WhyShort = "Starts from zero so each core tests cleanly.";
             if (hasNonZeroInitialCo.HasValue && hasNonZeroInitialCo.Value)
             {
                 s3.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s3.LiveVerifyText = "Non-zero CO — reset";
+                s3.PlainStatusText = "Reset old undervolt to 0 first";
+                s3.NeedsBiosChange = true;
             }
             else if (hasNonZeroInitialCo.HasValue && !hasNonZeroInitialCo.Value)
             {
                 s3.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s3.LiveVerifyText = "✓ Verified CO = 0";
+                s3.PlainStatusText = "Clean (at stock 0)";
+                s3.NeedsBiosChange = false;
             }
             else
             {
                 s3.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
                 s3.LiveVerifyText = "Keep CO = 0";
+                s3.PlainStatusText = "Clean (stock default)";
+                s3.NeedsBiosChange = false;
             }
             report.OnboardingSteps.Add(s3);
 
@@ -1016,29 +1106,45 @@ namespace Undervolty.App
                 s4.StepNumber = 4;
                 s4.Id = StepIdCppcDriver;
                 s4.Title = "3D V-Cache Game Parking";
+                s4.PlainTitle = "3D V-Cache Gaming";
                 s4.BreadcrumbPills = ResolveCppcBreadcrumbs(vendor);
                 s4.TargetValuePill = "Driver";
-                s4.WhyShort = "Keeps games on fast 3D V-Cache cores.";
+                s4.WhyShort = "Keeps games running on your fast V-Cache cores.";
 
                 if (report.VCacheServiceProbed && !report.VCacheServiceRunning)
                 {
                     s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                     s4.LiveVerifyText = "Install Chipset Driver";
+                    s4.PlainStatusText = "Set to Driver in BIOS";
+                    s4.NeedsBiosChange = true;
                 }
                 else if (report.VCacheServiceProbed && report.WindowsGameModeEnabled.HasValue && !report.WindowsGameModeEnabled.Value)
                 {
                     s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                     s4.LiveVerifyText = "Enable Game Mode";
+                    s4.PlainStatusText = "Turn on Windows Game Mode";
+                    s4.NeedsBiosChange = true;
                 }
                 else if (report.VCacheServiceProbed && report.VCacheServiceRunning)
                 {
                     s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                     s4.LiveVerifyText = "✓ V-Cache Active";
+                    s4.PlainStatusText = "Active";
+                    s4.NeedsBiosChange = false;
+                }
+                else if (stateCompleted)
+                {
+                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
+                    s4.LiveVerifyText = "✓ V-Cache Ready";
+                    s4.PlainStatusText = "Active";
+                    s4.NeedsBiosChange = false;
                 }
                 else
                 {
-                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
+                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                     s4.LiveVerifyText = "Set in BIOS";
+                    s4.PlainStatusText = "Set to Driver in BIOS";
+                    s4.NeedsBiosChange = true;
                 }
                 report.OnboardingSteps.Add(s4);
             }

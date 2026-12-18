@@ -24,8 +24,19 @@ function Resolve-Am5BoardVendor {
 function Test-Am5AsyncEclkBoard {
     param([string]$MbName = '')
     if ([string]::IsNullOrWhiteSpace($MbName)) { return $false }
-    $pattern = '(?i)ROG\s+CROSSHAIR\s+X(?:670|870)E|ROG\s+STRIX\s+(?:B650E-E|X670E-E|X870E-E)|\bTAICHI\b|(?:X670E|X870E)[^\r\n]*AORUS\s+MASTER|AORUS\s+MASTER[^\r\n]*(?:X670E|X870E)|AORUS\s+TACHYON|MEG\s+X(?:670|870)E\s+(?:ACE|GODLIKE)'
+    $pattern = '(?i)(?:ROG\s+)?CROSSHAIR\s+[^\r\n]*(?:X670E|X870E)|(?:X670E|X870E)[^\r\n]*CROSSHAIR|(?:ROG\s+)?STRIX\s+[^\r\n]*(?:B650E-E|X670E-E|X870E-E)|(?:B650E-E|X670E-E|X870E-E)[^\r\n]*STRIX|\bTAICHI\b|AORUS\s+MASTER[^\r\n]*(?:X670E|X870E)|(?:X670E|X870E)[^\r\n]*AORUS\s+MASTER|AORUS\s+TACHYON|MEG\s+(?:X670E|X870E)\s+(?:ACE|GODLIKE)'
     return [bool]($MbName -match $pattern)
+}
+
+function Resolve-Am5BiosEntryHelpers {
+    param([string]$Vendor = 'Generic AM5')
+    switch ($Vendor) {
+        'ASUS'     { return [ordered]@{ biosEntryKey = 'Del or F2'; biosAdvancedHint = 'Press F7 for Advanced Mode'; biosSaveKey = 'F10' } }
+        'MSI'      { return [ordered]@{ biosEntryKey = 'Del';       biosAdvancedHint = 'Press F7 for Advanced Mode'; biosSaveKey = 'F10' } }
+        'Gigabyte' { return [ordered]@{ biosEntryKey = 'Del';       biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+        'ASRock'   { return [ordered]@{ biosEntryKey = 'F2';        biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+        default    { return [ordered]@{ biosEntryKey = 'Del or F2'; biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+    }
 }
 
 function Get-Am5HardwareAdvisorReport {
@@ -303,41 +314,47 @@ function Get-Am5HardwareAdvisorReport {
             $thermalPptCapW = [int]$Matches[1]
         }
     }
+    $stateStatusVal = if ($null -ne $State) { [string](Get-Prop $State 'status' '') } else { '' }
+    $stateCompleted = ($stateStatusVal -ieq 'COMPLETED')
+    $biosHelpers = Resolve-Am5BiosEntryHelpers -Vendor $vendor
 
     # ==========================================================================
     # LEVER 1: Async eCLK / BCLK2 External Clock Generator
+    # (Blissful Ignorance: ONLY added to $unlocks when $hasAsyncClockGen is true!)
     # ==========================================================================
     $boardHasAsyncEclk = Test-Am5AsyncEclkBoard -MbName $mbNameVal
     $eclkActive = ($bclkVal -ge 101.0)
     $hasAsyncClockGen = $boardHasAsyncEclk -or $eclkActive
 
     $eclkBiosPath = switch ($vendor) {
-        'ASUS'     { 'Ai Tweaker -> Asynchronous Clock -> eCLK Mode = Asynchronous (BCLK2)' }
-        'MSI'      { 'OC -> CPU Base Clock -> Asynchronous / External Clock Generator' }
-        'Gigabyte' { 'Tweaker -> External Clock Generator / Asynchronous BCLK' }
-        'ASRock'   { 'OC Tweaker -> External Clock Generator (Asynchronous eCLK)' }
-        default    { 'BIOS Overclocking -> Asynchronous eCLK / BCLK2' }
+        'ASUS'     { 'Ai Tweaker -> eCLK Mode (Asynchronous) -> BCLK2 Frequency' }
+        'MSI'      { 'OC -> External Clock Gen -> CPU Base Clock (BCLK2)' }
+        'Gigabyte' { 'Tweaker -> CPU Clock Control (Async External Clock)' }
+        'ASRock'   { 'OC Tweaker -> External Clock Generator -> BCLK2' }
+        default    { 'BIOS Overclocking -> External Clock Generator (Async eCLK / BCLK2)' }
     }
 
     if ($eclkActive) {
         $bclkFmt = [string]::Format($invCulture, '{0:F1}', $bclkVal)
-        $pctOver = [string]::Format($invCulture, '+{0:F1}%', ($bclkVal - 100.0))
         $eclkStatus = 'Active'
-        $eclkBadge = "Active (${bclkFmt} MHz)"
-        $eclkSummary = "Async eCLK active at ${bclkFmt} MHz ($pctOver clocks; PCIe/NVMe isolated at 100 MHz)."
-        $eclkHint = 'Save separate Profile Vault entries per BCLK2 step so Undervolty guards against clock drift.'
+        $eclkActionable = $false
+        $eclkBadge = "✓ ${bclkFmt} MHz"
+        $eclkSummary = "Active at ${bclkFmt} MHz; storage stays safe."
+        $eclkHint = 'Save separate profiles for each clock speed.'
     }
     elseif ($boardHasAsyncEclk) {
         $eclkStatus = 'Opportunity'
-        $eclkBadge = 'Free Boost (eCLK)'
-        $eclkSummary = 'Board has an async eCLK generator — raise CPU BCLK2 (102–105 MHz) safely without touching PCIe/NVMe.'
-        $eclkHint = 'Enable Asynchronous eCLK in BIOS and step BCLK2 in +1 MHz increments, then re-tune CO.'
+        $eclkActionable = $true
+        $eclkBadge = '★ Free Boost'
+        $eclkSummary = 'External clock chip enables safe +3-5% boost.'
+        $eclkHint = 'Try Async eCLK 102-104 MHz after tuning.'
     }
     else {
         $eclkStatus = 'SafeInfo'
-        $eclkBadge = 'Sync BCLK (Keep 100)'
-        $eclkSummary = 'Sync clock generator detected — keep BCLK at 100.0 MHz to protect NVMe SSDs and PCIe lanes.'
-        $eclkHint = 'Do not raise synchronous BCLK above 100 MHz; use PBO + per-core Curve Optimizer instead.'
+        $eclkActionable = $false
+        $eclkBadge = 'Standard Clock'
+        $eclkSummary = 'Standard 100 MHz board clock active.'
+        $eclkHint = 'Use per-core Curve Optimizer for gains.'
     }
 
     $asyncEclkObj = [ordered]@{
@@ -347,6 +364,7 @@ function Get-Am5HardwareAdvisorReport {
         isActive         = [bool]$eclkActive
         liveBclkMhz      = $bclkVal
         status           = $eclkStatus
+        isActionable     = [bool]$eclkActionable
         badgeText        = $eclkBadge
         shortSummary     = $eclkSummary
         biosPath         = $eclkBiosPath
@@ -357,79 +375,72 @@ function Get-Am5HardwareAdvisorReport {
     # LEVER 2: DDR5 1:1 UCLK & FCLK / VSOC Efficiency
     # ==========================================================================
     $memBiosPath = switch ($vendor) {
-        'ASUS'     { 'Ai Tweaker -> Ai Overclock Tuner (EXPO) & UCLK DIV1 MODE = UCLK=MEMCLK' }
-        'MSI'      { 'OC -> EXPO / A-XMP & UCLK DIV1 MODE = UCLK=MEMCLK' }
-        'Gigabyte' { 'Tweaker -> Extreme Memory Profile (EXPO) & UCLK DIV1 MODE = UCLK=MEMCLK' }
-        'ASRock'   { 'OC Tweaker -> DRAM Profile (EXPO) & UCLK DIV1 MODE = UCLK=MEMCLK' }
-        default    { 'BIOS DRAM Configuration -> EXPO & UCLK DIV1 MODE = UCLK=MEMCLK' }
+        'ASUS'     { 'Ai Tweaker -> Ai Overclock Tuner (EXPO) & UCLK DIV1 MODE' }
+        'MSI'      { 'OC -> EXPO / A-XMP & UCLK DIV1 MODE (UCLK=MEMCLK)' }
+        'Gigabyte' { 'Tweaker -> Extreme Memory Profile & UCLK DIV1 MODE' }
+        'ASRock'   { 'OC Tweaker -> DRAM Profile Configuration & UCLK=MEMCLK' }
+        default    { 'BIOS Memory -> EXPO / XMP & UCLK DIV1 MODE (UCLK=MEMCLK)' }
     }
 
     $hasGearPenalty = ($uclkModeVal -eq '1:2')
     $hasHighVsoc = ($null -ne $socOut -and $socOut -gt 1.28)
     $socFmt = if ($null -ne $socOut) { [string]::Format($invCulture, '{0:F2}', $socOut) } else { '' }
-    $mclkInt = if ($null -ne $mclkOut) { [int][Math]::Round($mclkOut) } else { 0 }
-    $uclkInt = if ($null -ne $uclkOut) { [int][Math]::Round($uclkOut) } else { 0 }
-    $fclkInt = if ($null -ne $fclkOut) { [int][Math]::Round($fclkOut) } else { 0 }
 
-    if ($hasGearPenalty) {
+    if ($hasHighVsoc) {
         $memStatus = 'Warning'
-        $memBadge = '1:2 Gear Penalty'
-        $memSummary = "Memory controller is in 1:2 mode (UCLK ${uclkInt} vs MCLK ${mclkInt} MHz) — adds ~8–12 ns gaming latency."
-        $memHint = 'Set UCLK DIV1 MODE = UCLK=MEMCLK (1:1) at DDR5-6000–6200 (or push DDR5-8000+ if keeping 1:2).'
+        $memActionable = $true
+        $memBadge = "⚠ VSOC ${socFmt}V"
+        $memSummary = "Memory voltage is high (${socFmt}V); cap at 1.25V."
+        $memHint = 'Lower CPU SOC Voltage to 1.20-1.25V in BIOS.'
     }
-    elseif ($hasHighVsoc) {
+    elseif ($hasGearPenalty) {
         $memStatus = 'Warning'
-        $memBadge = "High VSOC (${socFmt}V)"
-        $memSummary = "VDDCR_SOC is ${socFmt}V (>1.28V) — wastes ~8–12W power budget and adds IOD heat."
-        $memHint = 'Lower SOC Voltage toward 1.20–1.25V in BIOS (AMD hard cap 1.30V) to free thermal headroom.'
+        $memActionable = $true
+        $memBadge = '⚠ 1:2 Slow Mode'
+        $memSummary = 'Memory runs in slow 1:2 mode; hurts gaming.'
+        $memHint = 'Switch to 1:1 mode at 6000 in BIOS.'
     }
     elseif ($dimmCountVal -ge 4 -and $mtsVal -ge 5600) {
         $memStatus = 'Warning'
-        $memBadge = '4-DIMM IMC Load'
-        $memSummary = "4 DDR5 sticks (${totalGbVal} GB @ ${mtsVal} MT/s) heavily loads the AM5 memory controller."
-        $memHint = 'If Phase 0 RAM Gate fails, keep EXPO enabled and lower DRAM Frequency to 5200–5400 MT/s.'
-    }
-    elseif ($isDualRank -and $mtsVal -ge 6000) {
-        $memStatus = 'Warning'
-        $memBadge = 'Dual-Rank IMC Check'
-        $memSummary = "Dual-Rank ${totalGbVal} GB (${dimmCountVal}x${perStickGb} GB @ ${mtsVal} MT/s) exceeds AMD's 5200–5600 Dual-Rank spec."
-        $memHint = 'If Phase 0 RAM Gate fails, keep EXPO II enabled and step DRAM Frequency to 5600–5800 MT/s (VSOC <= 1.25V).'
+        $memActionable = $true
+        $memBadge = '⚠ 4-Stick Load'
+        $memSummary = "4 sticks at ${mtsVal} can cause crashes."
+        $memHint = 'Lower RAM speed to 5200-5400 if unstable.'
     }
     elseif (($mtsVal -gt 0 -and $mtsVal -le 4800) -or ($expoOut -eq $false -and $mtsVal -le 4800)) {
         $memStatus = 'Opportunity'
-        $memBadge = 'Enable EXPO'
-        $memSummary = "DDR5 running at stock JEDEC (${mtsVal} MT/s) — enable EXPO before tuning CPU curve."
-        $memHint = 'Enable EXPO I/II in BIOS before CPU undervolting so IMC load is already factored in.'
-    }
-    elseif ($mtsVal -gt 6200 -and (-not $is8000Apu) -and $uclkModeVal -eq 'Unknown') {
-        $memStatus = 'Warning'
-        $memBadge = 'Verify 1:1 Gear'
-        $memSummary = "DDR5-${mtsVal} on chiplet AM5 often drops UCLK to 1:2 mode unless forced in BIOS."
-        $memHint = 'Verify UCLK=MEMCLK (1:1) or target DDR5-6000–6200 1:1 with FCLK 2000–2067 MHz.'
+        $memActionable = $true
+        $memBadge = '★ Turn On EXPO'
+        $memSummary = if ($mtsVal -gt 0) { "RAM stuck at slow ${mtsVal}; turn on EXPO." } else { 'RAM at slow stock speed; turn on EXPO.' }
+        $memHint = if ($isDualRank) { 'Turn on EXPO (5400-6000) in BIOS first.' } else { 'Turn on EXPO in BIOS for free speed.' }
     }
     elseif ($uclkModeVal -eq '1:1') {
         $memStatus = 'Active'
-        $memBadge = '1:1 Optimal'
-        $parts = [System.Collections.Generic.List[string]]::new()
-        if ($mclkInt -gt 0) { $parts.Add("MCLK $mclkInt") }
-        if ($uclkInt -gt 0) { $parts.Add("UCLK $uclkInt") }
-        if ($fclkInt -gt 0) { $parts.Add("FCLK $fclkInt MHz") }
-        if (-not [string]::IsNullOrWhiteSpace($socFmt)) { $parts.Add("VSOC ${socFmt}V") }
-        $detailStr = if ($parts.Count -gt 0) { " ($($parts -join ' / '))" } else { '' }
-        $memSummary = "DDR5 1:1 UCLK=MEMCLK active${detailStr} — optimal low-latency AM5 fabric ratio."
-        $memHint = 'Keep VSOC <= 1.25V and pair DDR5-6000 with FCLK 2000 MHz (or 2067–2133 MHz if stable).'
+        $memActionable = $false
+        $memBadge = if ($isDualRank) { '✓ 1:1 Dual-Rank' } else { '✓ 1:1 Fast' }
+        $memSummary = if ($mtsVal -gt 0) { "Running fast at ${mtsVal} in ideal 1:1 mode." } else { 'Memory running fast in ideal 1:1 mode.' }
+        $memHint = if (-not [string]::IsNullOrWhiteSpace($socFmt)) { "Memory voltage (${socFmt}V) is safe; all set." } else { 'Already optimal; no BIOS memory change needed.' }
     }
-    elseif ($mtsVal -gt 4800) {
+    elseif ($isDualRank -and $mtsVal -ge 6000) {
+        $memStatus = 'SafeInfo'
+        $memActionable = $false
+        $memBadge = 'Dual-Rank'
+        $memSummary = "Dual-Rank ${mtsVal} active; lower to 5600 if unstable."
+        $memHint = 'Confirm 1:1 mode and keep SOC <= 1.25V.'
+    }
+    elseif ($mtsVal -gt 4800 -or $expoOut -eq $true) {
         $memStatus = 'Active'
-        $memBadge = "DDR5-${mtsVal} OK"
-        $memSummary = "DDR5-${mtsVal} active (${totalGbVal} GB, ${dimmCountVal} DIMMs) — confirm 1:1 UCLK=MEMCLK in BIOS."
-        $memHint = 'Keep UCLK=MEMCLK (1:1), FCLK 2000 MHz, and VSOC <= 1.25V for lowest latency.'
+        $memActionable = $false
+        $memBadge = if ($mtsVal -gt 0) { "✓ ${mtsVal} MT/s" } else { '✓ EXPO Active' }
+        $memSummary = if ($mtsVal -gt 0) { "Fast ${mtsVal} RAM active and ready to tune." } else { 'Fast EXPO memory active and ready to tune.' }
+        $memHint = 'No changes needed unless stability tests fail.'
     }
     else {
         $memStatus = 'SafeInfo'
-        $memBadge = 'Verify 1:1 / EXPO'
-        $memSummary = 'Confirm EXPO is enabled with UCLK=MEMCLK (1:1) and VSOC <= 1.25V before tuning.'
-        $memHint = 'Run elevated to read live SMU FCLK/UCLK/MCLK and VSOC telemetry.'
+        $memActionable = $false
+        $memBadge = 'Check EXPO'
+        $memSummary = 'Turn on EXPO in BIOS for full speed.'
+        $memHint = 'Target 6000 in 1:1 mode before tuning.'
     }
 
     $memoryAndFabricObj = [ordered]@{
@@ -448,6 +459,7 @@ function Get-Am5HardwareAdvisorReport {
         hasGearPenalty   = [bool]$hasGearPenalty
         hasHighVsoc      = [bool]$hasHighVsoc
         status           = $memStatus
+        isActionable     = [bool]$memActionable
         badgeText        = $memBadge
         shortSummary     = $memSummary
         biosPath         = $memBiosPath
@@ -456,8 +468,13 @@ function Get-Am5HardwareAdvisorReport {
 
     # ==========================================================================
     # LEVER 3: Dual-CCD 3D V-Cache Game Parking (9950X3D / 7950X3D)
+    # (Blissful Ignorance: ONLY added to $unlocks when $isDualCcdX3d is true!)
     # ==========================================================================
-    $x3dBiosPath = 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver'
+    $x3dBiosPath = switch ($vendor) {
+        'MSI'      { 'OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
+        'Gigabyte' { 'Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
+        default    { 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
+    }
     $vcacheSvcStatus = 'NotApplicable'
     $vcacheSvcRunning = $null
     $gameModeEnabled = $null
@@ -515,38 +532,41 @@ function Get-Am5HardwareAdvisorReport {
             }
         }
 
-        $missingIssues = [System.Collections.Generic.List[string]]::new()
-        if ($vcacheSvcRunning -eq $false) { $missingIssues.Add("amd3dvcacheSvc is $vcacheSvcStatus") }
-        if ($gameModeEnabled -eq $false) { $missingIssues.Add('Windows Game Mode is OFF') }
-
-        if ($missingIssues.Count -gt 0) {
+        if ($vcacheSvcRunning -eq $false) {
             $x3dStatus = 'Warning'
-            $x3dBadge = 'Fix V-Cache Parking'
-            $x3dSummary = "Dual-CCD X3D parking issue ($($missingIssues -join '; ')) — games may spill onto non-V-Cache CCD1."
-            $x3dHint = 'Install latest AMD Chipset Drivers (amd3dvcacheSvc), turn Windows Game Mode ON, and set BIOS CPPC = Driver.'
+            $x3dActionable = $true
+            $x3dBadge = '⚠ Fix Parking'
+            $x3dSummary = '3D V-Cache service stopped; games lose speed.'
+            $x3dHint = 'Install AMD Chipset Driver and set BIOS Driver.'
         }
-        elseif ($vcacheSvcRunning -eq $true -and $gameModeEnabled -ne $false) {
+        elseif ($gameModeEnabled -eq $false) {
+            $x3dStatus = 'Warning'
+            $x3dActionable = $true
+            $x3dBadge = '⚠ Game Mode Off'
+            $x3dSummary = 'Windows Game Mode is off; turn it on.'
+            $x3dHint = 'Enable Windows Game Mode for 3D V-Cache games.'
+        }
+        elseif ($vcacheSvcRunning -eq $true) {
             $x3dStatus = 'Active'
-            $x3dBadge = 'V-Cache Active'
-            $x3dSummary = 'AMD 3D V-Cache Optimizer service & Windows Game Mode active — confirm BIOS CPPC = Driver.'
-            $x3dHint = 'Keep Windows Power Plan on Balanced (not High Performance) so CCD1 parks cleanly in games.'
+            $x3dActionable = $false
+            $x3dBadge = '✓ Active'
+            $x3dSummary = '3D V-Cache gaming service is running smoothly.'
+            $x3dHint = 'Keep Windows Game Mode and Balanced power on.'
         }
         else {
             $x3dStatus = 'Opportunity'
-            $x3dBadge = 'Verify V-Cache'
-            $x3dSummary = 'Dual-CCD X3D detected — verify amd3dvcacheSvc Running, Game Mode ON, and BIOS CPPC = Driver.'
-            $x3dHint = 'Install AMD Chipset Drivers, enable Windows Game Mode, and set CPPC Dynamic Preferred Cores = Driver.'
+            $x3dActionable = $true
+            $x3dBadge = '★ X3D Parking'
+            $x3dSummary = 'Set CPPC to Driver for faster gaming.'
+            $x3dHint = 'Enable AMD Chipset Driver and Windows Game Mode.'
         }
     }
     else {
         $x3dStatus = 'SafeInfo'
+        $x3dActionable = $false
         $x3dBadge = 'Not Needed'
-        $x3dSummary = if ($isX3dVal) {
-            'Single-CCD X3D processor — all cores share 3D V-Cache, so cross-CCD game parking is not needed.'
-        } else {
-            'Non-X3D processor — standard Windows scheduler applies with no 3D V-Cache parking required.'
-        }
-        $x3dHint = 'No action required for this CPU topology.'
+        $x3dSummary = 'Standard single-group CPU layout active.'
+        $x3dHint = 'No extra gaming setup needed.'
     }
 
     $x3dDualCcdObj = [ordered]@{
@@ -557,6 +577,7 @@ function Get-Am5HardwareAdvisorReport {
         gameModeEnabled      = $gameModeEnabled
         recommendedCppcMode  = if ($isDualCcdX3d) { 'Driver' } else { 'Auto' }
         status               = $x3dStatus
+        isActionable         = [bool]$x3dActionable
         badgeText            = $x3dBadge
         shortSummary         = $x3dSummary
         biosPath             = $x3dBiosPath
@@ -565,35 +586,39 @@ function Get-Am5HardwareAdvisorReport {
 
     # ==========================================================================
     # LEVER 4: Zen 5 Curve Shaper Companion (Ryzen 9000 / 9800X3D / 9950X3D)
+    # (Blissful Ignorance: ONLY added to $unlocks when $isZen5 is true!)
     # ==========================================================================
     $csBiosPath = switch ($vendor) {
         'ASUS'     { 'Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper' }
-        'MSI'      { 'OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Shaper' }
-        'Gigabyte' { 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Shaper' }
+        'MSI'      { 'OC -> AMD Overclocking -> PBO -> Curve Shaper' }
+        'Gigabyte' { 'Tweaker -> AMD Overclocking -> PBO -> Curve Shaper' }
         'ASRock'   { 'OC Tweaker -> AMD Overclocking -> PBO -> Curve Shaper' }
-        default    { 'Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Shaper' }
+        default    { 'Advanced -> AMD Overclocking -> PBO -> Curve Shaper' }
     }
     $csRecipe = 'Min/Low Freq: +5 to +10 (guards idle stability); Med/High Freq (Low/Med Temp): -10 to -20; Max Freq High Temp: 0 to -5.'
 
     if ($isZen5) {
         if ($csHasNonZeroVal) {
             $csStatus = 'Active'
-            $csBadge = 'Shaper Active'
-            $csSummary = 'Zen 5 Curve Shaper is active alongside per-core Curve Optimizer (non-zero bands detected).'
-            $csHint = "Stacked with CO: $csRecipe"
+            $csActionable = $false
+            $csBadge = '✓ Active'
+            $csSummary = 'Zen 5 Curve Shaper is already active.'
+            $csHint = 'Keep Low at 0; tune Med/High negative.'
         }
         else {
             $csStatus = 'Opportunity'
-            $csBadge = 'Zen 5 Companion'
-            $csSummary = 'Zen 5 supports 15-band Curve Shaper — stack on top of per-core CO after baseline tuning.'
-            $csHint = "Recipe: $csRecipe"
+            $csActionable = $true
+            $csBadge = '★ Zen 5 Bonus'
+            $csSummary = 'Zen 5 bonus for extra voltage headroom.'
+            $csHint = 'Add after baseline tune: Low 0, High -10.'
         }
     }
     else {
         $csStatus = 'SafeInfo'
-        $csBadge = 'Zen 5 Only'
-        $csSummary = 'Curve Shaper requires Zen 5 (Ryzen 9000+); per-core Curve Optimizer is your primary lever on Zen 4.'
-        $csHint = 'Focus on per-core Curve Optimizer + PBO tuning on Zen 4.'
+        $csActionable = $false
+        $csBadge = 'Not Applicable'
+        $csSummary = 'Per-core Curve Optimizer is your tuning tool.'
+        $csHint = 'Use per-core Curve Optimizer.'
     }
 
     $zen5CsObj = [ordered]@{
@@ -604,6 +629,7 @@ function Get-Am5HardwareAdvisorReport {
         tiers        = @($csTiersVal)
         recipe       = $csRecipe
         status       = $csStatus
+        isActionable = [bool]$csActionable
         badgeText    = $csBadge
         shortSummary = $csSummary
         biosPath     = $csBiosPath
@@ -614,37 +640,44 @@ function Get-Am5HardwareAdvisorReport {
     # LEVER 5: PBO Boost & Power Envelope (+200 MHz Override + Thermal PPT Cap)
     # ==========================================================================
     $pboBiosPath = switch ($vendor) {
-        'ASUS'     { 'Ai Tweaker -> Precision Boost Overdrive (PBO Limits & Boost Clock Override)' }
-        'MSI'      { 'OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive' }
-        'Gigabyte' { 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive' }
+        'ASUS'     { 'Ai Tweaker -> Precision Boost Overdrive' }
+        'MSI'      { 'OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO' }
+        'Gigabyte' { 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO' }
         'ASRock'   { 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive' }
         default    { 'Advanced -> AMD Overclocking -> Precision Boost Overdrive' }
     }
 
+    $pboExplicitMode = (-not [string]::IsNullOrWhiteSpace($pboSelVal)) -and ($pboSelVal -ine 'BIOS_Current')
+    $pboPptBoosted = ($null -ne $cfgPptOut -and $cfgPptOut -gt 0 -and ($null -eq $fusedPptOut -or $fusedPptOut -le 0 -or $cfgPptOut -gt $fusedPptOut))
+
     if ($hasThermalPptCap) {
         $capLbl = if ($null -ne $thermalPptCapW) { "${thermalPptCapW}W" } else { 'Stepped' }
         $pboStatus = 'Warning'
-        $pboBadge = "PPT Cap ($capLbl)"
-        $pboSummary = "Prime95 small-FFT thermal step-down capped PPT to $capLbl — unlock Auto / Motherboard for full all-core speed."
-        $pboHint = 'Toggle "Use Full Motherboard PPT" (or set BIOS PBO Limits = Motherboard) if daily/gaming temps stay <90°C.'
+        $pboActionable = $true
+        $pboBadge = "⚠ ${capLbl} Cap"
+        $pboSummary = "Power capped at ${capLbl}; unlock for full speed."
+        $pboHint = 'Click Unlock Auto on My Curve if cool.'
     }
     elseif (-not $supportsBoostOverride) {
         $pboStatus = 'SafeInfo'
-        $pboBadge = 'FMax Locked (7000X3D)'
-        $pboSummary = 'Ryzen 7000X3D locks +200 MHz Boost Override — keep Boost Override = Auto and rely on per-core CO + 87°C cap.'
-        $pboHint = 'Set PBO Limits = Motherboard, Boost Clock Override = Auto, and Thermal Limit = 87°C.'
+        $pboActionable = $false
+        $pboBadge = 'Locked FMax'
+        $pboSummary = '7000X3D locks boost; undervolting still adds speed.'
+        $pboHint = 'Keep Boost Auto; let Undervolty tune cores.'
     }
-    elseif ($pboSelVal -eq 'BIOS_Current' -or ($null -ne $pboPptOut -and $pboPptOut -gt 0)) {
+    elseif ($pboPptBoosted -or $pboExplicitMode -or $stateCompleted) {
         $pboStatus = 'Active'
-        $pboBadge = '+200 MHz Supported'
-        $pboSummary = 'CPU supports +200 MHz PBO Boost Override and full Motherboard power limits.'
-        $pboHint = 'Set PBO Limits = Motherboard and CPU Boost Clock Override = +200 MHz in BIOS before tuning.'
+        $pboActionable = $false
+        $pboBadge = '✓ +200 Ready'
+        $pboSummary = 'AMD boost and board power limits active.'
+        $pboHint = 'Ready for tuning; no BIOS change needed.'
     }
     else {
         $pboStatus = 'Opportunity'
-        $pboBadge = 'Enable PBO +200'
-        $pboSummary = 'CPU supports PBO Limits = Motherboard and +200 MHz Boost Clock Override for extra peak clocks.'
-        $pboHint = 'Enable PBO Limits = Motherboard and CPU Boost Clock Override = +200 MHz in BIOS before your first run.'
+        $pboActionable = $true
+        $pboBadge = '★ +200 MHz'
+        $pboSummary = 'Turn on AMD Boost for extra speed.'
+        $pboHint = 'Set PBO Motherboard and +200 MHz Boost.'
     }
 
     $pboPowerObj = [ordered]@{
@@ -657,6 +690,7 @@ function Get-Am5HardwareAdvisorReport {
         hasThermalPptCap      = [bool]$hasThermalPptCap
         thermalPptCapW        = $thermalPptCapW
         status                = $pboStatus
+        isActionable          = [bool]$pboActionable
         badgeText             = $pboBadge
         shortSummary          = $pboSummary
         biosPath              = $pboBiosPath
@@ -664,58 +698,69 @@ function Get-Am5HardwareAdvisorReport {
     }
 
     # ==========================================================================
-    # Unified 5-Lever Unlocks Array (1:1 parity with C# AdvisorUnlockItem)
+    # Unified Blissful-Ignorance Unlocks Array (1:1 parity with C# AdvisorUnlockItem)
     # ==========================================================================
-    $unlocks = @(
-        [ordered]@{
+    $unlocksList = [System.Collections.Generic.List[object]]::new()
+    if ($hasAsyncClockGen) {
+        $unlocksList.Add([ordered]@{
             id           = 'async_eclk'
             title        = 'Async eCLK / BCLK2'
             badgeText    = $eclkBadge
             status       = $eclkStatus
+            isActionable = [bool]$eclkActionable
             shortSummary = $eclkSummary
             biosPath     = $eclkBiosPath
             actionHint   = $eclkHint
-        },
-        [ordered]@{
-            id           = 'ddr5_uclk_fclk'
-            title        = 'DDR5 1:1 UCLK & FCLK'
-            badgeText    = $memBadge
-            status       = $memStatus
-            shortSummary = $memSummary
-            biosPath     = $memBiosPath
-            actionHint   = $memHint
-        },
-        [ordered]@{
+        })
+    }
+    $unlocksList.Add([ordered]@{
+        id           = 'ddr5_uclk_fclk'
+        title        = 'DDR5 1:1 UCLK & FCLK'
+        badgeText    = $memBadge
+        status       = $memStatus
+        isActionable = [bool]$memActionable
+        shortSummary = $memSummary
+        biosPath     = $memBiosPath
+        actionHint   = $memHint
+    })
+    if ($isDualCcdX3d) {
+        $unlocksList.Add([ordered]@{
             id           = 'x3d_dual_ccd_parking'
-            title        = 'Dual-CCD V-Cache Parking'
+            title        = 'Dual-CCD 3D V-Cache Parking'
             badgeText    = $x3dBadge
             status       = $x3dStatus
+            isActionable = [bool]$x3dActionable
             shortSummary = $x3dSummary
             biosPath     = $x3dBiosPath
             actionHint   = $x3dHint
-        },
-        [ordered]@{
+        })
+    }
+    if ($isZen5) {
+        $unlocksList.Add([ordered]@{
             id           = 'zen5_curve_shaper'
             title        = 'Zen 5 Curve Shaper'
             badgeText    = $csBadge
             status       = $csStatus
+            isActionable = [bool]$csActionable
             shortSummary = $csSummary
             biosPath     = $csBiosPath
             actionHint   = $csHint
-        },
-        [ordered]@{
-            id           = 'pbo_power_envelope'
-            title        = 'PBO Boost & Power Envelope'
-            badgeText    = $pboBadge
-            status       = $pboStatus
-            shortSummary = $pboSummary
-            biosPath     = $pboBiosPath
-            actionHint   = $pboHint
-        }
-    )
+        })
+    }
+    $unlocksList.Add([ordered]@{
+        id           = 'pbo_power_envelope'
+        title        = 'PBO Boost & Power Mode'
+        badgeText    = $pboBadge
+        status       = $pboStatus
+        isActionable = [bool]$pboActionable
+        shortSummary = $pboSummary
+        biosPath     = $pboBiosPath
+        actionHint   = $pboHint
+    })
+    $unlocks = $unlocksList.ToArray()
 
     # ==========================================================================
-    # Pre-Flight Vendor BIOS Onboarding Checklist (3-4 crisp steps)
+    # Pre-Flight Vendor BIOS Onboarding Checklist (3-4 steps, 1:1 parity with C#)
     # ==========================================================================
     $ramPills = switch ($vendor) {
         'ASUS'     { @('Ai Tweaker', 'Ai Overclock Tuner') }
@@ -724,24 +769,57 @@ function Get-Am5HardwareAdvisorReport {
         'ASRock'   { @('OC Tweaker', 'DRAM Profile') }
         default    { @('BIOS Memory', 'EXPO / XMP') }
     }
-    $ramTarget = if ($dimmCountVal -ge 4) {
-        'EXPO • 5200–5400 MT/s'
+    if ($hasGearPenalty) {
+        $ramTarget = 'UCLK=MEMCLK (1:1)'
+        $ramWhy = 'Switch memory to fast mode before tuning.'
+    } elseif ($hasHighVsoc) {
+        $ramTarget = 'SOC <= 1.25V'
+        $ramWhy = 'Keep memory voltage cool and safe daily.'
+    } elseif ($dimmCountVal -ge 4) {
+        $ramTarget = 'EXPO • 5200-5400'
+        $ramWhy = 'Keep 4 memory sticks stable before tuning.'
     } elseif ($isDualRank) {
-        'EXPO II • 5600–6000 (1:1)'
+        $ramTarget = 'EXPO I • 5600-6000'
+        $ramWhy = 'Set your fast RAM profile before tuning.'
     } else {
-        'EXPO I/II • 6000 (1:1)'
+        $ramTarget = 'EXPO I'
+        $ramWhy = 'Turn on full RAM speed before tuning.'
     }
-    $ramVerifyStatus = 'Info'
-    $ramVerifyText = 'Confirm EXPO & 1:1 UCLK'
+
     if ($hasGearPenalty) {
         $ramVerifyStatus = 'ActionNeeded'
-        $ramVerifyText = '1:2 UCLK detected — set 1:1'
-    } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) {
+        $ramVerifyText = '1:2 gear — set 1:1'
+        $ramPlainStatus = 'Running in slow mode — fix in BIOS'
+        $ramNeedsBios = $true
+    } elseif ($hasHighVsoc) {
         $ramVerifyStatus = 'ActionNeeded'
-        $ramVerifyText = "Stock ${mtsVal} MT/s — enable EXPO"
+        $ramVerifyText = "VSOC ${socFmt}V — cap 1.25V"
+        $ramPlainStatus = 'Memory voltage high — lower in BIOS'
+        $ramNeedsBios = $true
+    } elseif ($dimmCountVal -ge 4 -and $mtsVal -ge 5600) {
+        $ramVerifyStatus = 'ActionNeeded'
+        $ramVerifyText = "4-DIMM @ ${mtsVal} — lower"
+        $ramPlainStatus = '4 memory sticks — lower speed slightly'
+        $ramNeedsBios = $true
+    } elseif (($mtsVal -gt 0 -and $mtsVal -le 4800) -or ($expoOut -eq $false -and $mtsVal -le 4800)) {
+        $ramVerifyStatus = 'ActionNeeded'
+        $ramVerifyText = if ($mtsVal -gt 0) { "Stock ${mtsVal} — set EXPO" } else { 'EXPO off — enable' }
+        $ramPlainStatus = if ($mtsVal -gt 0) { "Running slow (${mtsVal}) — turn on EXPO" } else { 'Running slow — turn on EXPO' }
+        $ramNeedsBios = $true
     } elseif ($uclkModeVal -eq '1:1' -or $mtsVal -gt 4800 -or $expoOut -eq $true) {
         $ramVerifyStatus = 'Verified'
-        $ramVerifyText = if ($mtsVal -gt 0) { "DDR5-${mtsVal} active" } else { 'EXPO active' }
+        if ($uclkModeVal -eq '1:1') {
+            $ramVerifyText = if ($mtsVal -gt 0) { "✓ ${mtsVal} MT/s • 1:1" } else { '✓ 1:1 Active' }
+        } else {
+            $ramVerifyText = if ($mtsVal -gt 0) { "✓ ${mtsVal} MT/s" } else { '✓ EXPO Active' }
+        }
+        $ramPlainStatus = if ($mtsVal -gt 0) { "Full speed active (${mtsVal})" } else { 'Full speed active' }
+        $ramNeedsBios = $false
+    } else {
+        $ramVerifyStatus = 'Info'
+        $ramVerifyText = 'Set in BIOS'
+        $ramPlainStatus = 'Turn on EXPO in BIOS'
+        $ramNeedsBios = $true
     }
 
     $pboPills = switch ($vendor) {
@@ -756,81 +834,162 @@ function Get-Am5HardwareAdvisorReport {
         'MSI'      { @('OC', 'AMD Overclocking', 'Curve Optimizer') }
         'Gigabyte' { @('Tweaker', 'AMD Overclocking', 'Curve Optimizer') }
         'ASRock'   { @('OC Tweaker', 'AMD Overclocking', 'Curve Optimizer') }
-        default    { @('Advanced', 'AMD Overclocking', 'Curve Optimizer') }
+        default    { @('Advanced', 'PBO', 'Curve Optimizer') }
+    }
+    $cppcPills = switch ($vendor) {
+        'MSI'      { @('OC', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
+        'Gigabyte' { @('Settings', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
+        default    { @('Advanced', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
     }
 
-    $coVerifyStatus = 'Info'
-    $coVerifyText = 'Confirm BIOS CO = 0'
+    if ($hasThermalPptCap) {
+        $pboVerifyStatus = 'ActionNeeded'
+        $pboVerifyText = "${thermalPptCapW}W cap — unlock Auto"
+        $pboPlainStatus = "Capped at ${thermalPptCapW}W — unlock full power"
+        $pboNeedsBios = $true
+    } elseif ($null -ne $cfgPptOut -and $null -ne $fusedPptOut -and $cfgPptOut -gt $fusedPptOut) {
+        $pboVerifyStatus = 'Verified'
+        $pboVerifyText = "✓ PBO (${cfgPptOut}W)"
+        $pboPlainStatus = 'Ready'
+        $pboNeedsBios = $false
+    } elseif ($stateCompleted) {
+        $pboVerifyStatus = 'Verified'
+        $pboVerifyText = '✓ PBO Ready'
+        $pboPlainStatus = 'Ready'
+        $pboNeedsBios = $false
+    } elseif (-not $supportsBoostOverride) {
+        $pboVerifyStatus = 'Verified'
+        $pboVerifyText = '✓ Auto Boost'
+        $pboPlainStatus = 'Ready (auto boost active)'
+        $pboNeedsBios = $false
+    } else {
+        $pboVerifyStatus = 'ActionNeeded'
+        $pboVerifyText = 'Enable in BIOS'
+        $pboPlainStatus = 'Turn on in BIOS for extra boost'
+        $pboNeedsBios = $true
+    }
+
     if ($hasNonZeroCoVal -eq $true) {
         $coVerifyStatus = 'ActionNeeded'
-        $coVerifyText = 'Non-zero CO active in SMU'
+        $coVerifyText = 'Non-zero CO — reset'
+        $coPlainStatus = 'Reset old undervolt to 0 first'
+        $coNeedsBios = $true
     } elseif ($hasNonZeroCoVal -eq $false) {
         $coVerifyStatus = 'Verified'
-        $coVerifyText = 'All cores at CO = 0'
+        $coVerifyText = '✓ Verified CO = 0'
+        $coPlainStatus = 'Clean (at stock 0)'
+        $coNeedsBios = $false
+    } else {
+        $coVerifyStatus = 'Info'
+        $coVerifyText = 'Keep CO = 0'
+        $coPlainStatus = 'Clean (stock default)'
+        $coNeedsBios = $false
     }
 
     $biosChecklist = [System.Collections.Generic.List[object]]::new()
     $biosChecklist.Add([ordered]@{
         stepNumber       = 1
         id               = 'ram_expo'
-        title            = 'Enable Daily RAM Profile'
+        title            = 'Enable EXPO / RAM Speed'
+        plainTitle       = 'Memory Speed'
+        plainStatusText  = $ramPlainStatus
+        needsBiosChange  = [bool]$ramNeedsBios
         breadcrumbPills  = $ramPills
         targetValuePill  = $ramTarget
-        whyShort         = 'Lock RAM speed first so IMC load stays constant.'
+        whyShort         = $ramWhy
         liveVerifyStatus = $ramVerifyStatus
         liveVerifyText   = $ramVerifyText
     })
     $biosChecklist.Add([ordered]@{
         stepNumber       = 2
         id               = 'pbo_boost'
-        title            = 'Configure PBO & Boost'
+        title            = if ($supportsBoostOverride) { 'Enable PBO & Boost' } else { 'Enable PBO (Motherboard)' }
+        plainTitle       = 'AMD Boost'
+        plainStatusText  = $pboPlainStatus
+        needsBiosChange  = [bool]$pboNeedsBios
         breadcrumbPills  = $pboPills
-        targetValuePill  = if ($supportsBoostOverride) { 'Motherboard • +200 MHz' } else { 'Motherboard • Boost Auto' }
-        whyShort         = if ($supportsBoostOverride) { 'Opens full power and +200 MHz boost ceiling.' } else { '7000X3D locks FMax; let CO boost clocks.' }
-        liveVerifyStatus = if ($hasThermalPptCap) { 'ActionNeeded' } else { 'Info' }
-        liveVerifyText   = if ($hasThermalPptCap) { "Thermal cap (${thermalPptCapW}W) active" } else { 'Set in BIOS before first run' }
+        targetValuePill  = if ($supportsBoostOverride) { 'Enabled • +200 MHz' } else { 'Motherboard Limits' }
+        whyShort         = if ($supportsBoostOverride) { 'Lets your CPU boost higher before undervolting.' } else { '7000X3D locks max boost; undervolting still helps.' }
+        liveVerifyStatus = $pboVerifyStatus
+        liveVerifyText   = $pboVerifyText
     })
     $biosChecklist.Add([ordered]@{
         stepNumber       = 3
         id               = 'reset_co'
-        title            = 'Reset BIOS Curve Optimizer'
+        title            = 'Reset Curve Optimizer to 0'
+        plainTitle       = 'Starting Curve'
+        plainStatusText  = $coPlainStatus
+        needsBiosChange  = [bool]$coNeedsBios
         breadcrumbPills  = $coPills
         targetValuePill  = 'Disabled / 0'
-        whyShort         = 'Clean zero baseline for accurate per-core discovery.'
+        whyShort         = 'Starts from zero so each core tests cleanly.'
         liveVerifyStatus = $coVerifyStatus
         liveVerifyText   = $coVerifyText
     })
     if ($isDualCcdX3d) {
-        $cppcVerifyStatus = if ($vcacheSvcRunning -eq $true -and $gameModeEnabled -ne $false) {
-            'Verified'
-        } elseif ($vcacheSvcRunning -eq $false -or $gameModeEnabled -eq $false) {
-            'ActionNeeded'
+        if ($vcacheSvcRunning -eq $false) {
+            $cppcVerifyStatus = 'ActionNeeded'
+            $cppcVerifyText = 'Install Chipset Driver'
+            $cppcPlainStatus = 'Set to Driver in BIOS'
+            $cppcNeedsBios = $true
+        } elseif ($gameModeEnabled -eq $false) {
+            $cppcVerifyStatus = 'ActionNeeded'
+            $cppcVerifyText = 'Enable Game Mode'
+            $cppcPlainStatus = 'Turn on Windows Game Mode'
+            $cppcNeedsBios = $true
+        } elseif ($vcacheSvcRunning -eq $true) {
+            $cppcVerifyStatus = 'Verified'
+            $cppcVerifyText = '✓ V-Cache Active'
+            $cppcPlainStatus = 'Active'
+            $cppcNeedsBios = $false
+        } elseif ($stateCompleted) {
+            $cppcVerifyStatus = 'Verified'
+            $cppcVerifyText = '✓ V-Cache Ready'
+            $cppcPlainStatus = 'Active'
+            $cppcNeedsBios = $false
         } else {
-            'Info'
-        }
-        $cppcVerifyText = if ($cppcVerifyStatus -eq 'Verified') {
-            'V-Cache service & Game Mode OK'
-        } elseif ($cppcVerifyStatus -eq 'ActionNeeded') {
-            'Check AMD Chipset Driver & Game Mode'
-        } else {
-            'Set CPPC = Driver in BIOS'
+            $cppcVerifyStatus = 'ActionNeeded'
+            $cppcVerifyText = 'Set in BIOS'
+            $cppcPlainStatus = 'Set to Driver in BIOS'
+            $cppcNeedsBios = $true
         }
         $biosChecklist.Add([ordered]@{
             stepNumber       = 4
             id               = 'cppc_driver'
             title            = '3D V-Cache Game Parking'
-            breadcrumbPills  = @('Advanced', 'AMD CBS', 'SMU Common', 'CPPC Preferred Cores')
+            plainTitle       = '3D V-Cache Gaming'
+            plainStatusText  = $cppcPlainStatus
+            needsBiosChange  = [bool]$cppcNeedsBios
+            breadcrumbPills  = $cppcPills
             targetValuePill  = 'Driver'
-            whyShort         = 'Routes games onto 3D V-Cache CCD0 automatically.'
+            whyShort         = 'Keeps games running on your fast V-Cache cores.'
             liveVerifyStatus = $cppcVerifyStatus
             liveVerifyText   = $cppcVerifyText
         })
+    }
+
+    $readyCount = 0
+    $actionCount = 0
+    $needsBiosCount = 0
+    foreach ($stItem in $biosChecklist) {
+        if ($stItem.needsBiosChange) { $needsBiosCount++ }
+        if ($stItem.liveVerifyStatus -ieq 'Verified') { $readyCount++ }
+        elseif ($stItem.liveVerifyStatus -ieq 'ActionNeeded') { $actionCount++ }
+    }
+    $totalSteps = $biosChecklist.Count
+    $readinessBadge = if ($totalSteps -gt 0 -and $readyCount -eq $totalSteps) {
+        '✓ Ready'
+    } elseif ($actionCount -gt 0 -or $readyCount -gt 0) {
+        "${readyCount}/${totalSteps} Ready"
+    } else {
+        "${totalSteps} Quick BIOS Steps"
     }
 
     return [ordered]@{
         schemaVersion         = 1
         cpuName               = $cpuNameVal
         archGeneration        = $archVal
+        isZen5                = [bool]$isZen5
         isX3d                 = [bool]$isX3dVal
         isDualCcdX3d          = [bool]$isDualCcdX3d
         ccds                  = [int]$ccdsVal
@@ -838,8 +997,19 @@ function Get-Am5HardwareAdvisorReport {
         mbName                = $mbNameVal
         vendor                = $vendor
         supportsBoostOverride = [bool]$supportsBoostOverride
+        hasAsyncEclk          = [bool]$hasAsyncClockGen
+        isEclkActive          = [bool]$eclkActive
         hasThermalPptCap      = [bool]$hasThermalPptCap
         thermalPptCapW        = $thermalPptCapW
+        biosEntryKey          = $biosHelpers.biosEntryKey
+        biosAdvancedHint      = $biosHelpers.biosAdvancedHint
+        biosSaveKey           = $biosHelpers.biosSaveKey
+        needsAnyBiosChange    = [bool]($needsBiosCount -gt 0)
+        needsBiosChangeCount  = [int]$needsBiosCount
+        readyStepCount        = [int]$readyCount
+        actionNeededStepCount = [int]$actionCount
+        totalStepCount        = [int]$totalSteps
+        readinessBadgeText    = $readinessBadge
         asyncEclk             = $asyncEclkObj
         memoryAndFabric       = $memoryAndFabricObj
         x3dDualCcdParking     = $x3dDualCcdObj

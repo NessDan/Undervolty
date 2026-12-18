@@ -1167,7 +1167,11 @@ function Get-WebBiosChecklistSteps {
     $steps = [System.Collections.Generic.List[object]]::new()
     $steps.Add([ordered]@{
         stepNumber       = 1
-        title            = 'Enable DDR5 EXPO Profile'
+        id               = 'ram_expo'
+        title            = 'Enable EXPO / RAM Speed'
+        plainTitle       = 'Memory Speed'
+        plainStatusText  = if ($ramStatus -eq 'Verified') { 'Full speed active' } else { 'Turn on EXPO in BIOS' }
+        needsBiosChange  = ($ramStatus -ne 'Verified')
         breadcrumbPills  = $expoCrumbs
         targetValuePill  = $ramTarget
         whyShort         = $ramWhy
@@ -1175,50 +1179,89 @@ function Get-WebBiosChecklistSteps {
         liveVerifyText   = $ramStatusTxt
     })
 
-    $pboTarget = if ($is7000X3d) { 'Enabled • Limits: Motherboard' } else { 'Enabled • +200 MHz Boost' }
-    $pboWhy = if ($is7000X3d) { '7000X3D locks +200 MHz; PBO unlocks full boost.' } else { 'Unlocks boost headroom up to +200 MHz.' }
+    $pboTarget = if ($is7000X3d) { 'Motherboard Limits' } else { 'Enabled • +200 MHz' }
+    $pboWhy = if ($is7000X3d) { '7000X3D locks max boost; undervolting still helps.' } else { 'Lets your CPU boost higher before undervolting.' }
     $steps.Add([ordered]@{
         stepNumber       = 2
-        title            = 'Precision Boost Overdrive (PBO)'
+        id               = 'pbo_boost'
+        title            = if ($is7000X3d) { 'Enable PBO (Motherboard)' } else { 'Enable PBO & Boost' }
+        plainTitle       = 'AMD Boost'
+        plainStatusText  = if ($is7000X3d) { 'Ready (auto boost active)' } else { 'Turn on in BIOS for extra boost' }
+        needsBiosChange  = (-not $is7000X3d)
         breadcrumbPills  = $pboCrumbs
         targetValuePill  = $pboTarget
         whyShort         = $pboWhy
-        liveVerifyStatus = 'Info'
-        liveVerifyText   = 'Set in BIOS'
+        liveVerifyStatus = if ($is7000X3d) { 'Verified' } else { 'ActionNeeded' }
+        liveVerifyText   = if ($is7000X3d) { 'Auto Boost' } else { 'Enable in BIOS' }
     })
 
     $coStatus = if ($HasNonZeroInitialCo) { 'ActionNeeded' } else { 'Verified' }
     $coStatusTxt = if ($HasNonZeroInitialCo) { 'Reset to 0' } else { 'Ready (CO = 0)' }
     $steps.Add([ordered]@{
         stepNumber       = 3
-        title            = 'Reset BIOS Curve Optimizer'
+        id               = 'reset_co'
+        title            = 'Reset Curve Optimizer to 0'
+        plainTitle       = 'Starting Curve'
+        plainStatusText  = if ($HasNonZeroInitialCo) { 'Reset old undervolt to 0 first' } else { 'Clean (at stock 0)' }
+        needsBiosChange  = [bool]$HasNonZeroInitialCo
         breadcrumbPills  = $coCrumbs
-        targetValuePill  = 'Disabled / All Cores = 0'
-        whyShort         = 'Clean 0 baseline avoids double-offset tuning crashes.'
+        targetValuePill  = 'Disabled / 0'
+        whyShort         = 'Starts from zero so each core tests cleanly.'
         liveVerifyStatus = $coStatus
         liveVerifyText   = $coStatusTxt
     })
 
     if ($isDualCcdX3d) {
-        $x3dStatus = 'Info'
+        $x3dStatus = 'ActionNeeded'
         $x3dTxt = 'Set in BIOS'
         if ($null -ne $AdvisorObj) {
             $x3dObj = Get-Prop $AdvisorObj 'x3dDualCcdParking' $null
-            $svcOk = [bool](Get-Prop $x3dObj 'serviceRunning' $false)
+            $svcOk = [bool](Get-Prop $x3dObj 'vcacheServiceRunning' (Get-Prop $x3dObj 'serviceRunning' $false))
             if ($svcOk) { $x3dStatus = 'Verified'; $x3dTxt = 'Driver Active' }
         }
         $steps.Add([ordered]@{
             stepNumber       = 4
-            title            = '3D V-Cache Core Parking'
-            breadcrumbPills  = @('Advanced', 'AMD CBS', 'SMU Common', 'CPPC Preferred Cores')
+            id               = 'cppc_driver'
+            title            = '3D V-Cache Game Parking'
+            plainTitle       = '3D V-Cache Gaming'
+            plainStatusText  = if ($x3dStatus -eq 'Verified') { 'Active' } else { 'Set to Driver in BIOS' }
+            needsBiosChange  = ($x3dStatus -ne 'Verified')
+            breadcrumbPills  = @('Advanced', 'AMD CBS', 'SMU', 'CPPC Preferred Cores')
             targetValuePill  = 'Driver'
-            whyShort         = 'Parks games onto the 3D V-Cache CCD automatically.'
+            whyShort         = 'Keeps games running on your fast V-Cache cores.'
             liveVerifyStatus = $x3dStatus
             liveVerifyText   = $x3dTxt
         })
     }
 
     return ,$steps.ToArray()
+}
+
+function Get-WebBiosEntryHelpers {
+    param([string]$Vendor = 'Generic AM5')
+    switch ($Vendor) {
+        'ASUS'     { return [ordered]@{ biosEntryKey = 'Del or F2'; biosAdvancedHint = 'Press F7 for Advanced Mode'; biosSaveKey = 'F10' } }
+        'MSI'      { return [ordered]@{ biosEntryKey = 'Del';       biosAdvancedHint = 'Press F7 for Advanced Mode'; biosSaveKey = 'F10' } }
+        'Gigabyte' { return [ordered]@{ biosEntryKey = 'Del';       biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+        'ASRock'   { return [ordered]@{ biosEntryKey = 'F2';        biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+        default    { return [ordered]@{ biosEntryKey = 'Del or F2'; biosAdvancedHint = '';                           biosSaveKey = 'F10' } }
+    }
+}
+
+function Get-PocketFriendlyStepTitle {
+    param($StepObj)
+    $sid = [string](Get-Prop $StepObj 'id' '')
+    switch ($sid) {
+        'ram_expo'    { return 'Turn On Memory Speed (EXPO)' }
+        'pbo_boost'   { return 'Turn On AMD Boost (PBO)' }
+        'reset_co'    { return 'Set Curve Optimizer to 0' }
+        'cppc_driver' { return '3D V-Cache = Driver' }
+        default {
+            $t = [string](Get-Prop $StepObj 'title' '')
+            if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
+            return [string](Get-Prop $StepObj 'plainTitle' 'BIOS Step')
+        }
+    }
 }
 
 function Get-WebHardwareAdvisor {
@@ -1237,8 +1280,11 @@ function Get-WebHardwareAdvisor {
     }
     $mbVendor = [string](Get-Prop $hwSt 'mbVendor' '')
     $mbName = [string](Get-Prop $hwSt 'mbName' '')
-    if ([string]::IsNullOrWhiteSpace($mbVendor) -and $null -ne $BoardInfo) { $mbVendor = [string](Get-Prop $BoardInfo 'mbVendor' '') }
-    if ([string]::IsNullOrWhiteSpace($mbName) -and $null -ne $BoardInfo) { $mbName = [string](Get-Prop $BoardInfo 'mbName' 'AM5 Motherboard') }
+    if ([string]::IsNullOrWhiteSpace($mbVendor) -and [string]::IsNullOrWhiteSpace($mbName) -and $null -ne $BoardInfo) {
+        $mbVendor = [string](Get-Prop $BoardInfo 'mbVendor' '')
+        $mbName = [string](Get-Prop $BoardInfo 'mbName' 'AM5 Motherboard')
+    }
+    if ([string]::IsNullOrWhiteSpace($mbName)) { $mbName = 'AM5 Motherboard' }
     $vendor = if ($null -ne $BiosGuide -and -not [string]::IsNullOrWhiteSpace([string]$BiosGuide.Vendor)) {
         [string]$BiosGuide.Vendor
     } elseif ($null -ne $RamAdvisory -and -not [string]::IsNullOrWhiteSpace([string]$RamAdvisory['vendor'])) {
@@ -1257,8 +1303,10 @@ function Get-WebHardwareAdvisor {
         $ccds = if ($physCores -gt 8 -or $cpuName -imatch '9900|9950|7900|7950') { 2 } else { 1 }
     }
     $bclkMhz = ConvertTo-SafeBclkMhz -Value (Get-Prop $hwSt 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0)) -Default 100.0
-    $isZen5 = ([string](Get-Prop $hwSt 'archGeneration' '') -ieq 'Zen5') -or ($cpuName -imatch 'Ryzen\s+[579]\s+9\d{3}')
-    $hasNonZeroCo = [bool](Get-Prop $hwSt 'hasNonZeroInitialCo' $false)
+    $archGenSt = [string](Get-Prop $hwSt 'archGeneration' '')
+    $isZen5 = ($archGenSt -ieq 'Zen5') -or ($cpuName -imatch 'Ryzen\s+[579]\s+9\d{3}')
+    $hasNonZeroCoRaw = Get-Prop $hwSt 'hasNonZeroInitialCo' $null
+    $hasNonZeroCo = ($null -ne $hasNonZeroCoRaw -and [bool]$hasNonZeroCoRaw)
 
     $pboMode = [string](Get-Prop $pboSt 'selectedName' '')
     $hasThermalPptCap = ($pboMode -like 'ThermalStepped_*')
@@ -1275,12 +1323,14 @@ function Get-WebHardwareAdvisor {
             if ($advCmd.Parameters.ContainsKey('LiveIdentity') -and $null -ne $LiveIdentity) { $splat['LiveIdentity'] = $LiveIdentity }
             if ($advCmd.Parameters.ContainsKey('RamAdvisory') -and $null -ne $RamAdvisory) { $splat['RamAdvisory'] = $RamAdvisory }
             if ($advCmd.Parameters.ContainsKey('CpuName') -and -not [string]::IsNullOrWhiteSpace($cpuName)) { $splat['CpuName'] = $cpuName }
+            if ($advCmd.Parameters.ContainsKey('ArchGeneration') -and -not [string]::IsNullOrWhiteSpace($archGenSt)) { $splat['ArchGeneration'] = $archGenSt }
             if ($advCmd.Parameters.ContainsKey('MbVendor') -and -not [string]::IsNullOrWhiteSpace($mbVendor)) { $splat['MbVendor'] = $mbVendor }
             if ($advCmd.Parameters.ContainsKey('MbName') -and -not [string]::IsNullOrWhiteSpace($mbName)) { $splat['MbName'] = $mbName }
             if ($advCmd.Parameters.ContainsKey('BclkMhz')) { $splat['BclkMhz'] = $bclkMhz }
             if ($advCmd.Parameters.ContainsKey('PhysicalCores') -and $physCores -gt 0) { $splat['PhysicalCores'] = $physCores }
             if ($advCmd.Parameters.ContainsKey('Ccds') -and $ccds -gt 0) { $splat['Ccds'] = $ccds }
             if ($advCmd.Parameters.ContainsKey('IsX3d')) { $splat['IsX3d'] = $isX3d }
+            if ($advCmd.Parameters.ContainsKey('HasNonZeroCo') -and $null -ne $hasNonZeroCoRaw) { $splat['HasNonZeroCo'] = [bool]$hasNonZeroCoRaw }
             if ($advCmd.Parameters.ContainsKey('SkipLiveSystemQueries')) { $splat['SkipLiveSystemQueries'] = $true }
             $rawAdv = & $advCmd @splat
         } catch {
@@ -1288,76 +1338,144 @@ function Get-WebHardwareAdvisor {
         }
     }
 
+    $resolvedVendor = if ($null -ne $rawAdv -and -not [string]::IsNullOrWhiteSpace([string](Get-Prop $rawAdv 'vendor' ''))) {
+        [string](Get-Prop $rawAdv 'vendor' $vendor)
+    } else {
+        $vendor
+    }
+    $fallbackHelpers = Get-WebBiosEntryHelpers -Vendor $resolvedVendor
+    $isDualCcdX3d = if ($null -ne $rawAdv) {
+        [bool](Get-Prop $rawAdv 'isDualCcdX3d' $false)
+    } else {
+        ($isX3d -and $ccds -ge 2) -or ($cpuName -imatch '7900X3D|7950X3D|9900X3D|9950X3D')
+    }
+    $hasAsyncEclk = if ($null -ne $rawAdv) {
+        [bool](Get-Prop $rawAdv 'hasAsyncEclk' $false)
+    } else {
+        ($mbName -imatch 'CROSSHAIR\s+X[68]70E|STRIX\s+(B650E|X670E|X870E)-E|\bTAICHI\b|AORUS\s+MASTER|AORUS\s+TACHYON|MEG\s+X[68]70E\s+(ACE|GODLIKE)') -or ($bclkMhz -ge 101.0)
+    }
+    $isEclkActive = if ($null -ne $rawAdv) { [bool](Get-Prop $rawAdv 'isEclkActive' ($bclkMhz -ge 101.0)) } else { ($bclkMhz -ge 101.0) }
+
     $unlocksOut = @()
     if ($null -ne $rawAdv) {
-        $rawUnlocks = @(Get-Prop $rawAdv 'unlocks' @())
-        if ($rawUnlocks.Count -gt 0) {
-            $unlocksOut = $rawUnlocks
-        }
-    }
-    if ($unlocksOut.Count -eq 0) {
-        $asyncMatch = ($mbName -imatch 'CROSSHAIR\s+X[68]70E|STRIX\s+(B650E|X670E|X870E)-E|TAICHI|AORUS\s+MASTER|AORUS\s+TACHYON|MEG\s+X[68]70E\s+(ACE|GODLIKE)') -or ($bclkMhz -ge 101.0)
+        $unlocksOut = @(Get-Prop $rawAdv 'unlocks' @())
+    } else {
+        # Fallback with strict Blissful Ignorance filtering (matches HardwareAdvisor.ps1)
         $is7000X3d = ($cpuName -imatch '7\d{3}X3D')
-        $isDualCcdX3d = ($isX3d -and $ccds -ge 2) -or ($cpuName -imatch '7900X3D|7950X3D|9900X3D|9950X3D')
         $mtsVal = if ($null -ne $RamAdvisory) { [int](Get-Prop $RamAdvisory 'configuredMts' 0) } else { 0 }
         $unlocksList = [System.Collections.Generic.List[object]]::new()
+        if ($hasAsyncEclk) {
+            $unlocksList.Add([ordered]@{
+                id           = 'async_eclk'
+                title        = 'Async eCLK / BCLK2'
+                badgeText    = if ($isEclkActive) { "Active (${bclkMhz} MHz)" } else { 'Free Boost' }
+                status       = if ($isEclkActive) { 'Active' } else { 'Opportunity' }
+                isActionable = (-not $isEclkActive)
+                shortSummary = if ($isEclkActive) { 'Async eCLK active; PCIe & NVMe stay at 100.' } else { 'Board supports safe +2-5% external clock boost.' }
+            })
+        }
         $unlocksList.Add([ordered]@{
-            id           = 'async_eclk'
-            title        = 'Async eCLK / BCLK2'
-            badgeText    = if ($bclkMhz -ge 101.0) { "Active (${bclkMhz} MHz)" } elseif ($asyncMatch) { 'Free Boost' } else { 'Sync Board' }
-            status       = if ($bclkMhz -ge 101.0) { 'Active' } elseif ($asyncMatch) { 'Opportunity' } else { 'SafeInfo' }
-            shortSummary = if ($bclkMhz -ge 101.0) { 'Async eCLK active; PCIe & NVMe stay safely at 100 MHz.' } elseif ($asyncMatch) { 'Board has external clock gen — safe +2-5% BCLK2 boost.' } else { 'Keep BCLK at 100.0 MHz to protect NVMe drives.' }
-        })
-        $unlocksList.Add([ordered]@{
-            id           = 'ddr5_1to1'
+            id           = 'ddr5_uclk_fclk'
             title        = 'DDR5 1:1 UCLK & FCLK'
-            badgeText    = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { "Active (${mtsVal} MT/s)" } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Enable EXPO' } else { 'Check 1:1' }
-            status       = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'Active' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Warning' } else { 'SafeInfo' }
-            shortSummary = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'DDR5 speed sits in the low-latency 1:1 UCLK sweet spot.' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Running at stock 4800 JEDEC; turn on EXPO in BIOS.' } else { 'Keep UCLK=MEMCLK 1:1 and VSOC <= 1.25V.' }
+            badgeText    = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { "Active (${mtsVal})" } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Enable EXPO' } else { 'Check EXPO' }
+            status       = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'Active' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Opportunity' } else { 'SafeInfo' }
+            isActionable = ($mtsVal -gt 0 -and $mtsVal -le 4800)
+            shortSummary = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'Memory running fast in 1:1 sweet spot.' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Running slow stock speed; turn on EXPO.' } else { 'Turn on EXPO in BIOS for full speed.' }
         })
+        if ($isDualCcdX3d) {
+            $unlocksList.Add([ordered]@{
+                id           = 'x3d_dual_ccd_parking'
+                title        = 'Dual-CCD 3D V-Cache Parking'
+                badgeText    = 'Set CPPC Driver'
+                status       = 'Opportunity'
+                isActionable = $true
+                shortSummary = 'Set BIOS CPPC = Driver for 3D V-Cache games.'
+            })
+        }
+        if ($isZen5) {
+            $unlocksList.Add([ordered]@{
+                id           = 'zen5_curve_shaper'
+                title        = 'Zen 5 Curve Shaper'
+                badgeText    = 'Zen 5 Bonus'
+                status       = 'Opportunity'
+                isActionable = $true
+                shortSummary = 'Zen 5 bonus for extra voltage headroom.'
+            })
+        }
         $unlocksList.Add([ordered]@{
-            id           = 'zen5_curve_shaper'
-            title        = 'Zen 5 Curve Shaper'
-            badgeText    = if ($isZen5) { 'Supported' } else { 'Zen 5 Only' }
-            status       = if ($isZen5) { 'Opportunity' } else { 'SafeInfo' }
-            shortSummary = if ($isZen5) { 'Add -10 to -15 High/Max Freq shaping on top of CO.' } else { 'Per-core Curve Optimizer is the primary lever on Zen 4.' }
-        })
-        $unlocksList.Add([ordered]@{
-            id           = 'x3d_dual_ccd'
-            title        = 'Dual-CCD V-Cache Parking'
-            badgeText    = if ($isDualCcdX3d) { 'Check CPPC' } else { 'Single CCD' }
-            status       = if ($isDualCcdX3d) { 'Opportunity' } else { 'SafeInfo' }
-            shortSummary = if ($isDualCcdX3d) { 'Set CPPC Preferred Cores = Driver + Windows Game Mode.' } else { 'Single-CCD chip has zero cross-CCD game scheduling penalty.' }
-        })
-        $unlocksList.Add([ordered]@{
-            id           = 'pbo_power'
-            title        = 'PBO Boost & Power Envelope'
-            badgeText    = if ($hasThermalPptCap) { "PPT Cap (${thermalPptCapW}W)" } elseif ($is7000X3d) { 'Locked FMax' } else { '+200 MHz Ready' }
+            id           = 'pbo_power_envelope'
+            title        = 'PBO Boost & Power Mode'
+            badgeText    = if ($hasThermalPptCap) { "${thermalPptCapW}W Cap" } elseif ($is7000X3d) { 'Locked FMax' } else { '+200 MHz' }
             status       = if ($hasThermalPptCap) { 'Warning' } elseif ($is7000X3d) { 'SafeInfo' } else { 'Opportunity' }
-            shortSummary = if ($hasThermalPptCap) { 'Thermal step-down cap active; unlock Motherboard Auto if cool.' } elseif ($is7000X3d) { '7000X3D locks +200 MHz override; use PBO Motherboard limits.' } else { 'Set PBO Enabled + +200 MHz Boost Override in BIOS.' }
+            isActionable = ($hasThermalPptCap -or (-not $is7000X3d))
+            shortSummary = if ($hasThermalPptCap) { 'Power capped; unlock Auto if temps stay cool.' } elseif ($is7000X3d) { '7000X3D locks boost; undervolting still adds speed.' } else { 'Turn on AMD Boost for extra speed.' }
         })
         $unlocksOut = $unlocksList.ToArray()
     }
 
-    $checklist = Get-WebBiosChecklistSteps -CpuName $cpuName -IsX3d $isX3d -Ccds $ccds -Vendor $vendor `
-        -RamAdvisory $RamAdvisory -HasNonZeroInitialCo $hasNonZeroCo -AdvisorObj $rawAdv
+    $checklist = @()
+    if ($null -ne $rawAdv) {
+        $checklist = @(Get-Prop $rawAdv 'biosChecklist' @())
+    }
+    if ($checklist.Count -eq 0) {
+        $checklist = Get-WebBiosChecklistSteps -CpuName $cpuName -IsX3d $isX3d -Ccds $ccds -Vendor $resolvedVendor `
+            -RamAdvisory $RamAdvisory -HasNonZeroInitialCo $hasNonZeroCo -AdvisorObj $rawAdv
+    }
+
+    $biosEntryKey = if ($null -ne $rawAdv -and -not [string]::IsNullOrWhiteSpace([string](Get-Prop $rawAdv 'biosEntryKey' ''))) {
+        [string](Get-Prop $rawAdv 'biosEntryKey' $fallbackHelpers.biosEntryKey)
+    } else {
+        $fallbackHelpers.biosEntryKey
+    }
+    $biosAdvancedHint = if ($null -ne $rawAdv -and $null -ne $rawAdv['biosAdvancedHint']) {
+        [string]$rawAdv['biosAdvancedHint']
+    } else {
+        $fallbackHelpers.biosAdvancedHint
+    }
+    $biosSaveKey = if ($null -ne $rawAdv -and -not [string]::IsNullOrWhiteSpace([string](Get-Prop $rawAdv 'biosSaveKey' ''))) {
+        [string](Get-Prop $rawAdv 'biosSaveKey' $fallbackHelpers.biosSaveKey)
+    } else {
+        $fallbackHelpers.biosSaveKey
+    }
+
+    $needsBiosCount = 0
+    $readyCount = 0
+    $actionCount = 0
+    foreach ($cStep in $checklist) {
+        if ([bool](Get-Prop $cStep 'needsBiosChange' $false)) { $needsBiosCount++ }
+        $stS = [string](Get-Prop $cStep 'liveVerifyStatus' '')
+        if ($stS -ieq 'Verified') { $readyCount++ }
+        elseif ($stS -ieq 'ActionNeeded') { $actionCount++ }
+    }
 
     return [ordered]@{
-        vendor             = $vendor
-        mbName             = $mbName
-        cpuName            = $cpuName
-        isX3d              = $isX3d
-        ccds               = $ccds
-        isZen5             = $isZen5
-        hasThermalPptCap   = $hasThermalPptCap
-        thermalPptCapW     = $thermalPptCapW
-        asyncEclk          = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'asyncEclk' $null } else { $null }
-        memoryAndFabric    = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'memoryAndFabric' $null } else { $null }
-        x3dDualCcdParking  = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'x3dDualCcdParking' $null } else { $null }
-        zen5CurveShaper    = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'zen5CurveShaper' $null } else { $null }
-        pboAndPower        = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'pboAndPower' $null } else { $null }
-        unlocks            = $unlocksOut
-        biosChecklist      = $checklist
+        vendor                = $resolvedVendor
+        mbName                = $mbName
+        cpuName               = $cpuName
+        isX3d                 = $isX3d
+        isDualCcdX3d          = $isDualCcdX3d
+        ccds                  = $ccds
+        isZen5                = $isZen5
+        hasAsyncEclk          = $hasAsyncEclk
+        isEclkActive          = $isEclkActive
+        hasThermalPptCap      = $hasThermalPptCap
+        thermalPptCapW        = $thermalPptCapW
+        biosEntryKey          = $biosEntryKey
+        biosAdvancedHint      = $biosAdvancedHint
+        biosSaveKey           = $biosSaveKey
+        needsAnyBiosChange    = ($needsBiosCount -gt 0)
+        needsBiosChangeCount  = $needsBiosCount
+        readyStepCount        = $readyCount
+        actionNeededStepCount = $actionCount
+        totalStepCount        = $checklist.Count
+        readinessBadgeText    = if ($null -ne $rawAdv -and -not [string]::IsNullOrWhiteSpace([string](Get-Prop $rawAdv 'readinessBadgeText' ''))) { [string](Get-Prop $rawAdv 'readinessBadgeText' '') } else { "${readyCount}/$($checklist.Count) Ready" }
+        asyncEclk             = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'asyncEclk' $null } else { $null }
+        memoryAndFabric       = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'memoryAndFabric' $null } else { $null }
+        x3dDualCcdParking     = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'x3dDualCcdParking' $null } else { $null }
+        zen5CurveShaper       = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'zen5CurveShaper' $null } else { $null }
+        pboAndPower           = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'pboAndPower' $null } else { $null }
+        unlocks               = $unlocksOut
+        biosChecklist         = $checklist
     }
 }
 
@@ -1372,59 +1490,90 @@ function Format-BiosPocketHtml {
     $hw  = Get-Prop $StatusPayload 'hardware' $null
     $cpuName = [string](Get-Prop $hw 'cpuName' (Get-Prop $StatusPayload 'liveCpuName' 'AMD Ryzen AM5'))
     $mbName  = [string](Get-Prop $hw 'mbName' (Get-Prop $adv 'mbName' 'AM5 Motherboard'))
-    $vendor  = [string](Get-Prop $bg 'vendor' (Get-Prop $adv 'vendor' 'AM5'))
-    $entryKey = [string](Get-Prop $bg 'entryKey' 'Del / F2')
-    $saveKey  = [string](Get-Prop $bg 'saveKey' 'F10')
+    $vendor  = [string](Get-Prop $adv 'vendor' (Get-Prop $bg 'vendor' 'AM5'))
+    $helpers = Get-WebBiosEntryHelpers -Vendor $vendor
+    $entryKey = [string](Get-Prop $adv 'biosEntryKey' '')
+    if ([string]::IsNullOrWhiteSpace($entryKey)) { $entryKey = $helpers.biosEntryKey }
+    $advHint = [string](Get-Prop $adv 'biosAdvancedHint' '')
+    if ($null -eq $adv -or $null -eq $adv['biosAdvancedHint']) { $advHint = $helpers.biosAdvancedHint }
+    $saveKey = [string](Get-Prop $adv 'biosSaveKey' (Get-Prop $bg 'saveKey' $helpers.biosSaveKey))
+    if ([string]::IsNullOrWhiteSpace($saveKey)) { $saveKey = 'F10' }
+
+    $sbEnter = [System.Text.StringBuilder]::new()
+    [void]$sbEnter.AppendLine('<div class="bp-enter-pill"><span class="bp-enter-num">1</span><span class="bp-enter-txt">Restart PC</span></div>')
+    [void]$sbEnter.AppendLine("<div class=`"bp-enter-pill`"><span class=`"bp-enter-num`">2</span><span class=`"bp-enter-txt`">Tap <kbd class=`"bp-kbd`">$(& $enc $entryKey)</kbd> repeatedly</span></div>")
+    if (-not [string]::IsNullOrWhiteSpace($advHint)) {
+        [void]$sbEnter.AppendLine('<div class="bp-enter-pill"><span class="bp-enter-num">3</span><span class="bp-enter-txt">Press <kbd class="bp-kbd">F7</kbd> (Advanced Mode)</span></div>')
+    }
 
     $steps = @(Get-Prop $adv 'biosChecklist' @())
     $sbSteps = [System.Text.StringBuilder]::new()
     foreach ($stItem in $steps) {
         $num = [int](Get-Prop $stItem 'stepNumber' 1)
-        $title = & $enc (Get-Prop $stItem 'title' '')
+        $title = & $enc (Get-PocketFriendlyStepTitle -StepObj $stItem)
         $tgt = & $enc (Get-Prop $stItem 'targetValuePill' '')
-        $why = & $enc (Get-Prop $stItem 'whyShort' '')
+        $plainSt = [string](Get-Prop $stItem 'plainStatusText' '')
+        $whyRaw = if (-not [string]::IsNullOrWhiteSpace($plainSt)) { $plainSt } else { [string](Get-Prop $stItem 'whyShort' '') }
+        $why = & $enc $whyRaw
         $stCode = [string](Get-Prop $stItem 'liveVerifyStatus' 'Info')
-        $stTxt = & $enc (Get-Prop $stItem 'liveVerifyText' 'Set in BIOS')
-        $stCls = if ($stCode -eq 'Verified') { 'ok' } elseif ($stCode -eq 'ActionNeeded') { 'warn' } else { 'info' }
+        $needsChg = [bool](Get-Prop $stItem 'needsBiosChange' ($stCode -eq 'ActionNeeded'))
+        $stCls = if ($stCode -eq 'Verified') { 'ok' } elseif ($needsChg -or $stCode -eq 'ActionNeeded') { 'warn' } else { 'info' }
+        $stTxtRaw = if ($stCode -eq 'Verified') { 'Already OK' } elseif ($needsChg -or $stCode -eq 'ActionNeeded') { 'Set in BIOS' } else { 'Verify' }
+        $stTxt = & $enc $stTxtRaw
         $crumbs = @(Get-Prop $stItem 'breadcrumbPills' @())
         $crumbHtml = (@($crumbs | ForEach-Object { "<span class=`"bp-crumb`">$(& $enc $_)</span>" }) -join '<span class="bp-sep">&rsaquo;</span>')
-        [void]$sbSteps.AppendLine("<div class=`"bp-step`" data-step-key=`"step-$num`" onclick=`"togglePocketCheck('step-$num')`"><div class=`"bp-step-top`"><div class=`"bp-step-title`"><span class=`"bp-num`">$num</span><span>$title</span></div><span class=`"bp-status $stCls`">$stTxt</span></div><div class=`"bp-crumbs`">$crumbHtml</div><div class=`"bp-target`">$tgt</div><div class=`"bp-why`">$why</div></div>")
+        [void]$sbSteps.AppendLine("<div class=`"bp-step`" role=`"checkbox`" aria-checked=`"false`" tabindex=`"0`" data-step-key=`"step-$num`" data-step-num=`"$num`" data-orig-status-text=`"$stTxt`" data-orig-status-cls=`"$stCls`" onclick=`"togglePocketCheck('step-$num')`" onkeydown=`"onPocketCardKey(event, 'step-$num')`"><div class=`"bp-step-top`"><div class=`"bp-step-title`"><span class=`"bp-num`">$num</span><span>$title</span></div><span class=`"bp-status $stCls`">$stTxt</span></div><div class=`"bp-crumbs`">$crumbHtml</div><div class=`"bp-target`">$tgt</div><div class=`"bp-why`">$why</div></div>")
     }
 
-    $hwBarHtml = "<strong>$(& $enc $cpuName)</strong> &bull; $(& $enc $mbName) <span class=`"bp-key-pill`">BIOS: $(& $enc $vendor) ($(& $enc $entryKey)) &bull; Save $(& $enc $saveKey)</span>"
+    $hwBarHtml = "<div class=`"bp-hw-cpu`">$(& $enc $cpuName)</div><div class=`"bp-hw-mb`">$(& $enc $mbName)</div>"
+
+    $coPathRaw = [string](Get-Prop $bg 'curveOptimizerPath' 'Precision Boost Overdrive -> Curve Optimizer')
+    $coPathSegs = @($coPathRaw -split '\s*(?:->|→|›)\s*' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($coPathSegs.Count -eq 0) { $coPathSegs = @('Precision Boost Overdrive', 'Curve Optimizer') }
+    $coPathHtml = ((@($coPathSegs | ForEach-Object { "<span class=`"bp-crumb`">$(& $enc $_)</span>" }) -join '<span class="bp-sep">&rsaquo;</span>') + '<span class="bp-sep">&rsaquo;</span><span class="bp-crumb bp-crumb-end">Per Core</span>')
 
     $stCode = [string](Get-Prop $StatusPayload 'status' 'IDLE')
     $cpuMis = [bool](Get-Prop $StatusPayload 'cpuMismatchWithSavedState' $false)
     $coresArr = @(Get-Prop $StatusPayload 'cores' @())
     $verCores = @($coresArr | Where-Object { $null -ne (Get-Prop $_ 'finalCo' $null) })
+    $hasFinalCores = ($stCode -eq 'COMPLETED' -and (-not $cpuMis) -and $verCores.Count -gt 0)
     $sbCo = [System.Text.StringBuilder]::new()
-    if ($stCode -eq 'COMPLETED' -and (-not $cpuMis) -and $verCores.Count -gt 0) {
+    if ($hasFinalCores) {
         foreach ($c in $verCores) {
             $lc = [int](Get-Prop $c 'logicalCore' 0)
             $fc = [int](Get-Prop $c 'finalCo' 0)
             $isPos = ($fc -gt 0)
-            $valTxt = "$(if ($isPos) { 'Pos' } else { 'Neg' }) $([Math]::Abs($fc))"
+            $valTxt = "$(if ($isPos) { 'Positive' } else { 'Negative' }) $([Math]::Abs($fc))"
             $posCls = if ($isPos) { ' pos' } else { '' }
-            [void]$sbCo.AppendLine("<div class=`"bp-co-card`" data-core-key=`"core-$lc`" onclick=`"togglePocketCheck('core-$lc')`"><span class=`"bp-co-core`">Core $lc</span><span class=`"bp-co-val$posCls`">$valTxt</span></div>")
+            [void]$sbCo.AppendLine("<div class=`"bp-co-card`" role=`"checkbox`" aria-checked=`"false`" tabindex=`"0`" data-core-key=`"core-$lc`" onclick=`"togglePocketCheck('core-$lc')`" onkeydown=`"onPocketCardKey(event, 'core-$lc')`"><div class=`"bp-co-top`"><span class=`"bp-co-core`">Core $lc</span><span class=`"bp-co-chk`" aria-hidden=`"true`">&#x2713;</span></div><div class=`"bp-co-val$posCls`">$valTxt</div></div>")
         }
     }
 
-    $unlocksArr = @(Get-Prop $adv 'unlocks' @())
-    $sbUnl = [System.Text.StringBuilder]::new()
-    foreach ($u in $unlocksArr) {
-        $uTitle = & $enc (Get-Prop $u 'title' '')
-        $uBadge = & $enc (Get-Prop $u 'badgeText' '')
-        $uSub = & $enc (Get-Prop $u 'shortSummary' '')
-        $uSt = [string](Get-Prop $u 'status' 'SafeInfo')
-        $uCls = if ($uSt -eq 'Active') { 'ok' } elseif ($uSt -eq 'Warning') { 'warn' } elseif ($uSt -eq 'Opportunity') { 'info' } else { '' }
-        [void]$sbUnl.AppendLine("<div class=`"bp-unlock-row`"><span class=`"bp-unlock-title`">$uTitle</span><span class=`"bp-status $uCls`">$uBadge</span><div class=`"bp-unlock-sub`">$uSub</div></div>")
-    }
+    $prepCounterTxt = "0 of $($steps.Count) Done"
+    $finalCounterTxt = if ($hasFinalCores) { "0 of $($verCores.Count) Cores Entered" } else { '0 of 0 Cores Entered' }
+    $saveKeyEnc = & $enc $saveKey
+    $finishCalmHtml = "When finished, press <kbd class=`"bp-kbd`">$saveKeyEnc</kbd> to Save &amp; Restart"
+    $initialMode = if ($hasFinalCores) { 'final' } else { 'prep' }
 
     $out = $BaseHtml.Replace('<body data-initial-view="dashboard">', '<body class="view-bios" data-initial-view="bios">')
+    $out = $out.Replace('<section id="biosPocketView" data-bp-mode="prep" data-save-key="F10" aria-label="BIOS Pocket Guide">', "<section id=`"biosPocketView`" data-bp-mode=`"$initialMode`" data-save-key=`"$saveKeyEnc`" aria-label=`"BIOS Pocket Guide`">")
+    if ($hasFinalCores) {
+        $out = $out.Replace('<span class="badge warn" id="bpReadinessBadge">Before Tuning</span>', '<span class="badge ok" id="bpReadinessBadge">Final Tune Ready</span>')
+        $out = $out.Replace('<button class="bp-mode-btn active" id="bpModePrepBtn" type="button" role="tab" aria-selected="true" data-bp-mode="prep"', '<button class="bp-mode-btn" id="bpModePrepBtn" type="button" role="tab" aria-selected="false" data-bp-mode="prep"')
+        $out = $out.Replace('<button class="bp-mode-btn" id="bpModeFinalBtn" type="button" role="tab" aria-selected="false" data-bp-mode="final"', '<button class="bp-mode-btn active" id="bpModeFinalBtn" type="button" role="tab" aria-selected="true" data-bp-mode="final"')
+        $out = $out.Replace('<span class="bp-mode-sub" id="bpModeFinalSub">After Tune</span>', "<span class=`"bp-mode-sub`" id=`"bpModeFinalSub`">$($verCores.Count) Cores Ready</span>")
+        $out = $out.Replace('<div class="bp-panel bp-no-final" id="bpFinalPanel"', '<div class="bp-panel" id="bpFinalPanel"')
+    }
     $out = $out.Replace('<!--BIOS_POCKET_HW_SLOT-->', $hwBarHtml)
+    $out = $out.Replace('<!--BIOS_POCKET_VENDOR_SLOT-->', (& $enc $vendor))
+    $out = $out.Replace('<!--BIOS_POCKET_ENTER_SLOT-->', $sbEnter.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_PREP_COUNTER_SLOT-->', $prepCounterTxt)
     $out = $out.Replace('<!--BIOS_POCKET_STEPS_SLOT-->', $sbSteps.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_PREP_FINISH_SLOT-->', $finishCalmHtml)
+    $out = $out.Replace('<!--BIOS_POCKET_CO_PATH_SLOT-->', $coPathHtml)
+    $out = $out.Replace('<!--BIOS_POCKET_FINAL_COUNTER_SLOT-->', $finalCounterTxt)
     $out = $out.Replace('<!--BIOS_POCKET_CO_SLOT-->', $sbCo.ToString())
-    $out = $out.Replace('<!--BIOS_POCKET_UNLOCKS_SLOT-->', $sbUnl.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_FINAL_FINISH_SLOT-->', $finishCalmHtml)
     return $out
 }
 
@@ -2676,42 +2825,92 @@ $script:SpaHtml = @'
   body.view-bios #dashboardView { display: none; }
   body.view-bios #biosPocketView { display: block; }
   body.view-bios .shell { max-width: 740px; }
-  .bp-hero { background: var(--surface); border: 1px solid rgba(251,191,36,.42); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px; }
-  .bp-hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  body.view-bios .topbar .badges { display: none; }
+  body.view-bios .topbar .subtitle { display: none; }
+  body.view-bios .topbar { padding-bottom: 12px; margin-bottom: 14px; gap: 10px; }
+  .bp-hero { background: var(--surface); border: 1px solid rgba(251,191,36,.36); border-radius: 14px; padding: 15px 16px; margin-bottom: 12px; }
+  .bp-hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
   .bp-hero h2 { margin: 0; font-size: 19px; letter-spacing: -.02em; color: #f8fafc; }
-  .bp-hw-bar { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .bp-hw-bar { font-size: 13.5px; color: #cbd5e1; line-height: 1.4; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+  .bp-hw-cpu { font-weight: 700; color: #f1f5f9; }
+  .bp-hw-mb { font-size: 12.5px; color: var(--muted); }
   .bp-key-pill { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: rgba(56,189,248,.14); border: 1px solid rgba(56,189,248,.4); color: #bae6fd; max-width: 100%; white-space: normal; word-break: break-word; line-height: 1.35; }
-  .bp-offline-note { margin-top: 10px; padding: 8px 11px; border-radius: 9px; font-size: 12.5px; font-weight: 600; background: rgba(52,211,153,.10); border: 1px solid rgba(52,211,153,.35); color: #a7f3d0; }
-  .bp-offline-note.rebooting { background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.45); color: #bae6fd; }
-  .bp-sec-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 16px 2px 10px; }
-  .bp-sec-hdr h3 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .bp-step { cursor: pointer; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; margin-bottom: 11px; transition: border-color .14s ease-out, background-color .14s ease-out, opacity .14s ease-out; user-select: none; -webkit-tap-highlight-color: transparent; }
+  .bp-offline-note { margin-top: 10px; padding: 8px 11px; border-radius: 9px; font-size: 12.5px; font-weight: 600; background: rgba(52,211,153,.09); border: 1px solid rgba(52,211,153,.32); color: #a7f3d0; line-height: 1.4; }
+  .bp-offline-note.rebooting { background: rgba(56,189,248,.13); border-color: rgba(56,189,248,.42); color: #bae6fd; }
+  .bp-enter-card { background: var(--surface); border: 1px solid rgba(56,189,248,.34); border-radius: 14px; padding: 13px 15px; margin-bottom: 12px; }
+  .bp-enter-hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .bp-enter-title { font-size: 14px; font-weight: 800; color: #f8fafc; letter-spacing: -.01em; }
+  .bp-enter-pills { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 8px; }
+  .bp-enter-pill { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); font-size: 13.5px; font-weight: 600; color: #f1f5f9; min-width: 0; }
+  .bp-enter-num { width: 24px; height: 24px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; background: rgba(56,189,248,.16); border: 1px solid rgba(56,189,248,.48); color: #7dd3fc; font-variant-numeric: tabular-nums; }
+  .bp-enter-txt { min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
+  .bp-kbd { display: inline-block; padding: 1px 7px; border-radius: 6px; background: #1e293b; border: 1px solid #475569; border-bottom-width: 2px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12.5px; font-weight: 800; color: #fef08a; line-height: 1.3; vertical-align: baseline; }
+  .bp-mode-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 5px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); margin: 14px 0 12px; }
+  .bp-mode-btn { cursor: pointer; border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: 10px; min-height: 54px; padding: 8px 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; text-align: center; transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; min-width: 0; max-width: 100%; -webkit-tap-highlight-color: transparent; }
+  .bp-mode-btn:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .bp-mode-btn.active { background: linear-gradient(135deg, rgba(14,165,233,.24), rgba(56,189,248,.14)); border-color: rgba(56,189,248,.68); color: #f8fafc; box-shadow: inset 0 0 0 1px rgba(56,189,248,.22); }
+  .bp-mode-btn[data-bp-mode="final"].active { background: linear-gradient(135deg, rgba(52,211,153,.22), rgba(16,185,129,.12)); border-color: rgba(52,211,153,.68); color: #ecfdf5; box-shadow: inset 0 0 0 1px rgba(52,211,153,.22); }
+  .bp-mode-title { font-size: 13px; font-weight: 800; line-height: 1.25; overflow-wrap: anywhere; }
+  .bp-mode-sub { font-size: 11px; font-weight: 600; opacity: .82; }
+  .bp-panel { display: none; }
+  #biosPocketView[data-bp-mode="prep"] #bpPrepPanel { display: block; }
+  #biosPocketView[data-bp-mode="final"] #bpFinalPanel { display: block; }
+  #bpFinalPanel.bp-no-final #bpFinalActionRow,
+  #bpFinalPanel.bp-no-final #bpFinalCoGrid,
+  #bpFinalPanel.bp-no-final #bpFinalFinishBar { display: none; }
+  #bpFinalPanel.bp-no-final #bpFinalEmptyCard { display: block; }
+  #bpFinalPanel:not(.bp-no-final) #bpFinalEmptyCard { display: none; }
+  .bp-sec-hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin: 12px 2px 10px; }
+  .bp-progress-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 800; font-variant-numeric: tabular-nums; background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.42); color: #bae6fd; transition: background-color .15s ease-out, border-color .15s ease-out, color .15s ease-out; }
+  .bp-progress-pill.done { background: rgba(52,211,153,.18); border-color: rgba(52,211,153,.72); color: #6ee7b7; }
+  .bp-step { cursor: pointer; min-height: 60px; background: var(--surface); border: 1.5px solid var(--border); border-radius: 14px; padding: 15px 16px; margin-bottom: 11px; transition: border-color .14s ease-out, background-color .14s ease-out, transform .12s ease-out; user-select: none; -webkit-tap-highlight-color: transparent; }
   .bp-step:hover { border-color: rgba(56,189,248,.55); background: #151e30; }
-  .bp-step.checked { border-color: rgba(52,211,153,.55); background: rgba(52,211,153,.07); }
-  .bp-step.checked .bp-num { background: var(--green); color: #080c14; border-color: var(--green); }
+  .bp-step:active { transform: scale(0.99); }
+  .bp-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .bp-step.checked { border-color: rgba(52,211,153,.8); background: rgba(52,211,153,.13); }
   .bp-step-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
-  .bp-step-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 800; color: #f8fafc; }
-  .bp-num { width: 28px; height: 28px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 800; background: rgba(56,189,248,.15); border: 1px solid rgba(56,189,248,.5); color: var(--accent); font-variant-numeric: tabular-nums; }
-  .bp-status { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid var(--border); }
+  .bp-step-title { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 800; color: #f8fafc; flex: 1 1 190px; min-width: 0; line-height: 1.3; }
+  .bp-num { width: 28px; height: 28px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 800; background: rgba(56,189,248,.15); border: 1px solid rgba(56,189,248,.5); color: var(--accent); font-variant-numeric: tabular-nums; transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; }
+  .bp-status { display: inline-flex; align-items: center; flex-shrink: 0; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid var(--border); transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; }
   .bp-status.ok { color: #a7f3d0; background: rgba(52,211,153,.14); border-color: rgba(52,211,153,.42); }
   .bp-status.warn { color: #fde68a; background: rgba(251,191,36,.15); border-color: rgba(251,191,36,.48); }
   .bp-status.info { color: #bae6fd; background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); }
+  .bp-step.checked .bp-num { background: var(--green); color: #042f2e; border-color: var(--green); font-size: 15px; }
+  .bp-step.checked .bp-status,
+  .bp-step.checked .bp-status.ok { background: var(--green); border-color: var(--green); color: #042f2e; font-weight: 800; }
   .bp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
-  .bp-crumb { display: inline-flex; align-items: center; padding: 6px 11px; border-radius: 8px; font-size: 13.5px; font-weight: 700; background: #0b1220; border: 1px solid #334155; color: #f1f5f9; }
-  .bp-sep { color: var(--accent); font-size: 16px; font-weight: 800; }
+  .bp-crumb { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; background: #0b1220; border: 1px solid #334155; color: #f1f5f9; max-width: 100%; overflow-wrap: anywhere; }
+  .bp-crumb-end { background: rgba(251,191,36,.16); border-color: rgba(251,191,36,.52); color: #fef08a; }
+  .bp-sep { color: var(--accent); font-size: 15px; font-weight: 800; }
   .bp-target { display: inline-flex; align-items: center; padding: 7px 12px; border-radius: 9px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 14.5px; font-weight: 800; background: rgba(251,191,36,.14); border: 1px solid rgba(251,191,36,.45); color: #fef08a; margin-bottom: 7px; max-width: 100%; overflow-wrap: anywhere; }
   .bp-why { font-size: 13px; color: var(--muted); line-height: 1.45; }
-  .bp-co-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 10px; }
+  .bp-path-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px; margin-bottom: 12px; }
+  .bp-path-lbl { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin-bottom: 8px; }
+  .bp-path-meta { margin-top: 9px; font-size: 12px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+  .bp-co-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
   @media (min-width: 560px) { .bp-co-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-  .bp-co-card { cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 6px; min-height: 48px; padding: 10px 12px; border-radius: 10px; background: #0b1220; border: 1px solid var(--border); font-variant-numeric: tabular-nums; transition: border-color .14s ease-out, background-color .14s ease-out; user-select: none; }
-  .bp-co-card.checked { border-color: rgba(52,211,153,.6); background: rgba(52,211,153,.11); }
-  .bp-co-core { font-size: 13.5px; font-weight: 700; color: #cbd5e1; }
-  .bp-co-val { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 15px; font-weight: 800; color: var(--green); }
+  .bp-co-card { cursor: pointer; display: flex; flex-direction: column; justify-content: space-between; gap: 6px; min-height: 66px; padding: 11px 13px; border-radius: 12px; background: var(--surface); border: 1.5px solid var(--border); font-variant-numeric: tabular-nums; transition: border-color .14s ease-out, background-color .14s ease-out, transform .12s ease-out; user-select: none; -webkit-tap-highlight-color: transparent; min-width: 0; }
+  .bp-co-card:hover { border-color: rgba(52,211,153,.52); background: #151e30; }
+  .bp-co-card:active { transform: scale(0.98); }
+  .bp-co-card:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+  .bp-co-card.checked { border-color: rgba(52,211,153,.84); background: rgba(52,211,153,.15); }
+  .bp-co-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .bp-co-core { font-size: 13px; font-weight: 700; color: var(--muted); }
+  .bp-co-card.checked .bp-co-core { color: #d1fae5; }
+  .bp-co-chk { width: 22px; height: 22px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 900; border: 1.5px solid #334155; color: transparent; background: #0b1220; transition: background-color .14s ease-out, border-color .14s ease-out, color .14s ease-out; }
+  .bp-co-card.checked .bp-co-chk { background: var(--green); border-color: var(--green); color: #052e16; }
+  .bp-co-val { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 16px; font-weight: 800; color: var(--green); line-height: 1.2; }
   .bp-co-val.pos { color: var(--amber); }
-  .bp-unlock-list { display: flex; flex-direction: column; gap: 8px; }
-  .bp-unlock-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; padding: 10px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); }
-  .bp-unlock-title { font-size: 13.5px; font-weight: 700; color: #f1f5f9; }
-  .bp-unlock-sub { width: 100%; font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .bp-empty-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 16px; text-align: left; }
+  .bp-finish-bar { margin-top: 14px; padding: 14px 16px; border-radius: 14px; background: var(--surface); border: 1.5px solid var(--border); color: #cbd5e1; transition: background-color .18s ease-out, border-color .18s ease-out; }
+  .bp-finish-title { font-size: 14.5px; font-weight: 800; color: #f1f5f9; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; line-height: 1.35; }
+  .bp-finish-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+  .bp-finish-bar.done { background: linear-gradient(135deg, rgba(16,185,129,.26), rgba(52,211,153,.16)); border-color: rgba(52,211,153,.88); box-shadow: 0 0 0 1px rgba(52,211,153,.28); }
+  .bp-finish-bar.done .bp-finish-title { color: #ecfdf5; }
+  .bp-finish-bar.done .bp-finish-sub { color: #a7f3d0; }
+  @media (prefers-reduced-motion: reduce) {
+    .bp-step, .bp-co-card, .bp-finish-bar, .bp-mode-btn, .bp-num, .bp-status, .bp-co-chk, .bp-progress-pill { transition: none !important; }
+  }
   @media (max-width: 600px) {
     .shell { padding: 12px 12px 28px; }
     .card { padding: 13px 14px; border-radius: 12px; }
@@ -2748,37 +2947,74 @@ $script:SpaHtml = @'
     </div>
   </div>
 
-  <section id="biosPocketView" aria-label="BIOS Pocket Guide">
+  <section id="biosPocketView" data-bp-mode="prep" data-save-key="F10" aria-label="BIOS Pocket Guide">
     <div class="bp-hero">
       <div class="bp-hero-top">
         <h2>BIOS Pocket Guide</h2>
-        <span class="badge warn" id="bpReadinessBadge">Pre-Flight Prep</span>
+        <span class="badge warn" id="bpReadinessBadge">Before Tuning</span>
       </div>
       <div class="bp-hw-bar" id="biosPocketHardware"><!--BIOS_POCKET_HW_SLOT--></div>
-      <div class="bp-offline-note" id="bpOfflineNote">Keep this page open while rebooting into UEFI BIOS &mdash; tap each step to check it off.</div>
+      <div class="bp-offline-note" id="bpOfflineNote">Stays open on your phone while your PC restarts &mdash; tap any card to check it off.</div>
     </div>
 
-    <div class="bp-sec-hdr">
-      <h3>Pre-Flight BIOS Steps</h3>
-      <button class="btn" type="button" style="padding:5px 10px;font-size:12px;" onclick="resetPocketChecks()">Reset Checks</button>
+    <div class="bp-enter-card" id="bpHowToEnterCard">
+      <div class="bp-enter-hdr">
+        <span class="bp-enter-title">How to Open BIOS</span>
+        <span class="badge" id="bpBoardVendorBadge"><!--BIOS_POCKET_VENDOR_SLOT--></span>
+      </div>
+      <div class="bp-enter-pills" id="bpHowToEnterPills"><!--BIOS_POCKET_ENTER_SLOT--></div>
     </div>
-    <div id="biosPocketChecklist"><!--BIOS_POCKET_STEPS_SLOT--></div>
 
-    <div class="card" id="bpFinalCoCard" style="margin-top:14px;margin-bottom:14px;">
-      <h2>
-        <span id="bpFinalCoTitle">Final Per-Core Curve Optimizer</span>
-        <button class="btn primary" type="button" id="bpCopyBiosBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="copyBiosCheatSheet()">Copy BIOS Values</button>
-      </h2>
-      <div class="subtitle" id="bpPboLine" style="margin-bottom:8px;">Per-core BIOS values appear here automatically once a tuning run completes.</div>
+    <div class="bp-mode-switch" id="bpModeSwitch" role="tablist" aria-label="BIOS Guide Step">
+      <button class="bp-mode-btn active" id="bpModePrepBtn" type="button" role="tab" aria-selected="true" data-bp-mode="prep" onclick="setPocketMode('prep', true)">
+        <span class="bp-mode-title">1. Before Tuning</span>
+        <span class="bp-mode-sub">BIOS Prep</span>
+      </button>
+      <button class="bp-mode-btn" id="bpModeFinalBtn" type="button" role="tab" aria-selected="false" data-bp-mode="final" onclick="setPocketMode('final', true)">
+        <span class="bp-mode-title">2. Enter Final Undervolt</span>
+        <span class="bp-mode-sub" id="bpModeFinalSub">After Tune</span>
+      </button>
+    </div>
+
+    <div class="bp-panel" id="bpPrepPanel" role="tabpanel" aria-labelledby="bpModePrepBtn">
+      <div class="bp-sec-hdr">
+        <span class="bp-progress-pill" id="bpPrepCounter"><!--BIOS_POCKET_PREP_COUNTER_SLOT--></span>
+        <button class="btn" type="button" style="padding:5px 11px;font-size:12px;" onclick="resetPocketModeChecks('prep')">Reset</button>
+      </div>
+      <div id="biosPocketChecklist"><!--BIOS_POCKET_STEPS_SLOT--></div>
+      <div class="bp-finish-bar" id="bpPrepFinishBar">
+        <div class="bp-finish-title" id="bpPrepFinishTitle"><!--BIOS_POCKET_PREP_FINISH_SLOT--></div>
+        <div class="bp-finish-sub" id="bpPrepFinishSub">Tap each card above as you set it in BIOS.</div>
+      </div>
+    </div>
+
+    <div class="bp-panel bp-no-final" id="bpFinalPanel" role="tabpanel" aria-labelledby="bpModeFinalBtn">
+      <div class="bp-path-card" id="bpFinalPathCard">
+        <div class="bp-path-lbl">Curve Optimizer Path</div>
+        <div class="bp-crumbs" id="bpFinalBreadcrumbs" style="margin-bottom:0;"><!--BIOS_POCKET_CO_PATH_SLOT--></div>
+        <div class="bp-path-meta" id="bpPboLine" style="display:none;"></div>
+      </div>
+
+      <div class="bp-sec-hdr" id="bpFinalActionRow">
+        <span class="bp-progress-pill" id="bpFinalCounter"><!--BIOS_POCKET_FINAL_COUNTER_SLOT--></span>
+        <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button class="btn primary" type="button" id="bpCopyBiosBtn" style="padding:5px 11px;font-size:12px;display:none;" onclick="copyBiosCheatSheet()">Copy Values</button>
+          <button class="btn" type="button" style="padding:5px 11px;font-size:12px;" onclick="resetPocketModeChecks('final')">Reset</button>
+        </span>
+      </div>
+
       <div class="bp-co-grid" id="bpFinalCoGrid"><!--BIOS_POCKET_CO_SLOT--></div>
-    </div>
 
-    <div class="card" id="bpUnlocksCard" style="margin-bottom:14px;">
-      <h2>
-        <span>AM5 Performance Unlocks</span>
-        <span class="subtitle" id="bpUnlocksSub">Board &amp; CPU opportunities</span>
-      </h2>
-      <div class="bp-unlock-list" id="bpUnlocksList"><!--BIOS_POCKET_UNLOCKS_SLOT--></div>
+      <div class="bp-empty-card" id="bpFinalEmptyCard">
+        <div style="font-size:15px;font-weight:800;color:#f8fafc;margin-bottom:5px;">No finished tune yet</div>
+        <div class="subtitle" style="margin-bottom:12px;line-height:1.5;">Complete <strong>1. Before Tuning</strong> first, then run Undervolty in Windows. Your per-core BIOS values appear here automatically once your tune finishes.</div>
+        <button class="btn primary" type="button" onclick="setPocketMode('prep', true)">Go to 1. Before Tuning</button>
+      </div>
+
+      <div class="bp-finish-bar" id="bpFinalFinishBar">
+        <div class="bp-finish-title" id="bpFinalFinishTitle"><!--BIOS_POCKET_FINAL_FINISH_SLOT--></div>
+        <div class="bp-finish-sub" id="bpFinalFinishSub">Tap each core after typing it in BIOS so you never lose your place.</div>
+      </div>
     </div>
   </section>
 
@@ -3111,6 +3347,9 @@ $script:SpaHtml = @'
 
 <script>
 let activeView = 'dashboard';
+let pocketMode = 'prep';
+let pocketUserPickedMode = false;
+let pocketSaveKey = 'F10';
 let pocketCheckedMap = {};
 try {
   const savedChk = localStorage.getItem('undervolty_pocket_checks_v1');
@@ -4058,19 +4297,166 @@ function savePocketChecks() {
   try { localStorage.setItem('undervolty_pocket_checks_v1', JSON.stringify(pocketCheckedMap)); } catch {}
 }
 
+function getPocketStepTitle(s) {
+  const sid = String((s && s.id) || '');
+  if (sid === 'ram_expo') return 'Turn On Memory Speed (EXPO)';
+  if (sid === 'pbo_boost') return 'Turn On AMD Boost (PBO)';
+  if (sid === 'reset_co') return 'Set Curve Optimizer to 0';
+  if (sid === 'cppc_driver') return '3D V-Cache = Driver';
+  return (s && (s.title || s.plainTitle)) || 'BIOS Step';
+}
+
+function resolvePocketEntryHelpers(vendor, adv, bg) {
+  const v = String(vendor || 'AM5');
+  const map = {
+    ASUS:     { entryKey: 'Del or F2', advHint: 'Press F7 for Advanced Mode', saveKey: 'F10' },
+    MSI:      { entryKey: 'Del',       advHint: 'Press F7 for Advanced Mode', saveKey: 'F10' },
+    Gigabyte: { entryKey: 'Del',       advHint: '',                           saveKey: 'F10' },
+    ASRock:   { entryKey: 'F2',        advHint: '',                           saveKey: 'F10' }
+  };
+  const fb = map[v] || { entryKey: 'Del or F2', advHint: '', saveKey: 'F10' };
+  const entryKey = (adv && adv.biosEntryKey) ? String(adv.biosEntryKey) : fb.entryKey;
+  const advHint = (adv && adv.biosAdvancedHint !== undefined && adv.biosAdvancedHint !== null)
+    ? String(adv.biosAdvancedHint)
+    : fb.advHint;
+  const saveKey = (adv && adv.biosSaveKey) ? String(adv.biosSaveKey) : ((bg && bg.saveKey) ? String(bg.saveKey) : fb.saveKey);
+  return { entryKey, advHint, saveKey };
+}
+
+function setPocketMode(mode, isUserTap) {
+  pocketMode = (mode === 'final') ? 'final' : 'prep';
+  if (isUserTap) pocketUserPickedMode = true;
+  const viewEl = document.getElementById('biosPocketView');
+  if (viewEl) viewEl.setAttribute('data-bp-mode', pocketMode);
+  const prepBtn = document.getElementById('bpModePrepBtn');
+  const finalBtn = document.getElementById('bpModeFinalBtn');
+  if (prepBtn) {
+    prepBtn.classList.toggle('active', pocketMode === 'prep');
+    prepBtn.setAttribute('aria-selected', pocketMode === 'prep' ? 'true' : 'false');
+  }
+  if (finalBtn) {
+    finalBtn.classList.toggle('active', pocketMode === 'final');
+    finalBtn.setAttribute('aria-selected', pocketMode === 'final' ? 'true' : 'false');
+  }
+}
+
+function syncPocketStepCardVisual(el, isChecked) {
+  if (!el) return;
+  el.classList.toggle('checked', !!isChecked);
+  el.setAttribute('aria-checked', isChecked ? 'true' : 'false');
+  const numEl = el.querySelector('.bp-num');
+  if (numEl) {
+    numEl.textContent = isChecked ? '✓' : (el.getAttribute('data-step-num') || '1');
+  }
+  const stEl = el.querySelector('.bp-status');
+  if (stEl) {
+    if (isChecked) {
+      stEl.className = 'bp-status ok';
+      stEl.textContent = '✓ Done';
+    } else {
+      const origCls = el.getAttribute('data-orig-status-cls') || 'info';
+      const origTxt = el.getAttribute('data-orig-status-text') || 'Set in BIOS';
+      stEl.className = 'bp-status ' + origCls;
+      stEl.textContent = origTxt;
+    }
+  }
+}
+
+function updatePocketProgressUi() {
+  const viewEl = document.getElementById('biosPocketView');
+  const saveKey = pocketSaveKey || (viewEl && viewEl.getAttribute('data-save-key')) || 'F10';
+  const kbdHtml = `<kbd class="bp-kbd">${esc(saveKey)}</kbd>`;
+
+  const stepEls = Array.from(document.querySelectorAll('#biosPocketChecklist .bp-step'));
+  const totalSteps = stepEls.length;
+  let checkedSteps = 0;
+  stepEls.forEach(el => {
+    const key = el.getAttribute('data-step-key');
+    const isChk = !!(key && pocketCheckedMap[key]);
+    syncPocketStepCardVisual(el, isChk);
+    if (isChk) checkedSteps++;
+  });
+  const prepAllDone = (totalSteps > 0 && checkedSteps === totalSteps);
+  const prepCounter = document.getElementById('bpPrepCounter');
+  if (prepCounter) {
+    prepCounter.classList.toggle('done', prepAllDone);
+    prepCounter.textContent = prepAllDone ? `✓ ${checkedSteps} of ${totalSteps} Done` : `${checkedSteps} of ${totalSteps} Done`;
+  }
+  const prepFinishBar = document.getElementById('bpPrepFinishBar');
+  const prepFinishTitle = document.getElementById('bpPrepFinishTitle');
+  const prepFinishSub = document.getElementById('bpPrepFinishSub');
+  if (prepFinishBar && prepFinishTitle) {
+    prepFinishBar.classList.toggle('done', prepAllDone);
+    if (prepAllDone) {
+      prepFinishTitle.innerHTML = `&#x2713; All Set! Press ${kbdHtml} to Save &amp; Restart`;
+      if (prepFinishSub) prepFinishSub.textContent = 'Your PC will boot back into Windows — open Undervolty to start tuning.';
+    } else {
+      prepFinishTitle.innerHTML = `When finished, press ${kbdHtml} to Save &amp; Restart`;
+      if (prepFinishSub) prepFinishSub.textContent = 'Tap each card above as you set it in BIOS.';
+    }
+  }
+
+  const coreEls = Array.from(document.querySelectorAll('#bpFinalCoGrid .bp-co-card'));
+  const totalCores = coreEls.length;
+  let checkedCores = 0;
+  coreEls.forEach(el => {
+    const key = el.getAttribute('data-core-key');
+    const isChk = !!(key && pocketCheckedMap[key]);
+    el.classList.toggle('checked', isChk);
+    el.setAttribute('aria-checked', isChk ? 'true' : 'false');
+    if (isChk) checkedCores++;
+  });
+  const finalAllDone = (totalCores > 0 && checkedCores === totalCores);
+  const finalCounter = document.getElementById('bpFinalCounter');
+  if (finalCounter) {
+    finalCounter.classList.toggle('done', finalAllDone);
+    finalCounter.textContent = finalAllDone
+      ? `✓ ${checkedCores} of ${totalCores} Cores Entered`
+      : `${checkedCores} of ${totalCores} Cores Entered`;
+  }
+  const finalFinishBar = document.getElementById('bpFinalFinishBar');
+  const finalFinishTitle = document.getElementById('bpFinalFinishTitle');
+  const finalFinishSub = document.getElementById('bpFinalFinishSub');
+  if (finalFinishBar && finalFinishTitle) {
+    finalFinishBar.classList.toggle('done', finalAllDone);
+    if (finalAllDone) {
+      finalFinishTitle.innerHTML = `&#x2713; All Cores Entered! Press ${kbdHtml} to Save &amp; Restart`;
+      if (finalFinishSub) finalFinishSub.textContent = 'Your per-core undervolt is now saved permanently in BIOS.';
+    } else {
+      finalFinishTitle.innerHTML = `When finished, press ${kbdHtml} to Save &amp; Restart`;
+      if (finalFinishSub) finalFinishSub.textContent = 'Tap each core after typing it in BIOS so you never lose your place.';
+    }
+  }
+}
+
+function onPocketCardKey(ev, key) {
+  if (!ev) return;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    togglePocketCheck(key);
+  }
+}
+
 function togglePocketCheck(key) {
   if (!key) return;
   pocketCheckedMap[key] = !pocketCheckedMap[key];
   savePocketChecks();
-  document.querySelectorAll(`[data-step-key="${key}"], [data-core-key="${key}"]`).forEach(el => {
-    el.classList.toggle('checked', !!pocketCheckedMap[key]);
+  updatePocketProgressUi();
+}
+
+function resetPocketModeChecks(mode) {
+  const prefix = (mode === 'final') ? 'core-' : 'step-';
+  Object.keys(pocketCheckedMap).forEach(k => {
+    if (k.startsWith(prefix)) delete pocketCheckedMap[k];
   });
+  savePocketChecks();
+  updatePocketProgressUi();
 }
 
 function resetPocketChecks() {
   pocketCheckedMap = {};
   savePocketChecks();
-  document.querySelectorAll('.bp-step.checked, .bp-co-card.checked').forEach(el => el.classList.remove('checked'));
+  updatePocketProgressUi();
 }
 
 function setActiveView(viewName, updateUrl) {
@@ -4103,13 +4489,30 @@ function renderBiosPocket(d) {
   const hw = d.hardware || {};
   const cpuName = hw.cpuName || d.liveCpuName || adv.cpuName || 'AMD Ryzen AM5';
   const mbName = hw.mbName || adv.mbName || 'AM5 Motherboard';
-  const vendor = bg.vendor || adv.vendor || 'AM5';
-  const entryKey = bg.entryKey || 'Del / F2';
-  const saveKey = bg.saveKey || 'F10';
+  const vendor = adv.vendor || bg.vendor || 'AM5';
+  const helpers = resolvePocketEntryHelpers(vendor, adv, bg);
+  pocketSaveKey = helpers.saveKey || 'F10';
+  const viewEl = document.getElementById('biosPocketView');
+  if (viewEl) viewEl.setAttribute('data-save-key', pocketSaveKey);
 
   const hwBar = document.getElementById('biosPocketHardware');
   if (hwBar) {
-    hwBar.innerHTML = `<strong>${esc(cpuName)}</strong> &bull; ${esc(mbName)} <span class="bp-key-pill">BIOS: ${esc(vendor)} (${esc(entryKey)}) &bull; Save ${esc(saveKey)}</span>`;
+    hwBar.innerHTML = `<div class="bp-hw-cpu">${esc(cpuName)}</div><div class="bp-hw-mb">${esc(mbName)}</div>`;
+  }
+
+  const vendorBadge = document.getElementById('bpBoardVendorBadge');
+  if (vendorBadge) vendorBadge.textContent = vendor;
+
+  const enterPillsEl = document.getElementById('bpHowToEnterPills');
+  if (enterPillsEl) {
+    const enterItems = [
+      `<div class="bp-enter-pill"><span class="bp-enter-num">1</span><span class="bp-enter-txt">Restart PC</span></div>`,
+      `<div class="bp-enter-pill"><span class="bp-enter-num">2</span><span class="bp-enter-txt">Tap <kbd class="bp-kbd">${esc(helpers.entryKey)}</kbd> repeatedly</span></div>`
+    ];
+    if (helpers.advHint) {
+      enterItems.push(`<div class="bp-enter-pill"><span class="bp-enter-num">3</span><span class="bp-enter-txt">Press <kbd class="bp-kbd">F7</kbd> (Advanced Mode)</span></div>`);
+    }
+    enterPillsEl.innerHTML = enterItems.join('');
   }
 
   const steps = Array.isArray(adv.biosChecklist) ? adv.biosChecklist : [];
@@ -4117,86 +4520,98 @@ function renderBiosPocket(d) {
   const readyBadge = document.getElementById('bpReadinessBadge');
   const st = d.status || 'IDLE';
   const cores = Array.isArray(d.cores) ? d.cores : [];
-  const hasFinalCores = (st === 'COMPLETED' && !d.cpuMismatchWithSavedState && cores.some(c => c.finalCo !== null && c.finalCo !== undefined));
+  const verifiedCores = cores.filter(c => c.finalCo !== null && c.finalCo !== undefined);
+  const hasFinalCores = (st === 'COMPLETED' && !d.cpuMismatchWithSavedState && verifiedCores.length > 0);
   if (readyBadge) {
     if (hasFinalCores) {
       readyBadge.className = 'badge ok';
-      readyBadge.textContent = 'Final BIOS Values Ready';
+      readyBadge.textContent = 'Final Tune Ready';
     } else if (steps.length > 0 && verifiedCount === steps.length) {
       readyBadge.className = 'badge ok';
-      readyBadge.textContent = `${verifiedCount}/${steps.length} Ready`;
+      readyBadge.textContent = '✓ Ready to Tune';
     } else {
       readyBadge.className = 'badge warn';
-      readyBadge.textContent = steps.length > 0 ? `${verifiedCount}/${steps.length} Ready` : 'Pre-Flight Prep';
+      readyBadge.textContent = 'Before Tuning';
     }
+  }
+
+  const finalSub = document.getElementById('bpModeFinalSub');
+  if (finalSub) {
+    finalSub.textContent = hasFinalCores ? `${verifiedCores.length} Cores Ready` : 'After Tune';
+  }
+  if (!pocketUserPickedMode) {
+    setPocketMode(hasFinalCores ? 'final' : 'prep', false);
   }
 
   const listEl = document.getElementById('biosPocketChecklist');
   if (listEl && steps.length > 0) {
     listEl.innerHTML = steps.map(s => {
-      const key = 'step-' + (s.stepNumber ?? 1);
+      const num = s.stepNumber ?? 1;
+      const key = 'step-' + num;
       const isChk = !!pocketCheckedMap[key];
-      const stCls = s.liveVerifyStatus === 'Verified' ? 'ok' : (s.liveVerifyStatus === 'ActionNeeded' ? 'warn' : 'info');
+      const needsChg = (s.needsBiosChange !== undefined && s.needsBiosChange !== null)
+        ? !!s.needsBiosChange
+        : (s.liveVerifyStatus === 'ActionNeeded');
+      const stCls = s.liveVerifyStatus === 'Verified' ? 'ok' : ((needsChg || s.liveVerifyStatus === 'ActionNeeded') ? 'warn' : 'info');
+      const stTxt = s.liveVerifyStatus === 'Verified' ? 'Already OK' : ((needsChg || s.liveVerifyStatus === 'ActionNeeded') ? 'Set in BIOS' : 'Verify');
       const crumbs = Array.isArray(s.breadcrumbPills) ? s.breadcrumbPills : [];
       const crumbHtml = crumbs.map(c => `<span class="bp-crumb">${esc(c)}</span>`).join('<span class="bp-sep">&rsaquo;</span>');
-      return `<div class="bp-step${isChk ? ' checked' : ''}" data-step-key="${esc(key)}" onclick="togglePocketCheck('${esc(key)}')">
+      const whyTxt = s.plainStatusText || s.whyShort || '';
+      return `<div class="bp-step${isChk ? ' checked' : ''}" role="checkbox" aria-checked="${isChk ? 'true' : 'false'}" tabindex="0" data-step-key="${esc(key)}" data-step-num="${esc(num)}" data-orig-status-text="${esc(stTxt)}" data-orig-status-cls="${esc(stCls)}" onclick="togglePocketCheck('${esc(key)}')" onkeydown="onPocketCardKey(event, '${esc(key)}')">
         <div class="bp-step-top">
-          <div class="bp-step-title"><span class="bp-num">${esc(s.stepNumber ?? 1)}</span><span>${esc(s.title || '')}</span></div>
-          <span class="bp-status ${stCls}">${esc(s.liveVerifyText || 'Set in BIOS')}</span>
+          <div class="bp-step-title"><span class="bp-num">${isChk ? '✓' : esc(num)}</span><span>${esc(getPocketStepTitle(s))}</span></div>
+          <span class="bp-status ${isChk ? 'ok' : stCls}">${isChk ? '✓ Done' : esc(stTxt)}</span>
         </div>
         <div class="bp-crumbs">${crumbHtml}</div>
         <div class="bp-target">${esc(s.targetValuePill || '')}</div>
-        <div class="bp-why">${esc(s.whyShort || '')}</div>
+        <div class="bp-why">${esc(whyTxt)}</div>
       </div>`;
     }).join('');
   }
 
+  const crumbsEl = document.getElementById('bpFinalBreadcrumbs');
+  if (crumbsEl) {
+    const rawPath = String(bg.curveOptimizerPath || 'Precision Boost Overdrive -> Curve Optimizer');
+    const segs = rawPath.split(/\s*(?:->|→|›)\s*/).filter(Boolean);
+    const finalSegs = segs.length > 0 ? segs : ['Precision Boost Overdrive', 'Curve Optimizer'];
+    crumbsEl.innerHTML = finalSegs.map(seg => `<span class="bp-crumb">${esc(seg)}</span>`).join('<span class="bp-sep">&rsaquo;</span>')
+      + '<span class="bp-sep">&rsaquo;</span><span class="bp-crumb bp-crumb-end">Per Core</span>';
+  }
+
+  const finalPanel = document.getElementById('bpFinalPanel');
   const coGrid = document.getElementById('bpFinalCoGrid');
   const pboLine = document.getElementById('bpPboLine');
   const copyBtn = document.getElementById('bpCopyBiosBtn');
+  if (finalPanel) finalPanel.classList.toggle('bp-no-final', !hasFinalCores);
   if (coGrid && pboLine) {
     if (hasFinalCores) {
       const pbo = d.pboEnvelope || {};
-      const pptTxt = pbo.ppt ? `${pbo.ppt}W` : 'Auto (Motherboard)';
-      const tdcTxt = (pbo.tdc && Number(pbo.tdc) > 0) ? `${pbo.tdc}A` : 'Auto';
-      const edcTxt = (pbo.edc && Number(pbo.edc) > 0) ? `${pbo.edc}A` : 'Auto';
       const thermTxt = Math.round(hw.effectiveMaxTempC || effectiveMaxTempC || 92);
-      pboLine.innerHTML = `Path: <span class="mono" style="color:#bae6fd;">${esc(bg.curveOptimizerPath || 'Precision Boost Overdrive -> Curve Optimizer')}</span><br/>PBO Limits: <strong>PPT ${esc(pptTxt)}</strong> &bull; TDC ${esc(tdcTxt)} &bull; EDC ${esc(edcTxt)} &bull; Thermal Limit: <strong>${thermTxt}&deg;C</strong>`;
+      const hasCustomPpt = (pbo.ppt !== null && pbo.ppt !== undefined && Number(pbo.ppt) > 0);
+      pboLine.style.display = 'block';
+      pboLine.innerHTML = hasCustomPpt
+        ? `Power Limit: <strong>${esc(pbo.ppt)}W</strong> &bull; Thermal Limit: <strong>${thermTxt}&deg;C</strong>`
+        : `Thermal Limit: <strong>${thermTxt}&deg;C</strong> &bull; Leave PBO Limits on <strong>Motherboard / Auto</strong>`;
       if (copyBtn) copyBtn.style.display = latestBiosCheatSheet ? 'inline-flex' : 'none';
-      coGrid.innerHTML = cores.filter(c => c.finalCo !== null && c.finalCo !== undefined).map(c => {
+      coGrid.innerHTML = verifiedCores.map(c => {
         const cKey = 'core-' + c.logicalCore;
         const isChk = !!pocketCheckedMap[cKey];
         const isPos = Number(c.finalCo) > 0;
-        const valTxt = `${isPos ? 'Pos' : 'Neg'} ${Math.abs(Number(c.finalCo))}`;
-        return `<div class="bp-co-card${isChk ? ' checked' : ''}" data-core-key="${esc(cKey)}" onclick="togglePocketCheck('${esc(cKey)}')">
-          <span class="bp-co-core">Core ${esc(c.logicalCore)}</span>
-          <span class="bp-co-val${isPos ? ' pos' : ''}">${esc(valTxt)}</span>
+        const valTxt = `${isPos ? 'Positive' : 'Negative'} ${Math.abs(Number(c.finalCo))}`;
+        return `<div class="bp-co-card${isChk ? ' checked' : ''}" role="checkbox" aria-checked="${isChk ? 'true' : 'false'}" tabindex="0" data-core-key="${esc(cKey)}" onclick="togglePocketCheck('${esc(cKey)}')" onkeydown="onPocketCardKey(event, '${esc(cKey)}')">
+          <div class="bp-co-top"><span class="bp-co-core">Core ${esc(c.logicalCore)}</span><span class="bp-co-chk" aria-hidden="true">&#x2713;</span></div>
+          <div class="bp-co-val${isPos ? ' pos' : ''}">${esc(valTxt)}</div>
         </div>`;
       }).join('');
     } else {
       if (copyBtn) copyBtn.style.display = 'none';
-      pboLine.textContent = 'Per-core Curve Optimizer values appear here automatically after your first completed tune.';
+      pboLine.style.display = 'none';
+      pboLine.textContent = '';
       coGrid.innerHTML = '';
     }
   }
 
-  const unlocksEl = document.getElementById('bpUnlocksList');
-  const unlocks = Array.isArray(adv.unlocks) ? adv.unlocks : [];
-  if (unlocksEl) {
-    if (unlocks.length > 0) {
-      unlocksEl.innerHTML = unlocks.map(u => {
-        const stU = String(u.status || 'SafeInfo');
-        const cls = stU === 'Active' ? 'ok' : (stU === 'Warning' ? 'warn' : (stU === 'Opportunity' ? 'info' : ''));
-        return `<div class="bp-unlock-row">
-          <span class="bp-unlock-title">${esc(u.title || '')}</span>
-          <span class="bp-status ${cls}">${esc(u.badgeText || stU)}</span>
-          <div class="bp-unlock-sub">${esc(u.shortSummary || '')}</div>
-        </div>`;
-      }).join('');
-    } else {
-      unlocksEl.innerHTML = '<div class="subtitle">Connect to Undervolty to view detected AM5 unlocks.</div>';
-    }
-  }
+  updatePocketProgressUi();
 }
 
 async function loadStatus() {
@@ -4813,7 +5228,7 @@ async function refreshAll(isManual) {
     const offNote = document.getElementById('bpOfflineNote');
     if (offNote) {
       offNote.className = 'bp-offline-note';
-      offNote.textContent = 'Live synced — keep this tab open while rebooting into UEFI BIOS (tap any step to check it off).';
+      offNote.textContent = 'Live synced — stays open on your phone while your PC restarts into BIOS.';
     }
   } catch (err) {
     consecutivePullFailures++;
@@ -4821,7 +5236,7 @@ async function refreshAll(isManual) {
     const offNote = document.getElementById('bpOfflineNote');
     if (offNote) {
       offNote.className = 'bp-offline-note rebooting';
-      offNote.textContent = 'PC rebooting or in UEFI BIOS — guide stays cached right here on your phone.';
+      offNote.textContent = 'PC is restarting or in BIOS — your guide stays cached right here on your phone.';
     }
   } finally {
     if (slowTimer) clearTimeout(slowTimer);
@@ -4835,10 +5250,19 @@ async function refreshAll(isManual) {
     const initFromDom = document.body ? document.body.getAttribute('data-initial-view') : '';
     const v = (params.get('view') || initFromDom || 'dashboard').toLowerCase();
     setActiveView(v === 'bios' ? 'bios' : 'dashboard', false);
+    const bpView = document.getElementById('biosPocketView');
+    if (bpView) {
+      const initMode = bpView.getAttribute('data-bp-mode');
+      if (initMode === 'final' || initMode === 'prep') pocketMode = initMode;
+      const initSave = bpView.getAttribute('data-save-key');
+      if (initSave) pocketSaveKey = initSave;
+    }
     const cachedRaw = localStorage.getItem('undervolty_last_status_v1');
     if (cachedRaw) {
       const cachedObj = JSON.parse(cachedRaw);
       if (cachedObj && cachedObj.ok) renderBiosPocket(cachedObj);
+    } else {
+      updatePocketProgressUi();
     }
   } catch {}
   applyAdaptiveLayout('IDLE');
@@ -5128,9 +5552,9 @@ if ($SelfTest) {
                 throw "SelfTest GET / missing mobile/sync/vf/bios UI marker '$uiMarker'"
             }
         }
-        foreach ($removedMarker in @('sync-sweep-track', 'syncSweepBar')) {
+        foreach ($removedMarker in @('sync-sweep-track', 'syncSweepBar', 'bpUnlocksCard', 'bpUnlocksList')) {
             if ($rRoot.Body -match [regex]::Escape($removedMarker)) {
-                throw "SelfTest GET / still contains removed horizontal sweep marker '$removedMarker'"
+                throw "SelfTest GET / still contains removed marker '$removedMarker'"
             }
         }
         if ((Get-Prop $rRoot.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rRoot.Headers 'Content-Security-Policy' '')) {
@@ -5139,11 +5563,16 @@ if ($SelfTest) {
 
         $rBiosView = & $invokeTest 'GET' '/?view=bios'
         if ($rBiosView.StatusCode -ne 200) {
-            throw "SelfTest GET /?view=bios failed (HTTP $($rBiosView.StatusCode))"
+            throw "SelfTest GET /?view=bios failed (HTTP $($rBiosView.StatusCode), body=$($rBiosView.Body))"
         }
-        foreach ($biosMarker in @('view-bios', 'biosPocketView', 'biosPocketChecklist', 'bp-step', 'bp-crumb', 'bp-target', 'BIOS Pocket Guide')) {
+        foreach ($biosMarker in @('view-bios', 'biosPocketView', 'bpHowToEnterCard', 'bpModeSwitch', 'bpPrepPanel', 'bpFinalPanel', 'bpPrepCounter', 'bpPrepFinishBar', 'bpFinalFinishBar', 'biosPocketChecklist', 'bp-step', 'bp-crumb', 'bp-target', 'BIOS Pocket Guide', 'How to Open BIOS', '1. Before Tuning', '2. Enter Final Undervolt')) {
             if ($rBiosView.Body -notmatch [regex]::Escape($biosMarker)) {
-                throw "SelfTest GET /?view=bios missing BIOS checklist marker '$biosMarker'"
+                throw "SelfTest GET /?view=bios missing upgraded BIOS Pocket Guide marker '$biosMarker'"
+            }
+        }
+        foreach ($removedBiosMarker in @('bpUnlocksCard', 'bpUnlocksList', 'bp-unlock-row')) {
+            if ($rBiosView.Body -match [regex]::Escape($removedBiosMarker)) {
+                throw "SelfTest GET /?view=bios must NOT contain removed unlocks marker '$removedBiosMarker'"
             }
         }
         if ((Get-Prop $rBiosView.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rBiosView.Headers 'Content-Security-Policy' '')) {
@@ -5156,7 +5585,7 @@ if ($SelfTest) {
         $jAdv = Get-Prop $jStatus 'advisor' $null
         $jAdvSteps = @(Get-Prop $jAdv 'biosChecklist' @())
         $jAdvUnlocks = @(Get-Prop $jAdv 'unlocks' @())
-        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc'] -or $null -eq $jSi -or $null -eq $jSi.PSObject.Properties['hasHistory'] -or $null -eq $jAdv -or $jAdvSteps.Count -lt 3 -or $jAdvUnlocks.Count -lt 5) {
+        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc'] -or $null -eq $jSi -or $null -eq $jSi.PSObject.Properties['hasHistory'] -or $null -eq $jAdv -or $jAdvSteps.Count -lt 3 -or $jAdvUnlocks.Count -lt 2 -or $null -eq $jAdv.PSObject.Properties['biosEntryKey'] -or $null -eq $jAdv.PSObject.Properties['biosSaveKey']) {
             throw "SelfTest GET /api/status failed or missing siliconIntelligence/advisor (HTTP $($rStatus.StatusCode))"
         }
 
@@ -5451,6 +5880,61 @@ if ($SelfTest) {
             $jVfPred106 = $rVfPred106.Body | ConvertFrom-Json
             if ($rVfPred106.StatusCode -ne 200 -or [int](Get-Prop $jVfPred106 'exceedsCeilingCores' 0) -le 0) {
                 throw "SelfTest /api/predict?bclk=106.0 expected exceedsCeilingCores > 0, got body=$($rVfPred106.Body)"
+            }
+
+            # Verify upgraded BIOS Pocket Guide auto-mode & Blissful Ignorance across states/boards
+            Remove-Item -Path $cfg.Paths.StateFile -Force -ErrorAction SilentlyContinue
+            $rBiosPrep = & $invokeTest 'GET' '/?view=bios'
+            if ($rBiosPrep.StatusCode -ne 200 -or $rBiosPrep.Body -notmatch 'data-bp-mode="prep"' -or $rBiosPrep.Body -notmatch 'bpHowToEnterCard' -or $rBiosPrep.Body -notmatch 'bpModeSwitch' -or $rBiosPrep.Body -match 'bpUnlocksCard') {
+                throw "SelfTest GET /?view=bios (IDLE) failed prep auto-mode / zero-unlocks checks"
+            }
+
+            if ($null -ne $liveIdentSt -and (-not [string]::IsNullOrWhiteSpace($liveIdentSt.CpuName)) -and $liveIdentSt.PhysicalCores -gt 0) {
+                $liveCoresN = [int]$liveIdentSt.PhysicalCores
+                $finDict = [ordered]@{}
+                for ($ci = 0; $ci -lt $liveCoresN; $ci++) {
+                    $fv = -1 - ($ci * 3)
+                    $finDict["$ci"] = [ordered]@{ logicalCore = $ci; ccd = 0; physicalSlot = $ci; cppcPerfRank = (200 - $ci); finalRecommendedCo = $fv; discoveredFinalCo = $fv; hardCrashes = 0; softErrors = 0 }
+                }
+                Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                    status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true; bclkMhz = 100.0
+                    startedUtc = [DateTime]::UtcNow.AddHours(-2).ToString('O'); completedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                    hardware = [ordered]@{ cpuName = $liveIdentSt.CpuName; cpuid = $liveIdentSt.Cpuid; physicalCores = $liveCoresN; logicalThreads = $liveIdentSt.LogicalThreads; isX3d = [bool]$liveIdentSt.IsX3d; archGeneration = 'Zen4'; mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'; bclkMhz = 100.0; effectiveMaxTempC = 92.0 }
+                    cores = $finDict
+                })
+                $rBiosFin = & $invokeTest 'GET' '/?view=bios'
+                if ($rBiosFin.StatusCode -ne 200 -or $rBiosFin.Body -notmatch 'data-bp-mode="final"' -or $rBiosFin.Body -notmatch ([regex]::Escape("0 of $liveCoresN Cores Entered")) -or $rBiosFin.Body -notmatch 'Negative 1' -or $rBiosFin.Body -notmatch 'Per Core' -or $rBiosFin.Body -notmatch 'Press <kbd class="bp-kbd">F7</kbd>' -or $rBiosFin.Body -match 'bpUnlocksCard') {
+                    throw "SelfTest GET /?view=bios (COMPLETED ASUS) failed final auto-mode / core card / F7 checks"
+                }
+            }
+
+            # Blissful Ignorance check: Sync Zen4 1-CCD (7800X3D + MSI B650) emits ONLY 2 unlocks (no async_eclk/zen5/dual-ccd)
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                status = 'PAUSED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true; bclkMhz = 100.0
+                startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 7 7800X3D'; cpuid = '0x00A60F12'; physicalCores = 8; logicalThreads = 16; isX3d = $true; ccds = 1; archGeneration = 'Zen4'; mbVendor = 'Micro-Star International Co., Ltd.'; mbName = 'MAG B650 TOMAHAWK WIFI'; bclkMhz = 100.0; effectiveMaxTempC = 87.0 }
+                cores = [ordered]@{}
+            })
+            $rSyncSt = & $invokeTest 'GET' '/api/status'
+            $jSyncSt = $rSyncSt.Body | ConvertFrom-Json
+            $syncAdv = Get-Prop $jSyncSt 'advisor' $null
+            $syncUnlIds = @(@(Get-Prop $syncAdv 'unlocks' @()) | ForEach-Object { [string]$_.id })
+            if ($syncUnlIds.Count -ne 2 -or ($syncUnlIds -contains 'async_eclk') -or ($syncUnlIds -contains 'zen5_curve_shaper') -or ($syncUnlIds -contains 'x3d_dual_ccd_parking')) {
+                throw "SelfTest Blissful Ignorance failed for 7800X3D+MSI B650: got unlock IDs '$($syncUnlIds -join ',')'"
+            }
+
+            # Gigabyte board omits F7 Advanced Mode pill on /?view=bios
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                status = 'PAUSED'; profileName = 'Standard'; safetyBufferCo = 2; simulated = $true; bclkMhz = 100.0
+                startedUtc = [DateTime]::UtcNow.ToString('O'); updatedUtc = [DateTime]::UtcNow.ToString('O')
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 7 9800X3D'; cpuid = '0x00B40F40'; physicalCores = 8; logicalThreads = 16; isX3d = $true; ccds = 1; archGeneration = 'Zen5'; mbVendor = 'Gigabyte Technology Co., Ltd.'; mbName = 'X870 AORUS ELITE WIFI7'; bclkMhz = 100.0; effectiveMaxTempC = 90.0 }
+                cores = [ordered]@{}
+            })
+            $rBiosGb = & $invokeTest 'GET' '/?view=bios'
+            $gbEnterMatch = [regex]::Match($rBiosGb.Body, '(?s)id="bpHowToEnterPills">(.*?)</div>\s*</div>')
+            $gbEnterHtml = if ($gbEnterMatch.Success) { $gbEnterMatch.Groups[1].Value } else { '' }
+            if ($rBiosGb.StatusCode -ne 200 -or $gbEnterHtml -notmatch 'Tap <kbd class="bp-kbd">Del</kbd> repeatedly' -or $gbEnterHtml -match 'Press <kbd class="bp-kbd">F7</kbd>') {
+                throw "SelfTest GET /?view=bios (Gigabyte) expected Del key and NO F7 pill in bpHowToEnterPills, got '$gbEnterHtml'"
             }
         }
         finally {
