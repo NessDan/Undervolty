@@ -523,13 +523,16 @@ namespace Undervolty.App
                         "tray_menu_exit_bright_and_startup_gated");
                 }
 
-                // 17. Tab 0 Startup Auto-Apply shows clear Finish Tune First text before completion, and Reset Windows is always enabled
+                // 17. Tab 0 Run at Startup is gated OFF before completion, and Reset to Stock... is always enabled
                 using (MainForm emptyForm = new MainForm(tempRoot, emptyTrayStateDir, false, true))
                 {
+                    Control resetBtn = FindChildByText(emptyForm, "Reset to Stock...");
                     check(
                         !emptyForm.IsStartupButtonEnabled &&
-                        emptyForm.StartupButtonText.IndexOf("Finish Tune First", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                        emptyForm.IsResetWindowsButtonEnabled,
+                        string.Equals(emptyForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal) &&
+                        emptyForm.IsResetWindowsButtonEnabled &&
+                        resetBtn != null &&
+                        emptyForm.FooterStatusText.IndexOf("Complete a tune first", StringComparison.OrdinalIgnoreCase) >= 0,
                         "tab0_startup_gated_and_reset_windows_enabled");
                 }
 
@@ -1212,13 +1215,18 @@ namespace Undervolty.App
                 bool bootOffButtonsOk = false;
                 using (MainForm offForm = new MainForm(v271OffRoot, Path.Combine(v271OffRoot, "state"), false, true))
                 {
-                    bootOffButtonsOk =
+                    Control offResetBtn = FindChildByText(offForm, "Reset to Stock...");
+                    Control offPlus2Btn = FindChildByText(offForm, "+2 Safer");
+                    bool initialOffOk =
                         offForm.CurrentSnapshot != null &&
                         !offForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                        string.Equals(offForm.ApplyCurveButtonText, "Apply to Silicon Now", StringComparison.Ordinal) &&
-                        offForm.ApplyCurveButtonText.IndexOf("Startup", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        string.Equals(offForm.StartupButtonText, "Enable Startup Auto-Apply", StringComparison.Ordinal) &&
-                        offForm.FooterStatusText.IndexOf("Startup Auto-Apply", StringComparison.Ordinal) >= 0;
+                        string.Equals(offForm.ApplyCurveButtonText, "Apply Undervolt Now", StringComparison.Ordinal) &&
+                        string.Equals(offForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal) &&
+                        offResetBtn != null &&
+                        offForm.FooterStatusText.IndexOf("Run at Startup", StringComparison.Ordinal) >= 0;
+                    InvokeControlClick(offPlus2Btn);
+                    bool pendingOffOk = string.Equals(offForm.ApplyCurveButtonText, "Save & Apply Changes", StringComparison.Ordinal);
+                    bootOffButtonsOk = initialOffOk && pendingOffOk;
                 }
 
                 string v271OnRoot = Path.Combine(tempRoot, "v271_boot_on_root");
@@ -1233,20 +1241,24 @@ namespace Undervolty.App
                 bool bootOnButtonsOk = false;
                 using (MainForm onForm = new MainForm(v271OnRoot, Path.Combine(v271OnRoot, "state"), false, true))
                 {
+                    Control onPlus2Btn = FindChildByText(onForm, "+2 Safer");
                     if (onForm.CurrentSnapshot != null && onForm.CurrentSnapshot.TaskManagerStartupApproved)
                     {
-                        bootOnButtonsOk =
+                        bool initialOnOk =
                             onForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                            string.Equals(onForm.ApplyCurveButtonText, "Apply to Silicon & Startup", StringComparison.Ordinal) &&
-                            string.Equals(onForm.StartupButtonText, "Disable Startup Auto-Apply", StringComparison.Ordinal);
+                            string.Equals(onForm.ApplyCurveButtonText, "✓ Active on CPU", StringComparison.Ordinal) &&
+                            string.Equals(onForm.StartupButtonText, "● Run at Startup: ON", StringComparison.Ordinal);
+                        InvokeControlClick(onPlus2Btn);
+                        bool pendingOnOk = string.Equals(onForm.ApplyCurveButtonText, "Save & Apply Changes", StringComparison.Ordinal);
+                        bootOnButtonsOk = initialOnOk && pendingOnOk;
                     }
                     else
                     {
                         bootOnButtonsOk =
                             onForm.CurrentSnapshot != null &&
                             !onForm.CurrentSnapshot.StartupAutoApplyEffective &&
-                            string.Equals(onForm.ApplyCurveButtonText, "Apply to Silicon Now", StringComparison.Ordinal) &&
-                            string.Equals(onForm.StartupButtonText, "Enable Startup Auto-Apply", StringComparison.Ordinal);
+                            string.Equals(onForm.ApplyCurveButtonText, "Apply Undervolt Now", StringComparison.Ordinal) &&
+                            string.Equals(onForm.StartupButtonText, "○ Run at Startup: OFF", StringComparison.Ordinal);
                     }
                 }
 
@@ -1910,7 +1922,7 @@ namespace Undervolty.App
                             wizForm.CurrentWizardStep == 2 &&
                             !wizForm.IsTabBarVisible &&
                             !wizForm.IsExperienceToggleVisible &&
-                            wizForm.WizardPrimaryCtaText.IndexOf("Undervolt", StringComparison.OrdinalIgnoreCase) >= 0;
+                            string.Equals(wizForm.WizardPrimaryCtaText, "Skip BIOS Setup...", StringComparison.Ordinal);
                     });
 
                     wizForm.SetWizardStep(3);
@@ -1930,7 +1942,7 @@ namespace Undervolty.App
                         wizAllGreenStep1Ok = wizForm.IsGuidedSetupVisible &&
                             wizForm.CurrentWizardStep == 1 &&
                             !wizForm.IsTabBarVisible &&
-                            wizForm.WizardPrimaryCtaText.IndexOf("Continue", StringComparison.OrdinalIgnoreCase) >= 0;
+                            string.Equals(wizForm.WizardPrimaryCtaText, "Pick Your Undervolt →", StringComparison.Ordinal);
                     });
 
                     snap9950Asus.State.IsSampleShowcase = true;
@@ -2073,6 +2085,231 @@ namespace Undervolty.App
                     v3FramedRenderOk &&
                     gdiV3Delta <= 2,
                     "v3_offscreen_render_wizard_simple_expert_bios_no_gdi_leak");
+
+                // 39. v3.2 BIOS skip gate muted button, BiosSkipWarningDialog (RAM vs non-RAM + GDI), post-skip Simple fixes nudge,
+                //     and redesigned 2-column Expert Tab 3 (3 unlock categories + Platform & BIOS / Tune History renders + GDI)
+                string v32TestDir = Path.Combine(tempRoot, "v32_ux_checks");
+                Directory.CreateDirectory(v32TestDir);
+
+                bool v32Step2MutedGateOk = false;
+                bool v32PostSkipNudgeOk = false;
+                UiPreferences v32PostSkipPrefs = new UiPreferences();
+                v32PostSkipPrefs.ExperienceMode = UiPreferences.ExperienceModeSimple;
+                v32PostSkipPrefs.OnboardingDismissed = true;
+
+                using (MainForm v32Form = new MainForm(resolvedRepo, v32TestDir, true, true))
+                {
+                    bool begStep2Muted = false;
+                    v32Form.ApplyCustomSnapshotForPreview(snap9950Beginner, v3SimplePrefs);
+                    v32Form.SetWizardStep(2);
+                    RunOffscreenFormAction(v32Form, delegate()
+                    {
+                        begStep2Muted = v32Form.IsWizardNextMutedGated &&
+                            v32Form.WizardPrimaryCtaText.IndexOf("Skip BIOS Setup", StringComparison.Ordinal) >= 0;
+                    });
+
+                    bool greenStep2Bright = false;
+                    v32Form.ApplyCustomSnapshotForPreview(snap7800Stock, v3SimplePrefs);
+                    v32Form.SetWizardStep(2);
+                    RunOffscreenFormAction(v32Form, delegate()
+                    {
+                        greenStep2Bright = !v32Form.IsWizardNextMutedGated &&
+                            v32Form.WizardPrimaryCtaText.IndexOf("Pick Your Undervolt", StringComparison.Ordinal) >= 0;
+                    });
+                    v32Step2MutedGateOk = begStep2Muted && greenStep2Bright;
+
+                    // Post-skip untuned 9950X3D on Tab 3 Simple mode -> "Fix RAM in BIOS" + Recommended BIOS Fixes mode auto-shown
+                    v32Form.ApplyCustomSnapshotForPreview(snap9950Beginner, v32PostSkipPrefs);
+                    v32Form.SelectTab(3);
+                    RunOffscreenFormAction(v32Form, delegate()
+                    {
+                        Control tab3AttnBtn = FindChildByText(v32Form, "BIOS Guide  !");
+                        v32PostSkipNudgeOk = !v32Form.IsGuidedSetupVisible &&
+                            string.Equals(v32Form.SetupGuideButtonText, "Fix RAM in BIOS", StringComparison.Ordinal) &&
+                            v32Form.IsBiosShowingSimpleFixes &&
+                            tab3AttnBtn != null;
+                    });
+                }
+
+                // 39b. BiosSkipWarningDialog.BuildGateInfo (unfixed RAM vs non-RAM BIOS steps) & RenderDialogBitmap GDI discipline
+                BiosSkipGateInfo gateRam = BiosSkipWarningDialog.BuildGateInfo(rep9950Beg, false);
+                BiosSkipGateInfo gateRamLaunch = BiosSkipWarningDialog.BuildGateInfo(rep9950Beg, true);
+                BiosSkipGateInfo gateNonRam = BiosSkipWarningDialog.BuildGateInfo(rep9950, false);
+                BiosSkipGateInfo gateAllGreen = BiosSkipWarningDialog.BuildGateInfo(rep7800Stock, false);
+
+                bool v32GateInfoOk =
+                    gateRam.ShouldWarn &&
+                    gateRam.IsRamUnfixed &&
+                    gateRam.BadgeText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    gateRam.TitleText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    gateRam.Bullet1.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    gateRamLaunch.ShouldWarn &&
+                    gateRamLaunch.IsRamUnfixed &&
+                    gateRamLaunch.SkipButtonText.IndexOf("Start Tune", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    gateNonRam.ShouldWarn &&
+                    !gateNonRam.IsRamUnfixed &&
+                    gateNonRam.BadgeText.IndexOf("EXPO", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !gateAllGreen.ShouldWarn &&
+                    !gateAllGreen.IsRamUnfixed;
+
+                // Warm up dialog offscreen render before measuring GDI handle delta
+                using (BiosSkipWarningDialog warmDlg = new BiosSkipWarningDialog(rep9950Beg, false))
+                using (Bitmap warmDlgBmp = warmDlg.RenderDialogBitmap())
+                {
+                    if (warmDlgBmp == null || warmDlgBmp.Width != 520 || warmDlgBmp.Height != 268)
+                    {
+                        throw new InvalidOperationException("Unexpected BiosSkipWarningDialog bitmap size.");
+                    }
+                }
+                uint gdiSkipDlgBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v32SkipDlgRenderOk = false;
+                using (BiosSkipWarningDialog ramDlg = new BiosSkipWarningDialog(rep9950Beg, false))
+                using (Bitmap ramDlgBmp = ramDlg.RenderDialogBitmap())
+                using (BiosSkipWarningDialog nonRamDlg = new BiosSkipWarningDialog(rep9950, true))
+                using (Bitmap nonRamDlgBmp = nonRamDlg.RenderDialogBitmap())
+                {
+                    v32SkipDlgRenderOk = !ramDlg.SkipConfirmed &&
+                        HasDialogRenderedContent(ramDlgBmp, 520, 268) &&
+                        HasDialogRenderedContent(nonRamDlgBmp, 520, 268);
+                }
+                uint gdiSkipDlgAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiSkipDlgDelta = (int)gdiSkipDlgAfter - (int)gdiSkipDlgBefore;
+
+                // 39d. Redesigned 2-column Expert Tab 3 (1:2 RAM warning + 3 bonus unlocks + 1 good) in Platform & BIOS + Tune History modes
+                AppSnapshot snap9950Expert3Cat = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:2", 3200.0, 1600.0, 2000.0, 1.22, 2, 64, 6400, false, true, false,
+                    "Motherboard (Auto)", null, 90.0);
+                snap9950Expert3Cat.LiveCpu.FusedPowerLimitW = 200;
+                snap9950Expert3Cat.LiveCpu.ConfiguredPowerLimitW = 230;
+                snap9950Expert3Cat.LiveCpu.ExpoActive = true;
+                snap9950Expert3Cat.State.Hardware.FusedPowerLimitW = 200;
+                snap9950Expert3Cat.State.Hardware.ConfiguredPowerLimitW = 230;
+                snap9950Expert3Cat.State.Hardware.ExpoActive = true;
+                snap9950Expert3Cat.State.IsSampleShowcase = true;
+                snap9950Expert3Cat.State.HasState = true;
+                snap9950Expert3Cat.State.Status = "COMPLETED";
+                snap9950Expert3Cat.State.ProfileName = "Overnight";
+                snap9950Expert3Cat.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                for (int ci = 0; ci < 16; ci++)
+                {
+                    int coVal = -24 + (ci % 7);
+                    snap9950Expert3Cat.State.Cores.Add(new CoreRecord
+                    {
+                        LogicalCore = ci,
+                        Ccd = ci < 8 ? 0 : 1,
+                        CcdLabel = ci < 8 ? "CCD 0 (V-Cache)" : "CCD 1 (Freq)",
+                        DiscoveredFinalCo = coVal,
+                        FinalRecommendedCo = coVal,
+                        HasVerifiedCo = true
+                    });
+                }
+                snap9950Expert3Cat.RunHistory.Add(new RunHistoryEntry
+                {
+                    Id = "v32-9950-overnight",
+                    CompletedUtc = "2026-12-18T02:15:00Z",
+                    ProfileName = "Overnight",
+                    CpuName = snap9950Expert3Cat.State.Hardware.CpuName,
+                    PhysicalCores = 16,
+                    AvgFinalCo = -21.5,
+                    CoMap = "0:-24,1:-23",
+                    SoakHours = 3.0,
+                    SiliconTier = "Platinum Silicon",
+                    BclkMhz = 100.0,
+                    TruePeakFmaxMhz = 5950,
+                    PeakTempC = 82.4
+                });
+                snap9950Expert3Cat.RunHistory.Add(new RunHistoryEntry
+                {
+                    Id = "v32-9950-standard",
+                    CompletedUtc = "2026-12-16T21:10:00Z",
+                    ProfileName = "Standard",
+                    CpuName = snap9950Expert3Cat.State.Hardware.CpuName,
+                    PhysicalCores = 16,
+                    AvgFinalCo = -19.0,
+                    CoMap = "0:-21,1:-20",
+                    SoakHours = 0.75,
+                    SiliconTier = "Gold Silicon",
+                    BclkMhz = 100.0,
+                    TruePeakFmaxMhz = 5950,
+                    PeakTempC = 84.1
+                });
+                snap9950Expert3Cat.AdvisorReport = HardwareAdvisor.BuildReport(snap9950Expert3Cat, v3ExpertPrefs, false);
+
+                int exp3WarnCount = 0;
+                int exp3OppCount = 0;
+                int exp3GoodCount = 0;
+                for (int ui = 0; ui < snap9950Expert3Cat.AdvisorReport.Unlocks.Count; ui++)
+                {
+                    string uSt = snap9950Expert3Cat.AdvisorReport.Unlocks[ui].Status;
+                    if (string.Equals(uSt, AdvisorUnlockItem.StatusWarning, StringComparison.OrdinalIgnoreCase)) exp3WarnCount++;
+                    else if (string.Equals(uSt, AdvisorUnlockItem.StatusOpportunity, StringComparison.OrdinalIgnoreCase)) exp3OppCount++;
+                    else exp3GoodCount++;
+                }
+                bool v32Expert3CatsOk = (exp3WarnCount == 1 && exp3OppCount == 3 && exp3GoodCount == 1);
+
+                // Warm up Expert Tab 3 both modes before measuring GDI handle delta
+                using (MainForm warmExp3 = new MainForm(resolvedRepo, v32TestDir, true, true))
+                {
+                    warmExp3.ApplyCustomSnapshotForPreview(snap9950Expert3Cat, v3ExpertPrefs);
+                    warmExp3.SelectTab(3);
+                    using (Bitmap wb1 = warmExp3.RenderFullScreenshotBitmap()) { if (wb1.Width != 1080) throw new InvalidOperationException("Unexpected Expert Tab 3 width."); }
+                    InvokeControlClick(FindChildByText(warmExp3, "Tune History (2)"));
+                    using (Bitmap wb2 = warmExp3.RenderFullScreenshotBitmap()) { if (wb2.Width != 1080) throw new InvalidOperationException("Unexpected Expert Tab 3 history width."); }
+                }
+
+                uint gdiExp3Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v32ExpertTab3RenderOk = false;
+                using (MainForm exp3Form = new MainForm(resolvedRepo, v32TestDir, true, true))
+                {
+                    exp3Form.ApplyCustomSnapshotForPreview(snap9950Expert3Cat, v3ExpertPrefs);
+                    exp3Form.SelectTab(3);
+                    Control histBtn = FindChildByText(exp3Form, "Tune History (2)");
+                    Control unlocksBtn = FindChildByText(exp3Form, "Platform & BIOS");
+                    bool titlePlatformOk = FindChildByText(exp3Form, "Platform Health & BIOS") != null;
+
+                    using (Bitmap bmpPlatform = exp3Form.RenderFullScreenshotBitmap())
+                    {
+                        InvokeControlClick(histBtn);
+                        bool titleHistoryOk = FindChildByText(exp3Form, "Completed Tune History") != null;
+                        using (Bitmap bmpHistory = exp3Form.RenderFullScreenshotBitmap())
+                        {
+                            InvokeControlClick(unlocksBtn);
+                            bool titleRestoredOk = FindChildByText(exp3Form, "Platform Health & BIOS") != null;
+                            int diffPixels = 0;
+                            for (int py = 180; py < 660; py += 16)
+                            {
+                                for (int px = 40; px < 1040; px += 24)
+                                {
+                                    if (bmpPlatform.GetPixel(px, py) != bmpHistory.GetPixel(px, py)) diffPixels++;
+                                }
+                            }
+                            v32ExpertTab3RenderOk =
+                                histBtn != null &&
+                                unlocksBtn != null &&
+                                titlePlatformOk &&
+                                titleHistoryOk &&
+                                titleRestoredOk &&
+                                HasRenderedUiContent(bmpPlatform) &&
+                                HasRenderedUiContent(bmpHistory) &&
+                                diffPixels > 15;
+                        }
+                    }
+                }
+                uint gdiExp3After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiExp3Delta = (int)gdiExp3After - (int)gdiExp3Before;
+
+                check(
+                    v32Step2MutedGateOk &&
+                    v32GateInfoOk &&
+                    v32SkipDlgRenderOk &&
+                    gdiSkipDlgDelta <= 2 &&
+                    v32PostSkipNudgeOk &&
+                    v32Expert3CatsOk &&
+                    v32ExpertTab3RenderOk &&
+                    gdiExp3Delta <= 2,
+                    "v32_bios_skip_gate_dialog_post_skip_nudge_and_expert_categories");
             }
             catch (Exception ex)
             {
@@ -2278,6 +2515,33 @@ namespace Undervolty.App
                 }
             }
             return nonBgPixels > 25;
+        }
+
+        private static bool HasDialogRenderedContent(Bitmap shot, int expectedWidth, int expectedHeight)
+        {
+            if (shot == null || shot.Width != expectedWidth || shot.Height != expectedHeight) return false;
+            int nonBgPixels = 0;
+            for (int y = 16; y < shot.Height - 12; y += 10)
+            {
+                for (int x = 16; x < shot.Width - 12; x += 14)
+                {
+                    Color p = shot.GetPixel(x, y);
+                    if (p.R > 40 || p.G > 50 || p.B > 70) nonBgPixels++;
+                }
+            }
+            return nonBgPixels > 25;
+        }
+
+        private static void InvokeControlClick(Control ctrl)
+        {
+            if (ctrl == null) return;
+            System.Reflection.MethodInfo mi = typeof(Control).GetMethod(
+                "OnClick",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (mi != null)
+            {
+                mi.Invoke(ctrl, new object[] { EventArgs.Empty });
+            }
         }
     }
 }

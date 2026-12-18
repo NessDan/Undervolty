@@ -239,6 +239,11 @@ namespace Undervolty.App
                 simplePrefs.IgnoreThermalPptCapOnApply = false;
                 simplePrefs.OnboardingDismissed = false;
 
+                UiPreferences postSkipSimplePrefs = new UiPreferences();
+                postSkipSimplePrefs.ExperienceMode = UiPreferences.ExperienceModeSimple;
+                postSkipSimplePrefs.IgnoreThermalPptCapOnApply = false;
+                postSkipSimplePrefs.OnboardingDismissed = true;
+
                 UiPreferences expertPrefs = new UiPreferences();
                 expertPrefs.ExperienceMode = UiPreferences.ExperienceModeExpert;
                 expertPrefs.IgnoreThermalPptCapOnApply = false;
@@ -247,6 +252,7 @@ namespace Undervolty.App
                 AppSnapshot snap9950FirstRun = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, false, simplePrefs);
                 AppSnapshot snap8400Eclk = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, simplePrefs);
                 AppSnapshot snap9950Completed = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, expertPrefs);
+                AppSnapshot snap9950PostSkip = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, false, postSkipSimplePrefs);
 
                 string p1 = Path.Combine(fullOutDir, "01_wizard_step1_check.png");
                 string p2 = Path.Combine(fullOutDir, "02_wizard_step2_bios_qr.png");
@@ -254,35 +260,47 @@ namespace Undervolty.App
                 string p4 = Path.Combine(fullOutDir, "04_my_curve_simple.png");
                 string p5 = Path.Combine(fullOutDir, "05_bios_guide_simple.png");
                 string p6 = Path.Combine(fullOutDir, "06_expert_bios_unlocks.png");
+                string p7 = Path.Combine(fullOutDir, "07_wizard_skip_warning_modal.png");
+                string p8 = Path.Combine(fullOutDir, "08_post_skip_bios_attention.png");
 
                 using (MainForm form = new MainForm(repoRoot, tempStateDir, true, true))
                 {
-                    // 1) Wizard Step 1: Hardware Pre-Check (9950X3D + ASUS X870E-E, stock 4800 RAM / EXPO off + PBO off -> green ✓ + amber !)
+                    // 1) Wizard Step 1: Hardware Pre-Check (9950X3D + ASUS X870E-E, single CTA, amber readiness summary pill)
                     form.ApplyCustomSnapshotForPreview(snap9950FirstRun, simplePrefs);
                     form.SetWizardStep(1);
                     SaveFramedPreview(form, p1, DarkTheme.AccentCyan);
 
-                    // 2) Wizard Step 2: Quick BIOS Setup + Phone QR (ONLY items needing BIOS change + big Phone QR)
+                    // 2) Wizard Step 2: Option 1 (Take a Photo) — OR — Option 2 (Phone Checklist) + green restart callout + muted-gated Skip BIOS Setup...
                     form.SetWizardStep(2);
                     SaveFramedPreview(form, p2, DarkTheme.AccentCyan);
 
-                    // 3) Wizard Step 3: Pick Your Time Span (Quick / Standard ★ / Overnight / Full Week + Let It Rip)
+                    // 3) Wizard Step 3: Pick Your Time Span (What Kind of Undervolt Would You Like? + 4 time spans + Let It Rip)
                     form.SetWizardStep(3);
                     SaveFramedPreview(form, p3, DarkTheme.AccentCyan);
 
-                    // 4) Simplified Simple Mode My Curve (8400F @ 104.0 MHz -3.5 CO, 3 hero cards, slim crash helper)
+                    // 4) Simple Mode My Curve (8400F @ 104.0 MHz -3.5 CO: Active on CPU + Run at Startup: ON + Save Profile + Reset to Stock...)
                     form.ApplyCustomSnapshotForPreview(snap8400Eclk, simplePrefs);
                     form.SelectTab(0);
                     SaveFramedPreview(form, p4, DarkTheme.AccentGreen);
 
-                    // 5) Simplified Simple Mode BIOS Guide Tab (3 numbered steps + visual core cards + Phone QR, zero 5-banner wall)
+                    // 5) Simple Mode BIOS Guide (8400F: Option 1 — OR — Option 2 + Core 0..5 visual cards)
                     form.SelectTab(3);
                     SaveFramedPreview(form, p5, DarkTheme.AccentCyan);
 
-                    // 6) Expert Mode BIOS & Unlocks (9950X3D applicable unlocks + Tune History 1 click away)
+                    // 6) Redesigned 2-Column Expert Platform Health & BIOS (9950X3D + DDR5-6400 1:2 showcasing all 3 unlock categories + right QR/UEFI dock)
                     form.ApplyCustomSnapshotForPreview(snap9950Completed, expertPrefs);
                     form.SelectTab(3);
                     SaveFramedPreview(form, p6, DarkTheme.AccentCyan);
+
+                    // 7) Wizard Step 2 Skip Warning Modal composited over dark scrim on Step 2
+                    form.ApplyCustomSnapshotForPreview(snap9950FirstRun, simplePrefs);
+                    form.SetWizardStep(2);
+                    SaveFramedSkipWarningModalPreview(form, snap9950FirstRun.AdvisorReport, p7, DarkTheme.AccentCyan);
+
+                    // 8) Post-Skip Simple Mode BIOS Guide Attention (amber Fix RAM in BIOS pill + BIOS Guide ! tab + Recommended BIOS Fixes)
+                    form.ApplyCustomSnapshotForPreview(snap9950PostSkip, postSkipSimplePrefs);
+                    form.SelectTab(3);
+                    SaveFramedPreview(form, p8, DarkTheme.AccentCyan);
                 }
 
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p1));
@@ -291,6 +309,8 @@ namespace Undervolty.App
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p4));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p5));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p6));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p7));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p8));
                 return 0;
             }
             catch (Exception ex)
@@ -319,6 +339,60 @@ namespace Undervolty.App
             using (Bitmap framedBmp = RenderWin11DarkChromeFrame(clientBmp, form.Text, titleIconAccent))
             {
                 framedBmp.Save(outPath, ImageFormat.Png);
+            }
+        }
+
+        private static void SaveFramedSkipWarningModalPreview(MainForm form, HardwareAdvisorReport report, string outPath, Color titleIconAccent)
+        {
+            using (Bitmap clientBmp = form.RenderFullScreenshotBitmap())
+            using (BiosSkipWarningDialog dlg = new BiosSkipWarningDialog(report, false))
+            using (Bitmap dlgBmp = dlg.RenderDialogBitmap())
+            {
+                using (Graphics g = Graphics.FromImage(clientBmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+                    using (SolidBrush scrim = new SolidBrush(Color.FromArgb(145, 6, 10, 18)))
+                    {
+                        g.FillRectangle(scrim, 0, 0, clientBmp.Width, clientBmp.Height);
+                    }
+
+                    int dx = (clientBmp.Width - dlgBmp.Width) / 2;
+                    int dy = (clientBmp.Height - dlgBmp.Height) / 2;
+
+                    int[] shadowSpreads = new int[] { 14, 9, 5, 2 };
+                    int[] shadowAlphas = new int[] { 20, 32, 46, 62 };
+                    for (int i = 0; i < shadowSpreads.Length; i++)
+                    {
+                        int sp = shadowSpreads[i];
+                        Rectangle sRect = new Rectangle(dx - sp, dy - (sp / 2) + 6, dlgBmp.Width + (sp * 2), dlgBmp.Height + (sp * 2));
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowAlphas[i], 0, 0, 0)))
+                        {
+                            DarkTheme.FillRoundedRect(g, sb, sRect, 12 + (sp / 2));
+                        }
+                    }
+
+                    Rectangle modalRect = new Rectangle(dx, dy, dlgBmp.Width, dlgBmp.Height);
+                    GraphicsState prevState = g.Save();
+                    using (GraphicsPath modalClip = DarkTheme.CreateRoundedRect(modalRect, 10))
+                    {
+                        g.SetClip(modalClip);
+                        g.DrawImageUnscaled(dlgBmp, dx, dy);
+                    }
+                    g.Restore(prevState);
+
+                    using (Pen modalEdge = new Pen(Color.FromArgb(88, 104, 132), 1.0f))
+                    {
+                        DarkTheme.DrawRoundedRect(g, modalEdge, new Rectangle(dx, dy, dlgBmp.Width - 1, dlgBmp.Height - 1), 10);
+                    }
+                }
+
+                using (Bitmap framedBmp = RenderWin11DarkChromeFrame(clientBmp, form.Text, titleIconAccent))
+                {
+                    framedBmp.Save(outPath, ImageFormat.Png);
+                }
             }
         }
 
@@ -485,17 +559,17 @@ namespace Undervolty.App
             live.FusedPowerLimitW = 200;
             live.ConfiguredPowerLimitW = completedTune ? 230 : 200;
             live.HasNonZeroInitialCo = false;
-            live.MclkMhz = completedTune ? 3000.0 : 2400.0;
-            live.UclkMhz = completedTune ? 3000.0 : 2400.0;
+            live.MclkMhz = completedTune ? 3200.0 : 2400.0;
+            live.UclkMhz = completedTune ? 1600.0 : 2400.0;
             live.FclkMhz = completedTune ? 2000.0 : 1800.0;
             live.VddcrSocV = completedTune ? 1.22 : 1.05;
-            live.UclkMode = "1:1";
+            live.UclkMode = completedTune ? "1:2" : "1:1";
             live.ExpoActive = completedTune;
             live.CurveShaperSupported = true;
             live.CurveShaperHasNonZero = false;
             live.DimmCount = 2;
             live.TotalRamGb = 64;
-            live.RamSpeedMts = completedTune ? 6000 : 4800;
+            live.RamSpeedMts = completedTune ? 6400 : 4800;
             live.IsDualRankRam = true;
             snap.LiveCpu = live;
 

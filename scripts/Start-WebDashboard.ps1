@@ -2704,9 +2704,28 @@ $script:SpaHtml = @'
   .core-status-pill.pos { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.44); }
   .core-status-pill.pending { color: var(--muted); }
   .launch-collapse-bar { display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 2px 2px; font-size: 12.5px; color: var(--muted); }
-  .am5-unlocks-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 9px; }
-  .am5-unlock-tile { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); min-width: 0; }
-  .am5-unlock-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+  .am5-unlocks-stack { display: flex; flex-direction: column; gap: 13px; min-width: 0; max-width: 100%; }
+  .unlock-cat-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
+  .unlock-cat-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; padding: 4px 2px 5px; border-bottom: 1px solid rgba(36,50,74,.7); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .unlock-cat-hdr.warn { color: #fde68a; border-bottom-color: rgba(251,191,36,.34); }
+  .unlock-cat-hdr.info { color: #bae6fd; border-bottom-color: rgba(56,189,248,.34); }
+  .unlock-cat-hdr.ok { color: #a7f3d0; border-bottom-color: rgba(52,211,153,.28); }
+  .unlock-cat-cnt { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 800; font-variant-numeric: tabular-nums; background: rgba(148,163,184,.12); border: 1px solid var(--border); flex-shrink: 0; }
+  .unlock-cat-hdr.warn .unlock-cat-cnt { color: #fde68a; background: rgba(251,191,36,.15); border-color: rgba(251,191,36,.44); }
+  .unlock-cat-hdr.info .unlock-cat-cnt { color: #bae6fd; background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); }
+  .unlock-cat-hdr.ok .unlock-cat-cnt { color: #a7f3d0; background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.38); }
+  .am5-unlocks-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 9px; min-width: 0; max-width: 100%; }
+  .am5-unlock-tile { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .am5-unlock-tile.warn { border-color: rgba(251,191,36,.46); background: linear-gradient(135deg, rgba(251,191,36,.09), rgba(12,19,34,.96)); }
+  .am5-unlock-tile.info { border-color: rgba(56,189,248,.4); background: linear-gradient(135deg, rgba(56,189,248,.07), rgba(12,19,34,.96)); }
+  .am5-unlock-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }
+  .am5-unlock-title { font-size: 13px; font-weight: 700; color: #f1f5f9; min-width: 0; overflow-wrap: anywhere; }
+  .am5-unlock-ok-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
+  .am5-unlock-ok-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 7px 11px; border-radius: 9px; background: rgba(12,19,34,.75); border: 1px solid rgba(52,211,153,.24); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .am5-unlock-ok-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+  .am5-unlock-ok-title { font-size: 12.5px; font-weight: 700; color: #e2e8f0; min-width: 0; overflow-wrap: anywhere; }
+  .am5-unlock-ok-desc { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+  .am5-unlock-tile .bp-status, .am5-unlock-ok-row .bp-status { max-width: 100%; overflow-wrap: anywhere; font-size: 11.5px; padding: 3px 9px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; }
   .kpi-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
   .kpi-val { font-size: 23px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
@@ -3175,10 +3194,10 @@ $script:SpaHtml = @'
 
   <div class="card" id="am5UnlocksWebCard">
     <h2>
-      <span>AM5 Performance Unlocks</span>
+      <span>Hardware Check &amp; AM5 Unlocks</span>
       <button class="btn" type="button" style="padding:4px 10px;font-size:12px;" onclick="setActiveView('bios', true)">Open BIOS Pocket Guide</button>
     </h2>
-    <div class="am5-unlocks-grid" id="am5UnlocksWebList"></div>
+    <div class="am5-unlocks-stack" id="am5UnlocksWebList"></div>
   </div>
 
   <div class="card vf-card" id="siliconVfCard">
@@ -3908,17 +3927,57 @@ function renderWebUnlocksCard(advisor) {
     listEl.innerHTML = '<div class="subtitle">Loading AM5 hardware unlocks...</div>';
     return;
   }
-  listEl.innerHTML = unlocks.map(u => {
-    const stU = String(u.status || 'SafeInfo');
-    const cls = stU === 'Active' ? 'ok' : (stU === 'Warning' ? 'warn' : (stU === 'Opportunity' ? 'info' : ''));
-    return `<div class="am5-unlock-tile">
-      <div class="am5-unlock-head">
-        <strong style="font-size:13px;color:#f1f5f9;">${esc(u.title || '')}</strong>
-        <span class="bp-status ${cls}">${esc(u.badgeText || stU)}</span>
-      </div>
-      <div class="subtitle">${esc(u.shortSummary || '')}</div>
-    </div>`;
-  }).join('');
+  const warnItems = [];
+  const infoItems = [];
+  const okItems = [];
+  unlocks.forEach(u => {
+    const stU = String((u && u.status) || 'SafeInfo');
+    if (stU === 'Warning') warnItems.push(u);
+    else if (stU === 'Opportunity') infoItems.push(u);
+    else okItems.push(u);
+  });
+
+  const sections = [];
+  const renderCardGroup = (items, cls, headingText) => {
+    if (items.length === 0) return;
+    const cards = items.map(u => {
+      const stU = String((u && u.status) || 'SafeInfo');
+      return `<div class="am5-unlock-tile ${cls}">
+        <div class="am5-unlock-head">
+          <strong class="am5-unlock-title">${esc((u && u.title) || '')}</strong>
+          <span class="bp-status ${cls}">${esc((u && u.badgeText) || stU)}</span>
+        </div>
+        <div class="subtitle">${esc((u && u.shortSummary) || '')}</div>
+      </div>`;
+    }).join('');
+    sections.push(`<div class="unlock-cat-group">
+      <div class="unlock-cat-hdr ${cls}"><span>${esc(headingText)}</span><span class="unlock-cat-cnt">${items.length}</span></div>
+      <div class="am5-unlocks-grid">${cards}</div>
+    </div>`);
+  };
+
+  renderCardGroup(warnItems, 'warn', '⚠ Needs Attention');
+  renderCardGroup(infoItems, 'info', '★ Bonus Unlocks');
+
+  if (okItems.length > 0) {
+    const rows = okItems.map(u => {
+      const stU = String((u && u.status) || 'SafeInfo');
+      const badgeCls = stU === 'Active' ? 'ok' : '';
+      return `<div class="am5-unlock-ok-row">
+        <div class="am5-unlock-ok-main">
+          <span class="am5-unlock-ok-title">${esc((u && u.title) || '')}</span>
+          <span class="am5-unlock-ok-desc">${esc((u && u.shortSummary) || '')}</span>
+        </div>
+        <span class="bp-status ${badgeCls}">${esc((u && u.badgeText) || stU)}</span>
+      </div>`;
+    }).join('');
+    sections.push(`<div class="unlock-cat-group">
+      <div class="unlock-cat-hdr ok"><span>✓ Looks Good!</span><span class="unlock-cat-cnt">${okItems.length}</span></div>
+      <div class="am5-unlock-ok-list">${rows}</div>
+    </div>`);
+  }
+
+  listEl.innerHTML = sections.join('');
 }
 
 async function quickResumeRun() {
@@ -4024,6 +4083,19 @@ async function launchRun() {
     if (!isFresh) return;
     if (!confirm(`Start a brand-new ${selectedProfile} run from CO=0?\n\nYour completed ${latestCompletedProfile} tune is safely preserved in Saved Local Tune History (state\\run_history.json).`)) {
       return;
+    }
+  }
+  if ((isFresh || latestRunStatus === 'IDLE') && !canUpg) {
+    const checklist = (latestStatusSnapshot && latestStatusSnapshot.advisor && Array.isArray(latestStatusSnapshot.advisor.biosChecklist))
+      ? latestStatusSnapshot.advisor.biosChecklist
+      : [];
+    const ramExpoNeedsChange = checklist.some(s => s && s.id === 'ram_expo' && s.needsBiosChange === true);
+    if (ramExpoNeedsChange) {
+      if (!confirm("Hold on — your RAM (EXPO) is still running at slow stock speed. If you undervolt now, you'll have to re-tune after turning on EXPO.\n\nClick Cancel to open the BIOS Pocket Guide first (recommended), or OK to tune anyway.")) {
+        if (typeof setPocketMode === 'function') setPocketMode('prep', true);
+        setActiveView('bios', true);
+        return;
+      }
     }
   }
   const payload = {
@@ -5547,7 +5619,7 @@ if ($SelfTest) {
         if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
-        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo')) {
+        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'am5UnlocksWebList', 'unlock-cat-hdr', 'Needs Attention', 'Bonus Unlocks', 'Looks Good!', 'ram_expo', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo')) {
             if ($rRoot.Body -notmatch [regex]::Escape($uiMarker)) {
                 throw "SelfTest GET / missing mobile/sync/vf/bios UI marker '$uiMarker'"
             }

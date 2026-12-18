@@ -373,6 +373,7 @@ namespace Undervolty.App
         private bool _selected;
         private Color _accentColor;
         private bool _isPrimary;
+        private bool _isMutedGated;
         private int _cornerRadius;
         private string _transientText;
         private Color _transientAccent;
@@ -397,6 +398,12 @@ namespace Undervolty.App
         {
             get { return _isPrimary; }
             set { _isPrimary = value; Invalidate(); }
+        }
+
+        public bool IsMutedGated
+        {
+            get { return _isMutedGated; }
+            set { if (_isMutedGated != value) { _isMutedGated = value; Invalidate(); } }
         }
 
         public int CornerRadius
@@ -611,6 +618,23 @@ namespace Undervolty.App
                 textCol = Color.White;
                 penWidth = 1.6f;
             }
+            else if (_isMutedGated)
+            {
+                if (_hovered || _pressed)
+                {
+                    fill = Color.FromArgb(30, 26, 20);
+                    border = Color.FromArgb(155, DarkTheme.AccentAmber);
+                    textCol = DarkTheme.TextSecondary;
+                    penWidth = 1.2f;
+                }
+                else
+                {
+                    fill = Color.FromArgb(16, 22, 33);
+                    border = DarkTheme.BorderBright;
+                    textCol = DarkTheme.TextMuted;
+                    penWidth = 1.0f;
+                }
+            }
             else if (_isPrimary)
             {
                 if (_pressed)
@@ -686,7 +710,7 @@ namespace Undervolty.App
                 penWidth = 2.0f;
             }
 
-            if (Enabled && !_pressed && (_hovered || pulseOn))
+            if (Enabled && !_isMutedGated && !_pressed && (_hovered || pulseOn))
             {
                 Rectangle haloRect = new Rectangle(0, 0, Math.Max(4, Width - 1), Math.Max(4, Height - 2));
                 using (Pen halo = new Pen(Color.FromArgb(_isPrimary ? 60 : 38, effAccent), 1.0f))
