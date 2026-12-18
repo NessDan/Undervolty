@@ -21,7 +21,10 @@ function Initialize-SmuSimulation {
         [string]$ArchGeneration = 'Zen4',
         [int]$ThreadsPerCore = 2,
         [int[]]$InitialOffsets = $null,
-        [double]$Ccd1TempOffsetC = -0.5
+        [double]$Ccd1TempOffsetC = -0.5,
+        [int]$TrueCurveShaperHighLimit = -9,
+        [int]$TrueCurveShaperMaxLimit = -6,
+        [switch]$CurveShaperLocked
     )
 
     if ($DualCcd -and (-not $PSBoundParameters.ContainsKey('TrueCrashLimits'))) {
@@ -123,6 +126,14 @@ function Initialize-SmuSimulation {
         $offsets["$i"] = if ($null -ne $InitialOffsets -and $i -lt $InitialOffsets.Count) { [int]$InitialOffsets[$i] } else { 0 }
     }
 
+    $currentCs = [ordered]@{
+        Min  = [ordered]@{ low = 0; med = 0; high = 0 }
+        Low  = [ordered]@{ low = 0; med = 0; high = 0 }
+        Med  = [ordered]@{ low = 0; med = 0; high = 0 }
+        High = [ordered]@{ low = 0; med = 0; high = 0 }
+        Max  = [ordered]@{ low = 0; med = 0; high = 0 }
+    }
+
     $script:SimState = [PSCustomObject]@{
         Enabled                    = $true
         CoreCount                  = $coreCount
@@ -147,6 +158,10 @@ function Initialize-SmuSimulation {
         SimulateHardCrashCore      = $SimulateHardCrashCore
         SimulateHardCrashAtOrBelow = $SimulateHardCrashAtOrBelow
         CurrentOffsets             = $offsets
+        TrueCurveShaperHighLimit   = $TrueCurveShaperHighLimit
+        TrueCurveShaperMaxLimit    = $TrueCurveShaperMaxLimit
+        CurveShaperLocked          = [bool]$CurveShaperLocked
+        CurrentCurveShaper         = $currentCs
         CurrentFmaxMhz             = 4950
         CurrentPptW                = 88
         CurrentTdcA                = 75
@@ -154,6 +169,38 @@ function Initialize-SmuSimulation {
         CurrentScalar              = 1
         BaseTempC                  = $BaseTempC
         HardCrashCount             = 0
+    }
+}
+
+function Convert-SimCurveShaperToSnapshot {
+    param($SimState)
+    if ($null -eq $SimState -or $SimState.ArchGeneration -ne 'Zen5') {
+        return [PSCustomObject]@{
+            supported  = $false
+            hasNonZero = $false
+            tiers      = @()
+        }
+    }
+    $tierOrder = @('Min', 'Low', 'Med', 'High', 'Max')
+    $hasNonZero = $false
+    $tiersList = [System.Collections.Generic.List[object]]::new()
+    foreach ($tn in $tierOrder) {
+        $t = $SimState.CurrentCurveShaper[$tn]
+        $lo = [int]$t['low']
+        $md = [int]$t['med']
+        $hi = [int]$t['high']
+        if ($lo -ne 0 -or $md -ne 0 -or $hi -ne 0) { $hasNonZero = $true }
+        $tiersList.Add([PSCustomObject]@{
+            tier = $tn
+            low  = $lo
+            med  = $md
+            high = $hi
+        })
+    }
+    return [PSCustomObject]@{
+        supported  = $true
+        hasNonZero = $hasNonZero
+        tiers      = $tiersList.ToArray()
     }
 }
 
@@ -305,20 +352,30 @@ function Get-SmuInfo {
                 coreDisableMap = @('0x50')
             }
             pbo = [PSCustomObject]@{
-                coMin        = -50
-                coMax        = 50
-                fmaxMhz      = $s.CurrentFmaxMhz
-                pboScalar    = $s.CurrentScalar
-                ocMode       = $false
-                isExpoActive = $true
-                hasNonZeroCo = $hasNonZero
-                fusedLimits  = [PSCustomObject]@{
+                coMin            = -50
+                coMax            = 50
+                fmaxMhz          = $s.CurrentFmaxMhz
+                pboScalar        = $s.CurrentScalar
+                ocMode           = $false
+                isExpoActive     = $true
+                hasNonZeroCo     = $hasNonZero
+                fusedPowerLimitW = if ($s.Ccds -gt 1) { 170 } else { 88 }
+                fusedLimits      = [PSCustomObject]@{
                     powerLimit       = if ($s.Ccds -gt 1) { 170 } else { 88 }
                     slowLimit        = if ($s.Ccds -gt 1) { 170 } else { 88 }
                     fastLimit        = if ($s.Ccds -gt 1) { 170 } else { 88 }
                     vrmVddTdcCurrent = if ($s.Ccds -gt 1) { 125 } else { 75 }
                 }
             }
+            memoryAndFabric = [PSCustomObject]@{
+                fclkMhz    = 2000.0
+                uclkMhz    = 3000.0
+                mclkMhz    = 3000.0
+                vddcrSocV  = 1.20
+                uclkMode   = '1:1'
+                expoActive = $true
+            }
+            curveShaper = (Convert-SimCurveShaperToSnapshot -SimState $s)
             clocksAndPower = [PSCustomObject]@{
                 bclkMhz   = 100.0
                 fclkMhz   = 2000.0
@@ -413,6 +470,135 @@ function Reset-SmuCo {
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl reset-co failed: $($res.Raw)"
     }
+    return $res.Json
+}
+
+function Get-SmuCurveShaper {
+    param([Parameter(Mandatory)]$Config)
+    if (Test-SmuSimulationActive) {
+        $s = $script:SimState
+        $snap = Convert-SimCurveShaperToSnapshot -SimState $s
+        return [PSCustomObject]@{
+            ok             = $true
+            archGeneration = $s.ArchGeneration
+            supported      = $snap.supported
+            hasNonZero     = $snap.hasNonZero
+            tiers          = $snap.tiers
+            simulated      = $true
+        }
+    }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('get-cs')
+    return $res.Json
+}
+
+function Set-SmuCurveShaper {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$Spec,
+        [switch]$NoVerify
+    )
+    if (Test-SmuSimulationActive) {
+        $s = $script:SimState
+        if ($s.ArchGeneration -ne 'Zen5') {
+            return [PSCustomObject]@{
+                ok        = $false
+                supported = $false
+                error     = 'CURVE_SHAPER_UNSUPPORTED'
+                message   = "Curve Shaper is not supported on $($s.ArchGeneration)."
+                simulated = $true
+            }
+        }
+        if ([bool](Get-Prop $s 'CurveShaperLocked' $false)) {
+            $snapLocked = Convert-SimCurveShaperToSnapshot -SimState $s
+            return [PSCustomObject]@{
+                ok        = $false
+                supported = $true
+                error     = 'CURVE_SHAPER_WRITE_REJECTED'
+                status    = 'CMD_REJECTED_PREREQ'
+                tiers     = $snapLocked.tiers
+                simulated = $true
+            }
+        }
+        $tierLookup = @{
+            '0' = 'Min'; 'min' = 'Min'; 'minimum' = 'Min'
+            '1' = 'Low'; 'low' = 'Low'
+            '2' = 'Med'; 'med' = 'Med'; 'medium' = 'Med'
+            '3' = 'High'; 'high' = 'High'
+            '4' = 'Max'; 'max' = 'Max'; 'maximum' = 'Max'
+        }
+        $entries = @($Spec -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($entries.Count -eq 0) {
+            return [PSCustomObject]@{ ok = $false; error = 'INVALID_ARG'; message = 'Empty Curve Shaper spec.'; simulated = $true }
+        }
+        foreach ($entry in $entries) {
+            $kv = $entry -split ':'
+            if ($kv.Count -ne 2) {
+                return [PSCustomObject]@{ ok = $false; error = 'INVALID_ARG'; message = "Invalid spec entry '$entry'."; simulated = $true }
+            }
+            $tKey = $kv[0].Trim().ToLowerInvariant()
+            if (-not $tierLookup.ContainsKey($tKey)) {
+                return [PSCustomObject]@{ ok = $false; error = 'INVALID_ARG'; message = "Unknown tier '$($kv[0])'."; simulated = $true }
+            }
+            $bands = @($kv[1] -split ',' | ForEach-Object { $_.Trim() })
+            if ($bands.Count -ne 3) {
+                return [PSCustomObject]@{ ok = $false; error = 'INVALID_ARG'; message = "Expected 3 bands in '$entry'."; simulated = $true }
+            }
+            $lo = [Math]::Max(-50, [Math]::Min(30, [int]$bands[0]))
+            $md = [Math]::Max(-50, [Math]::Min(30, [int]$bands[1]))
+            $hi = [Math]::Max(-50, [Math]::Min(30, [int]$bands[2]))
+            $tName = $tierLookup[$tKey]
+            $s.CurrentCurveShaper[$tName]['low']  = $lo
+            $s.CurrentCurveShaper[$tName]['med']  = $md
+            $s.CurrentCurveShaper[$tName]['high'] = $hi
+        }
+        $snapAfter = Convert-SimCurveShaperToSnapshot -SimState $s
+        return [PSCustomObject]@{
+            ok        = $true
+            action    = 'set-cs'
+            verified  = (-not $NoVerify)
+            tiers     = $snapAfter.tiers
+            simulated = $true
+        }
+    }
+
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('set-cs')
+    $argsList.Add('--spec')
+    $argsList.Add($Spec)
+    if ($NoVerify) { $argsList.Add('--no-verify') }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
+    return $res.Json
+}
+
+function Reset-SmuCurveShaper {
+    param([Parameter(Mandatory)]$Config)
+    if (Test-SmuSimulationActive) {
+        $s = $script:SimState
+        if ($s.ArchGeneration -ne 'Zen5') {
+            return [PSCustomObject]@{
+                ok        = $true
+                action    = 'reset-cs'
+                supported = $false
+                skipped   = $true
+                simulated = $true
+            }
+        }
+        foreach ($tn in @('Min', 'Low', 'Med', 'High', 'Max')) {
+            $s.CurrentCurveShaper[$tn]['low']  = 0
+            $s.CurrentCurveShaper[$tn]['med']  = 0
+            $s.CurrentCurveShaper[$tn]['high'] = 0
+        }
+        $snapReset = Convert-SimCurveShaperToSnapshot -SimState $s
+        return [PSCustomObject]@{
+            ok        = $true
+            action    = 'reset-cs'
+            supported = $true
+            verified  = $true
+            tiers     = $snapReset.tiers
+            simulated = $true
+        }
+    }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('reset-cs')
     return $res.Json
 }
 
@@ -522,6 +708,14 @@ function Invoke-SmuAllCoreBench {
         $s = $script:SimState
         $pptBonusPct = [Math]::Min(0.14, [Math]::Max(-0.05, ($s.CurrentPptW - 88) * 0.0018))
         $fmaxBonusPct = [Math]::Max(-0.04, ($s.CurrentFmaxMhz - 4750) * 0.00018)
+        $csAllCoreBonus = 0.0
+        if ($s.ArchGeneration -eq 'Zen5' -and $null -ne (Get-Prop $s 'CurrentCurveShaper' $null)) {
+            $csH = $s.CurrentCurveShaper['High']
+            $csHMin = [Math]::Min([int]$csH['med'], [int]$csH['high'])
+            if ($csHMin -lt 0 -and $csHMin -ge [int]$s.TrueCurveShaperHighLimit) {
+                $csAllCoreBonus = (-$csHMin) * 4.5
+            }
+        }
         $perCoreOps = [System.Collections.Generic.List[double]]::new()
         $totalOps = 0.0
         for ($i = 0; $i -lt $s.CoreCount; $i++) {
@@ -530,7 +724,7 @@ function Invoke-SmuAllCoreBench {
             $coGain = [Math]::Min(-$co, -$knee) * 16.0
             $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 90.0 } else { 0.0 }
             $baseCore = 4150.0 + ($i * 8.0)
-            $coreScore = [Math]::Round(($baseCore * (1.0 + $pptBonusPct + $fmaxBonusPct)) + $coGain - $stretchPenalty, 2)
+            $coreScore = [Math]::Round(($baseCore * (1.0 + $pptBonusPct + $fmaxBonusPct)) + $coGain + $csAllCoreBonus - $stretchPenalty, 2)
             $perCoreOps.Add($coreScore)
             $totalOps += $coreScore
         }

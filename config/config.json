@@ -22,10 +22,12 @@
     "rapidRebootThreshold": 2,
     "rapidRebootCooldownSec": 90,
     "clockStretchMinRatio": 0.965,
-    "clockStretchPerfDropPct": 1.5
+    "clockStretchPerfDropPct": 1.5,
+    "enableThermalPptStepDown": false,
+    "emergencyThermalAbortMarginC": 4.0
   },
   "pboSweep": {
-    "enabled": true,
+    "enabled": false,
     "testFmaxStepsDownMhz": [0, 50, 100, 150, 200],
     "limitCandidates": [
       { "name": "BIOS_Current", "ppt": null, "tdc": null, "edc": null },
@@ -35,6 +37,13 @@
       { "name": "Uncapped_160W", "ppt": 160, "tdc": 120, "edc": 190 }
     ],
     "scalar": 1
+  },
+  "curveShaper": {
+    "enabled": true,
+    "stepSize": 3,
+    "maxNegativeHighFreq": -15,
+    "maxNegativeMaxFreq": -12,
+    "safetyBackoff": 3
   },
   "tools": {
     "smuCtlPath": "bin\\SmuCtl\\SmuCtl.exe",
@@ -78,6 +87,8 @@
       "combinedAllCorePrime95Sec": 30,
       "combinedPartialLoadSecEach": 16,
       "combinedPerCoreCycleSec": 15,
+      "combinedCliffDropSec": 15,
+      "curveShaperProbeSec": 15,
       "soakTotalHours": 0.07,
       "soakPulseBlockSec": 60,
       "soakRotateCoreSec": 60,
@@ -111,6 +122,8 @@
       "combinedAllCorePrime95Sec": 180,
       "combinedPartialLoadSecEach": 60,
       "combinedPerCoreCycleSec": 60,
+      "combinedCliffDropSec": 30,
+      "curveShaperProbeSec": 35,
       "soakTotalHours": 0.5,
       "soakPulseBlockSec": 180,
       "soakRotateCoreSec": 120,
@@ -144,6 +157,8 @@
       "combinedAllCorePrime95Sec": 720,
       "combinedPartialLoadSecEach": 180,
       "combinedPerCoreCycleSec": 300,
+      "combinedCliffDropSec": 60,
+      "curveShaperProbeSec": 75,
       "soakTotalHours": 3.0,
       "soakPulseBlockSec": 480,
       "soakRotateCoreSec": 300,
@@ -177,6 +192,8 @@
       "combinedAllCorePrime95Sec": 5400,
       "combinedPartialLoadSecEach": 1800,
       "combinedPerCoreCycleSec": 2400,
+      "combinedCliffDropSec": 180,
+      "curveShaperProbeSec": 180,
       "soakTotalHours": 42.0,
       "soakPulseBlockSec": 1800,
       "soakRotateCoreSec": 1800,
@@ -210,6 +227,8 @@
       "combinedAllCorePrime95Sec": 300,
       "combinedPartialLoadSecEach": 90,
       "combinedPerCoreCycleSec": 120,
+      "combinedCliffDropSec": 25,
+      "curveShaperProbeSec": 25,
       "soakTotalHours": 0.5,
       "soakPulseBlockSec": 180,
       "soakRotateCoreSec": 120,

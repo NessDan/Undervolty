@@ -246,6 +246,13 @@ function Export-FinalArtifacts {
     }
 
     $pbo = Get-Prop $State 'pboEnvelope' $null
+    $csState = Get-Prop $State 'curveShaper' $null
+    $csTuned = [bool](Get-Prop $csState 'tuned' $false)
+    $csSpec = ([string](Get-Prop $csState 'spec' '')).Trim()
+    $csHighFinal = [int](Get-Prop $csState 'highFreqFinal' 0)
+    $csMaxFinal = [int](Get-Prop $csState 'maxFreqFinal' 0)
+    $csHighRaw = [int](Get-Prop $csState 'highFreqRaw' 0)
+    $csMaxRaw = [int](Get-Prop $csState 'maxFreqRaw' 0)
     $base = Get-Prop $State 'baseline' $null
     $fin = Get-Prop $State 'finalBench' $null
     $soakObj = Get-Prop $State 'soak' $null
@@ -533,6 +540,14 @@ function Export-FinalArtifacts {
     else {
         [void]$md.AppendLine("- *PBO Envelope sweep not yet completed.*")
     }
+    if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) {
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("### Zen 5 Curve Shaper (Automated Frequency-Band Polish)")
+        [void]$md.AppendLine("")
+        [void]$md.AppendLine("- **High Frequency Band (Med / High Temp):** ``$(Format-SignedCo $csHighFinal)`` (raw verified ``$(Format-SignedCo $csHighRaw)``, Low Temp held at ``0``)")
+        [void]$md.AppendLine("- **Max Frequency Band (Med / High Temp):** ``$(Format-SignedCo $csMaxFinal)`` (raw verified ``$(Format-SignedCo $csMaxRaw)``, Low Temp held at ``0``)")
+        [void]$md.AppendLine("- **SmuCtl Spec:** ``$csSpec``")
+    }
 
     [void]$md.AppendLine("")
     [void]$md.AppendLine("## 3. Baseline (CO=0) vs Final Overclock Performance")
@@ -611,7 +626,13 @@ function Export-FinalArtifacts {
             }
         }
     }
-    [void]$md.AppendLine("8. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
+    if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) {
+        [void]$md.AppendLine("8. *(Zen 5 Curve Shaper)* Open **Curve Shaper** in the same PBO menu and apply: High Frequency = ``Low: 0, Med: $(Format-SignedCo $csHighFinal), High: $(Format-SignedCo $csHighFinal)``; Max Frequency = ``Low: 0, Med: $(Format-SignedCo $csMaxFinal), High: $(Format-SignedCo $csMaxFinal)`` (CLI spec ``$csSpec``).")
+        [void]$md.AppendLine("9. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
+    }
+    else {
+        [void]$md.AppendLine("8. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
+    }
     [void]$md.AppendLine("")
     [void]$md.AppendLine("> [!TIP]")
     [void]$md.AppendLine("> **Locked A620 / OEM Motherboards without BIOS Curve Optimizer:** You can auto-apply ``reports\Apply-FinalOverclock.ps1`` silently on every Windows boot (with a 3-minute anti-bootloop safety guard and CPU-swap silicon protection) by running ``pwsh .\scripts\Install-BootOverclock.ps1 -Install`` (or Menu Option ``B``).")
@@ -762,6 +783,17 @@ function Export-FinalArtifacts {
     # Always enforce effective thermal cap (critical for X3D 87C/90C V-Cache protection!)
     $pboArgs.Add("--tctl $([int]$effMaxTemp)")
     $pboCmd = "& `$smuCtl set-pbo $($pboArgs -join ' ')"
+    $csApplyBlock = ''
+    if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) {
+        $csSpecEsc = $csSpec.Replace("'", "''")
+        $csApplyBlock = @"
+
+`$global:LASTEXITCODE = 0
+& `$smuCtl set-cs --spec '$csSpecEsc'
+`$csExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+if (`$null -ne `$csExit -and [int]`$csExit -ne 0) { Write-Warning "set-cs returned exit code `$csExit (continuing with verified per-core CO active)." }
+"@
+    }
 
     $expCpuNameEsc = ($cpuName.Trim()).Replace("'", "''")
     $expCpuidEsc = (([string](Get-Prop $hw 'cpuid' '')).Trim()).Replace("'", "''")
@@ -968,7 +1000,7 @@ if (`$null -ne `$pboExit -and [int]`$pboExit -ne 0) { Write-Warning "set-pbo ret
 `$global:LASTEXITCODE = 0
 & `$smuCtl set-co --map `$effectiveCoMap
 `$coExit = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
-if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: `$effectiveCoMap (exit `$coExit)" }
+if (`$null -ne `$coExit -and [int]`$coExit -ne 0) { throw "Failed to apply Curve Optimizer map: `$effectiveCoMap (exit `$coExit)" }$csApplyBlock
 Write-Host "Profile applied and verified on hardware!" -ForegroundColor Green
 "@
         Set-Content -Path $applyPath -Value $applyScript -Encoding utf8NoBOM
@@ -1065,6 +1097,16 @@ startValues = $ccValues
         biosCheatSheetQrSvg = $cheatQrSvg
         runHistory          = @($runHistoryList)
         siliconIntelligence = $vfReportObj
+        curveShaper         = if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) {
+            [ordered]@{
+                tuned         = $true
+                spec          = $csSpec
+                highFreqFinal = $csHighFinal
+                maxFreqFinal  = $csMaxFinal
+                highFreqRaw   = $csHighRaw
+                maxFreqRaw    = $csMaxRaw
+            }
+        } else { $null }
         progress          = [ordered]@{
             phaseIndex            = $progressInfo.PhaseIndex
             totalPhases           = $progressInfo.TotalPhases
@@ -1257,6 +1299,14 @@ startValues = $ccValues
         </table>
       </div>
     </div>
+  </div>
+
+  <div class="card" id="curveShaperCard" style="margin-bottom:22px;display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <h2 style="margin:0;">Zen 5 Curve Shaper (Automated Frequency-Band Polish)</h2>
+      <span class="badge ok" id="csSpecBadge"></span>
+    </div>
+    <div class="grid" id="csKpis" style="margin-bottom:0;"></div>
   </div>
 
   <div class="card" id="siliconVfCard" style="margin-bottom:22px;display:none;">
@@ -1664,6 +1714,23 @@ if (histRows.length > 0) {
       <td class="num">${esc(h.hardCrashes ?? 0)} / ${esc(h.softErrors ?? 0)}</td>
     </tr>`;
   }).join('');
+}
+
+// 6b2. Zen 5 Curve Shaper Card (when tuned & non-empty spec)
+const csData = META.curveShaper || (STATE.curveShaper && STATE.curveShaper.tuned && STATE.curveShaper.spec ? STATE.curveShaper : null);
+if (csData && csData.tuned && csData.spec) {
+  const csCard = document.getElementById('curveShaperCard');
+  if (csCard) csCard.style.display = 'block';
+  const csBadge = document.getElementById('csSpecBadge');
+  if (csBadge) csBadge.textContent = csData.spec;
+  const csKpisEl = document.getElementById('csKpis');
+  if (csKpisEl) {
+    csKpisEl.innerHTML = [
+      { label: 'High Frequency (Med / High Temp)', val: fmtCo(csData.highFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.highFreqRaw ?? 0)} • Low Temp: 0` },
+      { label: 'Max Frequency (Med / High Temp)', val: fmtCo(csData.maxFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.maxFreqRaw ?? 0)} • Low Temp: 0` },
+      { label: 'CLI Apply Spec', val: csData.spec, sub: 'Auto-applied via Apply-FinalOverclock.ps1' }
+    ].map(k => `<div class="card" style="background:#0f172a;"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val" style="font-size:20px;">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join('');
+  }
 }
 
 // 6c. Silicon V/F Memory & BCLK2 Sweet-Spot Card (when >= 1 run exists on this CPU)

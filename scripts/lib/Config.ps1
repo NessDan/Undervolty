@@ -271,6 +271,17 @@ function Get-UndervoltConfig {
         }
     }
 
+    $curveShaperCfg = Get-Prop $raw 'curveShaper' $null
+    if ($null -eq $curveShaperCfg) {
+        $curveShaperCfg = [PSCustomObject]@{
+            enabled             = $true
+            stepSize            = 3
+            maxNegativeHighFreq = -15
+            maxNegativeMaxFreq  = -12
+            safetyBackoff       = 3
+        }
+    }
+
     return [PSCustomObject]@{
         RepoRoot                = $root
         DataRoot                = $dataRoot
@@ -282,6 +293,7 @@ function Get-UndervoltConfig {
         Raw                     = $raw
         Safety                  = $raw.safety
         PboSweep                = $raw.pboSweep
+        CurveShaper             = $curveShaperCfg
         Telemetry               = $telemetryCfg
         Profile                 = $prof
         Paths                   = [PSCustomObject]@{
