@@ -1437,6 +1437,47 @@ function New-InitialState {
     $truePeakFmaxMhz = if ($initialFmax -gt 0) { [int][Math]::Round($initialFmax * ($liveBclk / 100.0)) } else { 0 }
     $rawFusedPpt = [int](Get-Prop (Get-Prop $HwInfo.pbo 'fusedLimits' $null) 'powerLimit' 0)
     $fusedPowerLimitW = if ($rawFusedPpt -gt 1000) { [int][Math]::Round($rawFusedPpt / 1000.0) } else { $rawFusedPpt }
+    $rawCfgPpt = [int](Get-Prop (Get-Prop $HwInfo 'pbo' $null) 'configuredPowerLimitW' 0)
+    if ($rawCfgPpt -le 0) {
+        $sysPwrObj = Get-Prop (Get-Prop $HwInfo 'pbo' $null) 'systemPowerLimit' $null
+        $rawCfgPpt = [int](Get-Prop $sysPwrObj 'powerLimit' 0)
+    }
+    $configuredPowerLimitW = if ($rawCfgPpt -gt 1000) { [int][Math]::Round($rawCfgPpt / 1000.0) } elseif ($rawCfgPpt -gt 0) { $rawCfgPpt } else { 0 }
+
+    $rawMemFab = Get-Prop $HwInfo 'memoryAndFabric' $null
+    $rawClks = Get-Prop $HwInfo 'clocksAndPower' $null
+    $mfFclk = Get-Prop $rawMemFab 'fclkMhz' (Get-Prop $rawClks 'fclkMhz' $null)
+    $mfUclk = Get-Prop $rawMemFab 'uclkMhz' (Get-Prop $rawClks 'uclkMhz' $null)
+    $mfMclk = Get-Prop $rawMemFab 'mclkMhz' (Get-Prop $rawClks 'mclkMhz' $null)
+    $mfSoc  = Get-Prop $rawMemFab 'vddcrSocV' (Get-Prop $rawClks 'vddcrSocV' $null)
+    $mfExpo = Get-Prop $rawMemFab 'expoActive' (Get-Prop (Get-Prop $HwInfo 'pbo' $null) 'isExpoActive' $null)
+    $mfMode = [string](Get-Prop $rawMemFab 'uclkMode' '')
+    if ([string]::IsNullOrWhiteSpace($mfMode)) {
+        if ($null -ne $mfUclk -and $null -ne $mfMclk -and [double]$mfMclk -gt 0.0) {
+            $uclkRatio = [double]$mfUclk / [double]$mfMclk
+            if ($uclkRatio -ge 0.90 -and $uclkRatio -le 1.10) { $mfMode = '1:1' }
+            elseif ($uclkRatio -ge 0.42 -and $uclkRatio -le 0.58) { $mfMode = '1:2' }
+            else { $mfMode = 'Unknown' }
+        }
+        else {
+            $mfMode = 'Unknown'
+        }
+    }
+    $memoryAndFabricObj = [ordered]@{
+        fclkMhz    = if ($null -ne $mfFclk -and [double]$mfFclk -gt 0.0) { [Math]::Round([double]$mfFclk, 1) } else { $null }
+        uclkMhz    = if ($null -ne $mfUclk -and [double]$mfUclk -gt 0.0) { [Math]::Round([double]$mfUclk, 1) } else { $null }
+        mclkMhz    = if ($null -ne $mfMclk -and [double]$mfMclk -gt 0.0) { [Math]::Round([double]$mfMclk, 1) } else { $null }
+        vddcrSocV  = if ($null -ne $mfSoc -and [double]$mfSoc -gt 0.0) { [Math]::Round([double]$mfSoc, 4) } else { $null }
+        uclkMode   = $mfMode
+        expoActive = if ($null -ne $mfExpo) { [bool]$mfExpo } else { $null }
+    }
+
+    $rawCs = Get-Prop $HwInfo 'curveShaper' $null
+    $curveShaperObj = [ordered]@{
+        supported  = [bool](Get-Prop $rawCs 'supported' ($archGen -eq 'Zen5'))
+        hasNonZero = [bool](Get-Prop $rawCs 'hasNonZero' $false)
+        tiers      = @(Get-Prop $rawCs 'tiers' @())
+    }
 
     $coMin = [Math]::Max([int]$cfg.Safety.coMin, [int](Get-Prop $HwInfo.pbo 'coMin' -50))
     $effectiveCfgCoMax = [int]$cfg.Safety.coMax
@@ -1663,8 +1704,11 @@ function New-InitialState {
             initialFmaxMhz      = $initialFmax
             bclkMhz             = $liveBclk
             truePeakFmaxMhz     = $truePeakFmaxMhz
-            fusedPowerLimitW    = $fusedPowerLimitW
-            hasNonZeroInitialCo = $hasNonZeroCo
+            fusedPowerLimitW      = $fusedPowerLimitW
+            configuredPowerLimitW = $configuredPowerLimitW
+            memoryAndFabric       = $memoryAndFabricObj
+            curveShaper           = $curveShaperObj
+            hasNonZeroInitialCo   = $hasNonZeroCo
             coMin               = $coMin
             coMax               = $coMax
         }
@@ -1971,8 +2015,55 @@ function Invoke-ThermalLimitMitigation {
         $hw = Get-Prop $State 'hardware' $null
         $fusedRaw = [int](Get-Prop $hw 'fusedPowerLimitW' 0)
         if ($fusedRaw -gt 1000) { $fusedRaw = [int][Math]::Round($fusedRaw / 1000.0) }
+        $cfgPptRaw = [int](Get-Prop $hw 'configuredPowerLimitW' 0)
+        if ($cfgPptRaw -gt 1000) { $cfgPptRaw = [int][Math]::Round($cfgPptRaw / 1000.0) }
         $ccds = [int](Get-Prop $hw 'ccds' 1)
-        $curPpt = if ($fusedRaw -ge 65 -and $fusedRaw -le 300) { $fusedRaw } elseif ($ccds -gt 1) { 170 } else { 105 }
+
+        # Priority (1): live BIOS/SMU configured power limit if above fused SKU TDP and <= 300W
+        if ($cfgPptRaw -gt $fusedRaw -and $cfgPptRaw -ge 65 -and $cfgPptRaw -le 300) {
+            $curPpt = $cfgPptRaw
+        }
+
+        # Priority (2): empirical Phase 1 inference from State.pboSweepRuns when BIOS_Current ran uncapped
+        if ($null -eq $curPpt) {
+            $sweepRuns = @(Get-Prop $State 'pboSweepRuns' @() | Where-Object { $null -ne $_ })
+            $biosRun = @($sweepRuns | Where-Object {
+                ([string](Get-Prop $_ 'name' '')) -eq 'BIOS_Current' -and
+                [bool](Get-Prop $_ 'ok' $true) -and
+                (-not [bool](Get-Prop $_ 'failed' $false))
+            } | Select-Object -First 1)
+            if ($biosRun.Count -gt 0) {
+                $bEntry = $biosRun[0]
+                $bTime = [double](Get-Prop $bEntry 'computeTimeSec' 0.0)
+                $bTemp = [double](Get-Prop $bEntry 'peakTempC' 0.0)
+                $highestMatchedCandPpt = 0
+                foreach ($cand in $sweepRuns) {
+                    if (([string](Get-Prop $cand 'name' '')) -eq 'BIOS_Current') { continue }
+                    if (-not [bool](Get-Prop $cand 'ok' $true) -or [bool](Get-Prop $cand 'failed' $false)) { continue }
+                    $cPptRaw = Get-Prop $cand 'ppt' $null
+                    if ($null -eq $cPptRaw) { continue }
+                    $cPpt = [int]$cPptRaw
+                    if ($cPpt -le 0) { continue }
+
+                    $cTime = [double](Get-Prop $cand 'computeTimeSec' 0.0)
+                    $cTemp = [double](Get-Prop $cand 'peakTempC' 0.0)
+                    $ranFaster = ($bTime -gt 0.0 -and $bTime -lt 900.0 -and $cTime -gt 0.0 -and $cTime -lt 900.0 -and ($bTime -le ($cTime * 1.02)))
+                    $ranHotter = ($bTemp -gt 0.0 -and $cTemp -gt 0.0 -and ($bTemp -ge ($cTemp - 1.0)))
+                    if (($ranFaster -or $ranHotter) -and $cPpt -gt $highestMatchedCandPpt) {
+                        $highestMatchedCandPpt = $cPpt
+                    }
+                }
+                $minTriggerPpt = if ($fusedRaw -gt 0) { $fusedRaw } else { 88 }
+                if ($highestMatchedCandPpt -gt $minTriggerPpt) {
+                    $curPpt = [Math]::Min(200, [Math]::Max($highestMatchedCandPpt, 115))
+                }
+            }
+        }
+
+        # Priority (3): fallback to fusedPowerLimitW (65..300) else 170W (dual-CCD) / 105W (single-CCD)
+        if ($null -eq $curPpt) {
+            $curPpt = if ($fusedRaw -ge 65 -and $fusedRaw -le 300) { $fusedRaw } elseif ($ccds -gt 1) { 170 } else { 105 }
+        }
     }
 
     if ($mitCount -gt 4 -or $curPpt -le 65) {
@@ -1980,7 +2071,8 @@ function Invoke-ThermalLimitMitigation {
             -Reason "CPU continued hitting thermal cap (${effCap}C) even after stepping PPT down to ${curPpt}W ($mitCount thermal mitigations): $Reason"
     }
 
-    $newPpt = [Math]::Max(65, $curPpt - 15)
+    $drop = if ($curPpt -ge 115) { 15 } else { 10 }
+    $newPpt = [Math]::Max(65, $curPpt - $drop)
     if ($null -eq $pbo -or (-not ($pbo -is [System.Collections.IDictionary]))) {
         $pbo = [ordered]@{ selectedName = "ThermalStepped_${newPpt}W"; ppt = $newPpt; tdc = $null; edc = $null; fmaxMhz = $null; scalar = 1 }
     }

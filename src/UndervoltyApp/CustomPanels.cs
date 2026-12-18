@@ -115,8 +115,22 @@ namespace Undervolty.App
         private int _hoverHitIndex;
         private int _pressedHitIndex;
         private string _activeProfileLabel;
+        private bool _simpleMode;
 
         public event EventHandler<CoreNudgeEventArgs> CoreNudged;
+
+        public bool SimpleMode
+        {
+            get { return _simpleMode; }
+            set
+            {
+                if (_simpleMode != value)
+                {
+                    _simpleMode = value;
+                    Invalidate();
+                }
+            }
+        }
 
         public CoreMatrixControl()
         {
@@ -279,9 +293,12 @@ namespace Undervolty.App
             if (_cores.Count == 0)
             {
                 Rectangle emptyRect = new Rectangle(20, 70, Width - 40, Height - 100);
+                string emptyMsg = _simpleMode
+                    ? "No tune saved yet — open Setup Guide or Tune."
+                    : "No per-core Curve Optimizer tune saved yet.\nRestore from Cloud Vault / Portable Folder above, or open Tune to run discovery.";
                 TextRenderer.DrawText(
                     g,
-                    "No per-core Curve Optimizer tune saved yet.\nRestore from Cloud Vault / Portable Folder above, or switch to 'Tune & Deepen' to run an Express or Standard discovery.",
+                    emptyMsg,
                     _cellFont,
                     emptyRect,
                     DarkTheme.TextSecondary,
@@ -365,30 +382,33 @@ namespace Undervolty.App
             int maxRows = Math.Max(1, count);
             int rowH = Math.Min(32, Math.Max(26, (area.Height - headerH) / maxRows));
 
+            bool showCppc = !_simpleMode;
+            bool showCcd = (!_simpleMode) || _isDualCcd;
+
             // Column x offsets & widths
             int xCore = area.X + 4;
-            int wCore = compact ? 38 : 66;
+            int wCore = compact ? 42 : (_simpleMode ? 76 : 66);
 
             int xCcd = xCore + wCore;
-            int wCcd = compact ? 74 : 132;
+            int wCcd = showCcd ? (compact ? (_simpleMode ? 94 : 74) : 132) : 0;
 
             int xCppc = xCcd + wCcd;
-            int wCppc = compact ? 38 : 68;
+            int wCppc = showCppc ? (compact ? 38 : 68) : 0;
 
             int xDisc = xCppc + wCppc;
-            int wDisc = compact ? 48 : 90;
+            int wDisc = compact ? 52 : 96;
 
             int xNudge = xDisc + wDisc;
-            int wNudge = compact ? 84 : 122;
+            int wNudge = compact ? 86 : 126;
 
             int xActive = xNudge + wNudge;
-            int wActive = compact ? 52 : 92;
+            int wActive = compact ? 54 : 96;
 
             int xBar = xActive + wActive;
-            int wBar = compact ? Math.Max(60, area.Right - xBar - 66) : Math.Max(140, area.Right - xBar - 122);
+            int wBar = compact ? Math.Max(58, area.Right - xBar - 68) : Math.Max(160, area.Right - xBar - 128);
 
             int xBios = xBar + wBar + 6;
-            int wBios = Math.Max(56, area.Right - xBios - 2);
+            int wBios = Math.Max(58, area.Right - xBios - 2);
 
             // Header background
             Rectangle hdrRect = new Rectangle(area.X, area.Y, area.Width, headerH);
@@ -398,9 +418,15 @@ namespace Undervolty.App
             }
 
             DrawHeaderCell(g, "CORE", xCore, area.Y, wCore, headerH, TextFormatFlags.Left);
-            DrawHeaderCell(g, "CCD", xCcd, area.Y, wCcd, headerH, TextFormatFlags.Left);
-            DrawHeaderCell(g, "CPPC", xCppc, area.Y, wCppc, headerH, TextFormatFlags.HorizontalCenter);
-            DrawHeaderCell(g, compact ? "DISC." : "DISCOVERED", xDisc, area.Y, wDisc, headerH, TextFormatFlags.HorizontalCenter);
+            if (showCcd)
+            {
+                DrawHeaderCell(g, "CCD", xCcd, area.Y, wCcd, headerH, TextFormatFlags.Left);
+            }
+            if (showCppc)
+            {
+                DrawHeaderCell(g, "CPPC", xCppc, area.Y, wCppc, headerH, TextFormatFlags.HorizontalCenter);
+            }
+            DrawHeaderCell(g, compact ? "BASE" : (_simpleMode ? "BASE CO" : "DISCOVERED"), xDisc, area.Y, wDisc, headerH, TextFormatFlags.HorizontalCenter);
             DrawHeaderCell(g, "NUDGE", xNudge, area.Y, wNudge, headerH, TextFormatFlags.HorizontalCenter);
             DrawHeaderCell(g, "ACTIVE", xActive, area.Y, wActive, headerH, TextFormatFlags.HorizontalCenter);
             DrawHeaderCell(g, "CURVE DEPTH", xBar, area.Y, wBar, headerH, TextFormatFlags.Left);
@@ -432,24 +458,38 @@ namespace Undervolty.App
                     : string.Format(CultureInfo.InvariantCulture, "Core {0}", cr.LogicalCore);
                 TextRenderer.DrawText(g, coreTxt, _cellBoldFont, new Rectangle(xCore, ry, wCore, rowH - 2), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
-                // CCD badge
-                Color ccdCol = (cr.Ccd == 0 && _isX3d) ? DarkTheme.AccentPurple : (cr.Ccd == 0 ? DarkTheme.AccentCyan : Color.FromArgb(96, 165, 250));
-                string ccdTxt = compact
-                    ? (cr.Ccd == 0 && _isX3d ? "CCD0 3D" : (cr.Ccd == 1 && _isX3d ? "CCD1 Freq" : string.Format(CultureInfo.InvariantCulture, "CCD{0}", cr.Ccd)))
-                    : cr.CcdLabel;
-                Rectangle ccdPill = new Rectangle(xCcd, ry + 4, wCcd - 6, rowH - 10);
-                using (SolidBrush cb = new SolidBrush(Color.FromArgb(30, ccdCol)))
+                // CCD badge (shown in Expert mode, or on Dual-CCD chips in Simple mode)
+                if (showCcd)
                 {
-                    DarkTheme.FillRoundedRect(g, cb, ccdPill, 4);
+                    Color ccdCol = (cr.Ccd == 0 && _isX3d) ? DarkTheme.AccentPurple : (cr.Ccd == 0 ? DarkTheme.AccentCyan : Color.FromArgb(96, 165, 250));
+                    string ccdTxt;
+                    if (compact)
+                    {
+                        if (cr.Ccd == 0 && _isX3d) ccdTxt = _simpleMode ? "CCD0 V-Cache" : "CCD0 3D";
+                        else if (cr.Ccd == 1 && _isX3d) ccdTxt = "CCD1 Freq";
+                        else ccdTxt = string.Format(CultureInfo.InvariantCulture, "CCD{0}", cr.Ccd);
+                    }
+                    else
+                    {
+                        ccdTxt = cr.CcdLabel;
+                    }
+                    Rectangle ccdPill = new Rectangle(xCcd, ry + 4, wCcd - 6, rowH - 10);
+                    using (SolidBrush cb = new SolidBrush(Color.FromArgb(30, ccdCol)))
+                    {
+                        DarkTheme.FillRoundedRect(g, cb, ccdPill, 4);
+                    }
+                    DarkTheme.DrawCenteredPillText(g, ccdTxt, _badgeFont, ccdPill, ccdCol, TextFormatFlags.EndEllipsis);
                 }
-                DarkTheme.DrawCenteredPillText(g, ccdTxt, _badgeFont, ccdPill, ccdCol);
 
-                // CPPC rank
-                string cppcTxt = cr.CppcPerfRank > 0
-                    ? string.Format(CultureInfo.InvariantCulture, "#{0}", cr.CppcPerfRank)
-                    : "—";
-                Color cppcCol = (cr.CppcPerfRank > 0 && cr.CppcPerfRank <= 2) ? DarkTheme.AccentAmber : DarkTheme.TextSecondary;
-                TextRenderer.DrawText(g, cppcTxt, _cellFont, new Rectangle(xCppc, ry, wCppc, rowH - 2), cppcCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                // CPPC rank (Expert mode only)
+                if (showCppc)
+                {
+                    string cppcTxt = cr.CppcPerfRank > 0
+                        ? string.Format(CultureInfo.InvariantCulture, "#{0}", cr.CppcPerfRank)
+                        : "—";
+                    Color cppcCol = (cr.CppcPerfRank > 0 && cr.CppcPerfRank <= 2) ? DarkTheme.AccentAmber : DarkTheme.TextSecondary;
+                    TextRenderer.DrawText(g, cppcTxt, _cellFont, new Rectangle(xCppc, ry, wCppc, rowH - 2), cppcCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                }
 
                 // Discovered CO
                 TextRenderer.DrawText(g, StateService.FormatSigned(cr.DiscoveredFinalCo), _monoFont, new Rectangle(xDisc, ry, wDisc, rowH - 2), DarkTheme.TextSecondary, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
@@ -556,6 +596,7 @@ namespace Undervolty.App
         private bool _selected;
 
         public string ProfileKey { get; set; }
+        public string DisplayTitle { get; set; }
         public string DurationText { get; set; }
         public string BufferText { get; set; }
         public string DescriptionText { get; set; }
@@ -667,7 +708,8 @@ namespace Undervolty.App
                 TextRenderer.DrawText(g, BadgeText, _badgeFont, new Rectangle(18, 10 + py, Math.Min(Width - 36, 146), 20), BadgeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
 
-            TextRenderer.DrawText(g, ProfileKey, _titleFont, new Rectangle(14, 34 + py, Width - 28, 25), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            string shownTitle = string.IsNullOrEmpty(DisplayTitle) ? ProfileKey : DisplayTitle;
+            TextRenderer.DrawText(g, shownTitle, _titleFont, new Rectangle(14, 34 + py, Width - 28, 25), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, DurationText, _timeFont, new Rectangle(14, 60 + py, Width - 28, 20), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, BufferText, _badgeFont, new Rectangle(14, 81 + py, Width - 28, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, DescriptionText, _descFont, new Rectangle(14, 101 + py, Width - 28, Math.Max(20, Height - 110)), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
@@ -1865,6 +1907,893 @@ namespace Undervolty.App
                 _nameFont.Dispose();
                 _subFont.Dispose();
                 _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Crisp header segmented toggle pill switching between Simple and Expert modes.
+    /// </summary>
+    public sealed class ExperienceModeToggle : Control
+    {
+        private readonly Font _font;
+        private bool _isExpert;
+        private int _hoverSide; // -1 none, 0 simple, 1 expert
+
+        public event EventHandler ModeChanged;
+
+        public bool IsExpert
+        {
+            get { return _isExpert; }
+            set
+            {
+                if (_isExpert != value)
+                {
+                    _isExpert = value;
+                    Invalidate();
+                }
+            }
+        }
+
+        public ExperienceModeToggle()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            _font = DarkTheme.CreateFont(11.5f, FontStyle.Bold);
+            _hoverSide = -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int side = e.X < (Width / 2) ? 0 : 1;
+            if (side != _hoverSide)
+            {
+                _hoverSide = side;
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (_hoverSide != -1)
+            {
+                _hoverSide = -1;
+                Invalidate();
+            }
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                bool nextExpert = e.X >= (Width / 2);
+                if (nextExpert != _isExpert)
+                {
+                    _isExpert = nextExpert;
+                    Invalidate();
+                    EventHandler handler = ModeChanged;
+                    if (handler != null)
+                    {
+                        handler(this, EventArgs.Empty);
+                    }
+                }
+            }
+            base.OnMouseClick(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle outer = new Rectangle(0, 0, Width - 1, Height - 1);
+            int radius = Math.Max(8, Height / 2);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgInput))
+            using (Pen bd = new Pen(DarkTheme.BorderBright, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, outer, radius);
+                DarkTheme.DrawRoundedRect(g, bd, outer, radius);
+            }
+
+            int halfW = (Width - 6) / 2;
+            Rectangle leftRect = new Rectangle(3, 3, halfW, Height - 6);
+            Rectangle rightRect = new Rectangle(3 + halfW, 3, Width - 6 - halfW, Height - 6);
+            int innerR = Math.Max(6, (Height - 6) / 2);
+
+            if (_hoverSide == 0 && _isExpert)
+            {
+                using (SolidBrush hb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentCyan)))
+                {
+                    DarkTheme.FillRoundedRect(g, hb, leftRect, innerR);
+                }
+            }
+            else if (_hoverSide == 1 && !_isExpert)
+            {
+                using (SolidBrush hb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentCyan)))
+                {
+                    DarkTheme.FillRoundedRect(g, hb, rightRect, innerR);
+                }
+            }
+
+            Rectangle activeRect = _isExpert ? rightRect : leftRect;
+            Color activeCol = _isExpert ? DarkTheme.AccentPurple : DarkTheme.AccentCyan;
+            using (SolidBrush ab = new SolidBrush(activeCol))
+            {
+                DarkTheme.FillRoundedRect(g, ab, activeRect, innerR);
+            }
+
+            DarkTheme.DrawCenteredPillText(g, "Simple", _font, leftRect, !_isExpert ? DarkTheme.BgCanvas : DarkTheme.TextSecondary);
+            DarkTheme.DrawCenteredPillText(g, "Expert", _font, rightRect, _isExpert ? DarkTheme.BgCanvas : DarkTheme.TextSecondary);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _font.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Header Setup Guide pill button with optional amber dot badge when untuned or CPU changed.
+    /// </summary>
+    public sealed class SetupGuidePillButton : Control
+    {
+        private readonly Font _font;
+        private bool _hovered;
+        private bool _pressed;
+        private bool _selected;
+        private bool _showAlertDot;
+
+        public bool Selected
+        {
+            get { return _selected; }
+            set { if (_selected != value) { _selected = value; Invalidate(); } }
+        }
+
+        public bool ShowAlertDot
+        {
+            get { return _showAlertDot; }
+            set { if (_showAlertDot != value) { _showAlertDot = value; Invalidate(); } }
+        }
+
+        public SetupGuidePillButton()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            Text = "Setup Guide";
+            _font = DarkTheme.CreateFont(11.5f, FontStyle.Bold);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            _hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            _hovered = false;
+            _pressed = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                _pressed = true;
+                Invalidate();
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressed)
+            {
+                _pressed = false;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            int py = _pressed ? 1 : 0;
+            Rectangle rect = new Rectangle(0, py, Width - 1, Height - 2);
+            int radius = Math.Max(8, rect.Height / 2);
+
+            Color accent = _showAlertDot && !_selected ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            Color fill;
+            Color border;
+            Color txtCol;
+            if (_selected)
+            {
+                fill = Color.FromArgb(46, DarkTheme.AccentCyan);
+                border = DarkTheme.AccentCyan;
+                txtCol = Color.White;
+            }
+            else if (_hovered)
+            {
+                fill = DarkTheme.BlendColor(DarkTheme.BgCardHover, accent, 0.18f);
+                border = accent;
+                txtCol = Color.White;
+            }
+            else
+            {
+                fill = _showAlertDot ? Color.FromArgb(30, DarkTheme.AccentAmber) : DarkTheme.BgCard;
+                border = _showAlertDot ? Color.FromArgb(170, DarkTheme.AccentAmber) : DarkTheme.BorderBright;
+                txtCol = _showAlertDot ? DarkTheme.AccentAmber : DarkTheme.TextPrimary;
+            }
+
+            using (SolidBrush fb = new SolidBrush(fill))
+            using (Pen bp = new Pen(border, _selected ? 1.5f : 1.0f))
+            {
+                DarkTheme.FillRoundedRect(g, fb, rect, radius);
+                DarkTheme.DrawRoundedRect(g, bp, rect, radius);
+            }
+
+            if (_showAlertDot)
+            {
+                int dotX = rect.X + 11;
+                int dotY = rect.Y + (rect.Height - 7) / 2;
+                using (SolidBrush dot = new SolidBrush(DarkTheme.AccentAmber))
+                {
+                    g.FillEllipse(dot, dotX, dotY, 7, 7);
+                }
+                Rectangle txtRect = new Rectangle(rect.X + 20, rect.Y, rect.Width - 26, rect.Height);
+                DarkTheme.DrawCenteredPillText(g, Text, _font, txtRect, txtCol);
+            }
+            else
+            {
+                DarkTheme.DrawCenteredPillText(g, Text, _font, rect, txtCol);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _font.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Visual Pre-Flight BIOS Checklist card for Guided First-Run Onboarding.
+    /// Renders 3-4 rows with rounded breadcrumb pills, bold target value pills, short why copy,
+    /// live verification badges, and a 3-badge "What happens next" reassurance strip.
+    /// </summary>
+    public sealed class GuidedSetupControl : Control
+    {
+        private readonly Font _headerFont;
+        private readonly Font _titleFont;
+        private readonly Font _crumbFont;
+        private readonly Font _targetFont;
+        private readonly Font _whyFont;
+        private readonly Font _badgeFont;
+        private HardwareAdvisorReport _report;
+        private BiosGuideInfo _biosGuide;
+
+        public GuidedSetupControl()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _headerFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
+            _titleFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
+            _crumbFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _targetFont = DarkTheme.CreateMonoFont(11f, FontStyle.Bold);
+            _whyFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+        }
+
+        public void SetReport(HardwareAdvisorReport report, BiosGuideInfo biosGuide)
+        {
+            _report = report;
+            _biosGuide = biosGuide;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bd = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 10);
+                DarkTheme.DrawRoundedRect(g, bd, card, 10);
+            }
+
+            // Header strip
+            TextRenderer.DrawText(
+                g,
+                "Step 1: BIOS Prep",
+                _headerFont,
+                new Rectangle(16, 10, 210, 24),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            string vendor = (_biosGuide != null && !string.IsNullOrEmpty(_biosGuide.Vendor))
+                ? _biosGuide.Vendor
+                : ((_report != null && !string.IsNullOrEmpty(_report.MbVendor)) ? _report.MbVendor : "AM5");
+            string entryKey = (_biosGuide != null && !string.IsNullOrEmpty(_biosGuide.EntryKey))
+                ? _biosGuide.EntryKey.Replace(" -> ", " → ")
+                : "Del / F2";
+            string saveKey = (_biosGuide != null && !string.IsNullOrEmpty(_biosGuide.SaveKey)) ? _biosGuide.SaveKey : "F10";
+            string keyPillTxt = string.Format(CultureInfo.InvariantCulture, "{0} • {1} • Save {2}", vendor, entryKey, saveKey);
+            Size keySz = TextRenderer.MeasureText(g, keyPillTxt, _badgeFont, new Size(460, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int keyW = Math.Min(450, Math.Max(140, keySz.Width + 20));
+            Rectangle keyRect = new Rectangle(Width - 16 - keyW, 11, keyW, 22);
+            using (SolidBrush kb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentCyan)))
+            using (Pen kp = new Pen(Color.FromArgb(120, DarkTheme.AccentCyan), 1))
+            {
+                DarkTheme.FillRoundedRect(g, kb, keyRect, 11);
+                DarkTheme.DrawRoundedRect(g, kp, keyRect, 11);
+            }
+            DarkTheme.DrawCenteredPillText(g, keyPillTxt, _badgeFont, keyRect, DarkTheme.AccentCyan, TextFormatFlags.EndEllipsis);
+
+            using (Pen div = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(div, 14, 40, Width - 14, 40);
+            }
+
+            List<OnboardingChecklistStep> steps = (_report != null && _report.OnboardingSteps != null)
+                ? _report.OnboardingSteps
+                : new List<OnboardingChecklistStep>();
+
+            int bottomStripH = 38;
+            int listTop = 47;
+            int listAvailH = Math.Max(120, Height - listTop - bottomStripH - 12);
+            int visibleCount = Math.Min(4, steps.Count);
+            if (visibleCount > 0)
+            {
+                int gap = visibleCount >= 4 ? 5 : 8;
+                int rowH = Math.Min(78, Math.Max(58, (listAvailH - (gap * (visibleCount - 1))) / visibleCount));
+
+                for (int i = 0; i < visibleCount; i++)
+                {
+                    OnboardingChecklistStep step = steps[i];
+                    int ry = listTop + (i * (rowH + gap));
+                    Rectangle rowRect = new Rectangle(14, ry, Width - 28, rowH);
+
+                    bool isVerified = string.Equals(step.LiveVerifyStatus, OnboardingChecklistStep.VerifyVerified, StringComparison.OrdinalIgnoreCase);
+                    bool isAction = string.Equals(step.LiveVerifyStatus, OnboardingChecklistStep.VerifyActionNeeded, StringComparison.OrdinalIgnoreCase);
+                    Color stCol = isVerified ? DarkTheme.AccentGreen : (isAction ? DarkTheme.AccentAmber : DarkTheme.AccentCyan);
+                    Color rowBorder = isVerified
+                        ? Color.FromArgb(90, DarkTheme.AccentGreen)
+                        : (isAction ? Color.FromArgb(115, DarkTheme.AccentAmber) : DarkTheme.Border);
+
+                    using (SolidBrush rb = new SolidBrush(DarkTheme.BgInput))
+                    using (Pen rp = new Pen(rowBorder, 1))
+                    {
+                        DarkTheme.FillRoundedRect(g, rb, rowRect, 8);
+                        DarkTheme.DrawRoundedRect(g, rp, rowRect, 8);
+                    }
+
+                    // Top line inside step card: Number Circle + Title + Target Value Pill + Status Pill
+                    int topY = ry + 6;
+                    Rectangle numRect = new Rectangle(rowRect.X + 10, topY + 1, 20, 20);
+                    using (SolidBrush nb = new SolidBrush(Color.FromArgb(38, stCol)))
+                    using (Pen np = new Pen(stCol, 1))
+                    {
+                        g.FillEllipse(nb, numRect);
+                        g.DrawEllipse(np, numRect);
+                    }
+                    string numTxt = isVerified ? "✓" : step.StepNumber.ToString(CultureInfo.InvariantCulture);
+                    DarkTheme.DrawCenteredPillText(g, numTxt, _badgeFont, numRect, stCol);
+
+                    // Status pill on far right
+                    string statusTxt = !string.IsNullOrEmpty(step.LiveVerifyText)
+                        ? step.LiveVerifyText
+                        : (isVerified ? "✓ Ready" : "⚠ Set in BIOS");
+                    if (isAction && statusTxt.IndexOf("⚠", StringComparison.Ordinal) < 0)
+                    {
+                        statusTxt = "⚠ " + statusTxt;
+                    }
+                    Size stSz = TextRenderer.MeasureText(g, statusTxt, _badgeFont, new Size(165, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    int stW = Math.Min(160, Math.Max(92, stSz.Width + 18));
+                    Rectangle stRect = new Rectangle(rowRect.Right - 10 - stW, topY, stW, 22);
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(30, stCol)))
+                    using (Pen sp = new Pen(Color.FromArgb(140, stCol), 1))
+                    {
+                        DarkTheme.FillRoundedRect(g, sb, stRect, 11);
+                        DarkTheme.DrawRoundedRect(g, sp, stRect, 11);
+                    }
+                    DarkTheme.DrawCenteredPillText(g, statusTxt, _badgeFont, stRect, stCol, TextFormatFlags.EndEllipsis);
+
+                    // Target Value Pill to the left of Status Pill
+                    string targetTxt = step.TargetValuePill ?? string.Empty;
+                    int targetRightLimit = stRect.Left - 8;
+                    Size tgtSz = TextRenderer.MeasureText(g, targetTxt, _targetFont, new Size(240, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    int tgtW = Math.Min(230, Math.Max(84, tgtSz.Width + 18));
+                    Rectangle tgtRect = new Rectangle(Math.Max(rowRect.X + 215, targetRightLimit - tgtW), topY, Math.Min(tgtW, Math.Max(60, targetRightLimit - (rowRect.X + 215))), 22);
+                    if (!string.IsNullOrEmpty(targetTxt) && tgtRect.Width >= 60)
+                    {
+                        using (SolidBrush tb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentAmber)))
+                        using (Pen tp = new Pen(Color.FromArgb(140, DarkTheme.AccentAmber), 1))
+                        {
+                            DarkTheme.FillRoundedRect(g, tb, tgtRect, 6);
+                            DarkTheme.DrawRoundedRect(g, tp, tgtRect, 6);
+                        }
+                        DarkTheme.DrawCenteredPillText(g, targetTxt, _targetFont, tgtRect, Color.FromArgb(254, 240, 138), TextFormatFlags.EndEllipsis);
+                    }
+
+                    // Step Title
+                    int titleRight = (!string.IsNullOrEmpty(targetTxt) && tgtRect.Width >= 60) ? (tgtRect.Left - 8) : (stRect.Left - 8);
+                    Rectangle titleRect = new Rectangle(rowRect.X + 38, topY, Math.Max(80, titleRight - (rowRect.X + 38)), 22);
+                    TextRenderer.DrawText(g, step.Title ?? string.Empty, _titleFont, titleRect, DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                    // Bottom line inside step card: Rounded Breadcrumb Pills + short Why
+                    int botY = ry + Math.Max(31, rowH - 27);
+                    int cx = rowRect.X + 38;
+                    int maxCrumbRight = rowRect.Right - 170;
+                    if (step.BreadcrumbPills != null)
+                    {
+                        for (int c = 0; c < step.BreadcrumbPills.Length; c++)
+                        {
+                            string crumb = step.BreadcrumbPills[c] ?? string.Empty;
+                            if (c > 0)
+                            {
+                                Rectangle sepRect = new Rectangle(cx, botY, 12, 20);
+                                if (sepRect.Right > maxCrumbRight) break;
+                                DarkTheme.DrawCenteredPillText(g, "›", _titleFont, sepRect, DarkTheme.AccentCyan);
+                                cx += 13;
+                            }
+                            Size cSz = TextRenderer.MeasureText(g, crumb, _crumbFont, new Size(210, 20), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                            int cw = Math.Min(195, Math.Max(36, cSz.Width + 14));
+                            if (cx + cw > maxCrumbRight)
+                            {
+                                cw = maxCrumbRight - cx;
+                                if (cw < 42) break;
+                            }
+                            Rectangle cRect = new Rectangle(cx, botY, cw, 20);
+                            using (SolidBrush cb = new SolidBrush(DarkTheme.BgElevated))
+                            using (Pen cp = new Pen(DarkTheme.BorderBright, 1))
+                            {
+                                DarkTheme.FillRoundedRect(g, cb, cRect, 5);
+                                DarkTheme.DrawRoundedRect(g, cp, cRect, 5);
+                            }
+                            DarkTheme.DrawCenteredPillText(g, crumb, _crumbFont, cRect, DarkTheme.TextPrimary, TextFormatFlags.EndEllipsis);
+                            cx += cw + 3;
+                        }
+                    }
+
+                    // Short Why copy to the right of breadcrumbs
+                    int whyX = cx + 8;
+                    int whyW = rowRect.Right - 10 - whyX;
+                    if (whyW >= 70 && !string.IsNullOrEmpty(step.WhyShort))
+                    {
+                        TextRenderer.DrawText(
+                            g,
+                            step.WhyShort,
+                            _whyFont,
+                            new Rectangle(whyX, botY, whyW, 20),
+                            DarkTheme.TextSecondary,
+                            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+                }
+            }
+
+            // Bottom 3-badge "What happens next" strip
+            int stripY = Height - bottomStripH - 8;
+            string[] nextBadges = new string[]
+            {
+                "3–10 Reboots (Normal)",
+                "Auto-Resumes at Lock Screen",
+                "Safe Reset on Crash"
+            };
+            Color[] nextCols = new Color[]
+            {
+                DarkTheme.AccentCyan,
+                DarkTheme.AccentGreen,
+                DarkTheme.AccentAmber
+            };
+            int stripGap = 10;
+            int badgeW = (Width - 28 - (stripGap * 2)) / 3;
+            for (int b = 0; b < 3; b++)
+            {
+                int bx = 14 + (b * (badgeW + stripGap));
+                Rectangle bRect = new Rectangle(bx, stripY, badgeW, 32);
+                using (SolidBrush bb = new SolidBrush(Color.FromArgb(20, nextCols[b])))
+                using (Pen bp = new Pen(Color.FromArgb(95, nextCols[b]), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bb, bRect, 7);
+                    DarkTheme.DrawRoundedRect(g, bp, bRect, 7);
+                }
+                Rectangle numCircle = new Rectangle(bx + 10, stripY + 7, 18, 18);
+                using (SolidBrush ncb = new SolidBrush(Color.FromArgb(44, nextCols[b])))
+                using (Pen ncp = new Pen(Color.FromArgb(165, nextCols[b]), 1))
+                {
+                    g.FillEllipse(ncb, numCircle);
+                    g.DrawEllipse(ncp, numCircle);
+                }
+                DarkTheme.DrawCenteredPillText(g, (b + 1).ToString(CultureInfo.InvariantCulture), _badgeFont, numCircle, nextCols[b]);
+                Rectangle txtRect = new Rectangle(numCircle.Right + 6, stripY, badgeW - 38, 32);
+                TextRenderer.DrawText(g, nextBadges[b], _badgeFont, txtRect, nextCols[b], TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _headerFont.Dispose();
+                _titleFont.Dispose();
+                _crumbFont.Dispose();
+                _targetFont.Dispose();
+                _whyFont.Dispose();
+                _badgeFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Visual Vendor BIOS Breadcrumb Card for Tab 3 (BIOS &amp; Unlocks).
+    /// Displays rounded breadcrumb pills for PBO and Curve Optimizer paths plus per-core CO summary.
+    /// </summary>
+    public sealed class BiosBreadcrumbCard : Control
+    {
+        private readonly Font _titleFont;
+        private readonly Font _subFont;
+        private readonly Font _crumbFont;
+        private readonly Font _badgeFont;
+        private readonly Font _monoFont;
+        private readonly Font _monoCompactFont;
+        private BiosGuideInfo _guide;
+        private string _boardLine;
+        private string _coSummaryText;
+        private string _pboSummaryText;
+        private bool _hasVerifiedOffsets;
+
+        public BiosBreadcrumbCard()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _titleFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
+            _subFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _crumbFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Bold);
+            _monoCompactFont = DarkTheme.CreateMonoFont(10.25f, FontStyle.Bold);
+            _boardLine = string.Empty;
+            _coSummaryText = string.Empty;
+            _pboSummaryText = string.Empty;
+        }
+
+        public void SetData(BiosGuideInfo guide, string boardLine, string coSummaryText, string pboSummaryText, bool hasVerifiedOffsets)
+        {
+            _guide = guide ?? new BiosGuideInfo();
+            _boardLine = boardLine ?? string.Empty;
+            _coSummaryText = coSummaryText ?? string.Empty;
+            _pboSummaryText = pboSummaryText ?? string.Empty;
+            _hasVerifiedOffsets = hasVerifiedOffsets;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bd = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 10);
+                DarkTheme.DrawRoundedRect(g, bd, card, 10);
+            }
+
+            BiosGuideInfo guide = _guide ?? new BiosGuideInfo();
+            TextRenderer.DrawText(g, "UEFI BIOS Entry", _titleFont, new Rectangle(16, 8, 200, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            string vendorPill = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} • {1} • Save {2}",
+                guide.Vendor,
+                (guide.EntryKey ?? "Del / F2").Replace(" -> ", " → "),
+                guide.SaveKey ?? "F10");
+            Size vSz = TextRenderer.MeasureText(g, vendorPill, _badgeFont, new Size(460, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            int vw = Math.Min(Width - 220, Math.Max(140, vSz.Width + 20));
+            Rectangle vRect = new Rectangle(Width - 16 - vw, 9, vw, 22);
+            using (SolidBrush vb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentCyan)))
+            using (Pen vp = new Pen(Color.FromArgb(120, DarkTheme.AccentCyan), 1))
+            {
+                DarkTheme.FillRoundedRect(g, vb, vRect, 11);
+                DarkTheme.DrawRoundedRect(g, vp, vRect, 11);
+            }
+            DarkTheme.DrawCenteredPillText(g, vendorPill, _badgeFont, vRect, DarkTheme.AccentCyan, TextFormatFlags.EndEllipsis);
+
+            TextRenderer.DrawText(g, _boardLine, _subFont, new Rectangle(16, 33, Width - 32, 17), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            DrawBreadcrumbRow(g, "PBO", guide.PboPath, 54, DarkTheme.AccentCyan);
+            DrawBreadcrumbRow(g, "CO", guide.CurveOptimizerPath, 86, DarkTheme.AccentGreen);
+
+            Rectangle coBox = new Rectangle(16, 120, Width - 32, 70);
+            using (SolidBrush cb = new SolidBrush(DarkTheme.BgInput))
+            using (Pen cp = new Pen(_hasVerifiedOffsets ? Color.FromArgb(95, DarkTheme.AccentGreen) : DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, cb, coBox, 8);
+                DarkTheme.DrawRoundedRect(g, cp, coBox, 8);
+            }
+
+            string line1 = _coSummaryText ?? string.Empty;
+            string line2 = string.Empty;
+            int nlIdx = line1.IndexOf('\n');
+            if (nlIdx >= 0)
+            {
+                line2 = line1.Substring(nlIdx + 1).Replace("\r", string.Empty).Trim();
+                line1 = line1.Substring(0, nlIdx).Replace("\r", string.Empty).Trim();
+            }
+            else if (_hasVerifiedOffsets)
+            {
+                string[] parts = line1.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length > 8)
+                {
+                    line1 = string.Join("  ", parts, 0, 8);
+                    line2 = string.Join("  ", parts, 8, parts.Length - 8);
+                }
+            }
+
+            Color coColor = _hasVerifiedOffsets ? DarkTheme.AccentGreen : DarkTheme.TextSecondary;
+            if (!string.IsNullOrEmpty(line2))
+            {
+                TextRenderer.DrawText(
+                    g,
+                    line1,
+                    _monoCompactFont,
+                    new Rectangle(coBox.X + 10, coBox.Y + 4, coBox.Width - 20, 20),
+                    coColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    line2,
+                    _monoCompactFont,
+                    new Rectangle(coBox.X + 10, coBox.Y + 25, coBox.Width - 20, 20),
+                    coColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    _pboSummaryText,
+                    _subFont,
+                    new Rectangle(coBox.X + 10, coBox.Y + 47, coBox.Width - 20, 19),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+            else
+            {
+                TextRenderer.DrawText(
+                    g,
+                    line1,
+                    _monoFont,
+                    new Rectangle(coBox.X + 10, coBox.Y + 10, coBox.Width - 20, 26),
+                    coColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    _pboSummaryText,
+                    _subFont,
+                    new Rectangle(coBox.X + 10, coBox.Y + 42, coBox.Width - 20, 19),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private void DrawBreadcrumbRow(Graphics g, string tag, string rawPath, int y, Color accent)
+        {
+            Rectangle rowBg = new Rectangle(16, y, Width - 32, 28);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgInput))
+            {
+                DarkTheme.FillRoundedRect(g, bg, rowBg, 6);
+            }
+            Rectangle tagRect = new Rectangle(rowBg.X + 6, y + 3, 42, 22);
+            using (SolidBrush tb = new SolidBrush(Color.FromArgb(30, accent)))
+            using (Pen tp = new Pen(Color.FromArgb(130, accent), 1))
+            {
+                DarkTheme.FillRoundedRect(g, tb, tagRect, 5);
+                DarkTheme.DrawRoundedRect(g, tp, tagRect, 5);
+            }
+            DarkTheme.DrawCenteredPillText(g, tag, _badgeFont, tagRect, accent);
+
+            string[] parts = (rawPath ?? string.Empty).Split(new string[] { "->" }, StringSplitOptions.RemoveEmptyEntries);
+            int cx = tagRect.Right + 8;
+            int maxRight = rowBg.Right - 8;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string crumb = parts[i].Trim();
+                if (string.IsNullOrEmpty(crumb)) continue;
+                if (i > 0)
+                {
+                    if (cx + 14 > maxRight) break;
+                    DarkTheme.DrawCenteredPillText(g, "›", _titleFont, new Rectangle(cx, y + 3, 12, 22), accent);
+                    cx += 13;
+                }
+                Size sz = TextRenderer.MeasureText(g, crumb, _crumbFont, new Size(240, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int cw = Math.Min(220, Math.Max(36, sz.Width + 14));
+                if (cx + cw > maxRight)
+                {
+                    cw = maxRight - cx;
+                    if (cw < 40) break;
+                }
+                Rectangle cRect = new Rectangle(cx, y + 3, cw, 22);
+                using (SolidBrush cb = new SolidBrush(DarkTheme.BgElevated))
+                using (Pen cp = new Pen(DarkTheme.BorderBright, 1))
+                {
+                    DarkTheme.FillRoundedRect(g, cb, cRect, 5);
+                    DarkTheme.DrawRoundedRect(g, cp, cRect, 5);
+                }
+                DarkTheme.DrawCenteredPillText(g, crumb, _crumbFont, cRect, DarkTheme.TextPrimary, TextFormatFlags.EndEllipsis);
+                cx += cw + 3;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _titleFont.Dispose();
+                _subFont.Dispose();
+                _crumbFont.Dispose();
+                _badgeFont.Dispose();
+                _monoFont.Dispose();
+                _monoCompactFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// Displays all 5 AM5 Performance Unlocks (Async eCLK, DDR5 1:1 UCLK &amp; FCLK, Zen 5 Curve Shaper,
+    /// Dual-CCD V-Cache Parking, PBO Boost &amp; Power Mode) with color-coded status pills and 1-line summaries.
+    /// </summary>
+    public sealed class Am5UnlocksControl : Control
+    {
+        private readonly Font _headerFont;
+        private readonly Font _titleFont;
+        private readonly Font _summaryFont;
+        private readonly Font _hintFont;
+        private readonly Font _badgeFont;
+        private HardwareAdvisorReport _report;
+
+        public Am5UnlocksControl()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            _headerFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
+            _titleFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
+            _summaryFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
+            _hintFont = DarkTheme.CreateFont(10.5f, FontStyle.Regular);
+            _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+        }
+
+        public void SetReport(HardwareAdvisorReport report)
+        {
+            _report = report;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bd = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 10);
+                DarkTheme.DrawRoundedRect(g, bd, card, 10);
+            }
+
+            List<AdvisorUnlockItem> items = (_report != null && _report.Unlocks != null)
+                ? _report.Unlocks
+                : new List<AdvisorUnlockItem>();
+            if (items.Count == 0)
+            {
+                TextRenderer.DrawText(g, "Hardware advisor will list AM5 platform unlocks once CPU/board info loads.", _summaryFont, new Rectangle(20, 20, Width - 40, Height - 40), DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            int maxRows = Math.Min(5, items.Count);
+            int topY = 12;
+            int availH = Math.Max(150, Height - topY - 12);
+            int gap = 6;
+            int rowH = Math.Min(52, Math.Max(42, (availH - (gap * (maxRows - 1))) / maxRows));
+
+            for (int i = 0; i < maxRows; i++)
+            {
+                AdvisorUnlockItem item = items[i];
+                int ry = topY + (i * (rowH + gap));
+                Rectangle rowRect = new Rectangle(14, ry, Width - 28, rowH);
+
+                Color pillCol;
+                Color rowBorder;
+                if (string.Equals(item.Status, AdvisorUnlockItem.StatusActive, StringComparison.OrdinalIgnoreCase))
+                {
+                    pillCol = DarkTheme.AccentGreen;
+                    rowBorder = Color.FromArgb(78, DarkTheme.AccentGreen);
+                }
+                else if (string.Equals(item.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.OrdinalIgnoreCase))
+                {
+                    pillCol = DarkTheme.AccentCyan;
+                    rowBorder = Color.FromArgb(95, DarkTheme.AccentCyan);
+                }
+                else if (string.Equals(item.Status, AdvisorUnlockItem.StatusWarning, StringComparison.OrdinalIgnoreCase))
+                {
+                    pillCol = DarkTheme.AccentAmber;
+                    rowBorder = Color.FromArgb(125, DarkTheme.AccentAmber);
+                }
+                else
+                {
+                    pillCol = DarkTheme.TextSecondary;
+                    rowBorder = DarkTheme.Border;
+                }
+
+                using (SolidBrush rb = new SolidBrush(DarkTheme.BgInput))
+                using (Pen rp = new Pen(rowBorder, 1))
+                {
+                    DarkTheme.FillRoundedRect(g, rb, rowRect, 7);
+                    DarkTheme.DrawRoundedRect(g, rp, rowRect, 7);
+                }
+
+                // Status Pill (left)
+                Rectangle pillRect = new Rectangle(rowRect.X + 10, ry + (rowH - 24) / 2, 124, 24);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(30, pillCol)))
+                using (Pen pp = new Pen(Color.FromArgb(140, pillCol), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRect, 12);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRect, 12);
+                }
+                string badgeTxt = !string.IsNullOrEmpty(item.BadgeText) ? item.BadgeText : item.Status;
+                DarkTheme.DrawCenteredPillText(g, badgeTxt, _badgeFont, pillRect, pillCol, TextFormatFlags.EndEllipsis);
+
+                // Title
+                Rectangle titleRect = new Rectangle(pillRect.Right + 12, ry, 214, rowH);
+                TextRenderer.DrawText(g, item.Title ?? string.Empty, _titleFont, titleRect, DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                // Right Summary + Action/BIOS Hint
+                int textX = titleRect.Right + 10;
+                int textW = Math.Max(140, rowRect.Right - 12 - textX);
+                TextRenderer.DrawText(g, item.ShortSummary ?? string.Empty, _summaryFont, new Rectangle(textX, ry + 5, textW, 19), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                string hintLine = !string.IsNullOrEmpty(item.ActionHint)
+                    ? item.ActionHint
+                    : (item.BiosPath ?? string.Empty);
+                TextRenderer.DrawText(g, hintLine, _hintFont, new Rectangle(textX, ry + 24, textW, 17), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _headerFont.Dispose();
+                _titleFont.Dispose();
+                _summaryFont.Dispose();
+                _hintFont.Dispose();
+                _badgeFont.Dispose();
             }
             base.Dispose(disposing);
         }

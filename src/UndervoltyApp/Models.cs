@@ -22,6 +22,22 @@ namespace Undervolty.App
         public double BclkMhz { get; set; }
         public int InitialFmaxMhz { get; set; }
         public int TruePeakFmaxMhz { get; set; }
+        public int FusedPowerLimitW { get; set; }
+        public int ConfiguredPowerLimitW { get; set; }
+        public int ConfiguredTempLimitC { get; set; }
+        public bool? HasNonZeroInitialCo { get; set; }
+        public double MclkMhz { get; set; }
+        public double UclkMhz { get; set; }
+        public double FclkMhz { get; set; }
+        public double VddcrSocV { get; set; }
+        public string UclkMode { get; set; }
+        public bool? ExpoActive { get; set; }
+        public bool CurveShaperSupported { get; set; }
+        public bool CurveShaperHasNonZero { get; set; }
+        public int DimmCount { get; set; }
+        public int TotalRamGb { get; set; }
+        public int RamSpeedMts { get; set; }
+        public bool IsDualRankRam { get; set; }
 
         public HardwareInfo()
         {
@@ -41,6 +57,10 @@ namespace Undervolty.App
             BclkMhz = 100.0;
             InitialFmaxMhz = 0;
             TruePeakFmaxMhz = 0;
+            FusedPowerLimitW = 0;
+            ConfiguredPowerLimitW = 0;
+            ConfiguredTempLimitC = 0;
+            UclkMode = string.Empty;
         }
     }
 
@@ -123,14 +143,22 @@ namespace Undervolty.App
         public const string CloseActionExitResetCo = "ExitResetCo";
         public const string CloseActionExitKeepCo = "ExitKeepCo";
         public const string CloseActionMinimizeToTray = "MinimizeToTray";
+        public const string ExperienceModeSimple = "Simple";
+        public const string ExperienceModeExpert = "Expert";
 
         public bool MinimizeToTray { get; set; }
         public string CloseAction { get; set; }
+        public string ExperienceMode { get; set; }
+        public bool OnboardingDismissed { get; set; }
+        public bool IgnoreThermalPptCapOnApply { get; set; }
 
         public UiPreferences()
         {
             MinimizeToTray = true;
             CloseAction = CloseActionAsk;
+            ExperienceMode = ExperienceModeSimple;
+            OnboardingDismissed = false;
+            IgnoreThermalPptCapOnApply = false;
         }
     }
 
@@ -355,12 +383,40 @@ namespace Undervolty.App
         public int PhysicalCores { get; set; }
         public int LogicalThreads { get; set; }
         public double BclkMhz { get; set; }
+        public string MbVendor { get; set; }
+        public string MbName { get; set; }
+        public string BiosVersion { get; set; }
+        public string ArchGeneration { get; set; }
+        public bool IsX3d { get; set; }
+        public int Ccds { get; set; }
+        public int FusedPowerLimitW { get; set; }
+        public int ConfiguredPowerLimitW { get; set; }
+        public int ConfiguredTempLimitC { get; set; }
+        public bool? HasNonZeroInitialCo { get; set; }
+        public double MclkMhz { get; set; }
+        public double UclkMhz { get; set; }
+        public double FclkMhz { get; set; }
+        public double VddcrSocV { get; set; }
+        public string UclkMode { get; set; }
+        public bool? ExpoActive { get; set; }
+        public bool CurveShaperSupported { get; set; }
+        public bool CurveShaperHasNonZero { get; set; }
+        public int DimmCount { get; set; }
+        public int TotalRamGb { get; set; }
+        public int RamSpeedMts { get; set; }
+        public bool IsDualRankRam { get; set; }
 
         public CpuIdentity()
         {
             CpuName = string.Empty;
             Cpuid = string.Empty;
             BclkMhz = 100.0;
+            MbVendor = string.Empty;
+            MbName = string.Empty;
+            BiosVersion = string.Empty;
+            ArchGeneration = string.Empty;
+            Ccds = 1;
+            UclkMode = string.Empty;
         }
     }
 
@@ -680,6 +736,134 @@ namespace Undervolty.App
         }
     }
 
+    public sealed class AdvisorUnlockItem
+    {
+        public const string StatusActive = "Active";
+        public const string StatusOpportunity = "Opportunity";
+        public const string StatusWarning = "Warning";
+        public const string StatusSafeInfo = "SafeInfo";
+
+        public string Id { get; set; }
+        public string Title { get; set; }
+        public string BadgeText { get; set; }
+        public string Status { get; set; }
+        public string ShortSummary { get; set; }
+        public string BiosPath { get; set; }
+        public string ActionHint { get; set; }
+
+        public AdvisorUnlockItem()
+        {
+            Id = string.Empty;
+            Title = string.Empty;
+            BadgeText = string.Empty;
+            Status = StatusSafeInfo;
+            ShortSummary = string.Empty;
+            BiosPath = string.Empty;
+            ActionHint = string.Empty;
+        }
+    }
+
+    public sealed class OnboardingChecklistStep
+    {
+        public const string VerifyVerified = "Verified";
+        public const string VerifyActionNeeded = "ActionNeeded";
+        public const string VerifyInfo = "Info";
+
+        public int StepNumber { get; set; }
+        public string Id { get; set; }
+        public string Title { get; set; }
+        public string[] BreadcrumbPills { get; set; }
+        public string TargetValuePill { get; set; }
+        public string WhyShort { get; set; }
+        public string LiveVerifyStatus { get; set; }
+        public string LiveVerifyText { get; set; }
+
+        public OnboardingChecklistStep()
+        {
+            Id = string.Empty;
+            Title = string.Empty;
+            BreadcrumbPills = new string[0];
+            TargetValuePill = string.Empty;
+            WhyShort = string.Empty;
+            LiveVerifyStatus = VerifyInfo;
+            LiveVerifyText = string.Empty;
+        }
+    }
+
+    public sealed class HardwareAdvisorReport
+    {
+        public string CpuName { get; set; }
+        public string MbVendor { get; set; }
+        public string MbName { get; set; }
+        public string ArchGeneration { get; set; }
+        public bool IsZen5 { get; set; }
+        public bool IsX3d { get; set; }
+        public bool IsDualCcdX3d { get; set; }
+        public bool SupportsFmaxBoostOverride { get; set; }
+        public bool HasAsyncEclk { get; set; }
+        public bool IsEclkActive { get; set; }
+        public double LiveBclkMhz { get; set; }
+        public int DimmCount { get; set; }
+        public int TotalRamGb { get; set; }
+        public int RamSpeedMts { get; set; }
+        public bool IsDualRankRam { get; set; }
+        public string UclkMode { get; set; }
+        public double MclkMhz { get; set; }
+        public double UclkMhz { get; set; }
+        public double FclkMhz { get; set; }
+        public double VddcrSocV { get; set; }
+        public bool HasUclkPenalty { get; set; }
+        public bool HasHighVsoc { get; set; }
+        public bool VCacheServiceProbed { get; set; }
+        public bool VCacheServiceInstalled { get; set; }
+        public bool VCacheServiceRunning { get; set; }
+        public bool? WindowsGameModeEnabled { get; set; }
+        public bool CurveShaperSupported { get; set; }
+        public bool CurveShaperHasNonZero { get; set; }
+        public bool HasThermalPptCap { get; set; }
+        public int ThermalPptCapW { get; set; }
+        public bool ThermalPptCapBypassed { get; set; }
+        public List<OnboardingChecklistStep> OnboardingSteps { get; set; }
+        public List<AdvisorUnlockItem> Unlocks { get; set; }
+        public int ReadyStepCount { get; set; }
+        public int ActionNeededStepCount { get; set; }
+        public int TotalStepCount { get; set; }
+        public string ReadinessBadgeText { get; set; }
+        public string BiosPocketQrPayload { get; set; }
+
+        public HardwareAdvisorReport()
+        {
+            CpuName = "AMD Ryzen AM5";
+            MbVendor = "Generic AM5";
+            MbName = "AM5 Motherboard";
+            ArchGeneration = string.Empty;
+            SupportsFmaxBoostOverride = true;
+            LiveBclkMhz = 100.0;
+            UclkMode = "Unknown";
+            OnboardingSteps = new List<OnboardingChecklistStep>();
+            Unlocks = new List<AdvisorUnlockItem>();
+            ReadinessBadgeText = "Pre-Flight Guide";
+            BiosPocketQrPayload = string.Empty;
+        }
+
+        public AdvisorUnlockItem FindUnlock(string id)
+        {
+            if (string.IsNullOrEmpty(id) || Unlocks == null)
+            {
+                return null;
+            }
+            for (int i = 0; i < Unlocks.Count; i++)
+            {
+                AdvisorUnlockItem item = Unlocks[i];
+                if (item != null && string.Equals(item.Id, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    return item;
+                }
+            }
+            return null;
+        }
+    }
+
     public sealed class AppSnapshot
     {
         public string RepoRoot { get; set; }
@@ -719,6 +903,7 @@ namespace Undervolty.App
         public List<CloudVaultProfile> CloudProfiles { get; set; }
         public bool IsCloudShowcaseSynced { get; set; }
         public SiliconVfModel SiliconModel { get; set; }
+        public HardwareAdvisorReport AdvisorReport { get; set; }
 
         public AppSnapshot()
         {
@@ -750,6 +935,7 @@ namespace Undervolty.App
             CloudVaultHashPrefix = string.Empty;
             CloudProfiles = new List<CloudVaultProfile>();
             SiliconModel = new SiliconVfModel();
+            AdvisorReport = new HardwareAdvisorReport();
         }
     }
 }

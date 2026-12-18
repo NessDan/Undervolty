@@ -27,6 +27,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $repoRoot 'scripts\lib\Telemetry.ps1')
 . (Join-Path $repoRoot 'scripts\lib\ProfileVault.ps1')
 . (Join-Path $repoRoot 'scripts\lib\SiliconIntelligence.ps1')
+. (Join-Path $repoRoot 'scripts\lib\HardwareAdvisor.ps1')
 
 $script:Passed = 0
 $script:Failed = 0
@@ -2941,6 +2942,155 @@ return [PSCustomObject]@{
 }
 finally {
     Remove-Item -Path $simV280Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10j. Guided Onboarding v3: Thermal PPT Step-Down, Null TDC/EDC & AM5 Hardware Advisor
+# ==============================================================================
+Write-Host "`n=== 10j. Guided Onboarding v3: Thermal PPT Step-Down, Null TDC/EDC & AM5 Advisor ===" -ForegroundColor Cyan
+
+$simV3Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v3-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV3Root | Out-Null
+
+    # 1. Invoke-ThermalLimitMitigation on BIOS_Current (ppt=$null) with fusedPowerLimitW=88 and Phase 1 Tuned_105W/125W
+    $orchAstV3 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $mitAstV3 = $orchAstV3.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ThermalLimitMitigation' }, $true)
+    $mitTestScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$Simulate = `$true
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Get-EffectiveMaxTempC { param(`$State) return 92.0 }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Set-SmuPbo { param(`$Config, `$Ppt, `$Tctl) return @{ ok = `$true } }
+function Stop-RunForThermalLimit { param(`$State, `$Phase, `$Reason) throw "THERMAL_ABORT:`$Reason" }
+$($mitAstV3.Extent.Text)
+
+# Case A: BIOS_Current (ppt=null) + fused=88W + Phase 1 Tuned_105W matched faster/hotter -> 115W -> 100W (NOT 88->73!), then 2nd hit 100W -> 90W
+`$st105 = @{
+    thermalMitigations = 0
+    hardware = @{ fusedPowerLimitW = 88; configuredPowerLimitW = 0; ccds = 1 }
+    pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = `$null; tdc = `$null; edc = `$null }
+    pboSweepRuns = @(
+        @{ name = 'BIOS_Current'; ppt = `$null; computeTimeSec = 5.85; peakTempC = 82.0; ok = `$true; failed = `$false },
+        @{ name = 'Tuned_105W';   ppt = 105;   computeTimeSec = 5.95; peakTempC = 81.5; ok = `$true; failed = `$false },
+        @{ name = 'Tuned_125W';   ppt = 125;   computeTimeSec = 5.50; peakTempC = 87.5; ok = `$true; failed = `$false }
+    )
+}
+`$null = Invoke-ThermalLimitMitigation -State `$st105 -Phase 'Phase4_DeepIsolated' -Reason 'Prime95 small-FFT hit 92C'
+`$step1Ppt = [int]`$st105.pboEnvelope['ppt']
+`$step1Name = [string]`$st105.pboEnvelope['selectedName']
+`$null = Invoke-ThermalLimitMitigation -State `$st105 -Phase 'Phase4_DeepIsolated' -Reason 'Prime95 small-FFT hit 92C again'
+`$step2Ppt = [int]`$st105.pboEnvelope['ppt']
+`$step2Name = [string]`$st105.pboEnvelope['selectedName']
+
+# Case B: BIOS_Current matched Tuned_125W -> 125W -> 110W
+`$st125 = @{
+    thermalMitigations = 0
+    hardware = @{ fusedPowerLimitW = 88; configuredPowerLimitW = 0; ccds = 1 }
+    pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = `$null; tdc = `$null; edc = `$null }
+    pboSweepRuns = @(
+        @{ name = 'BIOS_Current'; ppt = `$null; computeTimeSec = 5.55; peakTempC = 87.0; ok = `$true; failed = `$false },
+        @{ name = 'Tuned_105W';   ppt = 105;   computeTimeSec = 5.95; peakTempC = 81.5; ok = `$true; failed = `$false },
+        @{ name = 'Tuned_125W';   ppt = 125;   computeTimeSec = 5.60; peakTempC = 86.5; ok = `$true; failed = `$false }
+    )
+}
+`$null = Invoke-ThermalLimitMitigation -State `$st125 -Phase 'Phase4_DeepIsolated' -Reason 'Prime95 small-FFT hit 92C'
+
+# Case C: Priority 1 live configuredPowerLimitW=140 (> fused 88W) -> 140W -> 125W
+`$stCfg = @{
+    thermalMitigations = 0
+    hardware = @{ fusedPowerLimitW = 88; configuredPowerLimitW = 140; ccds = 1 }
+    pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = `$null; tdc = `$null; edc = `$null }
+    pboSweepRuns = @()
+}
+`$null = Invoke-ThermalLimitMitigation -State `$stCfg -Phase 'Phase4_DeepIsolated' -Reason 'Prime95 small-FFT hit 92C'
+
+return [PSCustomObject]@{
+    Step1Ppt   = `$step1Ppt
+    Step1Name  = `$step1Name
+    Step2Ppt   = `$step2Ppt
+    Step2Name  = `$step2Name
+    Matched125 = [int]`$st125.pboEnvelope['ppt']
+    Cfg140Ppt  = [int]`$stCfg.pboEnvelope['ppt']
+}
+"@
+    $mitRes = & ([scriptblock]::Create($mitTestScript)) $cfgStandard
+    Assert-True ($mitRes.Step1Ppt -eq 100 -and $mitRes.Step1Name -eq 'ThermalStepped_100W' -and $mitRes.Step2Ppt -eq 90 -and $mitRes.Step2Name -eq 'ThermalStepped_90W') `
+        "Invoke-ThermalLimitMitigation on BIOS_Current (fused=88W, matched Tuned_105W) steps 115W->100W->90W instead of 88W->73W (got $($mitRes.Step1Ppt)W->$($mitRes.Step2Ppt)W)"
+    Assert-True ($mitRes.Matched125 -eq 110 -and $mitRes.Cfg140Ppt -eq 125) `
+        "Invoke-ThermalLimitMitigation infers Tuned_125W->110W and honors configuredPowerLimitW 140W->125W (got 125->$($mitRes.Matched125)W, 140->$($mitRes.Cfg140Ppt)W)"
+
+    # 2. ReportGenerator.ps1 formats null TDC/EDC as Auto (Motherboard) and adds ThermalStepped_* note
+    $repV3Dir = Join-Path $simV3Root 'rep_null_tdc'
+    $repV3Cfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $repV3Dir
+    Initialize-WorkingDirectories -Config $repV3Cfg
+    $nullTdcState = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0
+        bclkMhz = 104.0; simulated = $true; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+        startedUtc = '2026-12-18T01:00:00Z'; updatedUtc = '2026-12-18T02:00:00Z'; completedUtc = '2026-12-18T02:00:00Z'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 2; logicalThreads = 4; ccds = 1
+            isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 104.0; initialFmaxMhz = 4950; truePeakFmaxMhz = 5148; effectiveMaxTempC = 92.0
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'ThermalStepped_100W'; ppt = 100; tdc = $null; edc = $null; fmaxMhz = 4950; scalar = 1 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; discoveredFinalCo = -1; finalRecommendedCo = -1; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 200; discoveredFinalCo = -5; finalRecommendedCo = -5; hardCrashes = 0; softErrors = 0 }
+        }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 34850.0; peakTempC = 72.0 } }
+        finalBench = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 37120.0; peakTempC = 74.2 } }
+        soak = [ordered]@{ cleanSecondsElapsed = 10800 }
+        crashHistory = @()
+    }
+    $repV3Art = Export-FinalArtifacts -Config $repV3Cfg -State $nullTdcState
+    $repV3Md = Get-Content -Path $repV3Art.MarkdownReport -Raw
+    $repV3Html = Get-Content -Path $repV3Art.HtmlDashboard -Raw
+    Assert-True ($repV3Md -match 'PPT:\s*`100`,\s*TDC:\s*`Auto \(Motherboard\)`,\s*EDC:\s*`Auto \(Motherboard\)`' -and $repV3Md -notmatch 'TDC:\s*``,\s*EDC:\s*``' -and $repV3Md -notmatch 'TDC:\s*,\s*EDC:\s*' -and $repV3Md -match 'Prime95 small-FFT thermal mitigation' -and $repV3Html -match 'Auto \(Motherboard\)') `
+        "ReportGenerator.ps1 formats null TDC/EDC as Auto (Motherboard) in MD & HTML and notes Prime95 small-FFT thermal mitigation"
+
+    # 3. Get-Am5HardwareAdvisorReport covers all 5 AM5 unlock checks across 7800X3D, 9800X3D, 8400F & 9950X3D with C# parity
+    $expectedUnlockIds = 'async_eclk,ddr5_uclk_fclk,x3d_dual_ccd_parking,zen5_curve_shaper,pbo_power_envelope'
+
+    Assert-True ((Test-Am5AsyncEclkBoard -MbName 'ROG STRIX X870E-E GAMING WIFI') -and (Test-Am5AsyncEclkBoard -MbName 'ROG CROSSHAIR X870E HERO') -and (Test-Am5AsyncEclkBoard -MbName 'X870E Taichi') -and (Test-Am5AsyncEclkBoard -MbName 'X870E AORUS MASTER') -and (Test-Am5AsyncEclkBoard -MbName 'MEG X870E GODLIKE') -and (-not (Test-Am5AsyncEclkBoard -MbName 'MAG B650 TOMAHAWK WIFI'))) `
+        "Test-Am5AsyncEclkBoard matches verified async eCLK boards and rejects sync BCLK boards"
+
+    $adv7800 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 7 7800X3D 8-Core Processor' -ArchGeneration 'Zen4' -IsX3d $true -Ccds 1 `
+        -MbVendor 'Micro-Star International Co., Ltd.' -MbName 'MAG B650 TOMAHAWK WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.21 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6000 -SkipLiveSystemQueries
+    $ids7800 = (@($adv7800.unlocks | ForEach-Object { $_.id })) -join ','
+    Assert-True ($ids7800 -eq $expectedUnlockIds -and $adv7800.vendor -eq 'MSI' -and (-not $adv7800.supportsBoostOverride) -and (-not $adv7800.asyncEclk.hasAsyncClockGen) -and $adv7800.asyncEclk.status -eq 'SafeInfo' -and $adv7800.asyncEclk.shortSummary -match 'NVMe' -and $adv7800.pboAndPower.status -eq 'SafeInfo' -and (-not $adv7800.zen5CurveShaper.applicable) -and $adv7800.biosChecklist.Count -eq 3 -and $adv7800.biosChecklist[1].targetValuePill -notmatch '\+200') `
+        "Get-Am5HardwareAdvisorReport 7800X3D + MSI: locked +200 MHz omitted, sync BCLK NVMe guard, 3 BIOS steps, 5 canonical unlocks"
+
+    $adv9800 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 7 9800X3D 8-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 1 `
+        -MbVendor 'Gigabyte Technology Co., Ltd.' -MbName 'B650E AORUS ELITE AX ICE' -BclkMhz 100.0 `
+        -UclkMode '1:2' -MclkMhz 3200 -UclkMhz 1600 -FclkMhz 2000 -VddcrSocV 1.24 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6400 -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
+    $ids9800 = (@($adv9800.unlocks | ForEach-Object { $_.id })) -join ','
+    Assert-True ($ids9800 -eq $expectedUnlockIds -and $adv9800.vendor -eq 'Gigabyte' -and $adv9800.supportsBoostOverride -and $adv9800.memoryAndFabric.hasGearPenalty -and $adv9800.memoryAndFabric.status -eq 'Warning' -and $adv9800.zen5CurveShaper.applicable -and $adv9800.zen5CurveShaper.status -eq 'Opportunity' -and (-not $adv9800.x3dDualCcdParking.applicable) -and $adv9800.biosChecklist.Count -eq 3 -and $adv9800.biosChecklist[1].targetValuePill -match '\+200 MHz') `
+        "Get-Am5HardwareAdvisorReport 9800X3D + Gigabyte: flags 1:2 UCLK penalty, enables Zen 5 Curve Shaper & +200 MHz boost"
+
+    $adv8400 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 5 8400F 6-Core Processor' -ArchGeneration 'Zen4' -IsX3d $false -Ccds 1 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 104.0 `
+        -UclkMode '1:1' -MclkMhz 2700 -UclkMhz 2700 -FclkMhz 2000 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 5400 `
+        -PboSelectedName 'ThermalStepped_73W' -PboPptW 73 -SkipLiveSystemQueries
+    $ids8400 = (@($adv8400.unlocks | ForEach-Object { $_.id })) -join ','
+    Assert-True ($ids8400 -eq $expectedUnlockIds -and $adv8400.vendor -eq 'ASUS' -and $adv8400.asyncEclk.boardSupported -and $adv8400.asyncEclk.isActive -and $adv8400.asyncEclk.status -eq 'Active' -and $adv8400.hasThermalPptCap -and $adv8400.thermalPptCapW -eq 73 -and $adv8400.pboAndPower.status -eq 'Warning' -and $adv8400.pboAndPower.badgeText -match '73W') `
+        "Get-Am5HardwareAdvisorReport 8400F + ASUS X870E-E: detects active 104.0 MHz Async eCLK & ThermalStepped_73W PPT cap"
+
+    $adv9950 = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.22 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 6000 `
+        -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false `
+        -MockVcacheServiceRunning $false -MockGameModeEnabled $true -SkipLiveSystemQueries
+    $ids9950 = (@($adv9950.unlocks | ForEach-Object { $_.id })) -join ','
+    Assert-True ($ids9950 -eq $expectedUnlockIds -and $adv9950.isDualCcdX3d -and $adv9950.asyncEclk.boardSupported -and $adv9950.asyncEclk.status -eq 'Opportunity' -and $adv9950.x3dDualCcdParking.applicable -and $adv9950.x3dDualCcdParking.status -eq 'Warning' -and $adv9950.zen5CurveShaper.applicable -and $adv9950.biosChecklist.Count -eq 4 -and $adv9950.biosChecklist[3].id -eq 'cppc_driver' -and $adv9950.biosChecklist[3].targetValuePill -eq 'Driver') `
+        "Get-Am5HardwareAdvisorReport 9950X3D + ASUS X870E-E: detects Async eCLK opportunity, Dual-CCD V-Cache parking, Zen 5 Curve Shaper & 4-step CPPC=Driver checklist"
+}
+finally {
+    Remove-Item -Path $simV3Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

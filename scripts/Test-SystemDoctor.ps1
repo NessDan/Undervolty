@@ -26,6 +26,8 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
 . (Join-Path $PSScriptRoot 'lib\Watchdog.ps1')
+$hwAdvisorLib = Join-Path $PSScriptRoot 'lib\HardwareAdvisor.ps1'
+if (Test-Path -Path $hwAdvisorLib) { . $hwAdvisorLib }
 
 $cfg = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
     Get-UndervoltConfig -ConfigPath $ConfigPath
@@ -215,6 +217,10 @@ catch {
     Add-DoctorCheck -Name 'S3 Sleep Protection' -Status 'INFO' `
         -Detail "Could not query powercfg sleep settings: $($_.Exception.Message)"
 }
+
+$ramAdv = $null
+$liveBclkDoc = $null
+$liveSmuInfo = $null
 
 # (f) Smart DDR5 Speed, Stick-Count & Dual-Rank Advisory (4-DIMM / Dual-Rank / JEDEC vs EXPO)
 try {
@@ -527,6 +533,7 @@ else {
                 -Fix 'Verify PawnIO driver is running (reboot once if freshly installed) and confirm CPU is an AMD AM5 processor.'
         }
         else {
+            $liveSmuInfo = $info
             $cpu = Get-Prop $info 'cpu' $null
             $topo = Get-Prop $info 'topology' $null
             $pbo = Get-Prop $info 'pbo' $null
@@ -593,6 +600,55 @@ else {
     }
 }
 
+# (j) AM5 Hardware Advisor Unlocks (Async eCLK, 1:1 UCLK/VSOC, Dual-CCD V-Cache, Zen 5 Curve Shaper, PBO)
+$advisorReport = $null
+if (Get-Command Get-Am5HardwareAdvisorReport -ErrorAction SilentlyContinue) {
+    try {
+        $advParams = @{}
+        if ($null -ne $liveSmuInfo) { $advParams['SmuInfo'] = $liveSmuInfo }
+        if ($null -ne $liveBclkDoc) { $advParams['BclkMhz'] = [double]$liveBclkDoc }
+        if ($null -ne $ramAdv) {
+            if ([int](Get-Prop $ramAdv 'DimmCount' 0) -gt 0) { $advParams['DimmCount'] = [int]$ramAdv.DimmCount }
+            if ([int](Get-Prop $ramAdv 'TotalGb' 0) -gt 0) { $advParams['TotalRamGb'] = [int]$ramAdv.TotalGb }
+            if ([int](Get-Prop $ramAdv 'ConfiguredMts' 0) -gt 0) { $advParams['ConfiguredRamMts'] = [int]$ramAdv.ConfiguredMts }
+        }
+        $advisorReport = Get-Am5HardwareAdvisorReport @advParams
+
+        # 1. Async eCLK / BCLK2 capability
+        $ae = $advisorReport.asyncEclk
+        $aeDocStatus = if ($ae.status -eq 'Active') { 'PASS' } elseif ($ae.status -eq 'Warning') { 'WARN' } else { 'INFO' }
+        $aeFix = if ($ae.status -eq 'Opportunity') { $ae.actionHint } else { '' }
+        Add-DoctorCheck -Name 'AM5 Async eCLK / BCLK2' -Status $aeDocStatus -Detail $ae.shortSummary -Fix $aeFix
+
+        # 2. Live 1:1 UCLK & VSOC fabric check (when SMU power table data is available)
+        $mf = $advisorReport.memoryAndFabric
+        if ($mf.uclkMode -ne 'Unknown' -or $null -ne $mf.vddcrSocV) {
+            $mfDocStatus = if ($mf.status -eq 'Warning') { 'WARN' } elseif ($mf.status -eq 'Active') { 'PASS' } else { 'INFO' }
+            $mfFix = if ($mfDocStatus -eq 'WARN') { $mf.actionHint } else { '' }
+            Add-DoctorCheck -Name 'AM5 Fabric (1:1 UCLK / VSOC)' -Status $mfDocStatus -Detail $mf.shortSummary -Fix $mfFix
+        }
+
+        # 3. Dual-CCD 3D V-Cache Game Parking (only emitted on Dual-CCD X3D CPUs like 9950X3D / 7950X3D)
+        $x3dPark = $advisorReport.x3dDualCcdParking
+        if ($x3dPark.applicable) {
+            $x3dDocStatus = if ($x3dPark.status -eq 'Warning') { 'WARN' } elseif ($x3dPark.status -eq 'Active') { 'PASS' } else { 'INFO' }
+            $x3dFix = if ($x3dDocStatus -ne 'PASS') { $x3dPark.actionHint } else { '' }
+            Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status $x3dDocStatus -Detail $x3dPark.shortSummary -Fix $x3dFix
+        }
+
+        # 4. Zen 5 Curve Shaper Companion (only emitted on Zen 5 / Ryzen 9000+ CPUs)
+        $z5Cs = $advisorReport.zen5CurveShaper
+        if ($z5Cs.applicable) {
+            $csDocStatus = if ($z5Cs.status -eq 'Active') { 'PASS' } else { 'INFO' }
+            Add-DoctorCheck -Name 'AM5 Zen 5 Curve Shaper' -Status $csDocStatus -Detail $z5Cs.shortSummary -Fix $z5Cs.actionHint
+        }
+    }
+    catch {
+        Add-DoctorCheck -Name 'AM5 Hardware Advisor' -Status 'INFO' `
+            -Detail "Could not build AM5 hardware advisor summary: $($_.Exception.Message)"
+    }
+}
+
 $passCount = @($checks | Where-Object { $_.status -eq 'PASS' }).Count
 $warnCount = @($checks | Where-Object { $_.status -eq 'WARN' }).Count
 $failCount = @($checks | Where-Object { $_.status -eq 'FAIL' }).Count
@@ -613,10 +669,11 @@ $report = [ordered]@{
         info = $infoCount
     }
     checks       = $checks.ToArray()
+    advisor      = $advisorReport
 }
 
 if ($Json) {
-    $report | ConvertTo-Json -Depth 6
+    $report | ConvertTo-Json -Depth 8
     exit 0
 }
 

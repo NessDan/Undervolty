@@ -42,6 +42,10 @@ $script:SiliconIntelligenceLibPath = Join-Path $PSScriptRoot 'lib\SiliconIntelli
 if (Test-Path -Path $script:SiliconIntelligenceLibPath) {
     . $script:SiliconIntelligenceLibPath
 }
+$script:HardwareAdvisorLibPath = Join-Path $PSScriptRoot 'lib\HardwareAdvisor.ps1'
+if (Test-Path -Path $script:HardwareAdvisorLibPath) {
+    . $script:HardwareAdvisorLibPath
+}
 
 $cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
@@ -49,7 +53,40 @@ $script:DoctorCache = $null
 $script:DoctorCacheUtc = [DateTime]::MinValue
 $script:RamAdvisoryCache = $null
 $script:RamAdvisoryCacheUtc = [DateTime]::MinValue
+$script:BaseBoardCache = $null
+$script:BaseBoardCacheUtc = [DateTime]::MinValue
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
+
+function Get-CachedMotherboardInfo {
+    $ageSec = ([DateTime]::UtcNow - $script:BaseBoardCacheUtc).TotalSeconds
+    if ($null -ne $script:BaseBoardCache -and $ageSec -lt 120) {
+        return $script:BaseBoardCache
+    }
+    $vendor = ''
+    $product = 'AM5 Motherboard'
+    $biosVer = ''
+    try {
+        $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $bb) {
+            $vendor = ([string](Get-Prop $bb 'Manufacturer' '')).Trim()
+            $p = ([string](Get-Prop $bb 'Product' '')).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($p)) { $product = $p }
+        }
+    } catch {}
+    try {
+        $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $bios) {
+            $biosVer = ([string](Get-Prop $bios 'SMBIOSBIOSVersion' '')).Trim()
+        }
+    } catch {}
+    $script:BaseBoardCache = [ordered]@{
+        mbVendor    = $vendor
+        mbName      = $product
+        biosVersion = $biosVer
+    }
+    $script:BaseBoardCacheUtc = [DateTime]::UtcNow
+    return $script:BaseBoardCache
+}
 
 function Get-CachedRamAdvisory {
     $ageSec = ([DateTime]::UtcNow - $script:RamAdvisoryCacheUtc).TotalSeconds
@@ -1040,6 +1077,357 @@ function Invoke-PredictApi {
     }
 }
 
+function Get-WebBiosChecklistSteps {
+    param(
+        [string]$CpuName = '',
+        [bool]$IsX3d = $false,
+        [int]$Ccds = 1,
+        [string]$Vendor = 'Generic AM5',
+        $RamAdvisory = $null,
+        [bool]$HasNonZeroInitialCo = $false,
+        $AdvisorObj = $null
+    )
+    $v = if ([string]::IsNullOrWhiteSpace($Vendor)) { 'Generic AM5' } else { $Vendor.Trim() }
+    $expoCrumbs = switch ($v) {
+        'ASUS'     { @('Ai Tweaker', 'Ai Overclock Tuner') }
+        'MSI'      { @('OC', 'EXPO / A-XMP') }
+        'Gigabyte' { @('Tweaker', 'Extreme Memory Profile') }
+        'ASRock'   { @('OC Tweaker', 'DRAM Profile Configuration') }
+        default    { @('BIOS Memory', 'EXPO / XMP') }
+    }
+    $pboCrumbs = switch ($v) {
+        'ASUS'     { @('Ai Tweaker', 'Precision Boost Overdrive') }
+        'MSI'      { @('OC', 'AMD Overclocking', 'PBO') }
+        'Gigabyte' { @('Tweaker', 'AMD Overclocking', 'PBO') }
+        'ASRock'   { @('OC Tweaker', 'AMD Overclocking', 'PBO') }
+        default    { @('Advanced', 'AMD Overclocking', 'PBO') }
+    }
+    $coCrumbs = @($pboCrumbs + @('Curve Optimizer'))
+
+    $dimms = if ($null -ne $RamAdvisory) { [int](Get-Prop $RamAdvisory 'dimmCount' 0) } else { 0 }
+    $mts = if ($null -ne $RamAdvisory) { [int](Get-Prop $RamAdvisory 'configuredMts' 0) } else { 0 }
+    $isDualRank = if ($null -ne $RamAdvisory) { [bool](Get-Prop $RamAdvisory 'isDualRank' $false) } else { $false }
+    $is8000Apu = ($CpuName -imatch '8\d{3}[GF]')
+    $is7000X3d = ($CpuName -imatch '7\d{3}X3D')
+    $isDualCcdX3d = ($IsX3d -and $Ccds -ge 2) -or ($CpuName -imatch '7900X3D|7950X3D|9900X3D|9950X3D')
+
+    $ramTarget = 'EXPO I • 6000 MT/s (1:1)'
+    $ramStatus = 'ActionNeeded'
+    $ramStatusTxt = 'Set in BIOS'
+    $ramWhy = 'Enable EXPO before tuning so RAM is stable.'
+
+    if ($dimms -ge 4) {
+        if ($mts -ge 5600) {
+            $ramTarget = 'EXPO + 5200-5400 MT/s'
+            $ramStatus = 'ActionNeeded'
+            $ramStatusTxt = 'Check Speed'
+            $ramWhy = '4 sticks strain AM5 IMC above 5400 MT/s.'
+        } elseif ($mts -gt 0) {
+            $ramTarget = "4-DIMM • ${mts} MT/s"
+            $ramStatus = 'Verified'
+            $ramStatusTxt = 'Ready'
+            $ramWhy = 'Sensible 4-stick speed for AM5 IMC stability.'
+        }
+    } elseif ($isDualRank -and $dimms -gt 0) {
+        if ($mts -gt 0 -and $mts -le 4800) {
+            $ramTarget = 'EXPO II • 5600-6000 MT/s'
+            $ramStatus = 'ActionNeeded'
+            $ramStatusTxt = 'Set in BIOS'
+            $ramWhy = 'Enable EXPO before tuning; drop to 5600 if unstable.'
+        } elseif ($mts -ge 6000) {
+            $ramTarget = "Dual-Rank ${mts} MT/s (1:1)"
+            $ramStatus = 'Info'
+            $ramStatusTxt = 'Watch IMC'
+            $ramWhy = 'Near Dual-Rank limit; lower to 5600 if errors occur.'
+        } elseif ($mts -ge 5000) {
+            $ramTarget = "EXPO Active • ${mts} MT/s"
+            $ramStatus = 'Verified'
+            $ramStatusTxt = 'Ready'
+            $ramWhy = 'Ideal Dual-Rank DDR5 speed for AM5 stability.'
+        }
+    } elseif ($dimms -gt 0) {
+        if ($mts -gt 0 -and $mts -le 4800) {
+            $ramTarget = 'EXPO I • 6000 MT/s (1:1)'
+            $ramStatus = 'ActionNeeded'
+            $ramStatusTxt = 'Set in BIOS'
+            $ramWhy = 'Currently at JEDEC 4800; turn on EXPO first.'
+        } elseif ($mts -gt 6200 -and (-not $is8000Apu)) {
+            $ramTarget = 'DDR5-6000 (UCLK=MEMCLK 1:1)'
+            $ramStatus = 'ActionNeeded'
+            $ramStatusTxt = 'Check 1:1'
+            $ramWhy = 'Above 6200 often drops to slower 1:2 gear.'
+        } elseif ($mts -gt 4800) {
+            $ramTarget = "EXPO Active • ${mts} MT/s"
+            $ramStatus = 'Verified'
+            $ramStatusTxt = 'Ready'
+            $ramWhy = 'Memory speed is in the AM5 1:1 sweet spot.'
+        }
+    }
+
+    $steps = [System.Collections.Generic.List[object]]::new()
+    $steps.Add([ordered]@{
+        stepNumber       = 1
+        title            = 'Enable DDR5 EXPO Profile'
+        breadcrumbPills  = $expoCrumbs
+        targetValuePill  = $ramTarget
+        whyShort         = $ramWhy
+        liveVerifyStatus = $ramStatus
+        liveVerifyText   = $ramStatusTxt
+    })
+
+    $pboTarget = if ($is7000X3d) { 'Enabled • Limits: Motherboard' } else { 'Enabled • +200 MHz Boost' }
+    $pboWhy = if ($is7000X3d) { '7000X3D locks +200 MHz; PBO unlocks full boost.' } else { 'Unlocks boost headroom up to +200 MHz.' }
+    $steps.Add([ordered]@{
+        stepNumber       = 2
+        title            = 'Precision Boost Overdrive (PBO)'
+        breadcrumbPills  = $pboCrumbs
+        targetValuePill  = $pboTarget
+        whyShort         = $pboWhy
+        liveVerifyStatus = 'Info'
+        liveVerifyText   = 'Set in BIOS'
+    })
+
+    $coStatus = if ($HasNonZeroInitialCo) { 'ActionNeeded' } else { 'Verified' }
+    $coStatusTxt = if ($HasNonZeroInitialCo) { 'Reset to 0' } else { 'Ready (CO = 0)' }
+    $steps.Add([ordered]@{
+        stepNumber       = 3
+        title            = 'Reset BIOS Curve Optimizer'
+        breadcrumbPills  = $coCrumbs
+        targetValuePill  = 'Disabled / All Cores = 0'
+        whyShort         = 'Clean 0 baseline avoids double-offset tuning crashes.'
+        liveVerifyStatus = $coStatus
+        liveVerifyText   = $coStatusTxt
+    })
+
+    if ($isDualCcdX3d) {
+        $x3dStatus = 'Info'
+        $x3dTxt = 'Set in BIOS'
+        if ($null -ne $AdvisorObj) {
+            $x3dObj = Get-Prop $AdvisorObj 'x3dDualCcdParking' $null
+            $svcOk = [bool](Get-Prop $x3dObj 'serviceRunning' $false)
+            if ($svcOk) { $x3dStatus = 'Verified'; $x3dTxt = 'Driver Active' }
+        }
+        $steps.Add([ordered]@{
+            stepNumber       = 4
+            title            = '3D V-Cache Core Parking'
+            breadcrumbPills  = @('Advanced', 'AMD CBS', 'SMU Common', 'CPPC Preferred Cores')
+            targetValuePill  = 'Driver'
+            whyShort         = 'Parks games onto the 3D V-Cache CCD automatically.'
+            liveVerifyStatus = $x3dStatus
+            liveVerifyText   = $x3dTxt
+        })
+    }
+
+    return ,$steps.ToArray()
+}
+
+function Get-WebHardwareAdvisor {
+    param(
+        $State = $null,
+        $LiveIdentity = $null,
+        $RamAdvisory = $null,
+        $BiosGuide = $null,
+        $BoardInfo = $null
+    )
+    $hwSt = if ($null -ne $State) { Get-Prop $State 'hardware' $null } else { $null }
+    $pboSt = if ($null -ne $State) { Get-Prop $State 'pboEnvelope' $null } else { $null }
+    $cpuName = [string](Get-Prop $hwSt 'cpuName' '')
+    if ([string]::IsNullOrWhiteSpace($cpuName) -and $null -ne $LiveIdentity) {
+        $cpuName = [string](Get-Prop $LiveIdentity 'CpuName' (Get-Prop $LiveIdentity 'cpuName' 'AMD Ryzen AM5'))
+    }
+    $mbVendor = [string](Get-Prop $hwSt 'mbVendor' '')
+    $mbName = [string](Get-Prop $hwSt 'mbName' '')
+    if ([string]::IsNullOrWhiteSpace($mbVendor) -and $null -ne $BoardInfo) { $mbVendor = [string](Get-Prop $BoardInfo 'mbVendor' '') }
+    if ([string]::IsNullOrWhiteSpace($mbName) -and $null -ne $BoardInfo) { $mbName = [string](Get-Prop $BoardInfo 'mbName' 'AM5 Motherboard') }
+    $vendor = if ($null -ne $BiosGuide -and -not [string]::IsNullOrWhiteSpace([string]$BiosGuide.Vendor)) {
+        [string]$BiosGuide.Vendor
+    } elseif ($null -ne $RamAdvisory -and -not [string]::IsNullOrWhiteSpace([string]$RamAdvisory['vendor'])) {
+        [string]$RamAdvisory['vendor']
+    } else {
+        'Generic AM5'
+    }
+
+    $isX3d = [bool](Get-Prop $hwSt 'isX3d' ($cpuName -imatch 'X3D'))
+    $physCores = [int](Get-Prop $hwSt 'physicalCores' 0)
+    if ($physCores -le 0 -and $null -ne $LiveIdentity) {
+        $physCores = [int](Get-Prop $LiveIdentity 'PhysicalCores' 0)
+    }
+    $ccds = [int](Get-Prop $hwSt 'ccds' 0)
+    if ($ccds -le 0) {
+        $ccds = if ($physCores -gt 8 -or $cpuName -imatch '9900|9950|7900|7950') { 2 } else { 1 }
+    }
+    $bclkMhz = ConvertTo-SafeBclkMhz -Value (Get-Prop $hwSt 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0)) -Default 100.0
+    $isZen5 = ([string](Get-Prop $hwSt 'archGeneration' '') -ieq 'Zen5') -or ($cpuName -imatch 'Ryzen\s+[579]\s+9\d{3}')
+    $hasNonZeroCo = [bool](Get-Prop $hwSt 'hasNonZeroInitialCo' $false)
+
+    $pboMode = [string](Get-Prop $pboSt 'selectedName' '')
+    $hasThermalPptCap = ($pboMode -like 'ThermalStepped_*')
+    $thermalPptCapW = if ($hasThermalPptCap) { Get-Prop $pboSt 'ppt' $null } else { $null }
+
+    $rawAdv = $null
+    $advCmd = Get-Command -Name 'Get-Am5HardwareAdvisorReport' -ErrorAction SilentlyContinue
+    if ($null -ne $advCmd) {
+        try {
+            $splat = @{}
+            if ($advCmd.Parameters.ContainsKey('Config')) { $splat['Config'] = $cfg }
+            if ($advCmd.Parameters.ContainsKey('State') -and $null -ne $State) { $splat['State'] = $State }
+            if ($advCmd.Parameters.ContainsKey('Hardware') -and $null -ne $hwSt) { $splat['Hardware'] = $hwSt }
+            if ($advCmd.Parameters.ContainsKey('LiveIdentity') -and $null -ne $LiveIdentity) { $splat['LiveIdentity'] = $LiveIdentity }
+            if ($advCmd.Parameters.ContainsKey('RamAdvisory') -and $null -ne $RamAdvisory) { $splat['RamAdvisory'] = $RamAdvisory }
+            if ($advCmd.Parameters.ContainsKey('CpuName') -and -not [string]::IsNullOrWhiteSpace($cpuName)) { $splat['CpuName'] = $cpuName }
+            if ($advCmd.Parameters.ContainsKey('MbVendor') -and -not [string]::IsNullOrWhiteSpace($mbVendor)) { $splat['MbVendor'] = $mbVendor }
+            if ($advCmd.Parameters.ContainsKey('MbName') -and -not [string]::IsNullOrWhiteSpace($mbName)) { $splat['MbName'] = $mbName }
+            if ($advCmd.Parameters.ContainsKey('BclkMhz')) { $splat['BclkMhz'] = $bclkMhz }
+            if ($advCmd.Parameters.ContainsKey('PhysicalCores') -and $physCores -gt 0) { $splat['PhysicalCores'] = $physCores }
+            if ($advCmd.Parameters.ContainsKey('Ccds') -and $ccds -gt 0) { $splat['Ccds'] = $ccds }
+            if ($advCmd.Parameters.ContainsKey('IsX3d')) { $splat['IsX3d'] = $isX3d }
+            if ($advCmd.Parameters.ContainsKey('SkipLiveSystemQueries')) { $splat['SkipLiveSystemQueries'] = $true }
+            $rawAdv = & $advCmd @splat
+        } catch {
+            $rawAdv = $null
+        }
+    }
+
+    $unlocksOut = @()
+    if ($null -ne $rawAdv) {
+        $rawUnlocks = @(Get-Prop $rawAdv 'unlocks' @())
+        if ($rawUnlocks.Count -gt 0) {
+            $unlocksOut = $rawUnlocks
+        }
+    }
+    if ($unlocksOut.Count -eq 0) {
+        $asyncMatch = ($mbName -imatch 'CROSSHAIR\s+X[68]70E|STRIX\s+(B650E|X670E|X870E)-E|TAICHI|AORUS\s+MASTER|AORUS\s+TACHYON|MEG\s+X[68]70E\s+(ACE|GODLIKE)') -or ($bclkMhz -ge 101.0)
+        $is7000X3d = ($cpuName -imatch '7\d{3}X3D')
+        $isDualCcdX3d = ($isX3d -and $ccds -ge 2) -or ($cpuName -imatch '7900X3D|7950X3D|9900X3D|9950X3D')
+        $mtsVal = if ($null -ne $RamAdvisory) { [int](Get-Prop $RamAdvisory 'configuredMts' 0) } else { 0 }
+        $unlocksList = [System.Collections.Generic.List[object]]::new()
+        $unlocksList.Add([ordered]@{
+            id           = 'async_eclk'
+            title        = 'Async eCLK / BCLK2'
+            badgeText    = if ($bclkMhz -ge 101.0) { "Active (${bclkMhz} MHz)" } elseif ($asyncMatch) { 'Free Boost' } else { 'Sync Board' }
+            status       = if ($bclkMhz -ge 101.0) { 'Active' } elseif ($asyncMatch) { 'Opportunity' } else { 'SafeInfo' }
+            shortSummary = if ($bclkMhz -ge 101.0) { 'Async eCLK active; PCIe & NVMe stay safely at 100 MHz.' } elseif ($asyncMatch) { 'Board has external clock gen — safe +2-5% BCLK2 boost.' } else { 'Keep BCLK at 100.0 MHz to protect NVMe drives.' }
+        })
+        $unlocksList.Add([ordered]@{
+            id           = 'ddr5_1to1'
+            title        = 'DDR5 1:1 UCLK & FCLK'
+            badgeText    = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { "Active (${mtsVal} MT/s)" } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Enable EXPO' } else { 'Check 1:1' }
+            status       = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'Active' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Warning' } else { 'SafeInfo' }
+            shortSummary = if ($mtsVal -ge 5000 -and $mtsVal -le 6200) { 'DDR5 speed sits in the low-latency 1:1 UCLK sweet spot.' } elseif ($mtsVal -gt 0 -and $mtsVal -le 4800) { 'Running at stock 4800 JEDEC; turn on EXPO in BIOS.' } else { 'Keep UCLK=MEMCLK 1:1 and VSOC <= 1.25V.' }
+        })
+        $unlocksList.Add([ordered]@{
+            id           = 'zen5_curve_shaper'
+            title        = 'Zen 5 Curve Shaper'
+            badgeText    = if ($isZen5) { 'Supported' } else { 'Zen 5 Only' }
+            status       = if ($isZen5) { 'Opportunity' } else { 'SafeInfo' }
+            shortSummary = if ($isZen5) { 'Add -10 to -15 High/Max Freq shaping on top of CO.' } else { 'Per-core Curve Optimizer is the primary lever on Zen 4.' }
+        })
+        $unlocksList.Add([ordered]@{
+            id           = 'x3d_dual_ccd'
+            title        = 'Dual-CCD V-Cache Parking'
+            badgeText    = if ($isDualCcdX3d) { 'Check CPPC' } else { 'Single CCD' }
+            status       = if ($isDualCcdX3d) { 'Opportunity' } else { 'SafeInfo' }
+            shortSummary = if ($isDualCcdX3d) { 'Set CPPC Preferred Cores = Driver + Windows Game Mode.' } else { 'Single-CCD chip has zero cross-CCD game scheduling penalty.' }
+        })
+        $unlocksList.Add([ordered]@{
+            id           = 'pbo_power'
+            title        = 'PBO Boost & Power Envelope'
+            badgeText    = if ($hasThermalPptCap) { "PPT Cap (${thermalPptCapW}W)" } elseif ($is7000X3d) { 'Locked FMax' } else { '+200 MHz Ready' }
+            status       = if ($hasThermalPptCap) { 'Warning' } elseif ($is7000X3d) { 'SafeInfo' } else { 'Opportunity' }
+            shortSummary = if ($hasThermalPptCap) { 'Thermal step-down cap active; unlock Motherboard Auto if cool.' } elseif ($is7000X3d) { '7000X3D locks +200 MHz override; use PBO Motherboard limits.' } else { 'Set PBO Enabled + +200 MHz Boost Override in BIOS.' }
+        })
+        $unlocksOut = $unlocksList.ToArray()
+    }
+
+    $checklist = Get-WebBiosChecklistSteps -CpuName $cpuName -IsX3d $isX3d -Ccds $ccds -Vendor $vendor `
+        -RamAdvisory $RamAdvisory -HasNonZeroInitialCo $hasNonZeroCo -AdvisorObj $rawAdv
+
+    return [ordered]@{
+        vendor             = $vendor
+        mbName             = $mbName
+        cpuName            = $cpuName
+        isX3d              = $isX3d
+        ccds               = $ccds
+        isZen5             = $isZen5
+        hasThermalPptCap   = $hasThermalPptCap
+        thermalPptCapW     = $thermalPptCapW
+        asyncEclk          = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'asyncEclk' $null } else { $null }
+        memoryAndFabric    = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'memoryAndFabric' $null } else { $null }
+        x3dDualCcdParking  = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'x3dDualCcdParking' $null } else { $null }
+        zen5CurveShaper    = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'zen5CurveShaper' $null } else { $null }
+        pboAndPower        = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'pboAndPower' $null } else { $null }
+        unlocks            = $unlocksOut
+        biosChecklist      = $checklist
+    }
+}
+
+function Format-BiosPocketHtml {
+    param(
+        [Parameter(Mandatory)][string]$BaseHtml,
+        [Parameter(Mandatory)]$StatusPayload
+    )
+    $enc = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
+    $adv = Get-Prop $StatusPayload 'advisor' $null
+    $bg  = Get-Prop $StatusPayload 'biosGuide' $null
+    $hw  = Get-Prop $StatusPayload 'hardware' $null
+    $cpuName = [string](Get-Prop $hw 'cpuName' (Get-Prop $StatusPayload 'liveCpuName' 'AMD Ryzen AM5'))
+    $mbName  = [string](Get-Prop $hw 'mbName' (Get-Prop $adv 'mbName' 'AM5 Motherboard'))
+    $vendor  = [string](Get-Prop $bg 'vendor' (Get-Prop $adv 'vendor' 'AM5'))
+    $entryKey = [string](Get-Prop $bg 'entryKey' 'Del / F2')
+    $saveKey  = [string](Get-Prop $bg 'saveKey' 'F10')
+
+    $steps = @(Get-Prop $adv 'biosChecklist' @())
+    $sbSteps = [System.Text.StringBuilder]::new()
+    foreach ($stItem in $steps) {
+        $num = [int](Get-Prop $stItem 'stepNumber' 1)
+        $title = & $enc (Get-Prop $stItem 'title' '')
+        $tgt = & $enc (Get-Prop $stItem 'targetValuePill' '')
+        $why = & $enc (Get-Prop $stItem 'whyShort' '')
+        $stCode = [string](Get-Prop $stItem 'liveVerifyStatus' 'Info')
+        $stTxt = & $enc (Get-Prop $stItem 'liveVerifyText' 'Set in BIOS')
+        $stCls = if ($stCode -eq 'Verified') { 'ok' } elseif ($stCode -eq 'ActionNeeded') { 'warn' } else { 'info' }
+        $crumbs = @(Get-Prop $stItem 'breadcrumbPills' @())
+        $crumbHtml = (@($crumbs | ForEach-Object { "<span class=`"bp-crumb`">$(& $enc $_)</span>" }) -join '<span class="bp-sep">&rsaquo;</span>')
+        [void]$sbSteps.AppendLine("<div class=`"bp-step`" data-step-key=`"step-$num`" onclick=`"togglePocketCheck('step-$num')`"><div class=`"bp-step-top`"><div class=`"bp-step-title`"><span class=`"bp-num`">$num</span><span>$title</span></div><span class=`"bp-status $stCls`">$stTxt</span></div><div class=`"bp-crumbs`">$crumbHtml</div><div class=`"bp-target`">$tgt</div><div class=`"bp-why`">$why</div></div>")
+    }
+
+    $hwBarHtml = "<strong>$(& $enc $cpuName)</strong> &bull; $(& $enc $mbName) <span class=`"bp-key-pill`">BIOS: $(& $enc $vendor) ($(& $enc $entryKey)) &bull; Save $(& $enc $saveKey)</span>"
+
+    $stCode = [string](Get-Prop $StatusPayload 'status' 'IDLE')
+    $cpuMis = [bool](Get-Prop $StatusPayload 'cpuMismatchWithSavedState' $false)
+    $coresArr = @(Get-Prop $StatusPayload 'cores' @())
+    $verCores = @($coresArr | Where-Object { $null -ne (Get-Prop $_ 'finalCo' $null) })
+    $sbCo = [System.Text.StringBuilder]::new()
+    if ($stCode -eq 'COMPLETED' -and (-not $cpuMis) -and $verCores.Count -gt 0) {
+        foreach ($c in $verCores) {
+            $lc = [int](Get-Prop $c 'logicalCore' 0)
+            $fc = [int](Get-Prop $c 'finalCo' 0)
+            $isPos = ($fc -gt 0)
+            $valTxt = "$(if ($isPos) { 'Pos' } else { 'Neg' }) $([Math]::Abs($fc))"
+            $posCls = if ($isPos) { ' pos' } else { '' }
+            [void]$sbCo.AppendLine("<div class=`"bp-co-card`" data-core-key=`"core-$lc`" onclick=`"togglePocketCheck('core-$lc')`"><span class=`"bp-co-core`">Core $lc</span><span class=`"bp-co-val$posCls`">$valTxt</span></div>")
+        }
+    }
+
+    $unlocksArr = @(Get-Prop $adv 'unlocks' @())
+    $sbUnl = [System.Text.StringBuilder]::new()
+    foreach ($u in $unlocksArr) {
+        $uTitle = & $enc (Get-Prop $u 'title' '')
+        $uBadge = & $enc (Get-Prop $u 'badgeText' '')
+        $uSub = & $enc (Get-Prop $u 'shortSummary' '')
+        $uSt = [string](Get-Prop $u 'status' 'SafeInfo')
+        $uCls = if ($uSt -eq 'Active') { 'ok' } elseif ($uSt -eq 'Warning') { 'warn' } elseif ($uSt -eq 'Opportunity') { 'info' } else { '' }
+        [void]$sbUnl.AppendLine("<div class=`"bp-unlock-row`"><span class=`"bp-unlock-title`">$uTitle</span><span class=`"bp-status $uCls`">$uBadge</span><div class=`"bp-unlock-sub`">$uSub</div></div>")
+    }
+
+    $out = $BaseHtml.Replace('<body data-initial-view="dashboard">', '<body class="view-bios" data-initial-view="bios">')
+    $out = $out.Replace('<!--BIOS_POCKET_HW_SLOT-->', $hwBarHtml)
+    $out = $out.Replace('<!--BIOS_POCKET_STEPS_SLOT-->', $sbSteps.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_CO_SLOT-->', $sbCo.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_UNLOCKS_SLOT-->', $sbUnl.ToString())
+    return $out
+}
+
 function Get-StatusApiPayload {
     $statePath = $cfg.Paths.StateFile
     $dashPath = Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
@@ -1064,12 +1452,16 @@ function Get-StatusApiPayload {
         "http://$($script:CachedLanIp):$($script:ListenPort)"
     } else { '' }
     $consent = Get-TelemetryConsent -Config $cfg
+    $ramAdvNow = Get-CachedRamAdvisory
+    $boardInfoNow = Get-CachedMotherboardInfo
 
     if (-not (Test-Path -Path $statePath)) {
         $initStatus = if ($isRunActive) { 'RUNNING' } else { 'IDLE' }
         $initProf   = if ($isRunActive -and $activeInfo.ProfileName) { $activeInfo.ProfileName } else { '' }
         $initStage  = if ($isRunActive -and $activeInfo.Stage) { $activeInfo.Stage } else { 'Ready to start' }
         $siNoState  = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
+        $liveBiosGuide = Get-VendorBiosGuide -MbVendor $boardInfoNow.mbVendor -MbName $boardInfoNow.mbName
+        $advNoState = Get-WebHardwareAdvisor -State $null -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $liveBiosGuide -BoardInfo $boardInfoNow
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -1103,8 +1495,16 @@ function Get-StatusApiPayload {
             siliconIntelligence       = $siNoState
             canSubmitTelemetry        = $false
             publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-            ramAdvisory               = Get-CachedRamAdvisory
-            biosGuide                 = $null
+            ramAdvisory               = $ramAdvNow
+            advisor                   = $advNoState
+            biosGuide                 = [ordered]@{
+                vendor             = $liveBiosGuide.Vendor
+                entryKey           = $liveBiosGuide.EntryKey
+                pboPath            = $liveBiosGuide.PboPath
+                curveOptimizerPath = $liveBiosGuide.CurveOptimizerPath
+                menuNote           = $liveBiosGuide.MenuNote
+                saveKey            = $liveBiosGuide.SaveKey
+            }
             biosCheatSheetText        = ''
             biosCheatSheetQrUrl       = ''
             biosCheatSheetQrSvg       = ''
@@ -1119,6 +1519,10 @@ function Get-StatusApiPayload {
             }
             hardware                  = $null
             cores                     = @()
+            activeTest                = $null
+            hardCrashes               = 0
+            softErrors                = 0
+            totalStabilityEvents      = 0
             pboEnvelope               = $null
             soak                      = $null
             baseline                  = $null
@@ -1143,6 +1547,8 @@ function Get-StatusApiPayload {
     }
     if ($null -eq $state) {
         $siUnreadable = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
+        $liveBiosGuide2 = Get-VendorBiosGuide -MbVendor $boardInfoNow.mbVendor -MbName $boardInfoNow.mbName
+        $advUnreadable = Get-WebHardwareAdvisor -State $null -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $liveBiosGuide2 -BoardInfo $boardInfoNow
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -1176,8 +1582,16 @@ function Get-StatusApiPayload {
             siliconIntelligence       = $siUnreadable
             canSubmitTelemetry        = $false
             publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-            ramAdvisory               = Get-CachedRamAdvisory
-            biosGuide                 = $null
+            ramAdvisory               = $ramAdvNow
+            advisor                   = $advUnreadable
+            biosGuide                 = [ordered]@{
+                vendor             = $liveBiosGuide2.Vendor
+                entryKey           = $liveBiosGuide2.EntryKey
+                pboPath            = $liveBiosGuide2.PboPath
+                curveOptimizerPath = $liveBiosGuide2.CurveOptimizerPath
+                menuNote           = $liveBiosGuide2.MenuNote
+                saveKey            = $liveBiosGuide2.SaveKey
+            }
             biosCheatSheetText        = ''
             biosCheatSheetQrUrl       = ''
             biosCheatSheetQrSvg       = ''
@@ -1192,6 +1606,10 @@ function Get-StatusApiPayload {
             }
             hardware                  = $null
             cores                     = @()
+            activeTest                = $null
+            hardCrashes               = 0
+            softErrors                = 0
+            totalStabilityEvents      = 0
             pboEnvelope               = $null
             soak                      = $null
             baseline                  = $null
@@ -1269,9 +1687,12 @@ function Get-StatusApiPayload {
             physicalSlot      = [int](Get-Prop $cs 'physicalSlot' $i)
             cppcPerfRank      = [int](Get-Prop $cs 'cppcPerfRank' 0)
             roughLimit        = $roughLim
+            roughCandidate    = Get-Prop $cs 'roughCandidate' $null
             perfKnee          = Get-Prop $cs 'perfKnee' $null
             deepIsolatedLimit = $deepLim
+            deepCandidate     = Get-Prop $cs 'deepCandidate' $null
             combinedLimit     = $combLim
+            combinedCandidate = Get-Prop $cs 'combinedCandidate' $null
             discoveredFinalCo = $discFinal
             userAdjustCo      = $userAdj
             finalCo           = $finalCo
@@ -1280,6 +1701,13 @@ function Get-StatusApiPayload {
             hardCrashes       = [int](Get-Prop $cs 'hardCrashes' 0)
             softErrors        = [int](Get-Prop $cs 'softErrors' 0)
         })
+    }
+
+    $sumHardCrashes = 0
+    $sumSoftErrors = 0
+    foreach ($cItem in $coreList) {
+        $sumHardCrashes += [int]$cItem['hardCrashes']
+        $sumSoftErrors += [int]$cItem['softErrors']
     }
 
     $prog = Get-RunProgressSummary -State $state
@@ -1357,7 +1785,8 @@ function Get-StatusApiPayload {
         siliconIntelligence       = Get-WebSiliconIntelligence -State $state -LiveIdentity $liveHw
         canSubmitTelemetry        = $canSubmitTelem
         publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
-        ramAdvisory               = Get-CachedRamAdvisory
+        ramAdvisory               = $ramAdvNow
+        advisor                   = (Get-WebHardwareAdvisor -State $state -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $biosGuide -BoardInfo $boardInfoNow)
         biosGuide                 = [ordered]@{
             vendor             = $biosGuide.Vendor
             entryKey           = $biosGuide.EntryKey
@@ -1397,11 +1826,15 @@ function Get-StatusApiPayload {
             biosGuidePath     = $biosGuide.PboPath
         }
         cores                     = $coreList.ToArray()
+        activeTest                = Get-Prop $state 'activeTest' $null
+        hardCrashes               = $sumHardCrashes
+        softErrors                = $sumSoftErrors
+        totalStabilityEvents      = if (($sumHardCrashes + $sumSoftErrors) -gt 0) { $sumHardCrashes + $sumSoftErrors } else { $crashesAll.Count }
         pboEnvelope               = Get-Prop $state 'pboEnvelope' $null
         soak                      = Get-Prop $state 'soak' $null
         baseline                  = Get-Prop $state 'baseline' $null
         finalBench                = Get-Prop $state 'finalBench' $null
-        crashHistory              = $recentCrashes
+        crashHistory              = @($recentCrashes)
     }
 }
 
@@ -2047,7 +2480,7 @@ $script:SpaHtml = @'
   .shell { max-width: 1380px; width: 100%; margin: 0 auto; padding: 20px 24px 40px; }
   .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
   .brand { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
-  .brand > div { min-width: 0; flex: 1; }
+  .brand > div:not(.logo) { min-width: 0; flex: 1; }
   .logo { width: 38px; height: 38px; flex-shrink: 0; border-radius: 10px; background: linear-gradient(135deg, #f97316, #ef4444); display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff; box-shadow: 0 0 22px rgba(249,115,22,.35); }
   h1 { margin: 0; font-size: 21px; letter-spacing: -.02em; }
   .subtitle { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; }
@@ -2069,39 +2502,63 @@ $script:SpaHtml = @'
   .btn:disabled { opacity: .45; cursor: not-allowed; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; min-width: 0; max-width: 100%; }
   .card h2 { margin: 0 0 12px; font-size: 15px; font-weight: 700; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-  .progress-box { margin-bottom: 18px; }
-  .progress-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; flex-wrap: wrap; gap: 6px; }
+  .progress-box { margin-bottom: 0; }
+  .hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .hero-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .hero-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; max-width: 100%; }
+  .progress-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
   .bar-bg { height: 9px; background: #1c263a; border-radius: 999px; overflow: hidden; }
-  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius: 999px; transition: width .4s ease; }
-  .sync-strip { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin-top: 10px; font-size: 12px; }
-  .sync-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; flex: 1; }
-  .sync-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-  .sync-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); max-width: 100%; overflow-wrap: anywhere; transition: border-color .2s, background-color .2s, color .2s; }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius: 999px; transition: width .35s ease; }
+  .sync-strip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; max-width: 100%; }
+  .sync-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; transition: border-color .16s ease-out, background-color .16s ease-out, color .16s ease-out; }
   .sync-pill.ok { color: #a7f3d0; border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.09); }
   .sync-pill.syncing { color: #bae6fd; border-color: rgba(56,189,248,.5); background: rgba(56,189,248,.12); }
   .sync-pill.paused { color: #cbd5e1; border-color: rgba(148,163,184,.35); background: rgba(148,163,184,.08); }
-  .sync-pill.warn { color: #fde68a; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.12); }
+  .sync-pill.warn { color: #fde68a; border-color: rgba(251,191,36,.52); background: rgba(251,191,36,.14); }
   .sync-pill.err { color: #fecaca; border-color: rgba(248,113,113,.5); background: rgba(248,113,113,.13); }
   .sync-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
   .sync-pill.ok .sync-dot { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,.8); }
   .sync-pill.syncing .sync-dot { background: var(--accent); box-shadow: 0 0 10px rgba(56,189,248,.95); }
   .sync-pill.paused .sync-dot { background: #94a3b8; }
-  .sync-pill.warn .sync-dot { background: var(--amber); box-shadow: 0 0 8px rgba(251,191,36,.8); }
+  .sync-pill.warn .sync-dot { background: var(--amber); box-shadow: 0 0 8px rgba(251,191,36,.9); }
   .sync-pill.err .sync-dot { background: var(--red); box-shadow: 0 0 8px rgba(248,113,113,.85); }
-  .sync-pill.just-synced { animation: syncFlash .55s ease; }
+  .sync-pill.just-synced { animation: syncFlash .45s ease-out; }
   @keyframes syncFlash { 0% { box-shadow: 0 0 0 0 rgba(52,211,153,.55); } 45% { box-shadow: 0 0 0 5px rgba(52,211,153,0); } 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); } }
-  .sync-meta { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .sync-countdown { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-  .sync-btn { cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: #cbd5e1; border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; transition: all .15s; }
-  .sync-btn:hover { border-color: var(--accent); color: #fff; background: #1e2c44; }
-  .sync-btn:disabled { opacity: .5; cursor: not-allowed; }
-  .sync-sweep-track { height: 2px; background: rgba(36,50,74,.65); border-radius: 999px; overflow: hidden; margin-top: 8px; }
-  .sync-sweep-bar { height: 100%; width: 0%; background: linear-gradient(90deg, rgba(56,189,248,.35), var(--accent)); border-radius: 999px; }
-  .sync-sweep-bar.active { animation: syncSweep 2.5s linear forwards; }
-  .sync-sweep-bar.err { width: 100%; background: rgba(248,113,113,.55); animation: none; }
-  .sync-sweep-bar.paused { width: 0%; animation: none; }
-  @keyframes syncSweep { from { width: 0%; } to { width: 100%; } }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; margin-bottom: 18px; }
+  .pull-ring-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; min-width: 62px; padding: 5px 14px; border: none; border-radius: 999px; background: var(--surface2); color: #e2e8f0; font-size: 12px; font-weight: 700; cursor: pointer; overflow: visible; transition: background-color .14s ease-out, color .14s ease-out; flex-shrink: 0; }
+  .pull-ring-btn:hover { background: #1e2c44; color: #fff; }
+  .pull-ring-btn:disabled { opacity: .72; cursor: not-allowed; }
+  .pull-ring-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; display: block; }
+  .pull-ring-track { fill: none; stroke: rgba(56,189,248,.18); stroke-width: 2; }
+  .pull-ring-prog { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: 100; }
+  .pull-ring-prog.active { animation: pullRingSweep 2.5s linear forwards; }
+  .pull-ring-prog.fetching { stroke-dashoffset: 0; stroke: #7dd3fc; filter: drop-shadow(0 0 4px rgba(56,189,248,.95)); animation: none; }
+  .pull-ring-prog.paused { stroke-dashoffset: 100; stroke: #64748b; animation: none; }
+  .pull-ring-prog.rebooting { stroke-dashoffset: 0; stroke: var(--amber); animation: pullRingPulse 1.1s ease-in-out infinite; }
+  .pull-ring-prog.err { stroke-dashoffset: 0; stroke: var(--red); animation: none; }
+  .pull-ring-label { position: relative; z-index: 1; }
+  @keyframes pullRingSweep { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+  @keyframes pullRingPulse { 0%, 100% { stroke-opacity: 1; filter: drop-shadow(0 0 4px rgba(251,191,36,.9)); } 50% { stroke-opacity: .35; filter: none; } }
+  .hero-vitals { display: none; grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); gap: 9px; margin-top: 12px; }
+  .hero-vitals.show { display: grid; }
+  .vital-pill { background: #0c1322; border: 1px solid var(--border); border-radius: 10px; padding: 8px 11px; min-width: 0; font-variant-numeric: tabular-nums; }
+  .vital-lbl { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .vital-val { font-size: 15px; font-weight: 800; color: #f1f5f9; margin-top: 2px; overflow-wrap: anywhere; }
+  .adaptive-stack { display: flex; flex-direction: column; gap: 16px; width: 100%; min-width: 0; }
+  .adaptive-stack > .card, .adaptive-stack > .kpis, .adaptive-stack > .grid-equal, .adaptive-stack > .grid-2 { margin-bottom: 0 !important; }
+  .secondary-divider { display: flex; align-items: center; gap: 12px; margin: 4px 0; color: var(--muted); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; }
+  .secondary-divider::before, .secondary-divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
+  .secondary-divider span { padding: 3px 11px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); white-space: nowrap; }
+  .core-pill-strip { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; min-width: 0; }
+  .core-status-pill { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 999px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px; font-weight: 700; background: #0c1322; border: 1px solid var(--border); color: #cbd5e1; font-variant-numeric: tabular-nums; }
+  .core-status-pill.done { color: #a7f3d0; background: rgba(52,211,153,.12); border-color: rgba(52,211,153,.4); }
+  .core-status-pill.testing { color: #bae6fd; background: rgba(56,189,248,.16); border-color: rgba(56,189,248,.58); box-shadow: 0 0 0 1px rgba(56,189,248,.22); }
+  .core-status-pill.pos { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.44); }
+  .core-status-pill.pending { color: var(--muted); }
+  .launch-collapse-bar { display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 2px 2px; font-size: 12.5px; color: var(--muted); }
+  .am5-unlocks-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 9px; }
+  .am5-unlock-tile { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); min-width: 0; }
+  .am5-unlock-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; }
   .kpi-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
   .kpi-val { font-size: 23px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
@@ -2210,6 +2667,51 @@ $script:SpaHtml = @'
   .vf-core-pill.ceil { background: rgba(248,113,113,.16); border-color: rgba(248,113,113,.55); color: #fecaca; }
   .vf-core-main { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 13px; font-weight: 800; }
   .vf-core-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+  .view-switch { display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); max-width: 100%; }
+  .view-tab { cursor: pointer; border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: 999px; padding: 7px 14px; min-height: 36px; font-size: 13px; font-weight: 700; transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .view-tab:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .view-tab.active { color: #0b0f17; background: var(--accent); border-color: transparent; }
+  .view-tab.bios-pill.active { background: var(--amber); color: #0b0f17; }
+  #biosPocketView { display: none; max-width: 680px; margin: 0 auto; }
+  body.view-bios #dashboardView { display: none; }
+  body.view-bios #biosPocketView { display: block; }
+  body.view-bios .shell { max-width: 740px; }
+  .bp-hero { background: var(--surface); border: 1px solid rgba(251,191,36,.42); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px; }
+  .bp-hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .bp-hero h2 { margin: 0; font-size: 19px; letter-spacing: -.02em; color: #f8fafc; }
+  .bp-hw-bar { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .bp-key-pill { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: rgba(56,189,248,.14); border: 1px solid rgba(56,189,248,.4); color: #bae6fd; max-width: 100%; white-space: normal; word-break: break-word; line-height: 1.35; }
+  .bp-offline-note { margin-top: 10px; padding: 8px 11px; border-radius: 9px; font-size: 12.5px; font-weight: 600; background: rgba(52,211,153,.10); border: 1px solid rgba(52,211,153,.35); color: #a7f3d0; }
+  .bp-offline-note.rebooting { background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.45); color: #bae6fd; }
+  .bp-sec-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 16px 2px 10px; }
+  .bp-sec-hdr h3 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .bp-step { cursor: pointer; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; margin-bottom: 11px; transition: border-color .14s ease-out, background-color .14s ease-out, opacity .14s ease-out; user-select: none; -webkit-tap-highlight-color: transparent; }
+  .bp-step:hover { border-color: rgba(56,189,248,.55); background: #151e30; }
+  .bp-step.checked { border-color: rgba(52,211,153,.55); background: rgba(52,211,153,.07); }
+  .bp-step.checked .bp-num { background: var(--green); color: #080c14; border-color: var(--green); }
+  .bp-step-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .bp-step-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 800; color: #f8fafc; }
+  .bp-num { width: 28px; height: 28px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 800; background: rgba(56,189,248,.15); border: 1px solid rgba(56,189,248,.5); color: var(--accent); font-variant-numeric: tabular-nums; }
+  .bp-status { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid var(--border); }
+  .bp-status.ok { color: #a7f3d0; background: rgba(52,211,153,.14); border-color: rgba(52,211,153,.42); }
+  .bp-status.warn { color: #fde68a; background: rgba(251,191,36,.15); border-color: rgba(251,191,36,.48); }
+  .bp-status.info { color: #bae6fd; background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.42); }
+  .bp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .bp-crumb { display: inline-flex; align-items: center; padding: 6px 11px; border-radius: 8px; font-size: 13.5px; font-weight: 700; background: #0b1220; border: 1px solid #334155; color: #f1f5f9; }
+  .bp-sep { color: var(--accent); font-size: 16px; font-weight: 800; }
+  .bp-target { display: inline-flex; align-items: center; padding: 7px 12px; border-radius: 9px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 14.5px; font-weight: 800; background: rgba(251,191,36,.14); border: 1px solid rgba(251,191,36,.45); color: #fef08a; margin-bottom: 7px; max-width: 100%; overflow-wrap: anywhere; }
+  .bp-why { font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .bp-co-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 10px; }
+  @media (min-width: 560px) { .bp-co-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .bp-co-card { cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 6px; min-height: 48px; padding: 10px 12px; border-radius: 10px; background: #0b1220; border: 1px solid var(--border); font-variant-numeric: tabular-nums; transition: border-color .14s ease-out, background-color .14s ease-out; user-select: none; }
+  .bp-co-card.checked { border-color: rgba(52,211,153,.6); background: rgba(52,211,153,.11); }
+  .bp-co-core { font-size: 13.5px; font-weight: 700; color: #cbd5e1; }
+  .bp-co-val { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 15px; font-weight: 800; color: var(--green); }
+  .bp-co-val.pos { color: var(--amber); }
+  .bp-unlock-list { display: flex; flex-direction: column; gap: 8px; }
+  .bp-unlock-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; padding: 10px 12px; border-radius: 10px; background: #0c1322; border: 1px solid var(--border); }
+  .bp-unlock-title { font-size: 13.5px; font-weight: 700; color: #f1f5f9; }
+  .bp-unlock-sub { width: 100%; font-size: 12px; color: var(--muted); line-height: 1.4; }
   @media (max-width: 600px) {
     .shell { padding: 12px 12px 28px; }
     .card { padding: 13px 14px; border-radius: 12px; }
@@ -2217,10 +2719,12 @@ $script:SpaHtml = @'
     .topbar { gap: 10px; padding-bottom: 14px; margin-bottom: 14px; }
     .vf-preview-box { padding: 10px 11px; }
     .vf-controls .btn { padding: 6px 9px; font-size: 11.5px; }
+    .view-switch { width: 100%; }
+    .view-tab { flex: 1; justify-content: center; min-height: 44px; font-size: 13.5px; }
   }
 </style>
 </head>
-<body>
+<body data-initial-view="dashboard">
 <div class="shell">
   <div class="topbar">
     <div class="brand">
@@ -2229,6 +2733,10 @@ $script:SpaHtml = @'
         <h1>Undervolty &mdash; AM5 Control Center</h1>
         <div class="subtitle" id="hwLine">Local Loopback Web UI (127.0.0.1) &bull; Zero-AutoLogon SYSTEM Recovery</div>
       </div>
+    </div>
+    <div class="view-switch" role="tablist" aria-label="View Mode">
+      <a class="view-tab active" id="navTabDashboard" href="/" onclick="return onViewTabClick(event, 'dashboard')">Control Center</a>
+      <a class="view-tab bios-pill" id="navTabBios" href="/?view=bios" onclick="return onViewTabClick(event, 'bios')">BIOS Pocket Guide</a>
     </div>
     <div class="badges">
       <span class="badge" id="statusBadge"><span class="pulse"></span>Connecting...</span>
@@ -2240,30 +2748,83 @@ $script:SpaHtml = @'
     </div>
   </div>
 
+  <section id="biosPocketView" aria-label="BIOS Pocket Guide">
+    <div class="bp-hero">
+      <div class="bp-hero-top">
+        <h2>BIOS Pocket Guide</h2>
+        <span class="badge warn" id="bpReadinessBadge">Pre-Flight Prep</span>
+      </div>
+      <div class="bp-hw-bar" id="biosPocketHardware"><!--BIOS_POCKET_HW_SLOT--></div>
+      <div class="bp-offline-note" id="bpOfflineNote">Keep this page open while rebooting into UEFI BIOS &mdash; tap each step to check it off.</div>
+    </div>
+
+    <div class="bp-sec-hdr">
+      <h3>Pre-Flight BIOS Steps</h3>
+      <button class="btn" type="button" style="padding:5px 10px;font-size:12px;" onclick="resetPocketChecks()">Reset Checks</button>
+    </div>
+    <div id="biosPocketChecklist"><!--BIOS_POCKET_STEPS_SLOT--></div>
+
+    <div class="card" id="bpFinalCoCard" style="margin-top:14px;margin-bottom:14px;">
+      <h2>
+        <span id="bpFinalCoTitle">Final Per-Core Curve Optimizer</span>
+        <button class="btn primary" type="button" id="bpCopyBiosBtn" style="padding:6px 12px;font-size:12px;display:none;" onclick="copyBiosCheatSheet()">Copy BIOS Values</button>
+      </h2>
+      <div class="subtitle" id="bpPboLine" style="margin-bottom:8px;">Per-core BIOS values appear here automatically once a tuning run completes.</div>
+      <div class="bp-co-grid" id="bpFinalCoGrid"><!--BIOS_POCKET_CO_SLOT--></div>
+    </div>
+
+    <div class="card" id="bpUnlocksCard" style="margin-bottom:14px;">
+      <h2>
+        <span>AM5 Performance Unlocks</span>
+        <span class="subtitle" id="bpUnlocksSub">Board &amp; CPU opportunities</span>
+      </h2>
+      <div class="bp-unlock-list" id="bpUnlocksList"><!--BIOS_POCKET_UNLOCKS_SLOT--></div>
+    </div>
+  </section>
+
+  <div id="dashboardView">
+
   <div class="alert-cpuswap" id="cpuMismatchBox"></div>
   <div class="alert-postcrash" id="postCrashBox"></div>
   <div class="alert-abort" id="abortBox"></div>
 
-  <div class="card progress-box">
+  <div id="adaptiveStack" class="adaptive-stack">
+  <div class="card progress-box" id="heroProgressCard">
+    <div class="hero-top">
+      <div class="hero-title-wrap">
+        <strong id="phaseTitle" style="font-size:15.5px;">Waiting for telemetry...</strong>
+        <span class="subtitle" id="syncStageMeta"></span>
+      </div>
+      <div class="hero-controls">
+        <div class="sync-strip" id="syncStrip">
+          <span class="sync-pill syncing" id="syncPill">
+            <span class="sync-dot" id="syncDot"></span>
+            <span id="syncText">Connecting...</span>
+          </span>
+          <button class="pull-ring-btn" id="pullNowBtn" type="button" onclick="manualPullNow()" aria-label="Pull live status now">
+            <svg class="pull-ring-svg" id="pullRingSvg" aria-hidden="true" focusable="false">
+              <rect class="pull-ring-track" id="pullRingTrack" pathLength="100" x="1.25" y="1.25" width="58" height="29" rx="14.5" ry="14.5"></rect>
+              <rect class="pull-ring-prog" id="pullRingProg" pathLength="100" x="1.25" y="1.25" width="58" height="29" rx="14.5" ry="14.5"></rect>
+            </svg>
+            <span class="pull-ring-label" id="pullNowLabel">Pull</span>
+          </button>
+        </div>
+        <button class="btn danger" id="heroStopBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="stopRun()">&#x23F8; Pause / Stop Run</button>
+        <button class="btn primary" id="heroResumeBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="quickResumeRun()">&#x25B6; Resume Run</button>
+        <button class="btn primary" id="heroBiosGuideBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="setActiveView('bios', true)">Open BIOS Pocket Guide</button>
+      </div>
+    </div>
     <div class="progress-row">
-      <span><strong id="phaseTitle">Waiting for telemetry...</strong></span>
+      <span id="heroElapsedLabel">Ready</span>
       <span id="etaLabel">0% &bull; ETA: Ready</span>
     </div>
     <div class="bar-bg"><div class="bar-fill" id="progressFill"></div></div>
-    <div class="sync-strip" id="syncStrip">
-      <div class="sync-left">
-        <span class="sync-pill syncing" id="syncPill">
-          <span class="sync-dot" id="syncDot"></span>
-          <span id="syncText">Connecting to host...</span>
-        </span>
-        <span class="sync-meta" id="syncStageMeta"></span>
-      </div>
-      <div class="sync-right">
-        <span class="sync-countdown" id="syncCountdown">2.5s auto-pull</span>
-        <button class="sync-btn" id="pullNowBtn" type="button" onclick="manualPullNow()">Pull Now</button>
-      </div>
+    <div class="hero-vitals" id="heroVitals">
+      <div class="vital-pill"><div class="vital-lbl">CPU Temp</div><div class="vital-val" id="vitalTemp">&mdash;</div></div>
+      <div class="vital-pill"><div class="vital-lbl">Effective Clock</div><div class="vital-val" id="vitalClock">&mdash;</div></div>
+      <div class="vital-pill"><div class="vital-lbl">Active Core / CO</div><div class="vital-val" id="vitalCore">&mdash;</div></div>
+      <div class="vital-pill"><div class="vital-lbl">Reboots / Errors</div><div class="vital-val" id="vitalHealth">0 / 0</div></div>
     </div>
-    <div class="sync-sweep-track"><div class="sync-sweep-bar" id="syncSweepBar"></div></div>
   </div>
 
   <div class="card next-card" id="nextStepsCard">
@@ -2305,7 +2866,10 @@ $script:SpaHtml = @'
       <div class="path-box">
         <h3>
           <span id="biosPathTitle">Option B: Permanent UEFI BIOS Entry</span>
-          <button class="btn" style="padding:4px 10px;font-size:11.5px;" onclick="copyBiosCheatSheet()">Copy BIOS Values</button>
+          <span style="display:inline-flex;flex-wrap:wrap;gap:6px;">
+            <button class="btn" style="padding:4px 10px;font-size:11.5px;" onclick="setActiveView('bios', true)">BIOS Pocket Guide</button>
+            <button class="btn" style="padding:4px 10px;font-size:11.5px;" onclick="copyBiosCheatSheet()">Copy BIOS Values</button>
+          </span>
         </h3>
         <div class="bios-flex">
           <div style="flex:1;min-width:min(100%, 220px);">
@@ -2324,11 +2888,16 @@ $script:SpaHtml = @'
 
   <div class="kpis" id="kpiGrid"></div>
 
-  <div class="card" style="margin-bottom:18px;">
+  <div class="card" id="launchControlCard">
     <h2>
       <span id="controlTitle">Launch &amp; Run Control</span>
       <span class="subtitle" id="controlSub">Loopback-only elevated launcher &bull; Zero AutoLogon needed</span>
     </h2>
+    <div class="launch-collapse-bar" id="launchCollapsedBar">
+      <span>Run in progress &mdash; launch controls minimized while tuning.</span>
+      <button class="btn" type="button" id="launchExpandBtn" style="padding:4px 11px;font-size:12px;" onclick="toggleLaunchCollapse()">Expand Launch Controls</button>
+    </div>
+    <div id="launchControlBody">
     <div class="ram-strip" id="ramAdvisoryStrip"></div>
     <div class="profiles" id="profileCards">
       <div class="prof-opt" data-profile="Express" onclick="selectProfile('Express')">
@@ -2365,6 +2934,15 @@ $script:SpaHtml = @'
       <span class="subtitle" id="runStateHint"></span>
     </div>
     <div class="toast" id="actionToast"></div>
+    </div>
+  </div>
+
+  <div class="card" id="am5UnlocksWebCard">
+    <h2>
+      <span>AM5 Performance Unlocks</span>
+      <button class="btn" type="button" style="padding:4px 10px;font-size:12px;" onclick="setActiveView('bios', true)">Open BIOS Pocket Guide</button>
+    </h2>
+    <div class="am5-unlocks-grid" id="am5UnlocksWebList"></div>
   </div>
 
   <div class="card vf-card" id="siliconVfCard">
@@ -2444,7 +3022,7 @@ $script:SpaHtml = @'
     <pre class="json-preview" id="slJsonPreview"></pre>
   </div>
 
-  <div class="grid-equal">
+  <div class="grid-equal" id="chartsGrid">
     <div class="card">
       <h2><span>Live Temperature Sparkline (Tctl)</span><span class="subtitle" id="tempLatest">—</span></h2>
       <div id="tempChart"><div class="subtitle" style="padding:28px 0;text-align:center;">No telemetry samples yet.</div></div>
@@ -2455,11 +3033,12 @@ $script:SpaHtml = @'
     </div>
   </div>
 
-  <div class="card" style="margin-bottom:18px;">
+  <div class="card" id="coreMatrixCard">
     <h2>
       <span>Per-Core Curve Optimizer Matrix</span>
       <span class="subtitle" id="biosPathHint"></span>
     </h2>
+    <div class="core-pill-strip" id="corePillStrip"></div>
     <div class="table-scroll">
       <table id="coreTable">
         <thead>
@@ -2509,25 +3088,34 @@ $script:SpaHtml = @'
     </div>
   </div>
 
-  <div class="grid-2">
-    <div class="card">
-      <h2>
-        <span>AM5 Pre-Flight System Doctor</span>
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-          <span class="badge" id="doctorScoreBadge">Score: —</span>
-          <button class="btn" style="padding:4px 10px;font-size:12px;" onclick="loadDoctor(true)">Re-Run Doctor</button>
-        </div>
-      </h2>
-      <div id="doctorList"><div class="subtitle">Loading diagnostics...</div></div>
-    </div>
-    <div class="card">
-      <h2><span>Live Event Feed (Last 80)</span><span class="subtitle" id="eventCount">0 events</span></h2>
-      <div class="event-log" id="eventLog">Waiting for events...</div>
-    </div>
+  <div class="card" id="doctorCard">
+    <h2>
+      <span>AM5 Pre-Flight System Doctor</span>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+        <span class="badge" id="doctorScoreBadge">Score: —</span>
+        <button class="btn" style="padding:4px 10px;font-size:12px;" onclick="loadDoctor(true)">Re-Run Doctor</button>
+      </div>
+    </h2>
+    <div id="doctorList"><div class="subtitle">Loading diagnostics...</div></div>
+  </div>
+
+  <div class="card" id="eventsCard">
+    <h2><span>Live Event Feed (Last 80)</span><span class="subtitle" id="eventCount">0 events</span></h2>
+    <div class="event-log" id="eventLog">Waiting for events...</div>
+  </div>
+
+  <div class="secondary-divider" id="secondaryDivider"><span>Also Below &bull; Reference</span></div>
+  </div>
   </div>
 </div>
 
 <script>
+let activeView = 'dashboard';
+let pocketCheckedMap = {};
+try {
+  const savedChk = localStorage.getItem('undervolty_pocket_checks_v1');
+  if (savedChk) pocketCheckedMap = JSON.parse(savedChk) || {};
+} catch {}
 let selectedProfile = 'Standard';
 let userPickedProfile = false;
 let currentRunActive = false;
@@ -2546,13 +3134,20 @@ let consecutivePullFailures = 0;
 let trackedStageKey = '';
 let trackedStageSinceMs = 0;
 let latestSensorSummary = '';
+let latestTempC = null;
+let latestEffMhz = null;
 let latestStateUpdatedIso = '';
+let latestStartedIso = '';
+let latestStageLabelStr = '';
+let launchUserExpanded = false;
+let adaptiveLastMode = '';
 let effectiveMaxTempC = 92;
 let latestBiosCheatSheet = '';
 let cpuMismatchActive = false;
 let liveCpuNameStr = '';
 let latestUserSafetyAdd = 0;
 let latestCoresSnapshot = [];
+let latestStatusSnapshot = null;
 let latestVfModel = null;
 let vfPreviewBclk = null;
 let vfUserAdjustedBclk = false;
@@ -2863,77 +3458,322 @@ async function fetchJsonWithTimeout(url, timeoutMs) {
   }
 }
 
-function restartSweepAnimation(mode) {
-  const bar = document.getElementById('syncSweepBar');
-  if (!bar) return;
-  bar.className = 'sync-sweep-bar';
-  void bar.offsetWidth;
-  if (mode === 'active') bar.classList.add('active');
-  else if (mode === 'err') bar.classList.add('err');
-  else bar.classList.add('paused');
+function syncPullRingGeometry() {
+  const btn = document.getElementById('pullNowBtn');
+  const svg = document.getElementById('pullRingSvg');
+  const trk = document.getElementById('pullRingTrack');
+  const prg = document.getElementById('pullRingProg');
+  if (!btn || !svg || !trk || !prg) return;
+  const w = Math.max(44, Math.round(btn.offsetWidth || 62));
+  const h = Math.max(28, Math.round(btn.offsetHeight || 32));
+  const inset = 1.25;
+  const rw = Math.max(4, w - inset * 2);
+  const rh = Math.max(4, h - inset * 2);
+  const rx = (rh / 2).toFixed(2);
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  for (const r of [trk, prg]) {
+    r.setAttribute('x', inset.toFixed(2));
+    r.setAttribute('y', inset.toFixed(2));
+    r.setAttribute('width', rw.toFixed(2));
+    r.setAttribute('height', rh.toFixed(2));
+    r.setAttribute('rx', rx);
+    r.setAttribute('ry', rx);
+  }
+}
+
+function setPullRingMode(mode) {
+  const prg = document.getElementById('pullRingProg');
+  if (!prg) return;
+  prg.setAttribute('class', 'pull-ring-prog');
+  void prg.getBoundingClientRect();
+  if (mode === 'active') prg.setAttribute('class', 'pull-ring-prog active');
+  else if (mode === 'fetching') prg.setAttribute('class', 'pull-ring-prog fetching');
+  else if (mode === 'rebooting') prg.setAttribute('class', 'pull-ring-prog rebooting');
+  else if (mode === 'err') prg.setAttribute('class', 'pull-ring-prog err');
+  else prg.setAttribute('class', 'pull-ring-prog paused');
+}
+
+function toggleLaunchCollapse() {
+  launchUserExpanded = !launchUserExpanded;
+  syncLaunchCollapseUi();
+}
+
+function syncLaunchCollapseUi() {
+  const bar = document.getElementById('launchCollapsedBar');
+  const body = document.getElementById('launchControlBody');
+  const btn = document.getElementById('launchExpandBtn');
+  if (!bar || !body) return;
+  const shouldCollapse = currentRunActive && !launchUserExpanded;
+  bar.style.display = currentRunActive ? 'flex' : 'none';
+  body.style.display = shouldCollapse ? 'none' : 'block';
+  if (btn) btn.textContent = shouldCollapse ? 'Expand Launch Controls' : 'Collapse Launch Controls';
+}
+
+function applyAdaptiveLayout(stateMode) {
+  const orderMap = {
+    RUNNING: {
+      heroProgressCard: 1, coreMatrixCard: 2, chartsGrid: 3, eventsCard: 4,
+      secondaryDivider: 10, launchControlCard: 11, kpiGrid: 12, siliconVfCard: 13,
+      am5UnlocksWebCard: 14, benchCard: 15, historyCard: 16, siliconLotteryCard: 17,
+      doctorCard: 18, nextStepsCard: 19
+    },
+    PAUSED: {
+      heroProgressCard: 1, coreMatrixCard: 2, launchControlCard: 3, eventsCard: 4,
+      secondaryDivider: 10, chartsGrid: 11, kpiGrid: 12, siliconVfCard: 13,
+      am5UnlocksWebCard: 14, benchCard: 15, historyCard: 16, siliconLotteryCard: 17,
+      doctorCard: 18, nextStepsCard: 19
+    },
+    COMPLETED: {
+      heroProgressCard: 1, kpiGrid: 2, nextStepsCard: 3, coreMatrixCard: 4,
+      benchCard: 5, siliconVfCard: 6, am5UnlocksWebCard: 7, siliconLotteryCard: 8,
+      secondaryDivider: 10, launchControlCard: 11, historyCard: 12, chartsGrid: 13,
+      eventsCard: 14, doctorCard: 15
+    },
+    IDLE: {
+      heroProgressCard: 1, launchControlCard: 2, doctorCard: 3, am5UnlocksWebCard: 4,
+      secondaryDivider: 10, siliconVfCard: 11, historyCard: 12, coreMatrixCard: 13,
+      chartsGrid: 14, eventsCard: 15, siliconLotteryCard: 16, kpiGrid: 17,
+      benchCard: 18, nextStepsCard: 19
+    }
+  };
+  const cfg = orderMap[stateMode] || orderMap.IDLE;
+  adaptiveLastMode = stateMode;
+  for (const id of Object.keys(cfg)) {
+    const el = document.getElementById(id);
+    if (el) el.style.order = String(cfg[id]);
+  }
+}
+
+function resolveActiveCoreAndCo(snap, cores, stageLabel, isRunningNow) {
+  let activeCoreIdx = -1;
+  let activeCo = null;
+  if (!isRunningNow) return { activeCoreIdx, activeCo };
+
+  const stLbl = String(stageLabel || (snap && snap.progress && snap.progress.activeStageLabel) || latestStageLabelStr || '');
+  const mCore = stLbl.match(/\bCore\s*(\d+)\b/i);
+  if (mCore) activeCoreIdx = Number(mCore[1]);
+  const mCo = stLbl.match(/\bCO\s*[:=]?\s*([+-]?\d+)\b/i);
+  if (mCo) activeCo = Number(mCo[1]);
+
+  const at = (snap && snap.activeTest && typeof snap.activeTest === 'object') ? snap.activeTest : null;
+  if (at) {
+    if (activeCoreIdx < 0) {
+      const atCore = at.coreIndex ?? at.logicalCore ?? at.core;
+      if (atCore !== null && atCore !== undefined && !Number.isNaN(Number(atCore))) {
+        activeCoreIdx = Number(atCore);
+      }
+    }
+    if (activeCo === null) {
+      const atCo = at.co ?? at.candidateCo ?? at.targetCo ?? at.offset;
+      if (atCo !== null && atCo !== undefined && !Number.isNaN(Number(atCo))) {
+        activeCo = Number(atCo);
+      }
+    }
+  }
+
+  const cArr = Array.isArray(cores) ? cores : (snap && Array.isArray(snap.cores) ? snap.cores : latestCoresSnapshot);
+  if (activeCoreIdx >= 0 && activeCo === null && Array.isArray(cArr)) {
+    const activeCoreObj = cArr.find(c => Number(c.logicalCore) === activeCoreIdx);
+    if (activeCoreObj) {
+      const cand = activeCoreObj.combinedCandidate ?? activeCoreObj.deepCandidate ?? activeCoreObj.roughCandidate;
+      if (cand !== null && cand !== undefined && !Number.isNaN(Number(cand))) {
+        activeCo = Number(cand);
+      }
+    }
+  }
+  return { activeCoreIdx, activeCo };
+}
+
+function renderCorePillStrip(cores, stageLabel, isRunningNow, snap) {
+  const strip = document.getElementById('corePillStrip');
+  if (!strip) return;
+  if (!Array.isArray(cores) || cores.length === 0) {
+    strip.innerHTML = '';
+    return;
+  }
+  const activeInfo = resolveActiveCoreAndCo(snap || latestStatusSnapshot, cores, stageLabel, isRunningNow);
+  const activeCoreIdx = activeInfo.activeCoreIdx;
+  const activeCo = activeInfo.activeCo;
+  strip.innerHTML = cores.map(c => {
+    const idx = Number(c.logicalCore);
+    const hasFin = (c.finalCo !== null && c.finalCo !== undefined);
+    const baseVal = hasFin ? Number(c.finalCo)
+      : (c.combinedLimit !== null && c.combinedLimit !== undefined ? Number(c.combinedLimit)
+      : (c.deepIsolatedLimit !== null && c.deepIsolatedLimit !== undefined ? Number(c.deepIsolatedLimit)
+      : (c.roughLimit !== null && c.roughLimit !== undefined ? Number(c.roughLimit) : null)));
+    const isTesting = (isRunningNow && idx === activeCoreIdx);
+    const candVal = c.combinedCandidate ?? c.deepCandidate ?? c.roughCandidate;
+    const val = isTesting
+      ? (activeCo !== null ? activeCo : (candVal !== null && candVal !== undefined ? Number(candVal) : baseVal))
+      : baseVal;
+    let cls = 'pending';
+    let icon = '&hellip;';
+    if (isTesting) { cls = 'testing'; icon = '&#x26A1;'; }
+    else if (hasFin) { cls = val > 0 ? 'pos' : 'done'; icon = '&#x2713;'; }
+    else if (val !== null) { cls = val > 0 ? 'pos' : 'done'; icon = '&bull;'; }
+    const valTxt = val !== null ? fmtCo(val) : 'wait';
+    return `<span class="core-status-pill ${cls}">C${esc(idx)} ${icon} ${esc(valTxt)}</span>`;
+  }).join('');
+}
+
+function renderHeroVitals(d) {
+  const box = document.getElementById('heroVitals');
+  if (!box) return;
+  const snap = d || latestStatusSnapshot;
+  const isRunningNow = !!(snap && (snap.activeProcessRunning || snap.status === 'RUNNING'));
+  const hasTelem = (latestTempC !== null || latestEffMhz !== null);
+  box.classList.toggle('show', isRunningNow || hasTelem);
+
+  const vt = document.getElementById('vitalTemp');
+  if (vt) {
+    vt.textContent = latestTempC !== null ? `${latestTempC.toFixed(1)}°C / ${Math.round(effectiveMaxTempC)}°C` : `— / ${Math.round(effectiveMaxTempC)}°C`;
+    vt.style.color = (latestTempC !== null && latestTempC >= effectiveMaxTempC - 3) ? 'var(--amber)' : '#f1f5f9';
+  }
+  const vc = document.getElementById('vitalClock');
+  if (vc) {
+    vc.textContent = latestEffMhz !== null ? `${Math.round(latestEffMhz).toLocaleString()} MHz` : '—';
+  }
+  const cArr = (snap && Array.isArray(snap.cores)) ? snap.cores : (latestCoresSnapshot || []);
+  const vCore = document.getElementById('vitalCore');
+  if (vCore) {
+    const stLbl = (snap && snap.progress && snap.progress.activeStageLabel) || latestStageLabelStr || '';
+    const activeInfo = resolveActiveCoreAndCo(snap, cArr, stLbl, isRunningNow);
+    if (isRunningNow && activeInfo.activeCoreIdx >= 0) {
+      vCore.textContent = `Core ${activeInfo.activeCoreIdx}${activeInfo.activeCo !== null ? ' • CO ' + fmtCo(activeInfo.activeCo) : ''}`;
+    } else {
+      const ver = cArr.filter(c => c.finalCo !== null && c.finalCo !== undefined);
+      if (ver.length > 0) {
+        const avg = ver.reduce((a, c) => a + Number(c.finalCo), 0) / ver.length;
+        vCore.textContent = `Avg ${avg > 0 ? '+' : ''}${avg.toFixed(1)} CO`;
+      } else {
+        vCore.textContent = isRunningNow ? 'Testing...' : 'Idle';
+      }
+    }
+  }
+  const vh = document.getElementById('vitalHealth');
+  if (vh && snap) {
+    const hardFromCores = cArr.reduce((a, c) => a + (Number(c.hardCrashes) || 0), 0);
+    const softFromCores = cArr.reduce((a, c) => a + (Number(c.softErrors) || 0), 0);
+    const crashHistLen = Array.isArray(snap.crashHistory) ? snap.crashHistory.length : (snap.crashHistory && typeof snap.crashHistory === 'object' ? 1 : 0);
+    const hardCount = hardFromCores > 0 ? hardFromCores : (Number(snap.hardCrashes) || crashHistLen || 0);
+    const softCount = softFromCores > 0 ? softFromCores : (Number(snap.softErrors) || 0);
+    vh.textContent = `${hardCount} reboot${hardCount === 1 ? '' : 's'} • ${softCount} soft`;
+  }
+}
+
+function renderWebUnlocksCard(advisor) {
+  const listEl = document.getElementById('am5UnlocksWebList');
+  if (!listEl) return;
+  const unlocks = (advisor && Array.isArray(advisor.unlocks)) ? advisor.unlocks : [];
+  if (unlocks.length === 0) {
+    listEl.innerHTML = '<div class="subtitle">Loading AM5 hardware unlocks...</div>';
+    return;
+  }
+  listEl.innerHTML = unlocks.map(u => {
+    const stU = String(u.status || 'SafeInfo');
+    const cls = stU === 'Active' ? 'ok' : (stU === 'Warning' ? 'warn' : (stU === 'Opportunity' ? 'info' : ''));
+    return `<div class="am5-unlock-tile">
+      <div class="am5-unlock-head">
+        <strong style="font-size:13px;color:#f1f5f9;">${esc(u.title || '')}</strong>
+        <span class="bp-status ${cls}">${esc(u.badgeText || stU)}</span>
+      </div>
+      <div class="subtitle">${esc(u.shortSummary || '')}</div>
+    </div>`;
+  }).join('');
+}
+
+async function quickResumeRun() {
+  if (!isHostBrowser || currentRunActive) return;
+  const prof = selectedProfile || 'Standard';
+  try {
+    const res = await fetch('/api/launch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify({ profile: prof, fresh: false, upgradeFromPrevious: false, includeCinebench: false, startFromCurrentCo: false, useSmartVfSeed: true })
+    });
+    const data = await res.json();
+    showToast(data.message || data.error || 'Resume requested.', !!data.ok);
+    setTimeout(refreshAll, 1500);
+  } catch (err) {
+    showToast('Resume failed: ' + err.message, false);
+  }
 }
 
 function updateSyncUi(justPulled) {
   const pill = document.getElementById('syncPill');
   const txt = document.getElementById('syncText');
   const meta = document.getElementById('syncStageMeta');
-  const cd = document.getElementById('syncCountdown');
+  const elap = document.getElementById('heroElapsedLabel');
   if (!pill || !txt) return;
 
   const now = Date.now();
+  const isRunRebooting = (currentRunActive || latestRunStatus === 'RUNNING');
   if (consecutivePullFailures > 0) {
-    pill.className = 'sync-pill ' + (consecutivePullFailures >= 2 ? 'err' : 'warn');
-    const ageTxt = lastPullOkMs > 0 ? `${fmtDurationShort(now - lastPullOkMs)} since ${lastPullTimeStr}` : 'retrying';
-    txt.textContent = `Host unreachable (${ageTxt} — PC may be rebooting)`;
-    if (cd) cd.textContent = pollingActive ? 'auto-retrying' : 'paused';
-    restartSweepAnimation('err');
+    if (isRunRebooting) {
+      pill.className = 'sync-pill warn';
+      txt.textContent = 'Host Rebooting / Recovering — Auto-Reconnecting...';
+      setPullRingMode('rebooting');
+    } else {
+      pill.className = 'sync-pill ' + (consecutivePullFailures >= 2 ? 'err' : 'warn');
+      const ageTxt = lastPullOkMs > 0 ? fmtDurationShort(now - lastPullOkMs) : 'retrying';
+      txt.textContent = `Host unreachable (${ageTxt})`;
+      setPullRingMode(consecutivePullFailures >= 2 ? 'err' : 'rebooting');
+    }
   } else if (!pollingActive) {
     pill.className = 'sync-pill paused';
-    txt.textContent = lastPullOkMs > 0
-      ? `Live pull paused • last ${lastPullTimeStr} (${fmtDurationShort(now - lastPullOkMs)} ago)`
-      : 'Live pull paused';
-    if (cd) cd.textContent = 'paused';
-    if (justPulled) restartSweepAnimation('paused');
-    else {
-      const bar = document.getElementById('syncSweepBar');
-      if (bar && !bar.classList.contains('paused')) restartSweepAnimation('paused');
-    }
+    txt.textContent = lastPullOkMs > 0 ? `Paused • ${lastPullTimeStr}` : 'Paused';
+    setPullRingMode('paused');
   } else if (lastPullOkMs > 0) {
     pill.className = 'sync-pill ok';
     if (justPulled) {
       void pill.offsetWidth;
       pill.classList.add('just-synced');
-      restartSweepAnimation('active');
+      setPullRingMode('active');
     }
-    const ageSec = Math.max(0, Math.floor((now - lastPullOkMs) / 1000));
-    const ageWord = ageSec <= 1 ? 'just now' : `${ageSec}s ago`;
-    txt.textContent = `Live pull ${lastPullTimeStr} (${ageWord})`;
-    if (cd) cd.textContent = `Refresh #${pullCount} • 2.5s`;
+    txt.textContent = `Live • ${lastPullTimeStr}`;
   } else {
     pill.className = 'sync-pill syncing';
-    txt.textContent = 'Pulling live data...';
-    if (cd) cd.textContent = '2.5s auto-pull';
+    txt.textContent = 'Connecting...';
+    setPullRingMode('fetching');
   }
 
   if (meta) {
     if (currentRunActive) {
       const stepDur = trackedStageSinceMs > 0 ? fmtDurationShort(now - trackedStageSinceMs) : '0s';
-      meta.textContent = `Step active ${stepDur}` + (latestSensorSummary ? ` • Live ${latestSensorSummary}` : '');
+      meta.textContent = `Step ${stepDur}` + (latestSensorSummary ? ` • ${latestSensorSummary}` : '');
     } else if (latestStateUpdatedIso) {
-      meta.textContent = `State saved ${fmtLocalTime(latestStateUpdatedIso)}` + (latestSensorSummary ? ` • Last ${latestSensorSummary}` : '');
+      meta.textContent = `Updated ${fmtLocalTime(latestStateUpdatedIso)}`;
     } else {
-      meta.textContent = 'Idle — ready';
+      meta.textContent = '';
+    }
+  }
+  if (elap) {
+    if (currentRunActive && latestStartedIso) {
+      const stMs = Date.parse(latestStartedIso);
+      elap.textContent = Number.isFinite(stMs) ? (`Elapsed: ${fmtDurationShort(now - stMs)}`) : 'Running...';
+    } else if (latestRunStatus === 'PAUSED' || latestRunStatus === 'ABORTED_ERROR') {
+      elap.textContent = 'Paused / Interrupted — all completed progress safely saved';
+    } else if (latestRunStatus === 'COMPLETED') {
+      elap.textContent = 'Run Complete — verified offsets ready';
+    } else {
+      elap.textContent = 'Ready — complete BIOS prep before starting';
     }
   }
 }
 
 async function manualPullNow() {
   const btn = document.getElementById('pullNowBtn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Pulling...'; }
+  const lbl = document.getElementById('pullNowLabel');
+  if (btn) btn.disabled = true;
+  if (lbl) lbl.textContent = '...';
+  setPullRingMode('fetching');
+  syncPullRingGeometry();
   try {
     await refreshAll(true);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Pull Now'; }
+    if (btn) btn.disabled = false;
+    if (lbl) lbl.textContent = 'Pull';
+    syncPullRingGeometry();
   }
 }
 
@@ -3214,8 +4054,154 @@ function renderSiliconIntelligence(si) {
   }
 }
 
+function savePocketChecks() {
+  try { localStorage.setItem('undervolty_pocket_checks_v1', JSON.stringify(pocketCheckedMap)); } catch {}
+}
+
+function togglePocketCheck(key) {
+  if (!key) return;
+  pocketCheckedMap[key] = !pocketCheckedMap[key];
+  savePocketChecks();
+  document.querySelectorAll(`[data-step-key="${key}"], [data-core-key="${key}"]`).forEach(el => {
+    el.classList.toggle('checked', !!pocketCheckedMap[key]);
+  });
+}
+
+function resetPocketChecks() {
+  pocketCheckedMap = {};
+  savePocketChecks();
+  document.querySelectorAll('.bp-step.checked, .bp-co-card.checked').forEach(el => el.classList.remove('checked'));
+}
+
+function setActiveView(viewName, updateUrl) {
+  activeView = (viewName === 'bios') ? 'bios' : 'dashboard';
+  document.body.classList.toggle('view-bios', activeView === 'bios');
+  const tabDash = document.getElementById('navTabDashboard');
+  const tabBios = document.getElementById('navTabBios');
+  if (tabDash) tabDash.classList.toggle('active', activeView === 'dashboard');
+  if (tabBios) tabBios.classList.toggle('active', activeView === 'bios');
+  if (updateUrl && window.history && window.history.replaceState) {
+    try {
+      const targetUrl = activeView === 'bios' ? '/?view=bios' : '/';
+      window.history.replaceState(null, '', targetUrl);
+    } catch {}
+  }
+}
+
+function onViewTabClick(ev, viewName) {
+  if (ev) ev.preventDefault();
+  setActiveView(viewName, true);
+  return false;
+}
+
+function renderBiosPocket(d) {
+  if (!d) return;
+  try { localStorage.setItem('undervolty_last_status_v1', JSON.stringify(d)); } catch {}
+  if (d.biosCheatSheetText) latestBiosCheatSheet = d.biosCheatSheetText;
+  const adv = d.advisor || {};
+  const bg = d.biosGuide || {};
+  const hw = d.hardware || {};
+  const cpuName = hw.cpuName || d.liveCpuName || adv.cpuName || 'AMD Ryzen AM5';
+  const mbName = hw.mbName || adv.mbName || 'AM5 Motherboard';
+  const vendor = bg.vendor || adv.vendor || 'AM5';
+  const entryKey = bg.entryKey || 'Del / F2';
+  const saveKey = bg.saveKey || 'F10';
+
+  const hwBar = document.getElementById('biosPocketHardware');
+  if (hwBar) {
+    hwBar.innerHTML = `<strong>${esc(cpuName)}</strong> &bull; ${esc(mbName)} <span class="bp-key-pill">BIOS: ${esc(vendor)} (${esc(entryKey)}) &bull; Save ${esc(saveKey)}</span>`;
+  }
+
+  const steps = Array.isArray(adv.biosChecklist) ? adv.biosChecklist : [];
+  const verifiedCount = steps.filter(s => s.liveVerifyStatus === 'Verified').length;
+  const readyBadge = document.getElementById('bpReadinessBadge');
+  const st = d.status || 'IDLE';
+  const cores = Array.isArray(d.cores) ? d.cores : [];
+  const hasFinalCores = (st === 'COMPLETED' && !d.cpuMismatchWithSavedState && cores.some(c => c.finalCo !== null && c.finalCo !== undefined));
+  if (readyBadge) {
+    if (hasFinalCores) {
+      readyBadge.className = 'badge ok';
+      readyBadge.textContent = 'Final BIOS Values Ready';
+    } else if (steps.length > 0 && verifiedCount === steps.length) {
+      readyBadge.className = 'badge ok';
+      readyBadge.textContent = `${verifiedCount}/${steps.length} Ready`;
+    } else {
+      readyBadge.className = 'badge warn';
+      readyBadge.textContent = steps.length > 0 ? `${verifiedCount}/${steps.length} Ready` : 'Pre-Flight Prep';
+    }
+  }
+
+  const listEl = document.getElementById('biosPocketChecklist');
+  if (listEl && steps.length > 0) {
+    listEl.innerHTML = steps.map(s => {
+      const key = 'step-' + (s.stepNumber ?? 1);
+      const isChk = !!pocketCheckedMap[key];
+      const stCls = s.liveVerifyStatus === 'Verified' ? 'ok' : (s.liveVerifyStatus === 'ActionNeeded' ? 'warn' : 'info');
+      const crumbs = Array.isArray(s.breadcrumbPills) ? s.breadcrumbPills : [];
+      const crumbHtml = crumbs.map(c => `<span class="bp-crumb">${esc(c)}</span>`).join('<span class="bp-sep">&rsaquo;</span>');
+      return `<div class="bp-step${isChk ? ' checked' : ''}" data-step-key="${esc(key)}" onclick="togglePocketCheck('${esc(key)}')">
+        <div class="bp-step-top">
+          <div class="bp-step-title"><span class="bp-num">${esc(s.stepNumber ?? 1)}</span><span>${esc(s.title || '')}</span></div>
+          <span class="bp-status ${stCls}">${esc(s.liveVerifyText || 'Set in BIOS')}</span>
+        </div>
+        <div class="bp-crumbs">${crumbHtml}</div>
+        <div class="bp-target">${esc(s.targetValuePill || '')}</div>
+        <div class="bp-why">${esc(s.whyShort || '')}</div>
+      </div>`;
+    }).join('');
+  }
+
+  const coGrid = document.getElementById('bpFinalCoGrid');
+  const pboLine = document.getElementById('bpPboLine');
+  const copyBtn = document.getElementById('bpCopyBiosBtn');
+  if (coGrid && pboLine) {
+    if (hasFinalCores) {
+      const pbo = d.pboEnvelope || {};
+      const pptTxt = pbo.ppt ? `${pbo.ppt}W` : 'Auto (Motherboard)';
+      const tdcTxt = (pbo.tdc && Number(pbo.tdc) > 0) ? `${pbo.tdc}A` : 'Auto';
+      const edcTxt = (pbo.edc && Number(pbo.edc) > 0) ? `${pbo.edc}A` : 'Auto';
+      const thermTxt = Math.round(hw.effectiveMaxTempC || effectiveMaxTempC || 92);
+      pboLine.innerHTML = `Path: <span class="mono" style="color:#bae6fd;">${esc(bg.curveOptimizerPath || 'Precision Boost Overdrive -> Curve Optimizer')}</span><br/>PBO Limits: <strong>PPT ${esc(pptTxt)}</strong> &bull; TDC ${esc(tdcTxt)} &bull; EDC ${esc(edcTxt)} &bull; Thermal Limit: <strong>${thermTxt}&deg;C</strong>`;
+      if (copyBtn) copyBtn.style.display = latestBiosCheatSheet ? 'inline-flex' : 'none';
+      coGrid.innerHTML = cores.filter(c => c.finalCo !== null && c.finalCo !== undefined).map(c => {
+        const cKey = 'core-' + c.logicalCore;
+        const isChk = !!pocketCheckedMap[cKey];
+        const isPos = Number(c.finalCo) > 0;
+        const valTxt = `${isPos ? 'Pos' : 'Neg'} ${Math.abs(Number(c.finalCo))}`;
+        return `<div class="bp-co-card${isChk ? ' checked' : ''}" data-core-key="${esc(cKey)}" onclick="togglePocketCheck('${esc(cKey)}')">
+          <span class="bp-co-core">Core ${esc(c.logicalCore)}</span>
+          <span class="bp-co-val${isPos ? ' pos' : ''}">${esc(valTxt)}</span>
+        </div>`;
+      }).join('');
+    } else {
+      if (copyBtn) copyBtn.style.display = 'none';
+      pboLine.textContent = 'Per-core Curve Optimizer values appear here automatically after your first completed tune.';
+      coGrid.innerHTML = '';
+    }
+  }
+
+  const unlocksEl = document.getElementById('bpUnlocksList');
+  const unlocks = Array.isArray(adv.unlocks) ? adv.unlocks : [];
+  if (unlocksEl) {
+    if (unlocks.length > 0) {
+      unlocksEl.innerHTML = unlocks.map(u => {
+        const stU = String(u.status || 'SafeInfo');
+        const cls = stU === 'Active' ? 'ok' : (stU === 'Warning' ? 'warn' : (stU === 'Opportunity' ? 'info' : ''));
+        return `<div class="bp-unlock-row">
+          <span class="bp-unlock-title">${esc(u.title || '')}</span>
+          <span class="bp-status ${cls}">${esc(u.badgeText || stU)}</span>
+          <div class="bp-unlock-sub">${esc(u.shortSummary || '')}</div>
+        </div>`;
+      }).join('');
+    } else {
+      unlocksEl.innerHTML = '<div class="subtitle">Connect to Undervolty to view detected AM5 unlocks.</div>';
+    }
+  }
+}
+
 async function loadStatus() {
   const d = await fetchJsonWithTimeout('/api/status', 4500);
+  renderBiosPocket(d);
 
   const sb = document.getElementById('statusBadge');
   const st = d.status || 'IDLE';
@@ -3243,6 +4229,7 @@ async function loadStatus() {
   liveCpuNameStr = d.liveCpuName || '';
   latestUserSafetyAdd = Number(d.userSafetyAddCo || 0);
   latestCoresSnapshot = Array.isArray(d.cores) ? d.cores : [];
+  latestStatusSnapshot = d;
   const nextDeeperProf = (st === 'COMPLETED' && !cpuMismatchActive) ? getNextDeeperProfile(activeProf) : '';
 
   const cpuBox = document.getElementById('cpuMismatchBox');
@@ -3474,9 +4461,27 @@ async function loadStatus() {
     trackedStageSinceMs = Date.now();
   }
   latestStateUpdatedIso = d.activeRunUpdatedUtc || d.updatedUtc || '';
+  latestStartedIso = d.attemptStartedUtc || d.startedUtc || '';
+  latestStageLabelStr = stageLabelNow;
   document.getElementById('phaseTitle').textContent = stageLabelNow;
   document.getElementById('etaLabel').textContent = `${pctValNow}% • ETA: ${prog.etaText || 'Ready'}`;
   document.getElementById('progressFill').style.width = `${Math.max(0, Math.min(100, pctValNow || 0))}%`;
+
+  const isPausedState = (!isRunningNow && (st === 'PAUSED' || st === 'ABORTED_ERROR'));
+  const isCompletedState = (!isRunningNow && st === 'COMPLETED' && !cpuMismatchActive);
+  const stateMode = isRunningNow ? 'RUNNING' : (isPausedState ? 'PAUSED' : (isCompletedState ? 'COMPLETED' : 'IDLE'));
+  applyAdaptiveLayout(stateMode);
+  syncLaunchCollapseUi();
+
+  const heroStop = document.getElementById('heroStopBtn');
+  const heroResume = document.getElementById('heroResumeBtn');
+  const heroBios = document.getElementById('heroBiosGuideBtn');
+  if (heroStop) heroStop.style.display = isRunningNow ? 'inline-flex' : 'none';
+  if (heroResume) heroResume.style.display = (isPausedState && isLocalHost) ? 'inline-flex' : 'none';
+  if (heroBios) heroBios.style.display = (stateMode === 'IDLE') ? 'inline-flex' : 'none';
+
+  renderWebUnlocksCard(d.advisor);
+  renderHeroVitals(d);
 
   const hw = d.hardware;
   if (hw) {
@@ -3539,8 +4544,13 @@ async function loadStatus() {
     const vName = bg.vendor || hw?.biosGuideVendor || 'AM5';
     document.getElementById('biosPathTitle').textContent = `Option B: Permanent ${vName} UEFI BIOS Entry`;
     document.getElementById('biosMenuNote').textContent = bg.menuNote || '';
+    const hasTdcVal = (pbo.tdc !== null && pbo.tdc !== undefined && Number(pbo.tdc) > 0);
+    const hasEdcVal = (pbo.edc !== null && pbo.edc !== undefined && Number(pbo.edc) > 0);
+    const tdcDisp = hasTdcVal ? `${pbo.tdc}A` : 'Auto (Motherboard)';
+    const edcDisp = hasEdcVal ? `${pbo.edc}A` : 'Auto (Motherboard)';
+    const isThermalSteppedBios = /^ThermalStepped_/i.test(String(pbo.selectedName || ''));
     const pboTxtLine = pbo.ppt
-      ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo.ppt}W</code>, TDC <code>${pbo.tdc}A</code>, EDC <code>${pbo.edc}A</code>)`
+      ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo.ppt}W</code>, TDC <code>${tdcDisp}</code>, EDC <code>${edcDisp}</code>)${isThermalSteppedBios ? ' <em>(Prime95 thermal step-down — PBO Limits can stay on Auto / Motherboard if daily temps stay &lt;90&deg;C)</em>' : ''}`
       : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
     document.getElementById('biosStepsList').innerHTML = `
       <li>Reboot and press <strong>${esc(bg.entryKey || 'Del / F2')}</strong> &rarr; open <code>${esc(bg.pboPath || 'Advanced -> AMD Overclocking -> Precision Boost Overdrive')}</code>.</li>
@@ -3575,18 +4585,30 @@ async function loadStatus() {
     ? `Range: ${Math.min(...verifiedCores.map(c=>c.finalCo))} to ${Math.max(...verifiedCores.map(c=>c.finalCo))}`
     : (isAbortedUi ? 'Run aborted — silicon at CO=0' : 'Pending verification');
   const soakHrs = ((d.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
-  const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt || 'BIOS'}W / ${d.pboEnvelope.fmaxMhz || 'Auto'}MHz` : 'Pending';
+  const pboModeName = d.pboEnvelope?.selectedName || 'Phase 1 sweep';
+  const isThermalStepped = /^ThermalStepped_/i.test(pboModeName);
+  const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt || 'BIOS'}W / ${Math.round(effectiveMaxTempC)}°C` : 'Pending';
+  const pboSub = isThermalStepped ? `${pboModeName} (Thermal Cap — Unlock Auto in App)` : pboModeName;
   const acFin = d.finalBench?.allCoreBench?.totalScoreOpsPerSec || d.baseline?.allCoreBench?.totalScoreOpsPerSec || 0;
+  const acBase = d.baseline?.allCoreBench?.totalScoreOpsPerSec || 0;
+  const acGainTxt = (d.finalBench && acBase > 0 && acFin > 0)
+    ? (`${(((acFin - acBase) / acBase) * 100 >= 0 ? '+' : '')}${(((acFin - acBase) / acBase) * 100).toFixed(2)}% vs CO=0`)
+    : (d.finalBench ? 'Final verified' : (d.baseline ? 'Baseline CO=0' : 'Awaiting Phase 0'));
+  const coreHardSum = cores.reduce((a, c) => a + (Number(c.hardCrashes) || 0), 0);
+  const coreSoftSum = cores.reduce((a, c) => a + (Number(c.softErrors) || 0), 0);
+  const crashArrLen = Array.isArray(d.crashHistory) ? d.crashHistory.length : (d.crashHistory && typeof d.crashHistory === 'object' ? 1 : 0);
+  const totalEv = Number(d.totalStabilityEvents ?? ((coreHardSum + coreSoftSum) || (((Number(d.hardCrashes) || 0) + (Number(d.softErrors) || 0)) || crashArrLen))) || 0;
   const kpis = [
     { l: 'Average Final CO', v: avgCo, s: coSubTxt },
-    { l: 'PBO Envelope', v: pboTxt, s: d.pboEnvelope?.selectedName || 'Phase 1 sweep' },
-    { l: 'All-Core MicroBench', v: acFin ? Math.round(acFin).toLocaleString() + ' ops/s' : 'Pending', s: d.finalBench ? 'Final verified' : (d.baseline ? 'Baseline CO=0' : 'Awaiting Phase 0') },
-    { l: 'Soak & Safety', v: soakHrs + 'h', s: `${(d.crashHistory||[]).length} events • Boot: ${(bSt && bSt.statusLabel) ? bSt.statusLabel : (d.bootAutoApplyEnabled ? 'ON' : 'OFF')}` }
+    { l: 'Peak Temp & Power Mode', v: pboTxt, s: pboSub },
+    { l: 'Performance Gain', v: acFin ? Math.round(acFin).toLocaleString() + ' ops/s' : 'Pending', s: acGainTxt },
+    { l: 'Soak & Safety', v: soakHrs + 'h', s: `${totalEv} events • Boot: ${(bSt && bSt.statusLabel) ? bSt.statusLabel : (d.bootAutoApplyEnabled ? 'ON' : 'OFF')}` }
   ];
   document.getElementById('kpiGrid').innerHTML = kpis.map(k =>
     `<div class="card"><div class="kpi-lbl">${esc(k.l)}</div><div class="kpi-val">${esc(k.v)}</div><div class="kpi-sub">${esc(k.s)}</div></div>`
   ).join('');
 
+  renderCorePillStrip(cores, stageLabelNow, isRunningNow, d);
   const tbody = document.querySelector('#coreTable tbody');
   if (cores.length) {
     tbody.innerHTML = cores.map(c => {
@@ -3708,13 +4730,19 @@ async function loadTelemetry() {
     const lastTemp = parseFloat(last.TctlC) || 0;
     const lastEff = parseFloat(last.EffectiveMhz) || 0;
     const lastRep = parseFloat(last.ReportedMhz) || 0;
+    latestTempC = lastTemp;
+    latestEffMhz = lastEff;
     latestSensorSummary = `${lastTemp.toFixed(1)}°C • ${lastEff.toFixed(0)} MHz`;
+    renderHeroVitals(null);
     document.getElementById('tempLatest').textContent = `Latest: ${lastTemp.toFixed(1)}°C (Cap ${effectiveMaxTempC}°C)`;
     document.getElementById('clkLatest').textContent = `Eff ${lastEff.toFixed(0)} / Rep ${lastRep.toFixed(0)} MHz`;
     renderSparkline('tempChart', temps, { color: '#f97316', unit: '°C', refLine: effectiveMaxTempC, refLabel: 'Cap ' + effectiveMaxTempC + '°C', minV: 30 });
     renderSparkline('clkChart', effs, { color: '#38bdf8', values2: reps, color2: '#a78bfa', unit: '' });
   } else {
+    latestTempC = null;
+    latestEffMhz = null;
     latestSensorSummary = '';
+    renderHeroVitals(null);
     document.getElementById('tempLatest').textContent = '—';
     document.getElementById('clkLatest').textContent = '—';
     document.getElementById('tempChart').innerHTML = '<div class="subtitle" style="padding:28px 0;text-align:center;">No telemetry samples for this run yet.</div>';
@@ -3769,7 +4797,8 @@ async function refreshAll(isManual) {
     const showPullingNow = () => {
       if (!refreshInFlight) return;
       pill.className = 'sync-pill syncing';
-      txt.textContent = 'Pulling live data...';
+      txt.textContent = 'Syncing...';
+      setPullRingMode('fetching');
     };
     if (isManual || lastPullOkMs === 0) showPullingNow();
     else slowTimer = setTimeout(showPullingNow, 200);
@@ -3781,15 +4810,48 @@ async function refreshAll(isManual) {
     pullCount++;
     consecutivePullFailures = 0;
     updateSyncUi(true);
+    const offNote = document.getElementById('bpOfflineNote');
+    if (offNote) {
+      offNote.className = 'bp-offline-note';
+      offNote.textContent = 'Live synced — keep this tab open while rebooting into UEFI BIOS (tap any step to check it off).';
+    }
   } catch (err) {
     consecutivePullFailures++;
     updateSyncUi(false);
+    const offNote = document.getElementById('bpOfflineNote');
+    if (offNote) {
+      offNote.className = 'bp-offline-note rebooting';
+      offNote.textContent = 'PC rebooting or in UEFI BIOS — guide stays cached right here on your phone.';
+    }
   } finally {
     if (slowTimer) clearTimeout(slowTimer);
     refreshInFlight = false;
   }
 }
 
+(function initInitialView() {
+  try {
+    const params = new URLSearchParams(window.location.search || '');
+    const initFromDom = document.body ? document.body.getAttribute('data-initial-view') : '';
+    const v = (params.get('view') || initFromDom || 'dashboard').toLowerCase();
+    setActiveView(v === 'bios' ? 'bios' : 'dashboard', false);
+    const cachedRaw = localStorage.getItem('undervolty_last_status_v1');
+    if (cachedRaw) {
+      const cachedObj = JSON.parse(cachedRaw);
+      if (cachedObj && cachedObj.ok) renderBiosPocket(cachedObj);
+    }
+  } catch {}
+  applyAdaptiveLayout('IDLE');
+  syncPullRingGeometry();
+  try {
+    const pullBtn = document.getElementById('pullNowBtn');
+    if (pullBtn && typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => syncPullRingGeometry()).observe(pullBtn);
+    } else {
+      window.addEventListener('resize', syncPullRingGeometry);
+    }
+  } catch {}
+})();
 refreshAll(false);
 loadDoctor(false);
 pollTimer = setInterval(() => { if (pollingActive) refreshAll(false); }, 2500);
@@ -3836,7 +4898,13 @@ function Invoke-HandleRequest {
         }
 
         if ($method -eq 'GET' -and $path -eq '/') {
-            Send-HttpResponse -Response $res -StatusCode 200 -ContentType 'text/html; charset=utf-8' -Body $script:SpaHtml
+            $viewParam = [string]$req.QueryString['view']
+            $htmlBody = $script:SpaHtml
+            if ($viewParam -ieq 'bios') {
+                $biosSnap = Get-StatusApiPayload
+                $htmlBody = Format-BiosPocketHtml -BaseHtml $script:SpaHtml -StatusPayload $biosSnap
+            }
+            Send-HttpResponse -Response $res -StatusCode 200 -ContentType 'text/html; charset=utf-8' -Body $htmlBody
             return
         }
         if ($method -eq 'GET' -and $path -eq '/report') {
@@ -4055,20 +5123,41 @@ if ($SelfTest) {
         if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
-        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'syncSweepBar', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict')) {
+        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo')) {
             if ($rRoot.Body -notmatch [regex]::Escape($uiMarker)) {
-                throw "SelfTest GET / missing mobile/sync/vf UI marker '$uiMarker'"
+                throw "SelfTest GET / missing mobile/sync/vf/bios UI marker '$uiMarker'"
+            }
+        }
+        foreach ($removedMarker in @('sync-sweep-track', 'syncSweepBar')) {
+            if ($rRoot.Body -match [regex]::Escape($removedMarker)) {
+                throw "SelfTest GET / still contains removed horizontal sweep marker '$removedMarker'"
             }
         }
         if ((Get-Prop $rRoot.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rRoot.Headers 'Content-Security-Policy' '')) {
             throw "SelfTest GET / missing security headers (X-Frame-Options / Content-Security-Policy)"
         }
 
+        $rBiosView = & $invokeTest 'GET' '/?view=bios'
+        if ($rBiosView.StatusCode -ne 200) {
+            throw "SelfTest GET /?view=bios failed (HTTP $($rBiosView.StatusCode))"
+        }
+        foreach ($biosMarker in @('view-bios', 'biosPocketView', 'biosPocketChecklist', 'bp-step', 'bp-crumb', 'bp-target', 'BIOS Pocket Guide')) {
+            if ($rBiosView.Body -notmatch [regex]::Escape($biosMarker)) {
+                throw "SelfTest GET /?view=bios missing BIOS checklist marker '$biosMarker'"
+            }
+        }
+        if ((Get-Prop $rBiosView.Headers 'X-Frame-Options' '') -ne 'DENY' -or -not (Get-Prop $rBiosView.Headers 'Content-Security-Policy' '')) {
+            throw "SelfTest GET /?view=bios missing security headers (X-Frame-Options / Content-Security-Policy)"
+        }
+
         $rStatus = & $invokeTest 'GET' '/api/status'
         $jStatus = $rStatus.Body | ConvertFrom-Json
         $jSi = Get-Prop $jStatus 'siliconIntelligence' $null
-        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc'] -or $null -eq $jSi -or $null -eq $jSi.PSObject.Properties['hasHistory']) {
-            throw "SelfTest GET /api/status failed or missing siliconIntelligence (HTTP $($rStatus.StatusCode))"
+        $jAdv = Get-Prop $jStatus 'advisor' $null
+        $jAdvSteps = @(Get-Prop $jAdv 'biosChecklist' @())
+        $jAdvUnlocks = @(Get-Prop $jAdv 'unlocks' @())
+        if ($rStatus.StatusCode -ne 200 -or -not (Get-Prop $jStatus 'ok' $false) -or $null -eq $jStatus.PSObject.Properties['activeRunUpdatedUtc'] -or $null -eq $jSi -or $null -eq $jSi.PSObject.Properties['hasHistory'] -or $null -eq $jAdv -or $jAdvSteps.Count -lt 3 -or $jAdvUnlocks.Count -lt 5) {
+            throw "SelfTest GET /api/status failed or missing siliconIntelligence/advisor (HTTP $($rStatus.StatusCode))"
         }
 
         $rPredOk = & $invokeTest 'GET' '/api/predict?bclk=104.0'
@@ -4372,7 +5461,7 @@ if ($SelfTest) {
             Remove-Item -Path $tmpStopDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
-        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, CSP/XFO, /api/status + siliconIntelligence, /api/predict 200/400 + multi-BCLK sweet-spot, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch allowlist + IgnoreSiliconHistory, POST /api/safety-dial, POST /api/stop sentinel)." -ForegroundColor Green
+        Write-Host "[PASS] Web Control Center SelfTest passed on $prefix (GET /, GET /?view=bios, CSP/XFO, /api/status + siliconIntelligence + advisor, /api/predict 200/400 + multi-BCLK sweet-spot, /api/events, /api/telemetry, /api/doctor [score=$($jDoc.score)], DNS-rebinding/CSRF 403 guards, POST /api/launch allowlist + IgnoreSiliconHistory, POST /api/safety-dial, POST /api/stop sentinel)." -ForegroundColor Green
         exit 0
     }
     finally {

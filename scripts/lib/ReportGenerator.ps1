@@ -524,9 +524,9 @@ function Export-FinalArtifacts {
         $pboFmax = Get-Prop $pbo 'fmaxMhz' $null
         $pboScalar = Get-Prop $pbo 'scalar' 1
         [void]$md.AppendLine("- **Selected Candidate:** ``$(Get-Prop $pbo 'selectedName' 'BIOS_Current')``")
-        [void]$md.AppendLine("- **PPT Limit:** $(if ($null -ne $pboPpt) { "$pboPpt W" } else { 'BIOS Motherboard / Auto' })")
-        [void]$md.AppendLine("- **TDC Limit:** $(if ($null -ne $pboTdc) { "$pboTdc A" } else { 'BIOS Motherboard / Auto' })")
-        [void]$md.AppendLine("- **EDC Limit:** $(if ($null -ne $pboEdc) { "$pboEdc A" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **PPT Limit:** $(if ($null -ne $pboPpt -and [int]$pboPpt -gt 0) { "$pboPpt W" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **TDC Limit:** $(if ($null -ne $pboTdc -and [int]$pboTdc -gt 0) { "$pboTdc A" } else { 'BIOS Motherboard / Auto' })")
+        [void]$md.AppendLine("- **EDC Limit:** $(if ($null -ne $pboEdc -and [int]$pboEdc -gt 0) { "$pboEdc A" } else { 'BIOS Motherboard / Auto' })")
         [void]$md.AppendLine("- **FMax Ceiling:** $(if ($null -ne $pboFmax) { "$pboFmax MHz" } else { 'BIOS Default' })")
         [void]$md.AppendLine("- **PBO Scalar:** ${pboScalar}x")
     }
@@ -573,8 +573,16 @@ function Export-FinalArtifacts {
     [void]$md.AppendLine("   - *$($biosGuide.MenuNote)*")
     [void]$md.AppendLine("2. Set **Precision Boost Overdrive** = ``Advanced`` / ``Manual``.")
     $pboPptVal = Get-Prop $pbo 'ppt' $null
-    if ($null -ne $pboPptVal) {
-        [void]$md.AppendLine("3. Set **PBO Limits** = ``Manual`` -> PPT: ``$pboPptVal``, TDC: ``$(Get-Prop $pbo 'tdc' '')``, EDC: ``$(Get-Prop $pbo 'edc' '')``.")
+    $pboTdcVal = Get-Prop $pbo 'tdc' $null
+    $pboEdcVal = Get-Prop $pbo 'edc' $null
+    $pboSelNameBios = [string](Get-Prop $pbo 'selectedName' '')
+    $pboTdcText = if ($null -ne $pboTdcVal -and [int]$pboTdcVal -gt 0) { "$pboTdcVal" } else { 'Auto (Motherboard)' }
+    $pboEdcText = if ($null -ne $pboEdcVal -and [int]$pboEdcVal -gt 0) { "$pboEdcVal" } else { 'Auto (Motherboard)' }
+    if ($null -ne $pboPptVal -and [int]$pboPptVal -gt 0) {
+        [void]$md.AppendLine("3. Set **PBO Limits** = ``Manual`` -> PPT: ``$pboPptVal``, TDC: ``$pboTdcText``, EDC: ``$pboEdcText``.")
+        if ($pboSelNameBios -like 'ThermalStepped_*') {
+            [void]$md.AppendLine("   - *Note: This ${pboPptVal}W PPT cap came from Prime95 small-FFT thermal mitigation; you can leave PBO Limits on ``Auto / Motherboard`` in BIOS for full heavy all-core throughput if daily temps stay <90°C.*")
+        }
     } else {
         [void]$md.AppendLine("3. Set **PBO Limits** = ``Motherboard``.")
     }
@@ -1331,8 +1339,10 @@ if (STATE.abortReason) {
 if (STATE.status === 'COMPLETED' && ROWS.length > 0) {
   const bg0 = META.biosGuide || {};
   const pbo0 = STATE.pboEnvelope || {};
-  const pboLine0 = pbo0.ppt
-    ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo0.ppt}W</code>, TDC <code>${pbo0.tdc}A</code>, EDC <code>${pbo0.edc}A</code>)`
+  const fmtLim0 = (v, u) => (v !== null && v !== undefined && Number(v) > 0) ? `${v}${u}` : 'Auto (Motherboard)';
+  const isThermalStepped0 = typeof pbo0.selectedName === 'string' && pbo0.selectedName.startsWith('ThermalStepped_');
+  const pboLine0 = (pbo0.ppt !== null && pbo0.ppt !== undefined && Number(pbo0.ppt) > 0)
+    ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT <code>${pbo0.ppt}W</code>, TDC <code>${fmtLim0(pbo0.tdc, 'A')}</code>, EDC <code>${fmtLim0(pbo0.edc, 'A')}</code>)` + (isThermalStepped0 ? ` <em>(Prime95 small-FFT thermal cap &mdash; can leave on <code>Auto / Motherboard</code> in BIOS if daily temps stay &lt;90&deg;C)</em>` : '')
     : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
   const chips0 = ROWS.map(r => `<span class="co-chip">C${r.LogicalCore}: ${r.BiosSign === 'Negative' ? 'Neg' : 'Pos'} ${r.BiosMagnitude}</span>`).join('');
   const qrHtml0 = META.biosCheatSheetQrSvg
@@ -1687,7 +1697,11 @@ if (vf && vf.hasHistory) {
 // 7. Vendor BIOS Guide Box
 const bg = META.biosGuide || {};
 const pbo = STATE.pboEnvelope || {};
-const pboLimitLine = pbo.ppt ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT: <code>${pbo.ppt}W</code>, TDC: <code>${pbo.tdc}A</code>, EDC: <code>${pbo.edc}A</code>)` : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
+const fmtLim = (v, u) => (v !== null && v !== undefined && Number(v) > 0) ? `${v}${u}` : 'Auto (Motherboard)';
+const isThermalStepped = typeof pbo.selectedName === 'string' && pbo.selectedName.startsWith('ThermalStepped_');
+const pboLimitLine = (pbo.ppt !== null && pbo.ppt !== undefined && Number(pbo.ppt) > 0)
+  ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT: <code>${pbo.ppt}W</code>, TDC: <code>${fmtLim(pbo.tdc, 'A')}</code>, EDC: <code>${fmtLim(pbo.edc, 'A')}</code>)` + (isThermalStepped ? ` <em>(Prime95 small-FFT thermal cap &mdash; can leave on <code>Auto / Motherboard</code> in BIOS if daily temps stay &lt;90&deg;C)</em>` : '')
+  : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
 document.getElementById('biosGuideBox').innerHTML = `
   <div><strong>Detected Board Guide:</strong> <code>${esc(bg.vendor || 'Generic AM5')}</code> &mdash; ${esc(bg.menuNote || '')}</div>
   <ol>

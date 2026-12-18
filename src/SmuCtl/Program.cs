@@ -220,6 +220,7 @@ internal static class Program
             {
                 "info" => RunInfo(cpu),
                 "get-co" => RunGetCo(cpu),
+                "get-cs" => RunGetCs(cpu),
                 "set-co" => RunSetCo(cpu, opts),
                 "isolate-co" => RunIsolateCo(cpu, opts),
                 "reset-co" => RunResetCo(cpu),
@@ -253,8 +254,9 @@ internal static class Program
 SmuCtl - AMD Ryzen SMU Control, Telemetry & Transient Pulse Stress CLI (ZenStates-Core + PawnIO)
 
 Commands (require Administrator + PawnIO driver):
-  info                                   Full CPU, SMU, topology, CO, PBO, and memory JSON
+  info                                   Full CPU, SMU, topology, CO, PBO, memory/fabric, and Curve Shaper JSON
   get-co                                 Read current signed per-core Curve Optimizer offsets
+  get-cs                                 Read Zen 5 Curve Shaper 5x3 margins JSON (clean unsupported on Zen 4)
   set-co --core <L> --offset <V>         Set single logical core CO offset (with readback verify)
   set-co --map "0:-20,1:-25,..."         Set multiple logical core CO offsets
   set-co --all <V>                       Set all active cores to the same CO offset
@@ -837,6 +839,80 @@ Commands (no Administrator required):
         return 100.0;
     }
 
+    private sealed record CurveShaperTier(string Tier, int Low, int Med, int High);
+    private sealed record CurveShaperSnapshot(bool Supported, bool HasNonZero, CurveShaperTier[] Tiers);
+
+    private static double? CleanFreqMhz(float raw) =>
+        !float.IsNaN(raw) && !float.IsInfinity(raw) && raw > 100f && raw < 10000f
+            ? Math.Round((double)raw, 1)
+            : (double?)null;
+
+    private static double? CleanVoltageV(float raw) =>
+        !float.IsNaN(raw) && !float.IsInfinity(raw) && raw > 0.1f && raw < 2.5f
+            ? Math.Round((double)raw, 4)
+            : (double?)null;
+
+    private static string ComputeUclkMode(double? uclkMhz, double? mclkMhz)
+    {
+        if (!uclkMhz.HasValue || !mclkMhz.HasValue || mclkMhz.Value <= 0.0)
+            return "Unknown";
+
+        double ratio = uclkMhz.Value / mclkMhz.Value;
+        if (ratio >= 0.90 && ratio <= 1.10)
+            return "1:1";
+        if (ratio >= 0.42 && ratio <= 0.58)
+            return "1:2";
+        return "Unknown";
+    }
+
+    private static CurveShaperSnapshot ReadCurveShaperSafe(Cpu cpu, string archGeneration)
+    {
+        if (!string.Equals(archGeneration, "Zen5", StringComparison.OrdinalIgnoreCase))
+            return new CurveShaperSnapshot(false, false, Array.Empty<CurveShaperTier>());
+
+        try
+        {
+            if (cpu.smu == null || cpu.smu.Rsmu == null || cpu.smu.Rsmu.SMU_MSG_GetCurveShaperMargin == 0)
+                return new CurveShaperSnapshot(false, false, Array.Empty<CurveShaperTier>());
+
+            uint[]? raw = cpu.GetAllCurveShaperMargins();
+            if (raw == null || raw.Length < 5)
+                return new CurveShaperSnapshot(false, false, Array.Empty<CurveShaperTier>());
+
+            bool allOnes = true;
+            for (int i = 0; i < 5; i++)
+            {
+                if (raw[i] != 0xFFFFFFFFu)
+                {
+                    allOnes = false;
+                    break;
+                }
+            }
+            if (allOnes)
+                return new CurveShaperSnapshot(false, false, Array.Empty<CurveShaperTier>());
+
+            string[] tierNames = { "Min", "Low", "Med", "High", "Max" };
+            var tiers = new CurveShaperTier[5];
+            bool hasNonZero = false;
+            for (int i = 0; i < 5; i++)
+            {
+                uint word = raw[i];
+                int low = unchecked((sbyte)((word >> 8) & 0xFF));
+                int med = unchecked((sbyte)((word >> 16) & 0xFF));
+                int high = unchecked((sbyte)((word >> 24) & 0xFF));
+                if (low != 0 || med != 0 || high != 0)
+                    hasNonZero = true;
+                tiers[i] = new CurveShaperTier(tierNames[i], low, med, high);
+            }
+
+            return new CurveShaperSnapshot(true, hasNonZero, tiers);
+        }
+        catch
+        {
+            return new CurveShaperSnapshot(false, false, Array.Empty<CurveShaperTier>());
+        }
+    }
+
     private static int RunInfo(Cpu cpu)
     {
         var cores = GetActiveCores(cpu, queryApicIds: true);
@@ -856,7 +932,50 @@ Commands (no Administrator required):
         var expo = SafeCall(() => cpu.IsExpoProfileActive());
         var ocMode = SafeCall(() => cpu.GetOcMode());
 
-        try { cpu.RefreshPowerTable(); } catch { /* ignore */ }
+        int? configuredPowerLimitW = null;
+        int? configuredTempLimitC = null;
+        try
+        {
+            if (sysPwr.HasValue)
+            {
+                if (sysPwr.Value.PowerLimit > 0)
+                {
+                    configuredPowerLimitW = sysPwr.Value.PowerLimit > 1000
+                        ? (int)Math.Round(sysPwr.Value.PowerLimit / 1000.0)
+                        : sysPwr.Value.PowerLimit;
+                }
+                if (sysPwr.Value.TemperatureLimit > 0)
+                {
+                    configuredTempLimitC = sysPwr.Value.TemperatureLimit;
+                }
+            }
+        }
+        catch { /* non-fatal */ }
+
+        double? mfFclkMhz = null;
+        double? mfUclkMhz = null;
+        double? mfMclkMhz = null;
+        double? mfVddcrSocV = null;
+        try
+        {
+            if (cpu.powerTable != null)
+            {
+                // Cpu constructor already refreshes PowerTable once; only refresh again if clocks are still unpopulated
+                if (cpu.powerTable.MCLK <= 0f && cpu.powerTable.FCLK <= 0f && cpu.powerTable.UCLK <= 0f)
+                {
+                    try { cpu.RefreshPowerTable(); } catch { /* non-fatal */ }
+                }
+                mfFclkMhz = CleanFreqMhz(cpu.powerTable.FCLK);
+                mfUclkMhz = CleanFreqMhz(cpu.powerTable.UCLK);
+                mfMclkMhz = CleanFreqMhz(cpu.powerTable.MCLK);
+                mfVddcrSocV = CleanVoltageV(cpu.powerTable.VDDCR_SOC) ?? CleanVoltageV(cpu.powerTable.VDDCR_SOC_VOLTAGE);
+            }
+        }
+        catch { /* non-fatal */ }
+
+        string uclkMode = ComputeUclkMode(mfUclkMhz, mfMclkMhz);
+        bool? memConfigExpo = SafeCall<bool?>(() => cpu.memoryConfig != null ? cpu.memoryConfig.IsExpoProfileActive : (bool?)null);
+        bool? expoActive = (memConfigExpo == true || expo == true) ? true : (expo ?? memConfigExpo);
 
         string cpuNameTrimmed = cpu.info.cpuName?.Trim() ?? string.Empty;
         bool isX3d = cpuNameTrimmed.Contains("X3D", StringComparison.OrdinalIgnoreCase);
@@ -865,6 +984,8 @@ Commands (no Administrator required):
         double recommendedMaxTempC = isX3d
             ? (isZen5OrNewer ? 90.0 : 87.0)
             : 92.0;
+
+        var curveShaperInfo = ReadCurveShaperSafe(cpu, archGeneration);
 
         var coreList = cores.Select(c => new
         {
@@ -924,7 +1045,9 @@ Commands (no Administrator required):
                 fmaxMhz = fmax,
                 pboScalar = scalar,
                 ocMode,
-                isExpoActive = expo,
+                isExpoActive = expoActive,
+                configuredPowerLimitW,
+                configuredTempLimitC,
                 fusedLimits = fused == null ? null : new
                 {
                     powerLimit = fused.Value.PowerLimit,
@@ -939,6 +1062,21 @@ Commands (no Administrator required):
                     powerLimit = sysPwr.Value.PowerLimit,
                     temperatureLimit = sysPwr.Value.TemperatureLimit
                 }
+            },
+            memoryAndFabric = new
+            {
+                fclkMhz = mfFclkMhz,
+                uclkMhz = mfUclkMhz,
+                mclkMhz = mfMclkMhz,
+                vddcrSocV = mfVddcrSocV,
+                uclkMode,
+                expoActive
+            },
+            curveShaper = new
+            {
+                supported = curveShaperInfo.Supported,
+                hasNonZero = curveShaperInfo.HasNonZero,
+                tiers = curveShaperInfo.Tiers
             },
             clocksAndPower = new
             {
@@ -955,6 +1093,26 @@ Commands (no Administrator required):
         };
 
         EmitJson(payload);
+        return 0;
+    }
+
+    private static int RunGetCs(Cpu cpu)
+    {
+        string archGen = GetArchGeneration(cpu);
+        var cs = ReadCurveShaperSafe(cpu, archGen);
+        EmitJson(new
+        {
+            ok = true,
+            timestampUtc = DateTime.UtcNow.ToString("O"),
+            archGeneration = archGen,
+            codeName = cpu.info.codeName.ToString(),
+            supported = cs.Supported,
+            hasNonZero = cs.HasNonZero,
+            tiers = cs.Tiers,
+            message = cs.Supported
+                ? (cs.HasNonZero ? "Zen 5 Curve Shaper active with non-zero margins." : "Zen 5 Curve Shaper supported (all margins currently 0).")
+                : $"Curve Shaper is not supported on {archGen} ({cpu.info.codeName}); requires AMD Zen 5 (Ryzen 9000+)."
+        });
         return 0;
     }
 

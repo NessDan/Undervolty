@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
@@ -26,6 +28,7 @@ namespace Undervolty.App
             bool startTray = false;
             string screenshotPath = null;
             string exportScreenshotsDir = null;
+            string exportPreviewsDir = null;
             string generateIcoPath = null;
             string stateDirOverride = null;
             int requestedTab = -1;
@@ -52,6 +55,10 @@ namespace Undervolty.App
                 else if (string.Equals(a, "--export-screenshots", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     exportScreenshotsDir = args[++i];
+                }
+                else if (string.Equals(a, "--export-previews", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    exportPreviewsDir = args[++i];
                 }
                 else if (string.Equals(a, "--tab", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
@@ -89,6 +96,12 @@ namespace Undervolty.App
             {
                 NativeMethods.AttachToParentConsoleIfInteractive();
                 return RunExportShowcaseScreenshots(repoRoot, exportScreenshotsDir);
+            }
+
+            if (!string.IsNullOrEmpty(exportPreviewsDir))
+            {
+                NativeMethods.AttachToParentConsoleIfInteractive();
+                return RunExportPreviews(repoRoot, exportPreviewsDir);
             }
 
             if (!string.IsNullOrEmpty(screenshotPath))
@@ -199,6 +212,678 @@ namespace Undervolty.App
                 {
                 }
             }
+        }
+
+        private static int RunExportPreviews(string repoRoot, string outputDir)
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "undervolty_previews_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string fullOutDir = Path.GetFullPath(outputDir);
+                if (!Directory.Exists(fullOutDir))
+                {
+                    Directory.CreateDirectory(fullOutDir);
+                }
+
+                string tempStateDir = Path.Combine(tempRoot, "state");
+                string tempProfilesDir = Path.Combine(tempRoot, "profiles");
+                string tempReportsDir = Path.Combine(tempRoot, "reports");
+                string tempLogsDir = Path.Combine(tempRoot, "logs");
+                Directory.CreateDirectory(tempStateDir);
+                Directory.CreateDirectory(tempProfilesDir);
+                Directory.CreateDirectory(tempReportsDir);
+                Directory.CreateDirectory(tempLogsDir);
+
+                UiPreferences simplePrefs = new UiPreferences();
+                simplePrefs.ExperienceMode = UiPreferences.ExperienceModeSimple;
+                simplePrefs.IgnoreThermalPptCapOnApply = false;
+                simplePrefs.OnboardingDismissed = false;
+
+                UiPreferences expertPrefs = new UiPreferences();
+                expertPrefs.ExperienceMode = UiPreferences.ExperienceModeExpert;
+                expertPrefs.IgnoreThermalPptCapOnApply = false;
+                expertPrefs.OnboardingDismissed = true;
+
+                AppSnapshot snap9950FirstRun = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, false, simplePrefs);
+                AppSnapshot snap8400Eclk = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, simplePrefs);
+                AppSnapshot snap9950Completed = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, simplePrefs);
+
+                string p1 = Path.Combine(fullOutDir, "01_guided_setup_9950x3d.png");
+                string p2 = Path.Combine(fullOutDir, "02_my_curve_simple_104bclk.png");
+                string p3 = Path.Combine(fullOutDir, "03_bios_and_am5_unlocks.png");
+                string p4 = Path.Combine(fullOutDir, "04_tune_simple_mode.png");
+                string p5 = Path.Combine(fullOutDir, "05_tune_expert_mode.png");
+
+                using (MainForm form = new MainForm(repoRoot, tempStateDir, true, true))
+                {
+                    // 1) First-Run Guided BIOS Onboarding Wizard (9950X3D on ASUS ROG STRIX X870E-E)
+                    form.ApplyCustomSnapshotForPreview(snap9950FirstRun, simplePrefs);
+                    form.ShowGuidedSetup();
+                    SaveFramedPreview(form, p1, DarkTheme.AccentCyan);
+
+                    // 2) Simple Mode My Curve Dashboard (8400F @ 104.0 MHz, -3.5 CO, PPT: 73W Cap -> Unlock Auto)
+                    form.ApplyCustomSnapshotForPreview(snap8400Eclk, simplePrefs);
+                    form.SelectTab(0);
+                    SaveFramedPreview(form, p2, DarkTheme.AccentGreen);
+
+                    // 3) BIOS & Unlocks (ASUS Breadcrumbs + all 5 AM5 Performance Unlocks on 9950X3D)
+                    form.ApplyCustomSnapshotForPreview(snap9950Completed, simplePrefs);
+                    form.SelectTab(3);
+                    SaveFramedPreview(form, p3, DarkTheme.AccentCyan);
+
+                    // 4) Simple Mode Tune Screen (3 clear choices, Smart Silicon Memory pill, Phone Monitor QR)
+                    form.ApplyCustomSnapshotForPreview(snap8400Eclk, simplePrefs);
+                    form.SelectTab(1);
+                    SaveFramedPreview(form, p4, DarkTheme.AccentCyan);
+
+                    // 5) Expert Mode Tune Screen (FullWeek + Silicon V/F BCLK2 stepper + Run A/B Bench)
+                    form.ApplyCustomSnapshotForPreview(snap8400Eclk, expertPrefs);
+                    form.SelectTab(1);
+                    form.JumpToSweetSpotForTest();
+                    SaveFramedPreview(form, p5, DarkTheme.AccentCyan);
+                }
+
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p1));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p2));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p3));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p4));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p5));
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("Preview export failed: " + ex.Message);
+                return 1;
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempRoot))
+                    {
+                        Directory.Delete(tempRoot, true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void SaveFramedPreview(MainForm form, string outPath, Color titleIconAccent)
+        {
+            using (Bitmap clientBmp = form.RenderFullScreenshotBitmap())
+            using (Bitmap framedBmp = RenderWin11DarkChromeFrame(clientBmp, form.Text, titleIconAccent))
+            {
+                framedBmp.Save(outPath, ImageFormat.Png);
+            }
+        }
+
+        internal static Bitmap RenderWin11DarkChromeFrame(Bitmap clientBmp, string windowTitle, Color iconAccent)
+        {
+            const int titleBarH = 36;
+            const int padX = 29;
+            const int padTop = 20;
+            const int padBottom = 24;
+            const int cornerRadius = 9;
+
+            int winW = clientBmp.Width + 2;
+            int winH = titleBarH + clientBmp.Height + 2;
+            int canvasW = Math.Max(1140, winW + (padX * 2));
+            int canvasH = Math.Max(760, winH + padTop + padBottom);
+            int winX = (canvasW - winW) / 2;
+            int winY = padTop;
+
+            Bitmap framed = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(framed))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+                // Subtle dark ambient desktop canvas behind the framed desktop window
+                using (LinearGradientBrush bgBrush = new LinearGradientBrush(
+                    new Rectangle(0, 0, canvasW, canvasH),
+                    Color.FromArgb(7, 10, 16),
+                    Color.FromArgb(14, 21, 34),
+                    LinearGradientMode.ForwardDiagonal))
+                {
+                    g.FillRectangle(bgBrush, 0, 0, canvasW, canvasH);
+                }
+
+                // Multi-layer soft window drop shadow
+                int[] shadowSpreads = new int[] { 12, 8, 5, 2 };
+                int[] shadowAlphas = new int[] { 16, 24, 34, 48 };
+                for (int i = 0; i < shadowSpreads.Length; i++)
+                {
+                    int sp = shadowSpreads[i];
+                    Rectangle sRect = new Rectangle(winX - sp, winY - (sp / 2) + 5, winW + (sp * 2), winH + (sp * 2));
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowAlphas[i], 0, 0, 0)))
+                    {
+                        DarkTheme.FillRoundedRect(g, sb, sRect, cornerRadius + (sp / 2));
+                    }
+                }
+
+                Rectangle winRect = new Rectangle(winX, winY, winW, winH);
+                GraphicsState prevState = g.Save();
+                using (GraphicsPath clipPath = DarkTheme.CreateRoundedRect(winRect, cornerRadius))
+                {
+                    g.SetClip(clipPath);
+
+                    // Windows 11 dark title bar background
+                    Rectangle titleRect = new Rectangle(winX, winY, winW, titleBarH + 1);
+                    using (LinearGradientBrush tbBrush = new LinearGradientBrush(
+                        titleRect,
+                        Color.FromArgb(17, 24, 39),
+                        Color.FromArgb(13, 19, 31),
+                        LinearGradientMode.Vertical))
+                    {
+                        g.FillRectangle(tbBrush, titleRect);
+                    }
+
+                    // Crisp 1px separator beneath title bar
+                    using (Pen tbDiv = new Pen(DarkTheme.Border, 1.0f))
+                    {
+                        g.DrawLine(tbDiv, winX, winY + titleBarH, winX + winW, winY + titleBarH);
+                    }
+
+                    // App bolt icon on left of title bar
+                    using (Bitmap iconBmp = DarkTheme.RenderBoltBitmap(18, iconAccent, false))
+                    {
+                        g.DrawImage(iconBmp, winX + 13, winY + 9, 18, 18);
+                    }
+
+                    // Window caption text
+                    string titleText = string.IsNullOrEmpty(windowTitle)
+                        ? ("Undervolty " + StateService.GetAppVersionTag() + " — AMD AM5 Curve Optimizer Control Center")
+                        : windowTitle;
+                    Rectangle captionRect = new Rectangle(winX + 40, winY + 1, winW - 200, titleBarH - 1);
+                    using (Font titleFont = DarkTheme.CreateFont(12f, FontStyle.Regular))
+                    {
+                        TextRenderer.DrawText(
+                            g,
+                            titleText,
+                            titleFont,
+                            captionRect,
+                            Color.FromArgb(226, 232, 240),
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+
+                    // Windows 11 dark caption glyphs (Minimize, Maximize [disabled], Close)
+                    int btnW = 46;
+                    int closeLeft = winX + winW - btnW;
+                    int maxLeft = closeLeft - btnW;
+                    int minLeft = maxLeft - btnW;
+                    int midY = winY + (titleBarH / 2);
+
+                    using (Pen minPen = new Pen(Color.FromArgb(180, 196, 214), 1.15f))
+                    using (Pen maxPen = new Pen(Color.FromArgb(94, 110, 134), 1.15f))
+                    using (Pen closePen = new Pen(Color.FromArgb(203, 213, 225), 1.25f))
+                    {
+                        // Minimize glyph
+                        int minCx = minLeft + (btnW / 2);
+                        g.DrawLine(minPen, minCx - 5, midY, minCx + 5, midY);
+
+                        // Maximize glyph (subtle muted because MainForm has MaximizeBox = false)
+                        int maxCx = maxLeft + (btnW / 2);
+                        g.DrawRectangle(maxPen, maxCx - 4, midY - 4, 9, 9);
+
+                        // Close glyph
+                        int closeCx = closeLeft + (btnW / 2);
+                        g.DrawLine(closePen, closeCx - 4.5f, midY - 4.5f, closeCx + 4.5f, midY + 4.5f);
+                        g.DrawLine(closePen, closeCx + 4.5f, midY - 4.5f, closeCx - 4.5f, midY + 4.5f);
+                    }
+
+                    // Draw exact 1:1 client bitmap cleanly below title bar
+                    g.DrawImageUnscaled(clientBmp, winX + 1, winY + 1 + titleBarH);
+                }
+                g.Restore(prevState);
+
+                // Crisp Windows 11 dark outer frame stroke + subtle top rim highlight
+                using (Pen outerBorder = new Pen(Color.FromArgb(64, 82, 108), 1.0f))
+                {
+                    DarkTheme.DrawRoundedRect(g, outerBorder, new Rectangle(winX, winY, winW - 1, winH - 1), cornerRadius);
+                }
+                using (Pen topShine = new Pen(Color.FromArgb(32, 255, 255, 255), 1.0f))
+                {
+                    g.DrawLine(topShine, winX + cornerRadius, winY + 1, winX + winW - cornerRadius, winY + 1);
+                }
+            }
+
+            return framed;
+        }
+
+        private static AppSnapshot BuildPreview9950X3dSnapshot(string repoRoot, string tempRoot, bool completedTune, UiPreferences prefs)
+        {
+            AppSnapshot snap = new AppSnapshot();
+            snap.RepoRoot = repoRoot;
+            snap.DataRoot = tempRoot;
+            snap.StateDir = Path.Combine(tempRoot, "state");
+            snap.ProfilesDir = Path.Combine(tempRoot, "profiles");
+            snap.ReportsDir = Path.Combine(tempRoot, "reports");
+            snap.LogsDir = Path.Combine(tempRoot, "logs");
+            snap.IsInstalled = true;
+            snap.IsRunningFromTransientFolder = false;
+            snap.TaskManagerStartupApproved = true;
+
+            CpuIdentity live = new CpuIdentity();
+            live.CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor";
+            live.Cpuid = "178BFBFF00B40F40";
+            live.PhysicalCores = 16;
+            live.LogicalThreads = 32;
+            live.BclkMhz = 100.0;
+            live.MbVendor = "ASUSTeK COMPUTER INC.";
+            live.MbName = "ROG STRIX X870E-E GAMING WIFI";
+            live.BiosVersion = "1203";
+            live.ArchGeneration = "Zen5";
+            live.IsX3d = true;
+            live.Ccds = 2;
+            live.FusedPowerLimitW = 200;
+            live.ConfiguredPowerLimitW = completedTune ? 230 : 200;
+            live.HasNonZeroInitialCo = false;
+            live.MclkMhz = 3000.0;
+            live.UclkMhz = 3000.0;
+            live.FclkMhz = 2000.0;
+            live.VddcrSocV = 1.22;
+            live.UclkMode = "1:1";
+            live.ExpoActive = true;
+            live.CurveShaperSupported = true;
+            live.CurveShaperHasNonZero = false;
+            live.DimmCount = 2;
+            live.TotalRamGb = 64;
+            live.RamSpeedMts = 6000;
+            live.IsDualRankRam = true;
+            snap.LiveCpu = live;
+
+            HardwareInfo hw = new HardwareInfo();
+            hw.CpuName = live.CpuName;
+            hw.CodeName = "GraniteRidge";
+            hw.Cpuid = "00B40F40";
+            hw.ArchGeneration = "Zen5";
+            hw.IsX3d = true;
+            hw.Ccds = 2;
+            hw.PhysicalCores = 16;
+            hw.LogicalThreads = 32;
+            hw.MbVendor = live.MbVendor;
+            hw.MbName = live.MbName;
+            hw.BiosVersion = live.BiosVersion;
+            hw.EffectiveMaxTempC = 90.0;
+            hw.CoMax = 5;
+            hw.BclkMhz = 100.0;
+            hw.InitialFmaxMhz = 5750;
+            hw.TruePeakFmaxMhz = 5950;
+            hw.FusedPowerLimitW = 200;
+            hw.ConfiguredPowerLimitW = live.ConfiguredPowerLimitW;
+            hw.HasNonZeroInitialCo = false;
+            hw.MclkMhz = 3000.0;
+            hw.UclkMhz = 3000.0;
+            hw.FclkMhz = 2000.0;
+            hw.VddcrSocV = 1.22;
+            hw.UclkMode = "1:1";
+            hw.ExpoActive = true;
+            hw.CurveShaperSupported = true;
+            hw.CurveShaperHasNonZero = false;
+            hw.DimmCount = 2;
+            hw.TotalRamGb = 64;
+            hw.RamSpeedMts = 6000;
+            hw.IsDualRankRam = true;
+
+            snap.State.Hardware = hw;
+            snap.State.IsSampleShowcase = true;
+            snap.BiosGuide = StateService.ResolveVendorBiosGuide(hw.MbVendor, hw.MbName);
+            snap.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+
+            if (!completedTune)
+            {
+                snap.State.HasState = false;
+                snap.State.Status = "IDLE";
+                snap.HealthState = TrayHealthState.Idle;
+                snap.HealthBadgeText = "FIRST RUN";
+                snap.StartupAutoApplyEffective = false;
+                snap.HasApplyScript = false;
+            }
+            else
+            {
+                snap.State.HasState = true;
+                snap.State.Status = "COMPLETED";
+                snap.State.ProfileName = "Overnight";
+                snap.State.CurrentPhase = "Phase7_FinalBenchmarkAndReport";
+                snap.State.SafetyBufferCo = 1;
+                snap.State.UserSafetyAddCo = 0;
+                snap.State.SoakHours = 3.0;
+                snap.State.CompletedUtc = "2026-12-18T02:15:00Z";
+                snap.State.UpdatedUtc = "2026-12-18T02:15:00Z";
+                snap.State.PboEnvelope.Mode = "Motherboard (Auto)";
+                snap.State.PboEnvelope.Ppt = null;
+                snap.State.PboEnvelope.Tdc = null;
+                snap.State.PboEnvelope.Edc = null;
+                snap.State.PboEnvelope.FmaxMhz = 5950;
+                StateService.WriteTextAtomic(Path.Combine(snap.ReportsDir, "dashboard.html"), "<!doctype html><title>Undervolty</title>");
+                snap.State.SiliconLottery.Tier = "Platinum Silicon";
+                snap.State.SiliconLottery.Percentile = 91;
+                snap.State.SiliconLottery.TopPercent = 9;
+                snap.State.SiliconLottery.YourAvgCo = -23.5;
+
+                int[] cos = new int[] { -24, -28, -26, -30, -25, -27, -29, -23, -18, -22, -20, -24, -19, -21, -23, -17 };
+                StringBuilder coSum = new StringBuilder();
+                for (int i = 0; i < cos.Length; i++)
+                {
+                    int ccd = i < 8 ? 0 : 1;
+                    CoreRecord cr = new CoreRecord();
+                    cr.LogicalCore = i;
+                    cr.Ccd = ccd;
+                    cr.CcdLabel = ccd == 0 ? "CCD 0 (V-Cache)" : "CCD 1 (Freq)";
+                    cr.PhysicalSlot = i % 8;
+                    cr.CppcPerfRank = 212 - (i * 2);
+                    cr.RoughLimit = cos[i] - 4;
+                    cr.PerfKnee = cos[i] - 2;
+                    cr.DeepIsolatedLimit = cos[i] - 1;
+                    cr.CombinedLimit = cos[i] - 1;
+                    cr.DiscoveredFinalCo = cos[i];
+                    cr.UserAdjustCo = 0;
+                    cr.FinalRecommendedCo = cos[i];
+                    cr.HasVerifiedCo = true;
+                    snap.State.Cores.Add(cr);
+                    if (i > 0) coSum.Append(",");
+                    coSum.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", i, cos[i]);
+                }
+                snap.State.CoSummary = coSum.ToString();
+
+                snap.RunHistory.Add(new RunHistoryEntry
+                {
+                    Id = "9950x3d-overnight",
+                    CompletedUtc = "2026-12-18T02:15:00Z",
+                    ProfileName = "Overnight",
+                    CpuName = hw.CpuName,
+                    Cpuid = hw.Cpuid,
+                    PhysicalCores = 16,
+                    AvgFinalCo = -23.5,
+                    CoMap = snap.State.CoSummary,
+                    SoakHours = 3.0,
+                    SiliconTier = "Platinum Silicon",
+                    SiliconTopPercent = 9.0,
+                    BclkMhz = 100.0,
+                    TruePeakFmaxMhz = 5950,
+                    PeakTempC = 82.4
+                });
+                snap.RunHistory.Add(new RunHistoryEntry
+                {
+                    Id = "9950x3d-standard",
+                    CompletedUtc = "2026-12-16T21:10:00Z",
+                    ProfileName = "Standard",
+                    CpuName = hw.CpuName,
+                    Cpuid = hw.Cpuid,
+                    PhysicalCores = 16,
+                    AvgFinalCo = -21.0,
+                    CoMap = snap.State.CoSummary,
+                    SoakHours = 0.75,
+                    SiliconTier = "Gold Silicon",
+                    SiliconTopPercent = 18.0,
+                    BclkMhz = 100.0,
+                    TruePeakFmaxMhz = 5950,
+                    PeakTempC = 84.1
+                });
+
+                snap.StartupAutoApplyEffective = true;
+                snap.HasApplyScript = true;
+                snap.BootMeta.Exists = true;
+                snap.BootMeta.Installed = true;
+                snap.BootMeta.Status = "ACTIVE";
+                snap.BootMeta.LastGuardStatus = "VERIFIED_STABLE";
+                snap.BootMeta.LastVerifiedStableUtc = "2026-12-18T02:20:00Z";
+                snap.HealthState = TrayHealthState.ActiveStable;
+                snap.HealthBadgeText = "ACTIVE • -23.5 CO";
+            }
+
+            snap.AdvisorReport = HardwareAdvisor.BuildReport(snap, prefs, false);
+            return snap;
+        }
+
+        private static AppSnapshot BuildPreview8400FEclkSnapshot(string repoRoot, string tempRoot, UiPreferences prefs)
+        {
+            string vfRoot = Path.Combine(tempRoot, "vf_8400f");
+            string vfStateDir = Path.Combine(vfRoot, "state");
+            string vfProfilesDir = Path.Combine(vfRoot, "profiles");
+            Directory.CreateDirectory(vfStateDir);
+            Directory.CreateDirectory(vfProfilesDir);
+
+            // Seed 3 isolated BCLK knots (100.0, 103.5, 105.5 MHz) so Silicon V/F Memory renders live predictions!
+            StateService.WriteTextAtomic(
+                Path.Combine(vfProfilesDir, "bclk-100.json"),
+                "{\"schemaVersion\":1,\"id\":\"bclk-100\",\"name\":\"BCLK 100\",\"bclkMhz\":100.0,\"savedUtc\":\"2026-12-11T04:33:53Z\"," +
+                "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":100.0,\"completedUtc\":\"2026-12-11T04:33:52Z\"," +
+                "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"initialFmaxMhz\":4950}," +
+                "\"cores\":{\"0\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                "\"1\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                "\"2\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                "\"3\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                "\"4\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}," +
+                "\"5\":{\"roughLimit\":-37,\"deepIsolatedLimit\":-37,\"combinedLimit\":-37,\"discoveredFinalCo\":-36,\"finalRecommendedCo\":-36,\"lastFailedStageIdx\":-1}}}}");
+
+            StateService.WriteTextAtomic(
+                Path.Combine(vfProfilesDir, "bclk-103-5.json"),
+                "{\"schemaVersion\":1,\"id\":\"bclk-103-5\",\"name\":\"BCLK 103.5\",\"bclkMhz\":103.5,\"savedUtc\":\"2026-12-16T20:45:39Z\"," +
+                "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":103.5,\"completedUtc\":\"2026-12-16T16:57:18Z\"," +
+                "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"bclkMhz\":103.5,\"initialFmaxMhz\":4950,\"truePeakFmaxMhz\":5123}," +
+                "\"cores\":{\"0\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-6,\"combinedLimit\":-6,\"discoveredFinalCo\":-5,\"finalRecommendedCo\":-5,\"lastFailedStageIdx\":3}," +
+                "\"1\":{\"roughLimit\":-27,\"deepIsolatedLimit\":-20,\"combinedLimit\":-11,\"discoveredFinalCo\":-10,\"finalRecommendedCo\":-10,\"lastFailedStageIdx\":3}," +
+                "\"2\":{\"roughLimit\":-27,\"deepIsolatedLimit\":-19,\"combinedLimit\":-9,\"discoveredFinalCo\":-8,\"finalRecommendedCo\":-8,\"lastFailedStageIdx\":3}," +
+                "\"3\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-16,\"combinedLimit\":-11,\"discoveredFinalCo\":-10,\"finalRecommendedCo\":-10,\"lastFailedStageIdx\":3}," +
+                "\"4\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-18,\"combinedLimit\":-10,\"discoveredFinalCo\":-9,\"finalRecommendedCo\":-9,\"lastFailedStageIdx\":3}," +
+                "\"5\":{\"roughLimit\":-23,\"deepIsolatedLimit\":-8,\"combinedLimit\":-8,\"discoveredFinalCo\":-7,\"finalRecommendedCo\":-7,\"lastFailedStageIdx\":3}}}}");
+
+            StateService.WriteTextAtomic(
+                Path.Combine(vfProfilesDir, "bclk-105-5.json"),
+                "{\"schemaVersion\":1,\"id\":\"bclk-105-5\",\"name\":\"BCLK 105.5\",\"bclkMhz\":105.5,\"savedUtc\":\"2026-12-15T04:45:28Z\"," +
+                "\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"tuningProfile\":\"Overnight\"," +
+                "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"bclkMhz\":105.5,\"completedUtc\":\"2026-12-14T22:51:18Z\"," +
+                "\"hardware\":{\"cpuName\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"physicalCores\":6,\"bclkMhz\":105.5,\"initialFmaxMhz\":4950,\"truePeakFmaxMhz\":5222}," +
+                "\"cores\":{\"0\":{\"roughLimit\":-4,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                "\"1\":{\"roughLimit\":-20,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                "\"2\":{\"roughLimit\":-12,\"deepIsolatedLimit\":15,\"combinedLimit\":15,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":0}," +
+                "\"3\":{\"roughLimit\":-14,\"deepIsolatedLimit\":14,\"combinedLimit\":14,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":3}," +
+                "\"4\":{\"roughLimit\":-15,\"deepIsolatedLimit\":10,\"combinedLimit\":10,\"discoveredFinalCo\":11,\"finalRecommendedCo\":11,\"lastFailedStageIdx\":3}," +
+                "\"5\":{\"roughLimit\":-10,\"deepIsolatedLimit\":15,\"combinedLimit\":15,\"discoveredFinalCo\":15,\"finalRecommendedCo\":15,\"lastFailedStageIdx\":3}}}}");
+
+            AppSnapshot snap = new AppSnapshot();
+            snap.RepoRoot = repoRoot;
+            snap.DataRoot = vfRoot;
+            snap.StateDir = vfStateDir;
+            snap.ProfilesDir = vfProfilesDir;
+            snap.ReportsDir = Path.Combine(tempRoot, "reports");
+            snap.LogsDir = Path.Combine(tempRoot, "logs");
+            snap.IsInstalled = true;
+            snap.IsRunningFromTransientFolder = false;
+            snap.TaskManagerStartupApproved = true;
+
+            CpuIdentity live = new CpuIdentity();
+            live.CpuName = "AMD Ryzen 5 8400F 6-Core Processor";
+            live.Cpuid = "178BFBFF00A70F52";
+            live.PhysicalCores = 6;
+            live.LogicalThreads = 12;
+            live.BclkMhz = 104.0;
+            live.MbVendor = "ASUSTeK COMPUTER INC.";
+            live.MbName = "ROG STRIX X870E-E GAMING WIFI";
+            live.BiosVersion = "1203";
+            live.ArchGeneration = "Zen4";
+            live.IsX3d = false;
+            live.Ccds = 1;
+            live.FusedPowerLimitW = 88;
+            live.ConfiguredPowerLimitW = 125;
+            live.HasNonZeroInitialCo = false;
+            live.MclkMhz = 2700.0;
+            live.UclkMhz = 2700.0;
+            live.FclkMhz = 2000.0;
+            live.VddcrSocV = 1.20;
+            live.UclkMode = "1:1";
+            live.ExpoActive = true;
+            live.CurveShaperSupported = false;
+            live.CurveShaperHasNonZero = false;
+            live.DimmCount = 2;
+            live.TotalRamGb = 64;
+            live.RamSpeedMts = 5400;
+            live.IsDualRankRam = true;
+            snap.LiveCpu = live;
+
+            HardwareInfo hw = new HardwareInfo();
+            hw.CpuName = live.CpuName;
+            hw.CodeName = "Phoenix";
+            hw.Cpuid = "00A70F52";
+            hw.ArchGeneration = "Zen4";
+            hw.IsX3d = false;
+            hw.Ccds = 1;
+            hw.PhysicalCores = 6;
+            hw.LogicalThreads = 12;
+            hw.MbVendor = live.MbVendor;
+            hw.MbName = live.MbName;
+            hw.BiosVersion = live.BiosVersion;
+            hw.EffectiveMaxTempC = 92.0;
+            hw.CoMax = 15;
+            hw.BclkMhz = 104.0;
+            hw.InitialFmaxMhz = 4950;
+            hw.TruePeakFmaxMhz = 5148;
+            hw.FusedPowerLimitW = 88;
+            hw.ConfiguredPowerLimitW = 125;
+            hw.HasNonZeroInitialCo = false;
+            hw.MclkMhz = 2700.0;
+            hw.UclkMhz = 2700.0;
+            hw.FclkMhz = 2000.0;
+            hw.VddcrSocV = 1.20;
+            hw.UclkMode = "1:1";
+            hw.ExpoActive = true;
+            hw.CurveShaperSupported = false;
+            hw.CurveShaperHasNonZero = false;
+            hw.DimmCount = 2;
+            hw.TotalRamGb = 64;
+            hw.RamSpeedMts = 5400;
+            hw.IsDualRankRam = true;
+
+            snap.State.HasState = true;
+            snap.State.IsSampleShowcase = true;
+            snap.State.Status = "COMPLETED";
+            snap.State.ProfileName = "Overnight";
+            snap.State.CurrentPhase = "Phase7_FinalBenchmarkAndReport";
+            snap.State.SafetyBufferCo = 1;
+            snap.State.UserSafetyAddCo = 0;
+            snap.State.SoakHours = 3.0;
+            snap.State.AllCoreOpsPerSec = 37120.0;
+            snap.State.PeakTempC = 74.2;
+            snap.State.CompletedUtc = "2026-12-18T01:42:00Z";
+            snap.State.UpdatedUtc = "2026-12-18T01:42:00Z";
+            snap.State.Hardware = hw;
+            snap.State.PboEnvelope.Mode = "ThermalStepped_73W";
+            snap.State.PboEnvelope.Ppt = 73;
+            snap.State.PboEnvelope.Tdc = null;
+            snap.State.PboEnvelope.Edc = null;
+            snap.State.PboEnvelope.FmaxMhz = 4950;
+            snap.State.Progress.PhaseIndex = 7;
+            snap.State.Progress.TotalPhases = 8;
+            snap.State.Progress.PercentComplete = 100.0;
+            snap.State.Progress.EtaText = "Completed";
+            snap.State.Progress.ActiveStageLabel = "104.0 MHz • -3.5 CO Verified";
+            snap.State.SiliconLottery.IsEclkOverclock = true;
+            snap.State.SiliconLottery.BclkMhz = 104.0;
+            snap.State.SiliconLottery.Equiv100AvgCo = -36.0;
+            snap.State.SiliconLottery.Percentile = 92;
+            snap.State.SiliconLottery.TopPercent = 8;
+            snap.State.SiliconLottery.YourAvgCo = -3.5;
+            snap.State.SiliconLottery.Tier = "eCLK Overclock (104.0 MHz)";
+
+            // 6 cores averaging exactly -3.5 CO: (-1 -5 -4 -5 -4 -2) = -21 / 6 = -3.5
+            int[] finalCos = new int[] { -1, -5, -4, -5, -4, -2 };
+            int[] roughCos = new int[] { -14, -22, -20, -21, -22, -16 };
+            int[] deepCos = new int[] { -2, -7, -6, -7, -6, -3 };
+            int[] combCos = new int[] { -2, -6, -5, -6, -5, -3 };
+            int[] ranks = new int[] { 208, 204, 196, 200, 192, 188 };
+            StringBuilder coSum = new StringBuilder();
+            for (int i = 0; i < finalCos.Length; i++)
+            {
+                CoreRecord cr = new CoreRecord();
+                cr.LogicalCore = i;
+                cr.Ccd = 0;
+                cr.CcdLabel = "CCD 0";
+                cr.PhysicalSlot = i;
+                cr.CppcPerfRank = ranks[i];
+                cr.RoughLimit = roughCos[i];
+                cr.PerfKnee = deepCos[i];
+                cr.DeepIsolatedLimit = deepCos[i];
+                cr.CombinedLimit = combCos[i];
+                cr.DiscoveredFinalCo = finalCos[i];
+                cr.UserAdjustCo = 0;
+                cr.FinalRecommendedCo = finalCos[i];
+                cr.HasVerifiedCo = true;
+                snap.State.Cores.Add(cr);
+                if (i > 0) coSum.Append(",");
+                coSum.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", i, finalCos[i]);
+            }
+            snap.State.CoSummary = coSum.ToString();
+
+            snap.BiosGuide = StateService.ResolveVendorBiosGuide(hw.MbVendor, hw.MbName);
+            snap.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+            snap.StartupAutoApplyEffective = true;
+            snap.HasApplyScript = true;
+            snap.CanDeepenRecommended = true;
+            snap.NextRecommendedProfile = "FullWeek";
+            snap.BootMeta.Exists = true;
+            snap.BootMeta.Installed = true;
+            snap.BootMeta.Status = "ACTIVE";
+            snap.BootMeta.LastGuardStatus = "VERIFIED_STABLE";
+            snap.BootMeta.LastVerifiedStableUtc = "2026-12-18T01:45:00Z";
+            snap.HealthState = TrayHealthState.ActiveStable;
+            snap.HealthBadgeText = "ACTIVE • -3.5 CO";
+
+            snap.SiliconModel = SiliconPredictor.BuildModelFromDataRoot(
+                vfRoot,
+                vfStateDir,
+                vfProfilesDir,
+                live,
+                104.0,
+                -50,
+                15,
+                4950,
+                false);
+
+            snap.RecentEvents.Add(new LogEventEntry
+            {
+                TimestampUtc = "2026-12-18T01:42:00Z",
+                Level = "SUCCESS",
+                Phase = "Phase7",
+                Message = "Overnight complete @ 104.0 MHz (-3.5 CO avg, 0 WHEA)."
+            });
+            snap.RecentEvents.Add(new LogEventEntry
+            {
+                TimestampUtc = "2026-12-18T01:40:12Z",
+                Level = "INFO",
+                Phase = "Phase7",
+                Message = "All-Core Bench +6.5% (34,850 -> 37,120 ops/s, 74.2C)."
+            });
+            snap.RecentEvents.Add(new LogEventEntry
+            {
+                TimestampUtc = "2026-12-18T01:38:05Z",
+                Level = "SUCCESS",
+                Phase = "Phase6",
+                Message = "3.00h mixed idle/transient/AVX2 soak passed cleanly."
+            });
+            snap.RecentEvents.Add(new LogEventEntry
+            {
+                TimestampUtc = "2026-12-17T22:37:50Z",
+                Level = "INFO",
+                Phase = "Phase5",
+                Message = "Combined stability passed: 0:-1 1:-5 2:-4 3:-5 4:-4 5:-2."
+            });
+            snap.RecentEvents.Add(new LogEventEntry
+            {
+                TimestampUtc = "2026-12-17T21:14:22Z",
+                Level = "INFO",
+                Phase = "Phase4",
+                Message = "Silicon Memory seeded 6 cores from 3 speeds (0 crashes)."
+            });
+
+            snap.AdvisorReport = HardwareAdvisor.BuildReport(snap, prefs, false);
+            return snap;
         }
 
         private static int RunScreenshotMode(string repoRoot, string stateDirOverride, string pngPath, int tabIndex)

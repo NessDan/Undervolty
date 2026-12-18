@@ -8,6 +8,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
 
 namespace Undervolty.App
 {
@@ -1504,6 +1505,375 @@ namespace Undervolty.App
                     argDeepenSmartOff.IndexOf("-UpgradeFromPrevious", StringComparison.Ordinal) >= 0 &&
                     argDeepenSmartOff.IndexOf("-IgnoreSiliconHistory", StringComparison.Ordinal) < 0,
                     "v280_ignore_silicon_history_launch_arg_toggle");
+
+                // 34. v3 HardwareAdvisor across 4 distinct AM5 profiles (7800X3D+MSI, 9800X3D+Gigabyte, 8400F+ASUS X870E-E, 9950X3D+ASUS X870E-E)
+                // 34a. 7800X3D + MSI MAG B650 TOMAHAWK (no +200 MHz step, sync BCLK warning & 100 MHz safe info)
+                AppSnapshot snap7800SyncWarn = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 7 7800X3D 8-Core Processor", "Zen4", true, 1, 8,
+                    "Micro-Star International Co., Ltd.", "MAG B650 TOMAHAWK WIFI",
+                    100.6, "1:1", 3000.0, 3000.0, 2000.0, 1.21, 2, 32, 6000, false, false, false,
+                    "BIOS_Current", null, 87.0);
+                HardwareAdvisorReport rep7800Warn = HardwareAdvisor.BuildReport(snap7800SyncWarn, new UiPreferences(), false);
+                AdvisorUnlockItem u7800EclkWarn = rep7800Warn.FindUnlock(HardwareAdvisor.UnlockIdAsyncEclk);
+                AdvisorUnlockItem u7800Pbo = rep7800Warn.FindUnlock(HardwareAdvisor.UnlockIdPboPower);
+                AdvisorUnlockItem u7800Cs = rep7800Warn.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+                OnboardingChecklistStep s7800Pbo = FindOnboardingStep(rep7800Warn, HardwareAdvisor.StepIdPboBoost);
+                string qr7800Offline = HardwareAdvisor.BuildBiosPocketQrPayload(snap7800SyncWarn, rep7800Warn, null);
+                bool[,] qr7800Mat = QrMatrix.Encode(qr7800Offline);
+
+                AppSnapshot snap7800Stock = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 7 7800X3D 8-Core Processor", "Zen4", true, 1, 8,
+                    "Micro-Star International Co., Ltd.", "MAG B650 TOMAHAWK WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.21, 2, 32, 6000, false, false, false,
+                    "BIOS_Current", null, 87.0);
+                HardwareAdvisorReport rep7800Stock = HardwareAdvisor.BuildReport(snap7800Stock, new UiPreferences(), false);
+                AdvisorUnlockItem u7800EclkStock = rep7800Stock.FindUnlock(HardwareAdvisor.UnlockIdAsyncEclk);
+
+                check(
+                    !rep7800Warn.SupportsFmaxBoostOverride &&
+                    !rep7800Warn.IsZen5 &&
+                    !rep7800Warn.IsDualCcdX3d &&
+                    !rep7800Warn.HasAsyncEclk &&
+                    string.Equals(rep7800Warn.MbVendor, "MSI", StringComparison.Ordinal) &&
+                    rep7800Warn.Unlocks.Count == 5 &&
+                    rep7800Warn.OnboardingSteps.Count == 3 &&
+                    u7800EclkWarn != null &&
+                    string.Equals(u7800EclkWarn.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    u7800EclkWarn.ShortSummary.IndexOf("NVMe", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    u7800EclkStock != null &&
+                    string.Equals(u7800EclkStock.Status, AdvisorUnlockItem.StatusSafeInfo, StringComparison.Ordinal) &&
+                    u7800Pbo != null && string.Equals(u7800Pbo.BadgeText, "Locked FMax", StringComparison.Ordinal) &&
+                    u7800Cs != null && string.Equals(u7800Cs.Status, AdvisorUnlockItem.StatusSafeInfo, StringComparison.Ordinal) &&
+                    s7800Pbo != null &&
+                    s7800Pbo.TargetValuePill.IndexOf("+200", StringComparison.Ordinal) < 0 &&
+                    s7800Pbo.BreadcrumbPills.Length > 0 && string.Equals(s7800Pbo.BreadcrumbPills[0], "OC", StringComparison.Ordinal) &&
+                    qr7800Offline.IndexOf("No+200", StringComparison.Ordinal) >= 0 &&
+                    qr7800Mat != null && qr7800Mat.GetLength(0) <= 41,
+                    "v3_advisor_7800x3d_msi_locked_fmax_and_sync_bclk_warning");
+
+                // 34b. 9800X3D + Gigabyte (1:2 UCLK penalty warning + Zen 5 Curve Shaper + unlocked +200 MHz)
+                AppSnapshot snap9800Gb = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 7 9800X3D 8-Core Processor", "Zen5", true, 1, 8,
+                    "Gigabyte Technology Co., Ltd.", "B650E AORUS ELITE AX ICE",
+                    100.0, "1:2", 3200.0, 1600.0, 2000.0, 1.24, 2, 32, 6400, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                HardwareAdvisorReport rep9800Gb = HardwareAdvisor.BuildReport(snap9800Gb, new UiPreferences(), false);
+                AdvisorUnlockItem u9800Ram = rep9800Gb.FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
+                AdvisorUnlockItem u9800Cs = rep9800Gb.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+                OnboardingChecklistStep s9800Ram = FindOnboardingStep(rep9800Gb, HardwareAdvisor.StepIdRamExpo);
+                OnboardingChecklistStep s9800Pbo = FindOnboardingStep(rep9800Gb, HardwareAdvisor.StepIdPboBoost);
+                check(
+                    rep9800Gb.IsZen5 &&
+                    rep9800Gb.IsX3d &&
+                    !rep9800Gb.IsDualCcdX3d &&
+                    rep9800Gb.SupportsFmaxBoostOverride &&
+                    rep9800Gb.HasUclkPenalty &&
+                    string.Equals(rep9800Gb.UclkMode, "1:2", StringComparison.Ordinal) &&
+                    string.Equals(rep9800Gb.MbVendor, "Gigabyte", StringComparison.Ordinal) &&
+                    rep9800Gb.CurveShaperSupported &&
+                    rep9800Gb.Unlocks.Count == 5 &&
+                    rep9800Gb.OnboardingSteps.Count == 3 &&
+                    u9800Ram != null && string.Equals(u9800Ram.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    u9800Ram.BadgeText.IndexOf("1:2", StringComparison.Ordinal) >= 0 &&
+                    u9800Cs != null && string.Equals(u9800Cs.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
+                    s9800Ram != null && string.Equals(s9800Ram.LiveVerifyStatus, OnboardingChecklistStep.VerifyActionNeeded, StringComparison.Ordinal) &&
+                    s9800Ram.BreadcrumbPills.Length > 0 && string.Equals(s9800Ram.BreadcrumbPills[0], "Tweaker", StringComparison.Ordinal) &&
+                    s9800Pbo != null && s9800Pbo.TargetValuePill.IndexOf("+200 MHz", StringComparison.Ordinal) >= 0,
+                    "v3_advisor_9800x3d_gigabyte_uclk_1to2_warning_and_zen5_curve_shaper");
+
+                // 34c. 8400F + ASUS X870E-E (Async eCLK detected + 73W thermal PPT uncap toggle + Apply-FinalOverclock.ps1 rewrite + UI button)
+                string pptTestRoot = Path.Combine(tempRoot, "v3_ppt_uncap_8400f");
+                string pptStateDir = Path.Combine(pptTestRoot, "state");
+                string pptReportsDir = Path.Combine(pptTestRoot, "reports");
+                Directory.CreateDirectory(pptStateDir);
+                Directory.CreateDirectory(pptReportsDir);
+                string pptApplyPath = Path.Combine(pptReportsDir, "Apply-FinalOverclock.ps1");
+                StateService.WriteTextAtomic(
+                    pptApplyPath,
+                    "& $smuCtl set-pbo --ppt 73 --tctl 92\r\n" +
+                    "& $smuCtl set-co --map \"0:-1,1:-5,2:-4,3:-5,4:-4,5:-2\"\r\n");
+
+                AppSnapshot snap8400Asus = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    104.0, "1:1", 2700.0, 2700.0, 2000.0, 1.20, 2, 64, 5400, false, false, false,
+                    "ThermalStepped_73W", 73, 92.0);
+                snap8400Asus.DataRoot = pptTestRoot;
+                snap8400Asus.StateDir = pptStateDir;
+                snap8400Asus.ReportsDir = pptReportsDir;
+                snap8400Asus.State.HasState = true;
+                snap8400Asus.State.Status = "COMPLETED";
+                snap8400Asus.State.Cores.Add(new CoreRecord { LogicalCore = 0, DiscoveredFinalCo = -1, FinalRecommendedCo = -1, HasVerifiedCo = true });
+                snap8400Asus.State.Cores.Add(new CoreRecord { LogicalCore = 1, DiscoveredFinalCo = -5, FinalRecommendedCo = -5, HasVerifiedCo = true });
+                UiPreferences pptPrefsOff = new UiPreferences();
+                pptPrefsOff.IgnoreThermalPptCapOnApply = false;
+                HardwareAdvisorReport rep8400Capped = HardwareAdvisor.BuildReport(snap8400Asus, pptPrefsOff, false);
+                snap8400Asus.AdvisorReport = rep8400Capped;
+                AdvisorUnlockItem u8400Eclk = rep8400Capped.FindUnlock(HardwareAdvisor.UnlockIdAsyncEclk);
+                AdvisorUnlockItem u8400PboCapped = rep8400Capped.FindUnlock(HardwareAdvisor.UnlockIdPboPower);
+
+                string pptErr;
+                bool uncapOk = StateService.SetIgnoreThermalPptCapAndApply(snap8400Asus, true, false, out pptErr);
+                string scriptUncapped = File.ReadAllText(pptApplyPath, Encoding.UTF8);
+                UiPreferences pptPrefsAfterUncap = StateService.LoadUiPreferences(pptStateDir);
+                HardwareAdvisorReport rep8400Uncapped = HardwareAdvisor.BuildReport(snap8400Asus, pptPrefsAfterUncap, false);
+                AdvisorUnlockItem u8400PboUncapped = rep8400Uncapped.FindUnlock(HardwareAdvisor.UnlockIdPboPower);
+
+                bool recapOk = StateService.SetIgnoreThermalPptCapAndApply(snap8400Asus, false, false, out pptErr);
+                string scriptRecapped = File.ReadAllText(pptApplyPath, Encoding.UTF8);
+
+                bool pptUiBtnCappedOk = false;
+                bool pptUiBtnUncappedOk = false;
+                using (MainForm pptForm = new MainForm(resolvedRepo, pptStateDir, true, true))
+                {
+                    pptForm.ApplyCustomSnapshotForPreview(snap8400Asus, pptPrefsOff);
+                    pptForm.SelectTab(0);
+                    RunOffscreenFormAction(pptForm, delegate()
+                    {
+                        pptUiBtnCappedOk = pptForm.IsThermalPptUnlockButtonVisible &&
+                            pptForm.ThermalPptUnlockButtonText.IndexOf("73W Cap", StringComparison.Ordinal) >= 0 &&
+                            pptForm.ThermalPptUnlockButtonText.IndexOf("Unlock Auto", StringComparison.Ordinal) >= 0;
+                    });
+
+                    snap8400Asus.AdvisorReport = rep8400Uncapped;
+                    pptForm.ApplyCustomSnapshotForPreview(snap8400Asus, pptPrefsAfterUncap);
+                    pptForm.SelectTab(0);
+                    RunOffscreenFormAction(pptForm, delegate()
+                    {
+                        pptUiBtnUncappedOk = pptForm.IsThermalPptUnlockButtonVisible &&
+                            pptForm.ThermalPptUnlockButtonText.IndexOf("Auto (Full Board)", StringComparison.Ordinal) >= 0;
+                    });
+                }
+
+                check(
+                    rep8400Capped.HasAsyncEclk &&
+                    rep8400Capped.IsEclkActive &&
+                    u8400Eclk != null && string.Equals(u8400Eclk.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    rep8400Capped.HasThermalPptCap &&
+                    rep8400Capped.ThermalPptCapW == 73 &&
+                    !rep8400Capped.ThermalPptCapBypassed &&
+                    u8400PboCapped != null && string.Equals(u8400PboCapped.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    uncapOk &&
+                    pptPrefsAfterUncap.IgnoreThermalPptCapOnApply &&
+                    scriptUncapped.IndexOf("--ppt 73", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    scriptUncapped.IndexOf("--tctl 92", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    rep8400Uncapped.ThermalPptCapBypassed &&
+                    u8400PboUncapped != null && string.Equals(u8400PboUncapped.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    recapOk &&
+                    scriptRecapped.IndexOf("--ppt 73", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    pptUiBtnCappedOk &&
+                    pptUiBtnUncappedOk,
+                    "v3_advisor_8400f_asus_x870ee_async_eclk_and_73w_thermal_ppt_uncap_toggle");
+
+                // 34d. 9950X3D + ASUS X870E-E (Dual-CCD 3D V-Cache + Zen 5 Curve Shaper + 4-step BIOS checklist + Pocket QR)
+                AppSnapshot snap9950Asus = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.22, 2, 64, 6000, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                HardwareAdvisorReport rep9950 = HardwareAdvisor.BuildReport(snap9950Asus, new UiPreferences(), false);
+                AdvisorUnlockItem u9950Eclk = rep9950.FindUnlock(HardwareAdvisor.UnlockIdAsyncEclk);
+                AdvisorUnlockItem u9950X3d = rep9950.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                AdvisorUnlockItem u9950Cs = rep9950.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+                OnboardingChecklistStep s9950Cppc = FindOnboardingStep(rep9950, HardwareAdvisor.StepIdCppcDriver);
+                string qr9950Lan = HardwareAdvisor.BuildBiosPocketQrPayload(snap9950Asus, rep9950, "http://192.168.1.66:8484");
+                string qr9950Off = HardwareAdvisor.BuildBiosPocketQrPayload(snap9950Asus, rep9950, null);
+                bool[,] qr9950OffMat = QrMatrix.Encode(qr9950Off);
+                check(
+                    rep9950.IsZen5 &&
+                    rep9950.IsX3d &&
+                    rep9950.IsDualCcdX3d &&
+                    rep9950.SupportsFmaxBoostOverride &&
+                    rep9950.HasAsyncEclk &&
+                    !rep9950.IsEclkActive &&
+                    rep9950.CurveShaperSupported &&
+                    rep9950.Unlocks.Count == 5 &&
+                    rep9950.OnboardingSteps.Count == 4 &&
+                    u9950Eclk != null && string.Equals(u9950Eclk.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
+                    u9950X3d != null && string.Equals(u9950X3d.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
+                    u9950Cs != null && string.Equals(u9950Cs.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
+                    s9950Cppc != null &&
+                    s9950Cppc.StepNumber == 4 &&
+                    string.Equals(s9950Cppc.TargetValuePill, "Driver", StringComparison.Ordinal) &&
+                    s9950Cppc.BreadcrumbPills.Length >= 3 &&
+                    string.Equals(qr9950Lan, "http://192.168.1.66:8484/?view=bios", StringComparison.Ordinal) &&
+                    Encoding.UTF8.GetByteCount(qr9950Off) <= 130 &&
+                    qr9950Off.IndexOf("4)CPPC=Driver", StringComparison.Ordinal) >= 0 &&
+                    qr9950OffMat != null && qr9950OffMat.GetLength(0) <= 41,
+                    "v3_advisor_9950x3d_asus_dual_ccd_vcache_zen5_shaper_and_4step_checklist");
+
+                // 35. v3 Untuned snapshot auto-opens Setup Guide; completed snapshot opens My Curve; dismissed stays on My Curve
+                string v3UntunedDir = Path.Combine(tempRoot, "v3_auto_untuned");
+                Directory.CreateDirectory(v3UntunedDir);
+                bool untunedOpensGuide = false;
+                using (MainForm fUntuned = new MainForm(resolvedRepo, v3UntunedDir, false, true))
+                {
+                    untunedOpensGuide = fUntuned.IsGuidedSetupVisible;
+                }
+
+                string v3CompletedDir = Path.Combine(tempRoot, "v3_auto_completed");
+                Directory.CreateDirectory(v3CompletedDir);
+                string compLiveJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"safetyBufferCo\":2,\"userSafetyAddCo\":0,\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false,\"effectiveMaxTempC\":92}},\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"discoveredFinalCo\":-20,\"finalRecommendedCo\":-20}}}}}}",
+                    escapedCpu,
+                    liveCpuNow.Cpuid ?? string.Empty,
+                    liveCpuNow.PhysicalCores > 0 ? liveCpuNow.PhysicalCores : 6);
+                StateService.WriteTextAtomic(Path.Combine(v3CompletedDir, "state.json"), compLiveJson);
+                bool completedOpensCurve = false;
+                using (MainForm fComp = new MainForm(resolvedRepo, v3CompletedDir, false, true))
+                {
+                    completedOpensCurve = !fComp.IsGuidedSetupVisible;
+                }
+
+                UiPreferences dismissedPrefs = new UiPreferences();
+                dismissedPrefs.OnboardingDismissed = true;
+                StateService.SaveUiPreferences(v3UntunedDir, dismissedPrefs);
+                bool dismissedOpensCurve = false;
+                using (MainForm fDismissed = new MainForm(resolvedRepo, v3UntunedDir, false, true))
+                {
+                    dismissedOpensCurve = !fDismissed.IsGuidedSetupVisible;
+                }
+                check(untunedOpensGuide && completedOpensCurve && dismissedOpensCurve, "v3_untuned_opens_setup_guide_and_completed_opens_my_curve");
+
+                // 36. v3 Simple vs Expert mode toggle persists to ui_preferences.json and updates Tab 1 view visibility cleanly
+                string v3ModeDir = Path.Combine(tempRoot, "v3_mode_toggle");
+                Directory.CreateDirectory(v3ModeDir);
+                StateService.WriteTextAtomic(Path.Combine(v3ModeDir, "state.json"), compLiveJson);
+                bool modeDefaultSimple = false;
+                bool simpleHidesExpertControls = false;
+                bool expertShowsControlsAndPersists = false;
+                bool relaunchRestoresExpert = false;
+                bool switchBackToSimplePersists = false;
+
+                using (MainForm fMode = new MainForm(resolvedRepo, v3ModeDir, false, true))
+                {
+                    modeDefaultSimple = string.Equals(fMode.CurrentExperienceMode, UiPreferences.ExperienceModeSimple, StringComparison.Ordinal);
+                    fMode.SelectTab(1);
+                    RunOffscreenFormAction(fMode, delegate()
+                    {
+                        Control abBtn = FindChildByText(fMode, "Run A/B Bench");
+                        SpeedProfileCard fwCard = FindSpeedCardByProfileKey(fMode, "FullWeek");
+                        simpleHidesExpertControls = (abBtn != null && !abBtn.Visible) && (fwCard != null && !fwCard.Visible);
+                    });
+
+                    fMode.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                    UiPreferences persistedExp = StateService.LoadUiPreferences(v3ModeDir);
+                    RunOffscreenFormAction(fMode, delegate()
+                    {
+                        Control abBtn = FindChildByText(fMode, "Run A/B Bench");
+                        SpeedProfileCard fwCard = FindSpeedCardByProfileKey(fMode, "FullWeek");
+                        expertShowsControlsAndPersists =
+                            string.Equals(fMode.CurrentExperienceMode, UiPreferences.ExperienceModeExpert, StringComparison.Ordinal) &&
+                            string.Equals(persistedExp.ExperienceMode, UiPreferences.ExperienceModeExpert, StringComparison.Ordinal) &&
+                            (abBtn != null && abBtn.Visible) &&
+                            (fwCard != null && fwCard.Visible);
+                    });
+                }
+
+                using (MainForm fModeReopen = new MainForm(resolvedRepo, v3ModeDir, false, true))
+                {
+                    relaunchRestoresExpert = string.Equals(fModeReopen.CurrentExperienceMode, UiPreferences.ExperienceModeExpert, StringComparison.Ordinal);
+                    fModeReopen.SelectTab(1);
+                    fModeReopen.SetExperienceMode(UiPreferences.ExperienceModeSimple);
+                    UiPreferences persistedSimple = StateService.LoadUiPreferences(v3ModeDir);
+                    RunOffscreenFormAction(fModeReopen, delegate()
+                    {
+                        Control abBtn = FindChildByText(fModeReopen, "Run A/B Bench");
+                        SpeedProfileCard fwCard = FindSpeedCardByProfileKey(fModeReopen, "FullWeek");
+                        switchBackToSimplePersists =
+                            string.Equals(fModeReopen.CurrentExperienceMode, UiPreferences.ExperienceModeSimple, StringComparison.Ordinal) &&
+                            string.Equals(persistedSimple.ExperienceMode, UiPreferences.ExperienceModeSimple, StringComparison.Ordinal) &&
+                            (abBtn != null && !abBtn.Visible) &&
+                            (fwCard != null && !fwCard.Visible);
+                    });
+                }
+                check(
+                    modeDefaultSimple &&
+                    simpleHidesExpertControls &&
+                    expertShowsControlsAndPersists &&
+                    relaunchRestoresExpert &&
+                    switchBackToSimplePersists,
+                    "v3_simple_vs_expert_mode_persistence_and_visibility");
+
+                // 37. v3 Offscreen render of GuidedSetup, Simple, Expert, and BIOS & Unlocks + Win11 dark chrome frame leaks <= 2 GDI handles
+                string v3RenderDir = Path.Combine(tempRoot, "v3_render_gdi");
+                Directory.CreateDirectory(v3RenderDir);
+                UiPreferences v3SimplePrefs = new UiPreferences { ExperienceMode = UiPreferences.ExperienceModeSimple };
+                UiPreferences v3ExpertPrefs = new UiPreferences { ExperienceMode = UiPreferences.ExperienceModeExpert };
+                snap9950Asus.State.IsSampleShowcase = true;
+                snap9950Asus.State.HasState = true;
+                snap9950Asus.State.Status = "COMPLETED";
+                snap9950Asus.State.Cores.Add(new CoreRecord { LogicalCore = 0, Ccd = 0, CcdLabel = "CCD 0 (V-Cache)", DiscoveredFinalCo = -24, FinalRecommendedCo = -24, HasVerifiedCo = true });
+                snap9950Asus.State.Cores.Add(new CoreRecord { LogicalCore = 8, Ccd = 1, CcdLabel = "CCD 1 (Freq)", DiscoveredFinalCo = -18, FinalRecommendedCo = -18, HasVerifiedCo = true });
+                snap9950Asus.AdvisorReport = HardwareAdvisor.BuildReport(snap9950Asus, v3SimplePrefs, false);
+
+                // Warm up one offscreen render before measuring GDI delta
+                using (MainForm warmForm = new MainForm(resolvedRepo, v3RenderDir, true, true))
+                {
+                    warmForm.ApplyCustomSnapshotForPreview(snap9950Asus, v3SimplePrefs);
+                    warmForm.ShowGuidedSetup();
+                    using (Bitmap warmBmp = warmForm.RenderFullScreenshotBitmap())
+                    using (Bitmap warmFrame = Program.RenderWin11DarkChromeFrame(warmBmp, warmForm.Text, DarkTheme.AccentCyan))
+                    {
+                        if (warmFrame.Width < 1140 || warmFrame.Height < 760)
+                        {
+                            throw new InvalidOperationException("Framed preview below 1140x760.");
+                        }
+                    }
+                }
+
+                uint gdiV3Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v3GuidedRenderOk = false;
+                bool v3SimpleRenderOk = false;
+                bool v3ExpertRenderOk = false;
+                bool v3BiosRenderOk = false;
+                bool v3FramedRenderOk = false;
+                using (MainForm v3Form = new MainForm(resolvedRepo, v3RenderDir, true, true))
+                {
+                    v3Form.ApplyCustomSnapshotForPreview(snap9950Asus, v3SimplePrefs);
+                    v3Form.ShowGuidedSetup();
+                    using (Bitmap bGuided = v3Form.RenderFullScreenshotBitmap())
+                    using (Bitmap bFramed = Program.RenderWin11DarkChromeFrame(bGuided, v3Form.Text, DarkTheme.AccentCyan))
+                    {
+                        v3GuidedRenderOk = HasRenderedUiContent(bGuided);
+                        v3FramedRenderOk = bFramed.Width >= 1140 && bFramed.Height >= 760;
+                    }
+
+                    v3Form.SelectTab(0);
+                    using (Bitmap bSimpleTab0 = v3Form.RenderFullScreenshotBitmap())
+                    {
+                        v3Form.SelectTab(1);
+                        using (Bitmap bSimpleTab1 = v3Form.RenderFullScreenshotBitmap())
+                        {
+                            v3SimpleRenderOk = HasRenderedUiContent(bSimpleTab0) && HasRenderedUiContent(bSimpleTab1);
+                        }
+                    }
+
+                    v3Form.ApplyCustomSnapshotForPreview(snap9950Asus, v3ExpertPrefs);
+                    v3Form.SelectTab(1);
+                    using (Bitmap bExpertTab1 = v3Form.RenderFullScreenshotBitmap())
+                    {
+                        v3ExpertRenderOk = HasRenderedUiContent(bExpertTab1);
+                    }
+
+                    v3Form.ApplyCustomSnapshotForPreview(snap9950Asus, v3SimplePrefs);
+                    v3Form.SelectTab(3);
+                    using (Bitmap bBiosTab3 = v3Form.RenderFullScreenshotBitmap())
+                    {
+                        v3BiosRenderOk = HasRenderedUiContent(bBiosTab3);
+                    }
+                }
+                uint gdiV3After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV3Delta = (int)gdiV3After - (int)gdiV3Before;
+                check(
+                    v3GuidedRenderOk &&
+                    v3SimpleRenderOk &&
+                    v3ExpertRenderOk &&
+                    v3BiosRenderOk &&
+                    v3FramedRenderOk &&
+                    gdiV3Delta <= 2,
+                    "v3_offscreen_render_guided_simple_expert_bios_no_gdi_leak");
             }
             catch (Exception ex)
             {
@@ -1541,6 +1911,174 @@ namespace Undervolty.App
             string json = StateService.CreateSerializer().Serialize(result);
             Console.WriteLine(json);
             return ok ? 0 : 1;
+        }
+
+        private static AppSnapshot BuildAdvisorTestSnapshot(
+            string cpuName,
+            string archGen,
+            bool isX3d,
+            int ccds,
+            int physCores,
+            string mbVendor,
+            string mbName,
+            double bclkMhz,
+            string uclkMode,
+            double mclkMhz,
+            double uclkMhz,
+            double fclkMhz,
+            double vddcrSocV,
+            int dimmCount,
+            int totalRamGb,
+            int ramSpeedMts,
+            bool? hasNonZeroCo,
+            bool curveShaperSupported,
+            bool curveShaperHasNonZero,
+            string pboMode,
+            int? pboPpt,
+            double effMaxTempC)
+        {
+            AppSnapshot snap = new AppSnapshot();
+            snap.LiveCpu.CpuName = cpuName;
+            snap.LiveCpu.ArchGeneration = archGen;
+            snap.LiveCpu.IsX3d = isX3d;
+            snap.LiveCpu.Ccds = ccds;
+            snap.LiveCpu.PhysicalCores = physCores;
+            snap.LiveCpu.LogicalThreads = physCores * 2;
+            snap.LiveCpu.MbVendor = mbVendor;
+            snap.LiveCpu.MbName = mbName;
+            snap.LiveCpu.BclkMhz = bclkMhz;
+            snap.LiveCpu.UclkMode = uclkMode;
+            snap.LiveCpu.MclkMhz = mclkMhz;
+            snap.LiveCpu.UclkMhz = uclkMhz;
+            snap.LiveCpu.FclkMhz = fclkMhz;
+            snap.LiveCpu.VddcrSocV = vddcrSocV;
+            snap.LiveCpu.DimmCount = dimmCount;
+            snap.LiveCpu.TotalRamGb = totalRamGb;
+            snap.LiveCpu.RamSpeedMts = ramSpeedMts;
+            snap.LiveCpu.HasNonZeroInitialCo = hasNonZeroCo;
+            snap.LiveCpu.CurveShaperSupported = curveShaperSupported;
+            snap.LiveCpu.CurveShaperHasNonZero = curveShaperHasNonZero;
+
+            snap.State.Hardware.CpuName = cpuName;
+            snap.State.Hardware.ArchGeneration = archGen;
+            snap.State.Hardware.IsX3d = isX3d;
+            snap.State.Hardware.Ccds = ccds;
+            snap.State.Hardware.PhysicalCores = physCores;
+            snap.State.Hardware.LogicalThreads = physCores * 2;
+            snap.State.Hardware.MbVendor = mbVendor;
+            snap.State.Hardware.MbName = mbName;
+            snap.State.Hardware.BclkMhz = bclkMhz;
+            snap.State.Hardware.UclkMode = uclkMode;
+            snap.State.Hardware.MclkMhz = mclkMhz;
+            snap.State.Hardware.UclkMhz = uclkMhz;
+            snap.State.Hardware.FclkMhz = fclkMhz;
+            snap.State.Hardware.VddcrSocV = vddcrSocV;
+            snap.State.Hardware.DimmCount = dimmCount;
+            snap.State.Hardware.TotalRamGb = totalRamGb;
+            snap.State.Hardware.RamSpeedMts = ramSpeedMts;
+            snap.State.Hardware.HasNonZeroInitialCo = hasNonZeroCo;
+            snap.State.Hardware.CurveShaperSupported = curveShaperSupported;
+            snap.State.Hardware.CurveShaperHasNonZero = curveShaperHasNonZero;
+            snap.State.Hardware.EffectiveMaxTempC = effMaxTempC;
+
+            snap.State.PboEnvelope.Mode = pboMode ?? "BIOS_Current";
+            snap.State.PboEnvelope.Ppt = pboPpt;
+            snap.BiosGuide = StateService.ResolveVendorBiosGuide(mbVendor, mbName);
+            return snap;
+        }
+
+        private static OnboardingChecklistStep FindOnboardingStep(HardwareAdvisorReport report, string stepId)
+        {
+            if (report == null || report.OnboardingSteps == null) return null;
+            for (int i = 0; i < report.OnboardingSteps.Count; i++)
+            {
+                if (string.Equals(report.OnboardingSteps[i].Id, stepId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return report.OnboardingSteps[i];
+                }
+            }
+            return null;
+        }
+
+        private static void RunOffscreenFormAction(Form form, Action action)
+        {
+            bool wasVisible = form.Visible;
+            FormStartPosition prevStart = form.StartPosition;
+            Point prevLoc = form.Location;
+            bool prevTaskbar = form.ShowInTaskbar;
+            double prevOpacity = form.Opacity;
+            try
+            {
+                if (!wasVisible)
+                {
+                    form.StartPosition = FormStartPosition.Manual;
+                    form.Location = new Point(-32000, -32000);
+                    form.ShowInTaskbar = false;
+                    form.Opacity = 0.0;
+                    form.Show();
+                    Application.DoEvents();
+                }
+                action();
+            }
+            finally
+            {
+                if (!wasVisible)
+                {
+                    form.Hide();
+                    form.Opacity = prevOpacity;
+                    form.ShowInTaskbar = prevTaskbar;
+                    form.StartPosition = prevStart;
+                    form.Location = prevLoc;
+                }
+            }
+        }
+
+        private static Control FindChildByText(Control root, string exactText)
+        {
+            if (root == null) return null;
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                if (string.Equals(c.Text, exactText, StringComparison.Ordinal))
+                {
+                    return c;
+                }
+                Control nested = FindChildByText(c, exactText);
+                if (nested != null) return nested;
+            }
+            return null;
+        }
+
+        private static SpeedProfileCard FindSpeedCardByProfileKey(Control root, string profileKey)
+        {
+            if (root == null) return null;
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                SpeedProfileCard sc = c as SpeedProfileCard;
+                if (sc != null && string.Equals(sc.ProfileKey, profileKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return sc;
+                }
+                SpeedProfileCard nested = FindSpeedCardByProfileKey(c, profileKey);
+                if (nested != null) return nested;
+            }
+            return null;
+        }
+
+        private static bool HasRenderedUiContent(Bitmap shot)
+        {
+            if (shot == null || shot.Width != 1080 || shot.Height != 720) return false;
+            int nonBgPixels = 0;
+            for (int y = 20; y < shot.Height; y += 18)
+            {
+                for (int x = 20; x < shot.Width; x += 24)
+                {
+                    Color p = shot.GetPixel(x, y);
+                    if (p.R > 40 || p.G > 50 || p.B > 70) nonBgPixels++;
+                }
+            }
+            return nonBgPixels > 25;
         }
     }
 }

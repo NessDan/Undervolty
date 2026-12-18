@@ -577,8 +577,363 @@ namespace Undervolty.App
                     id.LogicalThreads = Environment.ProcessorCount;
                 }
                 id.BclkMhz = ComputeEffectiveBclkMhz(ReadLiveRegistryCpuMhz(), nominalMaxClock);
+                PopulateLiveBoardAndMemoryMetadata(id);
                 _cachedLiveCpu = id;
                 return id;
+            }
+        }
+
+        private static void PopulateLiveBoardAndMemoryMetadata(CpuIdentity id)
+        {
+            if (id == null) return;
+            id.IsX3d = !string.IsNullOrEmpty(id.CpuName) &&
+                       id.CpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0;
+            id.ArchGeneration = HardwareAdvisor.DetectIsZen5(id.CpuName, string.Empty, string.Empty) ? "Zen5" : "Zen4";
+            if (id.PhysicalCores >= 12 ||
+                (!string.IsNullOrEmpty(id.CpuName) && Regex.IsMatch(id.CpuName, @"\b(?:7900|7950|9900|9950)", RegexOptions.IgnoreCase)))
+            {
+                id.Ccds = 2;
+            }
+            else
+            {
+                id.Ccds = 1;
+            }
+            id.CurveShaperSupported = string.Equals(id.ArchGeneration, "Zen5", StringComparison.OrdinalIgnoreCase);
+
+            try
+            {
+                using (ManagementObjectSearcher bbSearcher = new ManagementObjectSearcher("SELECT Manufacturer, Product FROM Win32_BaseBoard"))
+                using (ManagementObjectCollection bbResults = bbSearcher.Get())
+                {
+                    foreach (ManagementBaseObject mo in bbResults)
+                    {
+                        using (mo)
+                        {
+                            object mfg = mo["Manufacturer"];
+                            if (mfg != null) id.MbVendor = NormalizeWhitespace(mfg.ToString());
+                            object prod = mo["Product"];
+                            if (prod != null) id.MbName = NormalizeWhitespace(prod.ToString());
+                            break;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                using (ManagementObjectSearcher biosSearcher = new ManagementObjectSearcher("SELECT SMBIOSBIOSVersion FROM Win32_BIOS"))
+                using (ManagementObjectCollection biosResults = biosSearcher.Get())
+                {
+                    foreach (ManagementBaseObject mo in biosResults)
+                    {
+                        using (mo)
+                        {
+                            object ver = mo["SMBIOSBIOSVersion"];
+                            if (ver != null) id.BiosVersion = NormalizeWhitespace(ver.ToString());
+                            break;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                using (ManagementObjectSearcher memSearcher = new ManagementObjectSearcher("SELECT Capacity, ConfiguredClockSpeed, Speed FROM Win32_PhysicalMemory"))
+                using (ManagementObjectCollection memResults = memSearcher.Get())
+                {
+                    int dimms = 0;
+                    long totalBytes = 0;
+                    int maxSpeed = 0;
+                    foreach (ManagementBaseObject mo in memResults)
+                    {
+                        using (mo)
+                        {
+                            dimms++;
+                            object capObj = mo["Capacity"];
+                            if (capObj != null)
+                            {
+                                totalBytes += Convert.ToInt64(capObj, CultureInfo.InvariantCulture);
+                            }
+                            int spd = 0;
+                            object cfgSpd = mo["ConfiguredClockSpeed"];
+                            if (cfgSpd != null)
+                            {
+                                spd = Convert.ToInt32(cfgSpd, CultureInfo.InvariantCulture);
+                            }
+                            if (spd <= 0)
+                            {
+                                object rawSpd = mo["Speed"];
+                                if (rawSpd != null)
+                                {
+                                    spd = Convert.ToInt32(rawSpd, CultureInfo.InvariantCulture);
+                                }
+                            }
+                            if (spd > maxSpeed)
+                            {
+                                maxSpeed = spd;
+                            }
+                        }
+                    }
+                    if (dimms > 0)
+                    {
+                        id.DimmCount = dimms;
+                        int totalGb = (int)Math.Round(totalBytes / 1073741824.0);
+                        id.TotalRamGb = totalGb;
+                        id.RamSpeedMts = maxSpeed;
+                        int perStick = (totalGb > 0) ? (int)Math.Round(totalGb / (double)dimms) : 0;
+                        id.IsDualRankRam = (perStick >= 32);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool ApplySmuInfoJson(string json, HardwareInfo targetHw, CpuIdentity targetCpu)
+        {
+            IDictionary<string, object> parsed = ParseJsonObject(json);
+            return ApplySmuInfoJson(parsed, targetHw, targetCpu);
+        }
+
+        public static bool ApplySmuInfoJson(IDictionary<string, object> smuInfo, HardwareInfo targetHw, CpuIdentity targetCpu)
+        {
+            if (smuInfo == null)
+            {
+                return false;
+            }
+            if (targetHw == null && targetCpu == null)
+            {
+                return false;
+            }
+
+            IDictionary<string, object> cpu = GetDict(smuInfo, "cpu");
+            if (cpu != null)
+            {
+                string name = NormalizeWhitespace(GetString(cpu, "name", string.Empty));
+                string codeName = GetString(cpu, "codeName", string.Empty);
+                string cpuid = GetString(cpu, "cpuid", string.Empty);
+                string arch = GetString(cpu, "archGeneration", string.Empty);
+                bool? isX3d = GetNullableBool(cpu, "isX3d");
+                string mbVendor = GetString(cpu, "mbVendor", string.Empty);
+                string mbName = GetString(cpu, "mbName", string.Empty);
+                string biosVer = GetString(cpu, "biosVersion", string.Empty);
+                string agesaVer = GetString(cpu, "agesaVersion", string.Empty);
+
+                if (targetHw != null)
+                {
+                    if (!string.IsNullOrEmpty(name)) targetHw.CpuName = name;
+                    if (!string.IsNullOrEmpty(codeName)) targetHw.CodeName = codeName;
+                    if (!string.IsNullOrEmpty(cpuid)) targetHw.Cpuid = cpuid;
+                    if (!string.IsNullOrEmpty(arch)) targetHw.ArchGeneration = arch;
+                    if (isX3d.HasValue) targetHw.IsX3d = isX3d.Value;
+                    if (!string.IsNullOrEmpty(mbVendor)) targetHw.MbVendor = mbVendor;
+                    if (!string.IsNullOrEmpty(mbName)) targetHw.MbName = mbName;
+                    if (!string.IsNullOrEmpty(biosVer)) targetHw.BiosVersion = biosVer;
+                    if (!string.IsNullOrEmpty(agesaVer)) targetHw.AgesaVersion = agesaVer;
+                }
+                if (targetCpu != null)
+                {
+                    if (!string.IsNullOrEmpty(name)) targetCpu.CpuName = name;
+                    if (!string.IsNullOrEmpty(cpuid)) targetCpu.Cpuid = cpuid;
+                    if (!string.IsNullOrEmpty(arch)) targetCpu.ArchGeneration = arch;
+                    if (isX3d.HasValue) targetCpu.IsX3d = isX3d.Value;
+                    if (!string.IsNullOrEmpty(mbVendor)) targetCpu.MbVendor = mbVendor;
+                    if (!string.IsNullOrEmpty(mbName)) targetCpu.MbName = mbName;
+                    if (!string.IsNullOrEmpty(biosVer)) targetCpu.BiosVersion = biosVer;
+                }
+            }
+
+            IDictionary<string, object> topo = GetDict(smuInfo, "topology");
+            if (topo != null)
+            {
+                int phys = GetInt(topo, "physicalCores", 0);
+                int logical = GetInt(topo, "logicalThreads", 0);
+                int ccds = GetInt(topo, "ccds", 0);
+                if (targetHw != null)
+                {
+                    if (phys > 0) targetHw.PhysicalCores = phys;
+                    if (logical > 0) targetHw.LogicalThreads = logical;
+                    if (ccds > 0) targetHw.Ccds = ccds;
+                }
+                if (targetCpu != null)
+                {
+                    if (phys > 0) targetCpu.PhysicalCores = phys;
+                    if (logical > 0) targetCpu.LogicalThreads = logical;
+                    if (ccds > 0) targetCpu.Ccds = ccds;
+                }
+            }
+
+            ApplyExtendedTelemetryDicts(null, smuInfo, targetHw, targetCpu);
+            return true;
+        }
+
+        private static void ApplyExtendedTelemetryDicts(
+            IDictionary<string, object> hwDict,
+            IDictionary<string, object> rootDict,
+            HardwareInfo targetHw,
+            CpuIdentity targetCpu)
+        {
+            IDictionary<string, object> pbo = rootDict != null ? GetDict(rootDict, "pbo") : null;
+            IDictionary<string, object> memFab = null;
+            if (hwDict != null) memFab = GetDict(hwDict, "memoryAndFabric");
+            if (memFab == null && rootDict != null) memFab = GetDict(rootDict, "memoryAndFabric");
+
+            IDictionary<string, object> clocks = null;
+            if (hwDict != null) clocks = GetDict(hwDict, "clocksAndPower");
+            if (clocks == null && rootDict != null) clocks = GetDict(rootDict, "clocksAndPower");
+
+            IDictionary<string, object> cs = null;
+            if (hwDict != null) cs = GetDict(hwDict, "curveShaper");
+            if (cs == null && rootDict != null) cs = GetDict(rootDict, "curveShaper");
+
+            int configuredPpt = 0;
+            if (hwDict != null) configuredPpt = GetInt(hwDict, "configuredPowerLimitW", 0);
+            if (configuredPpt <= 0 && pbo != null) configuredPpt = GetInt(pbo, "configuredPowerLimitW", 0);
+            if (configuredPpt <= 0 && pbo != null)
+            {
+                IDictionary<string, object> sysPwr = GetDict(pbo, "systemPowerLimit");
+                if (sysPwr != null) configuredPpt = GetInt(sysPwr, "powerLimit", 0);
+            }
+            if (configuredPpt <= 0 && rootDict != null) configuredPpt = GetInt(rootDict, "configuredPowerLimitW", 0);
+
+            int configuredTemp = 0;
+            if (hwDict != null) configuredTemp = GetInt(hwDict, "configuredTempLimitC", 0);
+            if (configuredTemp <= 0 && pbo != null) configuredTemp = GetInt(pbo, "configuredTempLimitC", 0);
+            if (configuredTemp <= 0 && pbo != null)
+            {
+                IDictionary<string, object> sysPwr = GetDict(pbo, "systemPowerLimit");
+                if (sysPwr != null) configuredTemp = GetInt(sysPwr, "temperatureLimit", 0);
+            }
+
+            int fusedPpt = 0;
+            if (hwDict != null) fusedPpt = GetInt(hwDict, "fusedPowerLimitW", 0);
+            if (fusedPpt <= 0 && pbo != null)
+            {
+                IDictionary<string, object> fused = GetDict(pbo, "fusedLimits");
+                if (fused != null) fusedPpt = GetInt(fused, "powerLimit", 0);
+            }
+
+            bool? hasNonZeroCo = null;
+            if (hwDict != null) hasNonZeroCo = GetNullableBool(hwDict, "hasNonZeroInitialCo");
+            if (!hasNonZeroCo.HasValue && pbo != null) hasNonZeroCo = GetNullableBool(pbo, "hasNonZeroCo");
+
+            double mclk = 0.0;
+            double uclk = 0.0;
+            double fclk = 0.0;
+            double vsoc = 0.0;
+            string uclkMode = string.Empty;
+            bool? expoActive = null;
+
+            if (memFab != null)
+            {
+                mclk = GetDouble(memFab, "mclkMhz", 0.0);
+                uclk = GetDouble(memFab, "uclkMhz", 0.0);
+                fclk = GetDouble(memFab, "fclkMhz", 0.0);
+                vsoc = GetDouble(memFab, "vddcrSocV", 0.0);
+                uclkMode = GetString(memFab, "uclkMode", string.Empty);
+                expoActive = GetNullableBool(memFab, "expoActive");
+            }
+            if (clocks != null)
+            {
+                if (mclk <= 0.0) mclk = GetDouble(clocks, "mclkMhz", 0.0);
+                if (uclk <= 0.0) uclk = GetDouble(clocks, "uclkMhz", 0.0);
+                if (fclk <= 0.0) fclk = GetDouble(clocks, "fclkMhz", 0.0);
+                if (vsoc <= 0.0) vsoc = GetDouble(clocks, "vddcrSocV", 0.0);
+                double clkBclk = GetDouble(clocks, "bclkMhz", 0.0);
+                if (clkBclk >= 95.0 && clkBclk <= 120.0)
+                {
+                    if (targetHw != null) targetHw.BclkMhz = Math.Round(clkBclk, 3);
+                    if (targetCpu != null) targetCpu.BclkMhz = Math.Round(clkBclk, 3);
+                }
+            }
+            if (hwDict != null)
+            {
+                if (mclk <= 0.0) mclk = GetDouble(hwDict, "mclkMhz", 0.0);
+                if (uclk <= 0.0) uclk = GetDouble(hwDict, "uclkMhz", 0.0);
+                if (fclk <= 0.0) fclk = GetDouble(hwDict, "fclkMhz", 0.0);
+                if (vsoc <= 0.0) vsoc = GetDouble(hwDict, "vddcrSocV", 0.0);
+                if (string.IsNullOrEmpty(uclkMode)) uclkMode = GetString(hwDict, "uclkMode", string.Empty);
+                if (!expoActive.HasValue) expoActive = GetNullableBool(hwDict, "expoActive");
+            }
+            if (!expoActive.HasValue && pbo != null)
+            {
+                expoActive = GetNullableBool(pbo, "isExpoActive");
+            }
+
+            if (double.IsNaN(mclk) || double.IsInfinity(mclk) || mclk <= 100.0 || mclk >= 10000.0) mclk = 0.0;
+            if (double.IsNaN(uclk) || double.IsInfinity(uclk) || uclk <= 100.0 || uclk >= 10000.0) uclk = 0.0;
+            if (double.IsNaN(fclk) || double.IsInfinity(fclk) || fclk <= 100.0 || fclk >= 10000.0) fclk = 0.0;
+            if (double.IsNaN(vsoc) || double.IsInfinity(vsoc) || vsoc <= 0.1 || vsoc >= 2.5) vsoc = 0.0;
+
+            string normalizedUclk = HardwareAdvisor.ResolveNormalizedUclkMode(uclkMode, mclk, uclk);
+            if (string.Equals(normalizedUclk, "Unknown", StringComparison.Ordinal) && string.IsNullOrEmpty(uclkMode))
+            {
+                normalizedUclk = string.Empty;
+            }
+
+            bool? csSupported = null;
+            bool? csHasNonZero = null;
+            if (cs != null)
+            {
+                csSupported = GetNullableBool(cs, "supported");
+                csHasNonZero = GetNullableBool(cs, "hasNonZero");
+            }
+            if (hwDict != null)
+            {
+                if (!csSupported.HasValue) csSupported = GetNullableBool(hwDict, "curveShaperSupported");
+                if (!csHasNonZero.HasValue) csHasNonZero = GetNullableBool(hwDict, "curveShaperHasNonZero");
+            }
+
+            int dimmCount = hwDict != null ? GetInt(hwDict, "dimmCount", 0) : 0;
+            int totalRamGb = hwDict != null ? GetInt(hwDict, "totalRamGb", 0) : 0;
+            int ramSpeedMts = hwDict != null ? GetInt(hwDict, "ramSpeedMts", 0) : 0;
+            bool? isDualRank = hwDict != null ? GetNullableBool(hwDict, "isDualRankRam") : null;
+
+            if (targetHw != null)
+            {
+                if (configuredPpt > 0) targetHw.ConfiguredPowerLimitW = configuredPpt;
+                if (configuredTemp > 0) targetHw.ConfiguredTempLimitC = configuredTemp;
+                if (fusedPpt > 0) targetHw.FusedPowerLimitW = fusedPpt;
+                if (hasNonZeroCo.HasValue) targetHw.HasNonZeroInitialCo = hasNonZeroCo.Value;
+                if (mclk > 0.0) targetHw.MclkMhz = Math.Round(mclk, 1);
+                if (uclk > 0.0) targetHw.UclkMhz = Math.Round(uclk, 1);
+                if (fclk > 0.0) targetHw.FclkMhz = Math.Round(fclk, 1);
+                if (vsoc > 0.0) targetHw.VddcrSocV = Math.Round(vsoc, 4);
+                if (!string.IsNullOrEmpty(normalizedUclk)) targetHw.UclkMode = normalizedUclk;
+                if (expoActive.HasValue) targetHw.ExpoActive = expoActive.Value;
+                if (csSupported.HasValue) targetHw.CurveShaperSupported = csSupported.Value;
+                if (csHasNonZero.HasValue) targetHw.CurveShaperHasNonZero = csHasNonZero.Value;
+                if (dimmCount > 0) targetHw.DimmCount = dimmCount;
+                if (totalRamGb > 0) targetHw.TotalRamGb = totalRamGb;
+                if (ramSpeedMts > 0) targetHw.RamSpeedMts = ramSpeedMts;
+                if (isDualRank.HasValue) targetHw.IsDualRankRam = isDualRank.Value;
+            }
+
+            if (targetCpu != null)
+            {
+                if (configuredPpt > 0) targetCpu.ConfiguredPowerLimitW = configuredPpt;
+                if (configuredTemp > 0) targetCpu.ConfiguredTempLimitC = configuredTemp;
+                if (fusedPpt > 0) targetCpu.FusedPowerLimitW = fusedPpt;
+                if (hasNonZeroCo.HasValue) targetCpu.HasNonZeroInitialCo = hasNonZeroCo.Value;
+                if (mclk > 0.0) targetCpu.MclkMhz = Math.Round(mclk, 1);
+                if (uclk > 0.0) targetCpu.UclkMhz = Math.Round(uclk, 1);
+                if (fclk > 0.0) targetCpu.FclkMhz = Math.Round(fclk, 1);
+                if (vsoc > 0.0) targetCpu.VddcrSocV = Math.Round(vsoc, 4);
+                if (!string.IsNullOrEmpty(normalizedUclk)) targetCpu.UclkMode = normalizedUclk;
+                if (expoActive.HasValue) targetCpu.ExpoActive = expoActive.Value;
+                if (csSupported.HasValue) targetCpu.CurveShaperSupported = csSupported.Value;
+                if (csHasNonZero.HasValue) targetCpu.CurveShaperHasNonZero = csHasNonZero.Value;
+                if (dimmCount > 0) targetCpu.DimmCount = dimmCount;
+                if (totalRamGb > 0) targetCpu.TotalRamGb = totalRamGb;
+                if (ramSpeedMts > 0) targetCpu.RamSpeedMts = ramSpeedMts;
+                if (isDualRank.HasValue) targetCpu.IsDualRankRam = isDualRank.Value;
             }
         }
 
@@ -893,15 +1248,28 @@ namespace Undervolty.App
             else if (snap.State.HasState)
             {
                 snap.CpuMatch = CompareCpuIdentity(snap.State.Hardware, snap.LiveCpu);
+                if (snap.CpuMatch.Matches && !snap.State.IsSimulated)
+                {
+                    BackfillLiveMetadataIntoHardware(snap.State.Hardware, snap.LiveCpu);
+                }
                 snap.BiosGuide = ResolveVendorBiosGuide(snap.State.Hardware.MbVendor, snap.State.Hardware.MbName);
                 MarkActiveSavedProfile(snap);
             }
             else
             {
-                snap.BiosGuide = ResolveVendorBiosGuide(string.Empty, string.Empty);
+                snap.BiosGuide = ResolveVendorBiosGuide(snap.LiveCpu.MbVendor, snap.LiveCpu.MbName);
                 snap.State.Hardware.CpuName = string.IsNullOrEmpty(snap.LiveCpu.CpuName) ? "AMD Ryzen AM5" : snap.LiveCpu.CpuName;
+                snap.State.Hardware.Cpuid = snap.LiveCpu.Cpuid;
                 snap.State.Hardware.PhysicalCores = snap.LiveCpu.PhysicalCores;
                 snap.State.Hardware.LogicalThreads = snap.LiveCpu.LogicalThreads;
+                snap.State.Hardware.BclkMhz = snap.LiveCpu.BclkMhz;
+                snap.State.Hardware.MbVendor = snap.LiveCpu.MbVendor;
+                snap.State.Hardware.MbName = string.IsNullOrEmpty(snap.LiveCpu.MbName) ? "AM5 Motherboard" : snap.LiveCpu.MbName;
+                snap.State.Hardware.BiosVersion = snap.LiveCpu.BiosVersion;
+                snap.State.Hardware.ArchGeneration = snap.LiveCpu.ArchGeneration;
+                snap.State.Hardware.IsX3d = snap.LiveCpu.IsX3d;
+                snap.State.Hardware.Ccds = snap.LiveCpu.Ccds;
+                BackfillLiveMetadataIntoHardware(snap.State.Hardware, snap.LiveCpu);
             }
 
             // Determine Startup Auto-Apply effective status & overall tray health state
@@ -912,7 +1280,54 @@ namespace Undervolty.App
             ComputeNextRecommendedProfile(snap);
             ComputeHealthState(snap);
             PopulateSiliconModel(snap);
+            UiPreferences snapPrefs = LoadUiPreferences(snap.StateDir);
+            snap.AdvisorReport = HardwareAdvisor.BuildReport(snap, snapPrefs);
             return snap;
+        }
+
+        private static void BackfillLiveMetadataIntoHardware(HardwareInfo hw, CpuIdentity live)
+        {
+            if (hw == null || live == null) return;
+            if (string.IsNullOrEmpty(hw.MbVendor) && !string.IsNullOrEmpty(live.MbVendor))
+            {
+                hw.MbVendor = live.MbVendor;
+            }
+            if ((string.IsNullOrEmpty(hw.MbName) || string.Equals(hw.MbName, "AM5 Motherboard", StringComparison.OrdinalIgnoreCase)) &&
+                !string.IsNullOrEmpty(live.MbName))
+            {
+                hw.MbName = live.MbName;
+            }
+            if (string.IsNullOrEmpty(hw.BiosVersion) && !string.IsNullOrEmpty(live.BiosVersion))
+            {
+                hw.BiosVersion = live.BiosVersion;
+            }
+            if (hw.DimmCount <= 0 && live.DimmCount > 0)
+            {
+                hw.DimmCount = live.DimmCount;
+                hw.TotalRamGb = live.TotalRamGb;
+                hw.RamSpeedMts = live.RamSpeedMts;
+                hw.IsDualRankRam = live.IsDualRankRam;
+            }
+            if (hw.ConfiguredPowerLimitW <= 0 && live.ConfiguredPowerLimitW > 0)
+            {
+                hw.ConfiguredPowerLimitW = live.ConfiguredPowerLimitW;
+            }
+            if (hw.FusedPowerLimitW <= 0 && live.FusedPowerLimitW > 0)
+            {
+                hw.FusedPowerLimitW = live.FusedPowerLimitW;
+            }
+            if (!hw.HasNonZeroInitialCo.HasValue && live.HasNonZeroInitialCo.HasValue)
+            {
+                hw.HasNonZeroInitialCo = live.HasNonZeroInitialCo.Value;
+            }
+            if (hw.MclkMhz <= 0.0 && live.MclkMhz > 0.0) hw.MclkMhz = live.MclkMhz;
+            if (hw.UclkMhz <= 0.0 && live.UclkMhz > 0.0) hw.UclkMhz = live.UclkMhz;
+            if (hw.FclkMhz <= 0.0 && live.FclkMhz > 0.0) hw.FclkMhz = live.FclkMhz;
+            if (hw.VddcrSocV <= 0.0 && live.VddcrSocV > 0.0) hw.VddcrSocV = live.VddcrSocV;
+            if (string.IsNullOrEmpty(hw.UclkMode) && !string.IsNullOrEmpty(live.UclkMode)) hw.UclkMode = live.UclkMode;
+            if (!hw.ExpoActive.HasValue && live.ExpoActive.HasValue) hw.ExpoActive = live.ExpoActive.Value;
+            if (!hw.CurveShaperSupported && live.CurveShaperSupported) hw.CurveShaperSupported = true;
+            if (!hw.CurveShaperHasNonZero && live.CurveShaperHasNonZero) hw.CurveShaperHasNonZero = true;
         }
 
         private static void PopulateSiliconModel(AppSnapshot snap)
@@ -1341,10 +1756,16 @@ namespace Undervolty.App
                 st.Hardware.BclkMhz = (hwBclk >= 95.0 && hwBclk <= 120.0) ? Math.Round(hwBclk, 3) : 100.0;
                 st.Hardware.InitialFmaxMhz = GetInt(hw, "initialFmaxMhz", 0);
                 st.Hardware.TruePeakFmaxMhz = GetInt(hw, "truePeakFmaxMhz", 0);
+                ApplyExtendedTelemetryDicts(hw, root, st.Hardware, null);
             }
             else if (topBclk >= 95.0 && topBclk <= 120.0)
             {
                 st.Hardware.BclkMhz = Math.Round(topBclk, 3);
+                ApplyExtendedTelemetryDicts(null, root, st.Hardware, null);
+            }
+            else
+            {
+                ApplyExtendedTelemetryDicts(null, root, st.Hardware, null);
             }
 
             IDictionary<string, object> pbo = GetDict(root, "pboEnvelope");
@@ -2695,6 +3116,20 @@ namespace Undervolty.App
             return UiPreferences.CloseActionAsk;
         }
 
+        public static string NormalizeExperienceMode(string experienceMode)
+        {
+            if (string.IsNullOrEmpty(experienceMode))
+            {
+                return UiPreferences.ExperienceModeSimple;
+            }
+            string trimmed = experienceMode.Trim();
+            if (string.Equals(trimmed, UiPreferences.ExperienceModeExpert, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiPreferences.ExperienceModeExpert;
+            }
+            return UiPreferences.ExperienceModeSimple;
+        }
+
         public static UiPreferences LoadUiPreferences(string stateDir)
         {
             UiPreferences prefs = new UiPreferences();
@@ -2711,6 +3146,9 @@ namespace Undervolty.App
 
             prefs.MinimizeToTray = GetBool(d, "minimizeToTray", true);
             prefs.CloseAction = NormalizeCloseAction(GetString(d, "closeAction", UiPreferences.CloseActionAsk));
+            prefs.ExperienceMode = NormalizeExperienceMode(GetString(d, "experienceMode", UiPreferences.ExperienceModeSimple));
+            prefs.OnboardingDismissed = GetBool(d, "onboardingDismissed", false);
+            prefs.IgnoreThermalPptCapOnApply = GetBool(d, "ignoreThermalPptCapOnApply", false);
             return prefs;
         }
 
@@ -2721,6 +3159,9 @@ namespace Undervolty.App
             {
                 normalized.MinimizeToTray = prefs.MinimizeToTray;
                 normalized.CloseAction = NormalizeCloseAction(prefs.CloseAction);
+                normalized.ExperienceMode = NormalizeExperienceMode(prefs.ExperienceMode);
+                normalized.OnboardingDismissed = prefs.OnboardingDismissed;
+                normalized.IgnoreThermalPptCapOnApply = prefs.IgnoreThermalPptCapOnApply;
             }
 
             if (!string.IsNullOrEmpty(stateDir))
@@ -2728,11 +3169,400 @@ namespace Undervolty.App
                 Dictionary<string, object> data = new Dictionary<string, object>();
                 data["minimizeToTray"] = normalized.MinimizeToTray;
                 data["closeAction"] = normalized.CloseAction;
+                data["experienceMode"] = normalized.ExperienceMode;
+                data["onboardingDismissed"] = normalized.OnboardingDismissed;
+                data["ignoreThermalPptCapOnApply"] = normalized.IgnoreThermalPptCapOnApply;
                 data["updatedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
                 string json = CreateSerializer().Serialize(data);
                 WriteTextAtomic(Path.Combine(stateDir, "ui_preferences.json"), json);
             }
             return normalized;
+        }
+
+        private static readonly Regex ThermalBypassCommentRegex = new Regex(
+            @"(?m)^[ \t]*#\s*Undervolty:\s*ThermalPptCap=[^\r\n]*(?:\r?\n)?",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SetPboLineRegex = new Regex(
+            @"(?m)^([ \t]*&\s+\$smuCtl\s+set-pbo\b)([^\r\n]*)(?=\r?$)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex PptArgRegex = new Regex(
+            @"(?:--ppt|-Ppt)\s+\d+",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static string RewriteApplyScriptForThermalPptPreference(
+            string scriptContent,
+            bool ignoreThermalPptCap,
+            int thermalPptCapW)
+        {
+            if (string.IsNullOrEmpty(scriptContent))
+            {
+                return scriptContent ?? string.Empty;
+            }
+
+            string newline = scriptContent.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            string cleaned = ThermalBypassCommentRegex.Replace(scriptContent, string.Empty);
+
+            return SetPboLineRegex.Replace(cleaned, delegate(Match m)
+            {
+                string prefix = m.Groups[1].Value;
+                string argsPart = m.Groups[2].Value ?? string.Empty;
+
+                if (ignoreThermalPptCap)
+                {
+                    string stripped = PptArgRegex.Replace(argsPart, string.Empty);
+                    stripped = Regex.Replace(stripped, @"[ \t]{2,}", " ").Trim();
+                    string marker = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "# Undervolty: ThermalPptCap={0}W bypassed (Auto Motherboard PPT)",
+                        thermalPptCapW > 0 ? thermalPptCapW : 0);
+                    if (string.IsNullOrEmpty(stripped))
+                    {
+                        return marker;
+                    }
+                    return marker + newline + prefix + " " + stripped;
+                }
+                else
+                {
+                    if (thermalPptCapW > 0 && !PptArgRegex.IsMatch(argsPart))
+                    {
+                        string trimmedArgs = argsPart.Trim();
+                        string pptArg = string.Format(CultureInfo.InvariantCulture, "--ppt {0}", thermalPptCapW);
+                        if (string.IsNullOrEmpty(trimmedArgs))
+                        {
+                            return prefix + " " + pptArg;
+                        }
+                        return prefix + " " + pptArg + " " + trimmedArgs;
+                    }
+                    return m.Value;
+                }
+            });
+        }
+
+        public static bool SyncApplyScriptThermalPptPreference(
+            string reportsDir,
+            bool ignoreThermalPptCap,
+            int thermalPptCapW,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (string.IsNullOrEmpty(reportsDir))
+            {
+                return true;
+            }
+            string applyPath = Path.Combine(reportsDir, "Apply-FinalOverclock.ps1");
+            if (!File.Exists(applyPath))
+            {
+                return true;
+            }
+            try
+            {
+                string raw = ReadTextShared(applyPath);
+                if (raw == null)
+                {
+                    return true;
+                }
+                string updated = RewriteApplyScriptForThermalPptPreference(raw, ignoreThermalPptCap, thermalPptCapW);
+                if (!string.Equals(raw, updated, StringComparison.Ordinal))
+                {
+                    WriteTextAtomic(applyPath, updated);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to update Apply-FinalOverclock.ps1: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool IsPathUnderTemp(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                string norm = Path.GetFullPath(path).TrimEnd('\\', '/');
+                string tmp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
+                return norm.StartsWith(tmp, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SetIgnoreThermalPptCapAndApply(
+            AppSnapshot snap,
+            bool ignoreThermalPptCap,
+            bool applyLiveToSilicon,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (snap == null)
+            {
+                errorMsg = "No snapshot available.";
+                return false;
+            }
+            int capW = 0;
+            if (snap.AdvisorReport != null && snap.AdvisorReport.ThermalPptCapW > 0)
+            {
+                capW = snap.AdvisorReport.ThermalPptCapW;
+            }
+            else if (snap.State != null && snap.State.PboEnvelope != null)
+            {
+                HardwareAdvisor.TryParseThermalSteppedPptW(snap.State.PboEnvelope.Mode, snap.State.PboEnvelope.Ppt, out capW);
+            }
+            int effMaxTempC = (snap.State != null && snap.State.Hardware != null && snap.State.Hardware.EffectiveMaxTempC > 0.0)
+                ? (int)Math.Round(snap.State.Hardware.EffectiveMaxTempC)
+                : 92;
+            bool isDualCcd = (snap.State != null && snap.State.Hardware != null && snap.State.Hardware.Ccds >= 2);
+
+            return SetIgnoreThermalPptCapAndApply(
+                snap.RepoRoot,
+                snap.StateDir,
+                snap.ReportsDir,
+                ignoreThermalPptCap,
+                capW,
+                effMaxTempC,
+                isDualCcd,
+                applyLiveToSilicon,
+                out errorMsg);
+        }
+
+        public static bool SetIgnoreThermalPptCapAndApply(
+            string repoRoot,
+            string stateDir,
+            string reportsDir,
+            bool ignoreThermalPptCap,
+            int thermalPptCapW,
+            int effMaxTempC,
+            bool isDualCcd,
+            bool applyLiveToSilicon,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            try
+            {
+                UiPreferences prefs = LoadUiPreferences(stateDir);
+                prefs.IgnoreThermalPptCapOnApply = ignoreThermalPptCap;
+                SaveUiPreferences(stateDir, prefs);
+
+                if (!SyncApplyScriptThermalPptPreference(reportsDir, ignoreThermalPptCap, thermalPptCapW, out errorMsg))
+                {
+                    return false;
+                }
+
+                if (!applyLiveToSilicon)
+                {
+                    return true;
+                }
+
+                string smuExe = Path.Combine(repoRoot ?? string.Empty, "bin", "SmuCtl", "SmuCtl.exe");
+                string applyScript = string.IsNullOrEmpty(reportsDir) ? string.Empty : Path.Combine(reportsDir, "Apply-FinalOverclock.ps1");
+                int clampedTctl = Math.Max(70, Math.Min(95, effMaxTempC > 0 ? effMaxTempC : 92));
+                int fallbackRestorePpt = isDualCcd ? 250 : 180;
+                bool allowProgramDataSync = !IsPathUnderTemp(reportsDir);
+
+                string psScript = BuildElevatedThermalPptSyncCommand(
+                    smuExe,
+                    applyScript,
+                    ignoreThermalPptCap,
+                    thermalPptCapW,
+                    clampedTctl,
+                    fallbackRestorePpt,
+                    allowProgramDataSync);
+
+                return RunElevatedEncodedPowerShell(repoRoot, psScript, true, out errorMsg);
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool ApplyCurveToSilicon(
+            AppSnapshot snap,
+            int safetyAddCo,
+            string coreAdjustMap,
+            bool reArmBoot,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (snap == null)
+            {
+                errorMsg = "No snapshot available.";
+                return false;
+            }
+
+            UiPreferences prefs = LoadUiPreferences(snap.StateDir);
+            int capW = 0;
+            bool hasThermalCap = snap.State != null && snap.State.PboEnvelope != null &&
+                HardwareAdvisor.TryParseThermalSteppedPptW(snap.State.PboEnvelope.Mode, snap.State.PboEnvelope.Ppt, out capW);
+            bool bypassThermalPpt = prefs.IgnoreThermalPptCapOnApply && hasThermalCap;
+
+            int clampedSafety = ClampSafetyMargin(safetyAddCo);
+            StringBuilder bootArgs = new StringBuilder();
+            bootArgs.AppendFormat(CultureInfo.InvariantCulture, "-SetSafetyMargin {0}", clampedSafety);
+            if (!string.IsNullOrEmpty(coreAdjustMap))
+            {
+                bootArgs.AppendFormat(CultureInfo.InvariantCulture, " -CoreAdjustMap \"{0}\"", coreAdjustMap);
+            }
+            if (reArmBoot)
+            {
+                bootArgs.Append(" -ReArmBoot");
+            }
+
+            if (!bypassThermalPpt)
+            {
+                return LaunchElevatedBootOverclock(snap.RepoRoot, bootArgs.ToString(), true, out errorMsg);
+            }
+
+            string installScript = Path.Combine(snap.RepoRoot ?? string.Empty, "scripts", "Install-BootOverclock.ps1");
+            if (!File.Exists(installScript))
+            {
+                errorMsg = "Install-BootOverclock.ps1 was not found in scripts\\.";
+                return false;
+            }
+
+            string smuExe = Path.Combine(snap.RepoRoot ?? string.Empty, "bin", "SmuCtl", "SmuCtl.exe");
+            string applyScript = Path.Combine(snap.ReportsDir ?? string.Empty, "Apply-FinalOverclock.ps1");
+            int effTctl = (snap.State.Hardware != null && snap.State.Hardware.EffectiveMaxTempC > 0.0)
+                ? Math.Max(70, Math.Min(95, (int)Math.Round(snap.State.Hardware.EffectiveMaxTempC)))
+                : 92;
+            int fallbackRestorePpt = (snap.State.Hardware != null && snap.State.Hardware.Ccds >= 2) ? 250 : 180;
+            bool allowProgramDataSync = !IsPathUnderTemp(snap.ReportsDir);
+
+            string installEsc = installScript.Replace("'", "''");
+            string applyEsc = applyScript.Replace("'", "''");
+            string mapEsc = (coreAdjustMap ?? string.Empty).Replace("'", "''");
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'Stop'");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "$instParams = @{{ SetSafetyMargin = {0}; NoLiveApply = $true }}\n", clampedSafety);
+            if (!string.IsNullOrEmpty(coreAdjustMap))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "$instParams['CoreAdjustMap'] = '{0}'\n", mapEsc);
+            }
+            if (reArmBoot)
+            {
+                sb.AppendLine("$instParams['ReArmBoot'] = $true");
+            }
+            sb.AppendFormat(CultureInfo.InvariantCulture, "& '{0}' @instParams | Out-Null\n", installEsc);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "if (Test-Path -Path '{0}') {{\n", applyEsc);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "  $raw = Get-Content -Path '{0}' -Raw\n", applyEsc);
+            sb.AppendLine("  $raw = [regex]::Replace($raw, '(?m)^[ \\t]*#\\s*Undervolty:\\s*ThermalPptCap=[^\\r\\n]*(?:\\r?\\n)?', '')");
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "  $raw = [regex]::Replace($raw, '(?m)^([ \\t]*&\\s+\\$smuCtl\\s+set-pbo\\b)([^\\r\\n]*)(?=\\r?$)', {{ param($m) $a = ([regex]::Replace($m.Groups[2].Value, '(?:--ppt|-Ppt)\\s+\\d+', '', 'IgnoreCase') -replace '[ \\t]{{2,}}', ' ').Trim(); \"# Undervolty: ThermalPptCap={0}W bypassed (Auto Motherboard PPT)`r`n\" + $(if ($a) {{ $m.Groups[1].Value + ' ' + $a }} else {{ '' }}) }})\n",
+                capW);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "  Set-Content -Path '{0}' -Value $raw -Encoding utf8NoBOM\n", applyEsc);
+            sb.AppendLine("}");
+            sb.AppendLine(BuildElevatedThermalPptSyncCommand(
+                smuExe,
+                applyScript,
+                true,
+                capW,
+                effTctl,
+                fallbackRestorePpt,
+                allowProgramDataSync));
+
+            return RunElevatedEncodedPowerShell(snap.RepoRoot, sb.ToString(), true, out errorMsg);
+        }
+
+        private static string BuildElevatedThermalPptSyncCommand(
+            string smuExe,
+            string applyScript,
+            bool ignoreThermalPptCap,
+            int thermalPptCapW,
+            int clampedTctl,
+            int fallbackRestorePpt,
+            bool allowProgramDataSync)
+        {
+            string smuEsc = (smuExe ?? string.Empty).Replace("'", "''");
+            string applyEsc = (applyScript ?? string.Empty).Replace("'", "''");
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'Stop'");
+            if (allowProgramDataSync && !string.IsNullOrEmpty(applyScript))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "if ((Test-Path -Path '{0}') -and $env:ProgramData) {{\n", applyEsc);
+                sb.AppendLine("  $pdDir = Join-Path $env:ProgramData 'Undervolty'");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "  if (Test-Path -Path $pdDir) {{ Copy-Item -Path '{0}' -Destination (Join-Path $pdDir 'Apply-FinalOverclock.ps1') -Force -ErrorAction SilentlyContinue }}\n", applyEsc);
+                sb.AppendLine("}");
+            }
+
+            if (ignoreThermalPptCap)
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "if (Test-Path -Path '{0}') {{\n", smuEsc);
+                sb.AppendFormat(CultureInfo.InvariantCulture, "  $restoreW = {0}\n", fallbackRestorePpt);
+                sb.AppendLine("  try {");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "    $info = (& '{0}' info 2>$null | Out-String) | ConvertFrom-Json\n", smuEsc);
+                sb.AppendLine("    if ($null -ne $info -and $null -ne $info.pbo) {");
+                sb.AppendLine("      $cfgW = 0");
+                sb.AppendLine("      if ($info.pbo.PSObject.Properties['configuredPowerLimitW'] -and $null -ne $info.pbo.configuredPowerLimitW) { $cfgW = [int]$info.pbo.configuredPowerLimitW }");
+                sb.AppendLine("      elseif ($info.pbo.PSObject.Properties['systemPowerLimit'] -and $null -ne $info.pbo.systemPowerLimit -and $null -ne $info.pbo.systemPowerLimit.powerLimit) { $cfgW = [int]$info.pbo.systemPowerLimit.powerLimit }");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "      if ($cfgW -gt {0} -and $cfgW -le 400) {{ $restoreW = $cfgW }}\n", thermalPptCapW);
+                sb.AppendLine("    }");
+                sb.AppendLine("  } catch {}");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "  & '{0}' set-pbo --ppt $restoreW --tctl {1} | Out-Null\n", smuEsc, clampedTctl);
+                sb.AppendLine("}");
+            }
+
+            if (!string.IsNullOrEmpty(applyScript))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "if (Test-Path -Path '{0}') {{ & '{0}' | Out-Null }}\n", applyEsc);
+                if (!ignoreThermalPptCap && thermalPptCapW > 0)
+                {
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "elseif (Test-Path -Path '{0}') {{ & '{0}' set-pbo --ppt {1} --tctl {2} | Out-Null }}\n", smuEsc, thermalPptCapW, clampedTctl);
+                }
+            }
+            else if (!ignoreThermalPptCap && thermalPptCapW > 0)
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "if (Test-Path -Path '{0}') {{ & '{0}' set-pbo --ppt {1} --tctl {2} | Out-Null }}\n", smuEsc, thermalPptCapW, clampedTctl);
+            }
+            return sb.ToString();
+        }
+
+        private static bool RunElevatedEncodedPowerShell(string repoRoot, string scriptBody, bool waitForExit, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            try
+            {
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(scriptBody ?? string.Empty));
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolvePwshExecutable();
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encoded;
+                psi.WorkingDirectory = string.IsNullOrEmpty(repoRoot) ? Environment.CurrentDirectory : repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null && waitForExit)
+                    {
+                        p.WaitForExit(30000);
+                        if (p.HasExited && p.ExitCode != 0)
+                        {
+                            errorMsg = string.Format(CultureInfo.InvariantCulture, "Elevated action exited with code {0}.", p.ExitCode);
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
         }
 
         public static List<SavedProfileEntry> LoadSavedProfiles(string profilesDir, CpuIdentity liveCpu)
@@ -4405,6 +5235,21 @@ namespace Undervolty.App
             st.Hardware.BiosVersion = "1203";
             st.Hardware.EffectiveMaxTempC = 90.0;
             st.Hardware.CoMax = 5;
+            st.Hardware.ConfiguredPowerLimitW = 200;
+            st.Hardware.FusedPowerLimitW = 170;
+            st.Hardware.HasNonZeroInitialCo = false;
+            st.Hardware.MclkMhz = 3000.0;
+            st.Hardware.UclkMhz = 3000.0;
+            st.Hardware.FclkMhz = 2000.0;
+            st.Hardware.VddcrSocV = 1.21;
+            st.Hardware.UclkMode = "1:1";
+            st.Hardware.ExpoActive = true;
+            st.Hardware.CurveShaperSupported = true;
+            st.Hardware.CurveShaperHasNonZero = false;
+            st.Hardware.DimmCount = 2;
+            st.Hardware.TotalRamGb = 32;
+            st.Hardware.RamSpeedMts = 6000;
+            st.Hardware.IsDualRankRam = false;
 
             st.PboEnvelope.Mode = "High_200W";
             st.PboEnvelope.Ppt = 200;
@@ -4509,6 +5354,7 @@ namespace Undervolty.App
                 new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-2).AddMinutes(-15).ToString("O", CultureInfo.InvariantCulture), Level = "INFO", Phase = "Phase6", Message = "3.0h idle + thermal cycle soak completed cleanly (max die 86.4C < 90.0C cap)." },
                 new LogEventEntry { TimestampUtc = DateTime.UtcNow.AddHours(-3).ToString("O", CultureInfo.InvariantCulture), Level = "INFO", Phase = "Phase4", Message = "Deepened from Standard tune — skipped Phases 0-3 and preserved PBO High_200W." }
             };
+            snap.AdvisorReport = HardwareAdvisor.BuildReport(snap, null, false);
         }
 
         /// <summary>
@@ -4534,6 +5380,21 @@ namespace Undervolty.App
             st.Hardware.MbVendor = "ASUSTeK COMPUTER INC.";
             st.Hardware.MbName = "ROG STRIX B650E-E GAMING WIFI";
             st.Hardware.EffectiveMaxTempC = 92.0;
+            st.Hardware.CurveShaperSupported = false;
+            st.Hardware.CurveShaperHasNonZero = false;
+            st.Hardware.ConfiguredPowerLimitW = 115;
+            st.Hardware.FusedPowerLimitW = 88;
+            st.Hardware.HasNonZeroInitialCo = false;
+            st.Hardware.MclkMhz = 3000.0;
+            st.Hardware.UclkMhz = 3000.0;
+            st.Hardware.FclkMhz = 2000.0;
+            st.Hardware.VddcrSocV = 1.19;
+            st.Hardware.UclkMode = "1:1";
+            st.Hardware.ExpoActive = true;
+            st.Hardware.DimmCount = 2;
+            st.Hardware.TotalRamGb = 32;
+            st.Hardware.RamSpeedMts = 6000;
+            st.Hardware.IsDualRankRam = false;
             st.SiliconLottery.Tier = "Diamond Silicon";
             st.SiliconLottery.TopPercent = 5.0;
             st.SiliconLottery.Percentile = 95.0;
@@ -4572,6 +5433,7 @@ namespace Undervolty.App
 
             PopulateSampleVaultProfiles(snap, true);
             snap.SiliconModel = BuildShowcaseSiliconModel(snap);
+            snap.AdvisorReport = HardwareAdvisor.BuildReport(snap, null, false);
         }
 
         private static void PopulateSampleVaultProfiles(AppSnapshot snap, bool bclkShowcaseActive)
@@ -4861,12 +5723,18 @@ namespace Undervolty.App
 
         public static bool GetBool(IDictionary<string, object> dict, string key, bool fallback)
         {
+            bool? parsed = GetNullableBool(dict, key);
+            return parsed.HasValue ? parsed.Value : fallback;
+        }
+
+        public static bool? GetNullableBool(IDictionary<string, object> dict, string key)
+        {
             object val;
-            if (!TryGetValueIgnoreCase(dict, key, out val) || val == null) return fallback;
+            if (!TryGetValueIgnoreCase(dict, key, out val) || val == null) return null;
             if (val is bool) return (bool)val;
             bool parsed;
             if (bool.TryParse(val.ToString(), out parsed)) return parsed;
-            return fallback;
+            return null;
         }
 
         public static IDictionary<string, object> GetDict(IDictionary<string, object> dict, string key)
