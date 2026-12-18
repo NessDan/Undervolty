@@ -37,11 +37,8 @@
 
 ## 🚀 3-Step Quick Start
 
-### 1. 5-Minute BIOS Pre-Flight
-Follow **[`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md)** *(ASUS, MSI, Gigabyte & ASRock)*:
-- Enable your daily **EXPO / XMP** memory profile *before* CPU Curve Optimizer tuning.
-- Set **PBO Limits** to `Motherboard` / `Advanced` and leave **BIOS Curve Optimizer** at `Disabled / 0` so any crash during discovery boots cleanly back to stock voltage.
-- Keep **Global C-state Control = `Enabled`** so light-load and idle-wake crashes are caught during testing.
+### 1. Guided 3-Step First-Run BIOS Setup
+On first launch, Undervolty automatically checks your live AM5 hardware (`DDR5 EXPO / 1:1 UCLK`, `VSOC`, `PBO`, `CO`, and Dual-CCD `3D V-Cache` parking) and walks you through your exact board's BIOS prep (**ASUS, MSI, Gigabyte & ASRock**) — with an interactive **Phone BIOS Pocket Checklist QR** so your steps stay open on your phone while rebooting! *(Full reference in [`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md).)*
 
 ### 2. Install Undervolty
 - **Windows Installer *(Recommended)*:** Download **[`Undervolty-Setup.msi`](https://github.com/NessDan/Undervolty/releases/latest/download/Undervolty-Setup.msi)** — installs per-user with no UAC prompt, adds Start Menu & Desktop shortcuts, uninstalls cleanly from Windows Settings, and stores your saved profiles safely in `%LOCALAPPDATA%\Undervolty` across updates.
@@ -67,7 +64,8 @@ Follow **[`docs/BIOS_PREFLIGHT_CHECKLIST.md`](docs/BIOS_PREFLIGHT_CHECKLIST.md)*
 |---|:---:|:---:|:---:|:---:|
 | **True Per-Core Discovery** | ❌ Limited by weakest core | ⚠️ Often optimistic | ✅ Manual | ✅ **Automated binary + 1-unit refinement** |
 | **Silent Clock-Stretching Detection** | ❌ Blind to FPS loss | ❌ None | ❌ None | ✅ **Live effective-clock & throughput knee** |
-| **Multi-Vector Stress Gauntlet** | ❌ Usually 1 workload | ⚠️ Light load | ⚠️ Manual edits | ✅ **AVX-512 + AVX2 + Peak-FMax SSE + C6 Pulse** |
+| **Multi-Vector Stress Gauntlet** | ❌ Usually 1 workload | ⚠️ Light load | ⚠️ Manual edits | ✅ **AVX-512 + AVX2 + Peak-FMax SSE + `100%→0%` Cliff-Drop** |
+| **Zen 5 Curve Shaper (Ryzen 9000)** | ❌ Manual BIOS | ⚠️ Manual only | ❌ None | ✅ **Auto-tuned & Windows boot-applied (`High`/`Max` bands)** |
 | **Unattended Crash-Reboot Recovery** | ❌ Manual BIOS reset | ❌ Stops on crash | ❌ Manual logs | ✅ **Auto-resumes behind Windows lock screen** |
 | **3D V-Cache Thermal Protection** | ❌ Manual | ⚠️ Static | ❌ Manual | ✅ **Auto `87°C` (7000X3D) / `90°C` (9000X3D)** |
 | **Dual-CCD WHEA Core Attribution** | ❌ Guesswork | ❌ None | ⚠️ Thread guesses | ✅ **Hardware x2APIC → exact physical core** |
@@ -99,6 +97,7 @@ Unmodified results from a full **42.33-hour real hardware soak** (`AMD Ryzen 5 8
 
 ## ✨ Built for Daily Drivers
 
+- **Simple & Expert Modes + 5-Minute RAM/IMC Certifier:** Clean beginner-friendly **Simple Mode** (`My Curve`, `Tune`, `Profiles`, `BIOS Guide`) keeps first-time users focused without text overload, while **Expert Mode** unlocks live AM5 platform health (`1:1 UCLK/FCLK`, `VSOC` sweet-spot check, Async `eCLK/BCLK2`, Dual-CCD V-Cache parking, Zen 5 Curve Shaper) and a 1-click **5-minute `Test RAM & IMC`** certifier (`-VerifyRamImcOnly`) that validates memory/VSOC tweaks at stock `CO = 0` before restoring your curve.
 - **Lightweight Native App & System Tray (`~7 MB` RAM, `0%` idle CPU):** Closing the window hides silently to your System Tray with zero idle CPU usage and natively honors Windows **Task Manager → Startup Apps** — disabling startup pauses boot-time Curve Optimizer safely at stock `CO = 0` without deleting your tune.
 - **Named Profile Vault & Portable Importer:** Save, label, and compare `BCLK2` or BIOS tuning variants side by side with live `% ops/s` performance deltas. Switch profiles in 1 click (or with `+2 Safe`) right from the app or tray menu, import existing portable folders or `.uvprofile.json` files, and rest easy knowing completed tunes are auto-saved before any fresh run.
 - **Free Opt-In Cloud Profile Backup & Silicon Lottery Rank:** Back up your profiles anonymously using a one-way **Motherboard + CPU** hardware hash that **survives Windows reinstalls** — strictly opt-in, zero usernames, zero local paths, and zero IP logging. Opting in also unlocks your **Silicon Lottery Percentile** (`Diamond` / `Gold` / `Silver` / `Bronze`) alongside our **[Live AM5 Community Stats](https://undervolty-api.undervolty.workers.dev/stats)**.
@@ -157,6 +156,9 @@ pwsh -File .\scripts\Manage-Profiles.ps1 -Load -Id bclk2-105-5-max -AddSafetyMar
 pwsh -File .\scripts\Manage-Profiles.ps1 -Import -Path ".\Undervolty-Portable"
 pwsh -File .\scripts\Manage-Profiles.ps1 -CloudLookup
 pwsh -File .\scripts\Manage-Profiles.ps1 -CloudRestore -Slug auto-overnight -AddSafetyMargin 2 -Activate
+
+# Standalone 5-Minute RAM / IMC / VSOC Certification (tests at stock CO=0, then restores your active curve)
+pwsh -File .\scripts\Start-OverclockFinder.ps1 -VerifyRamImcOnly -RamVerifyMinutes 5
 
 # Pre-Flight Doctor, Telemetry Preview & System Cleanup
 pwsh -File .\scripts\Test-SystemDoctor.ps1

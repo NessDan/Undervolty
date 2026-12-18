@@ -4612,11 +4612,12 @@ namespace Undervolty.App
                     }
                 }
                 bool isAdjusted = _previewStockZero || _pendingSafetyAddCo > 0 || hasCoreAdjust;
+                bool showSimpleReset = isAdjusted && canDialOffsets;
                 _btnSimpleMakeSafer.Visible = true;
                 _btnSimpleMakeSafer.Enabled = canDialOffsets;
-                _btnSimpleResetSafe.Visible = isAdjusted && canDialOffsets;
+                _btnSimpleResetSafe.Visible = showSimpleReset;
                 _btnSimpleResetSafe.Enabled = canDialOffsets;
-                _btnSimpleMakeSafer.Location = new Point(_btnSimpleResetSafe.Visible ? 696 : 788, 11);
+                _btnSimpleMakeSafer.Location = new Point(showSimpleReset ? 696 : 788, 11);
             }
             if (_dialCard != null) _dialCard.Invalidate();
 

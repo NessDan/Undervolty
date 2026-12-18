@@ -2527,8 +2527,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '2.8.1' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=2.8.1, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '2.8.1' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '3.0.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=3.0.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '3.0.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
@@ -2598,8 +2598,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'2\.8\.1'" -and $instRaw280 -match "'2\.8\.1\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 2.8.1 / 2.8.1.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.0\.0'" -and $instRaw280 -match "'3\.0\.0\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.0.0 / 3.0.0.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
