@@ -802,6 +802,7 @@ namespace Undervolty.App
                 if (sysPwr != null) configuredPpt = GetInt(sysPwr, "powerLimit", 0);
             }
             if (configuredPpt <= 0 && rootDict != null) configuredPpt = GetInt(rootDict, "configuredPowerLimitW", 0);
+            if (configuredPpt > 1000) configuredPpt = (int)Math.Round(configuredPpt / 1000.0);
 
             int configuredTemp = 0;
             if (hwDict != null) configuredTemp = GetInt(hwDict, "configuredTempLimitC", 0);
@@ -814,11 +815,14 @@ namespace Undervolty.App
 
             int fusedPpt = 0;
             if (hwDict != null) fusedPpt = GetInt(hwDict, "fusedPowerLimitW", 0);
+            if (fusedPpt <= 0 && pbo != null) fusedPpt = GetInt(pbo, "fusedPowerLimitW", 0);
             if (fusedPpt <= 0 && pbo != null)
             {
                 IDictionary<string, object> fused = GetDict(pbo, "fusedLimits");
                 if (fused != null) fusedPpt = GetInt(fused, "powerLimit", 0);
             }
+            if (fusedPpt <= 0 && rootDict != null) fusedPpt = GetInt(rootDict, "fusedPowerLimitW", 0);
+            if (fusedPpt > 1000) fusedPpt = (int)Math.Round(fusedPpt / 1000.0);
 
             bool? hasNonZeroCo = null;
             if (hwDict != null) hasNonZeroCo = GetNullableBool(hwDict, "hasNonZeroInitialCo");
@@ -2197,6 +2201,29 @@ namespace Undervolty.App
             return "pwsh.exe";
         }
 
+        internal static string BuildElevatedStockResetWrapperCommand(string scriptPath, string scriptArgs, string smuExe)
+        {
+            string scriptEsc = (scriptPath ?? string.Empty).Replace("'", "''");
+            string smuEsc = (smuExe ?? string.Empty).Replace("'", "''");
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'Continue'");
+            sb.AppendLine("$global:LASTEXITCODE = 0");
+            if (string.IsNullOrEmpty(scriptArgs))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "& '{0}'\n", scriptEsc);
+            }
+            else
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "& '{0}' {1}\n", scriptEsc, scriptArgs);
+            }
+            sb.AppendLine("$mainExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "if (Test-Path -Path '{0}') {{\n", smuEsc);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "  try {{ $global:LASTEXITCODE = 0; & '{0}' reset-cs 2>$null | Out-Null }} catch {{}}\n", smuEsc);
+            sb.AppendLine("}");
+            sb.AppendLine("exit $mainExit");
+            return sb.ToString();
+        }
+
         public static bool LaunchElevatedBootOverclock(string repoRoot, string scriptArgs, bool waitForExit, out string errorMsg)
         {
             errorMsg = string.Empty;
@@ -2205,6 +2232,16 @@ namespace Undervolty.App
             {
                 errorMsg = "Install-BootOverclock.ps1 was not found in scripts\\.";
                 return false;
+            }
+
+            bool includesStockReset = !string.IsNullOrEmpty(scriptArgs) &&
+                (scriptArgs.IndexOf("-PauseAtStockNow", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 scriptArgs.IndexOf("-Unregister", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (includesStockReset)
+            {
+                string smuExe = Path.Combine(repoRoot ?? string.Empty, "bin", "SmuCtl", "SmuCtl.exe");
+                string wrapper = BuildElevatedStockResetWrapperCommand(scriptPath, scriptArgs, smuExe);
+                return RunElevatedEncodedPowerShell(repoRoot, wrapper, waitForExit, 30000, out errorMsg);
             }
 
             try
@@ -2267,29 +2304,16 @@ namespace Undervolty.App
                     try { RequestGracefulStop(stateDir); } catch { }
                 }
 
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = string.Format(
+                string restoreArgs = string.Format(
                     CultureInfo.InvariantCulture,
-                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -RestoreSleepTimeout -FromGui -CallerPid {1}",
-                    scriptPath,
+                    "-RestoreSleepTimeout -FromGui -CallerPid {0}",
                     Process.GetCurrentProcess().Id);
-                psi.WorkingDirectory = repoRoot;
-                psi.UseShellExecute = true;
-                psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-
-                using (Process p = Process.Start(psi))
+                string smuExe = Path.Combine(repoRoot ?? string.Empty, "bin", "SmuCtl", "SmuCtl.exe");
+                string wrapper = BuildElevatedStockResetWrapperCommand(scriptPath, restoreArgs, smuExe);
+                bool ok = RunElevatedEncodedPowerShell(repoRoot, wrapper, true, 45000, out errorMsg);
+                if (!ok)
                 {
-                    if (p != null)
-                    {
-                        p.WaitForExit(45000);
-                        if (p.HasExited && p.ExitCode != 0)
-                        {
-                            errorMsg = string.Format(CultureInfo.InvariantCulture, "Windows restore exited with code {0}.", p.ExitCode);
-                            return false;
-                        }
-                    }
+                    return false;
                 }
 
                 try { UnregisterUserTrayStartup(); } catch { }
@@ -2453,6 +2477,53 @@ namespace Undervolty.App
                 "-NoProfile -ExecutionPolicy Bypass -NoExit -File \"{0}\" -BenchmarkAbOnly",
                 scriptPath);
 
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolvePwshExecutable();
+                psi.Arguments = args;
+                psi.WorkingDirectory = repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Normal;
+                using (Process p = Process.Start(psi))
+                {
+                }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
+        public static string BuildRamImcVerifyArguments(string scriptPath, int minutes)
+        {
+            int clampedMin = Math.Max(1, Math.Min(60, minutes));
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "-NoProfile -ExecutionPolicy Bypass -NoExit -File \"{0}\" -VerifyRamImcOnly -RamVerifyMinutes {1}",
+                scriptPath,
+                clampedMin);
+        }
+
+        public static bool LaunchElevatedRamImcVerify(string repoRoot, int minutes, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string scriptPath = Path.Combine(repoRoot, "scripts", "Start-OverclockFinder.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "Start-OverclockFinder.ps1 was not found in scripts\\.";
+                return false;
+            }
+
+            string args = BuildRamImcVerifyArguments(scriptPath, minutes);
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
@@ -3503,6 +3574,7 @@ namespace Undervolty.App
                 sb.AppendLine("      $cfgW = 0");
                 sb.AppendLine("      if ($info.pbo.PSObject.Properties['configuredPowerLimitW'] -and $null -ne $info.pbo.configuredPowerLimitW) { $cfgW = [int]$info.pbo.configuredPowerLimitW }");
                 sb.AppendLine("      elseif ($info.pbo.PSObject.Properties['systemPowerLimit'] -and $null -ne $info.pbo.systemPowerLimit -and $null -ne $info.pbo.systemPowerLimit.powerLimit) { $cfgW = [int]$info.pbo.systemPowerLimit.powerLimit }");
+                sb.AppendLine("      if ($cfgW -gt 1000) { $cfgW = [int][Math]::Round($cfgW / 1000.0) }");
                 sb.AppendFormat(CultureInfo.InvariantCulture, "      if ($cfgW -gt {0} -and $cfgW -le 400) {{ $restoreW = $cfgW }}\n", thermalPptCapW);
                 sb.AppendLine("    }");
                 sb.AppendLine("  } catch {}");
@@ -3527,6 +3599,11 @@ namespace Undervolty.App
 
         private static bool RunElevatedEncodedPowerShell(string repoRoot, string scriptBody, bool waitForExit, out string errorMsg)
         {
+            return RunElevatedEncodedPowerShell(repoRoot, scriptBody, waitForExit, 30000, out errorMsg);
+        }
+
+        private static bool RunElevatedEncodedPowerShell(string repoRoot, string scriptBody, bool waitForExit, int timeoutMs, out string errorMsg)
+        {
             errorMsg = string.Empty;
             try
             {
@@ -3543,7 +3620,7 @@ namespace Undervolty.App
                 {
                     if (p != null && waitForExit)
                     {
-                        p.WaitForExit(30000);
+                        p.WaitForExit(timeoutMs > 0 ? timeoutMs : 30000);
                         if (p.HasExited && p.ExitCode != 0)
                         {
                             errorMsg = string.Format(CultureInfo.InvariantCulture, "Elevated action exited with code {0}.", p.ExitCode);

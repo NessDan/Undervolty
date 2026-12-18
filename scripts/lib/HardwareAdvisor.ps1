@@ -289,13 +289,23 @@ function Get-Am5HardwareAdvisorReport {
     } else {
         Get-Prop $smuPbo 'configuredPowerLimitW' (Get-Prop $hw 'configuredPowerLimitW' $null)
     }
-    $cfgPptOut = if ($null -ne $cfgPptRaw -and [int]$cfgPptRaw -gt 0) { [int]$cfgPptRaw } else { $null }
+    $cfgPptOut = if ($null -ne $cfgPptRaw -and [int]$cfgPptRaw -gt 0) {
+        $ci = [int]$cfgPptRaw
+        if ($ci -gt 1000) { [int][Math]::Round($ci / 1000.0) } else { $ci }
+    } else {
+        $null
+    }
 
     $fusedPptRaw = if ($null -ne $FusedPowerLimitW) {
         $FusedPowerLimitW
     } else {
-        $fLim = Get-Prop $smuPbo 'fusedLimits' $null
-        Get-Prop $fLim 'powerLimit' (Get-Prop $hw 'fusedPowerLimitW' $null)
+        $fDirect = Get-Prop $smuPbo 'fusedPowerLimitW' $null
+        if ($null -ne $fDirect) {
+            $fDirect
+        } else {
+            $fLim = Get-Prop $smuPbo 'fusedLimits' $null
+            Get-Prop $fLim 'powerLimit' (Get-Prop $hw 'fusedPowerLimitW' $null)
+        }
     }
     $fusedPptOut = if ($null -ne $fusedPptRaw -and [int]$fusedPptRaw -gt 0) {
         $fi = [int]$fusedPptRaw
@@ -383,7 +393,7 @@ function Get-Am5HardwareAdvisorReport {
     }
 
     $hasGearPenalty = ($uclkModeVal -eq '1:2')
-    $hasHighVsoc = ($null -ne $socOut -and $socOut -gt 1.28)
+    $hasHighVsoc = ($null -ne $socOut -and $socOut -gt 1.265)
     $socFmt = if ($null -ne $socOut) { [string]::Format($invCulture, '{0:F2}', $socOut) } else { '' }
 
     if ($hasHighVsoc) {
@@ -419,7 +429,15 @@ function Get-Am5HardwareAdvisorReport {
         $memActionable = $false
         $memBadge = if ($isDualRank) { '✓ 1:1 Dual-Rank' } else { '✓ 1:1 Fast' }
         $memSummary = if ($mtsVal -gt 0) { "Running fast at ${mtsVal} in ideal 1:1 mode." } else { 'Memory running fast in ideal 1:1 mode.' }
-        $memHint = if (-not [string]::IsNullOrWhiteSpace($socFmt)) { "Memory voltage (${socFmt}V) is safe; all set." } else { 'Already optimal; no BIOS memory change needed.' }
+        if ($null -ne $socOut -and $socOut -gt 1.245 -and $socOut -le 1.265) {
+            $memHint = "Safe (${socFmt}V); 1.18-1.22V saves ~5W if IMC passes."
+        }
+        elseif ($null -ne $socOut -and $socOut -gt 0.5 -and $socOut -le 1.245) {
+            $memHint = "VSOC ${socFmt}V is in the cool 1.18-1.24V sweet spot."
+        }
+        else {
+            $memHint = 'Already optimal; no BIOS memory change needed.'
+        }
     }
     elseif ($isDualRank -and $mtsVal -ge 6000) {
         $memStatus = 'SafeInfo'
@@ -602,15 +620,15 @@ function Get-Am5HardwareAdvisorReport {
             $csStatus = 'Active'
             $csActionable = $false
             $csBadge = '✓ Active'
-            $csSummary = 'Zen 5 Curve Shaper is already active.'
-            $csHint = 'Keep Low at 0; tune Med/High negative.'
+            $csSummary = 'Zen 5 Curve Shaper active (auto-applied live in Windows).'
+            $csHint = 'Undervolty auto-tunes High/Max bands; Low stays at 0.'
         }
         else {
             $csStatus = 'Opportunity'
             $csActionable = $true
             $csBadge = '★ Zen 5 Bonus'
-            $csSummary = 'Zen 5 bonus for extra voltage headroom.'
-            $csHint = 'Add after baseline tune: Low 0, High -10.'
+            $csSummary = 'Auto-tuned & applied live from Windows (High/Max bands).'
+            $csHint = 'Runs automatically after per-core CO — no BIOS edits needed.'
         }
     }
     else {

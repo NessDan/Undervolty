@@ -2362,6 +2362,158 @@ namespace Undervolty.App
                     v32ExpertTab3RenderOk &&
                     gdiExp3Delta <= 2,
                     "v32_bios_skip_gate_dialog_post_skip_nudge_and_expert_categories");
+
+                // 40. v3.4 Simple BIOS Guide 6C/16C/24C/32C core grid fit & GDI, SmuCtl fusedLimits mW normalization & stock reset-cs,
+                //     smart VSOC sweet-spot / Zen 5 auto Curve Shaper copy, and Expert-only Test RAM & IMC (5m) button
+                BiosGuideInfo v34AsusGuide = StateService.ResolveVendorBiosGuide("ASUS", "ROG STRIX X870E-E GAMING WIFI");
+                HardwareAdvisorReport v34CleanRep = new HardwareAdvisorReport();
+                v34CleanRep.MbVendor = "ASUS";
+                v34CleanRep.BiosEntryKey = "Del or F2";
+                v34CleanRep.BiosAdvancedHint = "Press F7 for Advanced Mode";
+                v34CleanRep.BiosSaveKey = "F10";
+                v34CleanRep.NeedsAnyBiosChange = false;
+
+                // Warm up BiosBreadcrumbCard offscreen render before measuring GDI handle delta
+                using (BiosBreadcrumbCard warmBiosCard = new BiosBreadcrumbCard())
+                using (Bitmap warmBiosBmp = new Bitmap(604, 514))
+                {
+                    warmBiosCard.Size = new Size(604, 514);
+                    List<CoreRecord> warmCores = new List<CoreRecord>();
+                    for (int ci = 0; ci < 16; ci++)
+                    {
+                        warmCores.Add(new CoreRecord { LogicalCore = ci, FinalRecommendedCo = -20 - (ci % 8), HasVerifiedCo = true });
+                    }
+                    warmBiosCard.SetData(v34AsusGuide, "ROG STRIX X870E-E", string.Empty, "PBO: Motherboard", true);
+                    warmBiosCard.SetSimpleGuideData(warmCores, v34CleanRep, true);
+                    warmBiosCard.DrawToBitmap(warmBiosBmp, new Rectangle(0, 0, 604, 514));
+                }
+
+                uint gdiV34GridBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int[] v34CoreCounts = new int[] { 6, 16, 24, 32 };
+                bool v34AllGridsFitAndRender = true;
+                for (int gi = 0; gi < v34CoreCounts.Length; gi++)
+                {
+                    int coreCnt = v34CoreCounts[gi];
+                    List<CoreRecord> testCores = new List<CoreRecord>();
+                    for (int ci = 0; ci < coreCnt; ci++)
+                    {
+                        testCores.Add(new CoreRecord
+                        {
+                            LogicalCore = ci,
+                            FinalRecommendedCo = -14 - (ci % 16),
+                            HasVerifiedCo = true
+                        });
+                    }
+                    using (BiosBreadcrumbCard gridCard = new BiosBreadcrumbCard())
+                    using (Bitmap gridBmp = new Bitmap(604, 514))
+                    {
+                        gridCard.Size = new Size(604, 514);
+                        gridCard.SetData(v34AsusGuide, "ROG STRIX X870E-E", string.Empty, "PBO: Motherboard", true);
+                        gridCard.SetSimpleGuideData(testCores, v34CleanRep, true);
+                        int fitted514 = gridCard.ComputeSimpleGridFittedTileCount(new Size(604, 514));
+                        int fitted576 = gridCard.ComputeSimpleGridFittedTileCount(new Size(604, 576));
+                        gridCard.DrawToBitmap(gridBmp, new Rectangle(0, 0, 604, 514));
+                        if (fitted514 != coreCnt || fitted576 != coreCnt || !HasDialogRenderedContent(gridBmp, 604, 514))
+                        {
+                            v34AllGridsFitAndRender = false;
+                        }
+                    }
+                }
+                uint gdiV34GridAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV34GridDelta = (int)gdiV34GridAfter - (int)gdiV34GridBefore;
+                check(v34AllGridsFitAndRender && gdiV34GridDelta <= 2, "v34_simple_bios_grid_6_16_24_32_cores_fit_and_gdi");
+
+                // 40b. StateService SmuCtl info parser normalizes fusedLimits.powerLimit = 87800 mW -> 88W + stock reset invokes reset-cs
+                HardwareInfo hw8400Mw = new HardwareInfo();
+                CpuIdentity cpu8400Mw = new CpuIdentity();
+                string smu8400MwJson =
+                    "{\"cpu\":{\"name\":\"AMD Ryzen 5 8400F 6-Core Processor\"}," +
+                    "\"pbo\":{\"configuredPowerLimitW\":120,\"fusedLimits\":{\"powerLimit\":87800}}}";
+                bool smu8400Ok = StateService.ApplySmuInfoJson(smu8400MwJson, hw8400Mw, cpu8400Mw);
+
+                HardwareInfo hwDirectPpt = new HardwareInfo();
+                CpuIdentity cpuDirectPpt = new CpuIdentity();
+                string smuDirectJson =
+                    "{\"pbo\":{\"fusedPowerLimitW\":88,\"systemPowerLimit\":{\"powerLimit\":142000}}}";
+                bool smuDirectOk = StateService.ApplySmuInfoJson(smuDirectJson, hwDirectPpt, cpuDirectPpt);
+
+                string stockResetCmd = StateService.BuildElevatedStockResetWrapperCommand(
+                    "C:\\Undervolty\\scripts\\Install-BootOverclock.ps1",
+                    "-PauseAtStockNow",
+                    "C:\\Undervolty\\bin\\SmuCtl\\SmuCtl.exe");
+                string ramVerifyArgs = StateService.BuildRamImcVerifyArguments(
+                    "C:\\Undervolty\\scripts\\Start-OverclockFinder.ps1",
+                    5);
+                check(
+                    smu8400Ok &&
+                    hw8400Mw.FusedPowerLimitW == 88 &&
+                    cpu8400Mw.FusedPowerLimitW == 88 &&
+                    hw8400Mw.ConfiguredPowerLimitW == 120 &&
+                    smuDirectOk &&
+                    hwDirectPpt.FusedPowerLimitW == 88 &&
+                    hwDirectPpt.ConfiguredPowerLimitW == 142 &&
+                    stockResetCmd.IndexOf("reset-cs", StringComparison.Ordinal) >= 0 &&
+                    ramVerifyArgs.IndexOf("-VerifyRamImcOnly -RamVerifyMinutes 5", StringComparison.Ordinal) >= 0,
+                    "v34_smuctl_fused_power_limit_mw_normalization_and_stock_reset_cs");
+
+                // 40c. Smart VSOC sweet-spot copy + Zen 5 auto Curve Shaper copy + Expert-only Tab 3 Test RAM & IMC (5m) button
+                AppSnapshot snapVsocSweet = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    104.0, "1:1", 3000.0, 3000.0, 2000.0, 1.215, 2, 32, 6000, false, false, false,
+                    "Motherboard (Auto)", null, 92.0);
+                AppSnapshot snapVsocMid = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.255, 2, 32, 6000, false, false, false,
+                    "Motherboard (Auto)", null, 92.0);
+                AppSnapshot snapVsocHigh = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.27, 2, 32, 6000, false, false, false,
+                    "Motherboard (Auto)", null, 92.0);
+                AdvisorUnlockItem uVsocSweet = HardwareAdvisor.BuildReport(snapVsocSweet, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
+                AdvisorUnlockItem uVsocMid = HardwareAdvisor.BuildReport(snapVsocMid, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
+                AdvisorUnlockItem uVsocHigh = HardwareAdvisor.BuildReport(snapVsocHigh, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
+                AdvisorUnlockItem uZen5CsCopy = rep9950.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+
+                bool ramBtnExpertVisible = false;
+                bool ramBtnSimpleHidden = false;
+                using (MainForm ramBtnForm = new MainForm(resolvedRepo, v32TestDir, true, true))
+                {
+                    ramBtnForm.ApplyCustomSnapshotForPreview(snap9950Expert3Cat, v3ExpertPrefs);
+                    ramBtnForm.SelectTab(3);
+                    RunOffscreenFormAction(ramBtnForm, delegate()
+                    {
+                        Control ramBtn = FindChildByText(ramBtnForm, "Test RAM & IMC (5m)");
+                        ramBtnExpertVisible = ramBtn != null && ramBtn.Visible && ramBtnForm.IsVerifyRamImcButtonVisible;
+                    });
+
+                    ramBtnForm.ApplyCustomSnapshotForPreview(snap9950Expert3Cat, v32PostSkipPrefs);
+                    ramBtnForm.SelectTab(3);
+                    RunOffscreenFormAction(ramBtnForm, delegate()
+                    {
+                        Control ramBtn = FindChildByText(ramBtnForm, "Test RAM & IMC (5m)");
+                        ramBtnSimpleHidden = ramBtn != null && !ramBtn.Visible && !ramBtnForm.IsVerifyRamImcButtonVisible;
+                    });
+                }
+
+                check(
+                    uVsocSweet != null && !uVsocSweet.IsActionable &&
+                    string.Equals(uVsocSweet.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    uVsocSweet.ActionHint.IndexOf("sweet spot", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uVsocMid != null && !uVsocMid.IsActionable &&
+                    string.Equals(uVsocMid.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    uVsocMid.ActionHint.IndexOf("saves ~5W", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uVsocHigh != null && uVsocHigh.IsActionable &&
+                    string.Equals(uVsocHigh.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    uVsocHigh.BadgeText.IndexOf("VSOC 1.27V", StringComparison.Ordinal) >= 0 &&
+                    uZen5CsCopy != null &&
+                    uZen5CsCopy.ShortSummary.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uZen5CsCopy.ShortSummary.IndexOf("High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    ramBtnExpertVisible &&
+                    ramBtnSimpleHidden,
+                    "v34_smart_vsoc_zen5_cs_copy_and_expert_ram_imc_btn");
             }
             catch (Exception ex)
             {

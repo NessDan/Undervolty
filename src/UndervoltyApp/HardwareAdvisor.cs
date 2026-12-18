@@ -167,7 +167,7 @@ namespace Undervolty.App
                               (dimmCount > 0 && totalRamGb > 0 && (totalRamGb / dimmCount) >= 32);
 
             bool hasUclkPenalty = string.Equals(uclkMode, "1:2", StringComparison.Ordinal);
-            bool hasHighVsoc = vddcrSocV > 1.28;
+            bool hasHighVsoc = vddcrSocV > 1.265;
             bool? expoActive = hw.ExpoActive.HasValue ? hw.ExpoActive : live.ExpoActive;
 
             bool csSupported = hw.CurveShaperSupported || live.CurveShaperSupported || isZen5;
@@ -724,9 +724,24 @@ namespace Undervolty.App
                 item.ShortSummary = ramSpeedMts > 0
                     ? string.Format(CultureInfo.InvariantCulture, "Running fast at {0} in ideal 1:1 mode.", ramSpeedMts)
                     : "Memory running fast in ideal 1:1 mode.";
-                item.ActionHint = (vddcrSocV > 0.5)
-                    ? string.Format(CultureInfo.InvariantCulture, "Memory voltage ({0:F2}V) is safe; all set.", vddcrSocV)
-                    : "Already optimal; no BIOS memory change needed.";
+                if (vddcrSocV > 1.245 && vddcrSocV <= 1.265)
+                {
+                    item.ActionHint = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Safe ({0:F2}V); 1.18-1.22V saves ~5W if IMC passes.",
+                        vddcrSocV);
+                }
+                else if (vddcrSocV > 0.5 && vddcrSocV <= 1.245)
+                {
+                    item.ActionHint = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "VSOC {0:F2}V is in the cool 1.18-1.24V sweet spot.",
+                        vddcrSocV);
+                }
+                else
+                {
+                    item.ActionHint = "Already optimal; no BIOS memory change needed.";
+                }
             }
             else if (isDualRank && ramSpeedMts >= 6000)
             {
@@ -822,16 +837,16 @@ namespace Undervolty.App
                 item.Status = AdvisorUnlockItem.StatusActive;
                 item.IsActionable = false;
                 item.BadgeText = "✓ Active";
-                item.ShortSummary = "Zen 5 Curve Shaper is already active.";
-                item.ActionHint = "Keep Low at 0; tune Med/High negative.";
+                item.ShortSummary = "Zen 5 Curve Shaper active (auto-applied live in Windows).";
+                item.ActionHint = "Undervolty auto-tunes High/Max bands; Low stays at 0.";
             }
             else
             {
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
                 item.IsActionable = true;
                 item.BadgeText = "★ Zen 5 Bonus";
-                item.ShortSummary = "Zen 5 bonus for extra voltage headroom.";
-                item.ActionHint = "Add after baseline tune: Low 0, High -10.";
+                item.ShortSummary = "Auto-tuned & applied live from Windows (High/Max bands).";
+                item.ActionHint = "Runs automatically after per-core CO — no BIOS edits needed.";
             }
             return item;
         }

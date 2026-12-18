@@ -193,6 +193,7 @@ namespace Undervolty.App
         private Label _lblTab3BottomTitle;
         private Label _lblTab3BottomHw;
         private Am5UnlocksControl _am5UnlocksControl;
+        private PillButton _btnVerifyRamImc;
         private PillButton _btnTab3ShowUnlocks;
         private PillButton _btnTab3ShowHistory;
         private TuneHistoryControl _historyControl;
@@ -444,6 +445,11 @@ namespace Undervolty.App
         public string ThermalPptUnlockButtonText
         {
             get { return _btnPptUnlock != null ? _btnPptUnlock.Text : string.Empty; }
+        }
+
+        public bool IsVerifyRamImcButtonVisible
+        {
+            get { return _btnVerifyRamImc != null && _btnVerifyRamImc.Visible; }
         }
 
         public void SwitchTab(int tabIndex)
@@ -2867,15 +2873,21 @@ namespace Undervolty.App
                 {
                     _lblTab3BottomTitle.Text = _tab3ShowingHistory ? "Completed Tune History" : "Platform Health & BIOS";
                     _lblTab3BottomTitle.Location = new Point(2, 2);
-                    _lblTab3BottomTitle.Size = new Size(224, 28);
+                    _lblTab3BottomTitle.Size = new Size(208, 28);
                     _lblTab3BottomTitle.Visible = true;
                 }
                 if (_lblTab3BottomHw != null)
                 {
                     _lblTab3BottomHw.ForeColor = DarkTheme.TextSecondary;
-                    _lblTab3BottomHw.Location = new Point(230, 4);
-                    _lblTab3BottomHw.Size = new Size(516, 24);
+                    _lblTab3BottomHw.Location = new Point(214, 4);
+                    _lblTab3BottomHw.Size = new Size(366, 24);
                     _lblTab3BottomHw.Visible = true;
+                }
+                if (_btnVerifyRamImc != null)
+                {
+                    _btnVerifyRamImc.Location = new Point(588, 2);
+                    _btnVerifyRamImc.Size = new Size(160, 30);
+                    _btnVerifyRamImc.Visible = true;
                 }
                 if (_btnTab3ShowUnlocks != null)
                 {
@@ -3008,6 +3020,7 @@ namespace Undervolty.App
 
                 if (_lblTab3BottomTitle != null) _lblTab3BottomTitle.Visible = false;
                 if (_lblTab3BottomHw != null) _lblTab3BottomHw.Visible = false;
+                if (_btnVerifyRamImc != null) _btnVerifyRamImc.Visible = false;
                 if (_btnTab3ShowUnlocks != null) _btnTab3ShowUnlocks.Visible = false;
                 if (_btnTab3ShowHistory != null) _btnTab3ShowHistory.Visible = false;
                 if (_am5UnlocksControl != null) _am5UnlocksControl.Visible = false;
@@ -4196,7 +4209,7 @@ namespace Undervolty.App
             _lblTab3BottomTitle.BackColor = Color.Transparent;
             _lblTab3BottomTitle.TextAlign = ContentAlignment.MiddleLeft;
             _lblTab3BottomTitle.Location = new Point(2, 2);
-            _lblTab3BottomTitle.Size = new Size(224, 28);
+            _lblTab3BottomTitle.Size = new Size(208, 28);
             _tab3Panel.Controls.Add(_lblTab3BottomTitle);
 
             _lblTab3BottomHw = new Label();
@@ -4207,9 +4220,20 @@ namespace Undervolty.App
             _lblTab3BottomHw.ForeColor = DarkTheme.TextSecondary;
             _lblTab3BottomHw.BackColor = Color.Transparent;
             _lblTab3BottomHw.TextAlign = ContentAlignment.MiddleLeft;
-            _lblTab3BottomHw.Location = new Point(230, 4);
-            _lblTab3BottomHw.Size = new Size(516, 24);
+            _lblTab3BottomHw.Location = new Point(214, 4);
+            _lblTab3BottomHw.Size = new Size(366, 24);
             _tab3Panel.Controls.Add(_lblTab3BottomHw);
+
+            _btnVerifyRamImc = new PillButton();
+            _btnVerifyRamImc.Text = "Test RAM & IMC (5m)";
+            _btnVerifyRamImc.Font = _smallFont;
+            _btnVerifyRamImc.AccentColor = DarkTheme.AccentGreen;
+            _btnVerifyRamImc.CornerRadius = 6;
+            _btnVerifyRamImc.Location = new Point(588, 2);
+            _btnVerifyRamImc.Size = new Size(160, 30);
+            _btnVerifyRamImc.Visible = false;
+            _btnVerifyRamImc.Click += OnVerifyRamImcClicked;
+            _tab3Panel.Controls.Add(_btnVerifyRamImc);
 
             _btnTab3ShowUnlocks = new PillButton();
             _btnTab3ShowUnlocks.Text = "Platform & BIOS";
@@ -5580,6 +5604,49 @@ namespace Undervolty.App
                     "A/B Benchmark did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
                     DarkTheme.AccentAmber,
                     6000);
+            }
+        }
+
+        private void OnVerifyRamImcClicked(object sender, EventArgs e)
+        {
+            if (_snapshot != null && _snapshot.IsRunActive)
+            {
+                MessageBox.Show(
+                    this,
+                    "A tuning run is currently active. Please pause or wait for it to finish before running the 5-minute RAM & IMC stability check.",
+                    "Undervolty — Tuning Run Active",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                SetStatusMessage("Wait for or stop the active tuning run before testing RAM & IMC.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            if (_btnVerifyRamImc != null)
+            {
+                _btnVerifyRamImc.ShowTransientFeedback("Approve UAC...", DarkTheme.AccentGreen, 4000);
+            }
+            SetStatusMessage("Approve Windows UAC to launch 5-minute RAM & IMC stability check (CO=0)...", DarkTheme.AccentCyan);
+            Update();
+
+            string err;
+            bool ok = StateService.LaunchElevatedRamImcVerify(_repoRoot, 5, out err);
+            if (ok)
+            {
+                if (_btnVerifyRamImc != null)
+                {
+                    _btnVerifyRamImc.ShowTransientFeedback("✓ Launched!", DarkTheme.AccentGreen, 2600);
+                }
+                SetStatusMessage("Launched 5-minute RAM & IMC stability check in elevated PowerShell 7 console.", DarkTheme.AccentGreen);
+            }
+            else
+            {
+                if (_btnVerifyRamImc != null)
+                {
+                    _btnVerifyRamImc.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                }
+                SetStatusMessage(
+                    "RAM & IMC test did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
+                    DarkTheme.AccentAmber);
             }
         }
 

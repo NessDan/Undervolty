@@ -2804,8 +2804,10 @@ namespace Undervolty.App
         private readonly Font _badgeFont;
         private readonly Font _monoFont;
         private readonly Font _monoCompactFont;
+        private readonly Font _monoTinyFont;
         private readonly Font _coreLabelFont;
         private readonly Font _coreLabelCompactFont;
+        private readonly Font _coreLabelTinyFont;
         private BiosGuideInfo _guide;
         private HardwareAdvisorReport _report;
         private List<CoreRecord> _cores;
@@ -2851,8 +2853,10 @@ namespace Undervolty.App
             _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
             _monoFont = DarkTheme.CreateMonoFont(11.5f, FontStyle.Bold);
             _monoCompactFont = DarkTheme.CreateMonoFont(10.25f, FontStyle.Bold);
+            _monoTinyFont = DarkTheme.CreateMonoFont(9.5f, FontStyle.Bold);
             _coreLabelFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
             _coreLabelCompactFont = DarkTheme.CreateFont(11f, FontStyle.Bold);
+            _coreLabelTinyFont = DarkTheme.CreateFont(9.5f, FontStyle.Bold);
             _cores = new List<CoreRecord>();
             _boardLine = string.Empty;
             _coSummaryText = string.Empty;
@@ -3325,12 +3329,11 @@ namespace Undervolty.App
 
             // Step 2: Breadcrumbs + Per Core + Visual Core Card Grid
             DrawSimpleStepCircle(g, "2", 22, 144, DarkTheme.AccentCyan);
-            TextRenderer.DrawText(g, "Enter your per-core values:", _stepFont, new Rectangle(56, 142, 220, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "(\"−\" = Negative sign in BIOS)", _subFont, new Rectangle(276, 142, Math.Max(80, Width - 298), 26), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Enter your per-core values:", _stepFont, new Rectangle(56, 142, Width - 78, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             DrawSimpleCoBreadcrumbBar(g, guide.CurveOptimizerPath, 56, 172, Width - 78);
 
-            Rectangle gridArea = new Rectangle(22, 208, Width - 44, 236);
+            Rectangle gridArea = ComputeSimpleGridArea(Size);
             if (_hasVerifiedOffsets && _cores != null && _cores.Count > 0)
             {
                 DrawSimpleCoreCardGrid(g, gridArea);
@@ -3482,46 +3485,133 @@ namespace Undervolty.App
             DarkTheme.DrawCenteredPillText(g, "Per Core", _badgeFont, pcRect, DarkTheme.AccentGreen);
         }
 
+        private struct SimpleCoreGridLayout
+        {
+            public Rectangle Area;
+            public int Count;
+            public int Cols;
+            public int Rows;
+            public int ColGap;
+            public int RowGap;
+            public int CardW;
+            public int CardH;
+            public int StartX;
+            public int StartY;
+        }
+
+        private static Rectangle ComputeSimpleGridArea(Size cardSize)
+        {
+            return new Rectangle(22, 208, Math.Max(80, cardSize.Width - 44), 236);
+        }
+
+        private static SimpleCoreGridLayout ComputeSimpleCoreGridLayout(Rectangle area, int count)
+        {
+            SimpleCoreGridLayout lay = new SimpleCoreGridLayout();
+            lay.Area = area;
+            lay.Count = count;
+            if (count <= 0)
+            {
+                return lay;
+            }
+
+            int cols;
+            if (count <= 3) cols = Math.Max(2, count);
+            else if (count == 4) cols = 2;
+            else if (count <= 6) cols = 3;
+            else if (count <= 16) cols = 4;
+            else if (count <= 25) cols = 5;
+            else if (count <= 36) cols = 6;
+            else cols = 8;
+
+            int rows = (count + cols - 1) / cols;
+            int colGap = cols >= 6 ? 6 : (cols == 5 ? 8 : 10);
+            int rowGap = rows >= 7 ? 3 : (rows >= 5 ? 5 : (rows == 4 ? 7 : 8));
+
+            int cardW = Math.Max(44, (area.Width - (colGap * (cols - 1))) / cols);
+            int maxFitH = rows > 0 ? ((area.Height - 4 - (rowGap * (rows - 1))) / rows) : 36;
+            int idealH = rows <= 2 ? 40 : (rows == 3 ? 38 : (rows == 4 ? 38 : (rows == 5 ? 35 : 31)));
+            int cardH = Math.Max(22, Math.Min(idealH, maxFitH));
+            int totalW = (cardW * cols) + (colGap * (cols - 1));
+            int totalH = (cardH * rows) + (rowGap * (rows - 1));
+            int startX = area.X + Math.Max(0, (area.Width - totalW) / 2);
+            int startY = area.Y + Math.Min(20, Math.Max(2, (area.Height - totalH) / 3));
+
+            lay.Cols = cols;
+            lay.Rows = rows;
+            lay.ColGap = colGap;
+            lay.RowGap = rowGap;
+            lay.CardW = cardW;
+            lay.CardH = cardH;
+            lay.StartX = startX;
+            lay.StartY = startY;
+            return lay;
+        }
+
+        public int ComputeSimpleGridFittedTileCount(Size cardSize)
+        {
+            if (_cores == null || _cores.Count == 0)
+            {
+                return 0;
+            }
+            Rectangle area = ComputeSimpleGridArea(cardSize);
+            SimpleCoreGridLayout lay = ComputeSimpleCoreGridLayout(area, _cores.Count);
+            int fitted = 0;
+            for (int i = 0; i < lay.Count; i++)
+            {
+                int r = i / lay.Cols;
+                int c = i % lay.Cols;
+                int cx = lay.StartX + (c * (lay.CardW + lay.ColGap));
+                int cy = lay.StartY + (r * (lay.CardH + lay.RowGap));
+                if (cx + lay.CardW <= area.Right && cy + lay.CardH <= area.Bottom)
+                {
+                    fitted++;
+                }
+            }
+            return fitted;
+        }
+
         private void DrawSimpleCoreCardGrid(Graphics g, Rectangle area)
         {
-            int count = _cores.Count;
-            int cols = (count <= 3) ? Math.Max(2, count) : ((count == 6 || count == 9) ? 3 : 4);
-            int rows = (count + cols - 1) / cols;
-            int colGap = 10;
-            int rowGap = 8;
+            if (_cores == null || _cores.Count == 0) return;
 
-            int cardW = (area.Width - (colGap * (cols - 1))) / cols;
-            int cardH = rows <= 2 ? 40 : (rows == 3 ? 38 : 36);
-            int totalH = (cardH * rows) + (rowGap * (rows - 1));
-            int startY = area.Y + Math.Min(22, Math.Max(4, (area.Height - totalH) / 3));
+            SimpleCoreGridLayout lay = ComputeSimpleCoreGridLayout(area, _cores.Count);
+            bool compact = (lay.CardW < 122) || (lay.CardH < 33);
+            bool tiny = (lay.CardH < 33) || (lay.CardW < 100);
+            Font labelFont = tiny ? _coreLabelTinyFont : _coreLabelCompactFont;
+            Font valFont = tiny ? _monoTinyFont : _monoFont;
+            int padL = lay.CardW < 76 ? 6 : (compact ? 8 : 11);
+            int padR = lay.CardW < 76 ? 6 : (compact ? 8 : 11);
+            int coreW = lay.CardW < 76 ? 24 : (compact ? 32 : 64);
 
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < lay.Count; i++)
             {
                 CoreRecord cr = _cores[i];
-                int r = i / cols;
-                int c = i % cols;
-                int cx = area.X + (c * (cardW + colGap));
-                int cy = startY + (r * (cardH + rowGap));
-                if (cy + cardH > area.Bottom + 4) break;
+                int r = i / lay.Cols;
+                int c = i % lay.Cols;
+                int cx = lay.StartX + (c * (lay.CardW + lay.ColGap));
+                int cy = lay.StartY + (r * (lay.CardH + lay.RowGap));
 
-                Rectangle cell = new Rectangle(cx, cy, cardW, cardH);
+                Rectangle cell = new Rectangle(cx, cy, lay.CardW, lay.CardH);
                 int val = cr.FinalRecommendedCo;
                 Color accent = val < 0 ? DarkTheme.AccentGreen : (val > 0 ? DarkTheme.AccentAmber : DarkTheme.TextMuted);
 
+                int cornerR = lay.CardH < 30 ? 6 : 8;
                 using (SolidBrush bg = new SolidBrush(DarkTheme.BgInput))
                 using (Pen bd = new Pen(DarkTheme.Border, 1))
                 {
-                    DarkTheme.FillRoundedRect(g, bg, cell, 8);
-                    DarkTheme.DrawRoundedRect(g, bd, cell, 8);
+                    DarkTheme.FillRoundedRect(g, bg, cell, cornerR);
+                    DarkTheme.DrawRoundedRect(g, bd, cell, cornerR);
                 }
 
-                // Crisp left accent pip
+                // Crisp left accent pip scaled cleanly to cell height
+                int pipH = Math.Max(10, cell.Height - 12);
+                int pipY = cell.Y + Math.Max(4, (cell.Height - pipH) / 2);
                 using (SolidBrush pip = new SolidBrush(Color.FromArgb(val == 0 ? 90 : 210, accent)))
                 {
-                    DarkTheme.FillRoundedRect(g, pip, new Rectangle(cell.X + 1, cell.Y + 8, 3, Math.Max(14, cell.Height - 16)), 2);
+                    DarkTheme.FillRoundedRect(g, pip, new Rectangle(cell.X + 1, pipY, 3, pipH), 2);
                 }
 
-                string coreName = cardW < 115
+                string coreName = compact
                     ? string.Format(CultureInfo.InvariantCulture, "C{0}", cr.LogicalCore)
                     : string.Format(CultureInfo.InvariantCulture, "Core {0}", cr.LogicalCore);
                 string biosVal;
@@ -3538,13 +3628,10 @@ namespace Undervolty.App
                     biosVal = "0";
                 }
 
-                int padL = 12;
-                int padR = 12;
-                int coreW = cardW < 115 ? 30 : 58;
-                TextRenderer.DrawText(g, coreName, _coreLabelCompactFont, new Rectangle(cell.X + padL, cell.Y, coreW, cell.Height), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, coreName, labelFont, new Rectangle(cell.X + padL, cell.Y, coreW, cell.Height), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                 int valX = cell.X + padL + coreW;
-                int valW = Math.Max(32, cell.Right - padR - valX);
-                TextRenderer.DrawText(g, biosVal, _monoFont, new Rectangle(valX, cell.Y, valW, cell.Height), accent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                int valW = Math.Max(24, cell.Right - padR - valX);
+                TextRenderer.DrawText(g, biosVal, valFont, new Rectangle(valX, cell.Y, valW, cell.Height), accent, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -3624,8 +3711,10 @@ namespace Undervolty.App
                 _badgeFont.Dispose();
                 _monoFont.Dispose();
                 _monoCompactFont.Dispose();
+                _monoTinyFont.Dispose();
                 _coreLabelFont.Dispose();
                 _coreLabelCompactFont.Dispose();
+                _coreLabelTinyFont.Dispose();
             }
             base.Dispose(disposing);
         }

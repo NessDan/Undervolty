@@ -253,6 +253,18 @@ namespace Undervolty.App
                 AppSnapshot snap8400Eclk = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, simplePrefs);
                 AppSnapshot snap9950Completed = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, expertPrefs);
                 AppSnapshot snap9950PostSkip = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, false, postSkipSimplePrefs);
+                AppSnapshot snap9950Simple16 = BuildPreview9950X3dSnapshot(repoRoot, tempRoot, true, postSkipSimplePrefs);
+                snap9950Simple16.LiveCpu.UclkMode = "1:1";
+                snap9950Simple16.LiveCpu.MclkMhz = 3000.0;
+                snap9950Simple16.LiveCpu.UclkMhz = 3000.0;
+                snap9950Simple16.LiveCpu.RamSpeedMts = 6000;
+                snap9950Simple16.LiveCpu.VddcrSocV = 1.22;
+                snap9950Simple16.State.Hardware.UclkMode = "1:1";
+                snap9950Simple16.State.Hardware.MclkMhz = 3000.0;
+                snap9950Simple16.State.Hardware.UclkMhz = 3000.0;
+                snap9950Simple16.State.Hardware.RamSpeedMts = 6000;
+                snap9950Simple16.State.Hardware.VddcrSocV = 1.22;
+                snap9950Simple16.AdvisorReport = HardwareAdvisor.BuildReport(snap9950Simple16, postSkipSimplePrefs, false);
 
                 string p1 = Path.Combine(fullOutDir, "01_wizard_step1_check.png");
                 string p2 = Path.Combine(fullOutDir, "02_wizard_step2_bios_qr.png");
@@ -262,6 +274,7 @@ namespace Undervolty.App
                 string p6 = Path.Combine(fullOutDir, "06_expert_bios_unlocks.png");
                 string p7 = Path.Combine(fullOutDir, "07_wizard_skip_warning_modal.png");
                 string p8 = Path.Combine(fullOutDir, "08_post_skip_bios_attention.png");
+                string p9 = Path.Combine(fullOutDir, "09_bios_guide_simple_16core.png");
 
                 using (MainForm form = new MainForm(repoRoot, tempStateDir, true, true))
                 {
@@ -301,6 +314,11 @@ namespace Undervolty.App
                     form.ApplyCustomSnapshotForPreview(snap9950PostSkip, postSkipSimplePrefs);
                     form.SelectTab(3);
                     SaveFramedPreview(form, p8, DarkTheme.AccentCyan);
+
+                    // 9) Simple Mode BIOS Guide 16-Core 9950X3D (all 16 cores in crisp 4x4 grid)
+                    form.ApplyCustomSnapshotForPreview(snap9950Simple16, postSkipSimplePrefs);
+                    form.SelectTab(3);
+                    SaveFramedPreview(form, p9, DarkTheme.AccentCyan);
                 }
 
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p1));
@@ -311,6 +329,7 @@ namespace Undervolty.App
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p6));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p7));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p8));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p9));
                 return 0;
             }
             catch (Exception ex)
