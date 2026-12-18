@@ -221,6 +221,8 @@ internal static class Program
                 "info" => RunInfo(cpu),
                 "get-co" => RunGetCo(cpu),
                 "get-cs" => RunGetCs(cpu),
+                "set-cs" => RunSetCs(cpu, opts),
+                "reset-cs" => RunResetCs(cpu),
                 "set-co" => RunSetCo(cpu, opts),
                 "isolate-co" => RunIsolateCo(cpu, opts),
                 "reset-co" => RunResetCo(cpu),
@@ -257,6 +259,11 @@ Commands (require Administrator + PawnIO driver):
   info                                   Full CPU, SMU, topology, CO, PBO, memory/fabric, and Curve Shaper JSON
   get-co                                 Read current signed per-core Curve Optimizer offsets
   get-cs                                 Read Zen 5 Curve Shaper 5x3 margins JSON (clean unsupported on Zen 4)
+  set-cs --spec "high:0,-6,-6;max:0,-3,-3"
+                                         Set Zen 5 Curve Shaper tier margins (with readback verify)
+  set-cs --tier <min|low|med|high|max|0..4> [--low <V>] [--med <V>] [--high <V>] [--no-verify]
+                                         Set a single Zen 5 Curve Shaper frequency tier
+  reset-cs                               Reset all Zen 5 Curve Shaper margins to 0 (safe skip on Zen 4)
   set-co --core <L> --offset <V>         Set single logical core CO offset (with readback verify)
   set-co --map "0:-20,1:-25,..."         Set multiple logical core CO offsets
   set-co --all <V>                       Set all active cores to the same CO offset
@@ -270,7 +277,8 @@ Commands (require Administrator + PawnIO driver):
 
 Commands (no Administrator required):
   pulse --core <L|-1> --duration-sec <S> [--threads <1|2>] [--threads-per-core <1|2>] [--seed <N>]
-                                         Low-load / C-state transient boost-drop stresser with checksums
+        [--mode <mixed|cliff>] [--sync-drop]
+                                         Low-load / C-state transient & rapid load-drop cliff stresser with checksums
   bench --core <L> [--duration-sec <S>] [--iterations <N>] [--threads-per-core <1|2>]
                                          Deterministic per-core micro-benchmark for clock-stretch checks
   bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>]
@@ -932,6 +940,18 @@ Commands (no Administrator required):
         var expo = SafeCall(() => cpu.IsExpoProfileActive());
         var ocMode = SafeCall(() => cpu.GetOcMode());
 
+        int? fusedPowerLimitW = null;
+        try
+        {
+            if (fused.HasValue && fused.Value.PowerLimit > 0)
+            {
+                fusedPowerLimitW = fused.Value.PowerLimit > 1000
+                    ? (int)Math.Round(fused.Value.PowerLimit / 1000.0)
+                    : (int)fused.Value.PowerLimit;
+            }
+        }
+        catch { /* non-fatal */ }
+
         int? configuredPowerLimitW = null;
         int? configuredTempLimitC = null;
         try
@@ -1046,6 +1066,7 @@ Commands (no Administrator required):
                 pboScalar = scalar,
                 ocMode,
                 isExpoActive = expoActive,
+                fusedPowerLimitW,
                 configuredPowerLimitW,
                 configuredTempLimitC,
                 fusedLimits = fused == null ? null : new
@@ -1096,6 +1117,42 @@ Commands (no Administrator required):
         return 0;
     }
 
+    private static bool TryParseCurveShaperTierIndex(string raw, out int tierIdx)
+    {
+        tierIdx = -1;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "0":
+            case "min":
+            case "minimum":
+                tierIdx = 0;
+                return true;
+            case "1":
+            case "low":
+                tierIdx = 1;
+                return true;
+            case "2":
+            case "med":
+            case "medium":
+                tierIdx = 2;
+                return true;
+            case "3":
+            case "high":
+                tierIdx = 3;
+                return true;
+            case "4":
+            case "max":
+            case "maximum":
+                tierIdx = 4;
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static int RunGetCs(Cpu cpu)
     {
         string archGen = GetArchGeneration(cpu);
@@ -1114,6 +1171,218 @@ Commands (no Administrator required):
                 : $"Curve Shaper is not supported on {archGen} ({cpu.info.codeName}); requires AMD Zen 5 (Ryzen 9000+)."
         });
         return 0;
+    }
+
+    private static int RunSetCs(Cpu cpu, Dictionary<string, string> opts)
+    {
+        string archGen = GetArchGeneration(cpu);
+        bool csSupported = string.Equals(archGen, "Zen5", StringComparison.OrdinalIgnoreCase) &&
+            cpu.smu?.Rsmu != null &&
+            cpu.smu.Rsmu.SMU_MSG_SetCurveShaperMargin != 0 &&
+            cpu.smu.Rsmu.SMU_MSG_GetCurveShaperMargin != 0;
+
+        if (!csSupported)
+        {
+            EmitJson(new
+            {
+                ok = false,
+                supported = false,
+                error = "CURVE_SHAPER_UNSUPPORTED",
+                message = $"Curve Shaper write is not supported on {archGen} ({cpu.info.codeName}); requires AMD Zen 5 (Ryzen 9000+)."
+            });
+            return 22;
+        }
+
+        bool verify = !opts.ContainsKey("no-verify");
+        var targets = new Dictionary<int, (int low, int med, int high)>();
+
+        if (opts.TryGetValue("spec", out string? specStr))
+        {
+            var entries = specStr.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (entries.Length == 0)
+            {
+                EmitError("INVALID_ARG", "Empty --spec value. Expected semicolon-separated '<tier>:<low>,<med>,<high>'.");
+                return 3;
+            }
+            foreach (string entry in entries)
+            {
+                var kv = entry.Split(':');
+                if (kv.Length != 2 || !TryParseCurveShaperTierIndex(kv[0], out int tierIdx))
+                {
+                    EmitError("INVALID_ARG", $"Invalid Curve Shaper spec entry '{entry}'. Expected '<tier>:<low>,<med>,<high>'.");
+                    return 3;
+                }
+                var bands = kv[1].Split(',', StringSplitOptions.TrimEntries);
+                if (bands.Length != 3 ||
+                    !int.TryParse(bands[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int lowVal) ||
+                    !int.TryParse(bands[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int medVal) ||
+                    !int.TryParse(bands[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int highVal))
+                {
+                    EmitError("INVALID_ARG", $"Invalid Curve Shaper margins in '{entry}'. Expected '<low>,<med>,<high>' integers.");
+                    return 3;
+                }
+                targets[tierIdx] = (
+                    Math.Clamp(lowVal, -50, 30),
+                    Math.Clamp(medVal, -50, 30),
+                    Math.Clamp(highVal, -50, 30));
+            }
+        }
+        else if (opts.TryGetValue("tier", out string? tierStr))
+        {
+            if (!TryParseCurveShaperTierIndex(tierStr, out int tierIdx))
+            {
+                EmitError("INVALID_ARG", $"Invalid --tier '{tierStr}'. Expected 0..4 or min|low|med|high|max.");
+                return 3;
+            }
+
+            var curSnap = ReadCurveShaperSafe(cpu, archGen);
+            int curLow = curSnap.Supported && tierIdx < curSnap.Tiers.Length ? curSnap.Tiers[tierIdx].Low : 0;
+            int curMed = curSnap.Supported && tierIdx < curSnap.Tiers.Length ? curSnap.Tiers[tierIdx].Med : 0;
+            int curHigh = curSnap.Supported && tierIdx < curSnap.Tiers.Length ? curSnap.Tiers[tierIdx].High : 0;
+
+            if (opts.TryGetValue("low", out string? lowStr))
+            {
+                if (!int.TryParse(lowStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int lv))
+                {
+                    EmitError("INVALID_ARG", $"Invalid --low value '{lowStr}'.");
+                    return 3;
+                }
+                curLow = Math.Clamp(lv, -50, 30);
+            }
+            if (opts.TryGetValue("med", out string? medStr))
+            {
+                if (!int.TryParse(medStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mv))
+                {
+                    EmitError("INVALID_ARG", $"Invalid --med value '{medStr}'.");
+                    return 3;
+                }
+                curMed = Math.Clamp(mv, -50, 30);
+            }
+            if (opts.TryGetValue("high", out string? highStr))
+            {
+                if (!int.TryParse(highStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int hv))
+                {
+                    EmitError("INVALID_ARG", $"Invalid --high value '{highStr}'.");
+                    return 3;
+                }
+                curHigh = Math.Clamp(hv, -50, 30);
+            }
+
+            targets[tierIdx] = (curLow, curMed, curHigh);
+        }
+        else
+        {
+            EmitError("MISSING_ARG", "Specify --spec \"high:0,-6,-6;max:0,-3,-3\" or --tier <min|low|med|high|max|0..4> [--low <V>] [--med <V>] [--high <V>].");
+            return 3;
+        }
+
+        SMU.Status lastStatus = SMU.Status.OK;
+        foreach (var kv in targets.OrderBy(k => k.Key))
+        {
+            int tierIdx = kv.Key;
+            var (low, med, high) = kv.Value;
+            // CRITICAL ARGUMENT ORDER in ZenStates-Core SetCurveShaperMargin: (marginHigh, marginMedium, marginLow, frequencyTier)
+            SMU.Status st = cpu.SetCurveShaperMargin(high, med, low, tierIdx);
+            if (st != SMU.Status.OK)
+            {
+                lastStatus = st;
+                Thread.Sleep(10);
+                var errReadback = ReadCurveShaperSafe(cpu, archGen);
+                EmitJson(new
+                {
+                    ok = false,
+                    error = "CURVE_SHAPER_WRITE_REJECTED",
+                    status = st.ToString(),
+                    tiers = errReadback.Tiers
+                });
+                return 23;
+            }
+        }
+
+        Thread.Sleep(10);
+        var readback = ReadCurveShaperSafe(cpu, archGen);
+        if (verify)
+        {
+            bool allMatched = readback.Supported && readback.Tiers.Length >= 5;
+            if (allMatched)
+            {
+                foreach (var kv in targets)
+                {
+                    var rt = readback.Tiers[kv.Key];
+                    if (rt.Low != kv.Value.low || rt.Med != kv.Value.med || rt.High != kv.Value.high)
+                    {
+                        allMatched = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!allMatched)
+            {
+                EmitJson(new
+                {
+                    ok = false,
+                    error = "CURVE_SHAPER_WRITE_REJECTED",
+                    status = lastStatus.ToString(),
+                    tiers = readback.Tiers
+                });
+                return 23;
+            }
+        }
+
+        EmitJson(new
+        {
+            ok = true,
+            action = "set-cs",
+            verified = verify,
+            tiers = readback.Tiers
+        });
+        return 0;
+    }
+
+    private static int RunResetCs(Cpu cpu)
+    {
+        string archGen = GetArchGeneration(cpu);
+        bool csSupported = string.Equals(archGen, "Zen5", StringComparison.OrdinalIgnoreCase) &&
+            cpu.smu?.Rsmu != null &&
+            cpu.smu.Rsmu.SMU_MSG_SetCurveShaperMargin != 0;
+
+        if (!csSupported)
+        {
+            EmitJson(new
+            {
+                ok = true,
+                action = "reset-cs",
+                supported = false,
+                skipped = true
+            });
+            return 0;
+        }
+
+        bool allWriteOk = true;
+        for (int tierIdx = 0; tierIdx < 5; tierIdx++)
+        {
+            SMU.Status st = cpu.SetCurveShaperMargin(0, 0, 0, tierIdx);
+            if (st != SMU.Status.OK)
+                allWriteOk = false;
+        }
+
+        Thread.Sleep(10);
+        var readback = ReadCurveShaperSafe(cpu, archGen);
+        bool allZero = allWriteOk &&
+            readback.Supported &&
+            readback.Tiers.Length >= 5 &&
+            readback.Tiers.All(t => t.Low == 0 && t.Med == 0 && t.High == 0);
+
+        EmitJson(new
+        {
+            ok = allZero,
+            action = "reset-cs",
+            supported = true,
+            verified = allZero,
+            tiers = readback.Tiers
+        });
+        return allZero ? 0 : 23;
     }
 
     private static int RunGetCo(Cpu cpu)
@@ -1750,8 +2019,8 @@ Commands (no Administrator required):
     }
 
     /// <summary>
-    /// Low-load / C-state / boost-drop transient stresser with deterministic golden checksum verification.
-    /// Catches AMD Curve Optimizer idle & load-transition instability that 100%-load stressers miss.
+    /// Low-load / C-state / boost-drop and rapid load-to-idle cliff-drop transient stresser with deterministic golden checksum verification.
+    /// Catches AMD Curve Optimizer idle, load-transition, and sudden dI/dt voltage-spike instability that 100%-load stressers miss.
     /// </summary>
     private static int RunPulse(Dictionary<string, string> opts)
     {
@@ -1771,6 +2040,20 @@ Commands (no Administrator required):
         int requestedThreads = opts.TryGetValue("threads", out string? tStr) && int.TryParse(tStr, out int t) ? Math.Clamp(t, 1, 2) : 1;
         int seed = opts.TryGetValue("seed", out string? sStr) && int.TryParse(sStr, out int s) ? s : 1337;
 
+        string mode = "mixed";
+        if (opts.TryGetValue("mode", out string? modeRaw))
+        {
+            string mNorm = modeRaw.Trim().ToLowerInvariant();
+            if (mNorm is not ("mixed" or "cliff"))
+            {
+                EmitError("INVALID_ARG", $"Invalid --mode value '{modeRaw}'. Expected 'mixed' or 'cliff'.");
+                return 3;
+            }
+            mode = mNorm;
+        }
+        bool syncDrop = opts.TryGetValue("sync-drop", out string? sdVal) &&
+            !string.Equals(sdVal, "false", StringComparison.OrdinalIgnoreCase);
+
         var (coreMap, detectedTpc) = GetOsPhysicalCoreMap(threadsPerCoreOverride);
         int physCores = coreMap.Count;
 
@@ -1780,97 +2063,284 @@ Commands (no Administrator required):
             return 4;
         }
 
-        int[] threadIds;
-        if (targetCore < 0)
-        {
-            // Rotate across all physical cores (primary thread of every core, then SMT sibling if present & requested)
-            var list = new List<int>(physCores * Math.Min(requestedThreads, detectedTpc));
-            for (int i = 0; i < physCores; i++)
-                list.Add(coreMap[i][0]);
-            if (requestedThreads >= 2)
-            {
-                for (int i = 0; i < physCores; i++)
-                {
-                    if (coreMap[i].Length >= 2)
-                        list.Add(coreMap[i][1]);
-                }
-            }
-            threadIds = list.ToArray();
-        }
-        else
-        {
-            int[] coreThreads = coreMap[targetCore];
-            threadIds = requestedThreads == 2 && coreThreads.Length >= 2
-                ? new[] { coreThreads[0], coreThreads[1] }
-                : new[] { coreThreads[0] };
-        }
-
-        // Compute deterministic golden checksums for 3 heavy kernel sizes once at startup
-        ulong goldenSmall = ComputeDeterministicKernel(65536, seed);
-        ulong goldenMed = ComputeDeterministicKernel(262144, seed ^ 0x5A5A);
-        ulong goldenLarge = ComputeDeterministicKernel(1048576, seed ^ 0xA5A5);
+        // Compute deterministic golden checksum for cliff-drop kernel once at startup
+        ulong goldenCliff = ComputeCliffBurstKernel(seed ^ 0xC11F);
 
         var sw = Stopwatch.StartNew();
         long burstsCompleted = 0;
+        long cliffDropsCompleted = 0;
         long errorCount = 0;
         string? firstError = null;
-        var rng = new Random(seed);
+        int[] threadIds;
 
-        int coreCursor = 0;
-        Thread.BeginThreadAffinity();
-        GROUP_AFFINITY? initialAffinity = null;
-        try
+        if (mode == "cliff")
         {
-            while (sw.Elapsed.TotalSeconds < durationSec && Volatile.Read(ref errorCount) == 0)
+            bool allCoreSync = (targetCore < 0) || syncDrop;
+            if (allCoreSync)
             {
-                int burstMode = rng.Next(0, 4);
-                int sleepMs = burstMode switch
+                var list = new List<int>(physCores);
+                for (int i = 0; i < physCores; i++)
+                    list.Add(coreMap[i][0]);
+                threadIds = list.ToArray();
+            }
+            else
+            {
+                int[] coreThreads = coreMap[targetCore];
+                int count = Math.Min(requestedThreads, coreThreads.Length);
+                threadIds = new int[count];
+                for (int i = 0; i < count; i++)
+                    threadIds[i] = coreThreads[i];
+            }
+
+            int workerCount = threadIds.Length;
+            int minBurstMs = allCoreSync ? 60 : 65;
+            int maxBurstMs = allCoreSync ? 110 : 115;
+            double durationMs = durationSec * 1000.0;
+            double ticksPerMs = Stopwatch.Frequency / 1000.0;
+            long currentBurstEndTicks = 0;
+            int currentSleepMs = 0;
+            int actualSleepMs = 0;
+            int stopFlag = 0;
+            var cliffRng = new Random(seed ^ 0x51F7);
+
+            using var cts = new CancellationTokenSource();
+            cts.CancelAfter(TimeSpan.FromSeconds(durationSec + 8));
+
+            using var startBarrier = new Barrier(workerCount, _ =>
+            {
+                if (Volatile.Read(ref errorCount) > 0 || sw.Elapsed.TotalMilliseconds >= durationMs)
                 {
-                    0 => rng.Next(15, 60),    // rapid C1/boost flicker
-                    1 => rng.Next(80, 250),   // medium C6 entry/exit
-                    2 => rng.Next(300, 750),  // deep C6 sleep -> sudden peak single-core boost
-                    _ => rng.Next(5, 25)      // ultra-fast load-line transient
-                };
+                    Volatile.Write(ref stopFlag, 1);
+                    return;
+                }
+                int burstMs = cliffRng.Next(minBurstMs, maxBurstMs + 1);
+                int sleepMs = cliffRng.Next(40, 86);
+                double remMs = durationMs - sw.Elapsed.TotalMilliseconds;
+                double cappedBurstMs = Math.Max(1.0, Math.Min(burstMs, remMs));
+                long endTicks = sw.ElapsedTicks + (long)(cappedBurstMs * ticksPerMs);
+                Volatile.Write(ref currentBurstEndTicks, endTicks);
+                Volatile.Write(ref currentSleepMs, sleepMs);
+            });
 
-                // Pin to chosen OS thread (alternating cores when targetCore == -1)
-                int activeThread = targetCore < 0
-                    ? threadIds[coreCursor++ % threadIds.Length]
-                    : threadIds[burstsCompleted % threadIds.Length];
-
-                int reps = rng.Next(8, 35);
-                int kSize = burstMode == 3 ? 1048576 : (burstMode == 1 ? 262144 : 65536);
-                int kSeed = kSize == 1048576 ? (seed ^ 0xA5A5) : (kSize == 262144 ? (seed ^ 0x5A5A) : seed);
-                ulong expected = kSize == 1048576 ? goldenLarge : (kSize == 262144 ? goldenMed : goldenSmall);
-
-                var prev = PinCurrentThreadToLogicalProcessor(activeThread);
-                if (!initialAffinity.HasValue && prev.HasValue)
-                    initialAffinity = prev;
-
-                for (int r = 0; r < reps; r++)
+            using var dropBarrier = new Barrier(workerCount, _ =>
+            {
+                Interlocked.Increment(ref burstsCompleted);
+                Interlocked.Increment(ref cliffDropsCompleted);
+                int remMs = (int)Math.Floor(durationMs - sw.Elapsed.TotalMilliseconds);
+                if (remMs <= 0 || Volatile.Read(ref errorCount) > 0)
                 {
-                    ulong actual = ComputeDeterministicKernel(kSize, kSeed);
-                    if (actual != expected)
+                    Volatile.Write(ref actualSleepMs, 0);
+                    Volatile.Write(ref stopFlag, 1);
+                }
+                else
+                {
+                    Volatile.Write(ref actualSleepMs, Math.Min(Volatile.Read(ref currentSleepMs), remMs));
+                }
+            });
+
+            var workers = new Thread[workerCount];
+            for (int i = 0; i < workerCount; i++)
+            {
+                int osThread = threadIds[i];
+                int workerIdx = i;
+                workers[i] = new Thread(() =>
+                {
+                    Thread.BeginThreadAffinity();
+                    GROUP_AFFINITY? prevAff = null;
+                    try
+                    {
+                        prevAff = PinCurrentThreadToLogicalProcessor(osThread);
+                        while (!cts.IsCancellationRequested)
+                        {
+                            startBarrier.SignalAndWait(cts.Token);
+                            if (Volatile.Read(ref stopFlag) != 0 || cts.IsCancellationRequested)
+                                break;
+
+                            long endTicks = Volatile.Read(ref currentBurstEndTicks);
+                            do
+                            {
+                                ulong actual = ComputeCliffBurstKernel(seed ^ 0xC11F);
+                                if (actual != goldenCliff)
+                                {
+                                    Interlocked.Increment(ref errorCount);
+                                    Interlocked.CompareExchange(
+                                        ref firstError,
+                                        $"Cliff-drop checksum mismatch on OS thread {osThread} (burst {Volatile.Read(ref burstsCompleted)}): expected 0x{goldenCliff:X16}, got 0x{actual:X16}",
+                                        null);
+                                    try { cts.Cancel(); } catch { /* ignore */ }
+                                    break;
+                                }
+                            } while (sw.ElapsedTicks < endTicks && !cts.IsCancellationRequested);
+
+                            if (cts.IsCancellationRequested)
+                                break;
+
+                            dropBarrier.SignalAndWait(cts.Token);
+
+                            int slp = Volatile.Read(ref actualSleepMs);
+                            if (slp > 0 && !cts.IsCancellationRequested)
+                            {
+                                Thread.Sleep(slp);
+                            }
+
+                            if (Volatile.Read(ref stopFlag) != 0)
+                                break;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Clean exit on peer error or timeout cancellation
+                    }
+                    catch (Exception ex)
                     {
                         Interlocked.Increment(ref errorCount);
-                        firstError = $"Checksum mismatch on OS thread {activeThread} (burst {burstsCompleted}, size {kSize}): expected 0x{expected:X16}, got 0x{actual:X16}";
-                        break;
+                        Interlocked.CompareExchange(ref firstError, $"Cliff worker {workerIdx} (OS thread {osThread}) exception: {ex.Message}", null);
+                        try { cts.Cancel(); } catch { /* ignore */ }
                     }
+                    finally
+                    {
+                        if (prevAff.HasValue)
+                            RestoreThreadAffinity(prevAff.Value);
+                        Thread.EndThreadAffinity();
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = $"SmuCtl-PulseCliff-{workerIdx}"
+                };
+                workers[i].Start();
+            }
+
+            int joinTimeoutMs = Math.Max(5000, (durationSec + 10) * 1000);
+            var joinSw = Stopwatch.StartNew();
+            for (int i = 0; i < workerCount; i++)
+            {
+                int remJoin = Math.Max(100, joinTimeoutMs - (int)joinSw.ElapsedMilliseconds);
+                if (!workers[i].Join(remJoin))
+                {
+                    try { cts.Cancel(); } catch { /* ignore */ }
+                    workers[i].Join(1000);
                 }
-
-                burstsCompleted++;
-                if (Volatile.Read(ref errorCount) > 0)
-                    break;
-
-                int remainingMs = (int)Math.Floor(durationSec * 1000.0 - sw.Elapsed.TotalMilliseconds);
-                if (remainingMs > 0)
-                    Thread.Sleep(Math.Min(sleepMs, remainingMs));
             }
         }
-        finally
+        else
         {
-            if (initialAffinity.HasValue)
-                RestoreThreadAffinity(initialAffinity.Value);
-            Thread.EndThreadAffinity();
+            if (targetCore < 0)
+            {
+                // Rotate across all physical cores (primary thread of every core, then SMT sibling if present & requested)
+                var list = new List<int>(physCores * Math.Min(requestedThreads, detectedTpc));
+                for (int i = 0; i < physCores; i++)
+                    list.Add(coreMap[i][0]);
+                if (requestedThreads >= 2)
+                {
+                    for (int i = 0; i < physCores; i++)
+                    {
+                        if (coreMap[i].Length >= 2)
+                            list.Add(coreMap[i][1]);
+                    }
+                }
+                threadIds = list.ToArray();
+            }
+            else
+            {
+                int[] coreThreads = coreMap[targetCore];
+                threadIds = requestedThreads == 2 && coreThreads.Length >= 2
+                    ? new[] { coreThreads[0], coreThreads[1] }
+                    : new[] { coreThreads[0] };
+            }
+
+            // Compute deterministic golden checksums for 3 heavy kernel sizes once at startup
+            ulong goldenSmall = ComputeDeterministicKernel(65536, seed);
+            ulong goldenMed = ComputeDeterministicKernel(262144, seed ^ 0x5A5A);
+            ulong goldenLarge = ComputeDeterministicKernel(1048576, seed ^ 0xA5A5);
+
+            var rng = new Random(seed);
+            int coreCursor = 0;
+            Thread.BeginThreadAffinity();
+            GROUP_AFFINITY? initialAffinity = null;
+            try
+            {
+                while (sw.Elapsed.TotalSeconds < durationSec && Volatile.Read(ref errorCount) == 0)
+                {
+                    int burstMode = rng.Next(0, 5);
+                    int activeThread = targetCore < 0
+                        ? threadIds[coreCursor++ % threadIds.Length]
+                        : threadIds[burstsCompleted % threadIds.Length];
+
+                    var prev = PinCurrentThreadToLogicalProcessor(activeThread);
+                    if (!initialAffinity.HasValue && prev.HasValue)
+                        initialAffinity = prev;
+
+                    if (burstMode == 4)
+                    {
+                        // Sharp 80-120ms continuous high-current SIMD/L2 burst -> immediate 45-90ms deep cliff drop
+                        int burstMs = rng.Next(80, 121);
+                        int sleepMs = rng.Next(45, 91);
+                        double remBurstMs = durationSec * 1000.0 - sw.Elapsed.TotalMilliseconds;
+                        double targetBurstMs = Math.Max(1.0, Math.Min(burstMs, remBurstMs));
+                        var burstSw = Stopwatch.StartNew();
+                        do
+                        {
+                            ulong actual = ComputeCliffBurstKernel(seed ^ 0xC11F);
+                            if (actual != goldenCliff)
+                            {
+                                Interlocked.Increment(ref errorCount);
+                                firstError = $"Cliff-drop checksum mismatch on OS thread {activeThread} (burst {burstsCompleted}): expected 0x{goldenCliff:X16}, got 0x{actual:X16}";
+                                break;
+                            }
+                        } while (burstSw.Elapsed.TotalMilliseconds < targetBurstMs && sw.Elapsed.TotalSeconds < durationSec);
+
+                        burstsCompleted++;
+                        cliffDropsCompleted++;
+                        if (Volatile.Read(ref errorCount) > 0)
+                            break;
+
+                        int remainingMs = (int)Math.Floor(durationSec * 1000.0 - sw.Elapsed.TotalMilliseconds);
+                        if (remainingMs > 0)
+                            Thread.Sleep(Math.Min(sleepMs, remainingMs));
+                    }
+                    else
+                    {
+                        int sleepMs = burstMode switch
+                        {
+                            0 => rng.Next(15, 60),    // rapid C1/boost flicker
+                            1 => rng.Next(80, 250),   // medium C6 entry/exit
+                            2 => rng.Next(300, 750),  // deep C6 sleep -> sudden peak single-core boost
+                            _ => rng.Next(5, 25)      // ultra-fast load-line transient
+                        };
+
+                        int reps = rng.Next(8, 35);
+                        int kSize = burstMode == 3 ? 1048576 : (burstMode == 1 ? 262144 : 65536);
+                        int kSeed = kSize == 1048576 ? (seed ^ 0xA5A5) : (kSize == 262144 ? (seed ^ 0x5A5A) : seed);
+                        ulong expected = kSize == 1048576 ? goldenLarge : (kSize == 262144 ? goldenMed : goldenSmall);
+
+                        for (int r = 0; r < reps; r++)
+                        {
+                            ulong actual = ComputeDeterministicKernel(kSize, kSeed);
+                            if (actual != expected)
+                            {
+                                Interlocked.Increment(ref errorCount);
+                                firstError = $"Checksum mismatch on OS thread {activeThread} (burst {burstsCompleted}, size {kSize}): expected 0x{expected:X16}, got 0x{actual:X16}";
+                                break;
+                            }
+                        }
+
+                        burstsCompleted++;
+                        if (Volatile.Read(ref errorCount) > 0)
+                            break;
+
+                        int remainingMs = (int)Math.Floor(durationSec * 1000.0 - sw.Elapsed.TotalMilliseconds);
+                        if (remainingMs > 0)
+                            Thread.Sleep(Math.Min(sleepMs, remainingMs));
+                    }
+                }
+            }
+            finally
+            {
+                if (initialAffinity.HasValue)
+                    RestoreThreadAffinity(initialAffinity.Value);
+                Thread.EndThreadAffinity();
+            }
         }
 
         sw.Stop();
@@ -1879,11 +2349,13 @@ Commands (no Administrator required):
         {
             ok,
             command = "pulse",
+            mode,
             targetCore,
             threadsPerCore = detectedTpc,
             threadIds,
             elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 2),
             burstsCompleted,
+            cliffDropsCompleted,
             errorCount,
             firstError
         });
@@ -2138,6 +2610,64 @@ Commands (no Administrator required):
             fpHash ^= (ulong)BitConverter.DoubleToInt64Bits(acc[k]) + (ulong)k * 0x517CC1B727220A95UL;
 
         return intHash ^ BitOperations.RotateLeft(fpHash, 13);
+    }
+
+    [ThreadStatic]
+    private static ulong[]? _cliffScratch;
+
+    private static ulong ComputeCliffBurstKernel(int seed)
+    {
+        // High-current SIMD Vector<double> FMA + 64 KB local L1/L2 scratch array xor-fold
+        ulong[] scratch = _cliffScratch ??= new ulong[8192];
+        ulong state = 0x9E3779B97F4A7C15UL ^ unchecked((ulong)(uint)seed);
+        int vecLen = Vector<double>.Count;
+        var vAcc0 = new Vector<double>(1.0000003 + (seed & 0xFF) * 1e-6);
+        var vAcc1 = new Vector<double>(0.9999997 - ((seed >> 8) & 0xFF) * 1e-6);
+        var vMul = new Vector<double>(1.0000007);
+        var vSub = new Vector<double>(0.9999993);
+        var vAdd = new Vector<double>(0.0000005);
+
+        for (int i = 0; i < scratch.Length; i++)
+        {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            ulong mixed = state * 0x2545F4914F6CDD1DUL;
+            scratch[i] = mixed ^ ((ulong)i * 0xBF58476D1CE4E5B9UL);
+
+            if ((i & 7) == 0)
+            {
+                vAcc0 = vAcc0 * vMul + vAdd;
+                vAcc1 = vAcc1 * vSub - vAdd;
+                vAcc0 = vAcc0 * vSub + vAdd;
+                vAcc1 = vAcc1 * vMul - vAdd;
+            }
+            if ((i & 255) == 255)
+            {
+                double s = Math.Sin(vAcc0[0] + vAcc1[0]);
+                vAcc0 = new Vector<double>(1.0 + s * 0.125);
+                vAcc1 = new Vector<double>(1.0 - s * 0.125);
+            }
+        }
+
+        ulong fold = 0xD6E8FEB86659FD93UL ^ unchecked((ulong)(uint)seed);
+        for (int i = 0; i < scratch.Length; i++)
+        {
+            int idx = (i * 37) & (scratch.Length - 1);
+            ulong val = scratch[idx] ^ BitOperations.RotateLeft(scratch[(idx + 513) & (scratch.Length - 1)], 17);
+            scratch[idx] = val;
+            fold ^= val;
+            fold = BitOperations.RotateLeft(fold, 19) * 0x94D049BB133111EBUL;
+        }
+
+        ulong fpHash = 0;
+        for (int k = 0; k < vecLen; k++)
+        {
+            fpHash ^= unchecked((ulong)BitConverter.DoubleToInt64Bits(vAcc0[k])) + (ulong)k * 0x517CC1B727220A95UL;
+            fpHash ^= BitOperations.RotateLeft(unchecked((ulong)BitConverter.DoubleToInt64Bits(vAcc1[k])), 7);
+        }
+
+        return fold ^ BitOperations.RotateLeft(fpHash, 11);
     }
 
     /// <summary>

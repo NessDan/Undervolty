@@ -472,6 +472,13 @@ function Wait-StressProcessWithWatchdog {
     } else {
         [double]$Config.Safety.maxTempC
     }
+    $pptStepEnabled = [bool](Get-Prop $Config.Safety 'enableThermalPptStepDown' $false)
+    $emergMargin = [double](Get-Prop $Config.Safety 'emergencyThermalAbortMarginC' 4.0)
+    $abortTempC = if ($pptStepEnabled -or $Phase -eq 'Phase0_Baseline' -or $Phase -eq 'Phase1_PboEnvelope') {
+        $maxTempC
+    } else {
+        $maxTempC + [Math]::Max(1.5, $emergMargin)
+    }
     $maxHotPolls = [int]$Config.Safety.maxTempConsecutivePolls
     $hotPolls = 0
 
@@ -577,7 +584,7 @@ function Wait-StressProcessWithWatchdog {
                     $tempSamples++
                     if ($t -gt $peakTemp) { $peakTemp = $t }
 
-                    if ($t -ge $maxTempC) {
+                    if ($t -ge $abortTempC) {
                         $hotPolls++
                         if ($hotPolls -ge $maxHotPolls) {
                             $status = 'THERMAL_LIMIT'
@@ -587,7 +594,7 @@ function Wait-StressProcessWithWatchdog {
                             $sensorDetail = "Tctl=$(if ($null -ne $tctlRaw) { [Math]::Round([double]$tctlRaw,1) } else { 'n/a' })C"
                             if ($null -ne $ccd0Raw) { $sensorDetail += ", CCD0=$([Math]::Round([double]$ccd0Raw,1))C" }
                             if ($null -ne $ccd1Raw) { $sensorDetail += ", CCD1=$([Math]::Round([double]$ccd1Raw,1))C" }
-                            $reason = "Die temperature reached $([Math]::Round($t,1))C ($sensorDetail >= cap ${maxTempC}C) for $hotPolls consecutive polls."
+                            $reason = "Die temperature reached $([Math]::Round($t,1))C ($sensorDetail >= abort cap ${abortTempC}C; Tctl limit ${maxTempC}C) for $hotPolls consecutive polls."
                             Stop-ProcessTreeSafe -Process $Process
                             break
                         }

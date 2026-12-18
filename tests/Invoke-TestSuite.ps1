@@ -146,7 +146,7 @@ function Measure-NominalProfileMinutes {
     $cbBase = if ($cbOn) { [Math]::Max(1, [int](Get-Prop $p 'baselineCinebenchRepeats' 1)) * 180 } else { 0 }
     $cbFin  = if ($cbOn) { [Math]::Max(1, [int](Get-Prop $p 'finalCinebenchRepeats' 1)) * 180 } else { 0 }
     $p0 = [int](Get-Prop $p 'baselineRamGateYcruncherSec' 30) + [int](Get-Prop $p 'baselineRamGatePrime95Sec' 30) + $allCoreSec + ($PhysCores * $microSec) + 20 + $cbBase
-    $p1 = @($ProfileCfg.PboSweep.limitCandidates).Count * ([int](Get-Prop $p 'pboSweepBenchSec' 15) + 8)
+    $p1 = if ([bool](Get-Prop $ProfileCfg.PboSweep 'enabled' $false)) { @($ProfileCfg.PboSweep.limitCandidates).Count * ([int](Get-Prop $p 'pboSweepBenchSec' 15) + 8) } else { 0 }
     $bsGran = [Math]::Max(1, [int](Get-Prop $p 'binarySearchStepGranularity' 2))
     $estProbes = if ($bsGran -ge 5) { 3.0 } elseif ($bsGran -ge 4) { 3.5 } else { 4.5 }
     $canarySec = [Math]::Max(0, [int](Get-Prop $ProfileCfg.Safety 'preStressCanarySec' 2))
@@ -157,7 +157,7 @@ function Measure-NominalProfileMinutes {
     $p3 = $PhysCores * 4.0 * [int](Get-Prop $p 'perfCurveBenchSec' 5)
     $p4 = $PhysCores * ([int](Get-Prop $p 'deepYcruncherKagariSec' 180) + [int](Get-Prop $p 'deepYcruncherKizunaSec' 180) + [int](Get-Prop $p 'deepPrime95SseSec' 180) + [int](Get-Prop $p 'deepPrime95Avx2Sec' 120) + [int](Get-Prop $p 'deepPulseSec' 120))
     $partialCnt = if ($PhysCores -gt 8) { 6 } else { 4 }
-    $p5 = [int](Get-Prop $p 'combinedAllCoreYcruncherSec' 300) + [int](Get-Prop $p 'combinedAllCorePrime95Sec' 300) + ($partialCnt * [int](Get-Prop $p 'combinedPartialLoadSecEach' 90)) + ($PhysCores * [int](Get-Prop $p 'combinedPerCoreCycleSec' 120))
+    $p5 = [int](Get-Prop $p 'combinedAllCoreYcruncherSec' 300) + [int](Get-Prop $p 'combinedAllCorePrime95Sec' 300) + ($partialCnt * [int](Get-Prop $p 'combinedPartialLoadSecEach' 90)) + ($PhysCores * [int](Get-Prop $p 'combinedPerCoreCycleSec' 120)) + [int](Get-Prop $p 'combinedCliffDropSec' 30)
     $p6 = [double](Get-Prop $p 'soakTotalHours' 0.5) * 3600.0
     $p7 = $allCoreSec + ($PhysCores * $microSec) + 20 + $cbFin
     return [Math]::Round(($p0 + $p1 + $p2 + $p3 + $p4 + $p5 + $p6 + $p7) / 60.0, 1)
@@ -179,6 +179,8 @@ Assert-True ($ycRunnerSrc -match '\[Math\]::Max\(8,\s*\[int\]\[Math\]::Floor\(\$
 Assert-True ($orchSrc -match "Phase0_Baseline" -and $orchSrc -match "-Tests @\('VT3', 'N63'\)" -and $expPerTest -le 10 -and $expMaxTests -ge 2) "Phase 0 RAM gate puts VT3 first and schedules <=10s/test on ${expRamSec}s Express (perTestSec=${expPerTest}s, tests=${expMaxTests})"
 
 Assert-True ($cfg.Safety.maxTempC -eq 92.0) "Standard maxTempC == 92.0C"
+Assert-True ((-not [bool]$cfg.PboSweep.enabled) -and (-not [bool]$cfg.Safety.enableThermalPptStepDown) -and ([double]$cfg.Safety.emergencyThermalAbortMarginC -eq 4.0)) "Defaults disable automatic PPT capping (pboSweep.enabled=false, enableThermalPptStepDown=false, emergencyThermalAbortMarginC=4.0)"
+Assert-True ([bool]$cfg.CurveShaper.enabled -and [int]$cfg.CurveShaper.stepSize -eq 3 -and [int]$cfg.CurveShaper.maxNegativeHighFreq -eq -15 -and [int]$cfg.CurveShaper.maxNegativeMaxFreq -eq -12 -and [int]$cfg.CurveShaper.safetyBackoff -eq 3) "Config exposes curveShaper defaults (enabled=true, step=3, High=-15, Max=-12, backoff=3)"
 Assert-True ($cfg.Safety.coMin -eq -40) "Safe enthusiast coMin == -40"
 Assert-True ($cfg.Safety.binarySearchInitialProbe -eq -10) "Conservative binarySearchInitialProbe == -10"
 Assert-True ($cfg.Safety.binarySearchMaxStep -eq 10) "Gradual binarySearchMaxStep == 10"
@@ -359,7 +361,7 @@ try {
     Assert-True ($finalState.status -eq 'COMPLETED') "State machine reached status == COMPLETED"
     Assert-True ($finalState.currentPhase -eq 'Phase7_FinalBenchmarkAndReport') "Final phase == Phase7_FinalBenchmarkAndReport"
     Assert-True (@($finalState.crashHistory).Count -ge 1) "Crash forensics recorded recovered hard reboot(s) (count=$(@($finalState.crashHistory).Count))"
-    Assert-True ($null -ne $finalState.pboEnvelope -and $finalState.pboEnvelope.ppt -gt 0) "Phase 1 selected optimal PBO envelope ($($finalState.pboEnvelope.selectedName))"
+    Assert-True ($null -ne $finalState.pboEnvelope -and $finalState.pboEnvelope.selectedName -eq 'BIOS_Current' -and $null -eq $finalState.pboEnvelope.ppt) "Default pboSweep.enabled=false preserves BIOS_Current PBO envelope without PPT capping ($($finalState.pboEnvelope.selectedName))"
 
     # Verify Killer-First promoted Stage 2 to front of Core 0's stageOrder and executed [KILLER-FIRST] first!
     $core0Final = $finalState.cores.'0'
@@ -422,8 +424,11 @@ try {
     Assert-True ($x3dState.hardware.isX3d -eq $true -and [int]$x3dState.hardware.ccds -eq 2 -and [int]$x3dState.hardware.physicalCores -eq 12) "Dual-CCD X3D state persisted isX3d=true, ccds=2, physicalCores=12"
     Assert-True ([double]$x3dState.hardware.effectiveMaxTempC -eq 87.0) "Zen 4 X3D auto-clamped effectiveMaxTempC to 87.0C (actual=$($x3dState.hardware.effectiveMaxTempC))"
     Assert-True ([int]$x3dState.hardware.apicToCoreMap.'18' -eq 7) "Dual-CCD X3D state persisted exact x2APIC map (APIC 18 -> Core 7)"
-    $x3dPboNames = @($x3dState.pboSweepRuns | ForEach-Object { [string](Get-Prop $_ 'name' '') })
-    Assert-True (($x3dPboNames -contains 'High_200W') -and ($x3dPboNames -contains 'Uncapped_230W')) "Dual-CCD Phase 1 dynamically includes High_200W & Uncapped_230W PBO candidates"
+    Assert-True ($null -ne $x3dState.pboEnvelope -and $x3dState.pboEnvelope.selectedName -eq 'BIOS_Current' -and $null -eq $x3dState.pboEnvelope.ppt) "Dual-CCD default preserves BIOS_Current PBO envelope without automatic PPT capping"
+    $orchAst7a = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $pboCandAst7a = $orchAst7a.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-EffectivePboCandidates' }, $true)
+    $dualCandNames = @(& ([scriptblock]::Create("Set-StrictMode -Version Latest; `$cfg = `$args[0]; function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }; $($pboCandAst7a.Extent.Text); @(Get-EffectivePboCandidates -State `$args[1] | ForEach-Object { `$_.name })")) $cfgExpress $x3dState)
+    Assert-True (($dualCandNames -contains 'High_200W') -and ($dualCandNames -contains 'Uncapped_230W')) "Dual-CCD Get-EffectivePboCandidates dynamically includes High_200W & Uncapped_230W when Phase 1 is enabled"
     $x3dMd = Get-Content -Path (Join-Path $simX3dDir 'reports\FINAL_REPORT.md') -Raw
     Assert-True ($x3dMd -match '87°C' -and $x3dMd -match 'CCD 0 \(V-Cache\)' -and $x3dMd -match 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive') "Dual-CCD X3D report displays 87C X3D cap, CCD 0 (V-Cache), and Gigabyte BIOS guide"
 
@@ -1816,7 +1821,7 @@ try {
     $wheaEnglishFallback = ConvertFrom-WheaEventXml -XmlText '' -FallbackMessage 'Fatal hardware error. Processor APIC ID: 10'
     Assert-True ($wheaGoodXml.ApicId -eq 18 -and $wheaGoodXml.ErrorType -eq 'Cache Hierarchy Error' -and $wheaGermanFallback.ApicId -eq 18 -and $wheaEnglishFallback.ApicId -eq 10) "Watchdog ConvertFrom-WheaEventXml parses valid XML, survives malformed XML with German Prozessor-APIC-ID: 18 fallback, and parses English APIC ID"
 
-    # THERMAL_LIMIT mitigation: never raises CO; steps down PPT in Phases 2/4/5/6 and aborts with ABORTED_THERMAL_LIMIT in Phase 0
+    # THERMAL_LIMIT mitigation: never raises CO; default (enableThermalPptStepDown=false) re-asserts Tctl & cools down without PPT capping; opt-in (true) steps down PPT
     $orchAstAll = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
     $thermMitAst = $orchAstAll.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ThermalLimitMitigation' }, $true)
     Assert-True ($null -ne $thermMitAst -and $orchAstSrc -match "status'\]\s*=\s*'ABORTED_THERMAL_LIMIT'" -and $orchAstSrc -match 'if \(\$ErrorType -eq ''THERMAL_LIMIT''\)' -and $orchAstSrc -match 'Stop-RunForThermalLimit') "Start-OverclockFinder.ps1 routes Phase 0 THERMAL_LIMIT to ABORTED_THERMAL_LIMIT and Phases 2/4/5/6 to Invoke-ThermalLimitMitigation"
@@ -1825,18 +1830,41 @@ Set-StrictMode -Version Latest
 `$Simulate = `$true
 `$cfg = `$args[0]
 `$script:AppliedPpt = 0
-function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; return `$Default }
+`$script:AppliedTctl = 0
+`$script:LoggedEvents = [System.Collections.Generic.List[string]]::new()
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
 function Get-EffectiveMaxTempC { param([hashtable]`$State) return 90.0 }
-function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message) }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message) `$script:LoggedEvents.Add([string]`$EventType) }
 function Save-State { param([hashtable]`$State) }
-function Set-SmuPbo { param(`$Config, [int]`$Ppt, [int]`$Tctl) `$script:AppliedPpt = `$Ppt; return `$true }
+function Set-SmuPbo { param(`$Config, [Nullable[int]]`$Ppt = `$null, [Nullable[int]]`$Tctl = `$null) if (`$null -ne `$Ppt) { `$script:AppliedPpt = [int]`$Ppt }; if (`$null -ne `$Tctl) { `$script:AppliedTctl = [int]`$Tctl }; return `$true }
+function Stop-RunForThermalLimit { param(`$State, `$Phase, `$Reason) throw "THERMAL_ABORT:`$Reason" }
 $($thermMitAst.Extent.Text)
-`$st = @{ hardware = @{ ccds = 1 }; pboEnvelope = @{ selectedName = 'High_140W'; ppt = 140 }; cores = @{ '0' = @{ deepCandidate = -28 } }; thermalMitigations = 0 }
-`$ok = Invoke-ThermalLimitMitigation -State `$st -Phase 'Phase4_DeepIsolated' -Reason 'Die reached 90.5C'
-return [PSCustomObject]@{ Ok = `$ok; NewPpt = `$st.pboEnvelope.ppt; AppliedPpt = `$script:AppliedPpt; MitCount = `$st.thermalMitigations; CoreCo = `$st.cores.'0'.deepCandidate }
+
+# A. Default mode (enableThermalPptStepDown=false): 1st hit re-asserts Tctl only without capping PPT; 2nd hit aborts cleanly
+`$stDef = @{ hardware = @{ ccds = 1 }; pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = `$null }; cores = @{ '0' = @{ deepCandidate = -28 } }; thermalMitigations = 0 }
+`$okDef1 = Invoke-ThermalLimitMitigation -State `$stDef -Phase 'Phase4_DeepIsolated' -Reason 'Die reached 94.5C'
+`$defPptAfter1 = `$stDef.pboEnvelope['ppt']
+`$defNameAfter1 = `$stDef.pboEnvelope['selectedName']
+`$defAppliedPpt = `$script:AppliedPpt
+`$defAppliedTctl = `$script:AppliedTctl
+`$defHitCooldownEv = (`$script:LoggedEvents -contains 'THERMAL_COOLDOWN_RETRY')
+`$defAbortedOn2 = `$false
+try { [void](Invoke-ThermalLimitMitigation -State `$stDef -Phase 'Phase4_DeepIsolated' -Reason 'Die reached 94.5C again') } catch { if (`$_.Exception.Message -match '^THERMAL_ABORT:') { `$defAbortedOn2 = `$true } }
+
+# B. Opt-in mode (enableThermalPptStepDown=true): preserves PPT step-down 140W -> 125W without raising CO
+`$optCfg = [PSCustomObject]@{ Safety = [PSCustomObject]@{ enableThermalPptStepDown = `$true } }
+`$cfg = `$optCfg
+`$script:AppliedPpt = 0
+`$stOpt = @{ hardware = @{ ccds = 1 }; pboEnvelope = @{ selectedName = 'High_140W'; ppt = 140 }; cores = @{ '0' = @{ deepCandidate = -28 } }; thermalMitigations = 0 }
+`$okOpt = Invoke-ThermalLimitMitigation -State `$stOpt -Phase 'Phase4_DeepIsolated' -Reason 'Die reached 90.5C'
+return [PSCustomObject]@{
+    DefOk1 = `$okDef1; DefPpt = `$defPptAfter1; DefName = `$defNameAfter1; DefAppliedPpt = `$defAppliedPpt; DefAppliedTctl = `$defAppliedTctl; DefCooldownEv = `$defHitCooldownEv; DefAborted2 = `$defAbortedOn2; DefCo = `$stDef.cores.'0'.deepCandidate
+    OptOk = `$okOpt; OptNewPpt = `$stOpt.pboEnvelope.ppt; OptAppliedPpt = `$script:AppliedPpt; OptMitCount = `$stOpt.thermalMitigations; OptCoreCo = `$stOpt.cores.'0'.deepCandidate
+}
 "@
     $thermRes = & ([scriptblock]::Create($thermTestScript)) $cfg
-    Assert-True ($thermRes.Ok -and $thermRes.NewPpt -eq 125 -and $thermRes.AppliedPpt -eq 125 -and $thermRes.MitCount -eq 1 -and $thermRes.CoreCo -eq -28) "Invoke-ThermalLimitMitigation lowers PPT (140W -> 125W) without ever raising core CO (-28 preserved)"
+    Assert-True ($thermRes.DefOk1 -and $null -eq $thermRes.DefPpt -and $thermRes.DefName -eq 'BIOS_Current' -and $thermRes.DefAppliedPpt -eq 0 -and $thermRes.DefAppliedTctl -eq 90 -and $thermRes.DefCooldownEv -and $thermRes.DefAborted2 -and $thermRes.DefCo -eq -28) "Invoke-ThermalLimitMitigation default (enableThermalPptStepDown=false) re-asserts Tctl=90C with zero PPT capping, logs THERMAL_COOLDOWN_RETRY, and aborts on 2nd hit"
+    Assert-True ($thermRes.OptOk -and $thermRes.OptNewPpt -eq 125 -and $thermRes.OptAppliedPpt -eq 125 -and $thermRes.OptMitCount -eq 1 -and $thermRes.OptCoreCo -eq -28) "Invoke-ThermalLimitMitigation opt-in (enableThermalPptStepDown=true) lowers PPT (140W -> 125W) without ever raising core CO (-28 preserved)"
 
     # install.ps1 AST + TLS 1.2 + tray stop before MSI upgrade
     $instErrs = $null
@@ -2953,9 +2981,10 @@ $simV3Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v3-$PID"
 try {
     New-Item -ItemType Directory -Force -Path $simV3Root | Out-Null
 
-    # 1. Invoke-ThermalLimitMitigation on BIOS_Current (ppt=$null) with fusedPowerLimitW=88 and Phase 1 Tuned_105W/125W
+    # 1. Invoke-ThermalLimitMitigation opt-in PPT step-down on BIOS_Current (ppt=$null) with fusedPowerLimitW=88 and Phase 1 Tuned_105W/125W
     $orchAstV3 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
     $mitAstV3 = $orchAstV3.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ThermalLimitMitigation' }, $true)
+    $optInStepCfg = [PSCustomObject]@{ Safety = [PSCustomObject]@{ enableThermalPptStepDown = $true } }
     $mitTestScript = @"
 Set-StrictMode -Version Latest
 `$cfg = `$args[0]
@@ -3017,11 +3046,11 @@ return [PSCustomObject]@{
     Cfg140Ppt  = [int]`$stCfg.pboEnvelope['ppt']
 }
 "@
-    $mitRes = & ([scriptblock]::Create($mitTestScript)) $cfgStandard
+    $mitRes = & ([scriptblock]::Create($mitTestScript)) $optInStepCfg
     Assert-True ($mitRes.Step1Ppt -eq 100 -and $mitRes.Step1Name -eq 'ThermalStepped_100W' -and $mitRes.Step2Ppt -eq 90 -and $mitRes.Step2Name -eq 'ThermalStepped_90W') `
-        "Invoke-ThermalLimitMitigation on BIOS_Current (fused=88W, matched Tuned_105W) steps 115W->100W->90W instead of 88W->73W (got $($mitRes.Step1Ppt)W->$($mitRes.Step2Ppt)W)"
+        "Invoke-ThermalLimitMitigation opt-in on BIOS_Current (fused=88W, matched Tuned_105W) steps 115W->100W->90W instead of 88W->73W (got $($mitRes.Step1Ppt)W->$($mitRes.Step2Ppt)W)"
     Assert-True ($mitRes.Matched125 -eq 110 -and $mitRes.Cfg140Ppt -eq 125) `
-        "Invoke-ThermalLimitMitigation infers Tuned_125W->110W and honors configuredPowerLimitW 140W->125W (got 125->$($mitRes.Matched125)W, 140->$($mitRes.Cfg140Ppt)W)"
+        "Invoke-ThermalLimitMitigation opt-in infers Tuned_125W->110W and honors configuredPowerLimitW 140W->125W (got 125->$($mitRes.Matched125)W, 140->$($mitRes.Cfg140Ppt)W)"
 
     # 2. ReportGenerator.ps1 formats null TDC/EDC as Auto (Motherboard) and adds ThermalStepped_* note
     $repV3Dir = Join-Path $simV3Root 'rep_null_tdc'
@@ -3101,6 +3130,179 @@ return [PSCustomObject]@{
 }
 finally {
     Remove-Item -Path $simV3Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10k. v3.4 SMU Engine: Cliff-Drop Pulse, Zen 5 Curve Shaper & Standalone RAM/IMC Certifier
+# ==============================================================================
+Write-Host "`n=== 10k. v3.4 Engine: Cliff-Drop Pulse, Zen 5 Curve Shaper & RAM/IMC Certifier ===" -ForegroundColor Cyan
+
+$simV34Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v34-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV34Root | Out-Null
+
+    # 1. SmuCtl CLI help & fast non-admin cliff-drop pulse smoke tests (--mode cliff & --sync-drop)
+    $helpV34 = (& $cfg.Paths.SmuCtlExe --help 2>&1 | Out-String)
+    Assert-True ($LASTEXITCODE -eq 0 -and $helpV34 -match 'set-cs' -and $helpV34 -match 'reset-cs' -and $helpV34 -match '--mode' -and $helpV34 -match '--sync-drop') `
+        "SmuCtl --help documents set-cs, reset-cs, --mode <mixed|cliff>, and --sync-drop"
+
+    $cliffSingleRaw = (& $cfg.Paths.SmuCtlExe pulse --core 0 --duration-sec 2 --mode cliff 2>&1 | Out-String)
+    $cliffSingleExit = $LASTEXITCODE
+    $cliffSingleJson = $cliffSingleRaw | ConvertFrom-Json
+    Assert-True ($cliffSingleExit -eq 0 -and $cliffSingleJson.ok -and $cliffSingleJson.mode -eq 'cliff' -and [int]$cliffSingleJson.cliffDropsCompleted -gt 0 -and [int]$cliffSingleJson.errorCount -eq 0) `
+        "SmuCtl pulse --core 0 --mode cliff passes cleanly (drops=$($cliffSingleJson.cliffDropsCompleted), elapsed=$($cliffSingleJson.elapsedSec)s)"
+
+    $cliffSyncRaw = (& $cfg.Paths.SmuCtlExe pulse --core -1 --duration-sec 2 --mode cliff --sync-drop 2>&1 | Out-String)
+    $cliffSyncExit = $LASTEXITCODE
+    $cliffSyncJson = $cliffSyncRaw | ConvertFrom-Json
+    Assert-True ($cliffSyncExit -eq 0 -and $cliffSyncJson.ok -and $cliffSyncJson.mode -eq 'cliff' -and [int]$cliffSyncJson.targetCore -eq -1 -and [int]$cliffSyncJson.cliffDropsCompleted -gt 0 -and [int]$cliffSyncJson.errorCount -eq 0 -and @($cliffSyncJson.threadIds).Count -ge 1) `
+        "SmuCtl pulse --core -1 --mode cliff --sync-drop passes across $(@($cliffSyncJson.threadIds).Count) cores (drops=$($cliffSyncJson.cliffDropsCompleted), elapsed=$($cliffSyncJson.elapsedSec)s)"
+
+    # 2. Simulated Zen 5 Express E2E: Curve Shaper discovery (High=-6, Max=-3), Apply-FinalOverclock.ps1 set-cs emission & Phase 5 Stage 5/5 cliff-drop
+    $zen5Dir = Join-Path $simV34Root 'zen5_cs'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimArchGeneration Zen5 -RuntimeRootOverride $zen5Dir *> $null
+    $z5Exit = $LASTEXITCODE
+    $z5State = Read-JsonShared -Path (Join-Path $zen5Dir 'state\state.json') -AsHashtable
+    $z5Events = @(Get-Content -Path (Join-Path $zen5Dir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $z5Apply = Get-Content -Path (Join-Path $zen5Dir 'reports\Apply-FinalOverclock.ps1') -Raw
+    $z5Md = Get-Content -Path (Join-Path $zen5Dir 'reports\FINAL_REPORT.md') -Raw
+    $z5Html = Get-Content -Path (Join-Path $zen5Dir 'reports\dashboard.html') -Raw
+    $z5Cs = $z5State['curveShaper']
+    $z5HadCliffStage = @($z5Events | Where-Object { $_.eventType -eq 'COMBINED_CLIFF_DROP' }).Count -ge 1
+    Assert-True ($z5Exit -eq 0 -and $z5State.status -eq 'COMPLETED' -and $z5HadCliffStage -and $z5State.pboEnvelope.selectedName -eq 'BIOS_Current' -and $null -eq $z5State.pboEnvelope.ppt) `
+        "Simulated Zen 5 Express run completes with Stage 5/5 COMBINED_CLIFF_DROP and BIOS_Current (no auto PPT cap)"
+    Assert-True ($null -ne $z5Cs -and [bool]$z5Cs.done -and [bool]$z5Cs.tuned -and [int]$z5Cs.highFreqRaw -eq -9 -and [int]$z5Cs.highFreqFinal -eq -6 -and [int]$z5Cs.maxFreqRaw -eq -6 -and [int]$z5Cs.maxFreqFinal -eq -3 -and $z5Cs.spec -eq 'high:0,-6,-6;max:0,-3,-3') `
+        "Zen 5 Curve Shaper discovers High=-9->-6 & Max=-6->-3 and locks spec 'high:0,-6,-6;max:0,-3,-3' (got '$($z5Cs.spec)')"
+    Assert-True ($z5Apply -match "set-cs --spec 'high:0,-6,-6;max:0,-3,-3'" -and $z5Md -match 'Zen 5 Curve Shaper' -and $z5Md -match 'high:0,-6,-6;max:0,-3,-3' -and $z5Html -match 'curveShaperCard') `
+        "Zen 5 ReportGenerator emits set-cs in Apply-FinalOverclock.ps1 and renders Curve Shaper summary in FINAL_REPORT.md & dashboard.html"
+
+    # 3. Simulated Zen 4 Express E2E: Curve Shaper auto-skips in 0ms + Phase 5 Stage 5/5 cliff-drop runs cleanly
+    $zen4Dir = Join-Path $simV34Root 'zen4_skip'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimArchGeneration Zen4 -RuntimeRootOverride $zen4Dir *> $null
+    $z4Exit = $LASTEXITCODE
+    $z4State = Read-JsonShared -Path (Join-Path $zen4Dir 'state\state.json') -AsHashtable
+    $z4Events = @(Get-Content -Path (Join-Path $zen4Dir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $z4Apply = Get-Content -Path (Join-Path $zen4Dir 'reports\Apply-FinalOverclock.ps1') -Raw
+    $z4Cs = $z4State['curveShaper']
+    $z4HadCliffStage = @($z4Events | Where-Object { $_.eventType -eq 'COMBINED_CLIFF_DROP' }).Count -ge 1
+    $z4HadCsProbe = @($z4Events | Where-Object { $_.eventType -eq 'CURVE_SHAPER_START' }).Count -gt 0
+    Assert-True ($z4Exit -eq 0 -and $z4State.status -eq 'COMPLETED' -and $z4HadCliffStage -and (-not $z4HadCsProbe) -and $null -ne $z4Cs -and [bool]$z4Cs.done -and (-not [bool]$z4Cs.tuned) -and (-not [bool]$z4Cs.supported) -and ($z4Apply -notmatch 'set-cs')) `
+        "Simulated Zen 4 Express run executes Phase 5 Stage 5/5 cliff-drop and auto-skips Curve Shaper cleanly (no set-cs emitted)"
+
+    # 4. Curve Shaper crash isolation & Phase 6 Curve-Shaper-first backoff (AST-extracted Record-FailureAndBackoff)
+    $orchAstV34 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $recFailAst34 = $orchAstV34.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst34 = $orchAstV34.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $fmtCsAst34   = $orchAstV34.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Format-CurveShaperSpec' }, $true)
+    $csRecoveryScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($fmtCsAst34.Extent.Text)
+$($addFailAst34.Extent.Text)
+$($recFailAst34.Extent.Text)
+
+# Case A: Hard crash during CurveShaper-High-M-12 (after -9 passed) locks High to -6 without touching Core 0 CO (-28) or crash counter
+`$stCsCrash = @{
+    hardware = @{ coMax = 5; physicalCores = 1 }; crashHistory = @()
+    cores = @{ '0' = @{ finalRecommendedCo = -28; combinedCandidate = -30; hardCrashes = 0; failedOffsets = @() } }
+    curveShaper = [ordered]@{ supported = `$true; probeVerified = `$true; done = `$false; tuned = `$false; highFreqRaw = -9; highFreqFinal = 0; maxFreqRaw = 0; maxFreqFinal = 0; highBandDone = `$false; maxBandDone = `$false; activeBand = 'High'; activeCandidate = -12; spec = '' }
+}
+Record-FailureAndBackoff -State `$stCsCrash -Phase 'Phase5_CombinedValidation' -Reason 'Hard reboot during CS High -12' -ErrorType 'HARD_CRASH' -TargetCore 0 -CandidateOffset -12 -TestName 'CurveShaper-High-M-12'
+
+# Case B: Phase 6 soak error while Curve Shaper active (-6/-3) backs off CS -> (-3/0) FIRST without modifying Core 0 finalRecommendedCo (-28) or failedOffsets!
+`$stP6Cs = @{
+    hardware = @{ coMax = 5; physicalCores = 1 }; crashHistory = @()
+    soak = [ordered]@{ cleanSecondsElapsed = 100.0; adjustments = 0 }
+    cores = @{ '0' = @{ finalRecommendedCo = -28; discoveredFinalCo = -28; hardCrashes = 0; softErrors = 0; failedOffsets = @() } }
+    curveShaper = [ordered]@{ supported = `$true; done = `$true; tuned = `$true; highFreqFinal = -6; maxFreqFinal = -3; spec = 'high:0,-6,-6;max:0,-3,-3' }
+}
+Record-FailureAndBackoff -State `$stP6Cs -Phase 'Phase6_LongSoak' -Reason 'Soak WHEA' -ErrorType 'WHEA_ERROR' -TargetCore 0 -CandidateOffset -28 -AttributedCore 0
+
+return [PSCustomObject]@{
+    CrashHighFinal = [int]`$stCsCrash.curveShaper['highFreqFinal']
+    CrashHighDone  = [bool]`$stCsCrash.curveShaper['highBandDone']
+    CrashCoreCo    = [int]`$stCsCrash.cores['0']['finalRecommendedCo']
+    CrashCoreHits  = [int]`$stCsCrash.cores['0']['hardCrashes']
+    P6HighAfter    = [int]`$stP6Cs.curveShaper['highFreqFinal']
+    P6MaxAfter     = [int]`$stP6Cs.curveShaper['maxFreqFinal']
+    P6SpecAfter    = [string]`$stP6Cs.curveShaper['spec']
+    P6CoreCoAfter  = [int]`$stP6Cs.cores['0']['finalRecommendedCo']
+    P6FailedOffs   = @(`$stP6Cs.cores['0']['failedOffsets']).Count
+}
+"@
+    $csRecRes = & ([scriptblock]::Create($csRecoveryScript)) $cfgStandard
+    Assert-True ($csRecRes.CrashHighFinal -eq -6 -and $csRecRes.CrashHighDone -and $csRecRes.CrashCoreCo -eq -28 -and $csRecRes.CrashCoreHits -eq 0) `
+        "CurveShaper-* crash recovery locks High band safely to -6 (+safetyBackoff) with zero penalty to per-core CO (-28) or hardCrashes (0)"
+    Assert-True ($csRecRes.P6HighAfter -eq -3 -and $csRecRes.P6MaxAfter -eq 0 -and $csRecRes.P6SpecAfter -eq 'high:0,-3,-3' -and $csRecRes.P6CoreCoAfter -eq -28 -and $csRecRes.P6FailedOffs -eq 0) `
+        "Phase 6 soak failure with Curve Shaper active backs off CS (-6/-3 -> -3/0) first without modifying per-core CO (-28) or failedOffsets"
+
+    # 5. Standalone -VerifyRamImcOnly -Simulate: PASS + FAIL + CO/CS restore + state.json untouched!
+    $ramDir = Join-Path $simV34Root 'ram_verify'
+    New-Item -ItemType Directory -Force -Path (Join-Path $ramDir 'state') | Out-Null
+    $stateSentinelPath = Join-Path $ramDir 'state\state.json'
+    $stateSentinelText = '{"sentinel":"DO_NOT_TOUCH_STATE_JSON"}'
+    Set-Content -Path $stateSentinelPath -Value $stateSentinelText -Encoding utf8NoBOM
+
+    # 5a. PASS case with prior non-zero CO
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -VerifyRamImcOnly -RamVerifyMinutes 1 -Simulate `
+        -SimInitialOffsets '-20,-15,-20,-15,-20,-15' -RuntimeRootOverride $ramDir *> $null
+    $ramPassExit = $LASTEXITCODE
+    $ramPassJsonPath = Join-Path $ramDir 'state\ram_imc_verify.json'
+    $ramPassJson = Read-JsonShared -Path $ramPassJsonPath -AsHashtable
+    $stateAfterPass = Get-Content -Path $stateSentinelPath -Raw
+    Assert-True ($ramPassExit -eq 0 -and $null -ne $ramPassJson -and [bool]$ramPassJson.passed -and $ramPassJson.status -eq 'PASS' -and [bool]$ramPassJson.priorCoRestored -and [int]$ramPassJson.priorCoMap.'0' -eq -20 -and $stateAfterPass.Trim() -eq $stateSentinelText) `
+        "-VerifyRamImcOnly -Simulate PASS exits 0, writes state\ram_imc_verify.json, restores prior CO (-20), and leaves state\state.json untouched"
+
+    # 5b. FAIL case (-SimInjectBaselineFail) -> exits 2, records FAIL, still restores CO and preserves state.json
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -VerifyRamImcOnly -RamVerifyMinutes 1 -Simulate `
+        -SimInjectBaselineFail -SimInitialOffsets '-20,-15,-20,-15,-20,-15' -RuntimeRootOverride $ramDir *> $null
+    $ramFailExit = $LASTEXITCODE
+    $ramFailJson = Read-JsonShared -Path $ramPassJsonPath -AsHashtable
+    $stateAfterFail = Get-Content -Path $stateSentinelPath -Raw
+    Assert-True ($ramFailExit -eq 2 -and $null -ne $ramFailJson -and (-not [bool]$ramFailJson.passed) -and [bool]$ramFailJson.priorCoRestored -and $stateAfterFail.Trim() -eq $stateSentinelText) `
+        "-VerifyRamImcOnly -Simulate -SimInjectBaselineFail exits 2, records FAIL in ram_imc_verify.json, restores prior CO, and leaves state\state.json untouched"
+
+    # 5c. In-process live-simulator CO + Zen 5 Curve Shaper restoration proof
+    $ramVerifyAst = $orchAstV34.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-StandaloneRamImcVerification' }, $true)
+    $fmtCsTiersAst = $orchAstV34.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Format-CurveShaperSpecFromTiers' }, $true)
+    $ramInProcDir = Join-Path $simV34Root 'ram_inproc'
+    $ramInProcCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $ramInProcDir
+    Initialize-WorkingDirectories -Config $ramInProcCfg
+    try {
+        Initialize-SmuSimulation -ArchGeneration Zen5 -InitialOffsets @(-22, -18, -24, -16, -20, -14)
+        $null = Set-SmuCurveShaper -Config $ramInProcCfg -Spec 'high:0,-6,-6;max:0,-3,-3'
+        $inProcBlock = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$Simulate = `$true
+`$SimInjectBaselineFail = `$false
+function Get-SmuInfoWithRetry { param([int]`$MaxAttempts = 5, [int]`$DelaySec = 3) return (Get-SmuInfo -Config `$cfg) }
+$($fmtCsTiersAst.Extent.Text)
+$($ramVerifyAst.Extent.Text)
+return (Invoke-StandaloneRamImcVerification -DurationMinutes 1)
+"@
+        $inProcExit = & ([scriptblock]::Create($inProcBlock)) $ramInProcCfg
+        $coAfterRam = Get-SmuCo -Config $ramInProcCfg
+        $csAfterRam = Get-SmuCurveShaper -Config $ramInProcCfg
+        $hiAfter = @($csAfterRam.tiers | Where-Object { $_.tier -eq 'High' } | Select-Object -First 1)
+        $mxAfter = @($csAfterRam.tiers | Where-Object { $_.tier -eq 'Max' } | Select-Object -First 1)
+        Assert-True ($inProcExit -eq 0 -and [int]$coAfterRam.offsetsByLogical.'0' -eq -22 -and [int]$coAfterRam.offsetsByLogical.'5' -eq -14 -and $hiAfter.Count -eq 1 -and [int]$hiAfter[0].med -eq -6 -and $mxAfter.Count -eq 1 -and [int]$mxAfter[0].med -eq -3) `
+            "Invoke-StandaloneRamImcVerification restores exact live SMU CO (-22..-14) and Zen 5 Curve Shaper (High=-6, Max=-3) in finally block"
+    }
+    finally {
+        Disable-SmuSimulation
+    }
+}
+finally {
+    Remove-Item -Path $simV34Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

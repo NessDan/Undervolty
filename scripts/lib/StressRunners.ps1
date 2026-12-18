@@ -46,7 +46,8 @@ function Invoke-SimulatedStressOutcome {
         [int[]]$TargetCores,
         [bool]$IsCombined = $false,
         [int]$SensitivityBias = 0,
-        [Nullable[double]]$EffectiveMaxTempC = $null
+        [Nullable[double]]$EffectiveMaxTempC = $null,
+        [string]$Phase = ''
     )
     $s = Get-SmuSimulationState
     $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
@@ -76,12 +77,19 @@ function Invoke-SimulatedStressOutcome {
     } else {
         [double]$Config.Safety.maxTempC
     }
+    $pptStepEnabled = [bool](Get-Prop $Config.Safety 'enableThermalPptStepDown' $false)
+    $emergMargin = [double](Get-Prop $Config.Safety 'emergencyThermalAbortMarginC' 4.0)
+    $abortTempC = if ($pptStepEnabled -or $Phase -eq 'Phase0_Baseline' -or $Phase -eq 'Phase1_PboEnvelope') {
+        $maxTempC
+    } else {
+        $maxTempC + [Math]::Max(1.5, $emergMargin)
+    }
 
-    if ($peakTemp -ge $maxTempC) {
+    if ($peakTemp -ge $abortTempC) {
         return [PSCustomObject]@{
             Status          = 'THERMAL_LIMIT'
             Passed          = $false
-            Reason          = "[SIM] Die temperature exceeded cap (${peakTemp}C >= ${maxTempC}C)"
+            Reason          = "[SIM] Die temperature exceeded abort cap (${peakTemp}C >= ${abortTempC}C; Tctl limit ${maxTempC}C)"
             ElapsedSec      = 1.0
             OffendingCore   = -1
             WheaEvents      = @()
@@ -91,6 +99,50 @@ function Invoke-SimulatedStressOutcome {
             AvgEffectiveMhz = 4720.0
             MinStretchRatio = 0.99
             AvgVcoreV       = $tel.latest.vcoreVidApproxV
+        }
+    }
+
+    # Zen 5 Curve Shaper simulation stability check
+    if ($s.ArchGeneration -eq 'Zen5' -and $null -ne (Get-Prop $s 'CurrentCurveShaper' $null)) {
+        $csHigh = $s.CurrentCurveShaper['High']
+        $csMax  = $s.CurrentCurveShaper['Max']
+        $csHighMin = [Math]::Min([int]$csHigh['med'], [int]$csHigh['high'])
+        $csMaxMin  = [Math]::Min([int]$csMax['med'], [int]$csMax['high'])
+        $trueHighLim = [int](Get-Prop $s 'TrueCurveShaperHighLimit' -9)
+        $trueMaxLim  = [int](Get-Prop $s 'TrueCurveShaperMaxLimit' -6)
+
+        if ($IsCombined -and $csHighMin -lt $trueHighLim) {
+            return [PSCustomObject]@{
+                Status          = 'CALC_ERROR'
+                Passed          = $false
+                Reason          = "[SIM] Zen 5 Curve Shaper High-freq band unstable (med=$($csHigh['med']), high=$($csHigh['high']) < limit $trueHighLim) during $TestName"
+                ElapsedSec      = 0.5
+                OffendingCore   = -1
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4900.0
+                AvgEffectiveMhz = 4870.0
+                MinStretchRatio = 0.99
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
+        if ((-not $IsCombined) -and $csMaxMin -lt $trueMaxLim) {
+            $csOffCore = if ($TargetCores.Count -eq 1) { $TargetCores[0] } else { -1 }
+            return [PSCustomObject]@{
+                Status          = 'CALC_ERROR'
+                Passed          = $false
+                Reason          = "[SIM] Zen 5 Curve Shaper Max-freq band unstable (med=$($csMax['med']), high=$($csMax['high']) < limit $trueMaxLim) during $TestName"
+                ElapsedSec      = 0.5
+                OffendingCore   = $csOffCore
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4900.0
+                AvgEffectiveMhz = 4870.0
+                MinStretchRatio = 0.99
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
         }
     }
 
@@ -190,7 +242,7 @@ function Invoke-YCruncherStress {
         $bias = if ($BinaryProfile -eq 'Kagari') { 0 } else { 1 }
         return Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
-            -EffectiveMaxTempC $EffectiveMaxTempC
+            -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
     }
 
     $exePath = switch ($BinaryProfile) {
@@ -309,7 +361,7 @@ function Invoke-Prime95Stress {
         $bias = if ($Preset -like 'SSE*') { 0 } else { 1 }
         return Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
-            -EffectiveMaxTempC $EffectiveMaxTempC
+            -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
     }
 
     $srcExe = $Config.Paths.Prime95Exe
@@ -424,8 +476,11 @@ NumCPUs=$threadCount
 function Invoke-PulseStress {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][int]$TargetCore, # -1 = rotate across all cores
+        [Parameter(Mandatory)][int]$TargetCore, # -1 = rotate/sync across all cores
         [Parameter(Mandatory)][int]$DurationSec,
+        [ValidateSet('mixed', 'cliff')]
+        [string]$Mode = 'mixed',
+        [switch]$SyncDrop,
         [int]$ThreadsPerCore = 2,
         [int]$PhysicalCores = 6,
         [System.Collections.IDictionary]$ApicToCoreMap = $null,
@@ -436,9 +491,11 @@ function Invoke-PulseStress {
     )
     $coresList = if ($TargetCore -lt 0) { @(0..($PhysicalCores - 1)) } else { @($TargetCore) }
     if (Test-SmuSimulationActive) {
-        return Invoke-SimulatedStressOutcome -Config $Config -TestName 'TransientPulse' `
-            -TargetCores $coresList -IsCombined $IsCombined -SensitivityBias 0 `
-            -EffectiveMaxTempC $EffectiveMaxTempC
+        $simTestName = if ($Mode -eq 'cliff') { 'TransientCliffDrop' } else { 'TransientPulse' }
+        $simBias = if ($Mode -eq 'cliff') { 1 } else { 0 }
+        return Invoke-SimulatedStressOutcome -Config $Config -TestName $simTestName `
+            -TargetCores $coresList -IsCombined $IsCombined -SensitivityBias $simBias `
+            -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
     }
 
     $pulseThreads = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
@@ -449,18 +506,26 @@ function Invoke-PulseStress {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($a in @('pulse', '--core', "$TargetCore", '--duration-sec', "$DurationSec", '--threads', "$pulseThreads")) {
+    $pulseArgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in @('pulse', '--core', "$TargetCore", '--duration-sec', "$DurationSec", '--threads', "$pulseThreads", '--mode', $Mode)) {
+        $pulseArgs.Add($a)
+    }
+    if ($SyncDrop) {
+        $pulseArgs.Add('--sync-drop')
+    }
+    foreach ($a in $pulseArgs) {
         $psi.ArgumentList.Add($a)
     }
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $wdTestName = if ($Mode -eq 'cliff') { "PulseCliff(core=$TargetCore)" } else { "Pulse(core=$TargetCore)" }
 
     try {
         $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
             -DurationSec ($DurationSec + 20) -StartUtc $startUtc `
-            -Phase $Phase -TestName "Pulse(core=$TargetCore)" `
+            -Phase $Phase -TestName $wdTestName `
             -TargetCores $coresList -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
             -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
@@ -532,12 +597,19 @@ function Invoke-CoreMicroBenchCanary {
         } else {
             [double]$Config.Safety.maxTempC
         }
-        if ($peakTemp -ge $maxTempC) {
+        $pptStepEnabled = [bool](Get-Prop $Config.Safety 'enableThermalPptStepDown' $false)
+        $emergMargin = [double](Get-Prop $Config.Safety 'emergencyThermalAbortMarginC' 4.0)
+        $abortTempC = if ($pptStepEnabled -or $Phase -eq 'Phase0_Baseline' -or $Phase -eq 'Phase1_PboEnvelope') {
+            $maxTempC
+        } else {
+            $maxTempC + [Math]::Max(1.5, $emergMargin)
+        }
+        if ($peakTemp -ge $abortTempC) {
             return [PSCustomObject]@{
                 Status          = 'THERMAL_LIMIT'
                 Passed          = $false
                 CanaryCaught    = $false
-                Reason          = "[SIM] Pre-stress canary die temperature exceeded cap (${peakTemp}C >= ${maxTempC}C)"
+                Reason          = "[SIM] Pre-stress canary die temperature exceeded abort cap (${peakTemp}C >= ${abortTempC}C; Tctl limit ${maxTempC}C)"
                 ElapsedSec      = 0.2
                 OffendingCore   = -1
                 WheaEvents      = @()
