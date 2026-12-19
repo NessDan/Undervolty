@@ -49,6 +49,9 @@ namespace Undervolty.App
         private bool _isGuidedSetupVisible;
         private int _wizardStep;
         private string _onboardingSelectedProfile;
+        private bool _wizardExistingStartFresh;
+        private bool _wizardExistingModeOverridden;
+        private string _lastWizardTuneKey;
         private bool _tab3ShowingHistory;
 
         private readonly System.Windows.Forms.Timer _refreshTimer;
@@ -99,8 +102,11 @@ namespace Undervolty.App
         private string _currentOnboardingQrPayload;
         private PillButton _btnWizardStep2Back;
         private PillButton _btnWizardStep2Next;
+        private PillButton _btnWizardModeDeepen;
+        private PillButton _btnWizardModeFresh;
         private WizardTimeSpanCard[] _wizardTimeCards;
         private PillButton _btnOnboardingStart;
+        private PillButton _btnOnboardingKeepCurrent;
         private PillButton _btnWizardStep3Back;
 
         private DoubleBufferedPanel _tab0Panel;
@@ -452,6 +458,60 @@ namespace Undervolty.App
             get { return _btnVerifyRamImc != null && _btnVerifyRamImc.Visible; }
         }
 
+        public bool IsWizardExistingTuneMode
+        {
+            get { return HasExistingMatchingCompletedTune(); }
+        }
+
+        public bool IsWizardStartFreshSelected
+        {
+            get { return _wizardExistingStartFresh; }
+        }
+
+        public string OnboardingSelectedProfile
+        {
+            get { return _onboardingSelectedProfile; }
+        }
+
+        public int Am5ActiveActionButtonCount
+        {
+            get { return _am5UnlocksControl != null ? _am5UnlocksControl.ActiveActionButtonCount : 0; }
+        }
+
+        public string Tab3ButtonText
+        {
+            get { return _tabBtn3 != null ? _tabBtn3.Text : string.Empty; }
+        }
+
+        public bool InvokeAm5UnlockActionForTest(string actionKey)
+        {
+            return _am5UnlocksControl != null && _am5UnlocksControl.InvokeActionForTest(actionKey);
+        }
+
+        public void SetWizardStartFreshForTest(bool startFresh)
+        {
+            if (!HasExistingMatchingCompletedTune()) return;
+            int curRank;
+            string nextProf;
+            bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+            if (!startFresh && !canDeepen && curRank < 4)
+            {
+                return;
+            }
+            _wizardExistingStartFresh = startFresh;
+            _wizardExistingModeOverridden = true;
+            if (!startFresh && canDeepen && StateService.GetProfileRank(_onboardingSelectedProfile) <= curRank)
+            {
+                _onboardingSelectedProfile = nextProf;
+            }
+            else if (startFresh && _snapshot != null && _snapshot.State != null && StateService.GetProfileRank(_snapshot.State.ProfileName) >= 1)
+            {
+                _onboardingSelectedProfile = _snapshot.State.ProfileName;
+            }
+            UpdateOnboardingPresetSelection();
+            if (_wizardStep3Panel != null) _wizardStep3Panel.Invalidate();
+        }
+
         public void SwitchTab(int tabIndex)
         {
             SelectTab(tabIndex);
@@ -459,6 +519,7 @@ namespace Undervolty.App
 
         public void ShowGuidedSetup()
         {
+            _wizardExistingModeOverridden = false;
             SetWizardStep(1);
         }
 
@@ -628,6 +689,9 @@ namespace Undervolty.App
             _wizardStep = 1;
             _selectedTuneProfile = "Standard";
             _onboardingSelectedProfile = "Standard";
+            _wizardExistingStartFresh = false;
+            _wizardExistingModeOverridden = false;
+            _lastWizardTuneKey = string.Empty;
             _useSmartVfSeed = true;
             _previewBclkMhz = 100.0;
             _previewBclkUserAdjusted = false;
@@ -1711,13 +1775,41 @@ namespace Undervolty.App
             };
             _wizardStep2Panel.Controls.Add(_btnWizardStep2Next);
 
-            // --- STEP 3: Pick Your Time Span ("What Kind of Undervolt Would You Like?") ---
+            // --- STEP 3: Pick Your Time Span ("What Kind of Undervolt Would You Like?" or Existing-Tune Pathway) ---
             _wizardStep3Panel = new DoubleBufferedPanel();
             _wizardStep3Panel.Location = new Point(0, 0);
             _wizardStep3Panel.Size = new Size(1080, 656);
             _wizardStep3Panel.Visible = false;
             _wizardStep3Panel.Paint += PaintWizardStep3Panel;
             _onboardingPanel.Controls.Add(_wizardStep3Panel);
+
+            _btnWizardModeDeepen = new PillButton();
+            _btnWizardModeDeepen.Text = "Deepen Current Tune";
+            _btnWizardModeDeepen.Font = _btnFont;
+            _btnWizardModeDeepen.AccentColor = DarkTheme.AccentGreen;
+            _btnWizardModeDeepen.CornerRadius = 9;
+            _btnWizardModeDeepen.Location = new Point(316, 104);
+            _btnWizardModeDeepen.Size = new Size(218, 36);
+            _btnWizardModeDeepen.Visible = false;
+            _btnWizardModeDeepen.Click += delegate
+            {
+                SetWizardStartFreshForTest(false);
+            };
+            _wizardStep3Panel.Controls.Add(_btnWizardModeDeepen);
+
+            _btnWizardModeFresh = new PillButton();
+            _btnWizardModeFresh.Text = "Start Fresh (CO = 0)";
+            _btnWizardModeFresh.Font = _btnFont;
+            _btnWizardModeFresh.AccentColor = DarkTheme.AccentCyan;
+            _btnWizardModeFresh.CornerRadius = 9;
+            _btnWizardModeFresh.Location = new Point(546, 104);
+            _btnWizardModeFresh.Size = new Size(218, 36);
+            _btnWizardModeFresh.Visible = false;
+            _btnWizardModeFresh.Click += delegate
+            {
+                SetWizardStartFreshForTest(true);
+            };
+            _wizardStep3Panel.Controls.Add(_btnWizardModeFresh);
 
             string[,] spans = new string[,]
             {
@@ -1740,6 +1832,7 @@ namespace Undervolty.App
                 tc.Size = new Size(194, 232);
                 tc.Click += delegate
                 {
+                    if (tc.IsCompletedLocked) return;
                     _onboardingSelectedProfile = pKey;
                     _selectedTuneProfile = pKey;
                     UpdateOnboardingPresetSelection();
@@ -1758,6 +1851,29 @@ namespace Undervolty.App
             _btnOnboardingStart.Size = new Size(368, 54);
             _btnOnboardingStart.Click += delegate
             {
+                bool hasExisting = HasExistingMatchingCompletedTune();
+                if (hasExisting && !_wizardExistingStartFresh)
+                {
+                    int curRank;
+                    string nextProf;
+                    bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+                    if (curRank >= 4)
+                    {
+                        DismissOnboardingPreference();
+                        SelectTab(0);
+                        return;
+                    }
+                    if (canDeepen)
+                    {
+                        _selectedTuneProfile = _onboardingSelectedProfile;
+                        _deepenMode = true;
+                        _resumeInterruptedMode = false;
+                        DismissOnboardingPreference();
+                        SelectTab(1);
+                        OnLaunchTuneClicked(_btnLaunchTune, EventArgs.Empty);
+                        return;
+                    }
+                }
                 _selectedTuneProfile = _onboardingSelectedProfile;
                 _deepenMode = false;
                 _resumeInterruptedMode = false;
@@ -1766,6 +1882,21 @@ namespace Undervolty.App
                 OnLaunchTuneClicked(_btnLaunchTune, EventArgs.Empty);
             };
             _wizardStep3Panel.Controls.Add(_btnOnboardingStart);
+
+            _btnOnboardingKeepCurrent = new PillButton();
+            _btnOnboardingKeepCurrent.Text = "Keep Current Tune";
+            _btnOnboardingKeepCurrent.Font = _btnFont;
+            _btnOnboardingKeepCurrent.AccentColor = DarkTheme.TextSecondary;
+            _btnOnboardingKeepCurrent.CornerRadius = 9;
+            _btnOnboardingKeepCurrent.Location = new Point(430, 488);
+            _btnOnboardingKeepCurrent.Size = new Size(220, 36);
+            _btnOnboardingKeepCurrent.Visible = false;
+            _btnOnboardingKeepCurrent.Click += delegate
+            {
+                DismissOnboardingPreference();
+                SelectTab(0);
+            };
+            _wizardStep3Panel.Controls.Add(_btnOnboardingKeepCurrent);
 
             _btnWizardStep3Back = new PillButton();
             _btnWizardStep3Back.Text = "← Back";
@@ -1811,12 +1942,15 @@ namespace Undervolty.App
 
             // Centered Status Pill at y = 112
             bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+            bool hasExistingTune = HasExistingMatchingCompletedTune();
             int nChanges = (rep != null && rep.NeedsBiosChangeCount > 0) ? rep.NeedsBiosChangeCount : 1;
             string pillText = needsBios
                 ? (nChanges == 1
                     ? "⚠ 1 quick BIOS change recommended before tuning"
                     : string.Format(CultureInfo.InvariantCulture, "⚠ {0} quick BIOS changes recommended before tuning", nChanges))
-                : "✓ All hardware checks look great — ready to tune!";
+                : (hasExistingTune
+                    ? ("✓ Active Tune: " + FormatExistingTuneSummary() + "  •  Hardware checks look great")
+                    : "✓ All hardware checks look great — ready to tune!");
             Color pillAccent = needsBios ? DarkTheme.AccentAmber : DarkTheme.AccentGreen;
             Color pillTextCol = needsBios ? Color.FromArgb(251, 191, 36) : DarkTheme.AccentGreen;
 
@@ -1897,6 +2031,30 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            if (HasExistingMatchingCompletedTune())
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "You Already Have a Working Tune",
+                    _wizardTitleFont,
+                    new Rectangle(100, 20, 880, 36),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                string activePillText = "✓ Active: " + FormatExistingTuneSummary() + "  •  Saved safely in Profiles";
+                Size pillSz = TextRenderer.MeasureText(g, activePillText, _badgeFont, new Size(760, 26), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int pillW = Math.Min(780, Math.Max(260, pillSz.Width + 28));
+                Rectangle pillRect = new Rectangle((1080 - pillW) / 2, 62, pillW, 26);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentGreen)))
+                using (Pen pp = new Pen(Color.FromArgb(145, DarkTheme.AccentGreen), 1.0f))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRect, 13);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRect, 13);
+                }
+                DarkTheme.DrawCenteredPillText(g, activePillText, _badgeFont, pillRect, DarkTheme.AccentGreen, TextFormatFlags.EndEllipsis);
+                return;
+            }
+
             TextRenderer.DrawText(
                 g,
                 "What Kind of Undervolt Would You Like?",
@@ -1957,6 +2115,103 @@ namespace Undervolty.App
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         }
 
+        private bool HasExistingMatchingCompletedTune()
+        {
+            return _snapshot != null &&
+                _snapshot.State != null &&
+                _snapshot.State.HasState &&
+                string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                (_snapshot.State.IsSampleShowcase || (_snapshot.CpuMatch != null && _snapshot.CpuMatch.Matches)) &&
+                _snapshot.State.Cores != null &&
+                _snapshot.State.Cores.Count > 0;
+        }
+
+        private bool CanWizardDeepenExistingTune(out int currentRank, out string nextProfileKey)
+        {
+            currentRank = 0;
+            nextProfileKey = "Standard";
+            if (!HasExistingMatchingCompletedTune()) return false;
+
+            currentRank = StateService.GetProfileRank(_snapshot.State.ProfileName);
+            if (currentRank == 1) nextProfileKey = "Standard";
+            else if (currentRank == 2) nextProfileKey = "Overnight";
+            else nextProfileKey = "FullWeek";
+
+            return (_snapshot.State.HasBaselineAndPbo || _snapshot.State.IsSampleShowcase) &&
+                currentRank >= 1 &&
+                currentRank < 4;
+        }
+
+        private string FormatExistingTuneSummary()
+        {
+            if (_snapshot == null || _snapshot.State == null) return "Active Tune";
+            string span = FormatWizardSpanName(_snapshot.State.ProfileName);
+            List<CoreRecord> cores = _snapshot.State.Cores;
+            if (cores == null || cores.Count == 0) return span;
+
+            double sum = 0.0;
+            for (int i = 0; i < cores.Count; i++)
+            {
+                sum += cores[i].FinalRecommendedCo;
+            }
+            double avg = sum / cores.Count;
+            string avgStr = avg > 0.05
+                ? string.Format(CultureInfo.InvariantCulture, "+{0:F1} CO", avg)
+                : string.Format(CultureInfo.InvariantCulture, "{0:F1} CO", avg);
+            return string.Format(CultureInfo.InvariantCulture, "{0} ({1})", span, avgStr);
+        }
+
+        private void SyncExistingTuneWizardDefaults()
+        {
+            if (!HasExistingMatchingCompletedTune())
+            {
+                if (!string.IsNullOrEmpty(_lastWizardTuneKey))
+                {
+                    _onboardingSelectedProfile = "Standard";
+                }
+                _lastWizardTuneKey = string.Empty;
+                _wizardExistingStartFresh = false;
+                _wizardExistingModeOverridden = false;
+                return;
+            }
+
+            UndervoltyState st = _snapshot.State;
+            string cpuName = (st.Hardware != null && !string.IsNullOrEmpty(st.Hardware.CpuName)) ? st.Hardware.CpuName : string.Empty;
+            string tuneKey = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1}|{2}|{3}",
+                cpuName,
+                st.ProfileName ?? string.Empty,
+                st.CompletedUtc ?? string.Empty,
+                st.HasBaselineAndPbo ? 1 : 0);
+
+            int curRank;
+            string nextProf;
+            bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+
+            if (!string.Equals(_lastWizardTuneKey, tuneKey, StringComparison.Ordinal) || !_wizardExistingModeOverridden)
+            {
+                _lastWizardTuneKey = tuneKey;
+                _wizardExistingStartFresh = !(canDeepen || curRank >= 4);
+                if (canDeepen)
+                {
+                    _onboardingSelectedProfile = nextProf;
+                }
+                else if (curRank >= 4)
+                {
+                    _onboardingSelectedProfile = "FullWeek";
+                }
+                else
+                {
+                    _onboardingSelectedProfile = StateService.GetProfileRank(st.ProfileName) >= 1 ? st.ProfileName : "Standard";
+                }
+            }
+            else if (!_wizardExistingStartFresh && canDeepen && StateService.GetProfileRank(_onboardingSelectedProfile) <= curRank)
+            {
+                _onboardingSelectedProfile = nextProf;
+            }
+        }
+
         private static string FormatWizardSpanName(string profileKey)
         {
             if (string.Equals(profileKey, "Express", StringComparison.OrdinalIgnoreCase)) return "Quick";
@@ -1967,19 +2222,123 @@ namespace Undervolty.App
 
         private void UpdateOnboardingPresetSelection()
         {
+            bool hasExisting = HasExistingMatchingCompletedTune();
+            int curRank;
+            string nextProf;
+            bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+            bool isMaxDepth = hasExisting && curRank >= 4;
+
+            if (_btnWizardModeDeepen != null)
+            {
+                _btnWizardModeDeepen.Visible = hasExisting;
+                _btnWizardModeDeepen.Text = isMaxDepth ? "✓ Full Week Complete" : "Deepen Current Tune";
+                _btnWizardModeDeepen.Enabled = canDeepen || isMaxDepth;
+                _btnWizardModeDeepen.Selected = hasExisting && !_wizardExistingStartFresh;
+            }
+            if (_btnWizardModeFresh != null)
+            {
+                _btnWizardModeFresh.Visible = hasExisting;
+                _btnWizardModeFresh.Text = "Start Fresh (CO = 0)";
+                _btnWizardModeFresh.Enabled = true;
+                _btnWizardModeFresh.Selected = hasExisting && _wizardExistingStartFresh;
+            }
+
             if (_wizardTimeCards != null)
             {
+                int cardY = hasExisting ? 156 : 152;
                 for (int i = 0; i < _wizardTimeCards.Length; i++)
                 {
-                    if (_wizardTimeCards[i] != null)
+                    WizardTimeSpanCard tc = _wizardTimeCards[i];
+                    if (tc == null) continue;
+                    tc.Location = new Point(130 + (i * 208), cardY);
+                    int cardRank = StateService.GetProfileRank(tc.ProfileKey);
+
+                    if (!hasExisting)
                     {
-                        _wizardTimeCards[i].Selected = string.Equals(_wizardTimeCards[i].ProfileKey, _onboardingSelectedProfile, StringComparison.OrdinalIgnoreCase);
+                        tc.IsCompletedLocked = false;
+                        tc.IsCurrentActiveTier = false;
+                        tc.BadgeText = string.Equals(tc.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase) ? "★ Popular" : string.Empty;
+                        tc.BadgeAccentColor = DarkTheme.AccentCyan;
+                        tc.Selected = string.Equals(tc.ProfileKey, _onboardingSelectedProfile, StringComparison.OrdinalIgnoreCase);
                     }
+                    else if (!_wizardExistingStartFresh)
+                    {
+                        bool locked = cardRank <= curRank;
+                        tc.IsCompletedLocked = locked;
+                        tc.IsCurrentActiveTier = (cardRank == curRank);
+                        if (locked)
+                        {
+                            tc.Selected = false;
+                            tc.BadgeText = (cardRank == curRank) ? "✓ Current Tune" : "✓ Done";
+                            tc.BadgeAccentColor = (cardRank == curRank) ? DarkTheme.AccentGreen : DarkTheme.TextMuted;
+                        }
+                        else
+                        {
+                            tc.BadgeText = (cardRank == curRank + 1) ? "★ Next Step" : string.Empty;
+                            tc.BadgeAccentColor = DarkTheme.AccentGreen;
+                            tc.Selected = string.Equals(tc.ProfileKey, _onboardingSelectedProfile, StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                    else
+                    {
+                        tc.IsCompletedLocked = false;
+                        tc.IsCurrentActiveTier = false;
+                        if (cardRank == curRank)
+                        {
+                            tc.BadgeText = "Current Tier";
+                            tc.BadgeAccentColor = DarkTheme.AccentGreen;
+                        }
+                        else if (cardRank == 2)
+                        {
+                            tc.BadgeText = "★ Popular";
+                            tc.BadgeAccentColor = DarkTheme.AccentCyan;
+                        }
+                        else
+                        {
+                            tc.BadgeText = string.Empty;
+                            tc.BadgeAccentColor = DarkTheme.AccentCyan;
+                        }
+                        tc.Selected = string.Equals(tc.ProfileKey, _onboardingSelectedProfile, StringComparison.OrdinalIgnoreCase);
+                    }
+                    tc.Invalidate();
                 }
             }
+
             if (_btnOnboardingStart != null)
             {
-                _btnOnboardingStart.Text = "▶ Let It Rip — Start " + FormatWizardSpanName(_onboardingSelectedProfile);
+                if (!hasExisting)
+                {
+                    _btnOnboardingStart.Location = new Point(356, 434);
+                    _btnOnboardingStart.Size = new Size(368, 54);
+                    _btnOnboardingStart.AccentColor = DarkTheme.AccentCyan;
+                    _btnOnboardingStart.Text = "▶ Let It Rip — Start " + FormatWizardSpanName(_onboardingSelectedProfile);
+                }
+                else if (!_wizardExistingStartFresh && isMaxDepth)
+                {
+                    _btnOnboardingStart.Location = new Point(346, 424);
+                    _btnOnboardingStart.Size = new Size(388, 52);
+                    _btnOnboardingStart.AccentColor = DarkTheme.AccentGreen;
+                    _btnOnboardingStart.Text = "✓ Keep Full Week Tune";
+                }
+                else if (!_wizardExistingStartFresh && canDeepen)
+                {
+                    _btnOnboardingStart.Location = new Point(346, 424);
+                    _btnOnboardingStart.Size = new Size(388, 52);
+                    _btnOnboardingStart.AccentColor = DarkTheme.AccentCyan;
+                    _btnOnboardingStart.Text = "▶ Deepen to " + FormatWizardSpanName(_onboardingSelectedProfile);
+                }
+                else
+                {
+                    _btnOnboardingStart.Location = new Point(346, 424);
+                    _btnOnboardingStart.Size = new Size(388, 52);
+                    _btnOnboardingStart.AccentColor = DarkTheme.AccentCyan;
+                    _btnOnboardingStart.Text = "▶ Start Fresh — " + FormatWizardSpanName(_onboardingSelectedProfile);
+                }
+            }
+
+            if (_btnOnboardingKeepCurrent != null)
+            {
+                _btnOnboardingKeepCurrent.Visible = hasExisting && !(!_wizardExistingStartFresh && isMaxDepth);
             }
         }
 
@@ -1987,6 +2346,7 @@ namespace Undervolty.App
         {
             if (_snapshot == null || _onboardingPanel == null) return;
             HardwareAdvisorReport rep = _snapshot.AdvisorReport ?? HardwareAdvisor.BuildReport(_snapshot, _uiPrefs, false);
+            SyncExistingTuneWizardDefaults();
 
             if (_guidedSetupControl != null)
             {
@@ -1998,15 +2358,23 @@ namespace Undervolty.App
             }
 
             bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+            bool hasExisting = HasExistingMatchingCompletedTune();
             if (_btnWizardSkip != null)
             {
                 _btnWizardSkip.IsMutedGated = needsBios;
+                _btnWizardSkip.Text = (hasExisting && !needsBios) ? "Back to App →" : "Skip Setup →";
             }
             if (_btnWizardStep1Primary != null)
             {
                 if (needsBios)
                 {
                     _btnWizardStep1Primary.Text = "Show Me How to Fix in BIOS →";
+                    _btnWizardStep1Primary.Location = new Point(380, 514);
+                    _btnWizardStep1Primary.Size = new Size(320, 48);
+                }
+                else if (hasExisting)
+                {
+                    _btnWizardStep1Primary.Text = "Next: Deepen or Start Fresh →";
                     _btnWizardStep1Primary.Location = new Point(380, 514);
                     _btnWizardStep1Primary.Size = new Size(320, 48);
                 }
@@ -2027,7 +2395,7 @@ namespace Undervolty.App
                 }
                 else
                 {
-                    _btnWizardStep2Next.Text = "Pick Your Undervolt →";
+                    _btnWizardStep2Next.Text = hasExisting ? "Next: Deepen or Start Fresh →" : "Pick Your Undervolt →";
                     _btnWizardStep2Next.IsPrimary = true;
                     _btnWizardStep2Next.IsMutedGated = false;
                 }
@@ -2913,48 +3281,48 @@ namespace Undervolty.App
                     _am5UnlocksControl.Visible = !_tab3ShowingHistory;
                 }
 
-                // Right Column Top: Phone BIOS Pocket QR (664, 42, 376, 236)
+                // Right Column Top: Phone BIOS Pocket QR (664, 42, 376, 220)
                 _qrCard.Location = new Point(664, 42);
-                _qrCard.Size = new Size(376, 236);
+                _qrCard.Size = new Size(376, 220);
                 _qrCard.Visible = !_tab3ShowingHistory;
                 if (_lblQrTitle != null)
                 {
                     _lblQrTitle.Text = "Phone BIOS Pocket QR";
                     _lblQrTitle.Font = _sectionTitleFont;
-                    _lblQrTitle.Location = new Point(12, 8);
+                    _lblQrTitle.Location = new Point(12, 7);
                     _lblQrTitle.Size = new Size(352, 22);
                 }
                 if (_lblQrSub != null) _lblQrSub.Visible = false;
                 if (_qrDisplay != null)
                 {
-                    _qrDisplay.Location = new Point(120, 34);
-                    _qrDisplay.Size = new Size(136, 136);
+                    _qrDisplay.Location = new Point(125, 31);
+                    _qrDisplay.Size = new Size(126, 126);
                 }
                 if (_lblQrCaption != null)
                 {
-                    _lblQrCaption.Location = new Point(12, 174);
+                    _lblQrCaption.Location = new Point(12, 160);
                     _lblQrCaption.Size = new Size(352, 18);
                 }
                 if (_btnCopyQrUrl != null)
                 {
-                    _btnCopyQrUrl.Location = new Point(88, 198);
+                    _btnCopyQrUrl.Location = new Point(88, 183);
                     _btnCopyQrUrl.Size = new Size(200, 28);
                 }
 
-                // Right Column Bottom: UEFI BIOS Entry (664, 288, 376, 288)
-                _biosBreadcrumbCard.Location = new Point(664, 288);
-                _biosBreadcrumbCard.Size = new Size(376, 288);
+                // Right Column Bottom: UEFI BIOS Entry — Pic-7 Core-Tile Style (664, 272, 376, 304)
+                _biosBreadcrumbCard.Location = new Point(664, 272);
+                _biosBreadcrumbCard.Size = new Size(376, 304);
                 _biosBreadcrumbCard.Visible = !_tab3ShowingHistory;
                 if (_btnCopyBios != null)
                 {
                     _btnCopyBios.Text = "Copy BIOS Values";
-                    _btnCopyBios.Location = new Point(14, 238);
+                    _btnCopyBios.Location = new Point(14, 254);
                     _btnCopyBios.Size = new Size(168, 36);
                 }
                 if (_btnOpenOfflineReport != null)
                 {
                     _btnOpenOfflineReport.Text = "HTML Report";
-                    _btnOpenOfflineReport.Location = new Point(194, 238);
+                    _btnOpenOfflineReport.Location = new Point(194, 254);
                     _btnOpenOfflineReport.Size = new Size(168, 36);
                 }
 
@@ -4261,6 +4629,7 @@ namespace Undervolty.App
             _am5UnlocksControl = new Am5UnlocksControl();
             _am5UnlocksControl.Location = new Point(0, 42);
             _am5UnlocksControl.Size = new Size(648, 534);
+            _am5UnlocksControl.UnlockActionRequested += OnAm5UnlockActionRequested;
             _tab3Panel.Controls.Add(_am5UnlocksControl);
 
             _historyControl = new TuneHistoryControl();
@@ -4986,6 +5355,33 @@ namespace Undervolty.App
             }
             _pendingCoreAdjust[e.LogicalCore] = StateService.ClampCoreAdjust(current + e.Delta);
             UpdateCurvePreviewUi();
+        }
+
+        private void OnAm5UnlockActionRequested(object sender, UnlockActionEventArgs e)
+        {
+            if (e == null || string.IsNullOrEmpty(e.ActionKey)) return;
+            if (string.Equals(e.ActionKey, "unlock_thermal_ppt", StringComparison.OrdinalIgnoreCase))
+            {
+                OnToggleThermalPptUnlockClicked(this, EventArgs.Empty);
+            }
+            else if (string.Equals(e.ActionKey, "open_game_mode", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo("ms-settings:gaming-gamemode");
+                    psi.UseShellExecute = true;
+                    System.Diagnostics.Process.Start(psi);
+                    SetStatusMessage("Opened Windows Game Mode settings.", DarkTheme.AccentCyan);
+                }
+                catch
+                {
+                    SetStatusMessage("Open Windows Settings -> Gaming -> Game Mode to enable.", DarkTheme.AccentAmber);
+                }
+            }
+            else if (string.Equals(e.ActionKey, "open_bios_setup", StringComparison.OrdinalIgnoreCase))
+            {
+                SetWizardStep(2);
+            }
         }
 
         private void OnToggleThermalPptUnlockClicked(object sender, EventArgs e)

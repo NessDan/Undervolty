@@ -674,7 +674,7 @@ function Get-Am5HardwareAdvisorReport {
         $pboActionable = $true
         $pboBadge = "⚠ ${capLbl} Cap"
         $pboSummary = "Power capped at ${capLbl}; unlock for full speed."
-        $pboHint = 'Click Unlock Auto on My Curve if cool.'
+        $pboHint = 'Click Unlock Full Power to remove the cap.'
     }
     elseif (-not $supportsBoostOverride) {
         $pboStatus = 'SafeInfo'
@@ -882,7 +882,12 @@ function Get-Am5HardwareAdvisorReport {
         $pboNeedsBios = $true
     }
 
-    if ($hasNonZeroCoVal -eq $true) {
+    if ($stateCompleted) {
+        $coVerifyStatus = 'Verified'
+        $coVerifyText = '✓ Active Curve'
+        $coPlainStatus = 'Managed by Undervolty'
+        $coNeedsBios = $false
+    } elseif ($hasNonZeroCoVal -eq $true) {
         $coVerifyStatus = 'ActionNeeded'
         $coVerifyText = 'Non-zero CO — reset'
         $coPlainStatus = 'Reset old undervolt to 0 first'

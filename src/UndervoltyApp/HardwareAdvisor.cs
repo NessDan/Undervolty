@@ -881,7 +881,7 @@ namespace Undervolty.App
                     CultureInfo.InvariantCulture,
                     "Power capped at {0}W; unlock for full speed.",
                     thermalCapW);
-                item.ActionHint = "Click Unlock Auto on My Curve if cool.";
+                item.ActionHint = "Click Unlock Full Power to remove the cap.";
             }
             else if (hasThermalPptCap && thermalCapBypassed)
             {
@@ -1084,7 +1084,14 @@ namespace Undervolty.App
             s3.BreadcrumbPills = ResolveCoBreadcrumbs(vendor);
             s3.TargetValuePill = "Disabled / 0";
             s3.WhyShort = "Starts from zero so each core tests cleanly.";
-            if (hasNonZeroInitialCo.HasValue && hasNonZeroInitialCo.Value)
+            if (stateCompleted)
+            {
+                s3.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
+                s3.LiveVerifyText = "✓ Active Curve";
+                s3.PlainStatusText = "Managed by Undervolty";
+                s3.NeedsBiosChange = false;
+            }
+            else if (hasNonZeroInitialCo.HasValue && hasNonZeroInitialCo.Value)
             {
                 s3.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
                 s3.LiveVerifyText = "Non-zero CO — reset";

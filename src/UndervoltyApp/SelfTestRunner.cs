@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.0.0.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.0.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.0.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.0.0 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.0.0 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.0.0", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.0.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.0.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.0.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.0.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.0.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.0.1", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -2514,6 +2514,175 @@ namespace Undervolty.App
                     ramBtnExpertVisible &&
                     ramBtnSimpleHidden,
                     "v34_smart_vsoc_zen5_cs_copy_and_expert_ram_imc_btn");
+
+                // 41. v3.0.1 Existing-tune Setup Guide (Deepen vs Start Fresh & FullWeek max depth),
+                //     clickable AM5 Hardware Check Unlock Full Power button, and Expert Pic-7 UEFI BIOS tile grid (6/8/16/24/32C + GDI)
+                string v301Dir = Path.Combine(tempRoot, "v301_ux_checks");
+                Directory.CreateDirectory(v301Dir);
+
+                AppSnapshot snap8400Existing = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    104.0, "1:1", 2700.0, 2700.0, 2200.0, 1.215, 2, 64, 5400, true, false, false,
+                    "ThermalStepped_73W", 73, 92.0);
+                snap8400Existing.State.IsSampleShowcase = true;
+                snap8400Existing.State.HasState = true;
+                snap8400Existing.State.Status = "COMPLETED";
+                snap8400Existing.State.ProfileName = "Overnight";
+                snap8400Existing.State.HasBaselineAndPbo = true;
+                snap8400Existing.State.CompletedUtc = "2026-12-18T12:00:00Z";
+                snap8400Existing.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                int[] v301Offsets = new int[] { -1, -4, -3, -5, -5, -3 };
+                for (int ci = 0; ci < v301Offsets.Length; ci++)
+                {
+                    snap8400Existing.State.Cores.Add(new CoreRecord
+                    {
+                        LogicalCore = ci,
+                        Ccd = 0,
+                        CcdLabel = "CCD 0",
+                        DiscoveredFinalCo = v301Offsets[ci],
+                        FinalRecommendedCo = v301Offsets[ci],
+                        HasVerifiedCo = true
+                    });
+                }
+                UiPreferences v301ExpPrefs = new UiPreferences
+                {
+                    ExperienceMode = UiPreferences.ExperienceModeExpert,
+                    IgnoreThermalPptCapOnApply = false,
+                    OnboardingDismissed = true
+                };
+                snap8400Existing.AdvisorReport = HardwareAdvisor.BuildReport(snap8400Existing, v301ExpPrefs, false);
+
+                bool v301WizExistingOk = false;
+                bool v301UnlockClickOk = false;
+                using (MainForm f301 = new MainForm(resolvedRepo, v301Dir, true, true))
+                {
+                    f301.ApplyCustomSnapshotForPreview(snap8400Existing, v301ExpPrefs);
+                    f301.ShowGuidedSetup();
+                    bool step1ExistingOk =
+                        f301.IsWizardExistingTuneMode &&
+                        !f301.IsWizardStartFreshSelected &&
+                        string.Equals(f301.WizardPrimaryCtaText, "Next: Deepen or Start Fresh →", StringComparison.Ordinal) &&
+                        FindChildByText(f301, "Back to App →") != null;
+
+                    f301.SetWizardStep(3);
+                    WizardTimeSpanCard stdWizCard = FindWizardCardByProfileKey(f301, "Standard");
+                    bool step3DeepenOk =
+                        string.Equals(f301.OnboardingSelectedProfile, "FullWeek", StringComparison.Ordinal) &&
+                        string.Equals(f301.WizardPrimaryCtaText, "▶ Deepen to Full Week", StringComparison.Ordinal) &&
+                        stdWizCard != null &&
+                        stdWizCard.IsCompletedLocked;
+
+                    // Clicking locked Standard card in Deepen mode must NOT overwrite FullWeek selection
+                    InvokeControlClick(stdWizCard);
+                    bool lockedBlockedOk = string.Equals(f301.OnboardingSelectedProfile, "FullWeek", StringComparison.Ordinal);
+
+                    // Switching to Start Fresh unlocks all 4 cards and lets Standard be chosen cleanly
+                    f301.SetWizardStartFreshForTest(true);
+                    bool freshUnlockedOk = f301.IsWizardStartFreshSelected && stdWizCard != null && !stdWizCard.IsCompletedLocked;
+                    InvokeControlClick(stdWizCard);
+                    bool freshStandardOk =
+                        string.Equals(f301.OnboardingSelectedProfile, "Standard", StringComparison.Ordinal) &&
+                        string.Equals(f301.WizardPrimaryCtaText, "▶ Start Fresh — Standard", StringComparison.Ordinal);
+
+                    // Completed FullWeek tune defaults to Keep Full Week Tune
+                    snap8400Existing.State.ProfileName = "FullWeek";
+                    snap8400Existing.State.CompletedUtc = "2026-12-18T18:00:00Z";
+                    f301.ApplyCustomSnapshotForPreview(snap8400Existing, v301ExpPrefs);
+                    f301.ShowGuidedSetup();
+                    f301.SetWizardStep(3);
+                    bool maxDepthOk =
+                        !f301.IsWizardStartFreshSelected &&
+                        string.Equals(f301.WizardPrimaryCtaText, "✓ Keep Full Week Tune", StringComparison.Ordinal);
+
+                    v301WizExistingOk = step1ExistingOk && step3DeepenOk && lockedBlockedOk && freshUnlockedOk && freshStandardOk && maxDepthOk;
+
+                    // Restore Overnight + 73W Cap on Expert Tab 3 and verify clicking "Unlock Full Power" directly on AM5 Hardware Check!
+                    snap8400Existing.State.ProfileName = "Overnight";
+                    snap8400Existing.State.CompletedUtc = "2026-12-18T12:00:00Z";
+                    snap8400Existing.AdvisorReport = HardwareAdvisor.BuildReport(snap8400Existing, v301ExpPrefs, false);
+                    f301.ApplyCustomSnapshotForPreview(snap8400Existing, v301ExpPrefs);
+                    f301.SelectTab(3);
+
+                    bool beforeUnlockOk = false;
+                    bool actionInvoked = false;
+                    bool afterUnlockOk = false;
+                    using (Bitmap bmpBeforeUnlock = f301.RenderFullScreenshotBitmap())
+                    {
+                        beforeUnlockOk =
+                            HasRenderedUiContent(bmpBeforeUnlock) &&
+                            f301.Am5ActiveActionButtonCount >= 1 &&
+                            f301.Tab3ButtonText.IndexOf("!", StringComparison.Ordinal) >= 0;
+                        actionInvoked = f301.InvokeAm5UnlockActionForTest("unlock_thermal_ppt");
+                    }
+                    using (Bitmap bmpAfterUnlock = f301.RenderFullScreenshotBitmap())
+                    {
+                        AdvisorUnlockItem pboAfter = (f301.CurrentSnapshot != null && f301.CurrentSnapshot.AdvisorReport != null)
+                            ? f301.CurrentSnapshot.AdvisorReport.FindUnlock(HardwareAdvisor.UnlockIdPboPower)
+                            : null;
+                        afterUnlockOk =
+                            HasRenderedUiContent(bmpAfterUnlock) &&
+                            pboAfter != null &&
+                            string.Equals(pboAfter.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                            f301.Am5ActiveActionButtonCount == 0 &&
+                            f301.Tab3ButtonText.IndexOf("!", StringComparison.Ordinal) < 0;
+                    }
+                    v301UnlockClickOk = beforeUnlockOk && actionInvoked && afterUnlockOk;
+                }
+                check(v301WizExistingOk, "v301_setup_guide_existing_tune_deepen_vs_fresh_and_max_depth");
+
+                // Warm up Expert BiosBreadcrumbCard (376x304) before measuring GDI delta
+                using (BiosBreadcrumbCard warmExpCard = new BiosBreadcrumbCard())
+                using (Bitmap warmExpBmp = new Bitmap(376, 304))
+                {
+                    warmExpCard.Size = new Size(376, 304);
+                    List<CoreRecord> warmExpCores = new List<CoreRecord>();
+                    for (int ci = 0; ci < 16; ci++)
+                    {
+                        warmExpCores.Add(new CoreRecord { LogicalCore = ci, FinalRecommendedCo = -18 - (ci % 9), HasVerifiedCo = true });
+                    }
+                    warmExpCard.SetData(v34AsusGuide, "ROG STRIX X870E-E GAMING WIFI • BIOS 2604 • Cap 92°C", string.Empty, string.Empty, true);
+                    warmExpCard.SetSimpleGuideData(warmExpCores, v34CleanRep, false);
+                    warmExpCard.DrawToBitmap(warmExpBmp, new Rectangle(0, 0, 376, 304));
+                }
+
+                uint gdiV301Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int[] v301CoreCounts = new int[] { 6, 8, 16, 24, 32 };
+                bool v301ExpertGridFitOk = true;
+                for (int gi = 0; gi < v301CoreCounts.Length; gi++)
+                {
+                    int coreCnt = v301CoreCounts[gi];
+                    List<CoreRecord> testCores = new List<CoreRecord>();
+                    for (int ci = 0; ci < coreCnt; ci++)
+                    {
+                        testCores.Add(new CoreRecord
+                        {
+                            LogicalCore = ci,
+                            FinalRecommendedCo = -12 - (ci % 18),
+                            HasVerifiedCo = true
+                        });
+                    }
+                    using (BiosBreadcrumbCard expCard = new BiosBreadcrumbCard())
+                    using (Bitmap expBmp = new Bitmap(376, 304))
+                    {
+                        expCard.Size = new Size(376, 304);
+                        expCard.SetData(v34AsusGuide, "ROG STRIX X870E-E GAMING WIFI • BIOS 2604 • Cap 92°C", string.Empty, string.Empty, true);
+                        expCard.SetSimpleGuideData(testCores, v34CleanRep, false);
+                        int fittedExp = expCard.ComputeExpertGridFittedTileCount(new Size(376, 304));
+                        expCard.DrawToBitmap(expBmp, new Rectangle(0, 0, 376, 304));
+                        if (fittedExp != coreCnt || !HasDialogRenderedContent(expBmp, 376, 304))
+                        {
+                            v301ExpertGridFitOk = false;
+                        }
+                    }
+                }
+                uint gdiV301After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV301Delta = (int)gdiV301After - (int)gdiV301Before;
+                check(
+                    v301UnlockClickOk &&
+                    v301ExpertGridFitOk &&
+                    gdiV301Delta <= 2,
+                    "v301_am5_unlocks_clickable_ppt_unlock_and_expert_pic7_bios_grid");
             }
             catch (Exception ex)
             {
@@ -2684,6 +2853,23 @@ namespace Undervolty.App
                     return c;
                 }
                 Control nested = FindChildByText(c, exactText);
+                if (nested != null) return nested;
+            }
+            return null;
+        }
+
+        private static WizardTimeSpanCard FindWizardCardByProfileKey(Control root, string profileKey)
+        {
+            if (root == null) return null;
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                Control c = root.Controls[i];
+                WizardTimeSpanCard wc = c as WizardTimeSpanCard;
+                if (wc != null && string.Equals(wc.ProfileKey, profileKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return wc;
+                }
+                WizardTimeSpanCard nested = FindWizardCardByProfileKey(c, profileKey);
                 if (nested != null) return nested;
             }
             return null;
