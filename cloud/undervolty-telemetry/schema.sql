@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS submissions (
   base_cb_multi REAL,
   final_cb_multi REAL,
   cb_gain_pct REAL,
+  base_yc_single_sec REAL,
+  final_yc_single_sec REAL,
+  yc_single_gain_pct REAL,
+  base_cb_single REAL,
+  final_cb_single REAL,
+  cb_single_gain_pct REAL,
   base_peak_temp_c REAL,
   final_peak_temp_c REAL,
   temp_delta_c REAL,
@@ -64,6 +70,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   failure_breakdown_json TEXT,
   bclk_mode TEXT NOT NULL DEFAULT 'STOCK_100',
   bclk_mhz REAL NOT NULL DEFAULT 100.0,
+  fused_fmax_mhz INTEGER,
   true_peak_fmax_mhz INTEGER,
   UNIQUE(chip_hash, profile_name, bclk_mode)
 );

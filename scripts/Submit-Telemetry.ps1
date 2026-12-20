@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Manage strictly opt-in anonymous AM5 community analytics & check your CPU's Silicon Lottery Percentile.
@@ -15,6 +15,7 @@ param(
     [switch]$OptIn,
     [switch]$OptOut,
     [switch]$SubmitNow,
+    [switch]$SyncSavedProfiles,
     [switch]$PromptOnce,
     [switch]$DryRun,
     [string]$RuntimeRootOverride = ''
@@ -26,6 +27,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Config.ps1')
 . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
+. (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
 
 $cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
@@ -107,6 +109,28 @@ if ($Preview) {
     exit 0
 }
 
+if ($SyncSavedProfiles) {
+    $consent = Get-TelemetryConsent -Config $cfg
+    if (-not $consent.OptedIn) {
+        Write-Host "[WARN] You are currently opted out. Re-run with -OptIn -SyncSavedProfiles to opt in and sync your saved profiles." -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host "Syncing saved completed profiles (multi-BCLK knots) to $($cfg.Telemetry.endpointUrl)..." -ForegroundColor Cyan
+    $syncRes = Sync-SavedProfilesToLeaderboard -Config $cfg -DryRun:$DryRun
+    foreach ($r in @($syncRes.Results)) {
+        $sl = $r.SiliconLottery
+        $tierStr = if ($null -ne $sl) {
+            $vfT = [string](Get-Prop $sl 'vfTier' '')
+            if (-not [string]::IsNullOrWhiteSpace($vfT)) { "$($sl.tier) -> $vfT (Top $($sl.topPercent)%)" } else { "$($sl.tier) (Top $($sl.topPercent)%)" }
+        } else { $r.Reason }
+        $col = if ($r.Ok) { 'Green' } else { 'Yellow' }
+        Write-Host ("  [{0}] {1,-10} | BCLK {2,5:F1} MHz | Peak {3,4} MHz | CO {4,6} | {5}" -f $(if ($r.Ok) { 'OK' } else { 'WARN' }), $r.BclkMode, [double]$r.BclkMhz, $(if ($null -ne $r.PeakFmaxMhz) { $r.PeakFmaxMhz } else { '—' }), $(if ($null -ne $r.AvgFinalCo) { $r.AvgFinalCo } else { '—' }), $tierStr) -ForegroundColor $col
+    }
+    Write-Host ("`nSync complete: {0} submitted, {1} deduplicated/skipped, {2} failed (state.json untouched)." -f $syncRes.Submitted, $syncRes.Skipped, $syncRes.Failed) -ForegroundColor $(if ($syncRes.Failed -eq 0) { 'Green' } else { 'Yellow' })
+    if ($syncRes.Failed -gt 0) { exit 1 }
+    exit 0
+}
+
 if ($SubmitNow) {
     $st = Read-CurrentStateOrNull
     if ($null -eq $st) {
@@ -180,6 +204,7 @@ while ($true) {
     }
     Write-Host "  3) Opt-Out / Disable analytics completely" -ForegroundColor Yellow
     Write-Host "  4) Open Public AM5 Community Stats Page in Browser" -ForegroundColor Cyan
+    Write-Host "  5) Sync all saved completed profiles (multi-BCLK knots) to community leaderboard" -ForegroundColor Cyan
     Write-Host "  B) Back to Main Menu" -ForegroundColor Gray
     Write-Host ""
     $pick = Read-Host "Select an option"
@@ -232,6 +257,25 @@ while ($true) {
             }
             Write-Host "Opening $openUrl ..." -ForegroundColor Cyan
             try { Start-Process $openUrl } catch { Write-Host "Open in browser: $openUrl" -ForegroundColor Yellow }
+            Read-Host "Press Enter to continue" | Out-Null
+        }
+        '5' {
+            $consentNow = Get-TelemetryConsent -Config $cfg
+            if (-not $consentNow.OptedIn) {
+                Set-TelemetryConsent -Config $cfg -OptedIn $true -Source 'CLI-Menu-SyncProfiles' | Out-Null
+                Write-Host "[OK] Opted in!" -ForegroundColor Green
+            }
+            try {
+                Write-Host "Syncing all saved completed profiles (multi-BCLK knots) without modifying state.json..." -ForegroundColor Cyan
+                $syncRes = Sync-SavedProfilesToLeaderboard -Config $cfg
+                foreach ($r in @($syncRes.Results)) {
+                    Write-Host ("  [{0}] {1} ({2:F1} MHz, CO {3}) -> {4}" -f $(if ($r.Ok) { 'OK' } else { 'WARN' }), $r.ProfileLabel, [double]$r.BclkMhz, $r.AvgFinalCo, $r.Reason) -ForegroundColor $(if ($r.Ok) { 'Green' } else { 'Yellow' })
+                }
+                Write-Host ("Done: {0} synced, {1} skipped, {2} failed." -f $syncRes.Submitted, $syncRes.Skipped, $syncRes.Failed) -ForegroundColor Green
+            }
+            catch {
+                Write-Host "[WARN] Profile sync failed: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
             Read-Host "Press Enter to continue" | Out-Null
         }
         'B' { exit 0 }

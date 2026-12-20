@@ -275,6 +275,13 @@ namespace Undervolty.App
                 string p7 = Path.Combine(fullOutDir, "07_wizard_skip_warning_modal.png");
                 string p8 = Path.Combine(fullOutDir, "08_post_skip_bios_attention.png");
                 string p9 = Path.Combine(fullOutDir, "09_bios_guide_simple_16core.png");
+                string p10 = Path.Combine(fullOutDir, "10_simple_tune_idle_deepen.png");
+                string p11 = Path.Combine(fullOutDir, "11_simple_tune_idle_fresh.png");
+                string p12 = Path.Combine(fullOutDir, "12_simple_tune_running_live.png");
+                string p13 = Path.Combine(fullOutDir, "13_simple_profiles_cards.png");
+                string p14 = Path.Combine(fullOutDir, "14_simple_cloud_restore_dialog.png");
+                string p15 = Path.Combine(fullOutDir, "15_expert_tune.png");
+                string p16 = Path.Combine(fullOutDir, "16_expert_profiles.png");
 
                 using (MainForm form = new MainForm(repoRoot, tempStateDir, true, true))
                 {
@@ -319,6 +326,63 @@ namespace Undervolty.App
                     form.ApplyCustomSnapshotForPreview(snap9950Simple16, postSkipSimplePrefs);
                     form.SelectTab(3);
                     SaveFramedPreview(form, p9, DarkTheme.AccentCyan);
+
+                    // 10) v3.1.0 Simple Mode Tune — Idle (Deepen Current Tune: Quick/Standard/Overnight locked, Full Week ★ Next Step)
+                    AppSnapshot snap8400SimpleTune = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, postSkipSimplePrefs);
+                    form.ApplyCustomSnapshotForPreview(snap8400SimpleTune, postSkipSimplePrefs);
+                    form.SelectTab(1);
+                    form.SetSimpleTuneModeForTest(false);
+                    SaveFramedPreview(form, p10, DarkTheme.AccentCyan);
+
+                    // 11) v3.1.0 Simple Mode Tune — Idle (Start Fresh: all 4 tiers unlocked)
+                    form.SetSimpleTuneModeForTest(true);
+                    SaveFramedPreview(form, p11, DarkTheme.AccentCyan);
+
+                    // 12) v3.1.0 Simple Mode Tune — Running Live (Calm 2-column progress + large Phone Monitor QR)
+                    AppSnapshot snap8400Running = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, postSkipSimplePrefs);
+                    snap8400Running.State.Status = "RUNNING";
+                    snap8400Running.State.CurrentPhase = "Phase3_DeepIsolatedPerCore";
+                    snap8400Running.State.Progress.PhaseIndex = 3;
+                    snap8400Running.State.Progress.TotalPhases = 8;
+                    snap8400Running.State.Progress.PercentComplete = 42.0;
+                    snap8400Running.State.Progress.EtaText = "~4h 50m left";
+                    snap8400Running.State.Progress.ActiveStageLabel = "Checking each CPU core one by one (Core 2 of 6)";
+                    snap8400Running.IsRunActive = true;
+                    snap8400Running.ActiveRunProfile = "Overnight";
+                    snap8400Running.ActiveRunStage = "Core 2 isolated stability pass";
+                    snap8400Running.RecentEvents.Clear();
+                    snap8400Running.RecentEvents.Add(new LogEventEntry
+                    {
+                        TimestampUtc = "2026-12-20T14:22:18Z",
+                        Level = "INFO",
+                        Phase = "Phase3_DeepIsolatedPerCore",
+                        Message = "Core 2 verified stable at -5 CO on y-cruncher VT3"
+                    });
+                    form.ApplyCustomSnapshotForPreview(snap8400Running, postSkipSimplePrefs);
+                    form.SelectTab(1);
+                    SaveFramedPreview(form, p12, DarkTheme.AccentCyan);
+
+                    // 13) v3.1.0 Simple Mode Profiles — Saved-Tune Cards + Slim Automatic Cloud Backup Bar
+                    form.ApplyCustomSnapshotForPreview(snap8400SimpleTune, postSkipSimplePrefs);
+                    form.ApplyProfileVaultShowcaseForScreenshot();
+                    form.SetExperienceMode(UiPreferences.ExperienceModeSimple);
+                    form.SelectTab(2);
+                    SaveFramedPreview(form, p13, DarkTheme.AccentCyan);
+
+                    // 14) v3.1.0 Simple Mode Cloud Restore Dialog composited over Simple Profiles
+                    SaveFramedCloudRestoreModalPreview(form, form.CurrentSnapshot != null ? form.CurrentSnapshot.CloudProfiles : null, p14, DarkTheme.AccentCyan);
+
+                    // 15) v3.1.0 Expert Mode Tune — Verify full Expert controls & Silicon V/F card preserved
+                    AppSnapshot snap8400ExpertTune = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, expertPrefs);
+                    form.ApplyCustomSnapshotForPreview(snap8400ExpertTune, expertPrefs);
+                    form.SelectTab(1);
+                    SaveFramedPreview(form, p15, DarkTheme.AccentCyan);
+
+                    // 16) v3.1.0 Expert Mode Profiles — Verify full 8-column table & Cloud Vault panel preserved
+                    form.ApplyProfileVaultShowcaseForScreenshot();
+                    form.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                    form.SelectTab(2);
+                    SaveFramedPreview(form, p16, DarkTheme.AccentCyan);
                 }
 
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p1));
@@ -330,6 +394,13 @@ namespace Undervolty.App
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p7));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p8));
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p9));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p10));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p11));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p12));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p13));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p14));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p15));
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "Saved preview: {0}", p16));
                 return 0;
             }
             catch (Exception ex)
@@ -366,6 +437,60 @@ namespace Undervolty.App
             using (Bitmap clientBmp = form.RenderFullScreenshotBitmap())
             using (BiosSkipWarningDialog dlg = new BiosSkipWarningDialog(report, false))
             using (Bitmap dlgBmp = dlg.RenderDialogBitmap())
+            {
+                using (Graphics g = Graphics.FromImage(clientBmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+                    using (SolidBrush scrim = new SolidBrush(Color.FromArgb(145, 6, 10, 18)))
+                    {
+                        g.FillRectangle(scrim, 0, 0, clientBmp.Width, clientBmp.Height);
+                    }
+
+                    int dx = (clientBmp.Width - dlgBmp.Width) / 2;
+                    int dy = (clientBmp.Height - dlgBmp.Height) / 2;
+
+                    int[] shadowSpreads = new int[] { 14, 9, 5, 2 };
+                    int[] shadowAlphas = new int[] { 20, 32, 46, 62 };
+                    for (int i = 0; i < shadowSpreads.Length; i++)
+                    {
+                        int sp = shadowSpreads[i];
+                        Rectangle sRect = new Rectangle(dx - sp, dy - (sp / 2) + 6, dlgBmp.Width + (sp * 2), dlgBmp.Height + (sp * 2));
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowAlphas[i], 0, 0, 0)))
+                        {
+                            DarkTheme.FillRoundedRect(g, sb, sRect, 12 + (sp / 2));
+                        }
+                    }
+
+                    Rectangle modalRect = new Rectangle(dx, dy, dlgBmp.Width, dlgBmp.Height);
+                    GraphicsState prevState = g.Save();
+                    using (GraphicsPath modalClip = DarkTheme.CreateRoundedRect(modalRect, 10))
+                    {
+                        g.SetClip(modalClip);
+                        g.DrawImageUnscaled(dlgBmp, dx, dy);
+                    }
+                    g.Restore(prevState);
+
+                    using (Pen modalEdge = new Pen(Color.FromArgb(88, 104, 132), 1.0f))
+                    {
+                        DarkTheme.DrawRoundedRect(g, modalEdge, new Rectangle(dx, dy, dlgBmp.Width - 1, dlgBmp.Height - 1), 10);
+                    }
+                }
+
+                using (Bitmap framedBmp = RenderWin11DarkChromeFrame(clientBmp, form.Text, titleIconAccent))
+                {
+                    framedBmp.Save(outPath, ImageFormat.Png);
+                }
+            }
+        }
+
+        private static void SaveFramedCloudRestoreModalPreview(MainForm form, List<CloudVaultProfile> profiles, string outPath, Color titleIconAccent)
+        {
+            using (Bitmap clientBmp = form.RenderFullScreenshotBitmap())
+            using (CloudRestoreDialog dlg = new CloudRestoreDialog(profiles, true, true))
+            using (Bitmap dlgBmp = dlg.RenderOffscreenBitmap())
             {
                 using (Graphics g = Graphics.FromImage(clientBmp))
                 {
@@ -858,6 +983,7 @@ namespace Undervolty.App
             hw.IsDualRankRam = true;
 
             snap.State.HasState = true;
+            snap.State.HasBaselineAndPbo = true;
             snap.State.IsSampleShowcase = true;
             snap.State.Status = "COMPLETED";
             snap.State.ProfileName = "Overnight";

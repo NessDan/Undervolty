@@ -591,9 +591,16 @@ namespace Undervolty.App
         private readonly Font _timeFont;
         private readonly Font _descFont;
         private readonly Font _badgeFont;
+        private readonly Font _simpleTitleFont;
+        private readonly Font _simpleTimeFont;
+        private readonly Font _simpleSubFont;
+        private readonly Font _checkFont;
         private bool _hovered;
         private bool _pressed;
         private bool _selected;
+        private bool _simpleMode;
+        private bool _isCompletedLocked;
+        private bool _isCurrentActiveTier;
 
         public string ProfileKey { get; set; }
         public string DisplayTitle { get; set; }
@@ -607,6 +614,45 @@ namespace Undervolty.App
         {
             get { return _selected; }
             set { if (_selected != value) { _selected = value; Invalidate(); } }
+        }
+
+        public bool SimpleMode
+        {
+            get { return _simpleMode; }
+            set
+            {
+                if (_simpleMode != value)
+                {
+                    _simpleMode = value;
+                    Cursor = (_simpleMode && _isCompletedLocked) ? Cursors.Default : Cursors.Hand;
+                    Invalidate();
+                }
+            }
+        }
+
+        public bool IsCompletedLocked
+        {
+            get { return _isCompletedLocked; }
+            set
+            {
+                if (_isCompletedLocked != value)
+                {
+                    _isCompletedLocked = value;
+                    if (_isCompletedLocked)
+                    {
+                        _hovered = false;
+                        _pressed = false;
+                    }
+                    Cursor = (_simpleMode && _isCompletedLocked) ? Cursors.Default : Cursors.Hand;
+                    Invalidate();
+                }
+            }
+        }
+
+        public bool IsCurrentActiveTier
+        {
+            get { return _isCurrentActiveTier; }
+            set { if (_isCurrentActiveTier != value) { _isCurrentActiveTier = value; Invalidate(); } }
         }
 
         public SpeedProfileCard()
@@ -625,26 +671,36 @@ namespace Undervolty.App
             _timeFont = DarkTheme.CreateFont(13f, FontStyle.Bold);
             _descFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
             _badgeFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
+            _simpleTitleFont = DarkTheme.CreateFont(19f, FontStyle.Bold);
+            _simpleTimeFont = DarkTheme.CreateFont(15f, FontStyle.Bold);
+            _simpleSubFont = DarkTheme.CreateFont(12.5f, FontStyle.Regular);
+            _checkFont = DarkTheme.CreateFont(11.5f, FontStyle.Bold);
         }
 
         protected override void OnMouseEnter(EventArgs e)
         {
-            _hovered = true;
-            Invalidate();
+            if (!(_simpleMode && _isCompletedLocked))
+            {
+                _hovered = true;
+                Invalidate();
+            }
             base.OnMouseEnter(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            _hovered = false;
-            _pressed = false;
-            Invalidate();
+            if (_hovered || _pressed)
+            {
+                _hovered = false;
+                _pressed = false;
+                Invalidate();
+            }
             base.OnMouseLeave(e);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left)
+            if (e.Button == MouseButtons.Left && !(_simpleMode && _isCompletedLocked))
             {
                 _pressed = true;
                 Invalidate();
@@ -667,6 +723,12 @@ namespace Undervolty.App
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            if (_simpleMode)
+            {
+                PaintSimpleCard(g);
+                return;
+            }
 
             int py = _pressed ? 1 : 0;
             Rectangle card = new Rectangle(1, 1 + py, Width - 3, Height - 4);
@@ -728,6 +790,101 @@ namespace Undervolty.App
             }
         }
 
+        private void PaintSimpleCard(Graphics g)
+        {
+            int py = (!_isCompletedLocked && _pressed) ? 1 : 0;
+            Rectangle card = new Rectangle(1, 1 + py, Width - 3, Height - 4);
+
+            Color bgCol;
+            Color bdCol;
+            float bdW;
+            if (_isCompletedLocked)
+            {
+                bgCol = _isCurrentActiveTier
+                    ? DarkTheme.BlendColor(DarkTheme.BgCard, DarkTheme.AccentGreen, 0.06f)
+                    : DarkTheme.BgInput;
+                bdCol = _isCurrentActiveTier ? Color.FromArgb(105, DarkTheme.AccentGreen) : DarkTheme.Border;
+                bdW = _isCurrentActiveTier ? 1.5f : 1.0f;
+            }
+            else if (_selected)
+            {
+                bgCol = _pressed ? Color.FromArgb(18, 30, 48) : (_hovered ? Color.FromArgb(28, 46, 70) : Color.FromArgb(20, 35, 56));
+                bdCol = _hovered ? DarkTheme.BlendColor(DarkTheme.AccentCyan, Color.White, 0.25f) : DarkTheme.AccentCyan;
+                bdW = 2.0f;
+            }
+            else
+            {
+                bgCol = _pressed ? DarkTheme.BgElevated : (_hovered ? DarkTheme.BgCardHover : DarkTheme.BgCard);
+                bdCol = _pressed ? DarkTheme.AccentCyan : (_hovered ? Color.FromArgb(145, DarkTheme.AccentCyan) : DarkTheme.Border);
+                bdW = (_hovered || _pressed) ? 1.5f : 1.0f;
+            }
+
+            if (!_isCompletedLocked && (_selected || (_hovered && !_pressed)))
+            {
+                using (Pen halo = new Pen(Color.FromArgb(_selected ? 40 : 24, DarkTheme.AccentCyan), 1.0f))
+                {
+                    DarkTheme.DrawRoundedRect(g, halo, new Rectangle(0, py, Width - 1, Height - 2), 14);
+                }
+            }
+
+            using (SolidBrush bg = new SolidBrush(bgCol))
+            using (Pen bd = new Pen(bdCol, bdW))
+            {
+                DarkTheme.FillRoundedRect(g, bg, card, 13);
+                DarkTheme.DrawRoundedRect(g, bd, card, 13);
+            }
+
+            if (!string.IsNullOrEmpty(BadgeText))
+            {
+                Color bAccent = BadgeColor;
+                int maxBadgeW = (!_isCompletedLocked && _selected) ? (Width - 52) : (Width - 28);
+                Size bSz = TextRenderer.MeasureText(g, BadgeText, _badgeFont, new Size(maxBadgeW, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int bw = Math.Min(maxBadgeW, Math.Max(70, bSz.Width + 18));
+                Rectangle bRect = new Rectangle(14, 14 + py, bw, 22);
+                using (SolidBrush bb = new SolidBrush(Color.FromArgb(30, bAccent)))
+                using (Pen bp = new Pen(Color.FromArgb(135, bAccent), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bb, bRect, 11);
+                    DarkTheme.DrawRoundedRect(g, bp, bRect, 11);
+                }
+                DarkTheme.DrawCenteredPillText(g, BadgeText, _badgeFont, bRect, bAccent, TextFormatFlags.EndEllipsis);
+            }
+
+            if (!_isCompletedLocked && _selected)
+            {
+                Rectangle chkRect = new Rectangle(Width - 36, 14 + py, 22, 22);
+                using (SolidBrush cb = new SolidBrush(DarkTheme.AccentCyan))
+                {
+                    g.FillEllipse(cb, chkRect);
+                }
+                DarkTheme.DrawCenteredPillText(g, "✓", _checkFont, chkRect, DarkTheme.BgCanvas);
+            }
+
+            Color titleCol = _isCompletedLocked
+                ? (_isCurrentActiveTier ? DarkTheme.TextPrimary : DarkTheme.TextSecondary)
+                : DarkTheme.TextPrimary;
+            Color timeCol = _isCompletedLocked
+                ? (_isCurrentActiveTier ? DarkTheme.AccentGreen : DarkTheme.TextMuted)
+                : DarkTheme.AccentCyan;
+            Color divCol = _isCompletedLocked
+                ? (_isCurrentActiveTier ? Color.FromArgb(90, DarkTheme.AccentGreen) : DarkTheme.Border)
+                : (_selected ? Color.FromArgb(115, DarkTheme.AccentCyan) : DarkTheme.BorderBright);
+            Color subCol = _isCompletedLocked ? DarkTheme.TextMuted : DarkTheme.TextSecondary;
+
+            string shownTitle = string.IsNullOrEmpty(DisplayTitle) ? ProfileKey : DisplayTitle;
+            int contentTop = Math.Max(56, (Height - 134) / 2 + 6);
+            TextRenderer.DrawText(g, shownTitle, _simpleTitleFont, new Rectangle(12, contentTop + py, Width - 24, 28), titleCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, DurationText ?? string.Empty, _simpleTimeFont, new Rectangle(12, contentTop + 34 + py, Width - 24, 24), timeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            int divW = 42;
+            using (Pen div = new Pen(divCol, 1.5f))
+            {
+                g.DrawLine(div, (Width - divW) / 2, contentTop + 70 + py, (Width + divW) / 2, contentTop + 70 + py);
+            }
+
+            TextRenderer.DrawText(g, DescriptionText ?? string.Empty, _simpleSubFont, new Rectangle(16, contentTop + 84 + py, Width - 32, Math.Max(34, Height - contentTop - 96)), subCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -736,6 +893,10 @@ namespace Undervolty.App
                 _timeFont.Dispose();
                 _descFont.Dispose();
                 _badgeFont.Dispose();
+                _simpleTitleFont.Dispose();
+                _simpleTimeFont.Dispose();
+                _simpleSubFont.Dispose();
+                _checkFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1130,6 +1291,9 @@ namespace Undervolty.App
         private readonly Font _monoFont;
         private readonly Font _badgeFont;
         private readonly Font _btnFont;
+        private readonly Font _simpleNameFont;
+        private readonly Font _simpleMetaFont;
+        private readonly Font _simpleBtnFont;
 
         private readonly List<ActionHit> _actionHits;
         private readonly List<RowHit> _rowHits;
@@ -1141,9 +1305,27 @@ namespace Undervolty.App
         private int _hoverActionIndex;
         private int _pressedActionIndex;
         private int _hoverRowIndex;
+        private bool _simpleMode;
 
         public event EventHandler<SavedProfileActionEventArgs> ProfileActionClicked;
         public event EventHandler<SavedProfileEntry> SelectedProfileChanged;
+
+        public bool SimpleMode
+        {
+            get { return _simpleMode; }
+            set
+            {
+                if (_simpleMode != value)
+                {
+                    _simpleMode = value;
+                    _scrollOffset = 0;
+                    _hoverActionIndex = -1;
+                    _pressedActionIndex = -1;
+                    _hoverRowIndex = -1;
+                    Invalidate();
+                }
+            }
+        }
 
         public SavedProfileEntry SelectedProfile
         {
@@ -1161,6 +1343,7 @@ namespace Undervolty.App
         {
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = DarkTheme.BgCanvas;
             _titleFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
             _headerFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
             _nameFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
@@ -1168,6 +1351,9 @@ namespace Undervolty.App
             _monoFont = DarkTheme.CreateMonoFont(12f, FontStyle.Bold);
             _badgeFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
             _btnFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _simpleNameFont = DarkTheme.CreateFont(14f, FontStyle.Bold);
+            _simpleMetaFont = DarkTheme.CreateFont(12f, FontStyle.Regular);
+            _simpleBtnFont = DarkTheme.CreateFont(11.5f, FontStyle.Bold);
             _actionHits = new List<ActionHit>();
             _rowHits = new List<RowHit>();
             _profiles = new List<SavedProfileEntry>();
@@ -1215,6 +1401,10 @@ namespace Undervolty.App
 
         private int GetMaxVisibleRows()
         {
+            if (_simpleMode)
+            {
+                return Math.Max(1, (Height - 8) / 78);
+            }
             return Math.Max(1, (Height - 76) / 48);
         }
 
@@ -1357,6 +1547,12 @@ namespace Undervolty.App
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             _actionHits.Clear();
             _rowHits.Clear();
+
+            if (_simpleMode)
+            {
+                PaintSimpleCards(g);
+                return;
+            }
 
             Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
@@ -1601,6 +1797,240 @@ namespace Undervolty.App
             }
         }
 
+        private static string FormatSimpleDepthName(string rawProfile)
+        {
+            if (string.Equals(rawProfile, "Express", StringComparison.OrdinalIgnoreCase)) return "Quick";
+            if (string.Equals(rawProfile, "Standard", StringComparison.OrdinalIgnoreCase)) return "Standard";
+            if (string.Equals(rawProfile, "Overnight", StringComparison.OrdinalIgnoreCase)) return "Overnight";
+            if (string.Equals(rawProfile, "FullWeek", StringComparison.OrdinalIgnoreCase)) return "Full Week";
+            return string.IsNullOrEmpty(rawProfile) ? "Saved Tune" : rawProfile;
+        }
+
+        private static string FormatSimpleCpuShort(string rawCpu)
+        {
+            if (string.IsNullOrEmpty(rawCpu)) return "another AMD CPU";
+            string s = rawCpu.Replace("AMD ", string.Empty).Replace(" Processor", string.Empty).Trim();
+            int idx = s.IndexOf("-Core", StringComparison.OrdinalIgnoreCase);
+            if (idx > 2)
+            {
+                int sp = s.LastIndexOf(' ', idx);
+                if (sp > 0) s = s.Substring(0, sp).Trim();
+            }
+            return s;
+        }
+
+        private void PaintSimpleCards(Graphics g)
+        {
+            using (SolidBrush canvas = new SolidBrush(DarkTheme.BgCanvas))
+            {
+                g.FillRectangle(canvas, ClientRectangle);
+            }
+
+            if (_profiles.Count == 0)
+            {
+                Rectangle emptyCard = new Rectangle(0, 0, Width - 1, Math.Min(Height - 1, 180));
+                using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+                using (Pen bd = new Pen(DarkTheme.Border, 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bg, emptyCard, 12);
+                    DarkTheme.DrawRoundedRect(g, bd, emptyCard, 12);
+                }
+                TextRenderer.DrawText(
+                    g,
+                    "No saved tunes yet.\nComplete a tune and click '+ Save Current Tune' above to keep a snapshot you can switch back to anytime.",
+                    _simpleMetaFont,
+                    new Rectangle(32, 16, emptyCard.Width - 64, emptyCard.Height - 32),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            int maxVis = GetMaxVisibleRows();
+            int endIdx = Math.Min(_profiles.Count, _scrollOffset + maxVis);
+            int cardStride = 78;
+            int cardH = 68;
+
+            for (int idx = _scrollOffset; idx < endIdx; idx++)
+            {
+                SavedProfileEntry p = _profiles[idx];
+                int visRow = idx - _scrollOffset;
+                int ry = visRow * cardStride;
+                Rectangle cardRect = new Rectangle(0, ry, Width - 1, cardH);
+                _rowHits.Add(new RowHit { Rect = cardRect, Index = idx });
+
+                bool isHov = (idx == _hoverRowIndex);
+                Color bdCol = p.IsActiveMatch
+                    ? Color.FromArgb(160, DarkTheme.AccentGreen)
+                    : (isHov ? Color.FromArgb(135, DarkTheme.AccentCyan) : DarkTheme.Border);
+                Color bgCol = p.IsActiveMatch
+                    ? DarkTheme.BlendColor(DarkTheme.BgCard, DarkTheme.AccentGreen, 0.04f)
+                    : (isHov ? DarkTheme.BgCardHover : DarkTheme.BgCard);
+
+                using (SolidBrush bg = new SolidBrush(bgCol))
+                using (Pen bd = new Pen(bdCol, p.IsActiveMatch ? 1.5f : 1.0f))
+                {
+                    DarkTheme.FillRoundedRect(g, bg, cardRect, 11);
+                    DarkTheme.DrawRoundedRect(g, bd, cardRect, 11);
+                }
+
+                // Right action region (width ~206px)
+                int rightZoneX = Width - 210;
+                int btnY = ry + 18;
+                int btnH = 32;
+                Rectangle rDel = new Rectangle(Width - 88, btnY, 72, btnH);
+
+                if (p.IsActiveMatch)
+                {
+                    Rectangle rInUse = new Rectangle(Width - 186, btnY, 90, btnH);
+                    using (SolidBrush ub = new SolidBrush(Color.FromArgb(24, DarkTheme.AccentGreen)))
+                    using (Pen up = new Pen(Color.FromArgb(100, DarkTheme.AccentGreen), 1))
+                    {
+                        DarkTheme.FillRoundedRect(g, ub, rInUse, 7);
+                        DarkTheme.DrawRoundedRect(g, up, rInUse, 7);
+                    }
+                    DarkTheme.DrawCenteredPillText(g, "✓ In Use", _simpleBtnFont, rInUse, DarkTheme.AccentGreen);
+                }
+                else if (p.MatchesLiveCpu)
+                {
+                    Rectangle rUse = new Rectangle(Width - 186, btnY, 90, btnH);
+                    DrawSimplePrimaryButton(g, rUse, "Use Tune", DarkTheme.AccentCyan, p, SavedProfileRowAction.Load);
+                }
+                else
+                {
+                    TextRenderer.DrawText(
+                        g,
+                        "Different CPU",
+                        _simpleMetaFont,
+                        new Rectangle(Width - 196, btnY, 100, btnH),
+                        DarkTheme.TextMuted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                }
+
+                DrawSimpleMutedButton(g, rDel, "Delete", p, SavedProfileRowAction.Delete);
+
+                // Left side: Profile Name + optional inline status pill
+                int maxTitleW = Math.Max(180, rightZoneX - 130);
+                string dispName = string.IsNullOrEmpty(p.Name) ? "Saved Tune" : p.Name;
+                Size nameSz = TextRenderer.MeasureText(g, dispName, _simpleNameFont, new Size(maxTitleW, 24), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int nameDrawW = Math.Min(maxTitleW, nameSz.Width + 6);
+                TextRenderer.DrawText(
+                    g,
+                    dispName,
+                    _simpleNameFont,
+                    new Rectangle(18, ry + 11, nameDrawW, 24),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                if (p.IsActiveMatch || !p.MatchesLiveCpu)
+                {
+                    string pillTxt = p.IsActiveMatch ? "✓ Active" : "Other CPU";
+                    Color pillCol = p.IsActiveMatch ? DarkTheme.AccentGreen : DarkTheme.AccentAmber;
+                    Size pSz = TextRenderer.MeasureText(g, pillTxt, _badgeFont, new Size(100, 20), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    int pw = Math.Max(66, pSz.Width + 16);
+                    int px = 18 + nameDrawW + 8;
+                    if (px + pw < rightZoneX - 6)
+                    {
+                        Rectangle pRect = new Rectangle(px, ry + 13, pw, 20);
+                        using (SolidBrush pb = new SolidBrush(Color.FromArgb(26, pillCol)))
+                        using (Pen pp = new Pen(Color.FromArgb(145, pillCol), 1))
+                        {
+                            DarkTheme.FillRoundedRect(g, pb, pRect, 10);
+                            DarkTheme.DrawRoundedRect(g, pp, pRect, 10);
+                        }
+                        DarkTheme.DrawCenteredPillText(g, pillTxt, _badgeFont, pRect, pillCol);
+                    }
+                }
+
+                // Bottom subtitle line: calm human summary
+                string metaLine;
+                if (p.MatchesLiveCpu)
+                {
+                    string depthTxt = FormatSimpleDepthName(p.TuningProfile);
+                    string avgStr = p.AvgCo > 0.05
+                        ? string.Format(CultureInfo.InvariantCulture, "+{0:F1}", p.AvgCo)
+                        : string.Format(CultureInfo.InvariantCulture, "{0:F1}", p.AvgCo);
+                    bool nonStdBclk = Math.Abs(p.BclkMhz - 100.0) >= 0.05;
+                    metaLine = nonStdBclk
+                        ? string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO  •  {2:F1} MHz", depthTxt, avgStr, p.BclkMhz)
+                        : string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO", depthTxt, avgStr);
+                }
+                else
+                {
+                    metaLine = "Saved for " + FormatSimpleCpuShort(p.CpuName);
+                }
+
+                TextRenderer.DrawText(
+                    g,
+                    metaLine,
+                    _simpleMetaFont,
+                    new Rectangle(18, ry + 38, Math.Max(160, rightZoneX - 24), 20),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            if (_profiles.Count > maxVis)
+            {
+                string scrollHint = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Showing {0}–{1} of {2} saved tunes (scroll to see more)",
+                    _scrollOffset + 1,
+                    endIdx,
+                    _profiles.Count);
+                TextRenderer.DrawText(
+                    g,
+                    scrollHint,
+                    _subFont,
+                    new Rectangle(0, Height - 20, Width - 6, 18),
+                    DarkTheme.TextMuted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private void DrawSimplePrimaryButton(Graphics g, Rectangle rect, string label, Color accent, SavedProfileEntry profile, SavedProfileRowAction action)
+        {
+            int hitIdx = _actionHits.Count;
+            _actionHits.Add(new ActionHit { Rect = rect, Profile = profile, Action = action, Enabled = true });
+            bool hov = (_hoverActionIndex == hitIdx);
+            bool prs = (_pressedActionIndex == hitIdx);
+            Rectangle drawRect = prs ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
+
+            Color bgCol = prs
+                ? DarkTheme.BlendColor(accent, Color.Black, 0.20f)
+                : (hov ? DarkTheme.BlendColor(accent, Color.White, 0.18f) : accent);
+            Color bdCol = hov ? DarkTheme.BlendColor(accent, Color.White, 0.40f) : accent;
+
+            using (SolidBrush bb = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(bdCol, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bb, drawRect, 7);
+                DarkTheme.DrawRoundedRect(g, bp, drawRect, 7);
+            }
+            DarkTheme.DrawCenteredPillText(g, label, _simpleBtnFont, drawRect, DarkTheme.BgCanvas);
+        }
+
+        private void DrawSimpleMutedButton(Graphics g, Rectangle rect, string label, SavedProfileEntry profile, SavedProfileRowAction action)
+        {
+            int hitIdx = _actionHits.Count;
+            _actionHits.Add(new ActionHit { Rect = rect, Profile = profile, Action = action, Enabled = true });
+            bool hov = (_hoverActionIndex == hitIdx);
+            bool prs = (_pressedActionIndex == hitIdx);
+            Rectangle drawRect = prs ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
+
+            Color bgCol = prs
+                ? Color.FromArgb(55, DarkTheme.AccentRed)
+                : (hov ? Color.FromArgb(30, DarkTheme.AccentRed) : DarkTheme.BgInput);
+            Color bdCol = (hov || prs) ? DarkTheme.AccentRed : DarkTheme.BorderBright;
+            Color txtCol = (hov || prs) ? DarkTheme.AccentRed : DarkTheme.TextSecondary;
+
+            using (SolidBrush bb = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(bdCol, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bb, drawRect, 7);
+                DarkTheme.DrawRoundedRect(g, bp, drawRect, 7);
+            }
+            DarkTheme.DrawCenteredPillText(g, label, _simpleBtnFont, drawRect, txtCol);
+        }
+
         private void DrawRowButton(Graphics g, Rectangle rect, string label, Color accent, SavedProfileEntry profile, SavedProfileRowAction action, bool enabled)
         {
             int hitIdx = _actionHits.Count;
@@ -1644,6 +2074,9 @@ namespace Undervolty.App
                 _monoFont.Dispose();
                 _badgeFont.Dispose();
                 _btnFont.Dispose();
+                _simpleNameFont.Dispose();
+                _simpleMetaFont.Dispose();
+                _simpleBtnFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1680,8 +2113,15 @@ namespace Undervolty.App
         private int _scrollOffset;
         private int _hoverHit;
         private int _pressedHit;
+        private bool _simpleMode;
 
         public event EventHandler<CloudRestoreEventArgs> RestoreClicked;
+
+        public bool SimpleMode
+        {
+            get { return _simpleMode; }
+            set { if (_simpleMode != value) { _simpleMode = value; Invalidate(); } }
+        }
 
         public CloudBackupsListControl()
         {
@@ -1873,21 +2313,41 @@ namespace Undervolty.App
                     }
                 }
 
-                int textW = Width - 154;
-                TextRenderer.DrawText(g, cp.ProfileLabel, _nameFont, new Rectangle(12, ry + 2, textW, 17), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                if (_simpleMode)
+                {
+                    int textW = Width - 110;
+                    TextRenderer.DrawText(g, cp.ProfileLabel, _nameFont, new Rectangle(12, ry + 2, textW, 17), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-                string meta = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "{0}  •  Avg {1:F1} CO  •  {2:F1} MHz",
-                    cp.TuningProfile,
-                    cp.AvgFinalCo,
-                    cp.BclkMhz.HasValue ? cp.BclkMhz.Value : 100.0);
-                TextRenderer.DrawText(g, meta, _subFont, new Rectangle(12, ry + 18, textW, 16), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    string avgFmt = cp.AvgFinalCo > 0.05
+                        ? string.Format(CultureInfo.InvariantCulture, "+{0:F1}", cp.AvgFinalCo)
+                        : string.Format(CultureInfo.InvariantCulture, "{0:F1}", cp.AvgFinalCo);
+                    bool nonStd = cp.BclkMhz.HasValue && Math.Abs(cp.BclkMhz.Value - 100.0) >= 0.05;
+                    string meta = nonStd
+                        ? string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO  •  {2:F1} MHz", cp.TuningProfile, avgFmt, cp.BclkMhz.Value)
+                        : string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO", cp.TuningProfile, avgFmt);
+                    TextRenderer.DrawText(g, meta, _subFont, new Rectangle(12, ry + 18, textW, 16), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-                Rectangle r0 = new Rectangle(Width - 134, ry + 6, 58, 24);
-                Rectangle r2 = new Rectangle(Width - 70, ry + 6, 60, 24);
-                DrawMiniBtn(g, r0, "Restore", DarkTheme.AccentCyan, cp, 0);
-                DrawMiniBtn(g, r2, "+2 Safe", DarkTheme.AccentGreen, cp, 2);
+                    Rectangle rSimple = new Rectangle(Width - 92, ry + 6, 80, 24);
+                    DrawMiniBtn(g, rSimple, "Restore", DarkTheme.AccentCyan, cp, 0);
+                }
+                else
+                {
+                    int textW = Width - 154;
+                    TextRenderer.DrawText(g, cp.ProfileLabel, _nameFont, new Rectangle(12, ry + 2, textW, 17), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                    string meta = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0}  •  Avg {1:F1} CO  •  {2:F1} MHz",
+                        cp.TuningProfile,
+                        cp.AvgFinalCo,
+                        cp.BclkMhz.HasValue ? cp.BclkMhz.Value : 100.0);
+                    TextRenderer.DrawText(g, meta, _subFont, new Rectangle(12, ry + 18, textW, 16), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                    Rectangle r0 = new Rectangle(Width - 134, ry + 6, 58, 24);
+                    Rectangle r2 = new Rectangle(Width - 70, ry + 6, 60, 24);
+                    DrawMiniBtn(g, r0, "Restore", DarkTheme.AccentCyan, cp, 0);
+                    DrawMiniBtn(g, r2, "+2 Safe", DarkTheme.AccentGreen, cp, 2);
+                }
             }
         }
 

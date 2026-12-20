@@ -427,7 +427,9 @@ function Export-FinalArtifacts {
             $slEquiv = if ($null -ne $slEquivRaw) {
                 [double]$slEquivRaw
             } else {
-                [Math]::Max(-50.0, [Math]::Min(30.0, [Math]::Round($slAvgNum - (($slBclk - 100.0) * 8.5), 2)))
+                $above = [Math]::Max(0.0, $slBclk - 102.5)
+                $vfBasis = (8.0 * ($slBclk - 100.0)) + (0.45 * [Math]::Pow($above, 2))
+                [Math]::Max(-50.0, [Math]::Min(30.0, [Math]::Round($slAvgNum - $vfBasis, 2)))
             }
             $slEquivFmt = if ($slEquiv -gt 0) { '+' + [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $slEquiv) } else { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $slEquiv) }
             $slPeakTag = if ($slPeakFmax -gt 0) { " (~${slPeakFmax} MHz peak)" } else { '' }
@@ -1444,7 +1446,7 @@ if (STATE.siliconLottery && (STATE.siliconLottery.percentile !== undefined || ST
     const avgCoFmt = (avgCoNum > 0 ? '+' : '') + avgCoNum.toFixed(2);
     const equiv100 = (sl.equiv100AvgCo !== undefined && sl.equiv100AvgCo !== null)
       ? Number(sl.equiv100AvgCo)
-      : Math.max(-50, Math.min(30, Math.round((avgCoNum - (slBclk - 100.0) * 8.5) * 100) / 100));
+      : Math.max(-50, Math.min(30, Math.round((avgCoNum - ((8.0 * (slBclk - 100.0)) + (0.45 * Math.pow(Math.max(0.0, slBclk - 102.5), 2)))) * 100) / 100));
     const equivFmt = (equiv100 > 0 ? '+' : '') + equiv100.toFixed(1);
     const eclkTier = (sl.isEclkOverclock && sl.tier) ? sl.tier : (`eCLK Overclock (${slBclk.toFixed(1)} MHz)`);
     const vfTierTxt = sl.vfTier ? ` &mdash; ${esc(sl.vfTier)} (Top ${esc(topPct)}% V/F)` : (sl.isEclkOverclock && sl.percentile !== undefined ? ` &mdash; Top ${esc(topPct)}% V/F` : (peakFmax ? ` &mdash; ~${esc(peakFmax)} MHz Peak Boost` : ''));

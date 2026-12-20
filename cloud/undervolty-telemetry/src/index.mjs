@@ -266,11 +266,99 @@ function sanitizeFailureBreakdown(rawFailures) {
   }));
 }
 
+function vfDemandBasisCo(bclkMhz) {
+  const b = toFiniteNum(bclkMhz) ?? 100.0;
+  const above = Math.max(0.0, b - 102.5);
+  return (8.0 * (b - 100.0)) + (0.45 * above * above);
+}
+
+function normalizeBclkMode(bclkMhz) {
+  const b = toFiniteNum(bclkMhz) ?? 100.0;
+  if (b > 100.5 || b < 99.5) {
+    return `ECLK_${b.toFixed(1)}`;
+  }
+  return 'STOCK_100';
+}
+
 function isEclkRow(r) {
-  if (r?.bclk_mode === 'ECLK_OC') return true;
-  if (r?.bclk_mode === 'STOCK_100') return false;
+  const mode = String(r?.bclk_mode || '');
+  if (mode === 'STOCK_100') return false;
+  if (mode === 'ECLK_OC' || mode.startsWith('ECLK_')) return true;
   const b = toFiniteNum(r?.bclk_mhz);
   return b !== null && (b > 100.5 || b < 99.5);
+}
+
+function computeEffectiveBclkForVf(bclkMhz, truePeakFmaxMhz, fusedFmaxMhz) {
+  const b = toFiniteNum(bclkMhz) ?? 100.0;
+  const tpf = toFiniteNum(truePeakFmaxMhz);
+  const fused = toFiniteNum(fusedFmaxMhz);
+  if (b < 99.5) {
+    return { effectiveBclk: b, fmaxGuarded: true };
+  }
+  if (b > 100.5 && fused !== null && fused > 1000 && tpf !== null && tpf > 1000) {
+    const expectedPeak = fused * (b / 100.0);
+    if (tpf < expectedPeak - 75) {
+      const ratioBclk = Math.max(100.0, Math.min(b, 100.0 * (tpf / fused)));
+      return { effectiveBclk: Math.round(ratioBclk * 100) / 100, fmaxGuarded: true };
+    }
+  }
+  return { effectiveBclk: b, fmaxGuarded: false };
+}
+
+function computeEquiv100AvgCo(avgCo, bclkMhz, truePeakFmaxMhz, fusedFmaxMhz) {
+  const co = toFiniteNum(avgCo);
+  if (co === null) return { equiv100AvgCo: null, effectiveBclk: 100.0, fmaxGuarded: false };
+  const b = toFiniteNum(bclkMhz) ?? 100.0;
+  if (b >= 99.5 && b <= 100.5) {
+    return { equiv100AvgCo: Math.round(co * 100) / 100, effectiveBclk: 100.0, fmaxGuarded: false };
+  }
+  const { effectiveBclk, fmaxGuarded } = computeEffectiveBclkForVf(b, truePeakFmaxMhz, fusedFmaxMhz);
+  const basis = vfDemandBasisCo(effectiveBclk);
+  const equiv = Math.max(-50, Math.min(30, Math.round((co - basis) * 100) / 100));
+  return { equiv100AvgCo: equiv, effectiveBclk, fmaxGuarded };
+}
+
+function resolveEffectivePeakMhz(r) {
+  const tpf = toFiniteNum(r?.true_peak_fmax_mhz ?? r?.truePeakFmaxMhz);
+  if (tpf !== null && tpf > 1000) return Math.round(tpf);
+  const fused = toFiniteNum(r?.fused_fmax_mhz ?? r?.fusedFmaxMhz);
+  const bclk = toFiniteNum(r?.bclk_mhz ?? r?.bclkMhz) ?? 100.0;
+  if (fused !== null && fused > 1000) return Math.round(fused * (bclk / 100.0));
+  const pboFmax = toFiniteNum(r?.pbo_fmax_mhz ?? r?.pboFmaxMhz);
+  if (pboFmax !== null && pboFmax > 1000) {
+    return (bclk > 100.5 || bclk < 99.5) ? Math.round(pboFmax * (bclk / 100.0)) : Math.round(pboFmax);
+  }
+  return null;
+}
+
+async function computePublicChipId(chipHash) {
+  const raw = `Undervolty-PublicChipId-v1|${String(chipHash || '').trim().toLowerCase()}`;
+  const data = new TextEncoder().encode(raw);
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  const bytes = new Uint8Array(buf);
+  const hex = Array.from(bytes.slice(0, 2)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return `Chip #${hex}`;
+}
+
+function scoreCoAgainstCohort(scoreCo, exactSortedVals, famMean, prior) {
+  if (Array.isArray(exactSortedVals) && exactSortedVals.length >= 5) {
+    const n = exactSortedVals.length;
+    let worse = 0;
+    let ties = 0;
+    for (const v of exactSortedVals) {
+      if (v > scoreCo + 0.05) worse++;
+      else if (Math.abs(v - scoreCo) <= 0.05) ties++;
+    }
+    const rawPct = ((worse + 0.5 * ties) / Math.max(1, n)) * 100;
+    const percentile = Math.max(1, Math.min(99, Math.round(rawPct)));
+    const topPercent = Math.max(1, 100 - percentile);
+    return { percentile, topPercent, baseTier: assignTier(percentile), cohortType: 'exact_cpu' };
+  }
+  const effectiveMean = famMean !== null ? famMean : prior.mean;
+  const z = (effectiveMean - scoreCo) / prior.sd;
+  const percentile = Math.max(1, Math.min(99, Math.round(normalCdf(z) * 100)));
+  const topPercent = Math.max(1, 100 - percentile);
+  return { percentile, topPercent, baseTier: assignTier(percentile), cohortType: 'am5_reference_calibrated' };
 }
 
 function pickBestRowPerChip(rows) {
@@ -293,13 +381,17 @@ async function computeSiliconLottery(db, payload) {
   const isX3d = payload.isX3d ? 1 : 0;
   const yourAvgCo = payload.avgFinalCo;
   const bclkMhz = toFiniteNum(payload.bclkMhz) ?? 100.0;
-  const isEclkOverclock = payload.bclkMode === 'ECLK_OC' || bclkMhz > 100.5 || bclkMhz < 99.5;
-  const truePeakFmaxMhz = payload.truePeakFmaxMhz ?? null;
+  const isEclkOverclock = (payload.bclkMode && payload.bclkMode !== 'STOCK_100') || bclkMhz > 100.5 || bclkMhz < 99.5;
+  const fusedFmaxMhz = payload.fusedFmaxMhz ?? payload.pboFmaxMhz ?? null;
+  const truePeakFmaxMhz = payload.truePeakFmaxMhz ?? (fusedFmaxMhz ? Math.round(fusedFmaxMhz * (bclkMhz / 100.0)) : null);
 
   let equiv100AvgCo = null;
+  let fmaxGuarded = false;
   let verifiedStock100AvgCo = null;
   if (isEclkOverclock) {
-    equiv100AvgCo = Math.max(-50, Math.min(30, Math.round((yourAvgCo - (bclkMhz - 100.0) * 8.5) * 100) / 100));
+    const vfCalc = computeEquiv100AvgCo(yourAvgCo, bclkMhz, truePeakFmaxMhz, fusedFmaxMhz);
+    equiv100AvgCo = vfCalc.equiv100AvgCo;
+    fmaxGuarded = vfCalc.fmaxGuarded;
     if (payload.chipHash) {
       const stockSelfRes = await db
         .prepare("SELECT chip_hash, profile_name, submitted_utc, avg_final_co FROM submissions WHERE chip_hash = ?1 AND status = ?2 AND (bclk_mode = 'STOCK_100' OR bclk_mode IS NULL)")
@@ -314,6 +406,9 @@ async function computeSiliconLottery(db, payload) {
   }
 
   const scoreCo = isEclkOverclock ? equiv100AvgCo : yourAvgCo;
+  const tierBasis = !isEclkOverclock
+    ? 'stock_verified'
+    : (verifiedStock100AvgCo !== null ? 'stock_anchored' : (fmaxGuarded ? 'fmax_guarded_vf' : 'estimated_vf'));
   const fmtSignedCo = (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
 
   const exactRes = await db
@@ -329,37 +424,36 @@ async function computeSiliconLottery(db, payload) {
   if (exactLiveCount >= 5) {
     const vals = exactVals;
     const n = vals.length;
-    // More negative CO = stronger undervolt -> chips with v > scoreCo are worse than you
-    let worse = 0;
-    let ties = 0;
-    for (const v of vals) {
-      if (v > scoreCo + 0.05) worse++;
-      else if (Math.abs(v - scoreCo) <= 0.05) ties++;
-    }
-    const rawPct = ((worse + 0.5 * ties) / Math.max(1, n)) * 100;
-    const percentile = Math.max(1, Math.min(99, Math.round(rawPct)));
-    const topPercent = Math.max(1, 100 - percentile);
+    const scored = scoreCoAgainstCohort(scoreCo, vals, null, null);
+    const percentile = scored.percentile;
+    const topPercent = scored.topPercent;
     const mean = vals.reduce((a, b) => a + b, 0) / n;
     const median = percentileFromSortedAsc(vals, 50);
     // Ascending sorted negative numbers: 10th percentile of negative array is the MOST negative (top 10%!)
     const top10Co = percentileFromSortedAsc(vals, 10);
     const bottom10Co = percentileFromSortedAsc(vals, 90);
-    const baseTier = assignTier(percentile);
-    const vfTier = isEclkOverclock ? baseTier.replace(' Silicon', ' V/F') : undefined;
+    const baseTier = scored.baseTier;
+    const rawVfTier = baseTier.replace(' Silicon', ' V/F');
+    const vfTier = isEclkOverclock
+      ? (verifiedStock100AvgCo !== null ? rawVfTier : `Est. ${rawVfTier}`)
+      : undefined;
     const tier = isEclkOverclock ? `eCLK Overclock (${bclkMhz.toFixed(1)} MHz)` : baseTier;
 
     const fmaxPart = truePeakFmaxMhz ? ` (~${truePeakFmaxMhz} MHz peak)` : '';
     const stockPart = verifiedStock100AvgCo !== null ? ` Verified 100 MHz baseline: ${fmtSignedCo(verifiedStock100AvgCo)} CO.` : '';
+    const guardPart = fmaxGuarded ? ' [FMax-guarded]' : '';
     const summary = isEclkOverclock
-      ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile among ${n} verified 100 MHz ${cpuName} chips, mean ${fmtSignedCo(mean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
+      ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent${guardPart} -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile among ${n} verified 100 MHz ${cpuName} chips, mean ${fmtSignedCo(mean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
       : `Top ${topPercent}% (${formatOrdinal(percentile)} percentile) among ${n} verified ${cpuName} chips (avg CO ${yourAvgCo.toFixed(1)} vs cohort mean ${mean.toFixed(1)}).`;
 
     const result = {
       percentile,
       topPercent,
       tier,
+      tierBasis,
       isEclkOverclock,
       bclkMhz: Math.round(bclkMhz * 100) / 100,
+      fusedFmaxMhz,
       truePeakFmaxMhz,
       yourAvgCo: Math.round(yourAvgCo * 100) / 100,
       yourMinCo: payload.minFinalCo,
@@ -378,7 +472,13 @@ async function computeSiliconLottery(db, payload) {
     if (isEclkOverclock) {
       result.vfTier = vfTier;
       result.equiv100AvgCo = equiv100AvgCo;
+      result.fmaxGuarded = fmaxGuarded;
       result.verifiedStock100AvgCo = verifiedStock100AvgCo;
+      if (verifiedStock100AvgCo !== null) {
+        const stockScored = scoreCoAgainstCohort(verifiedStock100AvgCo, vals, null, null);
+        result.stockAnchoredTier = stockScored.baseTier;
+        result.stockAnchoredPercentile = stockScored.percentile;
+      }
     }
     return result;
   }
@@ -402,28 +502,33 @@ async function computeSiliconLottery(db, payload) {
     }
   }
 
-  // z > 0 means scoreCo is MORE NEGATIVE (stronger) than cohort mean
-  const z = (effectiveMean - scoreCo) / effectiveSd;
-  const percentile = Math.max(1, Math.min(99, Math.round(normalCdf(z) * 100)));
-  const topPercent = Math.max(1, 100 - percentile);
+  const scored = scoreCoAgainstCohort(scoreCo, null, effectiveMean, prior);
+  const percentile = scored.percentile;
+  const topPercent = scored.topPercent;
   const top10Co = effectiveMean - 1.2816 * effectiveSd;
   const bottom10Co = effectiveMean + 1.2816 * effectiveSd;
-  const baseTier = assignTier(percentile);
-  const vfTier = isEclkOverclock ? baseTier.replace(' Silicon', ' V/F') : undefined;
+  const baseTier = scored.baseTier;
+  const rawVfTier = baseTier.replace(' Silicon', ' V/F');
+  const vfTier = isEclkOverclock
+    ? (verifiedStock100AvgCo !== null ? rawVfTier : `Est. ${rawVfTier}`)
+    : undefined;
   const tier = isEclkOverclock ? `eCLK Overclock (${bclkMhz.toFixed(1)} MHz)` : baseTier;
 
   const fmaxPart = truePeakFmaxMhz ? ` (~${truePeakFmaxMhz} MHz peak)` : '';
   const stockPart = verifiedStock100AvgCo !== null ? ` Verified 100 MHz baseline: ${fmtSignedCo(verifiedStock100AvgCo)} CO.` : '';
+  const guardPart = fmaxGuarded ? ' [FMax-guarded]' : '';
   const summary = isEclkOverclock
-    ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile vs ${prior.label}, mean ${fmtSignedCo(effectiveMean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
+    ? `eCLK ${bclkMhz.toFixed(1)} MHz overclock${fmaxPart} with verified avg CO ${fmtSignedCo(yourAvgCo)} (~${fmtSignedCo(equiv100AvgCo)} 100 MHz V/F equivalent${guardPart} -> ${vfTier}, Top ${topPercent}% / ${formatOrdinal(percentile)} percentile vs ${prior.label}, mean ${fmtSignedCo(effectiveMean)}).${stockPart} Tracked separately from stock 100 MHz CO rankings.`
     : `Top ${topPercent}% (${formatOrdinal(percentile)} percentile, ${tier}) vs ${prior.label} (avg CO ${yourAvgCo.toFixed(1)} vs ${effectiveMean.toFixed(1)} mean; switches to 100% live ${cpuName} cohort at 5+ chips, currently ${exactLiveCount}).`;
 
   const result = {
     percentile,
     topPercent,
     tier,
+    tierBasis,
     isEclkOverclock,
     bclkMhz: Math.round(bclkMhz * 100) / 100,
+    fusedFmaxMhz,
     truePeakFmaxMhz,
     yourAvgCo: Math.round(yourAvgCo * 100) / 100,
     yourMinCo: payload.minFinalCo,
@@ -443,7 +548,13 @@ async function computeSiliconLottery(db, payload) {
   if (isEclkOverclock) {
     result.vfTier = vfTier;
     result.equiv100AvgCo = equiv100AvgCo;
+    result.fmaxGuarded = fmaxGuarded;
     result.verifiedStock100AvgCo = verifiedStock100AvgCo;
+    if (verifiedStock100AvgCo !== null) {
+      const stockScored = scoreCoAgainstCohort(verifiedStock100AvgCo, null, effectiveMean, prior);
+      result.stockAnchoredTier = stockScored.baseTier;
+      result.stockAnchoredPercentile = stockScored.percentile;
+    }
   }
   return result;
 }
@@ -501,15 +612,17 @@ async function handlePostTelemetry(request, env, url) {
   }
 
   const bclkMhz = clampPositiveOptional(body.bclkMhz, 90, 135) ?? 100.0;
-  const isEclkOc = bclkMhz > 100.5 || bclkMhz < 99.5;
-  const bclkMode = isEclkOc ? 'ECLK_OC' : 'STOCK_100';
-  const truePeakFmaxMhz = clampPositiveOptional(body.truePeakFmaxMhz, 2000, 8000, true);
+  const bclkMode = normalizeBclkMode(bclkMhz);
+  const pboFmaxMhz = clampPositiveOptional(body.pboFmaxMhz, 2000, 7500, true);
+  const fusedFmaxMhz = clampPositiveOptional(body.fusedFmaxMhz, 2000, 7500, true) ?? (bclkMode === 'STOCK_100' ? pboFmaxMhz : null);
+  const rawTruePeakFmax = clampPositiveOptional(body.truePeakFmaxMhz, 2000, 8000, true);
+  const truePeakFmaxMhz = rawTruePeakFmax ?? (fusedFmaxMhz ? Math.round(fusedFmaxMhz * (bclkMhz / 100.0)) : null);
 
   const clean = {
     chipHash,
     profileName,
     upgradedFrom: ALLOWED_PROFILES.has(body.upgradedFrom) ? body.upgradedFrom : null,
-    appVersion: sanitizeStr(body.appVersion, 24) || '2.7.0',
+    appVersion: sanitizeStr(body.appVersion, 24) || '3.1.0',
     submittedUtc: new Date().toISOString(),
     status: sanitizeStr(body.status, 40) || 'COMPLETED',
     cpuName,
@@ -533,7 +646,7 @@ async function handlePostTelemetry(request, env, url) {
     pboPpt: clampPositiveOptional(body.pboPpt, 25, 500, true),
     pboTdc: clampPositiveOptional(body.pboTdc, 20, 400, true),
     pboEdc: clampPositiveOptional(body.pboEdc, 20, 500, true),
-    pboFmaxMhz: clampPositiveOptional(body.pboFmaxMhz, 2000, 7500, true),
+    pboFmaxMhz,
     safetyBufferCo: clampNum(body.safetyBufferCo, 0, 15, true),
     avgFinalCo,
     minFinalCo: clampNum(body.minFinalCo, -60, 30, true),
@@ -558,6 +671,12 @@ async function handlePostTelemetry(request, env, url) {
     baseCbMulti: clampNum(body.baseCbMulti, 0, 500000),
     finalCbMulti: clampNum(body.finalCbMulti, 0, 500000),
     cbGainPct: clampNum(body.cbGainPct, -100, 200),
+    baseYcSingleSec: clampNum(body.baseYcSingleSec, 0, 10000),
+    finalYcSingleSec: clampNum(body.finalYcSingleSec, 0, 10000),
+    ycSingleGainPct: clampNum(body.ycSingleGainPct, -100, 200),
+    baseCbSingle: clampNum(body.baseCbSingle, 0, 100000),
+    finalCbSingle: clampNum(body.finalCbSingle, 0, 100000),
+    cbSingleGainPct: clampNum(body.cbSingleGainPct, -100, 200),
     basePeakTempC: clampNum(body.basePeakTempC, 0, 130),
     finalPeakTempC: clampNum(body.finalPeakTempC, 0, 130),
     tempDeltaC: clampNum(body.tempDeltaC, -80, 80),
@@ -566,6 +685,7 @@ async function handlePostTelemetry(request, env, url) {
     failureBreakdownJson: JSON.stringify(sanitizeFailureBreakdown(body.failureBreakdown)),
     bclkMode,
     bclkMhz,
+    fusedFmaxMhz,
     truePeakFmaxMhz,
   };
 
@@ -583,9 +703,11 @@ async function handlePostTelemetry(request, env, url) {
         base_allcore_ops, final_allcore_ops, allcore_gain_pct,
         base_yc_multi_sec, final_yc_multi_sec, yc_gain_pct,
         base_cb_multi, final_cb_multi, cb_gain_pct,
+        base_yc_single_sec, final_yc_single_sec, yc_single_gain_pct,
+        base_cb_single, final_cb_single, cb_single_gain_pct,
         base_peak_temp_c, final_peak_temp_c, temp_delta_c,
         phase_temps_json, cores_json, failure_breakdown_json,
-        bclk_mode, bclk_mhz, true_peak_fmax_mhz
+        bclk_mode, bclk_mhz, fused_fmax_mhz, true_peak_fmax_mhz
       ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6,
         ?7, ?8, ?9, ?10, ?11, ?12,
@@ -600,7 +722,9 @@ async function handlePostTelemetry(request, env, url) {
         ?50, ?51, ?52,
         ?53, ?54, ?55,
         ?56, ?57, ?58,
-        ?59, ?60, ?61
+        ?59, ?60, ?61,
+        ?62, ?63, ?64,
+        ?65, ?66, ?67, ?68
       )
       ON CONFLICT(chip_hash, profile_name, bclk_mode) DO UPDATE SET
         upgraded_from = excluded.upgraded_from,
@@ -653,13 +777,20 @@ async function handlePostTelemetry(request, env, url) {
         base_cb_multi = excluded.base_cb_multi,
         final_cb_multi = excluded.final_cb_multi,
         cb_gain_pct = excluded.cb_gain_pct,
+        base_yc_single_sec = excluded.base_yc_single_sec,
+        final_yc_single_sec = excluded.final_yc_single_sec,
+        yc_single_gain_pct = excluded.yc_single_gain_pct,
+        base_cb_single = excluded.base_cb_single,
+        final_cb_single = excluded.final_cb_single,
+        cb_single_gain_pct = excluded.cb_single_gain_pct,
         base_peak_temp_c = excluded.base_peak_temp_c,
         final_peak_temp_c = excluded.final_peak_temp_c,
         temp_delta_c = excluded.temp_delta_c,
-        phase_temps_json = excluded.phase_temps_json,
-        cores_json = excluded.cores_json,
-        failure_breakdown_json = excluded.failure_breakdown_json,
+        phase_temps_json = CASE WHEN excluded.phase_temps_json IS NOT NULL AND excluded.phase_temps_json != '{}' THEN excluded.phase_temps_json ELSE submissions.phase_temps_json END,
+        cores_json = CASE WHEN excluded.cores_json IS NOT NULL AND excluded.cores_json != '[]' THEN excluded.cores_json ELSE submissions.cores_json END,
+        failure_breakdown_json = CASE WHEN excluded.failure_breakdown_json IS NOT NULL AND excluded.failure_breakdown_json != '[]' THEN excluded.failure_breakdown_json ELSE submissions.failure_breakdown_json END,
         bclk_mhz = excluded.bclk_mhz,
+        fused_fmax_mhz = excluded.fused_fmax_mhz,
         true_peak_fmax_mhz = excluded.true_peak_fmax_mhz
     `).bind(
       clean.chipHash, clean.profileName, clean.upgradedFrom, clean.appVersion, clean.submittedUtc, clean.status,
@@ -673,9 +804,11 @@ async function handlePostTelemetry(request, env, url) {
       clean.baseAllCoreOps, clean.finalAllCoreOps, clean.allCoreGainPct,
       clean.baseYcMultiSec, clean.finalYcMultiSec, clean.ycGainPct,
       clean.baseCbMulti, clean.finalCbMulti, clean.cbGainPct,
+      clean.baseYcSingleSec, clean.finalYcSingleSec, clean.ycSingleGainPct,
+      clean.baseCbSingle, clean.finalCbSingle, clean.cbSingleGainPct,
       clean.basePeakTempC, clean.finalPeakTempC, clean.tempDeltaC,
       clean.phaseTempsJson, clean.coresJson, clean.failureBreakdownJson,
-      clean.bclkMode, clean.bclkMhz, clean.truePeakFmaxMhz
+      clean.bclkMode, clean.bclkMhz, clean.fusedFmaxMhz, clean.truePeakFmaxMhz
     ).run();
   }
 
@@ -706,13 +839,46 @@ async function handleGetStats(env, url) {
   const stockRows = rows.filter((r) => !isEclkRow(r));
   const eclkRows = rows.filter((r) => isEclkRow(r));
 
+  const uniqueChipsAll = new Set(rows.map((r) => r.chip_hash));
   const uniqueChipsStock = new Set(stockRows.map((r) => r.chip_hash));
   const completedRows = stockRows.filter((r) => r.status === 'COMPLETED');
+  const completedEclkRows = eclkRows.filter((r) => r.status === 'COMPLETED');
+  const allCompletedRows = rows.filter((r) => r.status === 'COMPLETED');
   const uniqueCompleted = pickBestRowPerChip(completedRows);
 
-  // Per-CPU leaderboard (strictly STOCK_100 rows so eCLK positive CO never skews stock undervolt stats)
+  // Build deterministic non-reversible public Chip #XXXX IDs (never expose raw chip_hash!)
+  const chipIdMap = new Map();
+  for (const ch of uniqueChipsAll) {
+    chipIdMap.set(ch, await computePublicChipId(ch));
+  }
+
+  // Stock 100 MHz anchor map per chip for 100 MHz-referenced perf gains & stock-anchored tiering
+  const stockAnchorByChip = new Map();
+  for (const r of uniqueCompleted) {
+    stockAnchorByChip.set(r.chip_hash, r);
+  }
+
+  // Deduplicate ALL completed (chip_hash, rounded 0.1 MHz BCLK) knots (both Stock 100 MHz and eCLK!)
+  const knotMap = new Map();
+  for (const r of allCompletedRows) {
+    const eclk = isEclkRow(r);
+    const bclk = eclk ? (toFiniteNum(r.bclk_mhz) ?? 100.0) : 100.0;
+    const key = `${r.chip_hash}|${eclk ? bclk.toFixed(1) : 'STOCK_100'}`;
+    const depth = PROFILE_DEPTH[r.profile_name] || 1;
+    const existing = knotMap.get(key);
+    if (
+      !existing ||
+      depth > existing._depth ||
+      (depth === existing._depth && String(r.submitted_utc) > String(existing.submitted_utc))
+    ) {
+      knotMap.set(key, { ...r, _depth: depth, _bclk: bclk, _isEclk: eclk });
+    }
+  }
+  const allKnots = Array.from(knotMap.values());
+
+  // Per-CPU leaderboard (strictly STOCK_100 CO stats, PLUS eCLK counts & Peak Verified Clock across all runs)
   const byCpu = new Map();
-  for (const r of stockRows) {
+  const ensureCpuGroup = (r) => {
     if (!byCpu.has(r.cpu_name)) {
       byCpu.set(r.cpu_name, {
         cpuName: r.cpu_name,
@@ -723,21 +889,75 @@ async function handleGetStats(env, url) {
         totalRuns: 0,
         ramPassCount: 0,
         stretchAnyCount: 0,
+        eclkChips: new Set(),
+        eclkKnotCount: 0,
+        peakVerifiedClockMhz: null,
+        peakVerifiedBclkMhz: 100.0,
       });
     }
-    const g = byCpu.get(r.cpu_name);
+    return byCpu.get(r.cpu_name);
+  };
+
+  for (const r of stockRows) {
+    const g = ensureCpuGroup(r);
     g.chips.add(r.chip_hash);
     g.totalRuns++;
     if (r.phase0_ram_gate_passed) g.ramPassCount++;
     if (Number(r.stretch_knees_capped || 0) > 0) g.stretchAnyCount++;
     if (r.status === 'COMPLETED') g.completedRows.push(r);
   }
+  for (const k of allKnots) {
+    const g = ensureCpuGroup(k);
+    const peakClk = resolveEffectivePeakMhz(k);
+    if (peakClk !== null && (g.peakVerifiedClockMhz === null || peakClk > g.peakVerifiedClockMhz)) {
+      g.peakVerifiedClockMhz = peakClk;
+    }
+    if (k._bclk > g.peakVerifiedBclkMhz) {
+      g.peakVerifiedBclkMhz = Math.round(k._bclk * 100) / 100;
+    }
+    if (k._isEclk) {
+      g.eclkChips.add(k.chip_hash);
+      g.eclkKnotCount++;
+    }
+  }
 
   const avgOf = (arr) => arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100 : null;
+  const pctGainHigher = (cur, base) => {
+    const c = toFiniteNum(cur);
+    const b = toFiniteNum(base);
+    if (c === null || b === null || b <= 0 || c <= 0) return null;
+    return Math.round(((c - b) / b) * 10000) / 100;
+  };
+  const pctGainLower = (cur, base) => {
+    const c = toFiniteNum(cur);
+    const b = toFiniteNum(base);
+    if (c === null || b === null || b <= 0 || c <= 0) return null;
+    return Math.round(((b - c) / b) * 10000) / 100;
+  };
 
+  // Precompute family live stock means & per-CPU sorted stock CO arrays for consistent tiering
+  const familyBuckets = new Map();
+  for (const r of uniqueCompleted) {
+    const fk = `${String(r.arch_gen || 'Zen4').toLowerCase().includes('zen5') ? 'Zen5' : 'Zen4'}|${r.is_x3d ? 1 : 0}`;
+    if (!familyBuckets.has(fk)) familyBuckets.set(fk, []);
+    const co = toFiniteNum(r.avg_final_co);
+    if (co !== null) familyBuckets.get(fk).push(co);
+  }
+  const familyBlendedMean = (archGen, isX3d) => {
+    const prior = getAm5Prior(archGen, Boolean(isX3d));
+    const fk = `${String(archGen || 'Zen4').toLowerCase().includes('zen5') ? 'Zen5' : 'Zen4'}|${isX3d ? 1 : 0}`;
+    const vals = familyBuckets.get(fk) || [];
+    if (!vals.length) return { mean: prior.mean, prior };
+    const fm = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const w = Math.min(0.35, vals.length / 12.0);
+    return { mean: prior.mean * (1 - w) + fm * w, prior };
+  };
+
+  const cpuStockSortedMap = new Map();
   const cpus = Array.from(byCpu.values()).map((g) => {
     const dedup = pickBestRowPerChip(g.completedRows);
     const cos = finiteNums(dedup, (r) => r.avg_final_co).sort((a, b) => a - b);
+    cpuStockSortedMap.set(g.cpuName, cos);
     const spreads = finiteNums(dedup, (r) => r.co_spread);
     const acGains = finiteNums(dedup, (r) => r.allcore_gain_pct);
     const ycGains = finiteNums(dedup, (r) => r.yc_gain_pct);
@@ -756,6 +976,10 @@ async function handleGetStats(env, url) {
       uniqueChips: g.chips.size,
       completedChips: dedup.length,
       totalRuns: g.totalRuns,
+      eclkChips: g.eclkChips.size,
+      eclkRunsCount: g.eclkKnotCount,
+      peakVerifiedClockMhz: g.peakVerifiedClockMhz,
+      peakVerifiedBclkMhz: g.peakVerifiedBclkMhz,
       meanAvgCo: avgOf(cos),
       medianAvgCo: cos.length ? Math.round(percentileFromSortedAsc(cos, 50) * 100) / 100 : null,
       top10AvgCo: cos.length ? Math.round(percentileFromSortedAsc(cos, 10) * 100) / 100 : null,
@@ -774,41 +998,213 @@ async function handleGetStats(env, url) {
       ramGatePassRatePct: g.totalRuns ? Math.round((g.ramPassCount / g.totalRuns) * 1000) / 10 : null,
       stretchKneeRatePct: g.totalRuns ? Math.round((g.stretchAnyCount / g.totalRuns) * 1000) / 10 : null,
     };
-  }).sort((a, b) => b.uniqueChips - a.uniqueChips || a.cpuName.localeCompare(b.cpuName));
+  }).sort((a, b) => (b.uniqueChips + b.eclkChips) - (a.uniqueChips + a.eclkChips) || a.cpuName.localeCompare(b.cpuName));
 
-  // Separate showcase for completed eCLK / Asynchronous BCLK overclock runs (deduped per chip + rounded 0.1 MHz BCLK)
-  const completedEclkRows = eclkRows.filter((r) => r.status === 'COMPLETED');
-  const eclkMap = new Map();
-  for (const r of completedEclkRows) {
-    const bclk = toFiniteNum(r.bclk_mhz) ?? 100.0;
-    const key = `${r.chip_hash}|${bclk.toFixed(1)}`;
-    const depth = PROFILE_DEPTH[r.profile_name] || 1;
-    const existing = eclkMap.get(key);
-    if (
-      !existing ||
-      depth > existing._depth ||
-      (depth === existing._depth && String(r.submitted_utc) > String(existing.submitted_utc))
-    ) {
-      eclkMap.set(key, { ...r, _depth: depth, _bclk: bclk });
-    }
-  }
-  const eclkRuns = Array.from(eclkMap.values())
-    .map((r) => ({
+  // Build unified 2D V/F Curve Points (stock + eCLK knots) with 100 MHz-referenced benchmarks and stock-anchored vs Est. V/F tiering
+  const vfCurvePoints = allKnots.map((r) => {
+    const stockAnchor = stockAnchorByChip.get(r.chip_hash) || null;
+    const chipId = chipIdMap.get(r.chip_hash) || 'Chip #0000';
+    const bclkMhz = Math.round(r._bclk * 100) / 100;
+    const isEclk = Boolean(r._isEclk);
+    const fusedFmaxMhz = toFiniteNum(r.fused_fmax_mhz) ?? (stockAnchor ? (toFiniteNum(stockAnchor.fused_fmax_mhz) ?? toFiniteNum(stockAnchor.pbo_fmax_mhz)) : toFiniteNum(r.pbo_fmax_mhz));
+    const effectivePeakMhz = resolveEffectivePeakMhz({ ...r, fused_fmax_mhz: fusedFmaxMhz });
+    const avgFinalCo = toFiniteNum(r.avg_final_co);
+    const vfCalc = computeEquiv100AvgCo(avgFinalCo, bclkMhz, effectivePeakMhz, fusedFmaxMhz);
+    const verifiedStock100AvgCo = stockAnchor ? toFiniteNum(stockAnchor.avg_final_co) : null;
+
+    const exactSorted = cpuStockSortedMap.get(r.cpu_name) || [];
+    const { mean: famMean, prior } = familyBlendedMean(r.arch_gen, r.is_x3d);
+    const scoreVal = isEclk ? (vfCalc.equiv100AvgCo ?? avgFinalCo ?? 0) : (avgFinalCo ?? 0);
+    const scored = scoreCoAgainstCohort(scoreVal, exactSorted, famMean, prior);
+    const rawVfTier = scored.baseTier.replace(' Silicon', ' V/F');
+    const tierBasis = !isEclk
+      ? 'stock_verified'
+      : (verifiedStock100AvgCo !== null ? 'stock_anchored' : (vfCalc.fmaxGuarded ? 'fmax_guarded_vf' : 'estimated_vf'));
+    const vfTier = isEclk ? (verifiedStock100AvgCo !== null ? rawVfTier : `Est. ${rawVfTier}`) : scored.baseTier;
+
+    const allCoreOps = toFiniteNum(r.final_allcore_ops);
+    const ycMultiSec = toFiniteNum(r.final_yc_multi_sec);
+    const ycSingleSec = toFiniteNum(r.final_yc_single_sec);
+    const cbMulti = toFiniteNum(r.final_cb_multi);
+    const cbSingle = toFiniteNum(r.final_cb_single);
+
+    const stockBaseAc = stockAnchor ? toFiniteNum(stockAnchor.base_allcore_ops) : toFiniteNum(r.base_allcore_ops);
+    const stockFinAc = stockAnchor ? toFiniteNum(stockAnchor.final_allcore_ops) : null;
+    const stockBaseYc = stockAnchor ? toFiniteNum(stockAnchor.base_yc_multi_sec) : toFiniteNum(r.base_yc_multi_sec);
+    const stockBaseYcSc = stockAnchor ? toFiniteNum(stockAnchor.base_yc_single_sec) : toFiniteNum(r.base_yc_single_sec);
+    const stockFinYcSc = stockAnchor ? toFiniteNum(stockAnchor.final_yc_single_sec) : null;
+
+    return {
+      chipId,
       cpuName: r.cpu_name,
       archGen: r.arch_gen,
       isX3d: Boolean(r.is_x3d),
+      physicalCores: toFiniteNum(r.physical_cores),
+      ccds: toFiniteNum(r.ccds) ?? 1,
+      mbVendor: r.mb_vendor || null,
+      mbName: r.mb_name || null,
+      ramMts: toFiniteNum(r.ram_mts),
+      ramGb: toFiniteNum(r.ram_gb),
       profileName: r.profile_name,
-      bclkMhz: Math.round(r._bclk * 100) / 100,
+      bclkMode: isEclk ? normalizeBclkMode(bclkMhz) : 'STOCK_100',
+      bclkMhz,
+      isEclk,
+      fusedFmaxMhz: fusedFmaxMhz !== null ? Math.round(fusedFmaxMhz) : null,
       truePeakFmaxMhz: toFiniteNum(r.true_peak_fmax_mhz),
-      avgFinalCo: toFiniteNum(r.avg_final_co),
+      effectivePeakMhz,
+      avgFinalCo,
       minFinalCo: toFiniteNum(r.min_final_co),
       maxFinalCo: toFiniteNum(r.max_final_co),
+      coSpread: toFiniteNum(r.co_spread),
+      equiv100AvgCo: vfCalc.equiv100AvgCo,
+      fmaxGuarded: vfCalc.fmaxGuarded,
+      verifiedStock100AvgCo,
+      tier: isEclk ? `eCLK Overclock (${bclkMhz.toFixed(1)} MHz)` : scored.baseTier,
+      vfTier,
+      tierBasis,
+      percentile: scored.percentile,
+      topPercent: scored.topPercent,
       soakHours: toFiniteNum(r.soak_hours) ?? 0,
+      allCoreOps,
       allCoreGainPct: toFiniteNum(r.allcore_gain_pct),
+      allCoreVsStock100Pct: isEclk ? pctGainHigher(allCoreOps, stockBaseAc) : toFiniteNum(r.allcore_gain_pct),
+      allCoreVsTuned100Pct: isEclk ? pctGainHigher(allCoreOps, stockFinAc) : null,
+      ycMultiSec,
       ycGainPct: toFiniteNum(r.yc_gain_pct),
+      ycVsStock100Pct: isEclk ? pctGainLower(ycMultiSec, stockBaseYc) : toFiniteNum(r.yc_gain_pct),
+      ycSingleSec,
+      ycSingleGainPct: toFiniteNum(r.yc_single_gain_pct),
+      ycSingleVsStock100Pct: isEclk ? pctGainLower(ycSingleSec, stockBaseYcSc) : toFiniteNum(r.yc_single_gain_pct),
+      ycSingleVsTuned100Pct: isEclk ? pctGainLower(ycSingleSec, stockFinYcSc) : null,
+      cbMulti,
+      cbSingle,
+      peakTempC: toFiniteNum(r.final_peak_temp_c),
+      tempDeltaC: toFiniteNum(r.temp_delta_c),
       submittedUtc: r.submitted_utc,
+    };
+  }).sort((a, b) => a.chipId.localeCompare(b.chipId) || (a.bclkMhz - b.bclkMhz));
+
+  // Separate showcase array for backward compatibility + enriched fields (deduped per chip + 0.1 MHz BCLK)
+  const eclkRuns = vfCurvePoints
+    .filter((p) => p.isEclk)
+    .map((p) => ({
+      chipId: p.chipId,
+      cpuName: p.cpuName,
+      archGen: p.archGen,
+      isX3d: p.isX3d,
+      mbName: p.mbName,
+      profileName: p.profileName,
+      bclkMhz: p.bclkMhz,
+      fusedFmaxMhz: p.fusedFmaxMhz,
+      truePeakFmaxMhz: p.truePeakFmaxMhz ?? p.effectivePeakMhz,
+      avgFinalCo: p.avgFinalCo,
+      minFinalCo: p.minFinalCo,
+      maxFinalCo: p.maxFinalCo,
+      equiv100AvgCo: p.equiv100AvgCo,
+      vfTier: p.vfTier,
+      tierBasis: p.tierBasis,
+      verifiedStock100AvgCo: p.verifiedStock100AvgCo,
+      soakHours: p.soakHours,
+      allCoreOps: p.allCoreOps,
+      allCoreGainPct: p.allCoreGainPct,
+      allCoreVsStock100Pct: p.allCoreVsStock100Pct,
+      ycGainPct: p.ycGainPct,
+      ycSingleSec: p.ycSingleSec,
+      ycSingleVsStock100Pct: p.ycSingleVsStock100Pct,
+      submittedUtc: p.submittedUtc,
     }))
     .sort((a, b) => (b.bclkMhz - a.bclkMhz) || ((a.avgFinalCo ?? 999) - (b.avgFinalCo ?? 999)));
+
+  // Unified Verified Chips Explorer (grouped per anonymous chipId so Stock + all eCLK knots appear together!)
+  const chipsById = new Map();
+  for (const pt of vfCurvePoints) {
+    if (!chipsById.has(pt.chipId)) {
+      chipsById.set(pt.chipId, []);
+    }
+    chipsById.get(pt.chipId).push(pt);
+  }
+  const verifiedChips = Array.from(chipsById.entries()).map(([chipId, runs]) => {
+    runs.sort((a, b) => a.bclkMhz - b.bclkMhz);
+    const stockRun = runs.find((r) => !r.isEclk) || null;
+    const eclkOnlyRuns = runs.filter((r) => r.isEclk);
+    const newest = runs.reduce((best, cur) => (String(cur.submittedUtc) > String(best.submittedUtc) ? cur : best), runs[0]);
+    const peakRun = runs.reduce((best, cur) => {
+      const cClk = cur.effectivePeakMhz ?? 0;
+      const bClk = best.effectivePeakMhz ?? 0;
+      if (cur.bclkMhz > best.bclkMhz + 0.05) return cur;
+      if (Math.abs(cur.bclkMhz - best.bclkMhz) <= 0.05 && cClk > bClk) return cur;
+      return best;
+    }, runs[0]);
+    const bestAcRun = runs.reduce((best, cur) => ((cur.allCoreOps ?? -1) > (best?.allCoreOps ?? -1) ? cur : best), null);
+    const bestScRun = runs.reduce((best, cur) => {
+      if (cur.ycSingleSec === null) return best;
+      if (best === null || best.ycSingleSec === null || cur.ycSingleSec < best.ycSingleSec) return cur;
+      return best;
+    }, null);
+
+    const hasStockRun = stockRun !== null;
+    const hasEclkRun = eclkOnlyRuns.length > 0;
+    const maxBclk = Math.max(...runs.map((r) => r.bclkMhz));
+    const minBclk = Math.min(...runs.map((r) => r.bclkMhz));
+    const clockModeLabel = (hasStockRun && hasEclkRun)
+      ? `Stock + ${eclkOnlyRuns.length} eCLK (${minBclk.toFixed(1)}–${maxBclk.toFixed(1)} MHz)`
+      : (hasEclkRun
+        ? `eCLK (${eclkOnlyRuns.length === 1 ? `${maxBclk.toFixed(1)} MHz` : `${minBclk.toFixed(1)}–${maxBclk.toFixed(1)} MHz`})`
+        : 'Stock 100 MHz');
+
+    // Anchor chip-level Silicon Rank to verified 100 MHz CO when available; otherwise use highest-confidence V/F estimate
+    const rankAnchor = stockRun || peakRun;
+    const bestTier = stockRun ? stockRun.vfTier : peakRun.vfTier;
+    const tierBasis = stockRun ? 'stock_verified' : peakRun.tierBasis;
+
+    return {
+      chipId,
+      cpuName: newest.cpuName,
+      archGen: newest.archGen,
+      isX3d: newest.isX3d,
+      physicalCores: newest.physicalCores,
+      ccds: newest.ccds,
+      mbVendor: newest.mbVendor || runs.find((r) => r.mbVendor)?.mbVendor || null,
+      mbName: newest.mbName || runs.find((r) => r.mbName)?.mbName || null,
+      ramMts: newest.ramMts || runs.find((r) => r.ramMts)?.ramMts || null,
+      ramGb: newest.ramGb || runs.find((r) => r.ramGb)?.ramGb || null,
+      hasStockRun,
+      hasEclkRun,
+      knotCount: runs.length,
+      clockModeLabel,
+      stockAvgCo: stockRun ? stockRun.avgFinalCo : null,
+      stockMinCo: stockRun ? stockRun.minFinalCo : null,
+      stockMaxCo: stockRun ? stockRun.maxFinalCo : null,
+      stockProfileName: stockRun ? stockRun.profileName : null,
+      stockSoakHours: stockRun ? stockRun.soakHours : null,
+      peakBclkMhz: peakRun.bclkMhz,
+      peakClockMhz: peakRun.effectivePeakMhz,
+      peakBclkAvgCo: peakRun.avgFinalCo,
+      peakProfileName: peakRun.profileName,
+      peakSoakHours: peakRun.soakHours,
+      equiv100AvgCo: rankAnchor.equiv100AvgCo,
+      bestTier,
+      tierBasis,
+      percentile: rankAnchor.percentile,
+      topPercent: rankAnchor.topPercent,
+      bestAllCoreOps: bestAcRun ? bestAcRun.allCoreOps : null,
+      bestAllCoreVsStock100Pct: bestAcRun ? bestAcRun.allCoreVsStock100Pct : null,
+      bestYcSingleSec: bestScRun ? bestScRun.ycSingleSec : null,
+      bestYcSingleVsStock100Pct: bestScRun ? bestScRun.ycSingleVsStock100Pct : null,
+      latestSubmittedUtc: newest.submittedUtc,
+      runs,
+    };
+  }).sort((a, b) =>
+    (Number(b.hasEclkRun) - Number(a.hasEclkRun)) ||
+    (b.knotCount - a.knotCount) ||
+    ((b.percentile ?? 0) - (a.percentile ?? 0)) ||
+    String(b.latestSubmittedUtc).localeCompare(String(a.latestSubmittedUtc))
+  );
+
+  // Peak verified clock & BCLK across all completed knots
+  const peakVerifiedClockMhz = vfCurvePoints.reduce((mx, p) => (p.effectivePeakMhz !== null && (mx === null || p.effectivePeakMhz > mx) ? p.effectivePeakMhz : mx), null);
+  const peakVerifiedBclkMhz = vfCurvePoints.reduce((mx, p) => (p.bclkMhz > mx ? p.bclkMhz : mx), 100.0);
+  const eclkUniqueChips = new Set(eclkRuns.map((r) => r.chipId)).size;
 
   // Global summary aggregates across current filter (strictly STOCK_100)
   const allCompletedCos = finiteNums(uniqueCompleted, (r) => r.avg_final_co).sort((a, b) => a - b);
@@ -898,10 +1294,14 @@ async function handleGetStats(env, url) {
     filterCpu: cpuFilter,
     totals: {
       uniqueChips: uniqueChipsStock.size,
+      totalUniqueChipsAll: uniqueChipsAll.size,
       completedChips: uniqueCompleted.length,
       totalRuns: stockRows.length,
       deepenedRuns,
       eclkOverclockRuns: eclkRuns.length,
+      eclkUniqueChips,
+      peakVerifiedClockMhz,
+      peakVerifiedBclkMhz: Math.round(peakVerifiedBclkMhz * 100) / 100,
       globalMeanCo: avgOf(allCompletedCos),
       globalMedianCo: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 50) * 100) / 100 : null,
       globalTop10Co: allCompletedCos.length ? Math.round(percentileFromSortedAsc(allCompletedCos, 10) * 100) / 100 : null,
@@ -918,6 +1318,8 @@ async function handleGetStats(env, url) {
     ramSpeedDistribution,
     cpus,
     eclkRuns,
+    vfCurvePoints,
+    verifiedChips,
     stageTemperatures,
     failureTotals,
   }, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -1208,7 +1610,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '2.7.0',
+          version: '3.1.0',
           endpoints: [
             'GET /',
             'GET /stats',

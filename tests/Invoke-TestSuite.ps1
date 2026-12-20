@@ -2527,8 +2527,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '3.0.1' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=3.0.1, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '3.0.1' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '3.1.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=3.1.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '3.1.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
@@ -2598,8 +2598,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.0\.1'" -and $instRaw280 -match "'3\.0\.1\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.0.1 / 3.0.1.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.0'" -and $instRaw280 -match "'3\.1\.0\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.0 / 3.1.0.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3303,6 +3303,89 @@ return (Invoke-StandaloneRamImcVerification -DurationMinutes 1)
 }
 finally {
     Remove-Item -Path $simV34Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10l. v3.1.0 One Chip Two Lenses Telemetry, Phase Temp UntilUtc & Quadratic V/F Parity
+# ==============================================================================
+Write-Host "`n=== 10l. v3.1.0 One Chip Two Lenses Telemetry, Phase Temp UntilUtc & Quadratic V/F Parity ===" -ForegroundColor Cyan
+
+$simV310Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v310-$PID"
+try {
+    $v310Cfg = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $simV310Root
+    Initialize-WorkingDirectories -Config $v310Cfg
+
+    # 1. Build-AnonymousTelemetryPayload emits fusedFmaxMhz, single-core metrics, BclkOverride & SkipLocalCsv
+    $v310State = [ordered]@{
+        status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0
+        startedUtc = '2026-12-16T08:00:00Z'; completedUtc = '2026-12-16T16:57:18Z'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; ccds = 1
+            isX3d = $false; archGeneration = 'Zen4'; bclkMhz = 100.0; initialFmaxMhz = 4950
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'; biosVersion = '1203'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; fmaxMhz = 4950 }
+        cores = [ordered]@{
+            '0' = [ordered]@{ logicalCore = 0; physicalSlot = 0; ccd = 0; cppcPerfRank = 208; discoveredFinalCo = -5; finalRecommendedCo = -5; hardCrashes = 0; softErrors = 0 }
+            '1' = [ordered]@{ logicalCore = 1; physicalSlot = 1; ccd = 0; cppcPerfRank = 200; discoveredFinalCo = -10; finalRecommendedCo = -10; hardCrashes = 0; softErrors = 0 }
+        }
+        baseline = [ordered]@{
+            allCoreBench    = [ordered]@{ totalScoreOpsPerSec = 32130.0; peakTempC = 72.0 }
+            ycruncherSingle = [ordered]@{ computeTimeSec = 6.927; peakTempC = 64.0 }
+            cinebenchSingle = [ordered]@{ avgScore = 1850.0 }
+        }
+        finalBench = [ordered]@{
+            allCoreBench    = [ordered]@{ totalScoreOpsPerSec = 35726.5; peakTempC = 69.5 }
+            ycruncherSingle = [ordered]@{ computeTimeSec = 4.923; peakTempC = 63.0 }
+            cinebenchSingle = [ordered]@{ avgScore = 1988.0 }
+        }
+        soak = [ordered]@{ cleanSecondsElapsed = 10800 }
+        crashHistory = @()
+    }
+
+    $pV310 = Build-AnonymousTelemetryPayload -Config $v310Cfg -State $v310State -BclkOverride 103.5 -SkipLocalCsv
+    Assert-True (
+        $pV310.appVersion -eq '3.1.0' -and
+        $pV310.bclkMhz -eq 103.5 -and
+        [int]$pV310.fusedFmaxMhz -eq 4950 -and
+        [int]$pV310.truePeakFmaxMhz -eq 5123 -and
+        [Math]::Abs([double]$pV310.baseYcSingleSec - 6.927) -lt 0.001 -and
+        [Math]::Abs([double]$pV310.finalYcSingleSec - 4.923) -lt 0.001 -and
+        [double]$pV310.ycSingleGainPct -gt 28.0 -and
+        [Math]::Abs([double]$pV310.baseCbSingle - 1850.0) -lt 0.1 -and
+        [Math]::Abs([double]$pV310.finalCbSingle - 1988.0) -lt 0.1 -and
+        [double]$pV310.cbSingleGainPct -gt 7.0
+    ) "v3.1.0 Build-AnonymousTelemetryPayload emits fusedFmaxMhz=4950, derived truePeakFmaxMhz=5123, 1T yC/CB scores, and respects -BclkOverride=103.5"
+
+    # 2. Get-PhaseTemperatureSummary reads rotated telemetry.csv.*.bak and honors UntilUtc upper bound
+    $bakCsv = "$($v310Cfg.Paths.TelemetryCsv).20261216_170000.bak"
+    $bakContent = "TimestampUtc,Phase,TestName,TargetCore,CoMap,TctlC,ReportedMhz,EffectiveMhz,StretchRatio,VcoreV`n" +
+        "2026-12-16T09:00:00Z,Phase2_BinarySearch,BS-Core0,0,all:0,58.5,5123,5100,0.995,1.20`n" +
+        "2026-12-16T10:00:00Z,Phase2_BinarySearch,BS-Core1,1,all:0,64.5,5123,5100,0.995,1.21`n" +
+        "2026-12-16T19:00:00Z,Phase2_BinarySearch,BS-Later,0,all:0,89.9,5222,5200,0.995,1.25`n"
+    [System.IO.File]::WriteAllText($bakCsv, $bakContent, [System.Text.UTF8Encoding]::new($false))
+    $boundedTemps = Get-PhaseTemperatureSummary -Config $v310Cfg -SinceUtc '2026-12-16T08:00:00Z' -UntilUtc '2026-12-16T17:00:00Z'
+    $p2Bounded = Get-Prop $boundedTemps 'Phase2_BinarySearch' $null
+    Assert-True ($null -ne $p2Bounded -and [int]$p2Bounded.samples -eq 2 -and [double]$p2Bounded.peakTempC -eq 64.5) `
+        "v3.1.0 Get-PhaseTemperatureSummary reads telemetry.csv.*.bak and excludes rows past UntilUtc (samples=$(Get-Prop $p2Bounded 'samples' 0), peak=$(Get-Prop $p2Bounded 'peakTempC' 0)C)"
+
+    # 3. Sync-SavedProfilesToLeaderboard honors OptedOut cleanly and leaves state.json untouched
+    $v310StateJson = $v310State | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($v310Cfg.Paths.StateFile, $v310StateJson, [System.Text.UTF8Encoding]::new($false))
+    $hashBefore = (Get-FileHash -Path $v310Cfg.Paths.StateFile -Algorithm SHA256).Hash
+    $syncOut = Sync-SavedProfilesToLeaderboard -Config $v310Cfg
+    $hashAfter = (Get-FileHash -Path $v310Cfg.Paths.StateFile -Algorithm SHA256).Hash
+    Assert-True ($syncOut.Reason -eq 'OptedOut' -and $syncOut.Submitted -eq 0 -and $hashBefore -eq $hashAfter) `
+        "v3.1.0 Sync-SavedProfilesToLeaderboard refuses transmission when opted out and leaves state.json byte-identical"
+
+    # 4. ReportGenerator.ps1 and Start-WebDashboard.ps1 use quadratic V/F basis (zero stale linear * 8.5 fallback)
+    $repRaw310 = Get-Content -Path (Join-Path $repoRoot 'scripts\lib\ReportGenerator.ps1') -Raw
+    $webRaw310 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
+    Assert-True (($repRaw310 -notmatch '\*\s*8\.5') -and ($repRaw310 -match '0\.45') -and ($webRaw310 -notmatch '\*\s*8\.5') -and ($webRaw310 -match '0\.45')) `
+        "ReportGenerator.ps1 and Start-WebDashboard.ps1 use exact quadratic V/F formula (zero stale * 8.5 fallback)"
+}
+finally {
+    Remove-Item -Path $simV310Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

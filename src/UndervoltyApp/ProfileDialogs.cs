@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace Undervolty.App
@@ -853,6 +854,291 @@ namespace Undervolty.App
                 if (_bodyFont != null) _bodyFont.Dispose();
                 if (_smallFont != null) _smallFont.Dispose();
                 if (_monoFont != null) _monoFont.Dispose();
+                if (_btnFont != null) _btnFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public sealed class CloudRestoreDialog : Form
+    {
+        private readonly Icon _windowIcon;
+        private readonly Font _badgeFont;
+        private readonly Font _titleFont;
+        private readonly Font _bodyFont;
+        private readonly Font _smallFont;
+        private readonly Font _btnFont;
+        private readonly bool _isSampleShowcase;
+
+        private CloudBackupsListControl _listControl;
+        private Label _lblStatus;
+        private PillButton _btnCheckNow;
+        private bool _busy;
+
+        public CloudVaultProfile SelectedProfile { get; private set; }
+        public int SelectedSafetyMargin { get; private set; }
+        public List<CloudVaultProfile> LatestFetchedProfiles { get; private set; }
+        public bool DidQueryCloud { get; private set; }
+
+        public CloudRestoreDialog(List<CloudVaultProfile> initialProfiles, bool hasQueried, bool isSampleShowcase)
+        {
+            _isSampleShowcase = isSampleShowcase;
+            LatestFetchedProfiles = initialProfiles != null
+                ? new List<CloudVaultProfile>(initialProfiles)
+                : new List<CloudVaultProfile>();
+            DidQueryCloud = hasQueried;
+            SelectedSafetyMargin = 0;
+
+            _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _titleFont = DarkTheme.CreateFont(17f, FontStyle.Bold);
+            _bodyFont = DarkTheme.CreateFont(12f, FontStyle.Regular);
+            _smallFont = DarkTheme.CreateFont(11f, FontStyle.Regular);
+            _btnFont = DarkTheme.CreateFont(12f, FontStyle.Bold);
+
+            Text = "Restore Saved Tune From Cloud";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            BackColor = DarkTheme.BgCanvas;
+            ForeColor = DarkTheme.TextPrimary;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(560, 412);
+
+            _windowIcon = DarkTheme.CreateBoltIcon(32, DarkTheme.AccentCyan, false);
+            Icon = _windowIcon;
+
+            BuildLayout();
+            Shown += delegate
+            {
+                if (!DidQueryCloud && !_isSampleShowcase)
+                {
+                    TriggerLookupAsync();
+                }
+            };
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeMethods.ApplyDarkTitleBarAndRoundedCorners(Handle);
+        }
+
+        private void BuildLayout()
+        {
+            int y = 18;
+
+            Label badge = new Label();
+            badge.UseMnemonic = false;
+            badge.Text = "AUTOMATIC CLOUD BACKUP";
+            badge.Font = _badgeFont;
+            badge.ForeColor = DarkTheme.AccentCyan;
+            badge.Location = new Point(22, y);
+            badge.Size = new Size(516, 18);
+            Controls.Add(badge);
+            y += 20;
+
+            Label title = new Label();
+            title.UseMnemonic = false;
+            title.Text = "Restore a Saved Tune";
+            title.Font = _titleFont;
+            title.ForeColor = DarkTheme.TextPrimary;
+            title.Location = new Point(22, y);
+            title.Size = new Size(516, 26);
+            Controls.Add(title);
+            y += 28;
+
+            Label desc = new Label();
+            desc.UseMnemonic = false;
+            desc.Text = "Anonymous cloud backups tied to your CPU & motherboard. Click Restore to bring a tune back to this PC.";
+            desc.Font = _bodyFont;
+            desc.ForeColor = DarkTheme.TextSecondary;
+            desc.Location = new Point(22, y);
+            desc.Size = new Size(516, 36);
+            Controls.Add(desc);
+            y += 42;
+
+            _listControl = new CloudBackupsListControl();
+            _listControl.SimpleMode = true;
+            _listControl.Location = new Point(22, y);
+            _listControl.Size = new Size(516, 214);
+            _listControl.RestoreClicked += delegate(object sender, CloudRestoreEventArgs e)
+            {
+                if (e != null && e.Profile != null)
+                {
+                    SelectedProfile = e.Profile;
+                    SelectedSafetyMargin = e.AddSafetyMargin;
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+            };
+            Controls.Add(_listControl);
+            y += 224;
+
+            _lblStatus = new Label();
+            _lblStatus.UseMnemonic = false;
+            _lblStatus.AutoEllipsis = true;
+            _lblStatus.Font = _smallFont;
+            _lblStatus.ForeColor = DarkTheme.TextSecondary;
+            _lblStatus.Location = new Point(22, y);
+            _lblStatus.Size = new Size(516, 20);
+            Controls.Add(_lblStatus);
+            y += 26;
+
+            _btnCheckNow = new PillButton();
+            _btnCheckNow.Text = "Check Cloud Now";
+            _btnCheckNow.Font = _btnFont;
+            _btnCheckNow.IsPrimary = true;
+            _btnCheckNow.AccentColor = DarkTheme.AccentCyan;
+            _btnCheckNow.Location = new Point(22, y);
+            _btnCheckNow.Size = new Size(166, 36);
+            _btnCheckNow.Click += delegate { TriggerLookupAsync(); };
+            Controls.Add(_btnCheckNow);
+
+            PillButton btnClose = new PillButton();
+            btnClose.Text = "Close";
+            btnClose.Font = _btnFont;
+            btnClose.AccentColor = DarkTheme.TextSecondary;
+            btnClose.Location = new Point(436, y);
+            btnClose.Size = new Size(102, 36);
+            btnClose.Click += delegate
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            };
+            Controls.Add(btnClose);
+
+            KeyPreview = true;
+            KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                }
+            };
+
+            RefreshListDisplay();
+        }
+
+        private void RefreshListDisplay()
+        {
+            string emptyMsg = _busy
+                ? "Checking your anonymous Cloud Backup..."
+                : (DidQueryCloud
+                    ? "No cloud backups found yet for this CPU & motherboard. Turn on Auto Backup and save a tune first."
+                    : "Click 'Check Cloud Now' to look up backups saved for this CPU & motherboard.");
+            _listControl.SetCloudProfiles(LatestFetchedProfiles, emptyMsg);
+            if (_btnCheckNow != null)
+            {
+                _btnCheckNow.Enabled = !_busy;
+            }
+            if (_lblStatus != null && string.IsNullOrEmpty(_lblStatus.Text))
+            {
+                _lblStatus.Text = LatestFetchedProfiles.Count > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "Found {0} backup{1} ready to restore.", LatestFetchedProfiles.Count, LatestFetchedProfiles.Count == 1 ? string.Empty : "s")
+                    : "Zero personal info or IP addresses are stored.";
+            }
+        }
+
+        private void TriggerLookupAsync()
+        {
+            if (_busy) return;
+            if (_isSampleShowcase)
+            {
+                DidQueryCloud = true;
+                _lblStatus.Text = "Preview mode — showing sample cloud backups.";
+                _lblStatus.ForeColor = DarkTheme.AccentCyan;
+                RefreshListDisplay();
+                return;
+            }
+
+            _busy = true;
+            _lblStatus.Text = "Checking Cloud Backup for this CPU & motherboard...";
+            _lblStatus.ForeColor = DarkTheme.AccentCyan;
+            RefreshListDisplay();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                CloudVaultLookupResult lookup = StateService.LookupCloudVaultProfiles(hash);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _busy = false;
+                            DidQueryCloud = true;
+                            if (lookup.Ok)
+                            {
+                                LatestFetchedProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
+                                _lblStatus.Text = LatestFetchedProfiles.Count > 0
+                                    ? string.Format(CultureInfo.InvariantCulture, "Found {0} cloud backup{1} for this PC!", LatestFetchedProfiles.Count, LatestFetchedProfiles.Count == 1 ? string.Empty : "s")
+                                    : "No cloud backups found yet for this PC.";
+                                _lblStatus.ForeColor = LatestFetchedProfiles.Count > 0 ? DarkTheme.AccentGreen : DarkTheme.TextSecondary;
+                            }
+                            else
+                            {
+                                _lblStatus.Text = string.IsNullOrEmpty(lookup.Error) ? "Could not reach Cloud Backup right now." : lookup.Error;
+                                _lblStatus.ForeColor = DarkTheme.AccentAmber;
+                            }
+                            RefreshListDisplay();
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        public Bitmap RenderOffscreenBitmap()
+        {
+            bool wasVisible = Visible;
+            FormStartPosition prevStart = StartPosition;
+            Point prevLoc = Location;
+            bool prevTaskbar = ShowInTaskbar;
+            double prevOpacity = Opacity;
+            try
+            {
+                if (!wasVisible)
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Location = new Point(-32000, -32000);
+                    ShowInTaskbar = false;
+                    Opacity = 0.0;
+                    Show();
+                    Application.DoEvents();
+                }
+                PerformLayout();
+                Bitmap bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                return bmp;
+            }
+            finally
+            {
+                if (!wasVisible)
+                {
+                    Hide();
+                    Opacity = prevOpacity;
+                    ShowInTaskbar = prevTaskbar;
+                    StartPosition = prevStart;
+                    Location = prevLoc;
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_windowIcon != null) _windowIcon.Dispose();
+                if (_badgeFont != null) _badgeFont.Dispose();
+                if (_titleFont != null) _titleFont.Dispose();
+                if (_bodyFont != null) _bodyFont.Dispose();
+                if (_smallFont != null) _smallFont.Dispose();
                 if (_btnFont != null) _btnFont.Dispose();
             }
             base.Dispose(disposing);

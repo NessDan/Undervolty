@@ -4854,7 +4854,7 @@ async function loadStatus() {
       const avgCoFmt = (avgCoNum > 0 ? '+' : '') + avgCoNum.toFixed(2);
       const equiv100 = (sl.equiv100AvgCo !== undefined && sl.equiv100AvgCo !== null)
         ? Number(sl.equiv100AvgCo)
-        : Math.max(-50, Math.min(30, Math.round((avgCoNum - (liveBclkSl - 100.0) * 8.5) * 100) / 100));
+        : Math.max(-50, Math.min(30, Math.round((avgCoNum - ((8.0 * (liveBclkSl - 100.0)) + (0.45 * Math.pow(Math.max(0.0, liveBclkSl - 102.5), 2)))) * 100) / 100));
       const equivFmt = (equiv100 > 0 ? '+' : '') + equiv100.toFixed(1);
       const eclkTier = (sl.isEclkOverclock && sl.tier) ? sl.tier : (`eCLK Overclock (${liveBclkSl.toFixed(1)} MHz)`);
       const vfSuffix = sl.vfTier

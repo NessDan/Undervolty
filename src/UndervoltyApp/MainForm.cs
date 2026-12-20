@@ -70,6 +70,7 @@ namespace Undervolty.App
         private readonly Font _wizardTitleFont;
         private readonly Font _wizardSubFont;
         private readonly Font _wizardCtaFont;
+        private readonly Font _simpleHeroPctFont;
 
         // Top nav controls
         private DoubleBufferedPanel _rootPanel;
@@ -163,6 +164,9 @@ namespace Undervolty.App
         // Tab 1 controls
         private DoubleBufferedPanel _tuneBannerPanel;
         private Label _lblTuneBanner;
+        private DoubleBufferedPanel _simpleTuneHeaderPanel;
+        private PillButton _btnSimpleModeDeepen;
+        private PillButton _btnSimpleModeFresh;
         private SpeedProfileCard[] _speedCards;
         private DoubleBufferedPanel _siliconVfCard;
         private PillButton _btnVfBclkMinus;
@@ -177,7 +181,10 @@ namespace Undervolty.App
         private PillButton _btnLaunchTune;
         private PillButton _btnStopRun;
         private PillButton _btnOpenWebCharts;
+        private DoubleBufferedPanel _simpleTuneCtaCard;
+        private PillButton _btnSimpleLaunchTune;
         private DoubleBufferedPanel _liveProgressCard;
+        private PillButton _btnSimpleStopRun;
         private ListBox _eventsListBox;
         private DoubleBufferedPanel _lanQrCard;
         private QrDisplayControl _lanQrDisplay;
@@ -244,14 +251,94 @@ namespace Undervolty.App
 
         public string LaunchButtonText
         {
-            get { return _btnLaunchTune != null ? _btnLaunchTune.Text : string.Empty; }
+            get
+            {
+                if (!IsExpertMode() && _btnSimpleLaunchTune != null)
+                {
+                    return _btnSimpleLaunchTune.Text;
+                }
+                return _btnLaunchTune != null ? _btnLaunchTune.Text : string.Empty;
+            }
+        }
+
+        public bool IsSimpleTuneIdleLayout
+        {
+            get
+            {
+                return !IsExpertMode() &&
+                    _snapshot != null &&
+                    !_snapshot.IsRunActive &&
+                    _simpleTuneCtaCard != null &&
+                    (!Visible || (_simpleTuneCtaCard.Visible && _eventsListBox != null && !_eventsListBox.Visible));
+            }
+        }
+
+        public bool IsSimpleTuneRunningLayout
+        {
+            get
+            {
+                return !IsExpertMode() &&
+                    _snapshot != null &&
+                    _snapshot.IsRunActive &&
+                    _liveProgressCard != null &&
+                    (!Visible || (_liveProgressCard.Visible && _eventsListBox != null && !_eventsListBox.Visible && _btnSimpleStopRun != null && _btnSimpleStopRun.Visible));
+            }
+        }
+
+        public bool IsSimpleProfilesLayout
+        {
+            get
+            {
+                return !IsExpertMode() &&
+                    _profileVaultControl != null &&
+                    _profileVaultControl.SimpleMode &&
+                    (!Visible || (_btnVaultImport != null && !_btnVaultImport.Visible && _cloudBackupsList != null && !_cloudBackupsList.Visible));
+            }
         }
 
         public void SelectStartFreshMode()
         {
             _deepenMode = false;
             _resumeInterruptedMode = false;
-            SyncTuneModeButtons();
+            BindTab1();
+        }
+
+        public void SetSimpleTuneModeForTest(bool startFresh)
+        {
+            if (startFresh)
+            {
+                _deepenMode = false;
+                _resumeInterruptedMode = false;
+                if (_snapshot != null && _snapshot.State != null && StateService.GetProfileRank(_snapshot.State.ProfileName) >= 1)
+                {
+                    _selectedTuneProfile = _snapshot.State.ProfileName;
+                }
+            }
+            else if (IsInterruptedResumableState())
+            {
+                _selectedTuneProfile = _snapshot.State.ProfileName;
+                _resumeInterruptedMode = true;
+                _deepenMode = false;
+            }
+            else if (HasExistingMatchingCompletedTune())
+            {
+                int curRank;
+                string nextProf;
+                bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+                if (canDeepen)
+                {
+                    _selectedTuneProfile = nextProf;
+                    _deepenMode = true;
+                    _resumeInterruptedMode = false;
+                }
+                else if (curRank >= 4)
+                {
+                    _selectedTuneProfile = "FullWeek";
+                    _deepenMode = true;
+                    _resumeInterruptedMode = false;
+                }
+            }
+            BindTab1();
         }
 
         public bool IsStartupButtonEnabled
@@ -326,7 +413,7 @@ namespace Undervolty.App
 
         public bool IsSiliconVfCardVisible
         {
-            get { return _siliconVfCard != null && !_siliconVfCard.IsDisposed && _siliconVfCard.Width > 0 && _siliconVfCard.Height > 0; }
+            get { return IsExpertMode() && _siliconVfCard != null && !_siliconVfCard.IsDisposed && _siliconVfCard.Width > 0 && _siliconVfCard.Height > 0; }
         }
 
         public bool UseSmartVfSeed
@@ -645,6 +732,42 @@ namespace Undervolty.App
                     _pendingCoreAdjust[c.LogicalCore] = c.UserAdjustCo;
                 }
             }
+            if (IsInterruptedResumableState())
+            {
+                _selectedTuneProfile = _snapshot.State.ProfileName;
+                _resumeInterruptedMode = true;
+                _deepenMode = false;
+            }
+            else if (HasExistingMatchingCompletedTune())
+            {
+                int curRank;
+                string nextProf;
+                bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+                if (canDeepen)
+                {
+                    _selectedTuneProfile = nextProf;
+                    _deepenMode = true;
+                    _resumeInterruptedMode = false;
+                }
+                else if (curRank >= 4)
+                {
+                    _selectedTuneProfile = "FullWeek";
+                    _deepenMode = true;
+                    _resumeInterruptedMode = false;
+                }
+                else
+                {
+                    _selectedTuneProfile = string.IsNullOrEmpty(_snapshot.NextRecommendedProfile) ? "Standard" : _snapshot.NextRecommendedProfile;
+                    _deepenMode = false;
+                    _resumeInterruptedMode = false;
+                }
+            }
+            else
+            {
+                _selectedTuneProfile = string.IsNullOrEmpty(_snapshot.NextRecommendedProfile) ? "Standard" : _snapshot.NextRecommendedProfile;
+                _deepenMode = _snapshot.CanDeepenRecommended && _snapshot.CpuMatch != null && _snapshot.CpuMatch.Matches;
+                _resumeInterruptedMode = false;
+            }
             if (_experienceToggle != null)
             {
                 _experienceToggle.IsExpert = IsExpertMode();
@@ -719,6 +842,7 @@ namespace Undervolty.App
             _wizardTitleFont = DarkTheme.CreateFont(26f, FontStyle.Bold);
             _wizardSubFont = DarkTheme.CreateFont(13.5f, FontStyle.Regular);
             _wizardCtaFont = DarkTheme.CreateFont(14.5f, FontStyle.Bold);
+            _simpleHeroPctFont = DarkTheme.CreateFont(34f, FontStyle.Bold);
 
             Text = StateService.BuildMainWindowTitle(null);
             BackColor = DarkTheme.BgCanvas;
@@ -2877,9 +3001,10 @@ namespace Undervolty.App
         private bool ShouldShowTab1BannerInSimpleMode()
         {
             if (_snapshot == null) return false;
-            if (!_snapshot.IsRunActive && !string.IsNullOrEmpty(_tab1TransientBannerText)) return true;
+            // In Simple Running Live mode, status & cooldown are shown directly inside the calm Live Progress card
+            if (_snapshot.IsRunActive) return false;
+            if (!string.IsNullOrEmpty(_tab1TransientBannerText)) return true;
             if (_snapshot.State != null && _snapshot.State.HasState && _snapshot.CpuMatch != null && !_snapshot.CpuMatch.Matches) return true;
-            if (_snapshot.IsRunActive) return true;
             if (_snapshot.HealthState == TrayHealthState.Aborted) return true;
             if (IsInterruptedResumableState()) return true;
             if (_snapshot.AdvisorReport != null && _snapshot.AdvisorReport.NeedsAnyBiosChange) return true;
@@ -3046,18 +3171,33 @@ namespace Undervolty.App
                 _coreMatrix.Size = new Size(1040, expert ? 340 : 352);
             }
 
-            // Tab 1 (Tune): Simple (4 clean time-span cards, no green top banner/VfCard clutter, spacious Progress+QR) vs Expert
-            bool showBanner = expert || ShouldShowTab1BannerInSimpleMode();
-            if (_tuneBannerPanel != null)
-            {
-                _tuneBannerPanel.Visible = showBanner;
-            }
-            int cardsTop = showBanner ? 58 : 4;
-            int cardH = expert ? 152 : 148;
+            // Tab 1 (Tune): Calm Simple Mode (Idle 4-card picker + CTA + Phone QR; Running Live dedicated focus) vs Full Expert Mode
+            ApplyTab1ExperienceLayout(expert);
 
-            if (_speedCards != null && _speedCards.Length == 4)
+            // Tab 2 (Profiles): Clean Saved-Tune Cards + Slim 1-Row Auto Cloud Backup Bar in Simple vs Full 8-Col Vault & Cloud Panel in Expert
+            ApplyTab2ExperienceLayout(expert);
+
+            // Tab 3 (BIOS Guide in Simple vs BIOS & Unlocks in Expert)
+            ApplyTab3ExperienceLayout(expert);
+        }
+
+        private void ApplyTab1ExperienceLayout(bool expert)
+        {
+            bool isRunActive = _snapshot != null && _snapshot.IsRunActive;
+
+            if (expert)
             {
-                if (expert)
+                if (_tuneBannerPanel != null)
+                {
+                    _tuneBannerPanel.Location = new Point(0, 0);
+                    _tuneBannerPanel.Size = new Size(1040, 50);
+                    _tuneBannerPanel.Visible = true;
+                }
+                if (_simpleTuneHeaderPanel != null) _simpleTuneHeaderPanel.Visible = false;
+                if (_simpleTuneCtaCard != null) _simpleTuneCtaCard.Visible = false;
+                if (_btnSimpleStopRun != null) _btnSimpleStopRun.Visible = false;
+
+                if (_speedCards != null && _speedCards.Length == 4)
                 {
                     _speedCards[0].DisplayTitle = "Express";
                     _speedCards[0].DurationText = "~25-35 min";
@@ -3075,29 +3215,233 @@ namespace Undervolty.App
                     _speedCards[3].DurationText = "~5-6 days";
                     _speedCards[3].BufferText = "+1 CO Maximum";
                     _speedCards[3].DescriptionText = "Enthusiast 42h thermal & idle soak.";
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        _speedCards[i].SimpleMode = false;
+                        _speedCards[i].IsCompletedLocked = false;
+                        _speedCards[i].IsCurrentActiveTier = false;
+                        _speedCards[i].Visible = true;
+                        _speedCards[i].Location = new Point(i * 263, 58);
+                        _speedCards[i].Size = new Size(i == 3 ? 251 : 249, 152);
+                        _speedCards[i].Invalidate();
+                    }
                 }
-                else
+
+                if (_siliconVfCard != null)
                 {
-                    _speedCards[0].DisplayTitle = "Quick";
-                    _speedCards[0].DurationText = "~30 min";
-                    _speedCards[0].BufferText = string.Empty;
-                    _speedCards[0].DescriptionText = "Fast safe boost";
-                    _speedCards[1].DisplayTitle = "Standard";
-                    _speedCards[1].DurationText = "~2 hours";
-                    _speedCards[1].BufferText = string.Empty;
-                    _speedCards[1].DescriptionText = "Best for daily gaming";
-                    _speedCards[2].DisplayTitle = "Overnight";
-                    _speedCards[2].DurationText = "~8 hours";
-                    _speedCards[2].BufferText = string.Empty;
-                    _speedCards[2].DescriptionText = "Deep tune while you sleep";
-                    _speedCards[3].DisplayTitle = "Full Week";
-                    _speedCards[3].DurationText = "~5 days";
-                    _speedCards[3].BufferText = string.Empty;
-                    _speedCards[3].DescriptionText = "Maximum marathon test";
+                    _siliconVfCard.Visible = true;
+                    _siliconVfCard.Location = new Point(0, 218);
+                    _siliconVfCard.Size = new Size(1040, 78);
+                    if (_btnVfBclkMinus != null) _btnVfBclkMinus.Visible = true;
+                    if (_btnVfBclkLive != null) _btnVfBclkLive.Visible = true;
+                    if (_btnVfBclkPlus != null) _btnVfBclkPlus.Visible = true;
+                    if (_btnVfSweetSpot != null) _btnVfSweetSpot.Visible = true;
+                    if (_btnSmartSeedToggle != null) _btnSmartSeedToggle.Visible = true;
+                    _siliconVfCard.Invalidate();
                 }
+
+                if (_tuneOptionsCard != null)
+                {
+                    _tuneOptionsCard.Visible = true;
+                    _tuneOptionsCard.Location = new Point(0, 304);
+                    _tuneOptionsCard.Size = new Size(1040, 64);
+                    if (_btnRunAbBench != null) _btnRunAbBench.Visible = true;
+                    if (_btnModeDeepen != null)
+                    {
+                        _btnModeDeepen.Visible = true;
+                        _btnModeDeepen.Location = new Point(16, 13);
+                        _btnModeDeepen.Size = new Size(204, 38);
+                    }
+                    if (_btnModeFresh != null)
+                    {
+                        _btnModeFresh.Visible = true;
+                        _btnModeFresh.Location = new Point(228, 13);
+                        _btnModeFresh.Size = new Size(150, 38);
+                    }
+                    if (_btnRunAbBench != null)
+                    {
+                        _btnRunAbBench.Location = new Point(386, 13);
+                        _btnRunAbBench.Size = new Size(154, 38);
+                    }
+                    if (_btnLaunchTune != null)
+                    {
+                        _btnLaunchTune.Location = new Point(550, 12);
+                        _btnLaunchTune.Size = new Size(180, 40);
+                    }
+                    if (_btnStopRun != null)
+                    {
+                        _btnStopRun.Text = "Stop Active Run";
+                        _btnStopRun.Location = new Point(738, 12);
+                        _btnStopRun.Size = new Size(138, 40);
+                    }
+                    if (_btnOpenWebCharts != null)
+                    {
+                        _btnOpenWebCharts.Location = new Point(884, 12);
+                        _btnOpenWebCharts.Size = new Size(140, 40);
+                    }
+                }
+
+                if (_liveProgressCard != null)
+                {
+                    _liveProgressCard.Visible = true;
+                    _liveProgressCard.Location = new Point(0, 378);
+                    _liveProgressCard.Size = new Size(766, 198);
+                    if (_eventsListBox != null)
+                    {
+                        _eventsListBox.Visible = true;
+                        _eventsListBox.Location = new Point(16, 72);
+                        _eventsListBox.Size = new Size(734, 114);
+                    }
+                    _liveProgressCard.Invalidate();
+                }
+
+                if (_lanQrCard != null)
+                {
+                    _lanQrCard.Visible = true;
+                    _lanQrCard.Location = new Point(780, 378);
+                    _lanQrCard.Size = new Size(260, 198);
+                    if (_lanQrDisplay != null)
+                    {
+                        _lanQrDisplay.Location = new Point(74, 28);
+                        _lanQrDisplay.Size = new Size(112, 112);
+                    }
+                    if (_lblLanQrUrl != null)
+                    {
+                        _lblLanQrUrl.Visible = true;
+                        _lblLanQrUrl.Location = new Point(8, 142);
+                        _lblLanQrUrl.Size = new Size(244, 20);
+                    }
+                    if (_btnCopyLanQrUrl != null)
+                    {
+                        _btnCopyLanQrUrl.Text = "Copy Phone Link";
+                        _btnCopyLanQrUrl.Location = new Point(38, 164);
+                        _btnCopyLanQrUrl.Size = new Size(184, 28);
+                    }
+                    _lanQrCard.Invalidate();
+                }
+                return;
+            }
+
+            // Simple Mode: hide all Expert-only controls cleanly
+            if (_siliconVfCard != null)
+            {
+                _siliconVfCard.Visible = false;
+                _siliconVfCard.Size = new Size(0, 0);
+            }
+            if (_tuneOptionsCard != null) _tuneOptionsCard.Visible = false;
+            if (_btnRunAbBench != null) _btnRunAbBench.Visible = false;
+            if (_eventsListBox != null) _eventsListBox.Visible = false;
+
+            if (isRunActive)
+            {
+                // SIMPLE MODE VIEW 2: CALM LIVE RUNNING FOCUS (Left Progress Card + Right Dedicated Phone Monitor Card)
+                if (_tuneBannerPanel != null) _tuneBannerPanel.Visible = false;
+                if (_simpleTuneHeaderPanel != null) _simpleTuneHeaderPanel.Visible = false;
+                if (_simpleTuneCtaCard != null) _simpleTuneCtaCard.Visible = false;
+                if (_speedCards != null)
+                {
+                    for (int i = 0; i < _speedCards.Length; i++)
+                    {
+                        if (_speedCards[i] != null) _speedCards[i].Visible = false;
+                    }
+                }
+
+                if (_liveProgressCard != null)
+                {
+                    _liveProgressCard.Location = new Point(0, 18);
+                    _liveProgressCard.Size = new Size(684, 466);
+                    _liveProgressCard.Visible = true;
+                    if (_btnSimpleStopRun != null)
+                    {
+                        _btnSimpleStopRun.Visible = true;
+                        _btnSimpleStopRun.Location = new Point(26, 398);
+                        _btnSimpleStopRun.Size = new Size(274, 42);
+                    }
+                    _liveProgressCard.Invalidate();
+                }
+
+                if (_lanQrCard != null)
+                {
+                    _lanQrCard.Location = new Point(700, 18);
+                    _lanQrCard.Size = new Size(340, 466);
+                    _lanQrCard.Visible = true;
+                    if (_lanQrDisplay != null)
+                    {
+                        _lanQrDisplay.Location = new Point(58, 102);
+                        _lanQrDisplay.Size = new Size(224, 224);
+                    }
+                    if (_lblLanQrUrl != null)
+                    {
+                        _lblLanQrUrl.Visible = true;
+                        _lblLanQrUrl.Location = new Point(16, 344);
+                        _lblLanQrUrl.Size = new Size(308, 22);
+                    }
+                    if (_btnCopyLanQrUrl != null)
+                    {
+                        _btnCopyLanQrUrl.Text = "Copy Phone Link";
+                        _btnCopyLanQrUrl.Location = new Point(28, 384);
+                        _btnCopyLanQrUrl.Size = new Size(284, 42);
+                    }
+                    _lanQrCard.Invalidate();
+                }
+                return;
+            }
+
+            // SIMPLE MODE VIEW 1: CALM IDLE / EXISTING-TUNE PICKER (Header Pill + 4 Clean Cards + CTA & Phone QR Row)
+            bool showBanner = ShouldShowTab1BannerInSimpleMode();
+            if (_tuneBannerPanel != null)
+            {
+                _tuneBannerPanel.Location = new Point(0, 0);
+                _tuneBannerPanel.Size = new Size(1040, 48);
+                _tuneBannerPanel.Visible = showBanner;
+            }
+            if (_liveProgressCard != null) _liveProgressCard.Visible = false;
+            if (_btnSimpleStopRun != null) _btnSimpleStopRun.Visible = false;
+
+            int headerY = showBanner ? 58 : 4;
+            if (_simpleTuneHeaderPanel != null)
+            {
+                _simpleTuneHeaderPanel.Location = new Point(0, headerY);
+                _simpleTuneHeaderPanel.Size = new Size(1040, 44);
+                _simpleTuneHeaderPanel.Visible = true;
+                if (_btnSimpleModeDeepen != null)
+                {
+                    _btnSimpleModeDeepen.Location = new Point(686, 4);
+                    _btnSimpleModeDeepen.Size = new Size(204, 36);
+                }
+                if (_btnSimpleModeFresh != null)
+                {
+                    _btnSimpleModeFresh.Location = new Point(896, 4);
+                    _btnSimpleModeFresh.Size = new Size(138, 36);
+                }
+                _simpleTuneHeaderPanel.Invalidate();
+            }
+
+            int cardsTop = headerY + 54;
+            int cardH = showBanner ? 216 : 244;
+            if (_speedCards != null && _speedCards.Length == 4)
+            {
+                _speedCards[0].DisplayTitle = "Quick";
+                _speedCards[0].DurationText = "~30 min";
+                _speedCards[0].BufferText = string.Empty;
+                _speedCards[0].DescriptionText = "Fast safe boost";
+                _speedCards[1].DisplayTitle = "Standard";
+                _speedCards[1].DurationText = "~2 hours";
+                _speedCards[1].BufferText = string.Empty;
+                _speedCards[1].DescriptionText = "Best for daily gaming";
+                _speedCards[2].DisplayTitle = "Overnight";
+                _speedCards[2].DurationText = "~8 hours";
+                _speedCards[2].BufferText = string.Empty;
+                _speedCards[2].DescriptionText = "Deep tune while you sleep";
+                _speedCards[3].DisplayTitle = "Full Week";
+                _speedCards[3].DurationText = "~5 days";
+                _speedCards[3].BufferText = string.Empty;
+                _speedCards[3].DescriptionText = "Maximum marathon test";
 
                 for (int i = 0; i < 4; i++)
                 {
+                    _speedCards[i].SimpleMode = true;
                     _speedCards[i].Visible = true;
                     _speedCards[i].Location = new Point(i * 263, cardsTop);
                     _speedCards[i].Size = new Size(i == 3 ? 251 : 249, cardH);
@@ -3105,127 +3449,151 @@ namespace Undervolty.App
                 }
             }
 
-            if (_siliconVfCard != null)
+            int bottomRowY = cardsTop + cardH + 18;
+            int bottomRowH = 160;
+            if (_simpleTuneCtaCard != null)
             {
-                _siliconVfCard.Visible = expert;
-                _siliconVfCard.Location = new Point(0, 218);
-                _siliconVfCard.Size = new Size(1040, 78);
-                if (_btnVfBclkMinus != null) _btnVfBclkMinus.Visible = expert;
-                if (_btnVfBclkLive != null) _btnVfBclkLive.Visible = expert;
-                if (_btnVfBclkPlus != null) _btnVfBclkPlus.Visible = expert;
-                if (_btnVfSweetSpot != null) _btnVfSweetSpot.Visible = expert;
-                if (_btnSmartSeedToggle != null) _btnSmartSeedToggle.Visible = expert;
-                _siliconVfCard.Invalidate();
+                _simpleTuneCtaCard.Location = new Point(0, bottomRowY);
+                _simpleTuneCtaCard.Size = new Size(684, bottomRowH);
+                _simpleTuneCtaCard.Visible = true;
+                if (_btnSimpleLaunchTune != null)
+                {
+                    _btnSimpleLaunchTune.Location = new Point(432, 56);
+                    _btnSimpleLaunchTune.Size = new Size(230, 48);
+                }
+                _simpleTuneCtaCard.Invalidate();
             }
 
-            int optionsY = expert ? 304 : (cardsTop + cardH + 12);
-            if (_tuneOptionsCard != null)
-            {
-                _tuneOptionsCard.Location = new Point(0, optionsY);
-                if (_btnRunAbBench != null) _btnRunAbBench.Visible = expert;
-                if (expert)
-                {
-                    _btnModeDeepen.Visible = true;
-                    _btnModeFresh.Visible = true;
-                    _btnStopRun.Text = "Stop Active Run";
-                    _btnModeDeepen.Location = new Point(16, 13);
-                    _btnModeDeepen.Size = new Size(204, 38);
-                    _btnModeFresh.Location = new Point(228, 13);
-                    _btnModeFresh.Size = new Size(150, 38);
-                    _btnRunAbBench.Location = new Point(386, 13);
-                    _btnRunAbBench.Size = new Size(154, 38);
-                    _btnLaunchTune.Location = new Point(550, 12);
-                    _btnLaunchTune.Size = new Size(180, 40);
-                    _btnStopRun.Location = new Point(738, 12);
-                    _btnStopRun.Size = new Size(138, 40);
-                    _btnOpenWebCharts.Location = new Point(884, 12);
-                    _btnOpenWebCharts.Size = new Size(140, 40);
-                }
-                else
-                {
-                    _btnStopRun.Text = "■ Stop";
-                    LayoutSimpleTuneActionBar();
-                }
-            }
-
-            int bottomY = optionsY + 74;
-            int bottomH = Math.Max(180, 576 - bottomY);
-            if (_liveProgressCard != null)
-            {
-                _liveProgressCard.Location = new Point(0, bottomY);
-                _liveProgressCard.Size = new Size(766, bottomH);
-                if (_eventsListBox != null)
-                {
-                    _eventsListBox.Location = new Point(16, 72);
-                    _eventsListBox.Size = new Size(734, Math.Max(100, bottomH - 84));
-                }
-                _liveProgressCard.Invalidate();
-            }
             if (_lanQrCard != null)
             {
-                _lanQrCard.Location = new Point(780, bottomY);
-                _lanQrCard.Size = new Size(260, bottomH);
-                int qrSize = expert ? 112 : Math.Min(172, Math.Max(120, bottomH - 122));
-                int qrTop = expert ? 28 : Math.Max(34, (bottomH - qrSize - 68) / 2 + 12);
+                _lanQrCard.Location = new Point(700, bottomRowY);
+                _lanQrCard.Size = new Size(340, bottomRowH);
+                _lanQrCard.Visible = true;
                 if (_lanQrDisplay != null)
                 {
-                    _lanQrDisplay.Location = new Point((260 - qrSize) / 2, qrTop);
-                    _lanQrDisplay.Size = new Size(qrSize, qrSize);
+                    _lanQrDisplay.Location = new Point(18, 22);
+                    _lanQrDisplay.Size = new Size(116, 116);
                 }
-                if (_lblLanQrUrl != null) _lblLanQrUrl.Location = new Point(8, qrTop + qrSize + 8);
-                if (_btnCopyLanQrUrl != null) _btnCopyLanQrUrl.Location = new Point(38, Math.Min(bottomH - 38, qrTop + qrSize + 32));
+                if (_lblLanQrUrl != null) _lblLanQrUrl.Visible = false;
+                if (_btnCopyLanQrUrl != null)
+                {
+                    _btnCopyLanQrUrl.Text = "Copy Phone Link";
+                    _btnCopyLanQrUrl.Location = new Point(148, 108);
+                    _btnCopyLanQrUrl.Size = new Size(174, 32);
+                }
                 _lanQrCard.Invalidate();
             }
-
-            // Tab 3 (BIOS Guide in Simple vs BIOS & Unlocks in Expert)
-            ApplyTab3ExperienceLayout(expert);
         }
 
-        private void LayoutSimpleTuneActionBar()
+        private void ApplyTab2ExperienceLayout(bool expert)
         {
-            if (_tuneOptionsCard == null || _btnLaunchTune == null || _btnStopRun == null || _btnOpenWebCharts == null) return;
-            bool canResume = CanResumeSelectedProfile();
-            bool canDeepen = !canResume && CanDeepenSelectedProfile();
-            bool hasPrior = _snapshot != null && _snapshot.State != null && _snapshot.State.HasState;
-
-            if (canResume || canDeepen)
+            if (_profileVaultControl != null)
             {
-                _btnModeDeepen.Visible = true;
-                _btnModeFresh.Visible = true;
-                _btnModeDeepen.Location = new Point(16, 13);
-                _btnModeDeepen.Size = new Size(192, 38);
-                _btnModeFresh.Location = new Point(216, 13);
-                _btnModeFresh.Size = new Size(128, 38);
-                _btnLaunchTune.Location = new Point(360, 12);
-                _btnLaunchTune.Size = new Size(272, 40);
-                _btnStopRun.Location = new Point(644, 12);
-                _btnStopRun.Size = new Size(124, 40);
-                _btnOpenWebCharts.Location = new Point(852, 12);
-                _btnOpenWebCharts.Size = new Size(172, 40);
+                _profileVaultControl.SimpleMode = !expert;
             }
-            else if (hasPrior)
+
+            if (expert)
             {
-                _btnModeDeepen.Visible = false;
-                _btnModeFresh.Visible = true;
-                _btnLaunchTune.Location = new Point(16, 12);
-                _btnLaunchTune.Size = new Size(268, 40);
-                _btnStopRun.Location = new Point(296, 12);
-                _btnStopRun.Size = new Size(124, 40);
-                _btnModeFresh.Location = new Point(432, 13);
-                _btnModeFresh.Size = new Size(134, 38);
-                _btnOpenWebCharts.Location = new Point(852, 12);
-                _btnOpenWebCharts.Size = new Size(172, 40);
+                if (_vaultActionCard != null)
+                {
+                    _vaultActionCard.Location = new Point(0, 0);
+                    _vaultActionCard.Size = new Size(1040, 64);
+                    _vaultActionCard.Invalidate();
+                }
+                if (_btnVaultSaveCurrent != null)
+                {
+                    _btnVaultSaveCurrent.Text = "Save Current as Profile...";
+                    _btnVaultSaveCurrent.Location = new Point(412, 14);
+                    _btnVaultSaveCurrent.Size = new Size(198, 36);
+                }
+                if (_btnVaultImport != null) _btnVaultImport.Visible = true;
+                if (_btnVaultExport != null) _btnVaultExport.Visible = true;
+                if (_btnVaultRefresh != null) _btnVaultRefresh.Visible = true;
+
+                if (_profileVaultControl != null)
+                {
+                    _profileVaultControl.Location = new Point(0, 74);
+                    _profileVaultControl.Size = new Size(1040, 320);
+                    _profileVaultControl.Invalidate();
+                }
+
+                if (_cloudVaultCard != null)
+                {
+                    _cloudVaultCard.Location = new Point(0, 404);
+                    _cloudVaultCard.Size = new Size(1040, 174);
+                    _cloudVaultCard.Invalidate();
+                }
+                if (_btnCloudConsentToggle != null)
+                {
+                    _btnCloudConsentToggle.ShowToggleSwitch = false;
+                    _btnCloudConsentToggle.Font = _smallFont;
+                    _btnCloudConsentToggle.Location = new Point(16, 84);
+                    _btnCloudConsentToggle.Size = new Size(248, 30);
+                }
+                if (_lblVaultStatus != null) _lblVaultStatus.Visible = true;
+                if (_btnCloudCheck != null)
+                {
+                    _btnCloudCheck.Text = "Check / Restore Cloud Backups";
+                    _btnCloudCheck.IsPrimary = true;
+                    _btnCloudCheck.Location = new Point(16, 124);
+                    _btnCloudCheck.Size = new Size(206, 36);
+                }
+                if (_btnCloudSyncAll != null) _btnCloudSyncAll.Visible = true;
+                if (_btnCloudDelete != null) _btnCloudDelete.Visible = true;
+                if (_cloudBackupsList != null) _cloudBackupsList.Visible = true;
             }
             else
             {
-                _btnModeDeepen.Visible = false;
-                _btnModeFresh.Visible = false;
-                _btnLaunchTune.Location = new Point(16, 12);
-                _btnLaunchTune.Size = new Size(280, 40);
-                _btnStopRun.Location = new Point(308, 12);
-                _btnStopRun.Size = new Size(128, 40);
-                _btnOpenWebCharts.Location = new Point(852, 12);
-                _btnOpenWebCharts.Size = new Size(172, 40);
+                // SIMPLE MODE: My Saved Tunes header + Spacious Saved-Tune Cards + Slim 1-Row Auto Cloud Backup Bar
+                if (_vaultActionCard != null)
+                {
+                    _vaultActionCard.Location = new Point(0, 0);
+                    _vaultActionCard.Size = new Size(1040, 58);
+                    _vaultActionCard.Invalidate();
+                }
+                if (_btnVaultSaveCurrent != null)
+                {
+                    _btnVaultSaveCurrent.Text = "+ Save Current Tune";
+                    _btnVaultSaveCurrent.Location = new Point(834, 11);
+                    _btnVaultSaveCurrent.Size = new Size(190, 36);
+                }
+                if (_btnVaultImport != null) _btnVaultImport.Visible = false;
+                if (_btnVaultExport != null) _btnVaultExport.Visible = false;
+                if (_btnVaultRefresh != null) _btnVaultRefresh.Visible = false;
+
+                if (_profileVaultControl != null)
+                {
+                    _profileVaultControl.Location = new Point(0, 68);
+                    _profileVaultControl.Size = new Size(1040, 412);
+                    _profileVaultControl.Invalidate();
+                }
+
+                if (_cloudVaultCard != null)
+                {
+                    _cloudVaultCard.Location = new Point(0, 490);
+                    _cloudVaultCard.Size = new Size(1040, 86);
+                    _cloudVaultCard.Invalidate();
+                }
+                if (_btnCloudConsentToggle != null)
+                {
+                    _btnCloudConsentToggle.ShowToggleSwitch = true;
+                    _btnCloudConsentToggle.Font = _btnFont;
+                    _btnCloudConsentToggle.Text = "Auto Backup";
+                    _btnCloudConsentToggle.Location = new Point(734, 23);
+                    _btnCloudConsentToggle.Size = new Size(164, 40);
+                }
+                if (_lblVaultStatus != null) _lblVaultStatus.Visible = false;
+                if (_btnCloudCheck != null)
+                {
+                    _btnCloudCheck.Text = "Restore...";
+                    _btnCloudCheck.IsPrimary = false;
+                    _btnCloudCheck.AccentColor = DarkTheme.AccentCyan;
+                    _btnCloudCheck.Location = new Point(908, 23);
+                    _btnCloudCheck.Size = new Size(114, 40);
+                }
+                if (_btnCloudSyncAll != null) _btnCloudSyncAll.Visible = false;
+                if (_btnCloudDelete != null) _btnCloudDelete.Visible = false;
+                if (_cloudBackupsList != null) _cloudBackupsList.Visible = false;
             }
         }
 
@@ -3422,7 +3790,41 @@ namespace Undervolty.App
             _lblTuneBanner.Click += OnTuneBannerClicked;
             _tuneBannerPanel.Controls.Add(_lblTuneBanner);
 
-            // 4 Speed Profile Cards (y = 58..210)
+            // Simple Mode Header Row (Active Tune pill on left, Deepen / Start Fresh segmented toggle on right)
+            _simpleTuneHeaderPanel = new DoubleBufferedPanel();
+            _simpleTuneHeaderPanel.Location = new Point(0, 4);
+            _simpleTuneHeaderPanel.Size = new Size(1040, 44);
+            _simpleTuneHeaderPanel.Visible = false;
+            _simpleTuneHeaderPanel.Paint += PaintSimpleTuneHeaderPanel;
+            _tab1Panel.Controls.Add(_simpleTuneHeaderPanel);
+
+            _btnSimpleModeDeepen = new PillButton();
+            _btnSimpleModeDeepen.Text = "Deepen Current Tune";
+            _btnSimpleModeDeepen.Font = _btnFont;
+            _btnSimpleModeDeepen.AccentColor = DarkTheme.AccentGreen;
+            _btnSimpleModeDeepen.CornerRadius = 8;
+            _btnSimpleModeDeepen.Location = new Point(686, 4);
+            _btnSimpleModeDeepen.Size = new Size(204, 36);
+            _btnSimpleModeDeepen.Click += delegate
+            {
+                SetSimpleTuneModeForTest(false);
+            };
+            _simpleTuneHeaderPanel.Controls.Add(_btnSimpleModeDeepen);
+
+            _btnSimpleModeFresh = new PillButton();
+            _btnSimpleModeFresh.Text = "Start Fresh";
+            _btnSimpleModeFresh.Font = _btnFont;
+            _btnSimpleModeFresh.AccentColor = DarkTheme.AccentCyan;
+            _btnSimpleModeFresh.CornerRadius = 8;
+            _btnSimpleModeFresh.Location = new Point(896, 4);
+            _btnSimpleModeFresh.Size = new Size(138, 36);
+            _btnSimpleModeFresh.Click += delegate
+            {
+                SetSimpleTuneModeForTest(true);
+            };
+            _simpleTuneHeaderPanel.Controls.Add(_btnSimpleModeFresh);
+
+            // 4 Speed Profile Cards (y = 58..210 in Expert, centered Simple cards in Simple Idle)
             string[,] defs = new string[,]
             {
                 { "Express",   "~25-35 min (6-8C)", "+2 CO Safety Buffer", "Fast per-core discovery & PBO tune. Ideal first pass or new CPU check." },
@@ -3442,7 +3844,11 @@ namespace Undervolty.App
                 card.DescriptionText = defs[i, 3];
                 card.Location = new Point(i * 263, 58);
                 card.Size = new Size(i == 3 ? 251 : 249, 152);
-                card.Click += delegate { SelectTuneProfile(key); };
+                card.Click += delegate
+                {
+                    if (!IsExpertMode() && card.IsCompletedLocked) return;
+                    SelectTuneProfile(key);
+                };
                 _speedCards[i] = card;
                 _tab1Panel.Controls.Add(card);
             }
@@ -3659,12 +4065,50 @@ namespace Undervolty.App
             };
             _tuneOptionsCard.Controls.Add(_btnOpenWebCharts);
 
-            // Live Progress & Recent Events Card (left, x = 0..766, y = 376..576)
+            // Simple Mode Idle CTA Card (left, x = 0..684)
+            _simpleTuneCtaCard = new DoubleBufferedPanel();
+            _simpleTuneCtaCard.Location = new Point(0, 320);
+            _simpleTuneCtaCard.Size = new Size(684, 160);
+            _simpleTuneCtaCard.Visible = false;
+            _simpleTuneCtaCard.Paint += PaintSimpleTuneCtaCard;
+            _tab1Panel.Controls.Add(_simpleTuneCtaCard);
+
+            _btnSimpleLaunchTune = new PillButton();
+            _btnSimpleLaunchTune.Text = "▶ Start Standard";
+            _btnSimpleLaunchTune.Font = _btnFont;
+            _btnSimpleLaunchTune.IsPrimary = true;
+            _btnSimpleLaunchTune.AccentColor = DarkTheme.AccentCyan;
+            _btnSimpleLaunchTune.CornerRadius = 9;
+            _btnSimpleLaunchTune.Location = new Point(432, 56);
+            _btnSimpleLaunchTune.Size = new Size(230, 48);
+            _btnSimpleLaunchTune.Click += delegate
+            {
+                if (!IsExpertMode() && IsSimpleTuneMaxDepthSelected())
+                {
+                    SelectTab(0);
+                    return;
+                }
+                OnLaunchTuneClicked(_btnSimpleLaunchTune, EventArgs.Empty);
+            };
+            _simpleTuneCtaCard.Controls.Add(_btnSimpleLaunchTune);
+
+            // Live Progress & Recent Events Card (left, x = 0..766 in Expert; 0..684 calm live focus in Simple Running)
             _liveProgressCard = new DoubleBufferedPanel();
             _liveProgressCard.Location = new Point(0, 376);
             _liveProgressCard.Size = new Size(766, 200);
             _liveProgressCard.Paint += PaintLiveProgressCard;
             _tab1Panel.Controls.Add(_liveProgressCard);
+
+            _btnSimpleStopRun = new PillButton();
+            _btnSimpleStopRun.Text = "■ Pause & Reset to Safe Stock";
+            _btnSimpleStopRun.Font = _btnFont;
+            _btnSimpleStopRun.AccentColor = DarkTheme.AccentRed;
+            _btnSimpleStopRun.CornerRadius = 9;
+            _btnSimpleStopRun.Location = new Point(26, 398);
+            _btnSimpleStopRun.Size = new Size(274, 42);
+            _btnSimpleStopRun.Visible = false;
+            _btnSimpleStopRun.Click += OnStopRunClicked;
+            _liveProgressCard.Controls.Add(_btnSimpleStopRun);
 
             _eventsListBox = new ListBox();
             _eventsListBox.Location = new Point(16, 72);
@@ -4082,6 +4526,207 @@ namespace Undervolty.App
             }
         }
 
+        private bool IsSimpleTuneMaxDepthSelected()
+        {
+            if (!HasExistingMatchingCompletedTune()) return false;
+            if (IsInterruptedResumableState()) return false;
+            if (!_deepenMode) return false;
+            return StateService.GetProfileRank(_snapshot.State.ProfileName) >= 4;
+        }
+
+        private void PaintSimpleTuneHeaderPanel(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            bool hasExisting = HasExistingMatchingCompletedTune();
+            bool isInterrupted = IsInterruptedResumableState();
+
+            if (hasExisting)
+            {
+                string pillText = "✓ Active: " + FormatExistingTuneSummary();
+                Size sz = TextRenderer.MeasureText(g, pillText, _badgeFont, new Size(540, 30), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int pw = Math.Min(560, Math.Max(190, sz.Width + 28));
+                Rectangle pillRect = new Rectangle(0, 6, pw, 32);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(24, DarkTheme.AccentGreen)))
+                using (Pen pp = new Pen(Color.FromArgb(150, DarkTheme.AccentGreen), 1.2f))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRect, 16);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRect, 16);
+                }
+                DarkTheme.DrawCenteredPillText(g, pillText, _badgeFont, pillRect, DarkTheme.AccentGreen, TextFormatFlags.EndEllipsis);
+            }
+            else if (isInterrupted)
+            {
+                string pausedText = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "⏸ Paused {0} Tune — Progress Saved",
+                    FormatWizardSpanName(_snapshot != null && _snapshot.State != null ? _snapshot.State.ProfileName : "Standard"));
+                Size sz = TextRenderer.MeasureText(g, pausedText, _badgeFont, new Size(540, 30), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int pw = Math.Min(560, Math.Max(220, sz.Width + 28));
+                Rectangle pillRect = new Rectangle(0, 6, pw, 32);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(26, DarkTheme.AccentAmber)))
+                using (Pen pp = new Pen(Color.FromArgb(150, DarkTheme.AccentAmber), 1.2f))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRect, 16);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRect, 16);
+                }
+                DarkTheme.DrawCenteredPillText(g, pausedText, _badgeFont, pillRect, DarkTheme.AccentAmber, TextFormatFlags.EndEllipsis);
+            }
+            else
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "Pick How Long to Tune",
+                    _sectionTitleFont,
+                    new Rectangle(2, 2, 340, 22),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    "Choose any time span below — restarts happen automatically.",
+                    _smallFont,
+                    new Rectangle(2, 23, 560, 18),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            // Segmented container frame behind Deepen / Start Fresh toggle pills
+            if ((hasExisting || isInterrupted) && _btnSimpleModeDeepen != null && _btnSimpleModeDeepen.Visible)
+            {
+                Rectangle track = new Rectangle(680, 0, 359, 43);
+                using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
+                using (Pen tp = new Pen(DarkTheme.Border, 1))
+                {
+                    DarkTheme.FillRoundedRect(g, tb, track, 10);
+                    DarkTheme.DrawRoundedRect(g, tp, track, 10);
+                }
+            }
+        }
+
+        private void PaintSimpleTuneCtaCard(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Rectangle r = new Rectangle(0, 0, _simpleTuneCtaCard.Width - 1, _simpleTuneCtaCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 12);
+                DarkTheme.DrawRoundedRect(g, bp, r, 12);
+            }
+
+            string spanName = FormatWizardSpanName(_selectedTuneProfile);
+            bool canResume = CanResumeSelectedProfile();
+            bool hasExisting = HasExistingMatchingCompletedTune();
+            bool isMaxDepth = IsSimpleTuneMaxDepthSelected();
+            bool isDeepen = !canResume && _deepenMode && CanDeepenSelectedProfile();
+
+            string title;
+            string sub;
+            if (canResume && _resumeInterruptedMode)
+            {
+                title = "Ready to resume your " + spanName + " tune";
+                sub = "Picks up right where it paused — all completed progress stays saved.";
+            }
+            else if (isMaxDepth)
+            {
+                title = "Full Week tune is already complete";
+                sub = "You already have our deepest stability test. Switch to 'Start Fresh' above to re-run.";
+            }
+            else if (isDeepen)
+            {
+                title = "Ready to deepen to " + spanName;
+                sub = "PC may restart a few times — Undervolty resumes automatically.";
+            }
+            else if (hasExisting)
+            {
+                title = "Start fresh " + spanName + " tune (old tune stays saved)";
+                sub = "PC may restart a few times — Undervolty resumes automatically.";
+            }
+            else
+            {
+                title = "Ready to start " + spanName + " tune";
+                sub = "PC may restart a few times — Undervolty resumes automatically.";
+            }
+
+            int textW = 398;
+            TextRenderer.DrawText(
+                g,
+                title,
+                _wizardCtaFont,
+                new Rectangle(24, 34, textW, 28),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                sub,
+                _bodyFont,
+                new Rectangle(24, 66, textW, 42),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+
+            SiliconVfModel model = (_snapshot != null) ? _snapshot.SiliconModel : null;
+            if (model != null && model.HasHistory && !isMaxDepth)
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "✓ Smart Silicon Memory active — faster tuning with fewer restarts",
+                    _smallFont,
+                    new Rectangle(24, 118, textW, 20),
+                    DarkTheme.AccentGreen,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private static string FormatSimpleLiveActivityText(AppSnapshot snap)
+        {
+            if (snap == null || snap.State == null) return "Preparing tuning session...";
+            string stageLabel = StateService.ResolveDisplayStageLabel(snap);
+            if (StateService.IsRapidCooldownStage(stageLabel))
+            {
+                return "Brief safe cooldown before resuming";
+            }
+            string phase = snap.State.CurrentPhase ?? string.Empty;
+            if (phase.IndexOf("Phase0", StringComparison.OrdinalIgnoreCase) >= 0) return "Checking memory & baseline speed";
+            if (phase.IndexOf("Phase1", StringComparison.OrdinalIgnoreCase) >= 0) return "Measuring power & temperature headroom";
+            if (phase.IndexOf("Phase2", StringComparison.OrdinalIgnoreCase) >= 0) return "Finding each core's starting sweet spot";
+            if (phase.IndexOf("Phase3", StringComparison.OrdinalIgnoreCase) >= 0) return "Checking each core for full boost speed";
+            if (phase.IndexOf("Phase4", StringComparison.OrdinalIgnoreCase) >= 0) return "Testing each core individually";
+            if (phase.IndexOf("Phase5", StringComparison.OrdinalIgnoreCase) >= 0) return "Testing all cores working together";
+            if (phase.IndexOf("Phase6", StringComparison.OrdinalIgnoreCase) >= 0) return "Running long stability soak test";
+            if (phase.IndexOf("Phase7", StringComparison.OrdinalIgnoreCase) >= 0) return "Measuring final speed & finishing up";
+            return string.IsNullOrEmpty(stageLabel) ? "Tuning your processor safely" : stageLabel;
+        }
+
+        private static string FormatSimpleLatestEventLine(AppSnapshot snap)
+        {
+            if (snap != null && snap.RecentEvents != null && snap.RecentEvents.Count > 0)
+            {
+                for (int i = snap.RecentEvents.Count - 1; i >= 0; i--)
+                {
+                    LogEventEntry ev = snap.RecentEvents[i];
+                    if (ev != null && !string.IsNullOrWhiteSpace(ev.Message))
+                    {
+                        string clean = ev.Message.Trim();
+                        if (clean.Length > 105) clean = clean.Substring(0, 102).TrimEnd() + "...";
+                        if (!clean.EndsWith(".", StringComparison.Ordinal) &&
+                            !clean.EndsWith("!", StringComparison.Ordinal) &&
+                            !clean.EndsWith("?", StringComparison.Ordinal))
+                        {
+                            clean += ".";
+                        }
+                        return clean;
+                    }
+                }
+            }
+            return "Testing each core safely in the background.";
+        }
+
         private void PaintLanQrCard(object sender, PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -4095,8 +4740,47 @@ namespace Undervolty.App
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
             using (Pen bp = new Pen(isRunActive ? Color.FromArgb(145, DarkTheme.AccentCyan) : DarkTheme.Border, 1))
             {
-                DarkTheme.FillRoundedRect(g, bg, r, 10);
-                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+                DarkTheme.FillRoundedRect(g, bg, r, IsExpertMode() ? 10 : 12);
+                DarkTheme.DrawRoundedRect(g, bp, r, IsExpertMode() ? 10 : 12);
+            }
+
+            if (!IsExpertMode())
+            {
+                if (isRunActive)
+                {
+                    TextRenderer.DrawText(
+                        g,
+                        "Watch on Your Phone",
+                        _brandTitleFont,
+                        new Rectangle(16, 28, _lanQrCard.Width - 32, 28),
+                        DarkTheme.TextPrimary,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    TextRenderer.DrawText(
+                        g,
+                        "Same Wi-Fi — no app needed",
+                        _bodyFont,
+                        new Rectangle(16, 58, _lanQrCard.Width - 32, 22),
+                        DarkTheme.TextSecondary,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                }
+                else
+                {
+                    TextRenderer.DrawText(
+                        g,
+                        "Watch on Your Phone",
+                        _sectionTitleFont,
+                        new Rectangle(148, 28, 178, 24),
+                        DarkTheme.TextPrimary,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    TextRenderer.DrawText(
+                        g,
+                        "Scan once started to check progress remotely.",
+                        _smallFont,
+                        new Rectangle(148, 56, 178, 42),
+                        DarkTheme.TextSecondary,
+                        TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                }
+                return;
             }
 
             TextRenderer.DrawText(
@@ -4189,6 +4873,12 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            if (!IsExpertMode())
+            {
+                PaintSimpleLiveProgressCard(g);
+                return;
+            }
+
             Rectangle r = new Rectangle(0, 0, _liveProgressCard.Width - 1, _liveProgressCard.Height - 1);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
             using (Pen bp = new Pen(DarkTheme.Border, 1))
@@ -4254,6 +4944,157 @@ namespace Undervolty.App
             }
 
             TextRenderer.DrawText(g, "Recent Events", _smallFont, new Rectangle(16, 53, 200, 17), DarkTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private void PaintSimpleLiveProgressCard(Graphics g)
+        {
+            double pct = 0.0;
+            string activeProf = "Standard";
+            string etaText = "Estimating...";
+            bool isRapidCooldown = false;
+            if (_snapshot != null && (_snapshot.State.HasState || _snapshot.IsRunActive))
+            {
+                pct = Math.Max(0.0, Math.Min(100.0, _snapshot.State.Progress.PercentComplete));
+                activeProf = (_snapshot.IsRunActive && !string.IsNullOrEmpty(_snapshot.ActiveRunProfile))
+                    ? _snapshot.ActiveRunProfile
+                    : _snapshot.State.ProfileName;
+                if (!string.IsNullOrEmpty(_snapshot.State.Progress.EtaText))
+                {
+                    etaText = _snapshot.State.Progress.EtaText;
+                }
+                isRapidCooldown = _snapshot.IsRunActive && StateService.IsRapidCooldownStage(StateService.ResolveDisplayStageLabel(_snapshot));
+            }
+
+            Color accent = isRapidCooldown ? DarkTheme.AccentAmber : DarkTheme.AccentCyan;
+            Rectangle r = new Rectangle(0, 0, _liveProgressCard.Width - 1, _liveProgressCard.Height - 1);
+            using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
+            using (Pen bp = new Pen(Color.FromArgb(120, accent), 1))
+            {
+                DarkTheme.FillRoundedRect(g, bg, r, 12);
+                DarkTheme.DrawRoundedRect(g, bp, r, 12);
+            }
+
+            // Top row: Glowing TUNING LIVE pill + Active tune name on right
+            string statusPill = isRapidCooldown ? "● SAFE COOLDOWN" : "● TUNING LIVE";
+            Rectangle pillRect = new Rectangle(26, 26, isRapidCooldown ? 156 : 138, 28);
+            using (SolidBrush pb = new SolidBrush(Color.FromArgb(28, accent)))
+            using (Pen pp = new Pen(Color.FromArgb(165, accent), 1.2f))
+            {
+                DarkTheme.FillRoundedRect(g, pb, pillRect, 14);
+                DarkTheme.DrawRoundedRect(g, pp, pillRect, 14);
+            }
+            DarkTheme.DrawCenteredPillText(g, statusPill, _badgeFont, pillRect, accent);
+
+            string tuneLbl = FormatWizardSpanName(activeProf) + " Tune";
+            TextRenderer.DrawText(
+                g,
+                tuneLbl,
+                _btnFont,
+                new Rectangle(_liveProgressCard.Width - 240, 26, 214, 28),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            // Hero percentage + plain-English activity on left; Time left + ETA on right
+            string pctTxt = string.Format(CultureInfo.InvariantCulture, "{0:F0}%", pct);
+            TextRenderer.DrawText(
+                g,
+                pctTxt,
+                _simpleHeroPctFont,
+                new Rectangle(26, 86, 180, 44),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            string activityTxt = FormatSimpleLiveActivityText(_snapshot);
+            TextRenderer.DrawText(
+                g,
+                activityTxt,
+                _brandTitleFont,
+                new Rectangle(26, 134, 430, 28),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                "Time left",
+                _bodyFont,
+                new Rectangle(_liveProgressCard.Width - 220, 96, 194, 20),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            string cleanEta = etaText ?? string.Empty;
+            if (cleanEta.EndsWith(" left", StringComparison.OrdinalIgnoreCase))
+            {
+                cleanEta = cleanEta.Substring(0, cleanEta.Length - 5).Trim();
+            }
+            if (cleanEta.EndsWith(" remaining", StringComparison.OrdinalIgnoreCase))
+            {
+                cleanEta = cleanEta.Substring(0, cleanEta.Length - 10).Trim();
+            }
+            TextRenderer.DrawText(
+                g,
+                cleanEta,
+                _brandTitleFont,
+                new Rectangle(_liveProgressCard.Width - 220, 120, 194, 28),
+                accent,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            // Sleek 14px rounded progress bar
+            Rectangle barTrack = new Rectangle(26, 188, _liveProgressCard.Width - 52, 14);
+            using (SolidBrush tb = new SolidBrush(DarkTheme.BgInput))
+            using (Pen tbp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, tb, barTrack, 7);
+                DarkTheme.DrawRoundedRect(g, tbp, barTrack, 7);
+            }
+            int fillW = (int)Math.Round(barTrack.Width * (pct / 100.0));
+            if (fillW > 8)
+            {
+                Rectangle fillRect = new Rectangle(barTrack.X, barTrack.Y, fillW, barTrack.Height);
+                Color barEnd = isRapidCooldown ? Color.FromArgb(251, 191, 36) : DarkTheme.AccentGreen;
+                using (LinearGradientBrush lgb = new LinearGradientBrush(fillRect, accent, barEnd, LinearGradientMode.Horizontal))
+                {
+                    DarkTheme.FillRoundedRect(g, lgb, fillRect, 7);
+                }
+            }
+
+            // Calm single-box Latest summary (zero raw monospace log wall!)
+            Rectangle latestBox = new Rectangle(26, 228, _liveProgressCard.Width - 52, 96);
+            using (SolidBrush lb = new SolidBrush(DarkTheme.BgInput))
+            using (Pen lp = new Pen(DarkTheme.Border, 1))
+            {
+                DarkTheme.FillRoundedRect(g, lb, latestBox, 10);
+                DarkTheme.DrawRoundedRect(g, lp, latestBox, 10);
+            }
+            TextRenderer.DrawText(
+                g,
+                "LATEST UPDATE",
+                _badgeFont,
+                new Rectangle(latestBox.X + 16, latestBox.Y + 12, latestBox.Width - 32, 18),
+                accent,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                FormatSimpleLatestEventLine(_snapshot),
+                _bodyFont,
+                new Rectangle(latestBox.X + 16, latestBox.Y + 34, latestBox.Width - 32, 26),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                "Restarts are normal — Undervolty resumes automatically where it left off.",
+                _smallFont,
+                new Rectangle(latestBox.X + 16, latestBox.Y + 62, latestBox.Width - 32, 20),
+                DarkTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            // Bottom-right calm reassurance beside Stop button
+            TextRenderer.DrawText(
+                g,
+                "Progress stays saved",
+                _bodyFont,
+                new Rectangle(_liveProgressCard.Width - 230, 398, 204, 42),
+                DarkTheme.TextMuted,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         private void DrawEventItem(object sender, DrawItemEventArgs e)
@@ -4369,7 +5210,17 @@ namespace Undervolty.App
             _btnCloudCheck.AccentColor = DarkTheme.AccentCyan;
             _btnCloudCheck.Location = new Point(16, 124);
             _btnCloudCheck.Size = new Size(206, 36);
-            _btnCloudCheck.Click += delegate { TriggerCloudLookupAsync(); };
+            _btnCloudCheck.Click += delegate
+            {
+                if (!IsExpertMode())
+                {
+                    OpenSimpleCloudRestoreDialog();
+                }
+                else
+                {
+                    TriggerCloudLookupAsync();
+                }
+            };
             _cloudVaultCard.Controls.Add(_btnCloudCheck);
 
             _btnCloudSyncAll = new PillButton();
@@ -4403,6 +5254,25 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            if (!IsExpertMode())
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "My Saved Tunes",
+                    _brandTitleFont,
+                    new Rectangle(2, 4, 520, 26),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    "Switch between saved undervolts anytime.",
+                    _bodyFont,
+                    new Rectangle(2, 32, 620, 20),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
+            }
+
             Rectangle r = new Rectangle(0, 0, _vaultActionCard.Width - 1, _vaultActionCard.Height - 1);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
             using (Pen bp = new Pen(DarkTheme.Border, 1))
@@ -4428,6 +5298,23 @@ namespace Undervolty.App
             }
         }
 
+        private int CountBackedUpProfilesForSimpleBadge()
+        {
+            int fetchedCnt = (_fetchedCloudProfiles != null) ? _fetchedCloudProfiles.Count : 0;
+            int localSyncedCnt = 0;
+            if (_snapshot != null && _snapshot.SavedProfiles != null)
+            {
+                for (int i = 0; i < _snapshot.SavedProfiles.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(_snapshot.SavedProfiles[i].CloudSyncedUtc))
+                    {
+                        localSyncedCnt++;
+                    }
+                }
+            }
+            return Math.Max(fetchedCnt, localSyncedCnt);
+        }
+
         private void PaintCloudVaultCard(object sender, PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -4438,31 +5325,81 @@ namespace Undervolty.App
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
             using (Pen bp = new Pen(DarkTheme.Border, 1))
             {
-                DarkTheme.FillRoundedRect(g, bg, r, 10);
-                DarkTheme.DrawRoundedRect(g, bp, r, 10);
+                DarkTheme.FillRoundedRect(g, bg, r, IsExpertMode() ? 10 : 12);
+                DarkTheme.DrawRoundedRect(g, bp, r, IsExpertMode() ? 10 : 12);
+            }
+
+            bool optedIn = _snapshot != null && _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
+
+            if (!IsExpertMode())
+            {
+                int backedCount = CountBackedUpProfilesForSimpleBadge();
+                string titleTxt = "Automatic Cloud Backup";
+                Size titleSz = TextRenderer.MeasureText(g, titleTxt, _sectionTitleFont, new Size(280, 24), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int titleW = Math.Min(260, titleSz.Width + 6);
+                TextRenderer.DrawText(g, titleTxt, _sectionTitleFont, new Rectangle(18, 16, titleW, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                Color pillCol;
+                string pillText;
+                if (_cloudBusy)
+                {
+                    pillCol = DarkTheme.AccentCyan;
+                    pillText = "Syncing...";
+                }
+                else if (optedIn)
+                {
+                    pillCol = DarkTheme.AccentGreen;
+                    pillText = backedCount > 0
+                        ? string.Format(CultureInfo.InvariantCulture, "✓ {0} Backed Up", backedCount)
+                        : "✓ Active";
+                }
+                else
+                {
+                    pillCol = DarkTheme.TextMuted;
+                    pillText = "Off";
+                }
+
+                Size pSz = TextRenderer.MeasureText(g, pillText, _badgeFont, new Size(160, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int pw = Math.Max(46, pSz.Width + 20);
+                Rectangle pillRectSimple = new Rectangle(18 + titleW + 10, 17, pw, 22);
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(optedIn || _cloudBusy ? 26 : 18, pillCol)))
+                using (Pen pp = new Pen(Color.FromArgb(optedIn || _cloudBusy ? 145 : 95, pillCol), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, pb, pillRectSimple, 11);
+                    DarkTheme.DrawRoundedRect(g, pp, pillRectSimple, 11);
+                }
+                DarkTheme.DrawCenteredPillText(g, pillText, _badgeFont, pillRectSimple, pillCol);
+
+                TextRenderer.DrawText(
+                    g,
+                    "Anonymous backup tied to your CPU & board — restores after Windows reinstalls.",
+                    _bodyFont,
+                    new Rectangle(18, 46, 700, 22),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                return;
             }
 
             TextRenderer.DrawText(g, "Cloud Profile Vault (Opt-In)", _sectionTitleFont, new Rectangle(16, 12, 206, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
-            bool optedIn = _snapshot != null && _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
             bool hasCloudItems = _fetchedCloudProfiles != null && _fetchedCloudProfiles.Count > 0;
-            Color pillCol = _cloudBusy
+            Color pillColExp = _cloudBusy
                 ? DarkTheme.AccentCyan
                 : (hasCloudItems ? DarkTheme.AccentGreen : (optedIn ? DarkTheme.AccentCyan : DarkTheme.TextMuted));
-            string pillText = _cloudBusy
+            string pillTextExp = _cloudBusy
                 ? "SYNCING..."
                 : (hasCloudItems
                     ? string.Format(CultureInfo.InvariantCulture, "CLOUD SYNCED • {0} BACKUP{1}", _fetchedCloudProfiles.Count, _fetchedCloudProfiles.Count == 1 ? string.Empty : "S")
                     : (optedIn ? "OPT-IN ENABLED" : "LOCAL ONLY (OPT-IN OFF)"));
 
             Rectangle pillRect = new Rectangle(228, 13, 194, 22);
-            using (SolidBrush pb = new SolidBrush(Color.FromArgb(32, pillCol)))
-            using (Pen pp = new Pen(Color.FromArgb(140, pillCol), 1))
+            using (SolidBrush pb = new SolidBrush(Color.FromArgb(32, pillColExp)))
+            using (Pen pp = new Pen(Color.FromArgb(140, pillColExp), 1))
             {
                 DarkTheme.FillRoundedRect(g, pb, pillRect, 11);
                 DarkTheme.DrawRoundedRect(g, pp, pillRect, 11);
             }
-            DarkTheme.DrawCenteredPillText(g, pillText, _badgeFont, pillRect, pillCol);
+            DarkTheme.DrawCenteredPillText(g, pillTextExp, _badgeFont, pillRect, pillColExp);
 
             string keyPrefix = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.CloudVaultHashPrefix))
                 ? ("Key: " + _snapshot.CloudVaultHashPrefix)
@@ -5677,43 +6614,123 @@ namespace Undervolty.App
             if (_lblTuneBanner != null) _lblTuneBanner.Cursor = _tuneBannerOpensBiosGuide ? Cursors.Hand : Cursors.Default;
             _tuneBannerPanel.Invalidate();
 
-            // Update 4 speed cards
+            // Update 4 speed cards (Simple Idle respects Deepen locked tiers vs Start Fresh unlocked tiers!)
             bool expertTab1 = IsExpertMode();
-            for (int i = 0; i < _speedCards.Length; i++)
-            {
-                SpeedProfileCard card = _speedCards[i];
-                card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
-                card.BadgeText = string.Empty;
-                if (!cpuMismatch && IsInterruptedResumableState() && string.Equals(card.ProfileKey, _snapshot.State.ProfileName, StringComparison.OrdinalIgnoreCase))
-                {
-                    card.BadgeText = "RESUME READY";
-                    card.BadgeColor = DarkTheme.AccentAmber;
-                }
-                else if (expertTab1 && !cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
-                {
-                    card.BadgeText = "NEXT: DEEPEN PHASE 4";
-                    card.BadgeColor = DarkTheme.AccentGreen;
-                }
-                else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
-                {
-                    card.BadgeText = expertTab1 ? "RECOMMENDED" : "★ POPULAR";
-                    card.BadgeColor = DarkTheme.AccentCyan;
-                }
-                card.Invalidate();
-            }
-
             if (cpuMismatch)
             {
                 _deepenMode = false;
             }
+            bool hasExistingCompleted = !cpuMismatch && HasExistingMatchingCompletedTune();
+            int curDoneRank = 0;
+            string nextDeepenProf = "Standard";
+            bool canDeepenExisting = !cpuMismatch && CanWizardDeepenExistingTune(out curDoneRank, out nextDeepenProf);
+            bool isInterrupted = !cpuMismatch && IsInterruptedResumableState();
+            bool isMaxDepthDone = hasExistingCompleted && curDoneRank >= 4;
+
+            if (!expertTab1 && hasExistingCompleted && !isInterrupted && _deepenMode)
+            {
+                if (canDeepenExisting && StateService.GetProfileRank(_selectedTuneProfile) <= curDoneRank)
+                {
+                    _selectedTuneProfile = nextDeepenProf;
+                }
+                else if (isMaxDepthDone)
+                {
+                    _selectedTuneProfile = "FullWeek";
+                }
+            }
+
+            for (int i = 0; i < _speedCards.Length; i++)
+            {
+                SpeedProfileCard card = _speedCards[i];
+                int cardRank = StateService.GetProfileRank(card.ProfileKey);
+                if (expertTab1)
+                {
+                    card.IsCompletedLocked = false;
+                    card.IsCurrentActiveTier = false;
+                    card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
+                    card.BadgeText = string.Empty;
+                    if (isInterrupted && string.Equals(card.ProfileKey, _snapshot.State.ProfileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "RESUME READY";
+                        card.BadgeColor = DarkTheme.AccentAmber;
+                    }
+                    else if (!cpuMismatch && _snapshot.CanDeepenRecommended && string.Equals(card.ProfileKey, _snapshot.NextRecommendedProfile, StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "NEXT: DEEPEN PHASE 4";
+                        card.BadgeColor = DarkTheme.AccentGreen;
+                    }
+                    else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "RECOMMENDED";
+                        card.BadgeColor = DarkTheme.AccentCyan;
+                    }
+                }
+                else if (isInterrupted)
+                {
+                    card.IsCompletedLocked = false;
+                    card.IsCurrentActiveTier = false;
+                    card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
+                    if (string.Equals(card.ProfileKey, _snapshot.State.ProfileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "Resume Ready";
+                        card.BadgeColor = DarkTheme.AccentAmber;
+                    }
+                    else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "★ Popular";
+                        card.BadgeColor = DarkTheme.AccentCyan;
+                    }
+                    else
+                    {
+                        card.BadgeText = string.Empty;
+                        card.BadgeColor = DarkTheme.AccentCyan;
+                    }
+                }
+                else if (hasExistingCompleted && _deepenMode && (canDeepenExisting || isMaxDepthDone))
+                {
+                    bool locked = cardRank <= curDoneRank;
+                    card.IsCompletedLocked = locked;
+                    card.IsCurrentActiveTier = (cardRank == curDoneRank);
+                    if (locked)
+                    {
+                        card.Selected = false;
+                        card.BadgeText = (cardRank == curDoneRank) ? "✓ Current" : "✓ Done";
+                        card.BadgeColor = (cardRank == curDoneRank) ? DarkTheme.AccentGreen : DarkTheme.TextMuted;
+                    }
+                    else
+                    {
+                        card.BadgeText = (cardRank == curDoneRank + 1) ? "★ Next Step" : string.Empty;
+                        card.BadgeColor = DarkTheme.AccentGreen;
+                        card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                else
+                {
+                    card.IsCompletedLocked = false;
+                    card.IsCurrentActiveTier = false;
+                    card.Selected = string.Equals(card.ProfileKey, _selectedTuneProfile, StringComparison.OrdinalIgnoreCase);
+                    if (hasExistingCompleted && cardRank == curDoneRank)
+                    {
+                        card.BadgeText = "Current Tier";
+                        card.BadgeColor = DarkTheme.AccentGreen;
+                    }
+                    else if (string.Equals(card.ProfileKey, "Standard", StringComparison.OrdinalIgnoreCase))
+                    {
+                        card.BadgeText = "★ Popular";
+                        card.BadgeColor = DarkTheme.AccentCyan;
+                    }
+                    else
+                    {
+                        card.BadgeText = string.Empty;
+                        card.BadgeColor = DarkTheme.AccentCyan;
+                    }
+                }
+                card.Invalidate();
+            }
+
             if (!expertTab1)
             {
-                bool shouldShowBanner = ShouldShowTab1BannerInSimpleMode();
-                if (_tuneBannerPanel != null && _tuneBannerPanel.Visible != shouldShowBanner)
-                {
-                    ApplyExperienceModeToUi();
-                }
-                LayoutSimpleTuneActionBar();
+                ApplyTab1ExperienceLayout(false);
             }
             SyncTuneModeButtons();
             UpdateSiliconVfCardUi();
@@ -5722,7 +6739,11 @@ namespace Undervolty.App
                 (_snapshot.State.IsSampleShowcase ||
                  (_snapshot.State.HasState && string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase)));
             _btnLaunchTune.Enabled = !_snapshot.IsRunActive;
+            if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.Enabled = !_snapshot.IsRunActive;
             _btnStopRun.Enabled = _snapshot.IsRunActive;
+            if (_btnSimpleStopRun != null) _btnSimpleStopRun.Enabled = _snapshot.IsRunActive;
+            if (_simpleTuneHeaderPanel != null) _simpleTuneHeaderPanel.Invalidate();
+            if (_simpleTuneCtaCard != null) _simpleTuneCtaCard.Invalidate();
             _liveProgressCard.Invalidate();
 
             string lanIp = (_snapshot.State != null && _snapshot.State.IsSampleShowcase)
@@ -5797,7 +6818,7 @@ namespace Undervolty.App
         {
             if (_snapshot == null || !_snapshot.State.HasState || !_snapshot.CpuMatch.Matches) return false;
             if (!string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase)) return false;
-            if (!_snapshot.State.HasBaselineAndPbo) return false;
+            if (!_snapshot.State.HasBaselineAndPbo && !_snapshot.State.IsSampleShowcase) return false;
             int srcRank = StateService.GetProfileRank(_snapshot.State.ProfileName);
             int dstRank = StateService.GetProfileRank(_selectedTuneProfile);
             return srcRank >= 1 && dstRank > srcRank;
@@ -5848,25 +6869,77 @@ namespace Undervolty.App
             {
                 string prof = string.IsNullOrEmpty(_selectedTuneProfile) ? "Standard" : _selectedTuneProfile;
                 string displayProf = IsExpertMode() ? prof : FormatWizardSpanName(prof);
+                bool hasExistingCompleted = HasExistingMatchingCompletedTune();
+                bool isMaxDepth = IsSimpleTuneMaxDepthSelected();
+                string ctaText;
+                Color ctaAccent;
                 if (_snapshot != null && _snapshot.IsRunActive)
                 {
-                    _btnLaunchTune.Text = "Tuning Active...";
-                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                    ctaText = "Tuning Active...";
+                    ctaAccent = DarkTheme.AccentCyan;
                 }
                 else if (canResume && _resumeInterruptedMode)
                 {
-                    _btnLaunchTune.Text = "▶ Resume " + displayProf;
-                    _btnLaunchTune.AccentColor = DarkTheme.AccentGreen;
+                    ctaText = "▶ Resume " + displayProf;
+                    ctaAccent = DarkTheme.AccentGreen;
+                }
+                else if (!expert && isMaxDepth)
+                {
+                    ctaText = "✓ Keep Full Week Tune";
+                    ctaAccent = DarkTheme.AccentGreen;
                 }
                 else if (canDeepen && _deepenMode)
                 {
-                    _btnLaunchTune.Text = "▶ Deepen " + displayProf;
-                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                    ctaText = expert ? ("▶ Deepen " + displayProf) : ("▶ Deepen to " + displayProf);
+                    ctaAccent = DarkTheme.AccentCyan;
+                }
+                else if (!expert && hasExistingCompleted && !IsInterruptedResumableState())
+                {
+                    ctaText = "▶ Start Fresh — " + displayProf;
+                    ctaAccent = DarkTheme.AccentCyan;
                 }
                 else
                 {
-                    _btnLaunchTune.Text = "▶ Start " + displayProf;
-                    _btnLaunchTune.AccentColor = DarkTheme.AccentCyan;
+                    ctaText = "▶ Start " + displayProf;
+                    ctaAccent = DarkTheme.AccentCyan;
+                }
+
+                _btnLaunchTune.Text = ctaText;
+                _btnLaunchTune.AccentColor = ctaAccent;
+                if (_btnSimpleLaunchTune != null)
+                {
+                    _btnSimpleLaunchTune.Text = ctaText;
+                    _btnSimpleLaunchTune.AccentColor = ctaAccent;
+                }
+            }
+
+            if (_btnSimpleModeDeepen != null && _btnSimpleModeFresh != null)
+            {
+                bool hasExisting = HasExistingMatchingCompletedTune();
+                bool isInterrupted = IsInterruptedResumableState();
+                int curRank;
+                string nextProf;
+                bool canDeepenAny = CanWizardDeepenExistingTune(out curRank, out nextProf);
+                bool isMaxDepth = hasExisting && curRank >= 4;
+                bool showModeToggle = hasExisting || isInterrupted;
+
+                _btnSimpleModeDeepen.Visible = showModeToggle;
+                _btnSimpleModeFresh.Visible = showModeToggle;
+                if (isInterrupted)
+                {
+                    _btnSimpleModeDeepen.Text = "Resume Paused Run";
+                    _btnSimpleModeDeepen.Enabled = true;
+                    _btnSimpleModeDeepen.Selected = _resumeInterruptedMode;
+                    _btnSimpleModeFresh.Text = "Start Fresh";
+                    _btnSimpleModeFresh.Selected = !_resumeInterruptedMode;
+                }
+                else if (hasExisting)
+                {
+                    _btnSimpleModeDeepen.Text = isMaxDepth ? "✓ Full Week Complete" : "Deepen Current Tune";
+                    _btnSimpleModeDeepen.Enabled = canDeepenAny || isMaxDepth;
+                    _btnSimpleModeDeepen.Selected = _deepenMode && (canDeepenAny || isMaxDepth);
+                    _btnSimpleModeFresh.Text = "Start Fresh";
+                    _btnSimpleModeFresh.Selected = !_btnSimpleModeDeepen.Selected;
                 }
             }
         }
@@ -6169,9 +7242,16 @@ namespace Undervolty.App
 
             bool optedIn = _snapshot.TelemetryConsent != null && _snapshot.TelemetryConsent.OptedIn;
             _btnCloudConsentToggle.Selected = optedIn;
-            _btnCloudConsentToggle.Text = optedIn
-                ? "Cloud Backup Consent: Enabled"
-                : "Cloud Backup Consent: Off (Click to Opt In)";
+            if (IsExpertMode())
+            {
+                _btnCloudConsentToggle.Text = optedIn
+                    ? "Cloud Backup Consent: Enabled"
+                    : "Cloud Backup Consent: Off (Click to Opt In)";
+            }
+            else
+            {
+                _btnCloudConsentToggle.Text = "Auto Backup";
+            }
             _btnCloudConsentToggle.AccentColor = optedIn ? DarkTheme.AccentGreen : DarkTheme.TextSecondary;
 
             _btnCloudCheck.Enabled = !_cloudBusy;
@@ -6468,16 +7548,111 @@ namespace Undervolty.App
             {
                 StateService.SaveTelemetryConsent(_snapshot.StateDir, next, "TrayApp_CloudVault");
                 RefreshData(false);
+                if (next && !IsExpertMode() && !_cloudBusy)
+                {
+                    int unsynced = 0;
+                    for (int i = 0; i < _snapshot.SavedProfiles.Count; i++)
+                    {
+                        if (_snapshot.SavedProfiles[i].MatchesLiveCpu && string.IsNullOrEmpty(_snapshot.SavedProfiles[i].CloudSyncedUtc))
+                        {
+                            unsynced++;
+                        }
+                    }
+                    if (unsynced > 0)
+                    {
+                        SetVaultStatus("Automatic Cloud Backup enabled — backing up saved tunes...", DarkTheme.AccentCyan);
+                        StartBackgroundCloudSyncAllMatching();
+                        return;
+                    }
+                }
                 SetVaultStatus(
                     next
-                        ? "Cloud Backup Consent enabled — click 'Sync Profiles to Cloud' to upload."
-                        : "Cloud Backup Consent turned off — app stays 100% local.",
+                        ? "Cloud Backup Consent enabled — saved tunes back up automatically."
+                        : "Cloud Backup turned off — app stays 100% local.",
                     next ? DarkTheme.AccentGreen : DarkTheme.AccentAmber);
             }
             catch (Exception ex)
             {
                 SetVaultStatus("Failed to save consent: " + ex.Message, DarkTheme.AccentRed);
             }
+        }
+
+        private void OpenSimpleCloudRestoreDialog()
+        {
+            if (_snapshot == null) return;
+            using (CloudRestoreDialog dlg = new CloudRestoreDialog(_fetchedCloudProfiles, _hasQueriedCloud, _snapshot.State.IsSampleShowcase))
+            {
+                DialogResult res = dlg.ShowDialog(this);
+                if (dlg.DidQueryCloud)
+                {
+                    _hasQueriedCloud = true;
+                    _fetchedCloudProfiles = dlg.LatestFetchedProfiles ?? new List<CloudVaultProfile>();
+                    BindTab2ProfilesAndCloud();
+                }
+                if (res == DialogResult.OK && dlg.SelectedProfile != null)
+                {
+                    OnCloudBackupRestoreClicked(this, new CloudRestoreEventArgs(dlg.SelectedProfile, dlg.SelectedSafetyMargin));
+                }
+            }
+        }
+
+        private void StartBackgroundCloudSyncAllMatching()
+        {
+            if (_snapshot == null || _cloudBusy) return;
+            List<SavedProfileEntry> toSync = new List<SavedProfileEntry>();
+            for (int i = 0; i < _snapshot.SavedProfiles.Count; i++)
+            {
+                if (_snapshot.SavedProfiles[i].MatchesLiveCpu)
+                {
+                    toSync.Add(_snapshot.SavedProfiles[i]);
+                }
+            }
+            if (toSync.Count == 0) return;
+
+            _cloudBusy = true;
+            string profilesDir = _snapshot.ProfilesDir;
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string hash = StateService.ComputeCloudVaultHash();
+                int okCount = 0;
+                string lastErr = string.Empty;
+                for (int i = 0; i < toSync.Count; i++)
+                {
+                    CloudVaultOperationResult r = StateService.SaveProfileToCloudVault(toSync[i], hash, profilesDir);
+                    if (r.Ok) okCount++;
+                    else lastErr = r.Error;
+                }
+                CloudVaultLookupResult lookup = okCount > 0 ? StateService.LookupCloudVaultProfiles(hash) : null;
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _cloudBusy = false;
+                            if (lookup != null && lookup.Ok)
+                            {
+                                _fetchedCloudProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
+                                _hasQueriedCloud = true;
+                            }
+                            RefreshData(false);
+                            if (okCount == toSync.Count)
+                            {
+                                SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Backed up {0} tune(s) to Cloud Backup.", okCount), DarkTheme.AccentGreen);
+                            }
+                            else
+                            {
+                                SetVaultStatus(string.IsNullOrEmpty(lastErr) ? "Cloud backup finished with warnings." : lastErr, DarkTheme.AccentAmber);
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         private void TriggerCloudLookupAsync()
@@ -7184,6 +8359,7 @@ namespace Undervolty.App
                 _wizardTitleFont.Dispose();
                 _wizardSubFont.Dispose();
                 _wizardCtaFont.Dispose();
+                _simpleHeroPctFont.Dispose();
             }
             base.Dispose(disposing);
         }

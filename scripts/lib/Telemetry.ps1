@@ -141,11 +141,12 @@ function Get-PhaseTemperatureSummary {
     param(
         [Parameter(Mandatory)]$Config,
         $State = $null,
-        [string]$SinceUtc = ''
+        [string]$SinceUtc = '',
+        [string]$UntilUtc = ''
     )
     $csvPath = $Config.Paths.TelemetryCsv
     $result = [ordered]@{}
-    if ([string]::IsNullOrWhiteSpace($csvPath) -or (-not (Test-Path -Path $csvPath))) {
+    if ([string]::IsNullOrWhiteSpace($csvPath)) {
         return $result
     }
     $cutoffUtc = [DateTime]::MinValue
@@ -157,43 +158,70 @@ function Get-PhaseTemperatureSummary {
     if ($null -ne $sinceVal) {
         $cutoffUtc = ConvertFrom-UtcTimestamp -Value $sinceVal
     }
+    $upperUtc = [DateTime]::MaxValue
+    $untilVal = if (-not [string]::IsNullOrWhiteSpace($UntilUtc)) {
+        $UntilUtc
+    } elseif ($null -ne $State) {
+        Get-Prop $State 'completedUtc' $null
+    } else { $null }
+    if ($null -ne $untilVal) {
+        $parsedUpper = ConvertFrom-UtcTimestamp -Value $untilVal
+        if ($parsedUpper -gt [DateTime]::MinValue) {
+            $upperUtc = $parsedUpper.AddMinutes(5)
+        }
+    }
     try {
-        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
-        $fs = [System.IO.FileStream]::new($csvPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
-        $rawText = try {
-            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
-            try { $sr.ReadToEnd() } finally { $sr.Dispose() }
-        } finally { $fs.Dispose() }
-        if ([string]::IsNullOrWhiteSpace($rawText)) { return $result }
-        $rawText = $rawText.Replace([string][char]0, '')
-        if ([string]::IsNullOrWhiteSpace($rawText)) { return $result }
+        $csvFiles = [System.Collections.Generic.List[string]]::new()
+        $csvDir = Split-Path -Path $csvPath -Parent
+        if (-not [string]::IsNullOrWhiteSpace($csvDir) -and (Test-Path -Path $csvDir)) {
+            foreach ($bak in @(Get-ChildItem -Path $csvDir -Filter 'telemetry.csv.*.bak' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc)) {
+                $csvFiles.Add($bak.FullName)
+            }
+        }
+        $csvFiles.Add($csvPath)
 
-        $rows = @($rawText | ConvertFrom-Csv)
         $acc = @{}
-        foreach ($r in $rows) {
-            if ($cutoffUtc -gt [DateTime]::MinValue) {
-                $rowTsVal = Get-Prop $r 'TimestampUtc' $null
-                if ($null -ne $rowTsVal) {
-                    $rowDt = ConvertFrom-UtcTimestamp -Value $rowTsVal
-                    if ($rowDt -gt [DateTime]::MinValue -and $rowDt -lt $cutoffUtc) { continue }
-                }
-            }
-            $ph = [string](Get-Prop $r 'Phase' '')
-            if ([string]::IsNullOrWhiteSpace($ph)) { continue }
-            $t = 0.0
-            if (-not [double]::TryParse([string](Get-Prop $r 'TctlC' ''), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$t)) { continue }
-            if ($t -le 0.0 -or $t -gt 130.0) { continue }
-            $eff = 0.0
-            [void][double]::TryParse([string](Get-Prop $r 'EffectiveMhz' ''), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$eff)
+        foreach ($cf in $csvFiles) {
+            if (-not (Test-Path -Path $cf)) { continue }
+            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+            $fs = [System.IO.FileStream]::new($cf, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+            $rawText = try {
+                $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+                try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+            if ([string]::IsNullOrWhiteSpace($rawText)) { continue }
+            $rawText = $rawText.Replace([string][char]0, '')
+            if ([string]::IsNullOrWhiteSpace($rawText)) { continue }
 
-            if (-not $acc.ContainsKey($ph)) {
-                $acc[$ph] = @{ sumT = 0.0; peakT = 0.0; sumEff = 0.0; effCnt = 0; cnt = 0 }
+            $rows = @($rawText | ConvertFrom-Csv)
+            foreach ($r in $rows) {
+                if ($cutoffUtc -gt [DateTime]::MinValue -or $upperUtc -lt [DateTime]::MaxValue) {
+                    $rowTsVal = Get-Prop $r 'TimestampUtc' $null
+                    if ($null -ne $rowTsVal) {
+                        $rowDt = ConvertFrom-UtcTimestamp -Value $rowTsVal
+                        if ($rowDt -gt [DateTime]::MinValue) {
+                            if ($cutoffUtc -gt [DateTime]::MinValue -and $rowDt -lt $cutoffUtc) { continue }
+                            if ($upperUtc -lt [DateTime]::MaxValue -and $rowDt -gt $upperUtc) { continue }
+                        }
+                    }
+                }
+                $ph = [string](Get-Prop $r 'Phase' '')
+                if ([string]::IsNullOrWhiteSpace($ph)) { continue }
+                $t = 0.0
+                if (-not [double]::TryParse([string](Get-Prop $r 'TctlC' ''), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$t)) { continue }
+                if ($t -le 0.0 -or $t -gt 130.0) { continue }
+                $eff = 0.0
+                [void][double]::TryParse([string](Get-Prop $r 'EffectiveMhz' ''), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$eff)
+
+                if (-not $acc.ContainsKey($ph)) {
+                    $acc[$ph] = @{ sumT = 0.0; peakT = 0.0; sumEff = 0.0; effCnt = 0; cnt = 0 }
+                }
+                $b = $acc[$ph]
+                $b.sumT += $t
+                if ($t -gt $b.peakT) { $b.peakT = $t }
+                if ($eff -gt 0.0) { $b.sumEff += $eff; $b.effCnt++ }
+                $b.cnt++
             }
-            $b = $acc[$ph]
-            $b.sumT += $t
-            if ($t -gt $b.peakT) { $b.peakT = $t }
-            if ($eff -gt 0.0) { $b.sumEff += $eff; $b.effCnt++ }
-            $b.cnt++
         }
 
         $orderedPhases = @(
@@ -270,7 +298,9 @@ function Assert-TelemetryPayloadHasNoPii {
 function Build-AnonymousTelemetryPayload {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)]$State
+        [Parameter(Mandatory)]$State,
+        [double]$BclkOverride = 0.0,
+        [switch]$SkipLocalCsv
     )
 
     $stStatus = [string](Get-Prop $State 'status' '')
@@ -381,6 +411,16 @@ function Build-AnonymousTelemetryPayload {
     $finCb  = & $getNestedNum $fin  'cinebenchMulti' 'avgScore'
     $cbGain = if ($null -ne $baseCb -and $null -ne $finCb -and $baseCb -gt 0) { [Math]::Round((($finCb - $baseCb) / $baseCb) * 100.0, 2) } else { $null }
 
+    $baseYcSc = & $getNestedNum $base 'ycruncherSingle' 'computeTimeSec'
+    $finYcSc  = & $getNestedNum $fin  'ycruncherSingle' 'computeTimeSec'
+    $ycScGain = if ($null -ne $baseYcSc -and $null -ne $finYcSc -and $baseYcSc -gt 0) { [Math]::Round((($baseYcSc - $finYcSc) / $baseYcSc) * 100.0, 2) } else { $null }
+
+    $baseCbSc = & $getNestedNum $base 'cinebenchSingle' 'avgScore'
+    if ($null -eq $baseCbSc) { $baseCbSc = & $getNestedNum $base 'cinebenchSingle' 'score' }
+    $finCbSc  = & $getNestedNum $fin  'cinebenchSingle' 'avgScore'
+    if ($null -eq $finCbSc)  { $finCbSc  = & $getNestedNum $fin  'cinebenchSingle' 'score' }
+    $cbScGain = if ($null -ne $baseCbSc -and $null -ne $finCbSc -and $baseCbSc -gt 0) { [Math]::Round((($finCbSc - $baseCbSc) / $baseCbSc) * 100.0, 2) } else { $null }
+
     $baseTemp = & $getNestedNum $base 'ycruncherMulti' 'peakTempC'
     if ($null -eq $baseTemp) { $baseTemp = & $getNestedNum $base 'allCoreBench' 'peakTempC' }
     $finTemp  = & $getNestedNum $fin 'ycruncherMulti' 'peakTempC'
@@ -427,7 +467,13 @@ function Build-AnonymousTelemetryPayload {
 
     $bclkVal = 100.0
     $bclkCandidate = $null
-    foreach ($rawB in @((Get-Prop $hw 'bclkMhz' $null), (Get-Prop $State 'bclkMhz' $null))) {
+    $bclkSources = [System.Collections.Generic.List[object]]::new()
+    if ($BclkOverride -ge 90.0 -and $BclkOverride -le 135.0) {
+        $bclkSources.Add($BclkOverride)
+    }
+    $bclkSources.Add((Get-Prop $hw 'bclkMhz' $null))
+    $bclkSources.Add((Get-Prop $State 'bclkMhz' $null))
+    foreach ($rawB in $bclkSources) {
         if ($null -eq $rawB) { continue }
         $parsedB = 0.0
         if ([double]::TryParse([string]$rawB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedB) -and (-not [double]::IsNaN($parsedB)) -and (-not [double]::IsInfinity($parsedB)) -and $parsedB -gt 0.0) {
@@ -439,6 +485,17 @@ function Build-AnonymousTelemetryPayload {
         $bclkVal = [Math]::Round([Math]::Max(90.0, [Math]::Min(135.0, $bclkCandidate)), 2)
     }
 
+    $fusedFmax = $null
+    $pboFmaxCandidate = if ($null -ne $pbo) { Get-Prop $pbo 'fmaxMhz' $null } else { $null }
+    foreach ($rawFf in @((Get-Prop $hw 'initialFmaxMhz' $null), $pboFmaxCandidate)) {
+        if ($null -eq $rawFf) { continue }
+        $parsedFf = 0.0
+        if ([double]::TryParse([string]$rawFf, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedFf) -and (-not [double]::IsNaN($parsedFf)) -and (-not [double]::IsInfinity($parsedFf)) -and $parsedFf -ge 2000.0) {
+            $fusedFmax = [int][Math]::Round($parsedFf)
+            break
+        }
+    }
+
     $truePeakFmax = $null
     $tpfRaw = Get-Prop $hw 'truePeakFmaxMhz' $null
     if ($null -ne $tpfRaw) {
@@ -447,12 +504,17 @@ function Build-AnonymousTelemetryPayload {
             $truePeakFmax = [int][Math]::Round($parsedTpf)
         }
     }
+    if ($null -eq $truePeakFmax -and $null -ne $fusedFmax -and $fusedFmax -ge 2000) {
+        $truePeakFmax = [int][Math]::Round($fusedFmax * ($bclkVal / 100.0))
+    }
+
+    $phaseTempsOut = if ($SkipLocalCsv) { [ordered]@{} } else { Get-PhaseTemperatureSummary -Config $Config -State $State }
 
     $payload = [ordered]@{
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '3.0.1'
+        appVersion          = '3.1.0'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
@@ -462,6 +524,7 @@ function Build-AnonymousTelemetryPayload {
         smuVersion          = [string](Get-Prop $hw 'smuVersion' '')
         isX3d               = [bool](Get-Prop $hw 'isX3d' $false)
         bclkMhz             = $bclkVal
+        fusedFmaxMhz        = $fusedFmax
         truePeakFmaxMhz     = $truePeakFmax
         physicalCores       = $physCores
         logicalThreads      = [int](Get-Prop $hw 'logicalThreads' ($physCores * 2))
@@ -503,10 +566,16 @@ function Build-AnonymousTelemetryPayload {
         baseCbMulti         = $baseCb
         finalCbMulti        = $finCb
         cbGainPct           = $cbGain
+        baseYcSingleSec     = $baseYcSc
+        finalYcSingleSec    = $finYcSc
+        ycSingleGainPct     = $ycScGain
+        baseCbSingle        = $baseCbSc
+        finalCbSingle       = $finCbSc
+        cbSingleGainPct     = $cbScGain
         basePeakTempC       = $baseTemp
         finalPeakTempC      = $finTemp
         tempDeltaC          = $tempDelta
-        phaseTemps          = Get-PhaseTemperatureSummary -Config $Config -State $State
+        phaseTemps          = $phaseTempsOut
         cores               = $coreList.ToArray()
         failureBreakdown    = $failureBreakdown
     }
@@ -558,7 +627,11 @@ function Send-UndervoltyTelemetry {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)]$State,
-        [switch]$DryRun
+        [switch]$DryRun,
+        [double]$BclkOverride = 0.0,
+        [switch]$SkipStateWrite,
+        [switch]$SkipCloudVaultAutoSave,
+        [switch]$SkipLocalCsv
     )
     $consent = Get-TelemetryConsent -Config $Config
     if (-not $consent.OptedIn) {
@@ -593,7 +666,7 @@ function Send-UndervoltyTelemetry {
         $endpoint = "${endpoint}${sep}dryRun=1"
     }
 
-    $payload = Build-AnonymousTelemetryPayload -Config $Config -State $State
+    $payload = Build-AnonymousTelemetryPayload -Config $Config -State $State -BclkOverride $BclkOverride -SkipLocalCsv:$SkipLocalCsv
     $jsonBody = $payload | ConvertTo-Json -Depth 8 -Compress
 
     # Always write exact outgoing payload locally for 100% transparency
@@ -616,7 +689,7 @@ function Send-UndervoltyTelemetry {
 
     $slObj = Get-Prop $resp 'siliconLottery' $null
     $slHt = if ($null -ne $slObj) { ConvertTo-OrderedHashtableRecursive -InputObject $slObj } else { $null }
-    if ($null -ne $slHt -and (-not $DryRun)) {
+    if ($null -ne $slHt -and (-not $DryRun) -and (-not $SkipStateWrite)) {
         $slHt['computedUtc'] = [DateTime]::UtcNow.ToString('O')
         if ($State -is [System.Collections.IDictionary]) {
             $State['siliconLottery'] = $slHt
@@ -633,7 +706,7 @@ function Send-UndervoltyTelemetry {
 
     $vaultSynced = $false
     $vaultSlug = ''
-    if (-not $DryRun -and (-not [bool](Get-Prop $State 'simulated' $false)) -and ([string](Get-Prop $State 'status' '') -eq 'COMPLETED')) {
+    if (-not $DryRun -and (-not $SkipCloudVaultAutoSave) -and (-not [bool](Get-Prop $State 'simulated' $false)) -and ([string](Get-Prop $State 'status' '') -eq 'COMPLETED')) {
         try {
             $profNameRaw = [string](Get-Prop $State 'profileName' $Config.ProfileName)
             $autoSlug = ConvertTo-ProfileSlug -Name ("auto-" + $profNameRaw.ToLowerInvariant())
@@ -656,7 +729,144 @@ function Send-UndervoltyTelemetry {
         SiliconLottery   = $slHt
         CloudVaultSynced = $vaultSynced
         CloudVaultSlug   = $vaultSlug
+        Payload          = $payload
         Response         = $resp
+    }
+}
+
+function Sync-SavedProfilesToLeaderboard {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [switch]$DryRun
+    )
+    $consent = Get-TelemetryConsent -Config $Config
+    if (-not $consent.OptedIn) {
+        return [PSCustomObject]@{
+            Ok        = $false
+            Reason    = 'OptedOut'
+            Submitted = 0
+            Skipped   = 0
+            Failed    = 0
+            Results   = @()
+        }
+    }
+
+    if (-not (Get-Command Get-SavedProfiles -ErrorAction SilentlyContinue)) {
+        $pvPath = Join-Path $PSScriptRoot 'ProfileVault.ps1'
+        if (Test-Path -Path $pvPath) { . $pvPath }
+    }
+    if (-not (Get-Command Get-SavedProfiles -ErrorAction SilentlyContinue)) {
+        throw 'ProfileVault.ps1 is required for Sync-SavedProfilesToLeaderboard.'
+    }
+
+    $saved = @(Get-SavedProfiles -Config $Config)
+    if ($saved.Count -eq 0) {
+        return [PSCustomObject]@{
+            Ok        = $true
+            Reason    = 'NoSavedProfiles'
+            Submitted = 0
+            Skipped   = 0
+            Failed    = 0
+            Results   = @()
+        }
+    }
+
+    # Deduplicate completed non-simulated profiles by (chipHash, profileName, 0.1 MHz BCLK), preferring newest/richest
+    $byKey = [ordered]@{}
+    $skipped = 0
+    foreach ($p in $saved) {
+        $st = Get-Prop $p 'state' $null
+        if ($null -eq $st) { $skipped++; continue }
+        $stStatus = [string](Get-Prop $st 'status' '')
+        if ($stStatus -ne 'COMPLETED') { $skipped++; continue }
+        if ([bool](Get-Prop $st 'simulated' $false) -and (-not $DryRun)) { $skipped++; continue }
+
+        $profBclkRaw = Get-Prop $p 'bclkMhz' (Get-Prop (Get-Prop $st 'hardware' $null) 'bclkMhz' 100.0)
+        $profBclk = 100.0
+        if ($null -ne $profBclkRaw) {
+            $parsed = 0.0
+            if ([double]::TryParse([string]$profBclkRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -ge 90.0 -and $parsed -le 135.0) {
+                $profBclk = [Math]::Round($parsed, 2)
+            }
+        }
+        $profName = [string](Get-Prop $st 'profileName' (Get-Prop $p 'tuningProfile' 'Standard'))
+        $chipHash = Get-AnonymousChipHash -State $st
+        $bclkBucket = if ($profBclk -gt 100.5 -or $profBclk -lt 99.5) {
+            [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, 'ECLK_{0:F1}', $profBclk)
+        } else {
+            'STOCK_100'
+        }
+        $key = "$chipHash|$profName|$bclkBucket"
+        $tsUtc = [string](Get-Prop $st 'completedUtc' (Get-Prop $p 'savedUtc' ''))
+        $hasBench = ($null -ne (Get-Prop $st 'finalBench' $null))
+        $cand = [PSCustomObject]@{
+            Profile    = $p
+            State      = $st
+            BclkMhz    = $profBclk
+            BclkBucket = $bclkBucket
+            ProfileName = $profName
+            CompletedUtc = $tsUtc
+            HasBench   = $hasBench
+        }
+        if (-not $byKey.Contains($key)) {
+            $byKey[$key] = $cand
+        } else {
+            $cur = $byKey[$key]
+            if (($cand.HasBench -and (-not $cur.HasBench)) -or ($cand.HasBench -eq $cur.HasBench -and $cand.CompletedUtc -gt $cur.CompletedUtc)) {
+                $byKey[$key] = $cand
+            }
+            $skipped++
+        }
+    }
+
+    $results = [System.Collections.Generic.List[object]]::new()
+    $submitted = 0
+    $failed = 0
+    foreach ($entry in ($byKey.Values | Sort-Object -Property BclkMhz)) {
+        try {
+            $res = Send-UndervoltyTelemetry -Config $Config -State $entry.State -BclkOverride $entry.BclkMhz -DryRun:$DryRun -SkipStateWrite -SkipCloudVaultAutoSave
+            if ($res.Ok) {
+                $submitted++
+            } else {
+                $failed++
+            }
+            $results.Add([PSCustomObject]@{
+                ProfileId    = [string](Get-Prop $entry.Profile 'id' '')
+                ProfileLabel = [string](Get-Prop $entry.Profile 'name' '')
+                ProfileName  = $entry.ProfileName
+                BclkMhz      = $entry.BclkMhz
+                BclkMode     = $entry.BclkBucket
+                AvgFinalCo   = if ($null -ne $res.Payload) { $res.Payload.avgFinalCo } else { $null }
+                PeakFmaxMhz  = if ($null -ne $res.Payload) { $res.Payload.truePeakFmaxMhz } else { $null }
+                Ok           = [bool]$res.Ok
+                Reason       = [string]$res.Reason
+                SiliconLottery = $res.SiliconLottery
+            })
+        }
+        catch {
+            $failed++
+            $results.Add([PSCustomObject]@{
+                ProfileId    = [string](Get-Prop $entry.Profile 'id' '')
+                ProfileLabel = [string](Get-Prop $entry.Profile 'name' '')
+                ProfileName  = $entry.ProfileName
+                BclkMhz      = $entry.BclkMhz
+                BclkMode     = $entry.BclkBucket
+                AvgFinalCo   = $null
+                PeakFmaxMhz  = $null
+                Ok           = $false
+                Reason       = $_.Exception.Message
+                SiliconLottery = $null
+            })
+        }
+    }
+
+    return [PSCustomObject]@{
+        Ok        = ($failed -eq 0)
+        Reason    = if ($DryRun) { 'DryRunCompleted' } elseif ($failed -eq 0) { 'Synced' } else { 'PartialFailure' }
+        Submitted = $submitted
+        Skipped   = $skipped
+        Failed    = $failed
+        Results   = $results.ToArray()
     }
 }
 

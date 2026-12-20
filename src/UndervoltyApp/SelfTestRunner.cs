@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.0.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.0.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.0.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.0.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.0.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.0.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.1.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.1.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -1506,6 +1506,9 @@ namespace Undervolty.App
                 using (MainForm vfForm = new MainForm(resolvedRepo, vfGuiStateDir, false, true))
                 {
                     vfForm.SelectTab(1);
+                    bool simpleHidesVf = !vfForm.IsSiliconVfCardVisible;
+                    vfForm.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                    vfForm.SelectTab(1);
                     vfForm.JumpToSweetSpotForTest();
                     bool jumpOk = vfForm.CurrentSnapshot != null &&
                         vfForm.CurrentSnapshot.SiliconModel != null &&
@@ -1527,7 +1530,8 @@ namespace Undervolty.App
                                     if (p.R > 60 || p.G > 80 || p.B > 100) vfCardBrightPx++;
                                 }
                             }
-                            vfTab1RenderOk = vfForm.IsSiliconVfCardVisible &&
+                            vfTab1RenderOk = simpleHidesVf &&
+                                vfForm.IsSiliconVfCardVisible &&
                                 jumpOk &&
                                 vfCardBrightPx > 15 &&
                                 vfShot1 != null && vfShot1.Width == 1080 && vfShot1.Height == 720 &&
@@ -2683,6 +2687,254 @@ namespace Undervolty.App
                     v301ExpertGridFitOk &&
                     gdiV301Delta <= 2,
                     "v301_am5_unlocks_clickable_ppt_unlock_and_expert_pic7_bios_grid");
+
+                // 42. v3.1.0 Simple Mode Tune (Idle + Running Live) & Simple Mode Profiles (Cards + Auto Cloud Backup Bar + CloudRestoreDialog + GDI)
+                string v310Dir = Path.Combine(tempRoot, "v310_simple_tune_profiles");
+                Directory.CreateDirectory(v310Dir);
+
+                UiPreferences v310SimplePrefs = new UiPreferences
+                {
+                    ExperienceMode = UiPreferences.ExperienceModeSimple,
+                    IgnoreThermalPptCapOnApply = false,
+                    OnboardingDismissed = true
+                };
+                UiPreferences v310ExpertPrefs = new UiPreferences
+                {
+                    ExperienceMode = UiPreferences.ExperienceModeExpert,
+                    IgnoreThermalPptCapOnApply = false,
+                    OnboardingDismissed = true
+                };
+
+                AppSnapshot snapV310Idle = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    104.0, "1:1", 2700.0, 2700.0, 2200.0, 1.215, 2, 64, 5400, false, false, false,
+                    "BIOS_Current", null, 92.0);
+                snapV310Idle.State.IsSampleShowcase = true;
+                snapV310Idle.State.HasState = true;
+                snapV310Idle.State.Status = "COMPLETED";
+                snapV310Idle.State.ProfileName = "Overnight";
+                snapV310Idle.State.HasBaselineAndPbo = true;
+                snapV310Idle.State.CompletedUtc = "2026-12-18T12:00:00Z";
+                snapV310Idle.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                snapV310Idle.CanDeepenRecommended = true;
+                snapV310Idle.NextRecommendedProfile = "FullWeek";
+                snapV310Idle.TelemetryConsent.HasDecision = true;
+                snapV310Idle.TelemetryConsent.OptedIn = true;
+                for (int ci = 0; ci < 6; ci++)
+                {
+                    snapV310Idle.State.Cores.Add(new CoreRecord
+                    {
+                        LogicalCore = ci,
+                        Ccd = 0,
+                        DiscoveredFinalCo = -3 - (ci % 3),
+                        FinalRecommendedCo = -3 - (ci % 3),
+                        HasVerifiedCo = true
+                    });
+                }
+                snapV310Idle.SavedProfiles.Add(new SavedProfileEntry
+                {
+                    Id = "overnight-104",
+                    Name = "Overnight Tune",
+                    TuningProfile = "Overnight",
+                    CpuName = snapV310Idle.LiveCpu.CpuName,
+                    PhysicalCores = 6,
+                    BclkMhz = 104.0,
+                    AvgCo = -3.5,
+                    MinCo = -5,
+                    MaxCo = -1,
+                    MatchesLiveCpu = true,
+                    IsActiveMatch = true,
+                    CloudSyncedUtc = "2026-12-18T12:01:00Z"
+                });
+                snapV310Idle.SavedProfiles.Add(new SavedProfileEntry
+                {
+                    Id = "stock-100",
+                    Name = "Stock Clock Baseline",
+                    TuningProfile = "Overnight",
+                    CpuName = snapV310Idle.LiveCpu.CpuName,
+                    PhysicalCores = 6,
+                    BclkMhz = 100.0,
+                    AvgCo = -36.0,
+                    MinCo = -36,
+                    MaxCo = -36,
+                    MatchesLiveCpu = true,
+                    IsActiveMatch = false,
+                    CloudSyncedUtc = "2026-12-11T04:35:00Z"
+                });
+                snapV310Idle.SavedProfiles.Add(new SavedProfileEntry
+                {
+                    Id = "other-9950x3d",
+                    Name = "9950X3D — Gaming",
+                    TuningProfile = "Standard",
+                    CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
+                    PhysicalCores = 16,
+                    BclkMhz = 100.0,
+                    AvgCo = -22.5,
+                    MinCo = -28,
+                    MaxCo = -16,
+                    MatchesLiveCpu = false,
+                    IsActiveMatch = false
+                });
+                snapV310Idle.CloudProfiles.Add(new CloudVaultProfile
+                {
+                    ProfileSlug = "overnight-104",
+                    ProfileLabel = "Overnight Tune (104.0 MHz)",
+                    TuningProfile = "Overnight",
+                    CpuName = snapV310Idle.LiveCpu.CpuName,
+                    BclkMhz = 104.0,
+                    AvgFinalCo = -3.5
+                });
+                snapV310Idle.IsCloudShowcaseSynced = true;
+                snapV310Idle.AdvisorReport = HardwareAdvisor.BuildReport(snapV310Idle, v310SimplePrefs, false);
+
+                AppSnapshot snapV310Running = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    104.0, "1:1", 2700.0, 2700.0, 2200.0, 1.215, 2, 64, 5400, false, false, false,
+                    "BIOS_Current", null, 92.0);
+                snapV310Running.State.IsSampleShowcase = true;
+                snapV310Running.State.HasState = true;
+                snapV310Running.State.Status = "RUNNING";
+                snapV310Running.State.ProfileName = "Overnight";
+                snapV310Running.State.CurrentPhase = "Phase4_DeepIsolated";
+                snapV310Running.State.Progress.PercentComplete = 42.0;
+                snapV310Running.State.Progress.EtaText = "~3h 40m";
+                snapV310Running.State.Progress.ActiveStageLabel = "Phase 4: Core 3 Deep Gauntlet";
+                snapV310Running.IsRunActive = true;
+                snapV310Running.ActiveRunProfile = "Overnight";
+                snapV310Running.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                snapV310Running.RecentEvents.Add(new LogEventEntry
+                {
+                    TimestampUtc = "2026-12-20T14:22:10Z",
+                    Level = "SUCCESS",
+                    Phase = "Phase4_DeepIsolated",
+                    Message = "Core 3 passed stability check — moving to Core 4."
+                });
+                snapV310Running.AdvisorReport = HardwareAdvisor.BuildReport(snapV310Running, v310SimplePrefs, false);
+
+                // Warm up Simple Tune Idle/Running, Simple Profiles, and CloudRestoreDialog before measuring GDI delta
+                using (MainForm warmV310 = new MainForm(resolvedRepo, v310Dir, true, true))
+                {
+                    warmV310.ApplyCustomSnapshotForPreview(snapV310Idle, v310SimplePrefs);
+                    warmV310.SelectTab(1);
+                    using (Bitmap w1 = warmV310.RenderFullScreenshotBitmap()) { if (w1.Width != 1080) throw new InvalidOperationException("Unexpected Tab 1 Simple Idle width."); }
+                    warmV310.SelectTab(2);
+                    using (Bitmap w2 = warmV310.RenderFullScreenshotBitmap()) { if (w2.Width != 1080) throw new InvalidOperationException("Unexpected Tab 2 Simple Profiles width."); }
+                    warmV310.ApplyCustomSnapshotForPreview(snapV310Running, v310SimplePrefs);
+                    warmV310.SelectTab(1);
+                    using (Bitmap w3 = warmV310.RenderFullScreenshotBitmap()) { if (w3.Width != 1080) throw new InvalidOperationException("Unexpected Tab 1 Simple Running width."); }
+                }
+                using (CloudRestoreDialog warmCloudDlg = new CloudRestoreDialog(snapV310Idle.CloudProfiles, true, true))
+                using (Bitmap wDlgBmp = warmCloudDlg.RenderOffscreenBitmap())
+                {
+                    if (wDlgBmp == null || wDlgBmp.Width < 500) throw new InvalidOperationException("Unexpected CloudRestoreDialog width.");
+                }
+
+                uint gdiV310Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v310SimpleIdleOk = false;
+                bool v310SimpleRunningOk = false;
+                bool v310SimpleProfilesOk = false;
+                bool v310CloudDlgOk = false;
+
+                using (MainForm f310 = new MainForm(resolvedRepo, v310Dir, true, true))
+                {
+                    // Simple Tab 1 Idle: locked completed tiers in Deepen mode, Start Fresh unlocks all 4
+                    f310.ApplyCustomSnapshotForPreview(snapV310Idle, v310SimplePrefs);
+                    f310.SelectTab(1);
+                    using (Bitmap bmpIdle = f310.RenderFullScreenshotBitmap())
+                    {
+                        SpeedProfileCard stdCard = FindSpeedCardByProfileKey(f310, "Standard");
+                        bool deepenInitOk =
+                            f310.IsSimpleTuneIdleLayout &&
+                            f310.VisibleSpeedCardCount == 4 &&
+                            stdCard != null &&
+                            stdCard.SimpleMode &&
+                            stdCard.IsCompletedLocked &&
+                            string.Equals(f310.LaunchButtonText, "▶ Deepen to Full Week", StringComparison.Ordinal);
+
+                        // Clicking locked Standard card in Deepen mode must NOT change CTA away from Full Week
+                        InvokeControlClick(stdCard);
+                        bool lockedIgnoredOk = string.Equals(f310.LaunchButtonText, "▶ Deepen to Full Week", StringComparison.Ordinal);
+
+                        // Switch to Start Fresh -> unlocks Standard card -> selecting Standard updates CTA
+                        f310.SetSimpleTuneModeForTest(true);
+                        bool freshUnlocked = stdCard != null && !stdCard.IsCompletedLocked;
+                        InvokeControlClick(stdCard);
+                        bool freshCtaOk = string.Equals(f310.LaunchButtonText, "▶ Start Fresh — Standard", StringComparison.Ordinal);
+
+                        v310SimpleIdleOk = deepenInitOk && lockedIgnoredOk && freshUnlocked && freshCtaOk && HasRenderedUiContent(bmpIdle);
+                    }
+
+                    // Simple Tab 1 Running Live: calm progress + phone QR focus, no raw log box
+                    f310.ApplyCustomSnapshotForPreview(snapV310Running, v310SimplePrefs);
+                    f310.SelectTab(1);
+                    using (Bitmap bmpRunning = f310.RenderFullScreenshotBitmap())
+                    {
+                        RunOffscreenFormAction(f310, delegate()
+                        {
+                            Control stopSimple = FindChildByText(f310, "■ Pause & Reset to Safe Stock");
+                            v310SimpleRunningOk =
+                                f310.IsSimpleTuneRunningLayout &&
+                                stopSimple != null &&
+                                stopSimple.Visible &&
+                                HasRenderedUiContent(bmpRunning);
+                        });
+                    }
+
+                    // Simple Tab 2 Profiles: clean cards + slim Auto Backup bar; Expert restores full toolbar & side list
+                    f310.ApplyCustomSnapshotForPreview(snapV310Idle, v310SimplePrefs);
+                    f310.SelectTab(2);
+                    using (Bitmap bmpProfSimple = f310.RenderFullScreenshotBitmap())
+                    {
+                        bool simplePartOk = false;
+                        RunOffscreenFormAction(f310, delegate()
+                        {
+                            Control saveBtn = FindChildByText(f310, "+ Save Current Tune");
+                            Control restoreBtn = FindChildByText(f310, "Restore...");
+                            Control autoToggle = FindChildByText(f310, "Auto Backup");
+                            simplePartOk =
+                                f310.IsSimpleProfilesLayout &&
+                                saveBtn != null && saveBtn.Visible &&
+                                restoreBtn != null && restoreBtn.Visible &&
+                                autoToggle != null && autoToggle.Visible &&
+                                HasRenderedUiContent(bmpProfSimple);
+                        });
+
+                        f310.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                        using (Bitmap bmpProfExpert = f310.RenderFullScreenshotBitmap())
+                        {
+                            bool expertPartOk = false;
+                            RunOffscreenFormAction(f310, delegate()
+                            {
+                                Control importBtn = FindChildByText(f310, "Import File / Folder...");
+                                Control syncAllBtn = FindChildByText(f310, "Sync Profiles to Cloud");
+                                expertPartOk =
+                                    !f310.IsSimpleProfilesLayout &&
+                                    importBtn != null && importBtn.Visible &&
+                                    syncAllBtn != null && syncAllBtn.Visible &&
+                                    HasRenderedUiContent(bmpProfExpert);
+                            });
+                            v310SimpleProfilesOk = simplePartOk && expertPartOk;
+                        }
+                    }
+                }
+
+                using (CloudRestoreDialog cloudDlg = new CloudRestoreDialog(snapV310Idle.CloudProfiles, true, true))
+                using (Bitmap cloudDlgBmp = cloudDlg.RenderOffscreenBitmap())
+                {
+                    v310CloudDlgOk = cloudDlgBmp != null && HasDialogRenderedContent(cloudDlgBmp, cloudDlgBmp.Width, cloudDlgBmp.Height);
+                }
+
+                uint gdiV310After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV310Delta = (int)gdiV310After - (int)gdiV310Before;
+                check(
+                    v310SimpleIdleOk &&
+                    v310SimpleRunningOk &&
+                    v310SimpleProfilesOk &&
+                    v310CloudDlgOk &&
+                    gdiV310Delta <= 2,
+                    "v310_simple_tune_idle_running_profiles_cards_and_cloud_restore_dialog_gdi");
             }
             catch (Exception ex)
             {

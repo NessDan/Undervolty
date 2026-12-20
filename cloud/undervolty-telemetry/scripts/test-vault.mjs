@@ -146,12 +146,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 2.7.0 with all 3 vault endpoints', async () => {
+test('GET /health returns version 3.1.0 with all 3 vault endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '2.7.0');
+  assert.equal(r.json.version, '3.1.0');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
@@ -673,18 +673,21 @@ test('STOCK_100 and ECLK_OC coexist for same chipHash/profileName without skewin
   assert.equal(sl.isEclkOverclock, true);
   assert.equal(sl.bclkMhz, 105.5);
   assert.equal(sl.truePeakFmaxMhz, 5222);
-  assert.equal(sl.equiv100AvgCo, -32.42);
+  // Quadratic V/F basis at 105.5 MHz: 8.0*5.5 + 0.45*3.0^2 = 48.05 -> 14.33 - 48.05 = -33.72
+  assert.equal(sl.equiv100AvgCo, -33.72);
   assert.equal(sl.verifiedStock100AvgCo, -36);
+  assert.equal(sl.tierBasis, 'stock_anchored');
+  assert.equal(sl.stockAnchoredTier, 'Diamond Silicon');
   assert.equal(sl.tier, 'eCLK Overclock (105.5 MHz)');
   assert.ok(sl.vfTier.endsWith(' V/F'), `expected V/F tier, got ${sl.vfTier}`);
-  assert.ok(sl.percentile >= 80, `expected high V/F percentile for -32.42 equiv, got ${sl.percentile}`);
+  assert.ok(sl.percentile >= 80, `expected high V/F percentile for -33.72 equiv, got ${sl.percentile}`);
   assert.ok(!sl.summary.includes('Bronze Silicon'), `eCLK summary must never say Bronze Silicon: ${sl.summary}`);
   assert.ok(sl.summary.includes('105.5') && sl.summary.includes('5222'), `summary should include BCLK & FMax: ${sl.summary}`);
 
-  // Confirm BOTH rows exist in SQLite submissions table
+  // Confirm BOTH rows exist in SQLite submissions table with 0.1 MHz bclk_mode granularity
   const countRows = env.DB._sqlite.prepare('SELECT bclk_mode, bclk_mhz, avg_final_co, true_peak_fmax_mhz FROM submissions WHERE chip_hash = ? ORDER BY bclk_mode').all(chip8400f);
   assert.equal(countRows.length, 2);
-  assert.equal(countRows[0].bclk_mode, 'ECLK_OC');
+  assert.equal(countRows[0].bclk_mode, 'ECLK_105.5');
   assert.equal(countRows[0].bclk_mhz, 105.5);
   assert.equal(countRows[0].avg_final_co, 14.33);
   assert.equal(countRows[0].true_peak_fmax_mhz, 5222);
@@ -811,7 +814,8 @@ test('eCLK dedupe, sorting, bclkMhz=0 fallback, exact-cohort eCLK scoring, and /
   assert.equal(eclkExact.json.siliconLottery.liveSampleCount, 5);
   assert.equal(eclkExact.json.siliconLottery.isEclkOverclock, true);
   assert.equal(eclkExact.json.siliconLottery.tier, 'eCLK Overclock (105.5 MHz)');
-  assert.equal(eclkExact.json.siliconLottery.equiv100AvgCo, -32.75);
+  // Quadratic basis at 105.5 MHz = 48.05 -> 14.0 - 48.05 = -34.05
+  assert.equal(eclkExact.json.siliconLottery.equiv100AvgCo, -34.05);
   assert.equal(eclkExact.json.siliconLottery.verifiedStock100AvgCo, -18);
   assert.equal(eclkExact.json.siliconLottery.cohortMeanCo, -23.4);
 
@@ -838,16 +842,185 @@ test('eCLK dedupe, sorting, bclkMhz=0 fallback, exact-cohort eCLK scoring, and /
   assert.equal(stats.json.eclkRuns[0].profileName, 'Overnight');
   assert.equal(stats.json.eclkRuns[1].bclkMhz, 103);
 
-  // Verify /stats HTML renders cleanly with valid inline JS, eCLK showcase card, and calcBclkNum input
+  // Verify /stats HTML renders cleanly with valid inline JS, V/F curve, Verified Chips Explorer, and calcBclkNum input
   const statsPage = await worker.fetch(new Request('https://undervolty-api.undervolty.workers.dev/stats'), env);
   assert.equal(statsPage.status, 200);
   const html = await statsPage.text();
   assert.ok(html.includes('eCLK / Asynchronous BCLK Overclock Showcase'));
+  assert.ok(html.includes('id="vfCurveChart"'));
+  assert.ok(html.includes('id="verifiedChipsTable"'));
   assert.ok(html.includes('id="calcBclkNum"'));
+  assert.ok(html.includes('Motherboard &amp; Clock Mode'));
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'Expected inline <script> block in /stats HTML');
   // Parse inline script syntax via Function constructor (does not execute)
   new Function(scriptMatch[1]);
+});
+
+test('One Chip Two Lenses: 4 multi-BCLK knots coexist, 100 MHz-referenced perf, FMax guard, eCLK-only SKU, and zero chip_hash leakage', async () => {
+  const env = { DB: createMockD1() };
+  const chip8400f = '8af4ad87cecf18007671b4184084e32e';
+  const chipEclkOnly = '9999aaaa8888bbbb7777cccc6666dddd';
+  const chipFmaxCheater = '5555eeee4444ffff3333aaaa2222bbbb';
+
+  // Submit all 4 real-world Overnight knots for the exact same chipHash + profileName!
+  const knots = [
+    { bclk: 100.0, fmax: 4950, co: -36.0, minCo: -36, maxCo: -36, baseAc: 32130.7, finAc: 34546.8, acGain: 7.52, baseSc: 6.927, finSc: 5.206, scGain: 24.84 },
+    { bclk: 103.5, fmax: 5123, co: -8.17, minCo: -10, maxCo: -6,  baseAc: 35627.2, finAc: 35726.5, acGain: 0.28, baseSc: 5.018, finSc: 4.923, scGain: 1.89 },
+    { bclk: 104.0, fmax: 5148, co: -3.50, minCo: -5,  maxCo: -1,  baseAc: 35811.0, finAc: 35931.6, acGain: 0.34, baseSc: 4.992, finSc: 4.980, scGain: 0.24 },
+    { bclk: 105.5, fmax: 5222, co: 14.33, minCo: 11,  maxCo: 15,  baseAc: 36227.4, finAc: 35042.1, acGain: -3.27, baseSc: 4.894, finSc: 4.824, scGain: 1.43 },
+  ];
+  for (const k of knots) {
+    const r = await reqJson(env, 'POST', '/api/v1/telemetry', {
+      chipHash: chip8400f,
+      profileName: 'Overnight',
+      cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+      archGen: 'Zen4',
+      isX3d: false,
+      physicalCores: 6,
+      mbVendor: 'ASUSTeK COMPUTER INC.',
+      mbName: 'ROG STRIX X870E-E GAMING WIFI',
+      ramGb: 64,
+      ramMts: 5400,
+      bclkMhz: k.bclk,
+      fusedFmaxMhz: 4950,
+      truePeakFmaxMhz: k.fmax,
+      avgFinalCo: k.co,
+      minFinalCo: k.minCo,
+      maxFinalCo: k.maxCo,
+      coSpread: k.maxCo - k.minCo,
+      soakHours: 3.0,
+      baseAllCoreOps: k.baseAc,
+      finalAllCoreOps: k.finAc,
+      allCoreGainPct: k.acGain,
+      baseYcSingleSec: k.baseSc,
+      finalYcSingleSec: k.finSc,
+      ycSingleGainPct: k.scGain,
+      status: 'COMPLETED',
+    });
+    assert.equal(r.status, 200);
+  }
+
+  // Submit an eCLK-only chip (never ran at 100 MHz!) on a different SKU
+  const rEclkOnly = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chipEclkOnly,
+    profileName: 'Standard',
+    cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5',
+    isX3d: true,
+    physicalCores: 8,
+    mbName: 'ROG CROSSHAIR X870E HERO',
+    bclkMhz: 103.0,
+    fusedFmaxMhz: 5425,
+    truePeakFmaxMhz: 5588,
+    avgFinalCo: -4.0,
+    soakHours: 1.0,
+    status: 'COMPLETED',
+  });
+  assert.equal(rEclkOnly.status, 200);
+  assert.equal(rEclkOnly.json.siliconLottery.tierBasis, 'estimated_vf');
+  assert.ok(rEclkOnly.json.siliconLottery.vfTier.startsWith('Est. '), `unanchored eCLK must be labeled Est., got ${rEclkOnly.json.siliconLottery.vfTier}`);
+
+  // Submit FMax-lowered eCLK chip (claims 105.0 MHz BCLK, but lowered FMax to 4900 vs 4950 fused -> must guard V/F!)
+  const rGuarded = await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chipFmaxCheater,
+    profileName: 'Express',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    isX3d: false,
+    physicalCores: 6,
+    mbName: 'TEST BOARD',
+    bclkMhz: 105.0,
+    fusedFmaxMhz: 4950,
+    truePeakFmaxMhz: 4900,
+    avgFinalCo: 0.0,
+    soakHours: 0.2,
+    status: 'COMPLETED',
+  });
+  assert.equal(rGuarded.status, 200);
+  assert.equal(rGuarded.json.siliconLottery.fmaxGuarded, true);
+  assert.equal(rGuarded.json.siliconLottery.tierBasis, 'fmax_guarded_vf');
+  assert.equal(rGuarded.json.siliconLottery.equiv100AvgCo, 0, 'lowered FMax must not receive fake negative V/F bonus');
+
+  // Verify SQLite holds all 4 distinct bclk_mode rows for chip8400f
+  const dbRows = env.DB._sqlite.prepare('SELECT bclk_mode, bclk_mhz, avg_final_co, final_yc_single_sec FROM submissions WHERE chip_hash = ? ORDER BY bclk_mhz').all(chip8400f);
+  assert.equal(dbRows.length, 4);
+  assert.deepEqual(dbRows.map((r) => r.bclk_mode), ['STOCK_100', 'ECLK_103.5', 'ECLK_104.0', 'ECLK_105.5']);
+  assert.equal(dbRows[3].final_yc_single_sec, 4.824);
+
+  // Verify /api/v1/stats response
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.status, 200);
+
+  // Never leak any raw chip_hash in public stats JSON
+  assert.ok(!stats.text.includes(chip8400f), 'raw chip_hash must NEVER appear in /api/v1/stats');
+  assert.ok(!stats.text.includes(chipEclkOnly), 'raw chip_hash must NEVER appear in /api/v1/stats');
+
+  // Pure 100 MHz CO stats untouched by eCLK runs!
+  assert.equal(stats.json.totals.completedChips, 1);
+  assert.equal(stats.json.totals.totalUniqueChipsAll, 3);
+  assert.equal(stats.json.totals.eclkOverclockRuns, 5);
+  assert.equal(stats.json.totals.globalMeanCo, -36);
+  assert.equal(stats.json.totals.peakVerifiedClockMhz, 5588);
+  assert.equal(stats.json.totals.peakVerifiedBclkMhz, 105.5);
+
+  // SKU leaderboard includes BOTH 8400F (with pure -36 CO + 5222 MHz peak) AND eCLK-only 9800X3D (with null stock CO + 5588 MHz peak!)
+  const sku8400 = stats.json.cpus.find((c) => c.cpuName.includes('8400F'));
+  assert.equal(sku8400.meanAvgCo, -36);
+  assert.equal(sku8400.peakVerifiedClockMhz, 5222);
+  assert.equal(sku8400.peakVerifiedBclkMhz, 105.5);
+  assert.equal(sku8400.eclkRunsCount, 4);
+
+  const sku9800 = stats.json.cpus.find((c) => c.cpuName.includes('9800X3D'));
+  assert.ok(sku9800, 'eCLK-only SKU should appear in leaderboard');
+  assert.equal(sku9800.meanAvgCo, null);
+  assert.equal(sku9800.completedChips, 0);
+  assert.equal(sku9800.eclkChips, 1);
+  assert.equal(sku9800.peakVerifiedClockMhz, 5588);
+
+  // Unified Verified Chips Explorer groups all 4 knots under one Chip #XXXX with mbName & 100 MHz-referenced perf!
+  const chipEntry = stats.json.verifiedChips.find((c) => c.knotCount === 4);
+  assert.ok(chipEntry, 'Expected 4-knot chip entry in verifiedChips');
+  assert.match(chipEntry.chipId, /^Chip #[0-9A-F]{4}$/);
+  assert.equal(chipEntry.mbName, 'ROG STRIX X870E-E GAMING WIFI');
+  assert.equal(chipEntry.stockAvgCo, -36);
+  assert.equal(chipEntry.peakBclkMhz, 105.5);
+  assert.equal(chipEntry.peakClockMhz, 5222);
+  assert.equal(chipEntry.bestTier, 'Diamond Silicon');
+  assert.equal(chipEntry.tierBasis, 'stock_verified');
+  assert.equal(chipEntry.runs.length, 4);
+  // Check 100 MHz-referenced perf on 104.0 MHz knot: 35931.6 vs 32130.7 stock base = +11.83% (NOT +0.34%!)
+  const knot104 = chipEntry.runs.find((r) => r.bclkMhz === 104);
+  assert.ok(knot104.allCoreVsStock100Pct > 11.5 && knot104.allCoreVsStock100Pct < 12.2, `expected ~+11.83%, got ${knot104.allCoreVsStock100Pct}`);
+  // Check 100 MHz-referenced 1T perf on 105.5 MHz knot: 4.824s vs 6.927s stock base = +30.36%!
+  const knot1055 = chipEntry.runs.find((r) => r.bclkMhz === 105.5);
+  assert.ok(knot1055.ycSingleVsStock100Pct > 30.0 && knot1055.ycSingleVsStock100Pct < 30.8, `expected ~+30.36%, got ${knot1055.ycSingleVsStock100Pct}`);
+
+  // Verify backfill with empty phaseTemps {} does NOT wipe existing non-empty phase_temps_json on upsert
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip8400f,
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    physicalCores: 6,
+    bclkMhz: 100.0,
+    avgFinalCo: -36.0,
+    phaseTemps: { Phase4_DeepIsolated: { avgTempC: 58.2, peakTempC: 71.5, samples: 120 } },
+    status: 'COMPLETED',
+  });
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip8400f,
+    profileName: 'Overnight',
+    cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+    archGen: 'Zen4',
+    physicalCores: 6,
+    bclkMhz: 100.0,
+    avgFinalCo: -36.0,
+    phaseTemps: {},
+    status: 'COMPLETED',
+  });
+  const preservedPt = env.DB._sqlite.prepare("SELECT phase_temps_json FROM submissions WHERE chip_hash = ? AND bclk_mode = 'STOCK_100'").get(chip8400f);
+  assert.ok(preservedPt.phase_temps_json.includes('Phase4_DeepIsolated'), 'empty phaseTemps backfill must preserve existing phase_temps_json');
 });
 
 let passed = 0;
