@@ -1061,17 +1061,27 @@ namespace Undervolty.App
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string hash = StateService.ComputeCloudVaultHash();
-                CloudVaultLookupResult lookup = StateService.LookupCloudVaultProfiles(hash);
+                CloudVaultLookupResult lookup = null;
+                string unexpectedErr = null;
+                try
+                {
+                    string hash = StateService.ComputeCloudVaultHash();
+                    lookup = StateService.LookupCloudVaultProfiles(hash);
+                }
+                catch (Exception ex)
+                {
+                    unexpectedErr = string.IsNullOrEmpty(ex.Message) ? "Could not reach Cloud Backup right now." : ex.Message;
+                }
                 try
                 {
                     if (!IsDisposed && IsHandleCreated)
                     {
                         BeginInvoke((Action)delegate
                         {
+                            if (IsDisposed) return;
                             _busy = false;
                             DidQueryCloud = true;
-                            if (lookup.Ok)
+                            if (lookup != null && lookup.Ok)
                             {
                                 LatestFetchedProfiles = lookup.Profiles ?? new List<CloudVaultProfile>();
                                 _lblStatus.Text = LatestFetchedProfiles.Count > 0
@@ -1081,7 +1091,10 @@ namespace Undervolty.App
                             }
                             else
                             {
-                                _lblStatus.Text = string.IsNullOrEmpty(lookup.Error) ? "Could not reach Cloud Backup right now." : lookup.Error;
+                                string errText = !string.IsNullOrEmpty(unexpectedErr)
+                                    ? unexpectedErr
+                                    : (lookup != null && !string.IsNullOrEmpty(lookup.Error) ? lookup.Error : "Could not reach Cloud Backup right now.");
+                                _lblStatus.Text = errText;
                                 _lblStatus.ForeColor = DarkTheme.AccentAmber;
                             }
                             RefreshListDisplay();

@@ -496,8 +496,18 @@ function Build-AnonymousTelemetryPayload {
         }
     }
 
+    $hwBclkVal = 100.0
+    $hwBclkRaw = Get-Prop $hw 'bclkMhz' $null
+    if ($null -ne $hwBclkRaw) {
+        $parsedHwB = 0.0
+        if ([double]::TryParse([string]$hwBclkRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedHwB) -and (-not [double]::IsNaN($parsedHwB)) -and (-not [double]::IsInfinity($parsedHwB)) -and $parsedHwB -gt 0.0) {
+            $hwBclkVal = [Math]::Round([Math]::Max(90.0, [Math]::Min(135.0, $parsedHwB)), 2)
+        }
+    }
+    $bclkOverrideChangedHw = ($BclkOverride -ge 90.0 -and $BclkOverride -le 135.0 -and [Math]::Abs($bclkVal - $hwBclkVal) -gt 0.5)
+
     $truePeakFmax = $null
-    $tpfRaw = Get-Prop $hw 'truePeakFmaxMhz' $null
+    $tpfRaw = if ($bclkOverrideChangedHw) { $null } else { Get-Prop $hw 'truePeakFmaxMhz' $null }
     if ($null -ne $tpfRaw) {
         $parsedTpf = 0.0
         if ([double]::TryParse([string]$tpfRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedTpf) -and (-not [double]::IsNaN($parsedTpf)) -and (-not [double]::IsInfinity($parsedTpf)) -and $parsedTpf -gt 0.0) {
@@ -514,7 +524,7 @@ function Build-AnonymousTelemetryPayload {
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '3.1.0'
+        appVersion          = '3.1.1'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()

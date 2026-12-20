@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.1.0.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.1.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.0 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.0 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.0", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.1.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.1.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.1", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -2863,7 +2863,17 @@ namespace Undervolty.App
                         InvokeControlClick(stdCard);
                         bool freshCtaOk = string.Equals(f310.LaunchButtonText, "▶ Start Fresh — Standard", StringComparison.Ordinal);
 
-                        v310SimpleIdleOk = deepenInitOk && lockedIgnoredOk && freshUnlocked && freshCtaOk && HasRenderedUiContent(bmpIdle);
+                        // Clicking a HIGHER-tier card (Full Week) while in Start Fresh MUST stay in Start Fresh (never silently hijack back to Deepen!)
+                        SpeedProfileCard fwCard = FindSpeedCardByProfileKey(f310, "FullWeek");
+                        InvokeControlClick(fwCard);
+                        bool freshHigherTierOk =
+                            fwCard != null &&
+                            !stdCard.IsCompletedLocked &&
+                            f310.SimpleFreshButtonSelected &&
+                            !f310.SimpleDeepenButtonSelected &&
+                            string.Equals(f310.LaunchButtonText, "▶ Start Fresh — Full Week", StringComparison.Ordinal);
+
+                        v310SimpleIdleOk = deepenInitOk && lockedIgnoredOk && freshUnlocked && freshCtaOk && freshHigherTierOk && HasRenderedUiContent(bmpIdle);
                     }
 
                     // Simple Tab 1 Running Live: calm progress + phone QR focus, no raw log box
@@ -2935,6 +2945,124 @@ namespace Undervolty.App
                     v310CloudDlgOk &&
                     gdiV310Delta <= 2,
                     "v310_simple_tune_idle_running_profiles_cards_and_cloud_restore_dialog_gdi");
+
+                // 43. v3.1.1 Simple Mode Edge Cases: FullWeek max-depth lock persistence, Paused Start Fresh non-hijack, and BIOS banner priority
+                bool v311MaxDepthOk = false;
+                bool v311PausedFreshOk = false;
+                bool v311BiosBannerOk = false;
+                using (MainForm f311 = new MainForm(resolvedRepo, v310Dir, true, true))
+                {
+                    // (a) Completed FullWeek max-depth: stays locked with Keep Full Week Tune across repeated BindTab1 calls; Start Fresh unlocks cleanly
+                    AppSnapshot snapFw = BuildAdvisorTestSnapshot(
+                        "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                        "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                        104.0, "1:1", 2700.0, 2700.0, 2200.0, 1.215, 2, 64, 5400, false, false, false,
+                        "BIOS_Current", null, 92.0);
+                    snapFw.State.IsSampleShowcase = true;
+                    snapFw.State.HasState = true;
+                    snapFw.State.Status = "COMPLETED";
+                    snapFw.State.ProfileName = "FullWeek";
+                    snapFw.State.HasBaselineAndPbo = true;
+                    snapFw.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                    snapFw.CanDeepenRecommended = false;
+                    snapFw.NextRecommendedProfile = "FullWeek";
+                    for (int ci = 0; ci < 6; ci++)
+                    {
+                        snapFw.State.Cores.Add(new CoreRecord { LogicalCore = ci, Ccd = 0, DiscoveredFinalCo = -4, FinalRecommendedCo = -4, HasVerifiedCo = true });
+                    }
+                    snapFw.AdvisorReport = HardwareAdvisor.BuildReport(snapFw, v310SimplePrefs, false);
+
+                    f311.ApplyCustomSnapshotForPreview(snapFw, v310SimplePrefs);
+                    f311.SelectTab(1);
+                    SpeedProfileCard fwCard1 = FindSpeedCardByProfileKey(f311, "FullWeek");
+                    SpeedProfileCard ovCard1 = FindSpeedCardByProfileKey(f311, "Overnight");
+                    bool initMaxLock =
+                        fwCard1 != null && ovCard1 != null &&
+                        fwCard1.IsCompletedLocked && fwCard1.IsCurrentActiveTier &&
+                        ovCard1.IsCompletedLocked &&
+                        f311.SimpleDeepenButtonSelected && !f311.SimpleFreshButtonSelected &&
+                        string.Equals(f311.LaunchButtonText, "✓ Keep Full Week Tune", StringComparison.Ordinal);
+
+                    // Re-apply mode (simulating another BindTab1 tick) -> must NOT drop back to Start Fresh!
+                    f311.SetSimpleTuneModeForTest(false);
+                    bool stillLockedAfterRetick =
+                        fwCard1.IsCompletedLocked &&
+                        f311.SimpleDeepenButtonSelected &&
+                        string.Equals(f311.LaunchButtonText, "✓ Keep Full Week Tune", StringComparison.Ordinal);
+
+                    // Escape hatch: Start Fresh unlocks all 4 cards
+                    f311.SetSimpleTuneModeForTest(true);
+                    bool freshEscapeOk =
+                        !fwCard1.IsCompletedLocked &&
+                        !ovCard1.IsCompletedLocked &&
+                        f311.SimpleFreshButtonSelected &&
+                        string.Equals(f311.LaunchButtonText, "▶ Start Fresh — Full Week", StringComparison.Ordinal);
+
+                    v311MaxDepthOk = initMaxLock && stillLockedAfterRetick && freshEscapeOk;
+
+                    // (b) Paused Overnight -> Start Fresh -> clicking Overnight must NOT silently flip back to Resume
+                    AppSnapshot snapPaused = BuildAdvisorTestSnapshot(
+                        "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                        "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                        100.0, "1:1", 2700.0, 2700.0, 2200.0, 1.20, 2, 64, 5400, false, false, false,
+                        "BIOS_Current", null, 92.0);
+                    snapPaused.State.IsSampleShowcase = true;
+                    snapPaused.State.HasState = true;
+                    snapPaused.State.Status = "PAUSED";
+                    snapPaused.State.ProfileName = "Overnight";
+                    snapPaused.State.Progress.PercentComplete = 55.0;
+                    snapPaused.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                    snapPaused.AdvisorReport = HardwareAdvisor.BuildReport(snapPaused, v310SimplePrefs, false);
+
+                    f311.ApplyCustomSnapshotForPreview(snapPaused, v310SimplePrefs);
+                    f311.SelectTab(1);
+                    bool pausedInitResume =
+                        f311.IsResumeInterruptedSelected &&
+                        f311.SimpleDeepenButtonSelected &&
+                        string.Equals(f311.LaunchButtonText, "▶ Resume Overnight", StringComparison.Ordinal);
+
+                    f311.SetSimpleTuneModeForTest(true);
+                    SpeedProfileCard ovPaused = FindSpeedCardByProfileKey(f311, "Overnight");
+                    InvokeControlClick(ovPaused);
+                    bool pausedFreshStaysFresh =
+                        !f311.IsResumeInterruptedSelected &&
+                        f311.SimpleFreshButtonSelected &&
+                        string.Equals(f311.LaunchButtonText, "▶ Start Overnight", StringComparison.Ordinal);
+
+                    v311PausedFreshOk = pausedInitResume && pausedFreshStaysFresh;
+
+                    // (c) Completed Overnight + NeedsAnyBiosChange in Simple Mode -> banner shows BIOS warning, NOT stale "switch to Expert for FullWeek"
+                    AppSnapshot snapBiosWarn = BuildAdvisorTestSnapshot(
+                        "AMD Ryzen 5 8400F 6-Core Processor", "Zen4", false, 1, 6,
+                        "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                        100.0, "1:1", 2400.0, 2400.0, 2000.0, 1.15, 2, 32, 4800, false, false, false,
+                        "BIOS_Current", null, 92.0);
+                    snapBiosWarn.State.IsSampleShowcase = true;
+                    snapBiosWarn.State.HasState = true;
+                    snapBiosWarn.State.Status = "COMPLETED";
+                    snapBiosWarn.State.ProfileName = "Overnight";
+                    snapBiosWarn.State.HasBaselineAndPbo = true;
+                    snapBiosWarn.CpuMatch = new CpuMatchResult { Matches = true, Reason = string.Empty };
+                    snapBiosWarn.CanDeepenRecommended = true;
+                    snapBiosWarn.NextRecommendedProfile = "FullWeek";
+                    for (int ci = 0; ci < 6; ci++)
+                    {
+                        snapBiosWarn.State.Cores.Add(new CoreRecord { LogicalCore = ci, Ccd = 0, DiscoveredFinalCo = -36, FinalRecommendedCo = -36, HasVerifiedCo = true });
+                    }
+                    snapBiosWarn.AdvisorReport = HardwareAdvisor.BuildReport(snapBiosWarn, v310SimplePrefs, false);
+
+                    f311.ApplyCustomSnapshotForPreview(snapBiosWarn, v310SimplePrefs);
+                    f311.SelectTab(1);
+                    string bannerTxt = f311.TuneBannerText ?? string.Empty;
+                    v311BiosBannerOk =
+                        snapBiosWarn.AdvisorReport.NeedsAnyBiosChange &&
+                        bannerTxt.IndexOf("BIOS", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        bannerTxt.IndexOf("switch to Expert", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        bannerTxt.IndexOf("Daily Driver", StringComparison.OrdinalIgnoreCase) < 0;
+                }
+                check(v311MaxDepthOk, "v311_simple_tune_fullweek_max_depth_lock_persistence");
+                check(v311PausedFreshOk, "v311_simple_tune_paused_start_fresh_non_hijack");
+                check(v311BiosBannerOk, "v311_simple_tune_bios_banner_priority_over_stale_deepen");
             }
             catch (Exception ex)
             {

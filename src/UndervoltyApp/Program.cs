@@ -341,13 +341,14 @@ namespace Undervolty.App
                     // 12) v3.1.0 Simple Mode Tune — Running Live (Calm 2-column progress + large Phone Monitor QR)
                     AppSnapshot snap8400Running = BuildPreview8400FEclkSnapshot(repoRoot, tempRoot, postSkipSimplePrefs);
                     snap8400Running.State.Status = "RUNNING";
-                    snap8400Running.State.CurrentPhase = "Phase3_DeepIsolatedPerCore";
-                    snap8400Running.State.Progress.PhaseIndex = 3;
+                    snap8400Running.State.CurrentPhase = "Phase4_DeepIsolated";
+                    snap8400Running.State.Progress.PhaseIndex = 4;
                     snap8400Running.State.Progress.TotalPhases = 8;
                     snap8400Running.State.Progress.PercentComplete = 42.0;
                     snap8400Running.State.Progress.EtaText = "~4h 50m left";
                     snap8400Running.State.Progress.ActiveStageLabel = "Checking each CPU core one by one (Core 2 of 6)";
                     snap8400Running.IsRunActive = true;
+                    snap8400Running.HealthState = TrayHealthState.Running;
                     snap8400Running.ActiveRunProfile = "Overnight";
                     snap8400Running.ActiveRunStage = "Core 2 isolated stability pass";
                     snap8400Running.RecentEvents.Clear();
@@ -355,7 +356,7 @@ namespace Undervolty.App
                     {
                         TimestampUtc = "2026-12-20T14:22:18Z",
                         Level = "INFO",
-                        Phase = "Phase3_DeepIsolatedPerCore",
+                        Phase = "Phase4_DeepIsolated",
                         Message = "Core 2 verified stable at -5 CO on y-cruncher VT3"
                     });
                     form.ApplyCustomSnapshotForPreview(snap8400Running, postSkipSimplePrefs);

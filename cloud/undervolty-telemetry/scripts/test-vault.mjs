@@ -146,12 +146,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 3.1.0 with all 3 vault endpoints', async () => {
+test('GET /health returns version 3.1.1 with all 3 vault endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '3.1.0');
+  assert.equal(r.json.version, '3.1.1');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
@@ -1019,8 +1019,41 @@ test('One Chip Two Lenses: 4 multi-BCLK knots coexist, 100 MHz-referenced perf, 
     phaseTemps: {},
     status: 'COMPLETED',
   });
-  const preservedPt = env.DB._sqlite.prepare("SELECT phase_temps_json FROM submissions WHERE chip_hash = ? AND bclk_mode = 'STOCK_100'").get(chip8400f);
+  const preservedPt = env.DB._sqlite.prepare("SELECT phase_temps_json, mb_name, fused_fmax_mhz FROM submissions WHERE chip_hash = ? AND bclk_mode = 'STOCK_100'").get(chip8400f);
   assert.ok(preservedPt.phase_temps_json.includes('Phase4_DeepIsolated'), 'empty phaseTemps backfill must preserve existing phase_temps_json');
+  assert.equal(preservedPt.mb_name, 'ROG STRIX X870E-E GAMING WIFI', 'null mbName upsert must preserve existing mb_name');
+  assert.equal(preservedPt.fused_fmax_mhz, 4950, 'null fusedFmaxMhz upsert must preserve existing fused_fmax_mhz');
+});
+
+test('CPU leaderboard totalUniqueChips avoids double-counting stock+eCLK chips when sorting SKUs', async () => {
+  const env = { DB: createMockD1() };
+  const chip8400 = '11111111111111111111111111111111';
+  const chip9800a = '22222222222222222222222222222222';
+  const chip9800b = '33333333333333333333333333333333';
+
+  // 1 single 8400F chip with both Stock + 2 eCLK knots (totalUniqueChips = 1, NOT 2!)
+  for (const b of [100.0, 104.0, 105.5]) {
+    await reqJson(env, 'POST', '/api/v1/telemetry', {
+      chipHash: chip8400, profileName: 'Overnight', cpuName: 'AMD Ryzen 5 8400F 6-Core Processor',
+      archGen: 'Zen4', physicalCores: 6, bclkMhz: b, fusedFmaxMhz: 4950, avgFinalCo: b > 100.5 ? -3.5 : -36.0, status: 'COMPLETED',
+    });
+  }
+  // 2 distinct 9800X3D chips (1 stock-only + 1 eCLK-only => totalUniqueChips = 2!)
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip9800a, profileName: 'Standard', cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5', isX3d: true, physicalCores: 8, bclkMhz: 100.0, fusedFmaxMhz: 5400, avgFinalCo: -35.0, status: 'COMPLETED',
+  });
+  await reqJson(env, 'POST', '/api/v1/telemetry', {
+    chipHash: chip9800b, profileName: 'Standard', cpuName: 'AMD Ryzen 7 9800X3D 8-Core Processor',
+    archGen: 'Zen5', isX3d: true, physicalCores: 8, bclkMhz: 103.5, fusedFmaxMhz: 5400, avgFinalCo: -10.0, status: 'COMPLETED',
+  });
+
+  const stats = await reqJson(env, 'GET', '/api/v1/stats');
+  assert.equal(stats.status, 200);
+  assert.equal(stats.json.cpus[0].cpuName, 'AMD Ryzen 7 9800X3D 8-Core Processor', '2-chip SKU must sort above 1-chip multi-BCLK SKU');
+  assert.equal(stats.json.cpus[0].totalUniqueChips, 2);
+  assert.equal(stats.json.cpus[1].cpuName, 'AMD Ryzen 5 8400F 6-Core Processor');
+  assert.equal(stats.json.cpus[1].totalUniqueChips, 1);
 });
 
 let passed = 0;

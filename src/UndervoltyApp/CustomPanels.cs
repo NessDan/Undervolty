@@ -1403,7 +1403,12 @@ namespace Undervolty.App
         {
             if (_simpleMode)
             {
-                return Math.Max(1, (Height - 8) / 78);
+                int fits = Math.Max(1, (Height - 8) / 78);
+                if (_profiles.Count > fits && ((fits * 78) - 10) > (Height - 24))
+                {
+                    return Math.Max(1, (Height - 24) / 78);
+                }
+                return fits;
             }
             return Math.Max(1, (Height - 76) / 48);
         }
@@ -2318,13 +2323,18 @@ namespace Undervolty.App
                     int textW = Width - 110;
                     TextRenderer.DrawText(g, cp.ProfileLabel, _nameFont, new Rectangle(12, ry + 2, textW, 17), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
+                    string depthTxt = string.Equals(cp.TuningProfile, "Express", StringComparison.OrdinalIgnoreCase)
+                        ? "Quick"
+                        : (string.Equals(cp.TuningProfile, "FullWeek", StringComparison.OrdinalIgnoreCase)
+                            ? "Full Week"
+                            : (string.IsNullOrEmpty(cp.TuningProfile) ? "Saved Tune" : cp.TuningProfile));
                     string avgFmt = cp.AvgFinalCo > 0.05
                         ? string.Format(CultureInfo.InvariantCulture, "+{0:F1}", cp.AvgFinalCo)
                         : string.Format(CultureInfo.InvariantCulture, "{0:F1}", cp.AvgFinalCo);
                     bool nonStd = cp.BclkMhz.HasValue && Math.Abs(cp.BclkMhz.Value - 100.0) >= 0.05;
                     string meta = nonStd
-                        ? string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO  •  {2:F1} MHz", cp.TuningProfile, avgFmt, cp.BclkMhz.Value)
-                        : string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO", cp.TuningProfile, avgFmt);
+                        ? string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO  •  {2:F1} MHz", depthTxt, avgFmt, cp.BclkMhz.Value)
+                        : string.Format(CultureInfo.InvariantCulture, "{0}  •  Avg {1} CO", depthTxt, avgFmt);
                     TextRenderer.DrawText(g, meta, _subFont, new Rectangle(12, ry + 18, textW, 16), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                     Rectangle rSimple = new Rectangle(Width - 92, ry + 6, 80, 24);

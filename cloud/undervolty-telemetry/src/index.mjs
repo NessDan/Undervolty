@@ -622,7 +622,7 @@ async function handlePostTelemetry(request, env, url) {
     chipHash,
     profileName,
     upgradedFrom: ALLOWED_PROFILES.has(body.upgradedFrom) ? body.upgradedFrom : null,
-    appVersion: sanitizeStr(body.appVersion, 24) || '3.1.0',
+    appVersion: sanitizeStr(body.appVersion, 24) || '3.1.1',
     submittedUtc: new Date().toISOString(),
     status: sanitizeStr(body.status, 40) || 'COMPLETED',
     cpuName,
@@ -740,8 +740,8 @@ async function handlePostTelemetry(request, env, url) {
         physical_cores = excluded.physical_cores,
         logical_threads = excluded.logical_threads,
         ccds = excluded.ccds,
-        mb_vendor = excluded.mb_vendor,
-        mb_name = excluded.mb_name,
+        mb_vendor = COALESCE(excluded.mb_vendor, submissions.mb_vendor),
+        mb_name = COALESCE(excluded.mb_name, submissions.mb_name),
         bios_version = excluded.bios_version,
         agesa_version = excluded.agesa_version,
         ram_gb = excluded.ram_gb,
@@ -790,8 +790,8 @@ async function handlePostTelemetry(request, env, url) {
         cores_json = CASE WHEN excluded.cores_json IS NOT NULL AND excluded.cores_json != '[]' THEN excluded.cores_json ELSE submissions.cores_json END,
         failure_breakdown_json = CASE WHEN excluded.failure_breakdown_json IS NOT NULL AND excluded.failure_breakdown_json != '[]' THEN excluded.failure_breakdown_json ELSE submissions.failure_breakdown_json END,
         bclk_mhz = excluded.bclk_mhz,
-        fused_fmax_mhz = excluded.fused_fmax_mhz,
-        true_peak_fmax_mhz = excluded.true_peak_fmax_mhz
+        fused_fmax_mhz = COALESCE(excluded.fused_fmax_mhz, submissions.fused_fmax_mhz),
+        true_peak_fmax_mhz = COALESCE(excluded.true_peak_fmax_mhz, submissions.true_peak_fmax_mhz)
     `).bind(
       clean.chipHash, clean.profileName, clean.upgradedFrom, clean.appVersion, clean.submittedUtc, clean.status,
       clean.cpuName, clean.archGen, clean.codeName, clean.cpuid, clean.smuVersion, clean.isX3d,
@@ -885,6 +885,7 @@ async function handleGetStats(env, url) {
         archGen: r.arch_gen,
         isX3d: Boolean(r.is_x3d),
         chips: new Set(),
+        allChips: new Set(),
         completedRows: [],
         totalRuns: 0,
         ramPassCount: 0,
@@ -901,6 +902,7 @@ async function handleGetStats(env, url) {
   for (const r of stockRows) {
     const g = ensureCpuGroup(r);
     g.chips.add(r.chip_hash);
+    g.allChips.add(r.chip_hash);
     g.totalRuns++;
     if (r.phase0_ram_gate_passed) g.ramPassCount++;
     if (Number(r.stretch_knees_capped || 0) > 0) g.stretchAnyCount++;
@@ -908,6 +910,7 @@ async function handleGetStats(env, url) {
   }
   for (const k of allKnots) {
     const g = ensureCpuGroup(k);
+    g.allChips.add(k.chip_hash);
     const peakClk = resolveEffectivePeakMhz(k);
     if (peakClk !== null && (g.peakVerifiedClockMhz === null || peakClk > g.peakVerifiedClockMhz)) {
       g.peakVerifiedClockMhz = peakClk;
@@ -974,6 +977,7 @@ async function handleGetStats(env, url) {
       archGen: g.archGen,
       isX3d: g.isX3d,
       uniqueChips: g.chips.size,
+      totalUniqueChips: g.allChips.size,
       completedChips: dedup.length,
       totalRuns: g.totalRuns,
       eclkChips: g.eclkChips.size,
@@ -998,7 +1002,12 @@ async function handleGetStats(env, url) {
       ramGatePassRatePct: g.totalRuns ? Math.round((g.ramPassCount / g.totalRuns) * 1000) / 10 : null,
       stretchKneeRatePct: g.totalRuns ? Math.round((g.stretchAnyCount / g.totalRuns) * 1000) / 10 : null,
     };
-  }).sort((a, b) => (b.uniqueChips + b.eclkChips) - (a.uniqueChips + a.eclkChips) || a.cpuName.localeCompare(b.cpuName));
+  }).sort((a, b) =>
+    (b.totalUniqueChips - a.totalUniqueChips) ||
+    (b.completedChips - a.completedChips) ||
+    (b.eclkRunsCount - a.eclkRunsCount) ||
+    a.cpuName.localeCompare(b.cpuName)
+  );
 
   // Build unified 2D V/F Curve Points (stock + eCLK knots) with 100 MHz-referenced benchmarks and stock-anchored vs Est. V/F tiering
   const vfCurvePoints = allKnots.map((r) => {
@@ -1610,7 +1619,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '3.1.0',
+          version: '3.1.1',
           endpoints: [
             'GET /',
             'GET /stats',

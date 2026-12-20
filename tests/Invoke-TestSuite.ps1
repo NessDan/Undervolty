@@ -2527,8 +2527,8 @@ try {
     $tpHigh = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemHighState
     $tpFb   = Build-AnonymousTelemetryPayload -Config $repV270Cfg -State $telemFbState
 
-    Assert-True ($tpEclk.appVersion -eq '3.1.0' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=3.1.0, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
-    Assert-True ($tpDef.appVersion -eq '3.1.0' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
+    Assert-True ($tpEclk.appVersion -eq '3.1.1' -and $tpEclk.bclkMhz -eq 105.53 -and $tpEclk.truePeakFmaxMhz -eq 5222 -and $tpPiiOk) "Build-AnonymousTelemetryPayload emits appVersion=3.1.1, bclkMhz=105.53, truePeakFmaxMhz=5222 with zero PII"
+    Assert-True ($tpDef.appVersion -eq '3.1.1' -and $tpDef.bclkMhz -eq 100.0 -and $null -eq $tpDef.truePeakFmaxMhz -and $tpLow.bclkMhz -eq 90.0 -and $tpHigh.bclkMhz -eq 135.0 -and $tpFb.bclkMhz -eq 103.46) "Build-AnonymousTelemetryPayload defaults bclkMhz=100.0 / truePeakFmaxMhz=null, clamps 90..135, and falls back to state.bclkMhz"
 
     # 5. Start-WebDashboard.ps1 includes eCLK-aware Silicon Lottery & Deferred (Session 0) benchmark table handling
     $webRawV270 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
@@ -2598,8 +2598,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.0'" -and $instRaw280 -match "'3\.1\.0\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.0 / 3.1.0.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.1'" -and $instRaw280 -match "'3\.1\.1\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.1 / 3.1.1.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3345,7 +3345,7 @@ try {
 
     $pV310 = Build-AnonymousTelemetryPayload -Config $v310Cfg -State $v310State -BclkOverride 103.5 -SkipLocalCsv
     Assert-True (
-        $pV310.appVersion -eq '3.1.0' -and
+        $pV310.appVersion -eq '3.1.1' -and
         $pV310.bclkMhz -eq 103.5 -and
         [int]$pV310.fusedFmaxMhz -eq 4950 -and
         [int]$pV310.truePeakFmaxMhz -eq 5123 -and
@@ -3355,7 +3355,15 @@ try {
         [Math]::Abs([double]$pV310.baseCbSingle - 1850.0) -lt 0.1 -and
         [Math]::Abs([double]$pV310.finalCbSingle - 1988.0) -lt 0.1 -and
         [double]$pV310.cbSingleGainPct -gt 7.0
-    ) "v3.1.0 Build-AnonymousTelemetryPayload emits fusedFmaxMhz=4950, derived truePeakFmaxMhz=5123, 1T yC/CB scores, and respects -BclkOverride=103.5"
+    ) "v3.1.1 Build-AnonymousTelemetryPayload emits fusedFmaxMhz=4950, derived truePeakFmaxMhz=5123, 1T yC/CB scores, and respects -BclkOverride=103.5"
+
+    # 1b. -BclkOverride differing from stale hw.bclkMhz must rescale stale hw.truePeakFmaxMhz instead of triggering false FMax guard
+    $v310State['hardware']['truePeakFmaxMhz'] = 4950
+    $pV311Override = Build-AnonymousTelemetryPayload -Config $v310Cfg -State $v310State -BclkOverride 104.0 -SkipLocalCsv
+    Assert-True (
+        $pV311Override.bclkMhz -eq 104.0 -and
+        [int]$pV311Override.truePeakFmaxMhz -eq 5148
+    ) "v3.1.1 Build-AnonymousTelemetryPayload rescales stale hw.truePeakFmaxMhz (4950 -> 5148) when -BclkOverride=104.0 overrides hw.bclkMhz=100.0"
 
     # 2. Get-PhaseTemperatureSummary reads rotated telemetry.csv.*.bak and honors UntilUtc upper bound
     $bakCsv = "$($v310Cfg.Paths.TelemetryCsv).20261216_170000.bak"

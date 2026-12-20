@@ -185,6 +185,7 @@ namespace Undervolty.App
         private PillButton _btnSimpleLaunchTune;
         private DoubleBufferedPanel _liveProgressCard;
         private PillButton _btnSimpleStopRun;
+        private bool _simpleStopRequested;
         private ListBox _eventsListBox;
         private DoubleBufferedPanel _lanQrCard;
         private QrDisplayControl _lanQrDisplay;
@@ -259,6 +260,16 @@ namespace Undervolty.App
                 }
                 return _btnLaunchTune != null ? _btnLaunchTune.Text : string.Empty;
             }
+        }
+
+        public bool SimpleDeepenButtonSelected
+        {
+            get { return _btnSimpleModeDeepen != null && _btnSimpleModeDeepen.Selected; }
+        }
+
+        public bool SimpleFreshButtonSelected
+        {
+            get { return _btnSimpleModeFresh != null && _btnSimpleModeFresh.Selected; }
         }
 
         public bool IsSimpleTuneIdleLayout
@@ -712,7 +723,16 @@ namespace Undervolty.App
         {
             if (snap == null) return;
             _snapshot = snap;
-            _uiPrefs = prefs ?? new UiPreferences();
+            _uiPrefs = prefs != null
+                ? new UiPreferences
+                {
+                    MinimizeToTray = prefs.MinimizeToTray,
+                    CloseAction = prefs.CloseAction,
+                    ExperienceMode = prefs.ExperienceMode,
+                    OnboardingDismissed = prefs.OnboardingDismissed,
+                    IgnoreThermalPptCapOnApply = prefs.IgnoreThermalPptCapOnApply
+                }
+                : new UiPreferences();
             if (_snapshot.AdvisorReport == null)
             {
                 _snapshot.AdvisorReport = HardwareAdvisor.BuildReport(_snapshot, _uiPrefs, false);
@@ -4848,6 +4868,10 @@ namespace Undervolty.App
                 {
                     accent = DarkTheme.AccentAmber;
                 }
+                else if (_snapshot.AdvisorReport != null && _snapshot.AdvisorReport.NeedsAnyBiosChange && !IsExpertMode())
+                {
+                    accent = DarkTheme.AccentAmber;
+                }
                 else if (_snapshot.CanDeepenRecommended)
                 {
                     accent = DarkTheme.AccentGreen;
@@ -5067,17 +5091,19 @@ namespace Undervolty.App
             }
             TextRenderer.DrawText(
                 g,
-                "LATEST UPDATE",
+                _simpleStopRequested ? "STOP REQUESTED" : "LATEST UPDATE",
                 _badgeFont,
                 new Rectangle(latestBox.X + 16, latestBox.Y + 12, latestBox.Width - 32, 18),
-                accent,
+                _simpleStopRequested ? DarkTheme.AccentAmber : accent,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(
                 g,
-                FormatSimpleLatestEventLine(_snapshot),
+                _simpleStopRequested
+                    ? "Pause requested — resetting your CPU safely to stock CO = 0..."
+                    : FormatSimpleLatestEventLine(_snapshot),
                 _bodyFont,
                 new Rectangle(latestBox.X + 16, latestBox.Y + 34, latestBox.Width - 32, 26),
-                DarkTheme.TextPrimary,
+                _simpleStopRequested ? DarkTheme.AccentAmber : DarkTheme.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(
                 g,
@@ -5256,6 +5282,11 @@ namespace Undervolty.App
 
             if (!IsExpertMode())
             {
+                bool hasCustomVaultStatus = !string.IsNullOrEmpty(_vaultStatusMessage);
+                string subText = hasCustomVaultStatus
+                    ? _vaultStatusMessage
+                    : "Switch between saved undervolts anytime.";
+                Color subColor = hasCustomVaultStatus ? _vaultStatusColor : DarkTheme.TextSecondary;
                 TextRenderer.DrawText(
                     g,
                     "My Saved Tunes",
@@ -5265,10 +5296,10 @@ namespace Undervolty.App
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                 TextRenderer.DrawText(
                     g,
-                    "Switch between saved undervolts anytime.",
+                    subText,
                     _bodyFont,
-                    new Rectangle(2, 32, 620, 20),
-                    DarkTheme.TextSecondary,
+                    new Rectangle(2, 32, 816, 20),
+                    subColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 return;
             }
@@ -5676,6 +5707,30 @@ namespace Undervolty.App
                     _selectedTuneProfile = _snapshot.State.ProfileName;
                     _resumeInterruptedMode = true;
                     _deepenMode = false;
+                }
+                else if (HasExistingMatchingCompletedTune())
+                {
+                    int curRank;
+                    string nextProf;
+                    bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
+                    if (canDeepen)
+                    {
+                        _selectedTuneProfile = nextProf;
+                        _deepenMode = true;
+                        _resumeInterruptedMode = false;
+                    }
+                    else if (curRank >= 4)
+                    {
+                        _selectedTuneProfile = "FullWeek";
+                        _deepenMode = !IsExpertMode();
+                        _resumeInterruptedMode = false;
+                    }
+                    else
+                    {
+                        _selectedTuneProfile = string.IsNullOrEmpty(_snapshot.NextRecommendedProfile) ? "Standard" : _snapshot.NextRecommendedProfile;
+                        _resumeInterruptedMode = false;
+                        _deepenMode = false;
+                    }
                 }
                 else
                 {
@@ -6551,7 +6606,7 @@ namespace Undervolty.App
                 }
                 _lblTuneBanner.ForeColor = DarkTheme.AccentAmber;
             }
-            else if (_snapshot.CanDeepenRecommended)
+            else if (_snapshot.CanDeepenRecommended && (IsExpertMode() || _snapshot.AdvisorReport == null || !_snapshot.AdvisorReport.NeedsAnyBiosChange))
             {
                 if (IsExpertMode())
                 {
@@ -6561,20 +6616,13 @@ namespace Undervolty.App
                         _snapshot.State.ProfileName,
                         _snapshot.NextRecommendedProfile);
                 }
-                else if (string.Equals(_snapshot.NextRecommendedProfile, "FullWeek", StringComparison.OrdinalIgnoreCase))
-                {
-                    _lblTuneBanner.Text = "Overnight tune complete — switch to Expert for FullWeek.";
-                }
                 else
                 {
-                    string nextSimple = string.Equals(_snapshot.NextRecommendedProfile, "Standard", StringComparison.OrdinalIgnoreCase)
-                        ? "Daily Driver"
-                        : _snapshot.NextRecommendedProfile;
                     _lblTuneBanner.Text = string.Format(
                         CultureInfo.InvariantCulture,
-                        "Completed {0} tune — deepen with {1} to refine curves.",
-                        _snapshot.State.ProfileName,
-                        nextSimple);
+                        "Completed {0} tune — deepen to {1} below to refine your curve.",
+                        FormatWizardSpanName(_snapshot.State.ProfileName),
+                        FormatWizardSpanName(_snapshot.NextRecommendedProfile));
                 }
                 _lblTuneBanner.ForeColor = DarkTheme.AccentGreen;
             }
@@ -6728,6 +6776,10 @@ namespace Undervolty.App
                 card.Invalidate();
             }
 
+            if (!_snapshot.IsRunActive)
+            {
+                _simpleStopRequested = false;
+            }
             if (!expertTab1)
             {
                 ApplyTab1ExperienceLayout(false);
@@ -6807,10 +6859,27 @@ namespace Undervolty.App
         private void SelectTuneProfile(string profileKey)
         {
             _selectedTuneProfile = profileKey;
-            bool canResumeThis = CanResumeSelectedProfile();
-            bool canDeepenThis = !canResumeThis && CanDeepenSelectedProfile();
-            _resumeInterruptedMode = canResumeThis;
-            _deepenMode = canDeepenThis;
+            if (IsExpertMode())
+            {
+                bool canResumeThis = CanResumeSelectedProfile();
+                bool canDeepenThis = !canResumeThis && CanDeepenSelectedProfile();
+                _resumeInterruptedMode = canResumeThis;
+                _deepenMode = canDeepenThis;
+            }
+            else
+            {
+                // In Simple Mode, Deepen / Resume vs Start Fresh is controlled by the top
+                // segmented toggle; picking a speed card must never hijack Start Fresh back
+                // into Deepen or Resume.
+                if (_resumeInterruptedMode && !CanResumeSelectedProfile())
+                {
+                    _resumeInterruptedMode = false;
+                }
+                if (_deepenMode && !CanDeepenSelectedProfile() && !IsSimpleTuneMaxDepthSelected())
+                {
+                    _deepenMode = false;
+                }
+            }
             BindTab1();
         }
 
@@ -6844,9 +6913,10 @@ namespace Undervolty.App
                 string deepenBase = expert
                     ? (canDeepen ? "Deepen (Skip Ph 0-3)" : "Deepen Existing (Skip Ph 0-3)")
                     : "Build on Last Tune";
+                bool keepSimpleMaxDepth = !expert && IsSimpleTuneMaxDepthSelected();
                 _btnModeDeepen.Text = canDeepen ? ((_deepenMode ? "● " : "○ ") + deepenBase) : deepenBase;
                 _btnModeDeepen.Enabled = canDeepen;
-                if (!canDeepen)
+                if (!canDeepen && !keepSimpleMaxDepth)
                 {
                     _deepenMode = false;
                 }
@@ -7007,6 +7077,7 @@ namespace Undervolty.App
                 DarkTheme.AccentCyan,
                 8000);
             _btnLaunchTune.ShowTransientFeedback("Approve UAC...", DarkTheme.AccentCyan, 4000);
+            if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.ShowTransientFeedback("Approve UAC...", DarkTheme.AccentCyan, 4000);
             Update();
 
             string err;
@@ -7014,7 +7085,9 @@ namespace Undervolty.App
             if (ok)
             {
                 StateService.EnsureWebDashboardRunningAsync(_repoRoot, 8484);
-                _btnLaunchTune.ShowTransientFeedback(isResume ? "✓ Resumed!" : "✓ Launched!", DarkTheme.AccentGreen, 2600);
+                string launchedLabel = isResume ? "✓ Resumed!" : "✓ Launched!";
+                _btnLaunchTune.ShowTransientFeedback(launchedLabel, DarkTheme.AccentGreen, 2600);
+                if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.ShowTransientFeedback(launchedLabel, DarkTheme.AccentGreen, 2600);
                 ShowTab1TransientBanner(
                     string.Format(
                         CultureInfo.InvariantCulture,
@@ -7027,6 +7100,7 @@ namespace Undervolty.App
             else
             {
                 _btnLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
                 ShowTab1TransientBanner(
                     "Run did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
                     DarkTheme.AccentAmber,
@@ -7125,7 +7199,10 @@ namespace Undervolty.App
             try
             {
                 StateService.RequestGracefulStop(_snapshot.StateDir);
+                _simpleStopRequested = true;
                 _btnStopRun.ShowTransientFeedback("✓ Stopping...", DarkTheme.AccentAmber, 2500);
+                if (_btnSimpleStopRun != null) _btnSimpleStopRun.ShowTransientFeedback("✓ Stopping...", DarkTheme.AccentAmber, 2500);
+                if (_liveProgressCard != null) _liveProgressCard.Invalidate();
                 ShowTab1TransientBanner(
                     "Stop signal written (state\\stop.requested) — active run will reset CO=0 and pause cleanly.",
                     DarkTheme.AccentAmber,
@@ -7278,6 +7355,8 @@ namespace Undervolty.App
                 _lblVaultStatus.Text = msg;
                 _lblVaultStatus.ForeColor = color;
             }
+            if (_vaultActionCard != null) _vaultActionCard.Invalidate();
+            if (_cloudVaultCard != null) _cloudVaultCard.Invalidate();
             SetStatusMessage(msg, color);
         }
 
@@ -7518,7 +7597,9 @@ namespace Undervolty.App
                             {
                                 RefreshData(true);
                                 SetVaultStatus(
-                                    string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' (Safety +{1}) — open Active Curve & Safety to apply live.", profName, addSafetyMargin),
+                                    IsExpertMode()
+                                        ? string.Format(CultureInfo.InvariantCulture, "Loaded '{0}' (Safety +{1}) — open Active Curve & Safety to apply live.", profName, addSafetyMargin)
+                                        : string.Format(CultureInfo.InvariantCulture, "✓ Loaded '{0}' — open My Curve to apply to your CPU.", profName),
                                     DarkTheme.AccentGreen);
                             }
                             else
@@ -7615,22 +7696,31 @@ namespace Undervolty.App
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string hash = StateService.ComputeCloudVaultHash();
                 int okCount = 0;
                 string lastErr = string.Empty;
-                for (int i = 0; i < toSync.Count; i++)
+                CloudVaultLookupResult lookup = null;
+                try
                 {
-                    CloudVaultOperationResult r = StateService.SaveProfileToCloudVault(toSync[i], hash, profilesDir);
-                    if (r.Ok) okCount++;
-                    else lastErr = r.Error;
+                    string hash = StateService.ComputeCloudVaultHash();
+                    for (int i = 0; i < toSync.Count; i++)
+                    {
+                        CloudVaultOperationResult r = StateService.SaveProfileToCloudVault(toSync[i], hash, profilesDir);
+                        if (r.Ok) okCount++;
+                        else lastErr = r.Error;
+                    }
+                    lookup = okCount > 0 ? StateService.LookupCloudVaultProfiles(hash) : null;
                 }
-                CloudVaultLookupResult lookup = okCount > 0 ? StateService.LookupCloudVaultProfiles(hash) : null;
+                catch (Exception ex)
+                {
+                    lastErr = string.IsNullOrEmpty(ex.Message) ? "Cloud backup failed unexpectedly." : ex.Message;
+                }
                 try
                 {
                     if (!IsDisposed && IsHandleCreated)
                     {
                         BeginInvoke((Action)delegate
                         {
+                            if (IsDisposed) return;
                             _cloudBusy = false;
                             if (lookup != null && lookup.Ok)
                             {

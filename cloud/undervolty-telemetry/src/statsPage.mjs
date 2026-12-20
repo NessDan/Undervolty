@@ -69,10 +69,17 @@ export function renderPublicStatsHtml() {
   .pill:hover { border-color: var(--accent); color: var(--text); }
   .pill.active { background: rgba(56,189,248,.16); border-color: var(--accent); color: var(--accent); }
   .pill.eclk-pill.active { background: rgba(249,115,22,.18); border-color: #fb923c; color: #fdba74; }
-  .filter-right { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .filter-right { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; min-width: 0; max-width: 100%; }
   select, input[type="number"], input[type="search"] {
     background: #0b1220; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 7px 11px; font-size: 13px;
+    border-radius: 8px; padding: 7px 11px; font-size: 13px; max-width: 100%; min-width: 0;
+  }
+  @media (max-width: 768px) {
+    .shell { padding: 14px 12px 36px; }
+    .pill-sep { display: none; }
+    .filter-groups { width: 100%; }
+    .filter-right { width: 100%; }
+    .filter-right select { width: 100%; flex: 1 1 100%; }
   }
   .notice-banner {
     background: linear-gradient(135deg, rgba(56,189,248,.11), rgba(129,140,248,.12));
@@ -477,6 +484,17 @@ function setArchFilter(arch) {
   document.querySelectorAll('#archPills .pill').forEach(p => {
     p.classList.toggle('active', p.dataset.arch === arch);
   });
+  if (selectedCpu && allStats && Array.isArray(allStats.cpus)) {
+    const curObj = allStats.cpus.find(c => c.cpuName === selectedCpu);
+    if (curObj && !matchesArch(curObj)) {
+      selectedCpu = '';
+      document.getElementById('cpuSelect').value = '';
+      updateUrlQuery();
+      filteredStats = allStats;
+      renderAllActive(filteredStats);
+      return;
+    }
+  }
   rerenderFilteredViews();
 }
 
@@ -529,7 +547,7 @@ function populateCpuDropdown(cpus) {
   cpus.forEach(c => {
     const opt = document.createElement('option');
     opt.value = c.cpuName;
-    const totalChips = Math.max(c.uniqueChips || 0, c.eclkChips || 0);
+    const totalChips = c.totalUniqueChips ?? Math.max(c.uniqueChips || 0, c.eclkChips || 0);
     opt.textContent = c.cpuName + ' (' + totalChips + ' chip' + (totalChips === 1 ? '' : 's') + (c.eclkRunsCount ? ' • eCLK' : '') + ')';
     sel.appendChild(opt);
   });
@@ -714,6 +732,10 @@ function renderVfCurve(stats) {
 
   if (!pts.length) {
     box.innerHTML = '<div class="empty-note">No verified V/F curve points match the current filter yet.</div>';
+    const readout = document.getElementById('vfReadout');
+    if (readout) {
+      readout.innerHTML = '<span>No matching verified chips for this filter &mdash; adjust the architecture or clock lens above to inspect V/F knots.</span>';
+    }
     return;
   }
 
@@ -1011,9 +1033,16 @@ function renderVerifiedChips(stats) {
     if (activeClockFilter === 'stock') return !!ch.hasStockRun;
     if (activeClockFilter === 'eclk') return !!ch.hasEclkRun;
     return true;
-  });
+  }).map(ch => {
+    const visRuns = (ch.runs || []).filter(r => {
+      if (activeClockFilter === 'stock') return !r.isEclk;
+      if (activeClockFilter === 'eclk') return !!r.isEclk;
+      return true;
+    });
+    return { ch, visRuns };
+  }).filter(item => item.visRuns.length > 0);
 
-  const eclkTotal = chips.reduce((sum, ch) => sum + (ch.runs || []).filter(r => r.isEclk).length, 0);
+  const eclkTotal = chips.reduce((sum, item) => sum + item.visRuns.filter(r => r.isEclk).length, 0);
   badge.textContent = chips.length + ' verified chip' + (chips.length === 1 ? '' : 's') +
     (eclkTotal > 0 ? (' • ' + eclkTotal + ' eCLK knot' + (eclkTotal === 1 ? '' : 's')) : '');
 
@@ -1023,14 +1052,42 @@ function renderVerifiedChips(stats) {
   }
 
   const rowsHtml = [];
-  chips.forEach(ch => {
+  chips.forEach(({ ch, visRuns }) => {
     const isExpanded = expandedChips.has(ch.chipId);
-    const isMulti = (ch.runs || []).length > 1;
+    const isMulti = visRuns.length > 1;
+    const isStockOnlyLens = (activeClockFilter === 'stock');
+    const isEclkOnlyLens = (activeClockFilter === 'eclk');
+    const stockRun = visRuns.find(r => !r.isEclk) || null;
+    const visPeakRun = visRuns.reduce((best, cur) => {
+      if (cur.bclkMhz > best.bclkMhz + 0.05) return cur;
+      if (Math.abs(cur.bclkMhz - best.bclkMhz) <= 0.05 && (cur.effectivePeakMhz ?? 0) > (best.effectivePeakMhz ?? 0)) return cur;
+      return best;
+    }, visRuns[0]);
+    const visBestAcRun = visRuns.reduce((best, cur) => ((cur.allCoreOps ?? -1) > (best?.allCoreOps ?? -1) ? cur : best), null);
+    const visBestScRun = visRuns.reduce((best, cur) => {
+      if (cur.ycSingleSec === null || cur.ycSingleSec === undefined) return best;
+      if (!best || best.ycSingleSec === null || cur.ycSingleSec < best.ycSingleSec) return cur;
+      return best;
+    }, null);
+
     const archTag = (String(ch.archGen || '').toLowerCase().includes('zen5') ? '<span class="badge zen5">Zen 5</span>' : '<span class="badge zen4">' + esc(ch.archGen || 'AM5') + '</span>') +
       (ch.isX3d ? ' <span class="badge x3d">X3D</span>' : '');
     const mbLabel = ch.mbName ? esc(ch.mbName) : '<span class="sub">AM5 Motherboard</span>';
-    const modeBadge = ch.hasEclkRun
-      ? ('<span class="badge eclk">' + esc(ch.clockModeLabel) + '</span>')
+    let displayModeLabel = ch.clockModeLabel;
+    let displayHasEclkBadge = ch.hasEclkRun;
+    if (isStockOnlyLens) {
+      displayModeLabel = 'Stock 100 MHz';
+      displayHasEclkBadge = false;
+    } else if (isEclkOnlyLens) {
+      const minB = Math.min(...visRuns.map(r => r.bclkMhz));
+      const maxB = Math.max(...visRuns.map(r => r.bclkMhz));
+      displayModeLabel = visRuns.length === 1
+        ? ('eCLK (' + maxB.toFixed(1) + ' MHz)')
+        : ('eCLK (' + visRuns.length + ' speeds: ' + minB.toFixed(1) + '–' + maxB.toFixed(1) + ' MHz)');
+      displayHasEclkBadge = true;
+    }
+    const modeBadge = displayHasEclkBadge
+      ? ('<span class="badge eclk">' + esc(displayModeLabel) + '</span>')
       : '<span class="badge">Stock 100 MHz</span>';
     const ramBit = ch.ramMts ? (' <span class="sub mono">DDR5-' + esc(ch.ramMts) + '</span>') : '';
 
@@ -1045,28 +1102,31 @@ function renderVerifiedChips(stats) {
       stockCoCell = '<span class="co-pill est mono">' + esc(fmtCo(ch.equiv100AvgCo)) + '</span><div class="sub">Est. 100 MHz V/F</div>';
     }
 
-    // Peak Clock / BCLK cell
-    const peakBclkBadge = ch.peakBclkMhz > 100.5
-      ? ('<span class="badge eclk mono">' + Number(ch.peakBclkMhz).toFixed(1) + ' MHz</span>')
+    // Peak Clock / BCLK cell (respects active clock lens!)
+    const shownPeakBclk = isStockOnlyLens && stockRun ? stockRun.bclkMhz : visPeakRun.bclkMhz;
+    const shownPeakClock = isStockOnlyLens && stockRun ? stockRun.effectivePeakMhz : visPeakRun.effectivePeakMhz;
+    const shownPeakCo = isStockOnlyLens && stockRun ? stockRun.avgFinalCo : visPeakRun.avgFinalCo;
+    const peakBclkBadge = shownPeakBclk > 100.5
+      ? ('<span class="badge eclk mono">' + Number(shownPeakBclk).toFixed(1) + ' MHz</span>')
       : '<span class="sub mono">100.0 MHz</span>';
-    const peakCoNote = ch.hasEclkRun
-      ? ('<div class="sub mono">CO ' + esc(fmtCo(ch.peakBclkAvgCo)) + ' @ ' + Number(ch.peakBclkMhz).toFixed(1) + '</div>')
+    const peakCoNote = shownPeakBclk > 100.5
+      ? ('<div class="sub mono">CO ' + esc(fmtCo(shownPeakCo)) + ' @ ' + Number(shownPeakBclk).toFixed(1) + '</div>')
       : '';
-    const peakCell = '<div><strong>' + esc(fmtMhz(ch.peakClockMhz)) + '</strong> ' + peakBclkBadge + '</div>' + peakCoNote;
+    const peakCell = '<div><strong>' + esc(fmtMhz(shownPeakClock)) + '</strong> ' + peakBclkBadge + '</div>' + peakCoNote;
 
-    // Performance vs 100 MHz cell (All-Core + Single-Core!)
+    // Performance vs 100 MHz cell (All-Core + Single-Core, scoped to visible runs!)
     const perfLines = [];
-    if (ch.bestAllCoreOps) {
-      const gainTag = (ch.bestAllCoreVsStock100Pct !== null && ch.bestAllCoreVsStock100Pct !== undefined)
-        ? (' <span style="color:var(--green);font-weight:700;">(' + esc(fmtPct(ch.bestAllCoreVsStock100Pct)) + ')</span>')
+    if (visBestAcRun && visBestAcRun.allCoreOps) {
+      const gainTag = (visBestAcRun.allCoreVsStock100Pct !== null && visBestAcRun.allCoreVsStock100Pct !== undefined)
+        ? (' <span style="color:var(--green);font-weight:700;">(' + esc(fmtPct(visBestAcRun.allCoreVsStock100Pct)) + ')</span>')
         : '';
-      perfLines.push('<div class="mono">' + Math.round(ch.bestAllCoreOps).toLocaleString('en-US') + ' ops/s' + gainTag + '</div>');
+      perfLines.push('<div class="mono">' + Math.round(visBestAcRun.allCoreOps).toLocaleString('en-US') + ' ops/s' + gainTag + '</div>');
     }
-    if (ch.bestYcSingleSec) {
-      const scGain = (ch.bestYcSingleVsStock100Pct !== null && ch.bestYcSingleVsStock100Pct !== undefined)
-        ? (' <span style="color:var(--accent);font-weight:700;">(' + esc(fmtPct(ch.bestYcSingleVsStock100Pct)) + ')</span>')
+    if (visBestScRun && visBestScRun.ycSingleSec) {
+      const scGain = (visBestScRun.ycSingleVsStock100Pct !== null && visBestScRun.ycSingleVsStock100Pct !== undefined)
+        ? (' <span style="color:var(--accent);font-weight:700;">(' + esc(fmtPct(visBestScRun.ycSingleVsStock100Pct)) + ')</span>')
         : '';
-      perfLines.push('<div class="sub mono">1T yC ' + Number(ch.bestYcSingleSec).toFixed(2) + 's' + scGain + '</div>');
+      perfLines.push('<div class="sub mono">1T yC ' + Number(visBestScRun.ycSingleSec).toFixed(2) + 's' + scGain + '</div>');
     }
     const perfCell = perfLines.length ? perfLines.join('') : '<span class="sub">—</span>';
 
@@ -1079,12 +1139,13 @@ function renderVerifiedChips(stats) {
       '<div class="sub">' + basisNote + '</div>';
 
     // Profile & Knots cell
-    const soakNum = Number(ch.peakSoakHours ?? ch.stockSoakHours ?? 0);
+    const soakNum = Number(visPeakRun.soakHours ?? ch.stockSoakHours ?? 0);
     const soakStr = soakNum >= 1 ? (soakNum.toFixed(1) + 'h') : (soakNum.toFixed(2) + 'h');
+    const knotNoun = isEclkOnlyLens ? ' eCLKs ' : ' BCLKs ';
     const expandCtrl = isMulti
-      ? (' <button type="button" class="expand-btn" onclick="event.stopPropagation();toggleChipExpand(\\'' + esc(ch.chipId) + '\\')">' + (isExpanded ? 'Hide ' : 'Show ') + ch.knotCount + ' BCLKs ' + (isExpanded ? '▴' : '▾') + '</button>')
+      ? (' <button type="button" class="expand-btn" onclick="event.stopPropagation();toggleChipExpand(\\'' + esc(ch.chipId) + '\\')">' + (isExpanded ? 'Hide ' : 'Show ') + visRuns.length + knotNoun + (isExpanded ? '▴' : '▾') + '</button>')
       : '';
-    const depthCell = '<div><strong>' + esc(ch.peakProfileName || ch.stockProfileName || 'Custom') + '</strong> <span class="sub">&bull; ' + esc(soakStr) + '</span></div>' +
+    const depthCell = '<div><strong>' + esc(visPeakRun.profileName || ch.stockProfileName || 'Custom') + '</strong> <span class="sub">&bull; ' + esc(soakStr) + '</span></div>' +
       (expandCtrl ? ('<div style="margin-top:3px;">' + expandCtrl + '</div>') : '');
 
     rowsHtml.push(
@@ -1100,12 +1161,7 @@ function renderVerifiedChips(stats) {
     );
 
     if (isMulti && isExpanded) {
-      const knotRows = (ch.runs || []).filter(r => {
-        if (activeClockFilter === 'stock') return !r.isEclk;
-        if (activeClockFilter === 'eclk') return !!r.isEclk;
-        return true;
-      });
-      knotRows.forEach(kr => {
+      visRuns.forEach(kr => {
         const kCoCls = Number(kr.avgFinalCo) > 0 ? 'co-pill pos mono' : 'co-pill mono';
         const kRange = (kr.minFinalCo !== null && kr.maxFinalCo !== null && kr.minFinalCo !== kr.maxFinalCo)
           ? (' <span class="sub mono">(' + esc(fmtCo(kr.minFinalCo)) + '..' + esc(fmtCo(kr.maxFinalCo)) + ')</span>')
@@ -1139,6 +1195,33 @@ function renderVerifiedChips(stats) {
   tbody.innerHTML = rowsHtml.join('');
 }
 
+function renderAllActive(active) {
+  if (!active) return;
+  const ts = String(active.generatedUtc || '').replace('T', ' ').slice(0, 19);
+  document.getElementById('updatedLine').textContent =
+    'Live Cloudflare D1 Community Telemetry • ' + (selectedCpu ? ('Filtered: ' + selectedCpu) : 'All AMD AM5 CPUs') + ' • Updated ' + ts + ' UTC';
+
+  const banner = document.getElementById('earlyBanner');
+  const chipsNow = active.totals?.completedChips || 0;
+  if (chipsNow < 5) {
+    banner.style.display = 'block';
+    banner.innerHTML = '<strong>Community Database Live (Early Adopter Phase — ' + chipsNow + ' verified stock chip' + (chipsNow === 1 ? '' : 's') + ' so far):</strong> ' +
+      'Silicon Lottery percentiles use calibrated AM5 family reference priors until 5+ community chips are submitted for an exact CPU SKU, then switch automatically to 100% live empirical rankings. ' +
+      'Run Undervolty and opt in via <code>Run-Undervolty.bat &rarr; S</code> or sync multi-BCLK saved profiles with <code>Submit-Telemetry.ps1 -SyncSavedProfiles</code>!';
+  } else {
+    banner.style.display = 'none';
+  }
+
+  renderKpis(active);
+  renderVfCurve(active);
+  renderHistogram(active);
+  renderStageTemps(active);
+  renderFailures(active);
+  renderRamAndProfiles(active);
+  renderLeaderboard();
+  renderVerifiedChips(active);
+}
+
 async function loadStats(forceAll) {
   try {
     if (!allStats || forceAll) {
@@ -1154,30 +1237,7 @@ async function loadStats(forceAll) {
       filteredStats = allStats;
     }
 
-    const active = filteredStats || allStats;
-    const ts = String(active.generatedUtc || '').replace('T', ' ').slice(0, 19);
-    document.getElementById('updatedLine').textContent =
-      'Live Cloudflare D1 Community Telemetry • ' + (selectedCpu ? ('Filtered: ' + selectedCpu) : 'All AMD AM5 CPUs') + ' • Updated ' + ts + ' UTC';
-
-    const banner = document.getElementById('earlyBanner');
-    const chipsNow = active.totals?.completedChips || 0;
-    if (chipsNow < 5) {
-      banner.style.display = 'block';
-      banner.innerHTML = '<strong>Community Database Live (Early Adopter Phase — ' + chipsNow + ' verified stock chip' + (chipsNow === 1 ? '' : 's') + ' so far):</strong> ' +
-        'Silicon Lottery percentiles use calibrated AM5 family reference priors until 5+ community chips are submitted for an exact CPU SKU, then switch automatically to 100% live empirical rankings. ' +
-        'Run Undervolty and opt in via <code>Run-Undervolty.bat &rarr; S</code> or sync multi-BCLK saved profiles with <code>Submit-Telemetry.ps1 -SyncSavedProfiles</code>!';
-    } else {
-      banner.style.display = 'none';
-    }
-
-    renderKpis(active);
-    renderVfCurve(active);
-    renderHistogram(active);
-    renderStageTemps(active);
-    renderFailures(active);
-    renderRamAndProfiles(active);
-    renderLeaderboard();
-    renderVerifiedChips(active);
+    renderAllActive(filteredStats || allStats);
   } catch (err) {
     document.getElementById('updatedLine').textContent = 'Error loading live stats: ' + err.message;
   }
