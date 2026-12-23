@@ -44,6 +44,21 @@ jobs:
             throw "UndervoltyApp dotnet build failed."
           }
 
+      - name: Shift-Left Web Dashboard SelfTest & Headless UI Audit
+        shell: pwsh
+        run: |
+          $ssrBios = Join-Path $env:RUNNER_TEMP 'undervolty-ssr-bios.html'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-WebDashboard.ps1 -SelfTest -SelfTestDumpBiosPath $ssrBios
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Start-WebDashboard.ps1 -SelfTest failed with exit code $LASTEXITCODE"
+            throw "Start-WebDashboard.ps1 -SelfTest failed."
+          }
+          node .\tests\Invoke-WebUiAudit.mjs --ssr-bios $ssrBios
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::tests/Invoke-WebUiAudit.mjs failed with exit code $LASTEXITCODE"
+            throw "tests/Invoke-WebUiAudit.mjs failed."
+          }
+
       - name: Build Undervolty-Setup.msi, Portable ZIP & self-contained SmuCtl
         shell: pwsh
         run: |

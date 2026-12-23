@@ -865,6 +865,22 @@ function Get-LiveOrchestratorWmiProcesses {
     return $procs
 }
 
+$script:CachedOsLastBootUtc = $null
+
+function Get-CachedOsLastBootUtc {
+    if ($null -ne $script:CachedOsLastBootUtc) {
+        return $script:CachedOsLastBootUtc
+    }
+    try {
+        $osObj = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+        $osBoot = if ($null -ne $osObj) { Get-Prop $osObj 'LastBootUpTime' $null } else { $null }
+        if ($null -ne $osBoot) {
+            $script:CachedOsLastBootUtc = $osBoot.ToUniversalTime()
+        }
+    } catch {}
+    return $script:CachedOsLastBootUtc
+}
+
 function Get-ActiveRunInfo {
     param([Parameter(Mandatory)]$Config)
 
@@ -884,13 +900,10 @@ function Get-ActiveRunInfo {
                 $hbUpdUtc = ConvertFrom-UtcTimestamp -Value (Get-Prop $hb 'updatedUtc' $null)
                 $staleBeforeBoot = $false
                 if ($hbUpdUtc -gt [DateTime]::MinValue) {
-                    try {
-                        $osObj = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
-                        $osBoot = if ($null -ne $osObj) { Get-Prop $osObj 'LastBootUpTime' $null } else { $null }
-                        if ($null -ne $osBoot -and $hbUpdUtc -lt $osBoot.ToUniversalTime()) {
-                            $staleBeforeBoot = $true
-                        }
-                    } catch {}
+                    $osBootUtc = Get-CachedOsLastBootUtc
+                    if ($null -ne $osBootUtc -and $hbUpdUtc -lt $osBootUtc) {
+                        $staleBeforeBoot = $true
+                    }
                 }
                 if ($hbPid -gt 0 -and (-not $staleBeforeBoot)) {
                     $proc = Get-Process -Id $hbPid -ErrorAction SilentlyContinue

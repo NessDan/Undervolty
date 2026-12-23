@@ -1157,13 +1157,24 @@ startValues = $ccValues
   body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px; }
   .wrap { max-width: 1320px; width: 100%; margin: 0 auto; }
   h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
-  .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); max-width: 100%; overflow-wrap: anywhere; }
+  .rep-head { display: flex; align-items: center; gap: 11px; margin-bottom: 10px; }
+  .rep-logo { width: 38px; height: 38px; flex-shrink: 0; border-radius: 10px; display: grid; place-items: center; box-shadow: 0 0 18px rgba(56,189,248,.22); }
+  .rep-logo svg { width: 100%; height: 100%; display: block; }
+  .hw-spec-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; margin-bottom: 12px; border-radius: 11px; background: rgba(19,26,39,.88); border: 1px solid var(--border); min-width: 0; max-width: 100%; }
+  .hw-item { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; min-width: 0; max-width: 100%; }
+  .hw-item + .hw-item { padding-left: 16px; border-left: 1px solid var(--border); }
+  .hw-k { display: inline-flex; align-items: center; font-size: 10px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.28); border-radius: 5px; padding: 2px 6px; flex-shrink: 0; white-space: nowrap; }
+  .hw-v { font-size: 13px; font-weight: 700; color: #f1f5f9; min-width: 0; overflow-wrap: break-word; word-break: normal; }
+  .hw-tag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; color: #cbd5e1; background: rgba(30,41,59,.85); border: 1px solid rgba(51,65,85,.85); border-radius: 6px; padding: 1px 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  @media (max-width: 640px) { .hw-spec-bar { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 10px; } .hw-item + .hw-item { padding-left: 0; border-left: none; padding-top: 6px; border-top: 1px solid rgba(35,48,71,.85); } }
+  .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: break-word; }
+  .badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 1.25; background: #1e293b; border: 1px solid var(--border); max-width: 100%; overflow-wrap: break-word; word-break: normal; }
   .badge.ok { color: var(--green); border-color: rgba(52,211,153,.4); }
   .badge.run { color: var(--accent); border-color: rgba(56,189,248,.4); }
   .badge.err { color: var(--red); border-color: rgba(248,113,113,.5); }
   .badge.x3d { color: var(--amber); background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.45); }
-  .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 2px 7px; }
+  .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 3px 8px; white-space: nowrap; }
+  .badge.ccd-freq { color: #93c5fd; background: rgba(56,189,248,.11); border-color: rgba(56,189,248,.34); font-size: 11px; padding: 3px 8px; white-space: nowrap; }
   .progress-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; margin-bottom: 18px; }
   .progress-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 13px; margin-bottom: 8px; color: var(--muted); }
   .progress-bar { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }
@@ -1179,11 +1190,18 @@ startValues = $ccValues
   @media (max-width: 920px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
   .table-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; white-space: nowrap; }
   tr:hover td { background: rgba(56,189,248,.05); }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .co-pill { display: inline-block; padding: 2px 9px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.14); color: var(--green); }
+  table .badge, table .co-pill { white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; flex-shrink: 0; }
+  #coreTable th, #coreTable td { white-space: nowrap; }
+  #historyTable th, #historyTable td { white-space: nowrap; }
+  #historyTable td.hist-comap { white-space: normal; min-width: 340px; max-width: 480px; line-height: 1.45; word-break: normal; overflow-wrap: normal; }
+  #crashTable td:nth-child(1), #crashTable td:nth-child(3) { white-space: nowrap; }
+  #crashTable td:nth-child(4) { min-width: 180px; }
+  #benchTable td:first-child { min-width: 165px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .co-pill { display: inline-block; padding: 2px 9px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.14); color: var(--green); white-space: nowrap; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
   select { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 13px; max-width: 100%; }
@@ -1217,14 +1235,30 @@ startValues = $ccValues
 </head>
 <body>
 <div class="wrap">
-  <h1>Undervolty &mdash; AMD Ryzen AM5 Per-Core Dashboard</h1>
+  <div class="rep-head">
+    <div class="rep-logo" aria-label="Undervolty">
+      <svg viewBox="0 0 64 64" width="38" height="38" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="uvRepBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#141e30" /><stop offset="100%" stop-color="#0b0f17" /></linearGradient>
+          <linearGradient id="uvRepBolt" x1="0" y1="0.14" x2="0" y2="0.86"><stop offset="0%" stop-color="#ffffff" /><stop offset="100%" stop-color="#38bdf8" /></linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#uvRepBg)" stroke="#38bdf8" stroke-opacity="0.78" stroke-width="2.6" />
+        <polygon points="36.5,9 17.3,34.6 31.4,34.6 26.9,55 47.4,28.2 33.3,28.2" fill="url(#uvRepBolt)" />
+      </svg>
+    </div>
+    <h1 style="margin:0;">Undervolty &mdash; AMD Ryzen AM5 Per-Core Dashboard</h1>
+  </div>
+  <div class="hw-spec-bar">
+    <div class="hw-item"><span class="hw-k">CPU</span><span class="hw-v">__CPU_NAME__</span></div>
+    <div class="hw-item"><span class="hw-k">BOARD</span><span class="hw-v">__MB_NAME__</span><span class="hw-tag">BIOS __BIOS_VER__</span></div>
+  </div>
   <div class="sub">
     <span class="badge __BADGE_CLASS__">__STATUS__</span>
     <span class="badge">Phase: __PHASE__</span>
     <span class="badge">Profile: __PROFILE__</span>
     __UPG_BADGE__
     __THERMAL_BADGE__
-    <span>__CPU_NAME__ &bull; __MB_NAME__ (BIOS __BIOS_VER__) &bull; Updated __UPDATED_UTC__Z</span>
+    <span>Updated __UPDATED_UTC__Z</span>
   </div>
 
   <div class="progress-wrap">
@@ -1296,7 +1330,7 @@ startValues = $ccValues
       <h2>Crash &amp; WHEA Recovery Log</h2>
       <div class="table-scroll">
         <table id="crashTable">
-          <thead><tr><th>Time (UTC)</th><th>Phase</th><th>Core / CO</th><th>Cause</th></tr></thead>
+          <thead><tr><th>Time</th><th>Phase</th><th>Core / CO</th><th>Cause</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -1327,7 +1361,7 @@ startValues = $ccValues
       <table id="historyTable">
         <thead>
           <tr>
-            <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
+            <th>Completed</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
             <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
             <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
           </tr>
@@ -1632,7 +1666,7 @@ if (ROWS.length > 0) renderStretch(ROWS[0].LogicalCore);
 document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => {
   const ccdBadge = r.CcdLabel.includes('V-Cache')
     ? `<span class="badge vcache">${esc(r.CcdLabel)}</span>`
-    : `<span class="mono" style="color:var(--muted)">${esc(r.CcdLabel)}</span>`;
+    : `<span class="badge ccd-freq">${esc(r.CcdLabel)}</span>`;
   return `<tr>
     <td><strong>Core ${r.LogicalCore}</strong></td>
     <td>${ccdBadge}</td>
@@ -1688,7 +1722,9 @@ if (histRows.length > 0) {
   if (hc) hc.style.display = 'block';
   document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
     const dt = fmtLocalDateTime(h.completedUtc);
-    const cpuLbl = esc(h.cpuName || '—');
+    const cpuDisp = h.cpuName
+      ? String(h.cpuName).replace(/\s+\d+-Core\s+Processor\s*$/i, '').replace(/\s+Processor\s*$/i, '').trim()
+      : '—';
     const profLbl = h.upgradedFromProfile ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>` : esc(h.profileName || '');
     const hTierStr = String(h.siliconTier || '');
     const hAvgNum = Number(h.avgFinalCo || 0);
@@ -1705,11 +1741,11 @@ if (histRows.length > 0) {
     const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
     return `<tr>
       <td class="mono">${esc(dt)}</td>
-      <td style="font-size:12px;">${cpuLbl}</td>
+      <td style="font-size:12px;">${esc(cpuDisp)}</td>
       <td><strong>${profLbl}</strong></td>
       <td class="num">${esc(h.soakHours ?? 0)}h</td>
       <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
-      <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+      <td class="mono hist-comap" style="font-size:12px;">${esc(String(h.coMap || '').replace(/,\s*/g, ', '))}</td>
       <td>${rankLbl}</td>
       <td class="num mono">${acVal}</td>
       <td class="num mono">${ycVal}</td>

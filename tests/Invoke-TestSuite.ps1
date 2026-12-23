@@ -718,7 +718,8 @@ $doctorCheckNames = @($doctorObj.checks | ForEach-Object { [string]$_.name })
 Assert-True ($doctorExit -eq 0 -and $null -ne $doctorObj.ok -and [int]$doctorObj.score -ge 0 -and [int]$doctorObj.score -le 100 -and @($doctorObj.checks).Count -ge 7) "Test-SystemDoctor.ps1 -Json succeeded (ok=$($doctorObj.ok), score=$($doctorObj.score), checks=$(@($doctorObj.checks).Count))"
 Assert-True (($doctorCheckNames -contains 'PowerShell & OS') -and ($doctorCheckNames -contains 'Core Binaries')) "System Doctor includes PowerShell & OS and Core Binaries checks"
 
-$webSelfTestOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -SelfTest 2>&1 | Out-String
+$ssrBiosDumpPath = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-ssr-bios-$PID.html"
+$webSelfTestOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -SelfTest -SelfTestDumpBiosPath $ssrBiosDumpPath 2>&1 | Out-String
 $webSelfTestExit = $LASTEXITCODE
 Assert-True ($webSelfTestExit -eq 0 -and $webSelfTestOut -match 'CSP/XFO' -and $webSelfTestOut -match 'DNS-rebinding/CSRF 403' -and $webSelfTestOut -match 'POST /api/stop sentinel') "Start-WebDashboard.ps1 -SelfTest passed (CSP/XFO, DNS-rebinding Host 403, cross-origin CSRF 403, POST /api/stop sentinel)"
 
@@ -3637,6 +3638,77 @@ return [PSCustomObject]@{ After1 = `$after1; After2 = `$after2 }
 }
 finally {
     Remove-Item -Path $simV313Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+# 10m. Shift-Left Headless Browser Mobile & Desktop UI Layout Audit
+# ==============================================================================
+Write-Host "`n=== 10m. Shift-Left Headless Browser Mobile & Desktop UI Layout Audit ===" -ForegroundColor Cyan
+$uiAuditScript = Join-Path $repoRoot 'tests\Invoke-WebUiAudit.mjs'
+Assert-True (Test-Path -Path $uiAuditScript) "Shift-left headless UI audit script exists at tests\Invoke-WebUiAudit.mjs"
+
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if ($null -ne $nodeCmd -and (Test-Path -Path $uiAuditScript)) {
+    $simUiReportRoot = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-ui-audit-$PID"
+    try {
+        $uiRepCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $simUiReportRoot
+        $tsUi = [DateTime]::UtcNow.ToString('O')
+        $uiCores = [ordered]@{}
+        for ($ci = 0; $ci -lt 16; $ci++) {
+            $isCcd0 = ($ci -lt 8)
+            $fv = if ($isCcd0) { -36 } else { -25 }
+            $uiCores["$ci"] = [ordered]@{
+                logicalCore = $ci; ccd = $(if ($isCcd0) { 0 } else { 1 }); physicalSlot = ($ci % 8); cppcPerfRank = (170 + $ci * 3)
+                roughLimit = ($fv - 4); perfKnee = ($fv - 4); deepIsolatedLimit = ($fv - 2); combinedLimit = ($fv - 2)
+                discoveredFinalCo = $fv; finalRecommendedCo = $fv; userAdjustCo = 0; hardCrashes = $(if ($ci -eq 0) { 1 } else { 0 }); softErrors = 0
+                perfCurve = @(@{ co = 0; scoreOpsPerSec = 2400; stretchRatio = 0.998 }, @{ co = $fv; scoreOpsPerSec = 2520; stretchRatio = 0.992 })
+            }
+        }
+        $uiHist = @(
+            [ordered]@{
+                completedUtc = $tsUi; cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; profileName = 'Overnight'; upgradedFromProfile = 'Standard'
+                soakHours = 3.0; avgFinalCo = -26.5
+                coMap = '0:-38,1:-38,2:-38,3:-38,4:-38,5:-38,6:-38,7:-38,8:-29,9:-27,10:-25,11:-29,12:-28,13:-26,14:-27,15:-25'
+                siliconTier = 'eCLK Overclock (104.0 MHz)'; siliconTopPercent = 3; allCoreOpsPerSec = 35932; yc250mSec = 6.35; hardCrashes = 5; softErrors = 9
+            }
+        )
+        Save-JsonAtomic -Path (Join-Path $uiRepCfg.Paths.StateDir 'run_history.json') -Data $uiHist
+        $uiState = [ordered]@{
+            schemaVersion = 2; status = 'COMPLETED'; profileName = 'Express'; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+            simulated = $true; bclkMhz = 100.0; safetyBufferCo = 2; userSafetyAddCo = 0
+            startedUtc = $tsUi; completedUtc = $tsUi; updatedUtc = $tsUi
+            hardware = [ordered]@{
+                cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16; logicalThreads = 32; ccds = 2
+                isX3d = $true; archGeneration = 'Zen5'; codeName = 'Granite Ridge'; coMin = -40; coMax = 5; bclkMhz = 100.0
+                effectiveMaxTempC = 90.0; mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'; biosVersion = '2604'
+            }
+            pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null }
+            baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 34210 }; ycruncherMulti = [ordered]@{ computeTimeSec = 6.52 } }
+            finalBench = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 36180 }; ycruncherMulti = [ordered]@{ computeTimeSec = 6.21 } }
+            soak = [ordered]@{ cleanSecondsElapsed = 1800 }
+            cores = $uiCores
+            crashHistory = @()
+        }
+        $repArts = Export-FinalArtifacts -Config $uiRepCfg -State $uiState
+        $uiAuditArgs = @($uiAuditScript, '--static-report', $repArts.HtmlDashboard)
+        if (Test-Path -Path $ssrBiosDumpPath) {
+            $uiAuditArgs += @('--ssr-bios', $ssrBiosDumpPath)
+        }
+        $uiAuditOut = & $nodeCmd.Source @uiAuditArgs 2>&1 | Out-String
+        $uiAuditExit = $LASTEXITCODE
+        Assert-True ($uiAuditExit -eq 0 -and $uiAuditOut -match '0 failed') `
+            "Headless Edge/Chrome UI audit passed across mobile (360/390/412), LAN mobile, desktop (1280), extreme stress, SSR BIOS, sync transitions, and static report (exit=$uiAuditExit)"
+        if ($uiAuditExit -ne 0) {
+            Write-Host $uiAuditOut -ForegroundColor Yellow
+        }
+    }
+    finally {
+        Remove-Item -Path $simUiReportRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $ssrBiosDumpPath -Force -ErrorAction SilentlyContinue
+    }
+}
+else {
+    Write-Host "  [SKIP] node.exe not found; skipping headless Web UI audit." -ForegroundColor Gray
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

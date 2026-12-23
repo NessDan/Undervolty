@@ -27,6 +27,7 @@ param(
     [switch]$NoBrowser,
     [switch]$NoLan,
     [switch]$SelfTest,
+    [string]$SelfTestDumpBiosPath = '',
     [string]$RuntimeRootOverride = ''
 )
 
@@ -55,7 +56,52 @@ $script:RamAdvisoryCache = $null
 $script:RamAdvisoryCacheUtc = [DateTime]::MinValue
 $script:BaseBoardCache = $null
 $script:BaseBoardCacheUtc = [DateTime]::MinValue
+$script:BootAutoApplyCache = $null
+$script:BootAutoApplyCacheUtc = [DateTime]::MinValue
+$script:BootAutoApplyCacheKey = ''
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
+
+function Clear-BootAutoApplyStatusCache {
+    $script:BootAutoApplyCache = $null
+    $script:BootAutoApplyCacheUtc = [DateTime]::MinValue
+    $script:BootAutoApplyCacheKey = ''
+}
+
+function Get-CachedBootAutoApplyStatus {
+    param($LiveIdentity = $null)
+    $stDir = [string]$cfg.Paths.StateDir
+    $repDir = [string]$cfg.Paths.ReportsDir
+    $stampParts = [System.Collections.Generic.List[string]]::new()
+    $stampParts.Add($stDir)
+    $stampParts.Add($repDir)
+    if ($null -ne $LiveIdentity) {
+        $stampParts.Add([string](Get-Prop $LiveIdentity 'CpuName' ''))
+        $stampParts.Add([string](Get-Prop $LiveIdentity 'Cpuid' ''))
+    }
+    foreach ($fn in @('boot_auto_apply.json', 'boot_apply_guard.json', 'post_crash_alert.json')) {
+        $fp = Join-Path $stDir $fn
+        if (Test-Path -Path $fp) {
+            try {
+                $fi = [System.IO.FileInfo]::new($fp)
+                $stampParts.Add("$fn`:$($fi.Length):$($fi.LastWriteTimeUtc.Ticks)")
+            } catch {
+                $stampParts.Add("$fn`:err")
+            }
+        } else {
+            $stampParts.Add("$fn`:none")
+        }
+    }
+    $cacheKey = ($stampParts -join '|')
+    $ageSec = ([DateTime]::UtcNow - $script:BootAutoApplyCacheUtc).TotalSeconds
+    if ($null -ne $script:BootAutoApplyCache -and $script:BootAutoApplyCacheKey -eq $cacheKey -and $ageSec -lt 15) {
+        return $script:BootAutoApplyCache
+    }
+    $fresh = Get-BootAutoApplyStatus -Config $cfg -LiveIdentity $LiveIdentity
+    $script:BootAutoApplyCache = $fresh
+    $script:BootAutoApplyCacheKey = $cacheKey
+    $script:BootAutoApplyCacheUtc = [DateTime]::UtcNow
+    return $fresh
+}
 
 function Get-CachedMotherboardInfo {
     $ageSec = ([DateTime]::UtcNow - $script:BaseBoardCacheUtc).TotalSeconds
@@ -125,6 +171,81 @@ function Read-TextShared {
         $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
         try { return ($sr.ReadToEnd()).Replace([string][char]0, '') }
         finally { $sr.Dispose() }
+    }
+    finally {
+        $fs.Dispose()
+    }
+}
+
+function Read-TailLinesShared {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxLines = 80,
+        [int]$TailBytes = 131072,
+        [switch]$IncludeHeaderLine
+    )
+    if (-not (Test-Path -Path $Path)) {
+        return [PSCustomObject]@{ Header = $null; Lines = @() }
+    }
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try {
+        $len = $fs.Length
+        if ($len -le 0) {
+            return [PSCustomObject]@{ Header = $null; Lines = @() }
+        }
+        $headerLine = $null
+        if ($len -le $TailBytes) {
+            $sr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8, $true)
+            try {
+                $rawAll = ($sr.ReadToEnd()).Replace([string][char]0, '')
+            } finally { $sr.Dispose() }
+            $allLines = @($rawAll -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($IncludeHeaderLine) {
+                if ($allLines.Count -eq 0) { return [PSCustomObject]@{ Header = $null; Lines = @() } }
+                $headerLine = $allLines[0]
+                $data = if ($allLines.Count -gt 1) { @($allLines[1..($allLines.Count - 1)]) } else { @() }
+                if ($data.Count -gt $MaxLines) { $data = @($data[($data.Count - $MaxLines)..($data.Count - 1)]) }
+                return [PSCustomObject]@{ Header = $headerLine; Lines = $data }
+            }
+            if ($allLines.Count -gt $MaxLines) { $allLines = @($allLines[($allLines.Count - $MaxLines)..($allLines.Count - 1)]) }
+            return [PSCustomObject]@{ Header = $null; Lines = $allLines }
+        }
+
+        if ($IncludeHeaderLine) {
+            # Read only the first header line from byte 0 without loading the full file
+            $hdrBuf = [byte[]]::new([Math]::Min(4096, [int]$len))
+            $hdrRead = $fs.Read($hdrBuf, 0, $hdrBuf.Length)
+            if ($hdrRead -gt 0) {
+                $hdrTxt = [System.Text.Encoding]::UTF8.GetString($hdrBuf, 0, $hdrRead).TrimStart([char]0xFEFF).Replace([string][char]0, '')
+                $nlIdx = $hdrTxt.IndexOf("`n")
+                $headerLine = if ($nlIdx -ge 0) { $hdrTxt.Substring(0, $nlIdx).TrimEnd("`r") } else { $hdrTxt.TrimEnd("`r") }
+            }
+        }
+
+        $startPos = [Math]::Max([long]0, $len - [long]$TailBytes)
+        [void]$fs.Seek($startPos, [System.IO.SeekOrigin]::Begin)
+        $tailBuf = [byte[]]::new([int]($len - $startPos))
+        $readTotal = 0
+        while ($readTotal -lt $tailBuf.Length) {
+            $n = $fs.Read($tailBuf, $readTotal, $tailBuf.Length - $readTotal)
+            if ($n -le 0) { break }
+            $readTotal += $n
+        }
+        $tailTxt = [System.Text.Encoding]::UTF8.GetString($tailBuf, 0, $readTotal).Replace([string][char]0, '')
+        if ($startPos -gt 0) {
+            $firstNl = $tailTxt.IndexOf("`n")
+            if ($firstNl -ge 0) {
+                $tailTxt = $tailTxt.Substring($firstNl + 1)
+            } else {
+                $tailTxt = ''
+            }
+        }
+        $tailLines = @($tailTxt -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($tailLines.Count -gt $MaxLines) {
+            $tailLines = @($tailLines[($tailLines.Count - $MaxLines)..($tailLines.Count - 1)])
+        }
+        return [PSCustomObject]@{ Header = $headerLine; Lines = $tailLines }
     }
     finally {
         $fs.Dispose()
@@ -1497,12 +1618,16 @@ function Format-BiosPocketHtml {
     $hw  = Get-Prop $StatusPayload 'hardware' $null
     $isCpuMisTop = [bool](Get-Prop $StatusPayload 'cpuMismatchWithSavedState' $false)
     $liveCpuTop = [string](Get-Prop $StatusPayload 'liveCpuName' '')
-    $cpuName = if ($isCpuMisTop -and (-not [string]::IsNullOrWhiteSpace($liveCpuTop))) {
+    $cpuNameRaw = if ($isCpuMisTop -and (-not [string]::IsNullOrWhiteSpace($liveCpuTop))) {
         $liveCpuTop
     } else {
         [string](Get-Prop $hw 'cpuName' (Get-Prop $StatusPayload 'liveCpuName' 'AMD Ryzen AM5'))
     }
-    $mbName  = [string](Get-Prop $hw 'mbName' (Get-Prop $adv 'mbName' 'AM5 Motherboard'))
+    $cpuName = (($cpuNameRaw -replace '\s+\d+-Core\s+Processor\s*$', '') -replace '\s+Processor\s*$', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($cpuName)) { $cpuName = $cpuNameRaw }
+    $mbName  = [string](Get-Prop $hw 'mbName' (Get-Prop $StatusPayload 'liveMbName' (Get-Prop $adv 'mbName' 'AM5 Motherboard')))
+    $biosVer = [string](Get-Prop $hw 'biosVersion' (Get-Prop $StatusPayload 'liveBiosVersion' ''))
+    $mbLine  = if (-not [string]::IsNullOrWhiteSpace($biosVer)) { "$mbName • BIOS $biosVer" } else { $mbName }
     $vendor  = [string](Get-Prop $adv 'vendor' (Get-Prop $bg 'vendor' 'AM5'))
     $helpers = Get-WebBiosEntryHelpers -Vendor $vendor
     $entryKey = [string](Get-Prop $adv 'biosEntryKey' '')
@@ -1538,7 +1663,7 @@ function Format-BiosPocketHtml {
         [void]$sbSteps.AppendLine("<div class=`"bp-step`" role=`"checkbox`" aria-checked=`"false`" tabindex=`"0`" data-step-key=`"step-$num`" data-step-num=`"$num`" data-orig-status-text=`"$stTxt`" data-orig-status-cls=`"$stCls`" onclick=`"togglePocketCheck('step-$num')`" onkeydown=`"onPocketCardKey(event, 'step-$num')`"><div class=`"bp-step-top`"><div class=`"bp-step-title`"><span class=`"bp-num`">$num</span><span>$title</span></div><span class=`"bp-status $stCls`">$stTxt</span></div><div class=`"bp-crumbs`">$crumbHtml</div><div class=`"bp-target`">$tgt</div><div class=`"bp-why`">$why</div></div>")
     }
 
-    $hwBarHtml = "<div class=`"bp-hw-cpu`">$(& $enc $cpuName)</div><div class=`"bp-hw-mb`">$(& $enc $mbName)</div>"
+    $hwBarHtml = "<div class=`"bp-hw-cpu`">$(& $enc $cpuName)</div><div class=`"bp-hw-mb`">$(& $enc $mbLine)</div>"
 
     $coPathRaw = [string](Get-Prop $bg 'curveOptimizerPath' 'Precision Boost Overdrive -> Curve Optimizer')
     $coPathSegs = @($coPathRaw -split '\s*(?:->|→|›)\s*' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -1595,17 +1720,12 @@ function Get-StatusApiPayload {
     $dashPath = Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
     $mdPath = Join-Path $cfg.Paths.ReportsDir 'FINAL_REPORT.md'
     $applyPath = Join-Path $cfg.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
-    $activeProcs = @(Get-ActiveOrchestratorProcesses)
     $activeInfo = Get-ActiveRunInfo -Config $cfg
-    $isRunActive = ($activeProcs.Count -gt 0 -or [bool]$activeInfo.IsActive)
-    $activePidsList = if ($activeProcs.Count -gt 0) {
-        @($activeProcs | ForEach-Object { [int]$_.ProcessId })
-    } else {
-        @($activeInfo.Pids)
-    }
+    $isRunActive = [bool]$activeInfo.IsActive
+    $activePidsList = @($activeInfo.Pids)
 
     $liveHw = Get-LiveProcessorIdentity
-    $bootStatus = Get-BootAutoApplyStatus -Config $cfg -LiveIdentity $liveHw
+    $bootStatus = Get-CachedBootAutoApplyStatus -LiveIdentity $liveHw
     $bootAutoEnabled = [bool]$bootStatus.isActive
     $bootMetaObj = $bootStatus.meta
     $runHistoryList = @(Get-CompletedRunHistory -Config $cfg)
@@ -1636,6 +1756,8 @@ function Get-StatusApiPayload {
             liveCpuName               = $liveHw.CpuName
             livePhysicalCores         = $liveHw.PhysicalCores
             liveLogicalThreads        = $liveHw.LogicalThreads
+            liveMbName                = $boardInfoNow.mbName
+            liveBiosVersion           = $boardInfoNow.biosVersion
             cpuMismatchWithSavedState = $false
             cpuMismatchReason         = ''
             userSafetyAddCo           = 0
@@ -1723,6 +1845,8 @@ function Get-StatusApiPayload {
             liveCpuName               = $liveHw.CpuName
             livePhysicalCores         = $liveHw.PhysicalCores
             liveLogicalThreads        = $liveHw.LogicalThreads
+            liveMbName                = $boardInfoNow.mbName
+            liveBiosVersion           = $boardInfoNow.biosVersion
             cpuMismatchWithSavedState = $false
             cpuMismatchReason         = ''
             userSafetyAddCo           = 0
@@ -1928,6 +2052,8 @@ function Get-StatusApiPayload {
         liveCpuName               = $liveHw.CpuName
         livePhysicalCores         = $liveHw.PhysicalCores
         liveLogicalThreads        = $liveHw.LogicalThreads
+        liveMbName                = $boardInfoNow.mbName
+        liveBiosVersion           = $boardInfoNow.biosVersion
         cpuMismatchWithSavedState = $cpuMismatch
         cpuMismatchReason         = if ($cpuMismatch) { $hwMatch.Reason } else { '' }
         startedUtc                = Convert-IsoUtcString (Get-Prop $state 'startedUtc' '')
@@ -1993,7 +2119,7 @@ function Get-StatusApiPayload {
             logicalThreads    = [int](Get-Prop $hw 'logicalThreads' ($physCores * 2))
             mbVendor          = $mbVendor
             mbName            = $mbName
-            biosVersion       = [string](Get-Prop $hw 'biosVersion' '')
+            biosVersion       = $( $bv = [string](Get-Prop $hw 'biosVersion' ''); if (-not [string]::IsNullOrWhiteSpace($bv)) { $bv } else { [string]$boardInfoNow.biosVersion } )
             agesaVersion      = [string](Get-Prop $hw 'agesaVersion' '')
             effectiveMaxTempC = $effMaxTemp
             biosGuideVendor   = $biosGuide.Vendor
@@ -2021,12 +2147,11 @@ function Get-EventsApiPayload {
     if (-not (Test-Path -Path $path)) {
         return [ordered]@{ ok = $true; count = 0; events = @() }
     }
-    $text = Read-TextShared -Path $path
-    if ([string]::IsNullOrWhiteSpace($text)) {
+    $tailRes = Read-TailLinesShared -Path $path -MaxLines 80 -TailBytes 131072
+    $tail = @($tailRes.Lines)
+    if ($tail.Count -eq 0) {
         return [ordered]@{ ok = $true; count = 0; events = @() }
     }
-    $lines = @($text -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $tail = if ($lines.Count -gt 80) { @($lines[($lines.Count - 80)..($lines.Count - 1)]) } else { $lines }
     $parsed = [System.Collections.Generic.List[object]]::new()
     foreach ($ln in $tail) {
         try {
@@ -2045,12 +2170,10 @@ function Get-TelemetryApiPayload {
     if (-not (Test-Path -Path $path)) {
         return [ordered]@{ ok = $true; count = 0; rows = @() }
     }
-    $text = Read-TextShared -Path $path
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        return [ordered]@{ ok = $true; count = 0; rows = @() }
-    }
-    $lines = @($text -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    if ($lines.Count -le 1) {
+    $tailRes = Read-TailLinesShared -Path $path -MaxLines 240 -TailBytes 196608 -IncludeHeaderLine
+    $header = $tailRes.Header
+    $dataLines = @($tailRes.Lines)
+    if ([string]::IsNullOrWhiteSpace($header) -or $dataLines.Count -eq 0) {
         return [ordered]@{ ok = $true; count = 0; rows = @() }
     }
 
@@ -2063,11 +2186,6 @@ function Get-TelemetryApiPayload {
         }
     }
 
-    $header = $lines[0]
-    $dataLines = @($lines[1..($lines.Count - 1)])
-    if ($dataLines.Count -gt 240) {
-        $dataLines = @($dataLines[($dataLines.Count - 240)..($dataLines.Count - 1)])
-    }
     $csvSubset = (@($header) + $dataLines) -join "`n"
     $rows = @($csvSubset | ConvertFrom-Csv)
     if ($cutoffUtc -gt [DateTime]::MinValue -and $rows.Count -gt 0) {
@@ -2308,7 +2426,7 @@ function Invoke-StopApi {
                 stopRequested = $true
                 sentinelPath  = $stopPath
                 pids          = $pids
-                message       = "Graceful stop signal written to state\stop.requested for active run$pidSuffix. Watchdog will halt the current workload, reset SMU CO to 0, pause safely, and disable auto-resume within a few seconds."
+                message       = "Pause signal written to state\stop.requested for active run$pidSuffix. Undervolty will finish halting the active workload, reset SMU CO to 0, save all progress as PAUSED (resumable anytime), and disable auto-resume within a few seconds."
             }
         }
     }
@@ -2320,7 +2438,7 @@ function Invoke-StopApi {
             stopRequested = $true
             sentinelPath  = $stopPath
             pids          = @()
-            message       = 'Stop signal written (state\stop.requested). No active local run detected; if a background SYSTEM run is active it will pause safely.'
+            message       = 'Pause signal written (state\stop.requested). No active local run detected; if a background SYSTEM run is active it will pause safely with progress preserved.'
         }
     }
 }
@@ -2453,7 +2571,8 @@ function Invoke-BootProfileApi {
             Start-Process -FilePath $pwshPath -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList ($argParts -join ' ')
         }
         $procExit = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
-        $afterSt = Get-BootAutoApplyStatus -Config $cfg
+        Clear-BootAutoApplyStatusCache
+        $afterSt = Get-CachedBootAutoApplyStatus -LiveIdentity (Get-LiveProcessorIdentity)
 
         $okRes = if ($action -eq 'install') {
             ($procExit -eq 0 -and ($afterSt.installed -or $afterSt.isActive))
@@ -2641,6 +2760,7 @@ $script:SpaHtml = @'
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='15' fill='%230e1726' stroke='%2338bdf8' stroke-width='3'/%3E%3Cpolygon points='36.5,9 17.3,34.6 31.4,34.6 26.9,55 47.4,28.2 33.3,28.2' fill='%2338bdf8'/%3E%3C/svg%3E" />
 <title>Undervolty — AMD Ryzen AM5 Control Center</title>
 <style>
   :root {
@@ -2652,25 +2772,39 @@ $script:SpaHtml = @'
   html, body { max-width: 100%; overflow-x: hidden; }
   body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top right, #111c33 0%, var(--bg) 52%); color: var(--text); min-height: 100vh; }
   .shell { max-width: 1380px; width: 100%; margin: 0 auto; padding: 20px 24px 40px; }
-  .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
+  .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 14px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; max-width: 100%; order: 1; }
   .brand > div:not(.logo) { min-width: 0; flex: 1; }
-  .logo { width: 38px; height: 38px; flex-shrink: 0; border-radius: 10px; background: linear-gradient(135deg, #f97316, #ef4444); display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff; box-shadow: 0 0 22px rgba(249,115,22,.35); }
-  h1 { margin: 0; font-size: 21px; letter-spacing: -.02em; }
-  .subtitle { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; }
-  .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
-  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface2); border: 1px solid var(--border); max-width: 100%; overflow-wrap: anywhere; }
+  .brand-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; min-width: 0; }
+  .brand-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .02em; color: #bae6fd; background: rgba(56,189,248,.11); border: 1px solid rgba(56,189,248,.34); white-space: nowrap; }
+  .logo { width: 40px; height: 40px; flex-shrink: 0; border-radius: 10px; display: grid; place-items: center; box-shadow: 0 0 20px rgba(56,189,248,.24); }
+  .logo svg { width: 100%; height: 100%; display: block; }
+  h1 { margin: 0; font-size: 21px; letter-spacing: -.02em; line-height: 1.15; }
+  .subtitle { font-size: 12px; color: var(--muted); overflow-wrap: break-word; word-break: normal; }
+  .hw-spec-bar { order: 4; flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; border-radius: 11px; background: rgba(17,24,39,.72); border: 1px solid var(--border); min-width: 0; max-width: 100%; }
+  .hw-item { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; min-width: 0; max-width: 100%; }
+  .hw-item + .hw-item { padding-left: 16px; border-left: 1px solid var(--border); }
+  .hw-k { display: inline-flex; align-items: center; font-size: 10px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.28); border-radius: 5px; padding: 2px 6px; flex-shrink: 0; white-space: nowrap; }
+  .hw-v { font-size: 13px; font-weight: 700; color: #f1f5f9; min-width: 0; overflow-wrap: break-word; word-break: normal; }
+  .hw-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .hw-tag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; color: #cbd5e1; background: rgba(30,41,59,.85); border: 1px solid rgba(51,65,85,.85); border-radius: 6px; padding: 1px 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .hw-tag.eclk { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.42); }
+  .badges { order: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 1.25; background: var(--surface2); border: 1px solid var(--border); max-width: 100%; overflow-wrap: break-word; word-break: normal; }
   .badge.ok { color: var(--green); border-color: rgba(52,211,153,.4); }
   .badge.run { color: var(--accent); border-color: rgba(56,189,248,.45); }
   .badge.warn { color: var(--amber); border-color: rgba(251,191,36,.45); }
   .badge.err { color: var(--red); border-color: rgba(248,113,113,.5); }
   .badge.x3d { color: var(--amber); background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.45); }
-  .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 2px 7px; }
+  .badge.vcache { color: var(--purple); background: rgba(167,139,250,.14); border-color: rgba(167,139,250,.4); font-size: 11px; padding: 3px 8px; white-space: nowrap; }
+  .badge.ccd-freq { color: #93c5fd; background: rgba(56,189,248,.11); border-color: rgba(56,189,248,.34); font-size: 11px; padding: 3px 8px; white-space: nowrap; }
   .pulse { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
   .btn { cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: var(--text); border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; transition: all .15s; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; text-align: center; flex-wrap: wrap; gap: 6px; max-width: 100%; }
   .btn:hover { border-color: var(--accent); background: #1e2c44; }
   .btn.primary { background: linear-gradient(135deg, #0ea5e9, #6366f1); border-color: transparent; color: #fff; }
   .btn.primary:hover { filter: brightness(1.1); }
+  .btn.warn { background: rgba(251,191,36,.13); border-color: rgba(251,191,36,.44); color: #fde68a; }
+  .btn.warn:hover { background: rgba(251,191,36,.22); border-color: rgba(251,191,36,.62); }
   .btn.danger { background: rgba(248,113,113,.15); border-color: rgba(248,113,113,.45); color: #fecaca; }
   .btn.danger:hover { background: rgba(248,113,113,.25); }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
@@ -2684,8 +2818,9 @@ $script:SpaHtml = @'
   .progress-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
   .bar-bg { height: 9px; background: #1c263a; border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius: 999px; transition: width .35s ease; }
-  .sync-strip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; max-width: 100%; }
-  .sync-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; transition: border-color .16s ease-out, background-color .16s ease-out, color .16s ease-out; }
+  .sync-strip { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 8px; font-size: 12px; max-width: 100%; flex-shrink: 0; }
+  .sync-pill { display: inline-flex; align-items: center; justify-content: flex-start; gap: 6px; height: 32px; width: 132px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700; line-height: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); font-variant-numeric: tabular-nums; transition: border-color .16s ease-out, background-color .16s ease-out, color .16s ease-out; }
+  .sync-pill #syncText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .sync-pill.ok { color: #a7f3d0; border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.09); }
   .sync-pill.syncing { color: #bae6fd; border-color: rgba(56,189,248,.5); background: rgba(56,189,248,.12); }
   .sync-pill.paused { color: #cbd5e1; border-color: rgba(148,163,184,.35); background: rgba(148,163,184,.08); }
@@ -2699,9 +2834,10 @@ $script:SpaHtml = @'
   .sync-pill.err .sync-dot { background: var(--red); box-shadow: 0 0 8px rgba(248,113,113,.85); }
   .sync-pill.just-synced { animation: syncFlash .45s ease-out; }
   @keyframes syncFlash { 0% { box-shadow: 0 0 0 0 rgba(52,211,153,.55); } 45% { box-shadow: 0 0 0 5px rgba(52,211,153,0); } 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0); } }
-  .pull-ring-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; min-width: 62px; padding: 5px 14px; border: none; border-radius: 999px; background: var(--surface2); color: #e2e8f0; font-size: 12px; font-weight: 700; cursor: pointer; overflow: visible; transition: background-color .14s ease-out, color .14s ease-out; flex-shrink: 0; }
+  .pull-ring-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 32px; min-height: 32px; width: 62px; min-width: 62px; padding: 0 12px; border: none; border-radius: 999px; background: var(--surface2); color: #e2e8f0; font-size: 12px; font-weight: 700; white-space: nowrap; cursor: pointer; overflow: visible; transition: background-color .14s ease-out, color .14s ease-out; flex-shrink: 0; }
   .pull-ring-btn:hover { background: #1e2c44; color: #fff; }
   .pull-ring-btn:disabled { opacity: .72; cursor: not-allowed; }
+  #heroStopBtn, #heroResumeBtn, #heroBiosGuideBtn { height: 32px; padding: 0 11px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
   .pull-ring-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; display: block; }
   .pull-ring-track { fill: none; stroke: rgba(56,189,248,.18); stroke-width: 2; }
   .pull-ring-prog { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: 100; }
@@ -2751,7 +2887,7 @@ $script:SpaHtml = @'
   .am5-unlock-ok-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
   .am5-unlock-ok-title { font-size: 12.5px; font-weight: 700; color: #e2e8f0; min-width: 0; overflow-wrap: anywhere; }
   .am5-unlock-ok-desc { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
-  .am5-unlock-tile .bp-status, .am5-unlock-ok-row .bp-status { max-width: 100%; overflow-wrap: anywhere; font-size: 11.5px; padding: 3px 9px; }
+  .am5-unlock-tile .bp-status, .am5-unlock-ok-row .bp-status { max-width: 100%; overflow-wrap: break-word; word-break: normal; white-space: nowrap; font-size: 11.5px; padding: 3px 9px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; }
   .kpi-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
   .kpi-val { font-size: 23px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
@@ -2776,13 +2912,19 @@ $script:SpaHtml = @'
   .toast.err { display: block; background: rgba(248,113,113,.13); border: 1px solid rgba(248,113,113,.45); color: #fecaca; }
   .table-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 8px 9px; text-align: left; border-bottom: 1px solid var(--border); }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); white-space: nowrap; }
   tr:hover td { background: rgba(56,189,248,.05); }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  table .badge, table .co-pill { white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; flex-shrink: 0; }
+  #coreTable th, #coreTable td { white-space: nowrap; }
+  #historyTable th, #historyTable td { white-space: nowrap; }
+  #historyTable td.hist-comap { white-space: normal; min-width: 340px; max-width: 480px; line-height: 1.45; word-break: normal; overflow-wrap: normal; }
+  #benchTable td:first-child { min-width: 165px; }
+  #benchTable .num { white-space: nowrap; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .mono { font-family: Consolas, 'Cascadia Mono', monospace; }
   code { overflow-wrap: anywhere; word-break: break-word; }
-  .co-pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.15); color: var(--green); }
+  .co-pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-weight: 700; background: rgba(52,211,153,.15); color: var(--green); white-space: nowrap; }
   .doctor-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-bottom: 1px solid rgba(36,50,74,.65); font-size: 13px; }
   .doctor-item:last-child { border-bottom: none; }
   .doctor-body { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
@@ -2842,7 +2984,7 @@ $script:SpaHtml = @'
   .vf-stat-val { font-size: 17px; font-weight: 800; margin-top: 3px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .vf-stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
   .vf-callout { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; font-size: 12.5px; color: #cbd5e1; margin-bottom: 12px; min-width: 0; }
-  .vf-tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; border: 1px solid var(--border); background: var(--surface2); max-width: 100%; overflow-wrap: anywhere; }
+  .vf-tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; border: 1px solid var(--border); background: var(--surface2); max-width: 100%; overflow-wrap: break-word; word-break: normal; }
   .vf-tag.strong { color: #a7f3d0; background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.38); }
   .vf-tag.weak { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.42); }
   .vf-preview-box { background: rgba(9,14,24,.72); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; min-width: 0; max-width: 100%; }
@@ -2861,7 +3003,7 @@ $script:SpaHtml = @'
   .vf-core-pill.ceil { background: rgba(248,113,113,.16); border-color: rgba(248,113,113,.55); color: #fecaca; }
   .vf-core-main { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 13px; font-weight: 800; }
   .vf-core-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
-  .view-switch { display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); max-width: 100%; }
+  .view-switch { order: 2; display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); max-width: 100%; }
   .view-tab { cursor: pointer; border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: 999px; padding: 7px 14px; min-height: 36px; font-size: 13px; font-weight: 700; transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .view-tab:hover { color: var(--text); background: rgba(255,255,255,.04); }
   .view-tab.active { color: #0b0f17; background: var(--accent); border-color: transparent; }
@@ -2871,7 +3013,7 @@ $script:SpaHtml = @'
   body.view-bios #biosPocketView { display: block; }
   body.view-bios .shell { max-width: 740px; }
   body.view-bios .topbar .badges { display: none; }
-  body.view-bios .topbar .subtitle { display: none; }
+  body.view-bios .topbar .subtitle, body.view-bios .topbar .hw-spec-bar { display: none; }
   body.view-bios .topbar { padding-bottom: 12px; margin-bottom: 14px; gap: 10px; }
   .bp-hero { background: var(--surface); border: 1px solid rgba(251,191,36,.36); border-radius: 14px; padding: 15px 16px; margin-bottom: 12px; }
   .bp-hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
@@ -2924,10 +3066,10 @@ $script:SpaHtml = @'
   .bp-step.checked .bp-status,
   .bp-step.checked .bp-status.ok { background: var(--green); border-color: var(--green); color: #042f2e; font-weight: 800; }
   .bp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
-  .bp-crumb { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; background: #0b1220; border: 1px solid #334155; color: #f1f5f9; max-width: 100%; overflow-wrap: anywhere; }
+  .bp-crumb { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; background: #0b1220; border: 1px solid #334155; color: #f1f5f9; max-width: 100%; overflow-wrap: break-word; word-break: normal; }
   .bp-crumb-end { background: rgba(251,191,36,.16); border-color: rgba(251,191,36,.52); color: #fef08a; }
   .bp-sep { color: var(--accent); font-size: 15px; font-weight: 800; }
-  .bp-target { display: inline-flex; align-items: center; padding: 7px 12px; border-radius: 9px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 14.5px; font-weight: 800; background: rgba(251,191,36,.14); border: 1px solid rgba(251,191,36,.45); color: #fef08a; margin-bottom: 7px; max-width: 100%; overflow-wrap: anywhere; }
+  .bp-target { display: inline-flex; align-items: center; padding: 7px 12px; border-radius: 9px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 14.5px; font-weight: 800; background: rgba(251,191,36,.14); border: 1px solid rgba(251,191,36,.45); color: #fef08a; margin-bottom: 7px; max-width: 100%; overflow-wrap: break-word; word-break: normal; }
   .bp-why { font-size: 13px; color: var(--muted); line-height: 1.45; }
   .bp-path-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px; margin-bottom: 12px; }
   .bp-path-lbl { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin-bottom: 8px; }
@@ -2959,7 +3101,16 @@ $script:SpaHtml = @'
   @media (max-width: 640px) {
     .hero-top { flex-direction: column; align-items: stretch; gap: 10px; }
     .hero-title-wrap { flex: 0 0 auto; min-width: 0; width: 100%; flex-direction: column; align-items: flex-start; gap: 3px; }
-    .hero-controls { width: 100%; justify-content: space-between; }
+    .hero-controls { width: 100%; justify-content: space-between; gap: 6px; }
+    .sync-strip { gap: 6px; min-width: 0; }
+    .sync-pill { width: 124px; padding: 0 9px; font-size: 11px; }
+    .pull-ring-btn { width: 54px; min-width: 54px; padding: 0 10px; }
+    #heroStopBtn, #heroResumeBtn, #heroBiosGuideBtn { padding: 0 10px; font-size: 11.5px; }
+    .brand { width: 100%; }
+    .hw-spec-bar { order: 2; width: 100%; flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 10px; }
+    .hw-item + .hw-item { padding-left: 0; border-left: none; padding-top: 6px; border-top: 1px solid rgba(36,50,74,.75); }
+    .view-switch { order: 3; width: 100%; }
+    .badges { order: 4; width: 100%; }
   }
   @media (max-width: 600px) {
     .shell { padding: 12px 12px 28px; }
@@ -2977,10 +3128,33 @@ $script:SpaHtml = @'
 <div class="shell">
   <div class="topbar">
     <div class="brand">
-      <div class="logo">AM5</div>
+      <div class="logo" aria-label="Undervolty">
+        <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="uvLogoBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#141e30" />
+              <stop offset="100%" stop-color="#0b0f17" />
+            </linearGradient>
+            <linearGradient id="uvLogoBolt" x1="0" y1="0.14" x2="0" y2="0.86">
+              <stop offset="0%" stop-color="#ffffff" />
+              <stop offset="100%" stop-color="#38bdf8" />
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#uvLogoBg)" stroke="#38bdf8" stroke-opacity="0.78" stroke-width="2.6" />
+          <polygon points="36.5,9 17.3,34.6 31.4,34.6 26.9,55 47.4,28.2 33.3,28.2" fill="url(#uvLogoBolt)" />
+        </svg>
+      </div>
       <div>
-        <h1>Undervolty &mdash; AM5 Control Center</h1>
-        <div class="subtitle" id="hwLine">Local Loopback Web UI (127.0.0.1) &bull; Zero-AutoLogon SYSTEM Recovery</div>
+        <div class="brand-title-row">
+          <h1>Undervolty</h1>
+          <span class="brand-chip">AM5 Control Center</span>
+        </div>
+      </div>
+    </div>
+    <div class="hw-spec-bar" id="hwLine">
+      <div class="hw-item">
+        <span class="hw-k">SYSTEM</span>
+        <span class="hw-v">Connecting to Undervolty host...</span>
       </div>
     </div>
     <div class="view-switch" role="tablist" aria-label="View Mode">
@@ -3095,9 +3269,9 @@ $script:SpaHtml = @'
             <span class="pull-ring-label" id="pullNowLabel">Pull</span>
           </button>
         </div>
-        <button class="btn danger" id="heroStopBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="stopRun()">&#x23F8; Pause / Stop Run</button>
-        <button class="btn primary" id="heroResumeBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="quickResumeRun()">&#x25B6; Resume Run</button>
-        <button class="btn primary" id="heroBiosGuideBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;" onclick="setActiveView('bios', true)">Open BIOS Pocket Guide</button>
+        <button class="btn warn" id="heroStopBtn" type="button" style="display:none;" title="Safely pauses the run at stock CO=0 — all progress is saved and you can resume later" onclick="stopRun()">&#x23F8; Pause Run</button>
+        <button class="btn primary" id="heroResumeBtn" type="button" style="display:none;" onclick="quickResumeRun()">&#x25B6; Resume Run</button>
+        <button class="btn primary" id="heroBiosGuideBtn" type="button" style="display:none;" onclick="setActiveView('bios', true)">BIOS Guide</button>
       </div>
     </div>
     <div class="progress-row">
@@ -3111,6 +3285,7 @@ $script:SpaHtml = @'
       <div class="vital-pill"><div class="vital-lbl">Active Core / CO</div><div class="vital-val" id="vitalCore">&mdash;</div></div>
       <div class="vital-pill"><div class="vital-lbl">Reboots / Errors</div><div class="vital-val" id="vitalHealth">0 / 0</div></div>
     </div>
+    <div class="toast" id="heroToast"></div>
   </div>
 
   <div class="card next-card" id="nextStepsCard">
@@ -3216,7 +3391,7 @@ $script:SpaHtml = @'
     </div>
     <div class="actions">
       <button class="btn primary" id="launchBtn" onclick="launchRun()">Launch Elevated Run (Standard)</button>
-      <button class="btn danger" id="stopBtn" onclick="stopRun()">Stop Active Run</button>
+      <button class="btn warn" id="stopBtn" title="Safely pauses the run at stock CO=0 — all progress is saved and you can resume later" onclick="stopRun()">&#x23F8; Pause Active Run</button>
       <span class="subtitle" id="runStateHint"></span>
     </div>
     <div class="toast" id="actionToast"></div>
@@ -3364,7 +3539,7 @@ $script:SpaHtml = @'
       <table id="historyTable">
         <thead>
           <tr>
-            <th>Completed (UTC)</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
+            <th>Completed</th><th>CPU</th><th>Profile</th><th class="num">Soak</th>
             <th class="num">Avg CO</th><th>Per-Core CO Map</th><th>Rank</th>
             <th class="num">All-Core</th><th class="num">yC-250m</th><th class="num">Crashes / Err</th>
           </tr>
@@ -3415,7 +3590,11 @@ let upgradableTargets = [];
 let completedSourceProfile = '';
 let pollingActive = true;
 let pollTimer = null;
+let pollAutoScheduled = true;
 let refreshInFlight = false;
+let syncPillShowingFetching = false;
+let lastPullRingMode = '';
+let heroToastTimer = null;
 let lastPullOkMs = 0;
 let lastPullTimeStr = '';
 let pullCount = 0;
@@ -3547,6 +3726,7 @@ async function copyBiosCheatSheet() {
 }
 
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const formatShortCpuName = raw => String(raw || '').replace(/\s+\d+-Core\s+Processor\s*$/i, '').replace(/\s+Processor\s*$/i, '').trim();
 const fmtCo = v => (v === null || v === undefined) ? '—' : (v > 0 ? '+' + v : '' + v);
 const pad2 = n => String(n).padStart(2, '0');
 const fmtLocalTime = iso => {
@@ -3715,15 +3895,39 @@ async function submitTelemetry(optIn) {
   }
 }
 
-function showToast(msg, isOk) {
+function showToast(msg, isOk, alsoHero) {
   const el = document.getElementById('actionToast');
-  el.textContent = msg;
-  el.className = 'toast ' + (isOk ? 'ok' : 'err');
+  if (el) {
+    el.textContent = msg;
+    el.className = 'toast ' + (isOk ? 'ok' : 'err');
+  }
+  const bodyEl = document.getElementById('launchControlBody');
+  const bodyHidden = !bodyEl || getComputedStyle(bodyEl).display === 'none';
+  const heroEl = document.getElementById('heroToast');
+  if (heroEl && (alsoHero || bodyHidden)) {
+    heroEl.textContent = msg;
+    heroEl.className = 'toast ' + (isOk ? 'ok' : 'err');
+    if (heroToastTimer) clearTimeout(heroToastTimer);
+    heroToastTimer = setTimeout(() => {
+      heroEl.className = 'toast';
+      heroEl.textContent = '';
+    }, 9000);
+  }
+}
+
+function scheduleNextPoll() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (!pollingActive || !pollAutoScheduled) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    if (pollingActive) refreshAll(false);
+  }, 2500);
 }
 
 function togglePolling() {
   pollingActive = !pollingActive;
   document.getElementById('pausePollBtn').textContent = pollingActive ? 'Pause Live Refresh' : 'Resume Live Refresh';
+  if (!pollingActive && pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   updateSyncUi(false);
   if (pollingActive) refreshAll(false);
 }
@@ -3737,7 +3941,7 @@ function fmtDurationShort(ms) {
 
 async function fetchJsonWithTimeout(url, timeoutMs) {
   const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-  const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 4500) : null;
+  const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 8500) : null;
   try {
     const res = await fetch(url, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -3770,9 +3974,11 @@ function syncPullRingGeometry() {
   }
 }
 
-function setPullRingMode(mode) {
+function setPullRingMode(mode, forceRestart) {
   const prg = document.getElementById('pullRingProg');
   if (!prg) return;
+  if (!forceRestart && lastPullRingMode === mode) return;
+  lastPullRingMode = mode;
   prg.setAttribute('class', 'pull-ring-prog');
   void prg.getBoundingClientRect();
   if (mode === 'active') prg.setAttribute('class', 'pull-ring-prog active');
@@ -4029,11 +4235,46 @@ async function quickResumeRun() {
       body: JSON.stringify({ profile: prof, fresh: false, upgradeFromPrevious: false, includeCinebench: false, startFromCurrentCo: false, useSmartVfSeed: true })
     });
     const data = await res.json();
-    showToast(data.message || data.error || 'Resume requested.', !!data.ok);
+    showToast(data.message || data.error || 'Resume requested.', !!data.ok, true);
     setTimeout(refreshAll, 1500);
   } catch (err) {
-    showToast('Resume failed: ' + err.message, false);
+    showToast('Resume failed: ' + err.message, false, true);
   }
+}
+
+function renderHardwareBar(d) {
+  const el = document.getElementById('hwLine');
+  if (!el || !d) return;
+  const hw = d.hardware || null;
+  const adv = d.advisor || {};
+  const isMismatch = !!d.cpuMismatchWithSavedState;
+  const rawCpu = (isMismatch && d.liveCpuName)
+    ? d.liveCpuName
+    : (hw?.cpuName || d.liveCpuName || adv.cpuName || 'AMD Ryzen AM5');
+  const cpuDisp = formatShortCpuName(rawCpu) || rawCpu;
+  const physCores = Number((isMismatch ? d.livePhysicalCores : (hw?.physicalCores || d.livePhysicalCores)) || 0);
+  const logThreads = Number((isMismatch ? d.liveLogicalThreads : (hw?.logicalThreads || d.liveLogicalThreads)) || (physCores ? physCores * 2 : 0));
+  const ccds = Number((!isMismatch && hw?.ccds) || adv.ccds || 0);
+  const archGen = (!isMismatch && (hw?.archGeneration || hw?.codeName)) ? (hw.archGeneration || hw.codeName) : (adv.isZen5 ? 'Zen5' : '');
+  const bclk = Number((!isMismatch && hw?.bclkMhz) || 100);
+
+  const cpuTags = [];
+  if (archGen) cpuTags.push(`<span class="hw-tag">${esc(archGen)}</span>`);
+  if (physCores > 0) cpuTags.push(`<span class="hw-tag">${physCores}C/${logThreads || (physCores * 2)}T</span>`);
+  if (ccds > 0) cpuTags.push(`<span class="hw-tag">${ccds} CCD</span>`);
+  if (bclk > 100.5) cpuTags.push(`<span class="hw-tag eclk">eCLK ${bclk.toFixed(1)} MHz</span>`);
+
+  const mbName = hw?.mbName || d.liveMbName || adv.mbName || '';
+  const biosVer = hw?.biosVersion || d.liveBiosVersion || '';
+  const mbTags = biosVer ? `<span class="hw-meta"><span class="hw-tag">BIOS ${esc(biosVer)}</span></span>` : '';
+
+  const parts = [
+    `<div class="hw-item"><span class="hw-k">CPU</span><span class="hw-v">${esc(cpuDisp)}</span>${cpuTags.length ? `<span class="hw-meta">${cpuTags.join('')}</span>` : ''}</div>`
+  ];
+  if (mbName) {
+    parts.push(`<div class="hw-item"><span class="hw-k">BOARD</span><span class="hw-v">${esc(mbName)}</span>${mbTags}</div>`);
+  }
+  el.innerHTML = parts.join('');
 }
 
 function updateSyncUi(justPulled) {
@@ -4045,37 +4286,51 @@ function updateSyncUi(justPulled) {
 
   const now = Date.now();
   const isRunRebooting = (currentRunActive || latestRunStatus === 'RUNNING');
-  if (consecutivePullFailures > 0) {
-    if (isRunRebooting) {
-      pill.className = 'sync-pill warn';
-      txt.textContent = 'Host Rebooting / Recovering — Auto-Reconnecting...';
-      setPullRingMode('rebooting');
+  const isSustainedFailure = (consecutivePullFailures >= 2);
+  if (!(refreshInFlight && syncPillShowingFetching)) {
+    if (isSustainedFailure) {
+      if (isRunRebooting) {
+        pill.className = 'sync-pill warn';
+        txt.textContent = 'Reconnecting...';
+        pill.title = 'Host may be rebooting or under heavy load — auto-reconnecting...';
+        setPullRingMode('rebooting');
+      } else {
+        const isHardOff = (consecutivePullFailures >= 3);
+        pill.className = 'sync-pill ' + (isHardOff ? 'err' : 'warn');
+        txt.textContent = isHardOff ? 'Host Offline' : 'Reconnecting...';
+        const ageTxt = lastPullOkMs > 0 ? fmtDurationShort(now - lastPullOkMs) : 'retrying';
+        pill.title = `Host unreachable (${ageTxt})`;
+        setPullRingMode(isHardOff ? 'err' : 'rebooting');
+      }
+    } else if (!pollingActive) {
+      pill.className = 'sync-pill paused';
+      const shortHm = lastPullTimeStr ? lastPullTimeStr.slice(0, 5) : '';
+      txt.textContent = shortHm ? `Paused • ${shortHm}` : 'Paused';
+      pill.title = lastPullTimeStr ? `Live refresh paused (last synced ${lastPullTimeStr})` : 'Live refresh paused';
+      setPullRingMode('paused');
+    } else if (lastPullOkMs > 0) {
+      pill.className = 'sync-pill ok';
+      if (justPulled) {
+        void pill.offsetWidth;
+        pill.classList.add('just-synced');
+        setPullRingMode('active', true);
+      } else if (lastPullRingMode !== 'active') {
+        setPullRingMode('active', true);
+      }
+      txt.textContent = `Live • ${lastPullTimeStr}`;
+      pill.title = `Live synced at ${lastPullTimeStr}`;
     } else {
-      pill.className = 'sync-pill ' + (consecutivePullFailures >= 2 ? 'err' : 'warn');
-      const ageTxt = lastPullOkMs > 0 ? fmtDurationShort(now - lastPullOkMs) : 'retrying';
-      txt.textContent = `Host unreachable (${ageTxt})`;
-      setPullRingMode(consecutivePullFailures >= 2 ? 'err' : 'rebooting');
+      pill.className = 'sync-pill syncing';
+      txt.textContent = 'Connecting...';
+      pill.title = 'Connecting to Undervolty host...';
+      setPullRingMode('fetching');
     }
-  } else if (!pollingActive) {
-    pill.className = 'sync-pill paused';
-    txt.textContent = lastPullOkMs > 0 ? `Paused • ${lastPullTimeStr}` : 'Paused';
-    setPullRingMode('paused');
-  } else if (lastPullOkMs > 0) {
-    pill.className = 'sync-pill ok';
-    if (justPulled) {
-      void pill.offsetWidth;
-      pill.classList.add('just-synced');
-      setPullRingMode('active');
-    }
-    txt.textContent = `Live • ${lastPullTimeStr}`;
-  } else {
-    pill.className = 'sync-pill syncing';
-    txt.textContent = 'Connecting...';
-    setPullRingMode('fetching');
   }
 
   if (meta) {
-    if (currentRunActive) {
+    if (isSustainedFailure && isRunRebooting) {
+      meta.textContent = 'PC busy or rebooting — reconnecting...';
+    } else if (currentRunActive) {
       const stepDur = trackedStageSinceMs > 0 ? fmtDurationShort(now - trackedStageSinceMs) : '0s';
       meta.textContent = `Step ${stepDur}` + (latestSensorSummary ? ` • ${latestSensorSummary}` : '');
     } else if (latestStateUpdatedIso) {
@@ -4160,17 +4415,26 @@ async function launchRun() {
 }
 
 async function stopRun() {
-  if (!confirm('Stop the currently running Undervolty session?')) return;
+  if (!confirm('Pause the currently running Undervolty session?\n\nYour CPU will safely reset to stock CO=0, all completed progress is saved, and you can resume right where it left off.')) return;
+  const heroBtn = document.getElementById('heroStopBtn');
+  const ctrlBtn = document.getElementById('stopBtn');
+  const prevHero = heroBtn ? heroBtn.innerHTML : '';
+  const prevCtrl = ctrlBtn ? ctrlBtn.innerHTML : '';
+  if (heroBtn) { heroBtn.disabled = true; heroBtn.textContent = 'Pausing...'; }
+  if (ctrlBtn) { ctrlBtn.disabled = true; ctrlBtn.textContent = 'Pausing...'; }
   try {
     const res = await fetch('/api/stop', {
       method: 'POST',
       headers: { 'X-Undervolty-UI': '1' }
     });
     const data = await res.json();
-    showToast(data.message || data.error || 'Stop processed.', !!data.ok);
+    showToast(data.message || data.error || 'Pause requested.', !!data.ok, true);
     setTimeout(refreshAll, 1200);
   } catch (err) {
-    showToast('Stop failed: ' + err.message, false);
+    showToast('Pause failed: ' + err.message, false, true);
+  } finally {
+    if (heroBtn) { heroBtn.disabled = false; heroBtn.innerHTML = prevHero; }
+    if (ctrlBtn) { ctrlBtn.disabled = false; ctrlBtn.innerHTML = prevCtrl; }
   }
 }
 
@@ -4598,8 +4862,14 @@ function renderBiosPocket(d) {
   const adv = d.advisor || {};
   const bg = d.biosGuide || {};
   const hw = d.hardware || {};
-  const cpuName = hw.cpuName || d.liveCpuName || adv.cpuName || 'AMD Ryzen AM5';
-  const mbName = hw.mbName || adv.mbName || 'AM5 Motherboard';
+  const isMismatch = !!d.cpuMismatchWithSavedState;
+  const rawCpu = (isMismatch && d.liveCpuName)
+    ? d.liveCpuName
+    : (hw.cpuName || d.liveCpuName || adv.cpuName || 'AMD Ryzen AM5');
+  const cpuName = formatShortCpuName(rawCpu) || rawCpu;
+  const mbName = hw.mbName || d.liveMbName || adv.mbName || 'AM5 Motherboard';
+  const biosVer = hw.biosVersion || d.liveBiosVersion || '';
+  const mbDisp = biosVer ? `${mbName} • BIOS ${biosVer}` : mbName;
   const vendor = adv.vendor || bg.vendor || 'AM5';
   const helpers = resolvePocketEntryHelpers(vendor, adv, bg);
   pocketSaveKey = helpers.saveKey || 'F10';
@@ -4608,7 +4878,7 @@ function renderBiosPocket(d) {
 
   const hwBar = document.getElementById('biosPocketHardware');
   if (hwBar) {
-    hwBar.innerHTML = `<div class="bp-hw-cpu">${esc(cpuName)}</div><div class="bp-hw-mb">${esc(mbName)}</div>`;
+    hwBar.innerHTML = `<div class="bp-hw-cpu">${esc(cpuName)}</div><div class="bp-hw-mb">${esc(mbDisp)}</div>`;
   }
 
   const vendorBadge = document.getElementById('bpBoardVendorBadge');
@@ -4726,7 +4996,7 @@ function renderBiosPocket(d) {
 }
 
 async function loadStatus() {
-  const d = await fetchJsonWithTimeout('/api/status', 4500);
+  const d = await fetchJsonWithTimeout('/api/status', 8500);
   renderBiosPocket(d);
 
   const sb = document.getElementById('statusBadge');
@@ -4830,9 +5100,11 @@ async function loadStatus() {
   const ctrlSub = document.getElementById('controlSub');
   const togglesEl = document.getElementById('launchToggles');
   const lb = document.getElementById('launchBtn');
+  const sbBtn = document.getElementById('stopBtn');
+  if (sbBtn) sbBtn.style.display = isRunningNow ? 'inline-flex' : 'none';
   if (isRunningNow) {
     ctrlTitle.textContent = 'Active Run Control';
-    ctrlSub.textContent = 'Currently running: ' + (activeProf || 'Active Profile') + ' • Stop gracefully anytime (resets CO=0)';
+    ctrlSub.textContent = 'Currently running: ' + (activeProf || 'Active Profile') + ' • Pause safely anytime (resets CO=0, progress saved to resume later)';
     togglesEl.style.display = 'none';
     if (!isLocalHost) {
       lb.style.display = 'none';
@@ -5006,19 +5278,19 @@ async function loadStatus() {
   if (heroResume) heroResume.style.display = (isPausedState && isLocalHost) ? 'inline-flex' : 'none';
   if (heroBios) heroBios.style.display = (stateMode === 'IDLE') ? 'inline-flex' : 'none';
 
-  renderWebUnlocksCard(d.advisor);
-  renderHeroVitals(d);
-
+  renderHardwareBar(d);
   const hw = d.hardware;
   if (hw) {
     effectiveMaxTempC = hw.effectiveMaxTempC || 92;
-    document.getElementById('hwLine').textContent = `${hw.cpuName} (${hw.archGeneration || hw.codeName || 'AM5'}, ${hw.physicalCores}C/${hw.logicalThreads}T, ${hw.ccds} CCD) • ${hw.mbName} (BIOS ${hw.biosVersion})`;
     const x3dEl = document.getElementById('x3dBadge');
     x3dEl.style.display = 'inline-flex';
     x3dEl.className = hw.isX3d ? 'badge x3d' : 'badge';
     x3dEl.textContent = hw.isX3d ? `X3D Auto Cap: ${hw.effectiveMaxTempC}°C` : `Thermal Cap: ${hw.effectiveMaxTempC}°C`;
     document.getElementById('biosPathHint').textContent = `${hw.biosGuideVendor} BIOS: ${hw.biosGuidePath}`;
   }
+
+  renderWebUnlocksCard(d.advisor);
+  renderHeroVitals(d);
 
   // Render RAM & BIOS Pre-Flight Advisory inside Launch Control
   const ramStrip = document.getElementById('ramAdvisoryStrip');
@@ -5113,7 +5385,7 @@ async function loadStatus() {
   const soakHrs = ((d.soak?.cleanSecondsElapsed || 0) / 3600).toFixed(2);
   const pboModeName = d.pboEnvelope?.selectedName || 'Phase 1 sweep';
   const isThermalStepped = /^ThermalStepped_/i.test(pboModeName);
-  const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt || 'BIOS'}W / ${Math.round(effectiveMaxTempC)}°C` : 'Pending';
+  const pboTxt = d.pboEnvelope ? `${d.pboEnvelope.ppt ? (d.pboEnvelope.ppt + 'W') : 'BIOS Auto'} / ${Math.round(effectiveMaxTempC)}°C` : 'Pending';
   const pboSub = isThermalStepped ? `${pboModeName} (Thermal Cap — Unlock Auto in App)` : pboModeName;
   const acFin = d.finalBench?.allCoreBench?.totalScoreOpsPerSec || d.baseline?.allCoreBench?.totalScoreOpsPerSec || 0;
   const acBase = d.baseline?.allCoreBench?.totalScoreOpsPerSec || 0;
@@ -5138,9 +5410,10 @@ async function loadStatus() {
   const tbody = document.querySelector('#coreTable tbody');
   if (cores.length) {
     tbody.innerHTML = cores.map(c => {
-      const ccdHtml = String(c.ccdLabel||'').includes('V-Cache')
-        ? `<span class="badge vcache">${esc(c.ccdLabel)}</span>`
-        : `<span class="mono" style="color:var(--muted)">${esc(c.ccdLabel)}</span>`;
+      const ccdLbl = String(c.ccdLabel || '');
+      const ccdHtml = ccdLbl.includes('V-Cache')
+        ? `<span class="badge vcache">${esc(ccdLbl)}</span>`
+        : `<span class="badge ccd-freq">${esc(ccdLbl)}</span>`;
       const hasVerCo = (c.finalCo !== null && c.finalCo !== undefined);
       const adjTag = (hasVerCo && c.discoveredFinalCo !== null && c.discoveredFinalCo !== undefined && c.discoveredFinalCo !== c.finalCo)
         ? ` <span style="color:var(--muted);font-size:11px;">(disc ${fmtCo(c.discoveredFinalCo)})</span>`
@@ -5210,7 +5483,7 @@ async function loadStatus() {
     histCard.style.display = 'block';
     document.querySelector('#historyTable tbody').innerHTML = histRows.map(h => {
       const dt = fmtLocalDateTime(h.completedUtc);
-      const cpuLbl = esc(h.cpuName || '—');
+      const cpuLbl = esc(formatShortCpuName(h.cpuName || '—') || (h.cpuName || '—'));
       const profLbl = h.upgradedFromProfile
         ? `${esc(h.profileName)} <span style="color:var(--muted);font-size:11px;">(from ${esc(h.upgradedFromProfile)})</span>`
         : esc(h.profileName || '');
@@ -5227,13 +5500,14 @@ async function loadStatus() {
                 : (hTierStr ? `<span class="badge">${esc(hTierStr)}</span>` : '—')));
       const acVal = h.allCoreOpsPerSec ? Math.round(Number(h.allCoreOpsPerSec)).toLocaleString() : '—';
       const ycVal = h.yc250mSec ? Number(h.yc250mSec).toFixed(3) + 's' : '—';
+      const coMapFmt = String(h.coMap || '').replace(/,\s*/g, ', ');
       return `<tr>
         <td class="mono">${esc(dt)}</td>
         <td style="font-size:12px;">${cpuLbl}</td>
         <td><strong>${profLbl}</strong></td>
         <td class="num">${esc(h.soakHours ?? 0)}h</td>
         <td class="num"><span class="co-pill mono">${fmtCo(h.avgFinalCo)}</span></td>
-        <td class="mono" style="font-size:12px;">${esc(h.coMap || '')}</td>
+        <td class="mono hist-comap" style="font-size:12px;">${esc(coMapFmt)}</td>
         <td>${rankLbl}</td>
         <td class="num mono">${acVal}</td>
         <td class="num mono">${ycVal}</td>
@@ -5246,7 +5520,7 @@ async function loadStatus() {
 }
 
 async function loadTelemetry() {
-  const d = await fetchJsonWithTimeout('/api/telemetry', 4500);
+  const d = await fetchJsonWithTimeout('/api/telemetry', 8500);
   const rows = d.rows || [];
   if (rows.length > 0) {
     const temps = rows.map(r => parseFloat(r.TctlC) || 0);
@@ -5277,7 +5551,7 @@ async function loadTelemetry() {
 }
 
 async function loadEvents() {
-  const d = await fetchJsonWithTimeout('/api/events', 4500);
+  const d = await fetchJsonWithTimeout('/api/events', 8500);
   const evs = (d.events || []).slice().reverse();
   document.getElementById('eventCount').textContent = `${evs.length} events`;
   const logEl = document.getElementById('eventLog');
@@ -5316,25 +5590,29 @@ async function loadDoctor(force) {
 async function refreshAll(isManual) {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  syncPillShowingFetching = false;
   let slowTimer = null;
   const pill = document.getElementById('syncPill');
   const txt = document.getElementById('syncText');
   if (pill && txt) {
     const showPullingNow = () => {
       if (!refreshInFlight) return;
+      syncPillShowingFetching = true;
       pill.className = 'sync-pill syncing';
       txt.textContent = 'Syncing...';
       setPullRingMode('fetching');
     };
     if (isManual || lastPullOkMs === 0) showPullingNow();
-    else slowTimer = setTimeout(showPullingNow, 200);
+    else slowTimer = setTimeout(showPullingNow, 650);
   }
   try {
-    await Promise.all([loadStatus(), loadTelemetry(), loadEvents()]);
+    const [stRes] = await Promise.allSettled([loadStatus(), loadTelemetry(), loadEvents()]);
+    if (stRes.status !== 'fulfilled') throw stRes.reason || new Error('Status fetch failed');
     lastPullOkMs = Date.now();
     lastPullTimeStr = fmtLocalTime(new Date(lastPullOkMs).toISOString());
     pullCount++;
     consecutivePullFailures = 0;
+    syncPillShowingFetching = false;
     updateSyncUi(true);
     const offNote = document.getElementById('bpOfflineNote');
     if (offNote) {
@@ -5343,15 +5621,18 @@ async function refreshAll(isManual) {
     }
   } catch (err) {
     consecutivePullFailures++;
+    syncPillShowingFetching = false;
     updateSyncUi(false);
     const offNote = document.getElementById('bpOfflineNote');
-    if (offNote) {
+    if (offNote && consecutivePullFailures >= 2) {
       offNote.className = 'bp-offline-note rebooting';
       offNote.textContent = 'PC is restarting or in BIOS — your guide stays cached right here on your phone.';
     }
   } finally {
     if (slowTimer) clearTimeout(slowTimer);
+    syncPillShowingFetching = false;
     refreshInFlight = false;
+    scheduleNextPoll();
   }
 }
 
@@ -5389,7 +5670,6 @@ async function refreshAll(isManual) {
 })();
 refreshAll(false);
 loadDoctor(false);
-pollTimer = setInterval(() => { if (pollingActive) refreshAll(false); }, 2500);
 setInterval(() => { updateSyncUi(false); }, 1000);
 </script>
 </body>
@@ -5585,6 +5865,7 @@ function Invoke-HandleRequest {
             $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
             $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
             $result = Invoke-SafetyDialApi -BodyText $bodyText
+            Clear-BootAutoApplyStatusCache
             Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
             return
         }
@@ -5658,12 +5939,12 @@ if ($SelfTest) {
         if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
-        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'am5UnlocksWebList', 'unlock-cat-hdr', 'Needs Attention', 'Bonus Unlocks', 'Looks Good!', 'ram_expo', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo')) {
+        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'am5UnlocksWebList', 'unlock-cat-hdr', 'Needs Attention', 'Bonus Unlocks', 'Looks Good!', 'ram_expo', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo', 'uvLogoBolt', 'hw-spec-bar', 'renderHardwareBar', 'Pause Run', 'hist-comap', 'ccd-freq', 'heroToast', 'scheduleNextPoll')) {
             if ($rRoot.Body -notmatch [regex]::Escape($uiMarker)) {
                 throw "SelfTest GET / missing mobile/sync/vf/bios UI marker '$uiMarker'"
             }
         }
-        foreach ($removedMarker in @('sync-sweep-track', 'syncSweepBar', 'bpUnlocksCard', 'bpUnlocksList')) {
+        foreach ($removedMarker in @('sync-sweep-track', 'syncSweepBar', 'bpUnlocksCard', 'bpUnlocksList', '<div class="logo">AM5</div>', 'Pause / Stop Run', 'Host Rebooting / Recovering — Auto-Reconnecting...')) {
             if ($rRoot.Body -match [regex]::Escape($removedMarker)) {
                 throw "SelfTest GET / still contains removed marker '$removedMarker'"
             }
@@ -6017,6 +6298,9 @@ if ($SelfTest) {
                 if ($rBiosFin.StatusCode -ne 200 -or $rBiosFin.Body -notmatch 'data-bp-mode="final"' -or $rBiosFin.Body -notmatch ([regex]::Escape("0 of $liveCoresN Cores Entered")) -or $rBiosFin.Body -notmatch 'Negative 1' -or $rBiosFin.Body -notmatch 'Per Core' -or $rBiosFin.Body -notmatch 'Press <kbd class="bp-kbd">F7</kbd>' -or $rBiosFin.Body -match 'bpUnlocksCard') {
                     throw "SelfTest GET /?view=bios (COMPLETED ASUS) failed final auto-mode / core card / F7 checks"
                 }
+                if (-not [string]::IsNullOrWhiteSpace($SelfTestDumpBiosPath)) {
+                    [System.IO.File]::WriteAllText($SelfTestDumpBiosPath, $rBiosFin.Body, [System.Text.UTF8Encoding]::new($false))
+                }
             }
 
             # Blissful Ignorance check: Sync Zen4 1-CCD (7800X3D + MSI B650) emits ONLY 2 unlocks (no async_eclk/zen5/dual-ccd)
@@ -6047,8 +6331,32 @@ if ($SelfTest) {
             if ($rBiosGb.StatusCode -ne 200 -or $gbEnterHtml -notmatch 'Tap <kbd class="bp-kbd">Del</kbd> repeatedly' -or $gbEnterHtml -match 'Press <kbd class="bp-kbd">F7</kbd>') {
                 throw "SelfTest GET /?view=bios (Gigabyte) expected Del key and NO F7 pill in bpHowToEnterPills, got '$gbEnterHtml'"
             }
+
+            # Verify tail-chunk log/telemetry reader returns exact header & trailing rows even when file >> TailBytes
+            $bigEvFile = Join-Path $tmpStopDir 'big_events.jsonl'
+            $bigCsvFile = Join-Path $tmpStopDir 'big_telemetry.csv'
+            $evSb = [System.Text.StringBuilder]::new()
+            for ($ei = 1; $ei -le 400; $ei++) {
+                [void]$evSb.AppendLine("{`"idx`":$ei,`"msg`":`"$(('x' * 80))`"}")
+            }
+            [System.IO.File]::WriteAllText($bigEvFile, $evSb.ToString(), [System.Text.UTF8Encoding]::new($false))
+            $evTail = Read-TailLinesShared -Path $bigEvFile -MaxLines 5 -TailBytes 4096
+            if ($evTail.Lines.Count -ne 5 -or $evTail.Lines[0] -notmatch '"idx":396' -or $evTail.Lines[4] -notmatch '"idx":400') {
+                throw "SelfTest Read-TailLinesShared (events) expected idx 396..400, got count=$($evTail.Lines.Count) first='$($evTail.Lines[0])' last='$($evTail.Lines[-1])'"
+            }
+            $csvSb = [System.Text.StringBuilder]::new()
+            [void]$csvSb.AppendLine('TimestampUtc,TctlC,EffectiveMhz,ReportedMhz')
+            for ($ti = 1; $ti -le 400; $ti++) {
+                [void]$csvSb.AppendLine("2026-12-23T00:00:00Z,$ti.0,5500,5520")
+            }
+            [System.IO.File]::WriteAllText($bigCsvFile, $csvSb.ToString(), [System.Text.UTF8Encoding]::new($false))
+            $csvTail = Read-TailLinesShared -Path $bigCsvFile -MaxLines 5 -TailBytes 4096 -IncludeHeaderLine
+            if ($csvTail.Header -ne 'TimestampUtc,TctlC,EffectiveMhz,ReportedMhz' -or $csvTail.Lines.Count -ne 5 -or $csvTail.Lines[0] -notmatch ',396\.0,' -or $csvTail.Lines[4] -notmatch ',400\.0,') {
+                throw "SelfTest Read-TailLinesShared (telemetry) expected header + rows 396..400, got hdr='$($csvTail.Header)' count=$($csvTail.Lines.Count)"
+            }
         }
         finally {
+            Clear-BootAutoApplyStatusCache
             $cfg.Paths.StateDir = $origStateDir
             $cfg.Paths.StateFile = $origStateFile
             $cfg.Paths.ReportsDir = $origReportsDir
