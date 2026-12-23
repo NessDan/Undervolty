@@ -1097,10 +1097,17 @@ function Convert-StateForProfileUpgrade {
     $State['siliconLottery'] = $null
     $State['currentPhase'] = 'Phase4_DeepIsolated'
     $State['combined'] = [ordered]@{
-        stageIdx      = 0
-        rotateCoreIdx = 0
-        rounds        = 0
-        done          = $false
+        stageIdx                = 0
+        rotateCoreIdx           = 0
+        rotateStartCore         = 0
+        rounds                  = 0
+        done                    = $false
+        hardCrashes             = 0
+        consecutiveHardCrashes  = 0
+        stageOrder              = @(0, 1, 2, 3, 4)
+        lastFailedStageIdx      = -1
+        priorityPartialKey      = ''
+        multiCrashReliefApplied = $false
     }
     $State['curveShaper'] = [ordered]@{
         supported        = [bool](Get-Prop (Get-Prop $hw 'curveShaper' $null) 'supported' ([string](Get-Prop $hw 'archGeneration' '') -eq 'Zen5'))
@@ -1742,10 +1749,17 @@ function New-InitialState {
         pboEnvelope        = $null
         cores              = $coresDict
         combined           = [ordered]@{
-            stageIdx      = 0
-            rotateCoreIdx = 0
-            rounds        = 0
-            done          = $false
+            stageIdx                = 0
+            rotateCoreIdx           = 0
+            rotateStartCore         = 0
+            rounds                  = 0
+            done                    = $false
+            hardCrashes             = 0
+            consecutiveHardCrashes  = 0
+            stageOrder              = @(0, 1, 2, 3, 4)
+            lastFailedStageIdx      = -1
+            priorityPartialKey      = ''
+            multiCrashReliefApplied = $false
         }
         curveShaper        = [ordered]@{
             supported        = [bool]$curveShaperObj['supported']
@@ -2608,6 +2622,52 @@ function Record-FailureAndBackoff {
             }
         }
         'Phase5_CombinedValidation' {
+            $combObjP5 = Get-Prop $State 'combined' $null
+            if ($null -eq $combObjP5 -or (-not ($combObjP5 -is [System.Collections.IDictionary]))) {
+                $combObjP5 = [ordered]@{
+                    stageIdx                = 0
+                    rotateCoreIdx           = 0
+                    rotateStartCore         = 0
+                    rounds                  = 0
+                    done                    = $false
+                    hardCrashes             = 0
+                    consecutiveHardCrashes  = 0
+                    stageOrder              = @(0, 1, 2, 3, 4)
+                    lastFailedStageIdx      = -1
+                    priorityPartialKey      = ''
+                    multiCrashReliefApplied = $false
+                }
+                $State['combined'] = $combObjP5
+            }
+
+            $preCombMap = @{}
+            for ($ciSnap = 0; $ciSnap -lt $physCores; $ciSnap++) {
+                if ($State.cores.Contains("$ciSnap")) {
+                    $preCombMap["$ciSnap"] = [int](Get-Prop $State.cores["$ciSnap"] 'combinedCandidate' 0)
+                }
+            }
+
+            $combHardTot = [int](Get-Prop $State.combined 'hardCrashes' 0)
+            $combConsec = [int](Get-Prop $State.combined 'consecutiveHardCrashes' 0)
+            if ($isHard) {
+                $combHardTot++
+                $combConsec++
+                $State.combined['hardCrashes'] = $combHardTot
+                $State.combined['consecutiveHardCrashes'] = $combConsec
+                $State.combined['multiCrashReliefApplied'] = $true
+            }
+            $combPrimaryStep = if ($isHard) {
+                Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes $combConsec -BaseStep $baseHardStep -MaxStep $maxHardStep
+            } else {
+                $step
+            }
+
+            $adjustedPrimary = [System.Collections.Generic.List[int]]::new()
+            $adjustedCoupled = [System.Collections.Generic.List[int]]::new()
+            $coupledStep = 0
+            $attrNewOffset = 0
+            $effP5AttrStep = $step
+
             if ($coreIdx -ge 0) {
                 $cs = $State.cores["$coreIdx"]
                 $curComb = [int](Get-Prop $cs 'combinedCandidate' 0)
@@ -2616,19 +2676,20 @@ function Record-FailureAndBackoff {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx failed Phase 5 Combined Validation even at maximum positive offset CO=$coMax ($Reason)"
                 }
+                $effP5AttrStep = if ($isHard) { [Math]::Max($step, $combPrimaryStep) } else { $step }
                 $next = if ($antiBootloopFired) {
-                    [Math]::Min($coMax, [Math]::Max($curComb, $failedAt + $step))
+                    [Math]::Min($coMax, [Math]::Max($curComb, $failedAt + $effP5AttrStep))
                 } else {
-                    [Math]::Min($coMax, $failedAt + $step)
+                    [Math]::Min($coMax, $failedAt + $effP5AttrStep)
                 }
                 $fl5 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $next -CoMax $coMax
                 if ($fl5.CeilingExhausted) {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "Core $coreIdx monotonic failedOffsets floor ($($fl5.MaxFailed)) exhausted maximum positive offset CO=$coMax ($Reason)"
                 }
-                $cs['combinedCandidate'] = [int]$fl5.Offset
-                Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF' -Level 'WARN' `
-                    -Message "Attributed combined failure to Core $coreIdx -> backed off by +$step to $($fl5.Offset)."
+                $attrNewOffset = [int]$fl5.Offset
+                $cs['combinedCandidate'] = $attrNewOffset
+                $adjustedPrimary.Add($coreIdx)
             }
             else {
                 $validCandidateCores = [int[]]@($CandidateCores | Where-Object { $null -ne $_ -and [int]$_ -ge 0 -and [int]$_ -lt $physCores } | ForEach-Object { [int]$_ })
@@ -2662,15 +2723,76 @@ function Record-FailureAndBackoff {
                     Stop-RunForBaselineInstability -State $State -Phase $Phase `
                         -Reason "All cores reached maximum positive offset CO=$coMax and Phase 5 Combined Validation still failed ($Reason)"
                 }
-                $toAdjust = [int[]]@($eligible | Select-Object -First ([Math]::Min(2, $eligible.Count)))
+                $takeCount = if ($isHard -and $validCandidateCores.Count -gt 0) {
+                    $eligible.Count
+                } elseif ($isHard) {
+                    [Math]::Min($eligible.Count, [Math]::Max(2, [int][Math]::Ceiling($physCores / 4.0)))
+                } else {
+                    [Math]::Min(2, $eligible.Count)
+                }
+                $toAdjust = [int[]]@($eligible | Select-Object -First $takeCount)
                 foreach ($c in $toAdjust) {
                     $cs = $State.cores["$c"]
-                    $propNext = [Math]::Min($coMax, [int](Get-Prop $cs 'combinedCandidate' 0) + $step)
+                    $propNext = [Math]::Min($coMax, [int](Get-Prop $cs 'combinedCandidate' 0) + $combPrimaryStep)
                     $fl5u = Get-NextSafeOffsetAboveFailedFloor -CoreObj $cs -ProposedOffset $propNext -CoMax $coMax
                     $cs['combinedCandidate'] = [int]$fl5u.Offset
+                    $adjustedPrimary.Add($c)
                 }
+            }
+
+            # Coupled shared-rail / idle C-state relief on repeated Phase 5 hard crashes (2nd+ hard crash):
+            # lift other cores bunched in the deepest aggressive band together so 16C chips converge cleanly in 1-2 reboots.
+            if ($isHard -and $combConsec -ge 2 -and $physCores -gt 2 -and $preCombMap.Count -gt 0) {
+                $minPreComb = [int](($preCombMap.Values | Measure-Object -Minimum).Minimum)
+                if ($minPreComb -le -12) {
+                    $bandWin = if ($combConsec -ge 3) { 8 } else { 6 }
+                    $bandThreshold = [Math]::Min(-10, $minPreComb + $bandWin)
+                    $coupledStep = [Math]::Max($baseHardStep, [int][Math]::Ceiling($combPrimaryStep / 2.0))
+                    for ($ciB = 0; $ciB -lt $physCores; $ciB++) {
+                        if ((-not $State.cores.Contains("$ciB")) -or $adjustedPrimary.Contains($ciB)) { continue }
+                        $preVal = [int]$preCombMap["$ciB"]
+                        if ($preVal -le $bandThreshold -and $preVal -lt $coMax) {
+                            $csB = $State.cores["$ciB"]
+                            $propBand = [Math]::Min($coMax, $preVal + $coupledStep)
+                            $flBand = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csB -ProposedOffset $propBand -CoMax $coMax
+                            $csB['combinedCandidate'] = [int]$flBand.Offset
+                            $adjustedCoupled.Add($ciB)
+                        }
+                    }
+                }
+            }
+
+            $coupledSuffix = if ($adjustedCoupled.Count -gt 0) {
+                "; coupled shared-rail relief +$coupledStep on aggressive cores ($($adjustedCoupled -join ','))"
+            } else { '' }
+            if ($coreIdx -ge 0) {
+                Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF' -Level 'WARN' `
+                    -Message "Attributed combined failure to Core $coreIdx -> backed off by +$effP5AttrStep to $attrNewOffset$coupledSuffix."
+            }
+            else {
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_BACKOFF_UNATTRIBUTED' -Level 'WARN' `
-                    -Message "Unattributed combined failure -> backed off most aggressive cores ($($toAdjust -join ',')) by +$step."
+                    -Message "Unattributed combined failure -> backed off most aggressive cores ($($adjustedPrimary -join ',')) by +$combPrimaryStep$coupledSuffix."
+            }
+
+            # Killer-First Stage Ordering in Phase 5: test the failing combined stage (& exact subset / rotation core) FIRST next round
+            $p5KillIdx = $FailedStageIdx
+            if ($p5KillIdx -lt 0 -and (-not [string]::IsNullOrWhiteSpace($TestName))) {
+                if ($TestName -match '^Combined-AllCore-yCruncher') { $p5KillIdx = 0 }
+                elseif ($TestName -match '^Combined-AllCore-Prime95') { $p5KillIdx = 1 }
+                elseif ($TestName -match '^Combined-Partial-') { $p5KillIdx = 2 }
+                elseif ($TestName -match '^Combined-Rotate-') { $p5KillIdx = 3 }
+                elseif ($TestName -match '^Combined-AllCore-CliffDrop') { $p5KillIdx = 4 }
+            }
+            if ($p5KillIdx -ge 0 -and $p5KillIdx -le 4) {
+                $newP5Ord = [System.Collections.Generic.List[int]]::new()
+                $newP5Ord.Add($p5KillIdx)
+                for ($siP5 = 0; $siP5 -lt 5; $siP5++) {
+                    if ($siP5 -ne $p5KillIdx) { $newP5Ord.Add($siP5) }
+                }
+                $State.combined['stageOrder'] = $newP5Ord.ToArray()
+                $State.combined['lastFailedStageIdx'] = $p5KillIdx
+                $State.combined['priorityPartialKey'] = if ($TestName -match '^Combined-Partial-([\d_]+)$') { $Matches[1] } else { '' }
+                $State.combined['rotateStartCore'] = if ($p5KillIdx -eq 3 -and $coreIdx -ge 0 -and $coreIdx -lt $physCores) { $coreIdx } else { 0 }
             }
             $State.combined['stageIdx'] = 0
             $State.combined['rotateCoreIdx'] = 0
@@ -2849,6 +2971,13 @@ function Resolve-InterruptedTest {
 
         $failedStageIdx = [int](Get-Prop $act 'stageCanonicalIdx' -1)
         $actTestName = [string](Get-Prop $act 'testName' '')
+        if ($failedStageIdx -lt 0 -and ([string](Get-Prop $act 'phase' '')) -eq 'Phase5_CombinedValidation') {
+            if ($actTestName -match '^Combined-AllCore-yCruncher') { $failedStageIdx = 0 }
+            elseif ($actTestName -match '^Combined-AllCore-Prime95') { $failedStageIdx = 1 }
+            elseif ($actTestName -match '^Combined-Partial-') { $failedStageIdx = 2 }
+            elseif ($actTestName -match '^Combined-Rotate-') { $failedStageIdx = 3 }
+            elseif ($actTestName -match '^Combined-AllCore-CliffDrop') { $failedStageIdx = 4 }
+        }
         $isCanaryTest = ($actTestName -match '-Canary$')
         $partialSubset = [int[]]@()
         if ($actTestName -match '^Combined-Partial-([\d_]+)$') {
@@ -4280,6 +4409,75 @@ function Invoke-Phase5CombinedValidation {
         }
     }
 
+    # Backfill v3.1.3 Phase 5 combined fields & apply retroactive multi-crash relief for resumed pre-v3.1.3 states
+    if ($null -eq (Get-Prop $State 'combined' $null) -or (-not ($State.combined -is [System.Collections.IDictionary]))) {
+        $State['combined'] = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0; done = $false }
+    }
+    if (-not $State.combined.Contains('stageOrder') -or $null -eq $State.combined['stageOrder']) { $State.combined['stageOrder'] = @(0, 1, 2, 3, 4) }
+    if (-not $State.combined.Contains('rotateStartCore')) { $State.combined['rotateStartCore'] = 0 }
+    if (-not $State.combined.Contains('hardCrashes')) { $State.combined['hardCrashes'] = 0 }
+    if (-not $State.combined.Contains('consecutiveHardCrashes')) { $State.combined['consecutiveHardCrashes'] = 0 }
+    if (-not $State.combined.Contains('lastFailedStageIdx')) { $State.combined['lastFailedStageIdx'] = -1 }
+    if (-not $State.combined.Contains('priorityPartialKey')) { $State.combined['priorityPartialKey'] = '' }
+    if (-not $State.combined.Contains('multiCrashReliefApplied')) { $State.combined['multiCrashReliefApplied'] = $false }
+
+    $p5HardHist = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
+        $null -ne $_ -and
+        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
+        ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH'
+    })
+    if ($p5HardHist.Count -gt [int](Get-Prop $State.combined 'hardCrashes' 0)) {
+        $State.combined['hardCrashes'] = $p5HardHist.Count
+    }
+    if ($p5HardHist.Count -ge 2 -and (-not [bool](Get-Prop $State.combined 'multiCrashReliefApplied' $false)) -and (-not [bool](Get-Prop $State.combined 'done' $false))) {
+        $State.combined['consecutiveHardCrashes'] = [Math]::Max([int](Get-Prop $State.combined 'consecutiveHardCrashes' 0), $p5HardHist.Count)
+        $minCombEntry = 999
+        for ($ciE = 0; $ciE -lt $physCores; $ciE++) {
+            $cvE = [int](Get-Prop $State.cores["$ciE"] 'combinedCandidate' 0)
+            if ($cvE -lt $minCombEntry) { $minCombEntry = $cvE }
+        }
+        $liftedCores = [System.Collections.Generic.List[int]]::new()
+        if ($minCombEntry -le -28) {
+            $catchupStep = [Math]::Min(10, [Math]::Max(4, $p5HardHist.Count * 2))
+            $bandCeilEntry = [Math]::Min(-12, $minCombEntry + 8)
+            $targetFloorEntry = [Math]::Min($coMaxP5, $minCombEntry + $catchupStep)
+            for ($ciR = 0; $ciR -lt $physCores; $ciR++) {
+                $csR = $State.cores["$ciR"]
+                $curValR = [int](Get-Prop $csR 'combinedCandidate' 0)
+                if ($curValR -le $bandCeilEntry -and $curValR -lt $coMaxP5) {
+                    $propR = [Math]::Min($coMaxP5, [Math]::Max($targetFloorEntry, $curValR + 2))
+                    $flR = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csR -ProposedOffset $propR -CoMax $coMaxP5
+                    if ([int]$flR.Offset -gt $curValR) {
+                        $csR['combinedCandidate'] = [int]$flR.Offset
+                        $liftedCores.Add($ciR)
+                    }
+                }
+            }
+        }
+        $lastP5Reason = [string](Get-Prop $p5HardHist[$p5HardHist.Count - 1] 'reason' '')
+        if ($lastP5Reason -match 'Combined-Partial-([\d_]+)') {
+            $State.combined['stageOrder'] = @(2, 0, 1, 3, 4)
+            $State.combined['lastFailedStageIdx'] = 2
+            $State.combined['priorityPartialKey'] = $Matches[1]
+            $State.combined['stageIdx'] = 0
+            $State.combined['rotateCoreIdx'] = 0
+            $State.combined['rotateStartCore'] = 0
+        }
+        elseif ($lastP5Reason -match 'Combined-Rotate-Core(\d+)') {
+            $State.combined['stageOrder'] = @(3, 0, 1, 2, 4)
+            $State.combined['lastFailedStageIdx'] = 3
+            $State.combined['priorityPartialKey'] = ''
+            $State.combined['stageIdx'] = 0
+            $State.combined['rotateCoreIdx'] = 0
+            $State.combined['rotateStartCore'] = ([int]$Matches[1] % $physCores)
+        }
+        $State.combined['multiCrashReliefApplied'] = $true
+        Save-State -State $State
+        $reliefMapStr = Format-CoMapString -Map (Get-CombinedOffsetMap -State $State)
+        Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_MULTICRASH_RELIEF' -Level 'WARN' `
+            -Message "Detected $($p5HardHist.Count) prior Phase 5 hard crashes -> applied coupled shared-rail catch-up relief on cores ($($liftedCores -join ',')) [$reliefMapStr] and prioritized failing stage first."
+    }
+
     while (-not [bool](Get-Prop $State.combined 'done' $false)) {
         $floorRaisedP5 = $false
         for ($ci5 = 0; $ci5 -lt $physCores; $ci5++) {
@@ -4305,15 +4503,23 @@ function Invoke-Phase5CombinedValidation {
 
         $map = Get-CombinedOffsetMap -State $State
         $coStr = Format-CoMapString -Map $map
-        $stage = [int](Get-Prop $State.combined 'stageIdx' 0)
+        $stagePos = [int](Get-Prop $State.combined 'stageIdx' 0)
+        $rawOrd = @(Get-Prop $State.combined 'stageOrder' @(0, 1, 2, 3, 4) | ForEach-Object { [int]$_ })
+        $validOrd = ($rawOrd.Count -eq 5 -and (@($rawOrd | Select-Object -Unique).Count -eq 5) -and (@($rawOrd | Where-Object { $_ -lt 0 -or $_ -gt 4 }).Count -eq 0))
+        $combOrder = if ($validOrd) { $rawOrd } else { @(0, 1, 2, 3, 4) }
+        $stage = if ($stagePos -ge 0 -and $stagePos -lt 5) { [int]$combOrder[$stagePos] } else { 5 }
+        $inProcTestName = ''
+        $stagePosLbl = "$($stagePos + 1)/5"
+        $killerTagP5 = if ($stagePos -eq 0 -and [int](Get-Prop $State.combined 'lastFailedStageIdx' -1) -eq $stage) { ' [KILLER-FIRST]' } else { '' }
 
         if ($stage -eq 0) {
-            Update-RunProgress -State $State -ActiveStageLabel 'Phase 5: Stage 1/5 All-Core y-cruncher'
+            $inProcTestName = 'Combined-AllCore-yCruncher'
+            Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl All-Core y-cruncher$killerTagP5"
             $combYcSec = [int]$cfg.Profile.combinedAllCoreYcruncherSec
             $combYcTests = if ($combYcSec -lt 32) { @('VT3', 'N63', 'SNT') } else { @('VT3', 'N63', 'SNT', 'BKT') }
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_STAGE' `
-                -Message "Stage 1/5: All-Core y-cruncher Kizuna [$coStr] (${combYcSec}s)..."
-            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName 'Combined-AllCore-yCruncher' -OffsetMap $map
+                -Message "Stage ${stagePosLbl}: All-Core y-cruncher Kizuna$killerTagP5 [$coStr] (${combYcSec}s)..."
+            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 0
             Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
             $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores `
                 -DurationSec $combYcSec `
@@ -4325,10 +4531,11 @@ function Invoke-Phase5CombinedValidation {
             End-GuardedTest -State $State
         }
         elseif ($stage -eq 1) {
-            Update-RunProgress -State $State -ActiveStageLabel 'Phase 5: Stage 2/5 All-Core Prime95 Blend'
+            $inProcTestName = 'Combined-AllCore-Prime95'
+            Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl All-Core Prime95 Blend$killerTagP5"
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_STAGE' `
-                -Message "Stage 2/5: All-Core Prime95 Blend [$coStr] ($($cfg.Profile.combinedAllCorePrime95Sec)s)..."
-            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName 'Combined-AllCore-Prime95' -OffsetMap $map
+                -Message "Stage ${stagePosLbl}: All-Core Prime95 Blend$killerTagP5 [$coStr] ($($cfg.Profile.combinedAllCorePrime95Sec)s)..."
+            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 1
             Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
             $res = Invoke-Prime95Stress -Config $cfg -TargetCores $allCores `
                 -DurationSec ([int]$cfg.Profile.combinedAllCorePrime95Sec) `
@@ -4339,7 +4546,7 @@ function Invoke-Phase5CombinedValidation {
             End-GuardedTest -State $State
         }
         elseif ($stage -eq 2) {
-            # Partial-load V/F mid-curve sweeps (covering both CCDs on 12C/16C Dual-CCD CPUs)
+            # Partial-load V/F mid-curve sweeps (covering both CCDs on 12C/16C Dual-CCD CPUs + killer-first subset priority)
             $rawSubsets = [System.Collections.Generic.List[object]]::new()
             $rawSubsets.Add(@(0, 1))
             $rawSubsets.Add(@(0, 2, 4))
@@ -4348,9 +4555,31 @@ function Invoke-Phase5CombinedValidation {
             if ($physCores -gt 8) {
                 $half = [int][Math]::Ceiling($physCores / 2.0)
                 $rawSubsets.Add(@($half, ($half + 1)))
+                $rawSubsets.Add(@($half, ($half + 2), ($half + 4)))
+                $rawSubsets.Add(@(($half + 1), ($half + 3), ($half + 5)))
                 $rawSubsets.Add(@(0, $half, ($half + 2)))
             }
-            $subsets = @($rawSubsets | ForEach-Object { ,@($_ | Where-Object { $_ -lt $physCores }) })
+
+            $dedupSubsets = [System.Collections.Generic.List[object]]::new()
+            $seenSubKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $prioKey = [string](Get-Prop $State.combined 'priorityPartialKey' '')
+            if (-not [string]::IsNullOrWhiteSpace($prioKey)) {
+                $prioArr = [int[]]@($prioKey -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } | Where-Object { $_ -ge 0 -and $_ -lt $physCores } | Select-Object -Unique)
+                if ($prioArr.Count -gt 0) {
+                    $pkNorm = $prioArr -join '_'
+                    [void]$seenSubKeys.Add($pkNorm)
+                    $dedupSubsets.Add($prioArr)
+                }
+            }
+            foreach ($rs in $rawSubsets) {
+                $cleanSub = [int[]]@($rs | Where-Object { $_ -ge 0 -and $_ -lt $physCores } | Select-Object -Unique)
+                if ($cleanSub.Count -eq 0) { continue }
+                $sk = $cleanSub -join '_'
+                if ($seenSubKeys.Add($sk)) {
+                    $dedupSubsets.Add($cleanSub)
+                }
+            }
+            $subsets = $dedupSubsets.ToArray()
 
             $partSec = [int]$cfg.Profile.combinedPartialLoadSecEach
             $partTests = if ($partSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
@@ -4359,10 +4588,12 @@ function Invoke-Phase5CombinedValidation {
             foreach ($sub in $subsets) {
                 if ($sub.Count -eq 0) { continue }
                 if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage 3/5 Partial Load ($($sub -join ','))"
+                $subKeyNow = $sub -join '_'
+                $inProcTestName = "Combined-Partial-$subKeyNow"
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl Partial Load ($($sub -join ','))$killerTagP5"
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_PARTIAL' `
-                    -Message "Stage 3/5: Partial-load ($($sub.Count) cores: $($sub -join ',')) y-cruncher Kagari [$coStr]..."
-                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "Combined-Partial-$($sub -join '_')" -OffsetMap $map
+                    -Message "Stage ${stagePosLbl}: Partial-load ($($sub.Count) cores: $($sub -join ',')) y-cruncher Kagari$killerTagP5 [$coStr]..."
+                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 2
                 Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
                 $res = Invoke-YCruncherStress -Config $cfg -TargetCores $sub `
                     -DurationSec $partSec `
@@ -4379,15 +4610,19 @@ function Invoke-Phase5CombinedValidation {
             }
         }
         elseif ($stage -eq 3) {
-            # Per-core rotation WITH all COs active simultaneously
+            # Per-core rotation WITH all COs active simultaneously (killer-first start core with full wrap-around)
             $res = [PSCustomObject]@{ Passed = $true; Status = 'PASS'; Reason = ''; OffendingCore = -1 }
-            $startCore = [int](Get-Prop $State.combined 'rotateCoreIdx' 0)
-            for ($k = $startCore; $k -lt $physCores; $k++) {
-                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage 4/5 Rotation Core $k/$($physCores - 1)"
+            $rotBase = [int](Get-Prop $State.combined 'rotateStartCore' 0)
+            if ($rotBase -lt 0 -or $rotBase -ge $physCores) { $rotBase = 0 }
+            $startStep = [int](Get-Prop $State.combined 'rotateCoreIdx' 0)
+            for ($stepIdx = $startStep; $stepIdx -lt $physCores; $stepIdx++) {
+                $k = ($rotBase + $stepIdx) % $physCores
+                $inProcTestName = "Combined-Rotate-Core$k"
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl Rotation Core $k ($($stepIdx + 1)/$physCores)$killerTagP5"
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_ROTATE' `
-                    -Message "Stage 4/5: Combined rotation on Core $k (all COs active: $coStr)..."
-                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "Combined-Rotate-Core$k" `
-                    -TargetCore $k -CandidateOffset $map["$k"] -OffsetMap $map
+                    -Message "Stage ${stagePosLbl}: Combined rotation on Core $k ($($stepIdx + 1)/$physCores, all COs active: $coStr)..."
+                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName `
+                    -TargetCore $k -CandidateOffset $map["$k"] -OffsetMap $map -StageCanonicalIdx 3
                 Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
                 $res = Invoke-Prime95Stress -Config $cfg -TargetCores @($k) `
                     -DurationSec ([int]$cfg.Profile.combinedPerCoreCycleSec) `
@@ -4400,16 +4635,17 @@ function Invoke-Phase5CombinedValidation {
                     if ($res.OffendingCore -lt 0) { $res.OffendingCore = $k }
                     break
                 }
-                $State.combined['rotateCoreIdx'] = $k + 1
+                $State.combined['rotateCoreIdx'] = $stepIdx + 1
                 Save-State -State $State
             }
         }
         elseif ($stage -eq 4) {
+            $inProcTestName = 'Combined-AllCore-CliffDrop'
             $cliffSec = [int](Get-Prop $cfg.Profile 'combinedCliffDropSec' 30)
-            Update-RunProgress -State $State -ActiveStageLabel 'Phase 5: Stage 5/5 All-Core Synchronized Load-Drop Cliff'
+            Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl All-Core Synchronized Load-Drop Cliff$killerTagP5"
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_CLIFF_DROP' `
-                -Message "Stage 5/5: All-Core Synchronized Load-Drop Cliff [$coStr] (${cliffSec}s)..."
-            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName 'Combined-AllCore-CliffDrop' -OffsetMap $map
+                -Message "Stage ${stagePosLbl}: All-Core Synchronized Load-Drop Cliff$killerTagP5 [$coStr] (${cliffSec}s)..."
+            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 4
             Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
             $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $cliffSec `
                 -Mode 'cliff' -SyncDrop `
@@ -4434,6 +4670,7 @@ function Invoke-Phase5CombinedValidation {
                 $cs['finalRecommendedCo'] = Resolve-EffectiveCoreCo -DiscoveredFinalCo $discCo -UserSafetyAddCo 0 -UserAdjustCo 0
                 $cs['consecutiveCrashes'] = 0
             }
+            $State.combined['consecutiveHardCrashes'] = 0
             $State.combined['done'] = $true
             Update-RunProgress -State $State -ActiveStageLabel 'Phase 5 Passed — Locking Limits'
             Save-State -State $State
@@ -4450,7 +4687,11 @@ function Invoke-Phase5CombinedValidation {
             Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
         }
         if ($res.Passed) {
-            $State.combined['stageIdx'] = $stage + 1
+            $State.combined['stageIdx'] = $stagePos + 1
+            if ($stage -eq 3) {
+                $State.combined['rotateCoreIdx'] = 0
+                $State.combined['rotateStartCore'] = 0
+            }
             Save-State -State $State
         }
         elseif ($res.Status -eq 'THERMAL_LIMIT') {
@@ -4467,7 +4708,7 @@ function Invoke-Phase5CombinedValidation {
             }
             Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
                 -Reason $res.Reason -ErrorType $res.Status -TargetCore $(if ($attr -ge 0) { $attr } else { $null }) `
-                -CandidateOffset $candOff -AttributedCore $attr -CandidateCores $subsetScope
+                -CandidateOffset $candOff -AttributedCore $attr -FailedStageIdx $stage -TestName $inProcTestName -CandidateCores $subsetScope
         }
     }
 

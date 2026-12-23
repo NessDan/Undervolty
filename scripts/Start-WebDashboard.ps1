@@ -1880,6 +1880,17 @@ function Get-StatusApiPayload {
 
     $crashesAll = @(Get-Prop $state 'crashHistory' @())
     $recentCrashes = if ($crashesAll.Count -gt 20) { @($crashesAll[($crashesAll.Count - 20)..($crashesAll.Count - 1)]) } else { $crashesAll }
+    $histHardCrashes = 0
+    $histSoftErrors = 0
+    foreach ($ch in $crashesAll) {
+        if ($null -eq $ch) { continue }
+        $chType = [string](Get-Prop $ch 'type' '')
+        if ([string]::IsNullOrWhiteSpace($chType)) { continue }
+        if ($chType -ieq 'HARD_CRASH') { $histHardCrashes++ }
+        else { $histSoftErrors++ }
+    }
+    $totalHardCrashes = [Math]::Max($sumHardCrashes, $histHardCrashes)
+    $totalSoftErrors  = [Math]::Max($sumSoftErrors, $histSoftErrors)
 
     $upgTargets = [System.Collections.Generic.List[string]]::new()
     $upgSrcProf = ''
@@ -1990,9 +2001,9 @@ function Get-StatusApiPayload {
         }
         cores                     = $coreList.ToArray()
         activeTest                = Get-Prop $state 'activeTest' $null
-        hardCrashes               = $sumHardCrashes
-        softErrors                = $sumSoftErrors
-        totalStabilityEvents      = if (($sumHardCrashes + $sumSoftErrors) -gt 0) { $sumHardCrashes + $sumSoftErrors } else { $crashesAll.Count }
+        hardCrashes               = $totalHardCrashes
+        softErrors                = $totalSoftErrors
+        totalStabilityEvents      = [Math]::Max(($totalHardCrashes + $totalSoftErrors), $crashesAll.Count)
         pboEnvelope               = Get-Prop $state 'pboEnvelope' $null
         soak                      = Get-Prop $state 'soak' $null
         baseline                  = Get-Prop $state 'baseline' $null
@@ -3932,9 +3943,17 @@ function renderHeroVitals(d) {
   if (vh && snap) {
     const hardFromCores = cArr.reduce((a, c) => a + (Number(c.hardCrashes) || 0), 0);
     const softFromCores = cArr.reduce((a, c) => a + (Number(c.softErrors) || 0), 0);
-    const crashHistLen = Array.isArray(snap.crashHistory) ? snap.crashHistory.length : (snap.crashHistory && typeof snap.crashHistory === 'object' ? 1 : 0);
-    const hardCount = hardFromCores > 0 ? hardFromCores : (Number(snap.hardCrashes) || crashHistLen || 0);
-    const softCount = softFromCores > 0 ? softFromCores : (Number(snap.softErrors) || 0);
+    const histArr = Array.isArray(snap.crashHistory) ? snap.crashHistory : [];
+    let histHard = 0;
+    let histSoft = 0;
+    for (let hi = 0; hi < histArr.length; hi++) {
+      const ht = String((histArr[hi] && histArr[hi].type) || '').toUpperCase();
+      if (!ht) continue;
+      if (ht === 'HARD_CRASH') histHard++;
+      else histSoft++;
+    }
+    const hardCount = Math.max(hardFromCores, Number(snap.hardCrashes) || 0, histHard);
+    const softCount = Math.max(softFromCores, Number(snap.softErrors) || 0, histSoft);
     vh.textContent = `${hardCount} reboot${hardCount === 1 ? '' : 's'} • ${softCount} soft`;
   }
 }

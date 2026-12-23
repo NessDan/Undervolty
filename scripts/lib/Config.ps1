@@ -1348,6 +1348,18 @@ function Build-RunHistoryEntry {
     }
     if ($coNums.Count -eq 0) { return $null }
 
+    $histHard = 0
+    $histSoft = 0
+    foreach ($ch in @(Get-Prop $State 'crashHistory' @())) {
+        if ($null -eq $ch) { continue }
+        $chType = [string](Get-Prop $ch 'type' '')
+        if ([string]::IsNullOrWhiteSpace($chType)) { continue }
+        if ($chType -ieq 'HARD_CRASH') { $histHard++ }
+        else { $histSoft++ }
+    }
+    $totHard = [Math]::Max($totHard, $histHard)
+    $totSoft = [Math]::Max($totSoft, $histSoft)
+
     $avgCo = [Math]::Round((($coNums | Measure-Object -Average).Average), 1)
     $startedIso = Convert-IsoUtcString (Get-Prop $State 'startedUtc' '')
     $completedIso = Convert-IsoUtcString (Get-Prop $State 'completedUtc' (Get-Prop $State 'updatedUtc' ''))

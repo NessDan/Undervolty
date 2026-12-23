@@ -440,9 +440,16 @@ function Build-AnonymousTelemetryPayload {
 
     # Categorize failures cleanly (zero raw message strings!)
     $failCounts = @{}
+    $histHardTotal = 0
+    $histSoftTotal = 0
     foreach ($c in @(Get-Prop $State 'crashHistory' @())) {
+        if ($null -eq $c) { continue }
         $ph = [string](Get-Prop $c 'phase' 'Unknown')
         $tp = [string](Get-Prop $c 'type' 'OTHER')
+        if (-not [string]::IsNullOrWhiteSpace($tp)) {
+            if ($tp -ieq 'HARD_CRASH') { $histHardTotal++ }
+            else { $histSoftTotal++ }
+        }
         $rs = [string](Get-Prop $c 'reason' '')
         $cat = Resolve-WorkloadCategory -Reason $rs -Phase $ph
         $key = "$ph|$cat|$tp"
@@ -563,8 +570,8 @@ function Build-AnonymousTelemetryPayload {
         worstCppcCoreCo     = $worstCppcCo
         stretchKneesCapped  = $stretchCapped
         maxStretchGap       = $maxStretchGap
-        hardCrashes         = $hardCrashTotal
-        softErrors          = $softErrorTotal
+        hardCrashes         = [Math]::Max($hardCrashTotal, $histHardTotal)
+        softErrors          = [Math]::Max($softErrorTotal, $histSoftTotal)
         soakHours           = $soakHrs
         runDurationMin      = $runDurationMin
         baseAllCoreOps      = $baseAc

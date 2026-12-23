@@ -2598,8 +2598,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.2'" -and $instRaw280 -match "'3\.1\.2\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.2 / 3.1.2.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.3'" -and $instRaw280 -match "'3\.1\.3\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.3 / 3.1.3.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3458,6 +3458,185 @@ try {
 }
 finally {
     Remove-Item -Path $simV312Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+Write-Host "`n=== 10l. Phase 5 Coupled Multi-Core Backoff, Killer-First Ordering & Unattributed Crash Counts (v3.1.3) ===" -ForegroundColor Cyan
+
+$simV313Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v313-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV313Root | Out-Null
+
+    # 1. Crash count accuracy: Build-RunHistoryEntry & Build-AnonymousTelemetryPayload count unattributed core=$null HARD_CRASH entries
+    $v313TelemDir = Join-Path $simV313Root 'crash_counts'
+    $v313Cfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $v313TelemDir
+    Initialize-WorkingDirectories -Config $v313Cfg
+    $ts313 = [DateTime]::UtcNow.ToString('O')
+    $cores313 = [ordered]@{}
+    for ($ci = 0; $ci -lt 16; $ci++) {
+        $cores313["$ci"] = [ordered]@{
+            logicalCore = $ci; physicalSlot = ($ci % 8); ccd = $(if ($ci -lt 8) { 0 } else { 1 }); cppcPerfRank = 200
+            roughLimit = -34; perfKnee = -34; deepIsolatedLimit = -34; combinedLimit = -32
+            discoveredFinalCo = -30; userAdjustCo = 0; finalRecommendedCo = -30
+            hardCrashes = $(if ($ci -eq 8) { 2 } else { 0 })
+            softErrors  = $(if ($ci -eq 8 -or $ci -eq 9) { 1 } else { 0 })
+        }
+    }
+    $stCounts313 = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Express'; safetyBufferCo = 2; userSafetyAddCo = 0
+        bclkMhz = 100.0; simulated = $false; startedUtc = $ts313; updatedUtc = $ts313; completedUtc = $ts313
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16; logicalThreads = 32; ccds = 2
+            isX3d = $true; archGeneration = 'Zen5'; coMin = -40; coMax = 5; bclkMhz = 100.0
+            initialFmaxMhz = 5950; truePeakFmaxMhz = 5950; effectiveMaxTempC = 90.0
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 5950; scalar = 1 }
+        soak = [ordered]@{ cleanSecondsElapsed = 252.0 }
+        cores = $cores313
+        crashHistory = @(
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase2_BinarySearch';       type = 'CALC_ERROR'; core = 8;     offset = -40;  reason = 'yC error' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase2_BinarySearch';       type = 'CALC_ERROR'; core = 9;     offset = -40;  reason = 'yC error' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase3_ClockStretchMap';    type = 'HARD_CRASH'; core = 8;     offset = -33;  reason = 'StretchMap-Core8-CO-33' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-1_3_5' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 8;     offset = -31;  reason = 'Hard reboot/crash during Combined-Rotate-Core8' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-8_9' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-0_1' }
+        )
+    }
+    $histEntry313 = Build-RunHistoryEntry -State $stCounts313
+    $telemPay313  = Build-AnonymousTelemetryPayload -Config $v313Cfg -State $stCounts313 -SkipLocalCsv
+    Assert-True (
+        $null -ne $histEntry313 -and [int]$histEntry313.hardCrashes -eq 5 -and [int]$histEntry313.softErrors -eq 2 -and
+        $null -ne $telemPay313  -and [int]$telemPay313.hardCrashes  -eq 5 -and [int]$telemPay313.softErrors  -eq 2
+    ) "v3.1.3 Build-RunHistoryEntry & Build-AnonymousTelemetryPayload count all 5 HARD_CRASH (incl. 3 unattributed core=null) & 2 soft errors (hist=$($histEntry313.hardCrashes)/$($histEntry313.softErrors), telem=$($telemPay313.hardCrashes)/$($telemPay313.softErrors))"
+
+    # 2. AST-extracted 16-core Record-FailureAndBackoff: full subset backoff + 2nd crash escalating + coupled shared-rail relief + killer-first ordering
+    $orchAst313 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+    $recFailAst313 = $orchAst313.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst313 = $orchAst313.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $p5CoupledScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($addFailAst313.Extent.Text)
+$($recFailAst313.Extent.Text)
+
+`$cDict16 = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) {
+    `$initC = if (`$i -eq 15) { -27 } elseif (`$i -eq 8) { -35 } elseif (`$i -eq 9) { -35 } else { -40 }
+    `$cDict16["`$i"] = @{ combinedCandidate = `$initC; failedOffsets = @(); hardCrashes = 0; softErrors = 0; consecutiveCrashes = 0 }
+}
+`$st16 = @{
+    hardware = @{ coMax = 5; physicalCores = 16 }; crashHistory = @()
+    combined = [ordered]@{ stageIdx = 2; rotateCoreIdx = 0; rotateStartCore = 0; rounds = 0; done = `$false; hardCrashes = 0; consecutiveHardCrashes = 0; stageOrder = @(0,1,2,3,4); lastFailedStageIdx = -1; priorityPartialKey = ''; multiCrashReliefApplied = `$false }
+    cores = `$cDict16
+}
+
+# Crash 1: unattributed Combined-Partial-1_3_5 -> ALL 3 cores (1,3,5) back off +2 (-40 -> -38), stageOrder[0]=2, priorityPartialKey='1_3_5'
+Record-FailureAndBackoff -State `$st16 -Phase 'Phase5_CombinedValidation' -Reason 'Hard reboot/crash during Combined-Partial-1_3_5' -ErrorType 'HARD_CRASH' -AttributedCore -1 -FailedStageIdx 2 -TestName 'Combined-Partial-1_3_5' -CandidateCores @(1,3,5)
+`$after1 = [PSCustomObject]@{
+    C0 = [int]`$st16.cores['0'].combinedCandidate; C1 = [int]`$st16.cores['1'].combinedCandidate
+    C3 = [int]`$st16.cores['3'].combinedCandidate; C5 = [int]`$st16.cores['5'].combinedCandidate
+    C15 = [int]`$st16.cores['15'].combinedCandidate
+    Ord0 = [int]@(`$st16.combined['stageOrder'])[0]; PrioKey = [string]`$st16.combined['priorityPartialKey']
+    Consec = [int]`$st16.combined['consecutiveHardCrashes']
+}
+
+# Crash 2: unattributed Combined-Partial-8_9 -> primary (8,9) back off +4 (-35 -> -31), AND coupled relief (+2) lifts ALL other aggressive cores (-40 -> -38, -38 -> -36), while mild Core 15 (-27) stays untouched!
+Record-FailureAndBackoff -State `$st16 -Phase 'Phase5_CombinedValidation' -Reason 'Hard reboot/crash during Combined-Partial-8_9' -ErrorType 'HARD_CRASH' -AttributedCore -1 -FailedStageIdx 2 -TestName 'Combined-Partial-8_9' -CandidateCores @(8,9)
+`$after2 = [PSCustomObject]@{
+    C0 = [int]`$st16.cores['0'].combinedCandidate; C1 = [int]`$st16.cores['1'].combinedCandidate
+    C5 = [int]`$st16.cores['5'].combinedCandidate; C8 = [int]`$st16.cores['8'].combinedCandidate
+    C9 = [int]`$st16.cores['9'].combinedCandidate; C10 = [int]`$st16.cores['10'].combinedCandidate
+    C15 = [int]`$st16.cores['15'].combinedCandidate
+    Ord0 = [int]@(`$st16.combined['stageOrder'])[0]; PrioKey = [string]`$st16.combined['priorityPartialKey']
+    Consec = [int]`$st16.combined['consecutiveHardCrashes']
+}
+return [PSCustomObject]@{ After1 = `$after1; After2 = `$after2 }
+"@
+    $p5CoupledRes = & ([scriptblock]::Create($p5CoupledScript)) $v313Cfg
+    $a1 = $p5CoupledRes.After1
+    $a2 = $p5CoupledRes.After2
+    Assert-True (
+        $a1.C1 -eq -38 -and $a1.C3 -eq -38 -and $a1.C5 -eq -38 -and $a1.C0 -eq -40 -and $a1.C15 -eq -27 -and
+        $a1.Ord0 -eq 2 -and $a1.PrioKey -eq '1_3_5' -and $a1.Consec -eq 1
+    ) "v3.1.3 Phase 5 Crash #1 backs off all 3 cores in Combined-Partial-1_3_5 (-40->-38) and sets killer-first stageOrder[0]=2, prio='1_3_5'"
+    Assert-True (
+        $a2.C8 -eq -31 -and $a2.C9 -eq -31 -and $a2.C0 -eq -38 -and $a2.C10 -eq -38 -and $a2.C1 -eq -36 -and $a2.C5 -eq -36 -and $a2.C15 -eq -27 -and
+        $a2.Ord0 -eq 2 -and $a2.PrioKey -eq '8_9' -and $a2.Consec -eq 2
+    ) "v3.1.3 Phase 5 Crash #2 escalates primary (8,9: -35->-31) + applies coupled +2 shared-rail relief across aggressive band (C0/C10:-40->-38, C1/C5:-38->-36) while preserving mild C15 (-27)"
+
+    # 3. End-to-end -Simulate -Resume retroactive multi-crash relief from pre-v3.1.3 PAUSED Phase 5 state (4 prior Phase 5 HARD_CRASHes ending with Combined-Partial-0_1)
+    $retroDir = Join-Path $simV313Root 'retro_relief'
+    $retroCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $retroDir
+    Initialize-WorkingDirectories -Config $retroCfg
+    $retroCos = @(-38, -36, -40, -38, -40, -27)
+    $retroCores = [ordered]@{}
+    $retroApic = [ordered]@{}
+    for ($ci = 0; $ci -lt 6; $ci++) {
+        $retroApic["$($ci * 2)"] = $ci; $retroApic["$($ci * 2 + 1)"] = $ci
+        $retroCores["$ci"] = [ordered]@{
+            logicalCore = $ci; physicalSlot = $ci; ccd = 0; ccx = 0; apicIds = @(($ci * 2), ($ci * 2 + 1)); cppcPerfRank = 200
+            initialCoOffset = 0; bsFailBound = -41; bsPassBound = $retroCos[$ci]; bsSeedOffset = $null; bsInitialized = $true
+            bsZeroVerified = $true; bsPassVerified = $true; bsFailWasHard = $false; bsDone = $true; roughLimit = $retroCos[$ci]
+            perfCurveDone = $true; perfCurve = @(); perfKnee = $retroCos[$ci]
+            deepCandidate = $retroCos[$ci]; deepStageIdx = 5; lastFailedStageIdx = -1; stageOrder = @(0,1,2,3,4)
+            completedStageNames = @(); fastScreenPassedForCo = $retroCos[$ci]; canaryPassedForCo = $retroCos[$ci]
+            deepDone = $true; deepIsolatedLimit = $retroCos[$ci]
+            combinedCandidate = $retroCos[$ci]; combinedLimit = $null
+            discoveredFinalCo = $null; userAdjustCo = 0; finalRecommendedCo = $null
+            hardCrashes = 0; softErrors = 0; consecutiveCrashes = 0; failedOffsets = @()
+        }
+    }
+    $retroState = [ordered]@{
+        schemaVersion = 2; status = 'PAUSED'; pauseReason = 'USER_LOGGED_IN'; profileName = 'Express'; currentPhase = 'Phase5_CombinedValidation'
+        simulated = $true; bclkMhz = 100.0; safetyBufferCo = 2; userSafetyAddCo = 0
+        startedUtc = $ts313; attemptStartedUtc = $ts313; updatedUtc = $ts313
+        abortReason = ''; abortCategory = ''; activeTest = $null; includeCinebench = $false
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 5 8400F 6-Core Processor [SIMULATED]'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; threadsPerCore = 2
+            ccds = 1; isX3d = $false; archGeneration = 'Zen4'; codeName = 'Phoenix'; smuType = 'TYPE_APU2'; coMin = -40; coMax = 5; bclkMhz = 100.0
+            initialFmaxMhz = 4950; truePeakFmaxMhz = 4950; effectiveMaxTempC = 92.0; apicToCoreMap = $retroApic
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E'
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 4950; scalar = 1 }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 35811.0; peakTempC = 70.75 } }
+        combined = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 4; done = $false }
+        soak = [ordered]@{ cleanSecondsElapsed = 0.0; cycleIdx = 0; adjustments = 0; done = $false }
+        siliconVfSeed = [ordered]@{ enabled = $false; ignoredByUser = $false }
+        cores = $retroCores
+        crashHistory = @(
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-1_3_5' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 5;     offset = -29;  reason = 'Hard reboot/crash during Combined-Rotate-Core5' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-2_4' }
+            [ordered]@{ timestampUtc = $ts313; phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = $null; reason = 'Hard reboot/crash during Combined-Partial-0_1' }
+        )
+    }
+    Save-JsonAtomic -Path $retroCfg.Paths.StateFile -Data $retroState
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Resume -Simulate -SkipBootGrace -RuntimeRootOverride $retroDir *> $null
+    $retroExit = $LASTEXITCODE
+    $retroFinalSt = Read-JsonShared -Path $retroCfg.Paths.StateFile -AsHashtable
+    $retroEvents  = @(Get-Content -Path $retroCfg.Paths.EventsLog | ForEach-Object { $_ | ConvertFrom-Json })
+    $reliefEv = @($retroEvents | Where-Object { $_.eventType -eq 'COMBINED_MULTICRASH_RELIEF' } | Select-Object -First 1)
+    $firstCombEv = @($retroEvents | Where-Object { $_.phase -eq 'Phase5_CombinedValidation' -and $_.eventType -in @('COMBINED_STAGE','COMBINED_PARTIAL','COMBINED_ROTATE','COMBINED_CLIFF_DROP') } | Select-Object -First 1)
+    Assert-True (
+        $retroExit -eq 0 -and
+        $retroFinalSt.status -eq 'COMPLETED' -and
+        $reliefEv.Count -eq 1 -and
+        $reliefEv[0].message -match '0:-32,1:-32,2:-32,3:-32,4:-32,5:-27' -and
+        $firstCombEv.Count -eq 1 -and
+        $firstCombEv[0].eventType -eq 'COMBINED_PARTIAL' -and
+        $firstCombEv[0].message -match '2 cores: 0,1'
+    ) "v3.1.3 Retroactive multi-crash relief on resumed PAUSED Phase 5 state lifted stranded -40/-38/-36 cores to -32 (leaving C5 at -27), ran killer Combined-Partial (0,1) FIRST, and completed cleanly (exit=$retroExit)"
+}
+finally {
+    Remove-Item -Path $simV313Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)
