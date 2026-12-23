@@ -96,9 +96,26 @@ namespace Undervolty.App
         {
             HardwareAdvisorReport report = new HardwareAdvisorReport();
             UndervoltyState state = (snap != null && snap.State != null) ? snap.State : new UndervoltyState();
-            HardwareInfo hw = state.Hardware ?? new HardwareInfo();
             CpuIdentity live = (snap != null && snap.LiveCpu != null) ? snap.LiveCpu : new CpuIdentity();
-            PboEnvelopeInfo pbo = state.PboEnvelope ?? new PboEnvelopeInfo();
+            bool cpuMismatch = (snap != null && state.HasState && snap.CpuMatch != null && !snap.CpuMatch.Matches);
+            HardwareInfo rawHw = state.Hardware ?? new HardwareInfo();
+            HardwareInfo hw;
+            PboEnvelopeInfo pbo;
+            if (cpuMismatch)
+            {
+                hw = new HardwareInfo();
+                hw.CpuName = string.Empty;
+                hw.CodeName = string.Empty;
+                hw.MbVendor = string.IsNullOrEmpty(live.MbVendor) ? rawHw.MbVendor : live.MbVendor;
+                hw.MbName = string.IsNullOrEmpty(live.MbName) ? rawHw.MbName : live.MbName;
+                hw.EffectiveMaxTempC = live.IsX3d ? 90.0 : 92.0;
+                pbo = new PboEnvelopeInfo();
+            }
+            else
+            {
+                hw = rawHw;
+                pbo = state.PboEnvelope ?? new PboEnvelopeInfo();
+            }
             UiPreferences effPrefs = prefs ?? new UiPreferences();
 
             // 1. Resolve CPU / Board / Vendor / Generation
@@ -183,7 +200,7 @@ namespace Undervolty.App
             int thermalCapW;
             bool hasThermalPptCap = TryParseThermalSteppedPptW(pbo.Mode, pbo.Ppt, out thermalCapW);
             bool thermalCapBypassed = hasThermalPptCap && effPrefs.IgnoreThermalPptCapOnApply;
-            bool stateCompleted = state != null && state.HasState &&
+            bool stateCompleted = !cpuMismatch && state != null && state.HasState &&
                 string.Equals(state.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
 
             // 3. Optional live OS check for Dual-CCD 3D V-Cache parking
@@ -559,10 +576,7 @@ namespace Undervolty.App
             {
                 return false;
             }
-            if (snap.CpuMatch != null && !snap.CpuMatch.Matches)
-            {
-                return false;
-            }
+            bool cpuMismatch = (snap.State.HasState && snap.CpuMatch != null && !snap.CpuMatch.Matches);
 
             // Only query host Windows services/registry if the snapshot CPU matches this actual host CPU
             CpuIdentity hostCpu = StateService.GetLiveCpuIdentity();
@@ -570,7 +584,7 @@ namespace Undervolty.App
             {
                 return false;
             }
-            string snapCpuName = (snap.State.Hardware != null && !string.IsNullOrEmpty(snap.State.Hardware.CpuName) &&
+            string snapCpuName = (!cpuMismatch && snap.State.Hardware != null && !string.IsNullOrEmpty(snap.State.Hardware.CpuName) &&
                                   !string.Equals(snap.State.Hardware.CpuName, "AMD Ryzen AM5", StringComparison.OrdinalIgnoreCase))
                 ? snap.State.Hardware.CpuName
                 : (snap.LiveCpu != null ? snap.LiveCpu.CpuName : string.Empty);

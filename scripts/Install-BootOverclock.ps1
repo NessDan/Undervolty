@@ -341,6 +341,7 @@ param(
     [switch]`$SkipSystemTaskCheck,
     [string]`$StartupApprovedRegPathOverride = '',
     [string]`$MockForensicsJsonPath = '',
+    [string]`$MockLiveCpuJsonPath = '',
     [string]`$BootTimeUtcOverride = '',
     [switch]`$SkipEventLogForensics
 )
@@ -670,6 +671,85 @@ if (Test-Path `$guardPath) {
             lastTrippedUtc          = `$nowIso
             lastHandledCrashBootUtc = `$bootUtc
             updatedUtc              = `$nowIso
+        }
+        exit 0
+    }
+}
+
+# 2b. Pre-Forensics CPU-Swap Identity Guard:
+#     If the physical CPU in the socket changed, disable the old CPU's boot task immediately
+#     and record CPU_CHANGED BEFORE running post-crash forensics (so a monitor/CMOS reset during
+#     the CPU-swap boot never creates a bogus POST_CRASH_HOLD offering to re-apply the old CPU's CO!).
+if (`$null -ne `$metaObj) {
+    `$metaCpuName = (([string](Get-SafeProp `$metaObj 'cpuName' '')) -replace '\s+', ' ').Trim()
+    `$metaCpuidRaw = (([string](Get-SafeProp `$metaObj 'cpuid' '')) -replace '^0x', '').Trim().ToUpperInvariant()
+    `$metaCpuid8 = if (`$metaCpuidRaw.Length -gt 8) { `$metaCpuidRaw.Substring(`$metaCpuidRaw.Length - 8) } else { `$metaCpuidRaw }
+    `$metaPhysCores = [int](Get-SafeProp `$metaObj 'physicalCores' 0)
+
+    `$liveCpuName = ''
+    `$liveCpuid8 = ''
+    `$livePhysCores = 0
+    if (-not [string]::IsNullOrWhiteSpace(`$MockLiveCpuJsonPath) -and (Test-Path -Path `$MockLiveCpuJsonPath)) {
+        `$mockCpuObj = Read-JsonSafe -Path `$MockLiveCpuJsonPath
+        if (`$null -ne `$mockCpuObj) {
+            `$liveCpuName = (([string](Get-SafeProp `$mockCpuObj 'cpuName' '')) -replace '\s+', ' ').Trim()
+            `$lCid = (([string](Get-SafeProp `$mockCpuObj 'cpuid' '')) -replace '^0x', '').Trim().ToUpperInvariant()
+            `$liveCpuid8 = if (`$lCid.Length -gt 8) { `$lCid.Substring(`$lCid.Length - 8) } else { `$lCid }
+            `$livePhysCores = [int](Get-SafeProp `$mockCpuObj 'physicalCores' 0)
+        }
+    }
+    elseif ([string]::IsNullOrWhiteSpace(`$MockForensicsJsonPath) -and (-not [string]::IsNullOrWhiteSpace(`$metaCpuName))) {
+        try {
+            `$liveProc = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (`$null -ne `$liveProc) {
+                `$liveCpuName = (([string](Get-SafeProp `$liveProc 'Name' '')) -replace '\s+', ' ').Trim()
+                `$lCid = (([string](Get-SafeProp `$liveProc 'ProcessorId' '')) -replace '^0x', '').Trim().ToUpperInvariant()
+                `$liveCpuid8 = if (`$lCid.Length -gt 8) { `$lCid.Substring(`$lCid.Length - 8) } else { `$lCid }
+                `$livePhysCores = [int](Get-SafeProp `$liveProc 'NumberOfCores' 0)
+            }
+        } catch {}
+    }
+
+    `$preCpuMismatchReasons = [System.Collections.Generic.List[string]]::new()
+    if ((-not [string]::IsNullOrWhiteSpace(`$metaCpuName)) -and (-not [string]::IsNullOrWhiteSpace(`$liveCpuName)) -and (`$metaCpuName -ine `$liveCpuName)) {
+        `$preCpuMismatchReasons.Add("CPU changed (bound '`$metaCpuName' vs live '`$liveCpuName')")
+    }
+    if ((-not [string]::IsNullOrWhiteSpace(`$metaCpuid8)) -and (-not [string]::IsNullOrWhiteSpace(`$liveCpuid8)) -and (`$metaCpuid8 -ine `$liveCpuid8)) {
+        `$preCpuMismatchReasons.Add("CPUID changed (bound '`$metaCpuid8' vs live '`$liveCpuid8')")
+    }
+    if (`$metaPhysCores -gt 0 -and `$livePhysCores -gt `$metaPhysCores) {
+        `$preCpuMismatchReasons.Add("Core count increased (bound `$metaPhysCores vs live `$livePhysCores)")
+    }
+
+    if (`$preCpuMismatchReasons.Count -gt 0) {
+        `$swapDetail = 'CPU_SWAP_DETECTED: ' + (`$preCpuMismatchReasons -join '; ')
+        `$swapNowIso = [DateTime]::UtcNow.ToString('O')
+        Write-BootLog -Level 'WARN' -Message "CPU SWAP DETECTED BEFORE APPLY — SKIPPING OVERCLOCK & AUTO-DISABLING BOOT TASK: `$swapDetail"
+        Save-JsonFileAtomic -Path `$guardPath -Data ([ordered]@{
+            status      = 'CPU_CHANGED'
+            detectedUtc = `$swapNowIso
+            reason      = `$swapDetail
+        })
+        if (Test-Path -Path `$alertPath) {
+            try {
+                `$staleAlert = Read-JsonSafe -Path `$alertPath -AsHashtable
+                if (`$null -ne `$staleAlert) {
+                    `$staleAlert['active'] = `$false
+                    `$staleAlert['acknowledged'] = `$true
+                    `$staleAlert['resolvedUtc'] = `$swapNowIso
+                    Save-JsonFileAtomic -Path `$alertPath -Data `$staleAlert
+                }
+            } catch {}
+        }
+        Update-BootMeta -Patch @{
+            installed       = `$false
+            status          = 'DISABLED_CPU_CHANGED'
+            lastGuardStatus = 'CPU_CHANGED'
+            detail          = `$swapDetail
+            updatedUtc      = `$swapNowIso
+        }
+        if (-not `$SkipSystemTaskCheck) {
+            try { Disable-ScheduledTask -TaskName 'Undervolty-ApplyBootProfile' -ErrorAction SilentlyContinue | Out-Null } catch {}
         }
         exit 0
     }

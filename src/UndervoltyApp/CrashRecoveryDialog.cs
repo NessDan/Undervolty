@@ -216,6 +216,7 @@ namespace Undervolty.App
     {
         public bool ShouldWarn { get; set; }
         public bool IsRamUnfixed { get; set; }
+        public bool IsCpuUpgrade { get; set; }
         public string BadgeText { get; set; }
         public string TitleText { get; set; }
         public string Bullet1 { get; set; }
@@ -252,13 +253,25 @@ namespace Undervolty.App
         }
 
         public BiosSkipWarningDialog(HardwareAdvisorReport report)
-            : this(report, false)
+            : this(report, false, false, string.Empty, string.Empty)
         {
         }
 
         public BiosSkipWarningDialog(HardwareAdvisorReport report, bool isLaunchingTune)
+            : this(report, isLaunchingTune, false, string.Empty, string.Empty)
         {
-            _gateInfo = BuildGateInfo(report, isLaunchingTune);
+        }
+
+        public BiosSkipWarningDialog(
+            HardwareAdvisorReport report,
+            bool isLaunchingTune,
+            bool isCpuUpgrade,
+            string previousCpuShort,
+            string newCpuShort)
+        {
+            _gateInfo = isCpuUpgrade
+                ? BuildCpuUpgradeGateInfo(report, isLaunchingTune, previousCpuShort, newCpuShort)
+                : BuildGateInfo(report, isLaunchingTune);
             SkipConfirmed = false;
 
             _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
@@ -266,7 +279,7 @@ namespace Undervolty.App
             _bulletFont = DarkTheme.CreateFont(13.5f, FontStyle.Regular);
             _btnFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
 
-            Text = "Undervolty — Recommended BIOS Setup";
+            Text = isCpuUpgrade ? "Undervolty — New CPU Setup" : "Undervolty — Recommended BIOS Setup";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -369,6 +382,66 @@ namespace Undervolty.App
             info.StayButtonText = isLaunchingTune
                 ? "← Show Me How to Fix in BIOS"
                 : "← Stay & Fix in BIOS (Recommended)";
+            info.SkipButtonText = isLaunchingTune
+                ? "Start Tune Anyway"
+                : "Skip Anyway";
+            return info;
+        }
+
+        public static BiosSkipGateInfo BuildCpuUpgradeGateInfo(
+            HardwareAdvisorReport report,
+            bool isLaunchingTune,
+            string previousCpuShort,
+            string newCpuShort)
+        {
+            BiosSkipGateInfo info = new BiosSkipGateInfo();
+            OnboardingChecklistStep ramStep = null;
+            if (report != null && report.OnboardingSteps != null)
+            {
+                for (int i = 0; i < report.OnboardingSteps.Count; i++)
+                {
+                    OnboardingChecklistStep st = report.OnboardingSteps[i];
+                    if (st != null && string.Equals(st.Id, HardwareAdvisor.StepIdRamExpo, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ramStep = st;
+                        break;
+                    }
+                }
+            }
+
+            bool ramUnfixed = (ramStep != null && ramStep.NeedsBiosChange);
+            bool needsAnyBios = (report != null && report.NeedsAnyBiosChange);
+            info.ShouldWarn = true;
+            info.IsRamUnfixed = ramUnfixed;
+            info.IsCpuUpgrade = true;
+
+            if (ramUnfixed)
+            {
+                info.BadgeText = "⚠ NEW CPU  •  MEMORY SPEED RESET";
+                info.TitleText = "Your RAM is still running slow!";
+                info.Bullet1 = "Swapping CPUs resets BIOS — turn on EXPO first.";
+                info.Bullet2 = string.Empty;
+                info.StayButtonText = "← Fix in BIOS First (Recommended)";
+            }
+            else if (needsAnyBios)
+            {
+                info.BadgeText = "⚠ NEW CPU  •  QUICK BIOS CHECK";
+                info.TitleText = "Finish BIOS setup for your new CPU!";
+                info.Bullet1 = "Takes 1 minute and unlocks full boost before tuning.";
+                info.Bullet2 = string.Empty;
+                info.StayButtonText = "← Show BIOS Steps (Recommended)";
+            }
+            else
+            {
+                info.BadgeText = "⚡ NEW CPU DETECTED  •  UNTUNED";
+                info.TitleText = "Your new CPU isn't tuned yet!";
+                info.Bullet1 = !string.IsNullOrEmpty(previousCpuShort)
+                    ? string.Format(CultureInfo.InvariantCulture, "Your old {0} curve won't carry over.", previousCpuShort)
+                    : "Every chip is unique — pick a quick tune first.";
+                info.Bullet2 = string.Empty;
+                info.StayButtonText = "← Pick Tune for New CPU";
+            }
+
             info.SkipButtonText = isLaunchingTune
                 ? "Start Tune Anyway"
                 : "Skip Anyway";

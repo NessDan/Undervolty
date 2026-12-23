@@ -150,6 +150,7 @@ namespace Undervolty.App
         public string CloseAction { get; set; }
         public string ExperienceMode { get; set; }
         public bool OnboardingDismissed { get; set; }
+        public string OnboardingDismissedCpuKey { get; set; }
         public bool IgnoreThermalPptCapOnApply { get; set; }
 
         public UiPreferences()
@@ -158,6 +159,7 @@ namespace Undervolty.App
             CloseAction = CloseActionAsk;
             ExperienceMode = ExperienceModeSimple;
             OnboardingDismissed = false;
+            OnboardingDismissedCpuKey = string.Empty;
             IgnoreThermalPptCapOnApply = false;
         }
     }
@@ -901,6 +903,8 @@ namespace Undervolty.App
         public BiosGuideInfo BiosGuide { get; set; }
         public CpuIdentity LiveCpu { get; set; }
         public CpuMatchResult CpuMatch { get; set; }
+        public bool IsCpuUpgradePending { get; set; }
+        public string PreviousCpuName { get; set; }
         public bool IsRunActive { get; set; }
         public string ActiveRunProfile { get; set; }
         public string ActiveRunStage { get; set; }
@@ -940,6 +944,7 @@ namespace Undervolty.App
             BiosGuide = new BiosGuideInfo();
             LiveCpu = new CpuIdentity();
             CpuMatch = new CpuMatchResult();
+            PreviousCpuName = string.Empty;
             ActiveRunProfile = string.Empty;
             ActiveRunStage = string.Empty;
             TaskManagerStartupApproved = true;

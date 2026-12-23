@@ -1272,8 +1272,11 @@ function Get-WebHardwareAdvisor {
         $BiosGuide = $null,
         $BoardInfo = $null
     )
-    $hwSt = if ($null -ne $State) { Get-Prop $State 'hardware' $null } else { $null }
-    $pboSt = if ($null -ne $State) { Get-Prop $State 'pboEnvelope' $null } else { $null }
+    $isSimState = ($null -ne $State -and [bool](Get-Prop $State 'simulated' $false))
+    $isCpuMismatch = (-not $isSimState) -and ($null -ne $State -and $null -ne $LiveIdentity -and (Test-StateMatchesHardware -State $State -LiveIdentity $LiveIdentity).IsCpuMismatch)
+    $stateForAdvisor = if ($isCpuMismatch) { $null } else { $State }
+    $hwSt = if ($null -ne $stateForAdvisor) { Get-Prop $stateForAdvisor 'hardware' $null } else { $null }
+    $pboSt = if ($null -ne $stateForAdvisor) { Get-Prop $stateForAdvisor 'pboEnvelope' $null } else { $null }
     $cpuName = [string](Get-Prop $hwSt 'cpuName' '')
     if ([string]::IsNullOrWhiteSpace($cpuName) -and $null -ne $LiveIdentity) {
         $cpuName = [string](Get-Prop $LiveIdentity 'CpuName' (Get-Prop $LiveIdentity 'cpuName' 'AMD Ryzen AM5'))
@@ -1302,10 +1305,14 @@ function Get-WebHardwareAdvisor {
     if ($ccds -le 0) {
         $ccds = if ($physCores -gt 8 -or $cpuName -imatch '9900|9950|7900|7950') { 2 } else { 1 }
     }
-    $bclkMhz = ConvertTo-SafeBclkMhz -Value (Get-Prop $hwSt 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0)) -Default 100.0
+    $bclkMhz = if ($isCpuMismatch) {
+        ConvertTo-SafeBclkMhz -Value (Get-LiveEffectiveBclkMhz) -Default 100.0
+    } else {
+        ConvertTo-SafeBclkMhz -Value (Get-Prop $hwSt 'bclkMhz' (Get-Prop $stateForAdvisor 'bclkMhz' 100.0)) -Default 100.0
+    }
     $archGenSt = [string](Get-Prop $hwSt 'archGeneration' '')
     $isZen5 = ($archGenSt -ieq 'Zen5') -or ($cpuName -imatch 'Ryzen\s+[579]\s+9\d{3}')
-    $hasNonZeroCoRaw = Get-Prop $hwSt 'hasNonZeroInitialCo' $null
+    $hasNonZeroCoRaw = if ($isCpuMismatch) { $null } else { Get-Prop $hwSt 'hasNonZeroInitialCo' $null }
     $hasNonZeroCo = ($null -ne $hasNonZeroCoRaw -and [bool]$hasNonZeroCoRaw)
 
     $pboMode = [string](Get-Prop $pboSt 'selectedName' '')
@@ -1318,7 +1325,7 @@ function Get-WebHardwareAdvisor {
         try {
             $splat = @{}
             if ($advCmd.Parameters.ContainsKey('Config')) { $splat['Config'] = $cfg }
-            if ($advCmd.Parameters.ContainsKey('State') -and $null -ne $State) { $splat['State'] = $State }
+            if ($advCmd.Parameters.ContainsKey('State') -and $null -ne $stateForAdvisor) { $splat['State'] = $stateForAdvisor }
             if ($advCmd.Parameters.ContainsKey('Hardware') -and $null -ne $hwSt) { $splat['Hardware'] = $hwSt }
             if ($advCmd.Parameters.ContainsKey('LiveIdentity') -and $null -ne $LiveIdentity) { $splat['LiveIdentity'] = $LiveIdentity }
             if ($advCmd.Parameters.ContainsKey('RamAdvisory') -and $null -ne $RamAdvisory) { $splat['RamAdvisory'] = $RamAdvisory }
@@ -1488,7 +1495,13 @@ function Format-BiosPocketHtml {
     $adv = Get-Prop $StatusPayload 'advisor' $null
     $bg  = Get-Prop $StatusPayload 'biosGuide' $null
     $hw  = Get-Prop $StatusPayload 'hardware' $null
-    $cpuName = [string](Get-Prop $hw 'cpuName' (Get-Prop $StatusPayload 'liveCpuName' 'AMD Ryzen AM5'))
+    $isCpuMisTop = [bool](Get-Prop $StatusPayload 'cpuMismatchWithSavedState' $false)
+    $liveCpuTop = [string](Get-Prop $StatusPayload 'liveCpuName' '')
+    $cpuName = if ($isCpuMisTop -and (-not [string]::IsNullOrWhiteSpace($liveCpuTop))) {
+        $liveCpuTop
+    } else {
+        [string](Get-Prop $hw 'cpuName' (Get-Prop $StatusPayload 'liveCpuName' 'AMD Ryzen AM5'))
+    }
     $mbName  = [string](Get-Prop $hw 'mbName' (Get-Prop $adv 'mbName' 'AM5 Motherboard'))
     $vendor  = [string](Get-Prop $adv 'vendor' (Get-Prop $bg 'vendor' 'AM5'))
     $helpers = Get-WebBiosEntryHelpers -Vendor $vendor
@@ -1768,8 +1781,9 @@ function Get-StatusApiPayload {
         }
     }
     $hw = Get-Prop $state 'hardware' $null
+    $isSimSt = [bool](Get-Prop $state 'simulated' $false)
     $hwMatch = Test-StateMatchesHardware -State $state -LiveIdentity $liveHw
-    $cpuMismatch = [bool]$hwMatch.IsCpuMismatch
+    $cpuMismatch = (-not $isSimSt) -and [bool]$hwMatch.IsCpuMismatch
     $cpuName = [string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')
     $isX3d = [bool](Get-Prop $hw 'isX3d' ($cpuName -match 'X3D'))
     $archGen = [string](Get-Prop $hw 'archGeneration' '')
@@ -2653,7 +2667,8 @@ $script:SpaHtml = @'
   .card h2 { margin: 0 0 12px; font-size: 15px; font-weight: 700; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
   .progress-box { margin-bottom: 0; }
   .hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .hero-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .hero-title-wrap { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: min(100%, 240px); flex: 1 1 240px; }
+  .hero-title-wrap .subtitle { overflow-wrap: break-word; word-break: normal; }
   .hero-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; max-width: 100%; }
   .progress-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
   .bar-bg { height: 9px; background: #1c263a; border-radius: 999px; overflow: hidden; }
@@ -2929,6 +2944,11 @@ $script:SpaHtml = @'
   .bp-finish-bar.done .bp-finish-sub { color: #a7f3d0; }
   @media (prefers-reduced-motion: reduce) {
     .bp-step, .bp-co-card, .bp-finish-bar, .bp-mode-btn, .bp-num, .bp-status, .bp-co-chk, .bp-progress-pill { transition: none !important; }
+  }
+  @media (max-width: 640px) {
+    .hero-top { flex-direction: column; align-items: stretch; gap: 10px; }
+    .hero-title-wrap { flex: 0 0 auto; min-width: 0; width: 100%; flex-direction: column; align-items: flex-start; gap: 3px; }
+    .hero-controls { width: 100%; justify-content: space-between; }
   }
   @media (max-width: 600px) {
     .shell { padding: 12px 12px 28px; }

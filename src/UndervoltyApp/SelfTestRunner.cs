@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.1.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.1.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.1.2.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.1.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.2", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.2 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.2 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.2", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -1007,12 +1007,13 @@ namespace Undervolty.App
                     CultureInfo.InvariantCulture,
                     "{{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"safetyBufferCo\":1,\"userSafetyAddCo\":0,\"bclkMhz\":105.5," +
                     "\"soak\":{{\"cleanSecondsElapsed\":10800}}," +
-                    "\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":2,\"ccds\":1,\"isX3d\":false,\"coMax\":15,\"bclkMhz\":105.5,\"truePeakFmaxMhz\":5222,\"effectiveMaxTempC\":92}}," +
+                    "\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":1,\"isX3d\":false,\"coMax\":15,\"bclkMhz\":105.5,\"truePeakFmaxMhz\":5222,\"effectiveMaxTempC\":92}}," +
                     "\"siliconLottery\":{{\"tier\":\"Bronze Silicon\",\"percentile\":1,\"topPercent\":99,\"yourAvgCo\":14.33}}," +
                     "\"cores\":{{\"0\":{{\"logicalCore\":0,\"physicalSlot\":0,\"ccd\":0,\"cppcPerfRank\":208,\"discoveredFinalCo\":15,\"userAdjustCo\":0,\"finalRecommendedCo\":15}}," +
                     "\"1\":{{\"logicalCore\":1,\"physicalSlot\":1,\"ccd\":0,\"cppcPerfRank\":196,\"discoveredFinalCo\":14,\"userAdjustCo\":0,\"finalRecommendedCo\":14}}}}}}",
                     escapedCpu,
-                    liveCpuNow.Cpuid ?? string.Empty);
+                    liveCpuNow.Cpuid ?? string.Empty,
+                    Math.Max(2, liveCpuNow.PhysicalCores));
                 StateService.WriteTextAtomic(Path.Combine(eclkCompDir, "state.json"), eclkLegacyJson);
                 UndervoltyState parsedEclkLegacy = StateService.LoadStateFile(Path.Combine(eclkCompDir, "state.json"));
 
@@ -3063,6 +3064,210 @@ namespace Undervolty.App
                 check(v311MaxDepthOk, "v311_simple_tune_fullweek_max_depth_lock_persistence");
                 check(v311PausedFreshOk, "v311_simple_tune_paused_start_fresh_non_hijack");
                 check(v311BiosBannerOk, "v311_simple_tune_bios_banner_priority_over_stale_deepen");
+
+                // 44. v3.1.2 New CPU Upgrade Wizard Flow, Hard Skip Gate, Live-CPU Advisor, Stale Crash Suppression & Tab 0 Safety
+                string v312Dir = Path.Combine(tempRoot, "v312_cpu_upgrade");
+                Directory.CreateDirectory(Path.Combine(v312Dir, "state"));
+                string syntheticOldStateJson =
+                    "{\n" +
+                    "  \"schemaVersion\": 2,\n" +
+                    "  \"status\": \"COMPLETED\",\n" +
+                    "  \"profileName\": \"Overnight\",\n" +
+                    "  \"bclkMhz\": 104.0,\n" +
+                    "  \"completedUtc\": \"2026-12-20T05:00:00Z\",\n" +
+                    "  \"hardware\": {\n" +
+                    "    \"cpuName\": \"AMD Ryzen 5 7500F Synthetic-Old-CPU\",\n" +
+                    "    \"cpuid\": \"0x00A60F12\",\n" +
+                    "    \"physicalCores\": 6,\n" +
+                    "    \"logicalThreads\": 12,\n" +
+                    "    \"ccds\": 1,\n" +
+                    "    \"isX3d\": false,\n" +
+                    "    \"archGeneration\": \"Zen4\",\n" +
+                    "    \"effectiveMaxTempC\": 92,\n" +
+                    "    \"mbVendor\": \"ASUSTeK COMPUTER INC.\",\n" +
+                    "    \"mbName\": \"ROG STRIX X870E-E GAMING WIFI\"\n" +
+                    "  },\n" +
+                    "  \"cores\": {\n" +
+                    "    \"0\": { \"logicalCore\": 0, \"ccd\": 0, \"discoveredFinalCo\": -10, \"finalRecommendedCo\": -10 },\n" +
+                    "    \"1\": { \"logicalCore\": 1, \"ccd\": 0, \"discoveredFinalCo\": -12, \"finalRecommendedCo\": -12 }\n" +
+                    "  }\n" +
+                    "}";
+                File.WriteAllText(Path.Combine(v312Dir, "state", "state.json"), syntheticOldStateJson, new UTF8Encoding(false));
+                File.WriteAllText(
+                    Path.Combine(v312Dir, "state", "ui_preferences.json"),
+                    "{\"schemaVersion\":1,\"minimizeToTray\":true,\"closeAction\":\"exit\",\"experienceMode\":\"expert\",\"onboardingDismissed\":true,\"onboardingDismissedCpuKey\":\"\",\"ignoreThermalPptCapOnApply\":false}",
+                    new UTF8Encoding(false));
+                File.WriteAllText(
+                    Path.Combine(v312Dir, "state", "post_crash_alert.json"),
+                    "{\"active\":true,\"acknowledged\":false,\"cpuName\":\"AMD Ryzen 5 7500F Synthetic-Old-CPU\",\"previousCoMap\":\"0:-10,1:-12\",\"bootTimeUtc\":\"2026-12-22T05:00:00Z\",\"hasWhea\":false,\"unexpectedShutdownCount\":1}",
+                    new UTF8Encoding(false));
+
+                // 44a. Synthetic 8400F -> 9950X3D snapshot: CPU-swap detection, crash suppression, live-CPU Health & HardwareAdvisor
+                AppSnapshot snapCpuSwap = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 2400.0, 2400.0, 2000.0, 1.15, 2, 64, 4800, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                snapCpuSwap.LiveCpu.Cpuid = "0x00B40F40";
+                snapCpuSwap.LiveCpu.ExpoActive = false;
+                snapCpuSwap.State.HasState = true;
+                snapCpuSwap.State.Status = "COMPLETED";
+                snapCpuSwap.State.ProfileName = "Overnight";
+                snapCpuSwap.State.HasBaselineAndPbo = true;
+                snapCpuSwap.State.Hardware.CpuName = "AMD Ryzen 5 8400F 6-Core Processor";
+                snapCpuSwap.State.Hardware.Cpuid = "0x00A70F52";
+                snapCpuSwap.State.Hardware.ArchGeneration = "Zen4";
+                snapCpuSwap.State.Hardware.IsX3d = false;
+                snapCpuSwap.State.Hardware.Ccds = 1;
+                snapCpuSwap.State.Hardware.PhysicalCores = 6;
+                snapCpuSwap.State.Hardware.EffectiveMaxTempC = 92.0;
+                for (int ci = 0; ci < 6; ci++)
+                {
+                    snapCpuSwap.State.Cores.Add(new CoreRecord { LogicalCore = ci, Ccd = 0, DiscoveredFinalCo = -3, FinalRecommendedCo = -3, HasVerifiedCo = true });
+                }
+                snapCpuSwap.CpuMatch = new CpuMatchResult { Matches = false, Reason = "Saved tune is for AMD Ryzen 5 8400F 6-Core Processor; this PC has AMD Ryzen 9 9950X3D 16-Core Processor." };
+                snapCpuSwap.CrashAlert = new PostCrashAlert
+                {
+                    Exists = true,
+                    Active = true,
+                    Acknowledged = false,
+                    CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                    PreviousCoMap = "0:-3,1:-3,2:-3,3:-3,4:-3,5:-3",
+                    UnexpectedShutdownCount = 1,
+                    Reason = "Unexpected reboot on previous CPU"
+                };
+                snapCpuSwap.BootMeta = new BootAutoApplyMeta
+                {
+                    Installed = true,
+                    Status = "ACTIVE",
+                    CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                    Cpuid = "0x00A70F52",
+                    PhysicalCores = 6
+                };
+                StateService.DetectCpuUpgradeContext(snapCpuSwap);
+                snapCpuSwap.HasApplyScript = false;
+                snapCpuSwap.StartupAutoApplyEffective = false;
+                StateService.ComputeHealthState(snapCpuSwap);
+                snapCpuSwap.AdvisorReport = HardwareAdvisor.BuildReport(snapCpuSwap, v310SimplePrefs, false);
+
+                bool v312SwapModelOk =
+                    StateService.IsCpuMismatchWithSavedState(snapCpuSwap) &&
+                    snapCpuSwap.IsCpuUpgradePending &&
+                    snapCpuSwap.PreviousCpuName.IndexOf("8400F", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    StateService.IsCrashAlertForDifferentCpu(snapCpuSwap) &&
+                    !StateService.ShouldAutoShowCrashDialog(snapCpuSwap) &&
+                    !StateService.IsCrashHoldActive(snapCpuSwap) &&
+                    snapCpuSwap.HealthState == TrayHealthState.CpuChanged &&
+                    string.Equals(snapCpuSwap.HealthBadgeText, "NEW CPU DETECTED", StringComparison.Ordinal) &&
+                    snapCpuSwap.AdvisorReport != null &&
+                    snapCpuSwap.AdvisorReport.CpuName.IndexOf("9950X3D", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    snapCpuSwap.AdvisorReport.IsDualCcdX3d &&
+                    snapCpuSwap.AdvisorReport.TotalStepCount == 4 &&
+                    snapCpuSwap.AdvisorReport.NeedsAnyBiosChange;
+
+                // 44b. Real disk state dir with old CPU + legacy onboardingDismissed=true -> auto-opens New CPU Wizard Step 1 + suppresses stale crash alert
+                string v312StateDir = Path.Combine(v312Dir, "state");
+                bool v312DiskAutoOpenOk = false;
+                using (MainForm f312Disk = new MainForm(resolvedRepo, v312StateDir, false, true))
+                {
+                    v312DiskAutoOpenOk =
+                        f312Disk.IsGuidedSetupVisible &&
+                        f312Disk.IsCpuUpgradeWizardActive &&
+                        f312Disk.CurrentWizardStep == 1;
+                }
+
+                // 44c. BiosSkipWarningDialog.BuildCpuUpgradeGateInfo (3 variants) + GDI discipline
+                HardwareAdvisorReport rep9950AllGreen = HardwareAdvisor.BuildReport(
+                    BuildAdvisorTestSnapshot(
+                        "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                        "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                        100.0, "1:1", 3000.0, 3000.0, 2100.0, 1.20, 2, 64, 6000, false, true, false,
+                        "Motherboard (Auto)", null, 90.0),
+                    v310SimplePrefs, false);
+                rep9950AllGreen.NeedsAnyBiosChange = false;
+                rep9950AllGreen.NeedsBiosChangeCount = 0;
+                for (int si = 0; si < rep9950AllGreen.OnboardingSteps.Count; si++)
+                {
+                    rep9950AllGreen.OnboardingSteps[si].NeedsBiosChange = false;
+                }
+
+                BiosSkipGateInfo upgGateRam = BiosSkipWarningDialog.BuildCpuUpgradeGateInfo(snapCpuSwap.AdvisorReport, false, "Ryzen 5 8400F", "Ryzen 9 9950X3D");
+                BiosSkipGateInfo upgGateNonRam = BiosSkipWarningDialog.BuildCpuUpgradeGateInfo(rep9950, false, "Ryzen 5 8400F", "Ryzen 9 9950X3D");
+                BiosSkipGateInfo upgGateClean = BiosSkipWarningDialog.BuildCpuUpgradeGateInfo(rep9950AllGreen, false, "Ryzen 5 8400F", "Ryzen 9 9950X3D");
+
+                uint gdiUpgDlgBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v312UpgDlgRenderOk = false;
+                using (BiosSkipWarningDialog dUpg1 = new BiosSkipWarningDialog(snapCpuSwap.AdvisorReport, false, true, "Ryzen 5 8400F", "Ryzen 9 9950X3D"))
+                using (Bitmap bUpg1 = dUpg1.RenderDialogBitmap())
+                using (BiosSkipWarningDialog dUpg2 = new BiosSkipWarningDialog(rep9950AllGreen, false, true, "Ryzen 5 8400F", "Ryzen 9 9950X3D"))
+                using (Bitmap bUpg2 = dUpg2.RenderDialogBitmap())
+                {
+                    v312UpgDlgRenderOk = !dUpg1.SkipConfirmed &&
+                        HasDialogRenderedContent(bUpg1, 496, 214) &&
+                        HasDialogRenderedContent(bUpg2, 496, 214);
+                }
+                uint gdiUpgDlgAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiUpgDlgDelta = (int)gdiUpgDlgAfter - (int)gdiUpgDlgBefore;
+
+                bool v312SkipGateOk =
+                    upgGateRam.ShouldWarn && upgGateRam.IsCpuUpgrade && upgGateRam.IsRamUnfixed &&
+                    upgGateNonRam.ShouldWarn && upgGateNonRam.IsCpuUpgrade && !upgGateNonRam.IsRamUnfixed &&
+                    upgGateClean.ShouldWarn && upgGateClean.IsCpuUpgrade && !upgGateClean.IsRamUnfixed &&
+                    upgGateClean.TitleText.IndexOf("isn't tuned", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    upgGateClean.Bullet1.IndexOf("8400F", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    v312UpgDlgRenderOk &&
+                    gdiUpgDlgDelta <= 2;
+
+                // 44d. MainForm New CPU Wizard Steps 1-3 + Post-skip Tab 0 safety & re-open button + GDI check
+                bool v312WizardAndTab0Ok = false;
+                uint gdiUpgFormBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                using (MainForm f312 = new MainForm(resolvedRepo, v312StateDir, true, true))
+                {
+                    UiPreferences oldDismissedPrefs = new UiPreferences
+                    {
+                        ExperienceMode = UiPreferences.ExperienceModeExpert,
+                        OnboardingDismissed = true,
+                        OnboardingDismissedCpuKey = "AMD Ryzen 5 8400F 6-Core Processor|0x00A70F52|6"
+                    };
+                    f312.ApplyCustomSnapshotForPreview(snapCpuSwap, oldDismissedPrefs);
+                    f312.ShowGuidedSetup();
+                    bool wiz1Ok = f312.IsGuidedSetupVisible && f312.IsCpuUpgradeWizardActive && f312.CurrentWizardStep == 1;
+                    f312.SetWizardStep(2);
+                    bool wiz2Ok = f312.CurrentWizardStep == 2 && f312.IsWizardNextMutedGated;
+                    f312.SetWizardStep(3);
+                    bool wiz3Ok = f312.CurrentWizardStep == 3 && !f312.IsWizardExistingTuneMode;
+
+                    // Post-skip Tab 0 safety: live 9950X3D header, CO apply/startup disabled, amber Setup Guide pill, Run New CPU Setup re-opens wizard!
+                    f312.SelectTab(0);
+                    string hdrCpu = f312.HeaderDisplayedCpuSummary ?? string.Empty;
+                    Control runSetupBtn = FindChildByText(f312, "▶ Run New CPU Setup");
+                    bool tab0SafeOk =
+                        !f312.IsGuidedSetupVisible &&
+                        hdrCpu.IndexOf("9950X3D", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        hdrCpu.IndexOf("16C", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        f312.SetupGuideButtonText.IndexOf("New CPU Setup", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        !f312.IsApplyCurveEnabled &&
+                        !f312.IsApplyCurveConfirmedLocked &&
+                        !f312.IsStartupButtonEnabled &&
+                        !f312.IsStartupSwitchOn &&
+                        runSetupBtn != null;
+
+                    bool reopenOk = false;
+                    if (runSetupBtn != null)
+                    {
+                        InvokeControlClick(runSetupBtn);
+                        reopenOk = f312.IsGuidedSetupVisible && f312.IsCpuUpgradeWizardActive && f312.CurrentWizardStep == 1;
+                    }
+
+                    v312WizardAndTab0Ok = wiz1Ok && wiz2Ok && wiz3Ok && tab0SafeOk && reopenOk;
+                }
+                uint gdiUpgFormAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiUpgFormDelta = (int)gdiUpgFormAfter - (int)gdiUpgFormBefore;
+
+                check(v312SwapModelOk, "v312_cpu_upgrade_model_advisor_and_crash_suppression");
+                check(v312DiskAutoOpenOk, "v312_cpu_upgrade_disk_auto_open_overrides_legacy_dismiss");
+                check(v312SkipGateOk, "v312_cpu_upgrade_skip_gate_dialog_and_gdi");
+                check(v312WizardAndTab0Ok && gdiUpgFormDelta <= 4, "v312_cpu_upgrade_wizard_steps_and_tab0_safety");
             }
             catch (Exception ex)
             {

@@ -2598,8 +2598,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.1'" -and $instRaw280 -match "'3\.1\.1\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.1 / 3.1.1.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.2'" -and $instRaw280 -match "'3\.1\.2\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.2 / 3.1.2.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3394,6 +3394,70 @@ try {
 }
 finally {
     Remove-Item -Path $simV310Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ==============================================================================
+Write-Host "`n=== 10k. Mobile Hero Flex-Wrap Fix & Pre-Forensics CPU-Swap Boot Guard (v3.1.2) ===" -ForegroundColor Cyan
+
+$simV312Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v312-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV312Root | Out-Null
+
+    # 1. Start-WebDashboard.ps1 mobile hero CSS prevents narrow vertical text crush and stacks cleanly <= 640px
+    $webRaw312 = Get-Content -Path (Join-Path $repoRoot 'scripts\Start-WebDashboard.ps1') -Raw
+    Assert-True (
+        ($webRaw312 -match '\.hero-title-wrap\s*\{[^}]*flex:\s*1\s+1\s+240px') -and
+        ($webRaw312 -match '@media\s*\(max-width:\s*640px\)\s*\{[^}]*\.hero-top\s*\{[^}]*flex-direction:\s*column')
+    ) "v3.1.2 Start-WebDashboard.ps1 gives .hero-title-wrap 240px flex-basis and stacks .hero-top vertically on <= 640px mobile viewports"
+
+    # 2. Generated Invoke-BootProfileSafe.ps1 detects CPU swap BEFORE post-crash OS forensics and suppresses bogus post_crash_alert.json
+    $bootAst312 = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'), [ref]$null, [ref]$null)
+    $fnAst312 = $bootAst312.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-SafeBootWrapper' }, $true)
+    $w312Marker  = Join-Path $simV312Root 'applied.marker'
+    $w312Apply   = Join-Path $simV312Root 'Dummy-Apply.ps1'
+    $w312Wrapper = Join-Path $simV312Root 'Invoke-BootProfileSafe.ps1'
+    $w312Guard   = Join-Path $simV312Root 'boot_apply_guard.json'
+    $w312Meta    = Join-Path $simV312Root 'boot_auto_apply.json'
+    $w312Alert   = Join-Path $simV312Root 'post_crash_alert.json'
+    $w312Log     = Join-Path $simV312Root 'boot_apply.log'
+    $w312MockF   = Join-Path $simV312Root 'mock_forensics.json'
+    $w312MockCpu = Join-Path $simV312Root 'mock_live_cpu.json'
+
+    Set-Content -Path $w312Apply -Value "Set-Content -Path '$($w312Marker.Replace("'", "''"))' -Value 'APPLIED' -Encoding utf8NoBOM" -Encoding utf8NoBOM
+    $genSb312 = [scriptblock]::Create($fnAst312.Extent.Text + "`nWrite-SafeBootWrapper -TargetWrapperPath `$args[0] -TargetApplyScript `$args[1] -TargetGuardPath `$args[2] -TargetLogPath `$args[3] -WindowMinutes 1 -TargetMetaPath `$args[4]")
+    & $genSb312 $w312Wrapper $w312Apply $w312Guard $w312Log $w312Meta
+    Set-Content -Path $w312Wrapper -Value ((Get-Content -Path $w312Wrapper -Raw) -replace '\$guardSec\s*=\s*60', '$guardSec = 0') -Encoding utf8NoBOM
+
+    $tApplied312 = [DateTime]::UtcNow.AddHours(-2)
+    $tBoot312    = [DateTime]::UtcNow.AddMinutes(-2)
+    $tLog312     = $tBoot312.AddSeconds(10)
+    Save-JsonAtomic -Path $w312Meta -Data ([ordered]@{
+        installed = $true; status = 'ACTIVE'; cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'
+        cpuid = '0x00A70F52'; physicalCores = 6; coMap = '0:-1,1:-4,2:-3,3:-5,4:-5,5:-3'
+        userSafetyAddCo = 0; lastAppliedUtc = $tApplied312.ToString('O'); lastHandledCrashBootUtc = ''
+    })
+    Save-JsonAtomic -Path $w312MockCpu -Data ([ordered]@{
+        cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16
+    })
+    Save-JsonAtomic -Path $w312MockF -Data ([ordered]@{
+        wheaEvents   = @()
+        systemEvents = @([ordered]@{ eventId = 41; provider = 'Microsoft-Windows-Kernel-Power'; timeUtc = $tLog312.ToString('O') })
+    })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $w312Wrapper -SkipSystemTaskCheck -MockForensicsJsonPath $w312MockF -MockLiveCpuJsonPath $w312MockCpu -BootTimeUtcOverride ($tBoot312.ToString('O')) | Out-Null
+    $swapExit312  = $LASTEXITCODE
+    $swapGuard312 = Read-JsonShared -Path $w312Guard
+    $swapMeta312  = Read-JsonShared -Path $w312Meta
+    $swapAlertExists312 = Test-Path -Path $w312Alert
+    Assert-True (
+        $swapExit312 -eq 0 -and
+        (-not (Test-Path -Path $w312Marker)) -and
+        (-not $swapAlertExists312) -and
+        $null -ne $swapGuard312 -and $swapGuard312.status -eq 'CPU_CHANGED' -and
+        $null -ne $swapMeta312 -and $swapMeta312.status -eq 'DISABLED_CPU_CHANGED'
+    ) "v3.1.2 Invoke-BootProfileSafe.ps1 detects CPU swap (8400F -> 9950X3D) BEFORE forensics and suppresses false post_crash_alert.json"
+}
+finally {
+    Remove-Item -Path $simV312Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

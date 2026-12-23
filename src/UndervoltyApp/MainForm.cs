@@ -52,6 +52,8 @@ namespace Undervolty.App
         private bool _wizardExistingStartFresh;
         private bool _wizardExistingModeOverridden;
         private string _lastWizardTuneKey;
+        private bool _sessionSkippedCpuUpgrade;
+        private bool _freshBannerOpensUpgradeWizard;
         private bool _tab3ShowingHistory;
 
         private readonly System.Windows.Forms.Timer _refreshTimer;
@@ -470,6 +472,16 @@ namespace Undervolty.App
             get { return _isGuidedSetupVisible; }
         }
 
+        public bool IsCpuUpgradeWizardActive
+        {
+            get { return _isGuidedSetupVisible && IsCpuUpgradeWizardMode(); }
+        }
+
+        public string HeaderDisplayedCpuSummary
+        {
+            get { return ComputeHeaderCpuSummary(); }
+        }
+
         public int CurrentWizardStep
         {
             get { return _wizardStep; }
@@ -730,9 +742,16 @@ namespace Undervolty.App
                     CloseAction = prefs.CloseAction,
                     ExperienceMode = prefs.ExperienceMode,
                     OnboardingDismissed = prefs.OnboardingDismissed,
+                    OnboardingDismissedCpuKey = prefs.OnboardingDismissedCpuKey,
                     IgnoreThermalPptCapOnApply = prefs.IgnoreThermalPptCapOnApply
                 }
                 : new UiPreferences();
+            _sessionSkippedCpuUpgrade = false;
+            if (!_snapshot.IsCpuUpgradePending && _snapshot.State != null && _snapshot.State.HasState &&
+                _snapshot.CpuMatch != null && !_snapshot.CpuMatch.Matches)
+            {
+                StateService.DetectCpuUpgradeContext(_snapshot);
+            }
             if (_snapshot.AdvisorReport == null)
             {
                 _snapshot.AdvisorReport = HardwareAdvisor.BuildReport(_snapshot, _uiPrefs, false);
@@ -802,12 +821,59 @@ namespace Undervolty.App
                 string.Equals(_uiPrefs.ExperienceMode, UiPreferences.ExperienceModeExpert, StringComparison.OrdinalIgnoreCase);
         }
 
+        private bool IsCpuUpgradeWizardMode()
+        {
+            return _snapshot != null &&
+                (_snapshot.IsCpuUpgradePending || StateService.IsCpuMismatchWithSavedState(_snapshot)) &&
+                !HasExistingMatchingCompletedTune() &&
+                !_snapshot.IsRunActive;
+        }
+
+        private string GetPreviousCpuShortName()
+        {
+            if (_snapshot == null) return string.Empty;
+            string raw = _snapshot.PreviousCpuName;
+            if (string.IsNullOrEmpty(raw) && StateService.IsCpuMismatchWithSavedState(_snapshot) &&
+                _snapshot.State != null && _snapshot.State.Hardware != null)
+            {
+                raw = _snapshot.State.Hardware.CpuName;
+            }
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            return FormatShortCpuName(raw);
+        }
+
+        private bool IsOnboardingDismissedForCurrentCpu()
+        {
+            if (_uiPrefs == null) return false;
+            string liveKey = (_snapshot != null && _snapshot.LiveCpu != null)
+                ? StateService.ComputeCpuOnboardingKey(_snapshot.LiveCpu)
+                : string.Empty;
+
+            if (IsCpuUpgradeWizardMode())
+            {
+                if (_sessionSkippedCpuUpgrade) return true;
+                return _uiPrefs.OnboardingDismissed &&
+                    !string.IsNullOrEmpty(_uiPrefs.OnboardingDismissedCpuKey) &&
+                    !string.IsNullOrEmpty(liveKey) &&
+                    string.Equals(_uiPrefs.OnboardingDismissedCpuKey, liveKey, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (!_uiPrefs.OnboardingDismissed) return false;
+            if (string.IsNullOrEmpty(_uiPrefs.OnboardingDismissedCpuKey)) return true;
+            return string.IsNullOrEmpty(liveKey) ||
+                string.Equals(_uiPrefs.OnboardingDismissedCpuKey, liveKey, StringComparison.OrdinalIgnoreCase);
+        }
+
         private bool ShouldAutoOpenGuidedSetup()
         {
             if (_snapshot == null || _snapshot.State == null) return false;
-            if (_snapshot.State.IsSampleShowcase) return false;
             if (_snapshot.IsRunActive) return false;
-            if (_uiPrefs != null && _uiPrefs.OnboardingDismissed) return false;
+            if (IsCpuUpgradeWizardMode())
+            {
+                return !IsOnboardingDismissedForCurrentCpu();
+            }
+            if (_snapshot.State.IsSampleShowcase) return false;
+            if (IsOnboardingDismissedForCurrentCpu()) return false;
             if (IsInterruptedResumableState()) return false;
             if (!string.IsNullOrEmpty(_snapshot.State.Status) &&
                 _snapshot.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase))
@@ -1513,6 +1579,26 @@ namespace Undervolty.App
             {
                 HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
                 bool needsBios = rep != null && rep.NeedsAnyBiosChange;
+                bool isCpuUpgrade = IsCpuUpgradeWizardMode();
+                if (isCpuUpgrade)
+                {
+                    string prevCpuShort = GetPreviousCpuShortName();
+                    string liveCpuShort = (_snapshot != null && _snapshot.LiveCpu != null)
+                        ? FormatShortCpuName(_snapshot.LiveCpu.CpuName)
+                        : string.Empty;
+                    using (BiosSkipWarningDialog dlg = new BiosSkipWarningDialog(rep, false, true, prevCpuShort, liveCpuShort))
+                    {
+                        dlg.ShowDialog(this);
+                        if (!dlg.SkipConfirmed)
+                        {
+                            SetWizardStep(needsBios ? 2 : 3);
+                            return;
+                        }
+                    }
+                    _sessionSkippedCpuUpgrade = true;
+                    SelectTab(0);
+                    return;
+                }
                 if (needsBios)
                 {
                     using (BiosSkipWarningDialog dlg = new BiosSkipWarningDialog(rep, false))
@@ -1676,14 +1762,29 @@ namespace Undervolty.App
 
             if (_isGuidedSetupVisible)
             {
-                // Minimal calm Wizard top bar: Undervolty logo left, clean 3-dot step indicator center, Skip Setup right
+                // Minimal calm Wizard top bar: Undervolty logo left, optional NEW CPU badge, clean 3-dot step indicator center, Skip Setup right
                 TextRenderer.DrawText(
                     g,
                     "Undervolty",
                     _brandTitleFont,
-                    new Rectangle(64, 18, 170, 28),
+                    new Rectangle(64, 18, 128, 28),
                     DarkTheme.TextPrimary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                if (IsCpuUpgradeWizardMode())
+                {
+                    string newCpuTag = "NEW CPU DETECTED";
+                    Size nSz = TextRenderer.MeasureText(g, newCpuTag, _badgeFont, new Size(168, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    int nw = Math.Min(164, Math.Max(124, nSz.Width + 18));
+                    Rectangle newCpuRect = new Rectangle(194, 21, nw, 22);
+                    using (SolidBrush nb = new SolidBrush(Color.FromArgb(36, DarkTheme.AccentAmber)))
+                    using (Pen np = new Pen(Color.FromArgb(165, DarkTheme.AccentAmber), 1.0f))
+                    {
+                        DarkTheme.FillRoundedRect(g, nb, newCpuRect, 11);
+                        DarkTheme.DrawRoundedRect(g, np, newCpuRect, 11);
+                    }
+                    DarkTheme.DrawCenteredPillText(g, newCpuTag, _badgeFont, newCpuRect, DarkTheme.AccentAmber, TextFormatFlags.EndEllipsis);
+                }
 
                 string stepTxt = string.Format(CultureInfo.InvariantCulture, "Step {0} of 3", _wizardStep);
                 Size txtSz = TextRenderer.MeasureText(g, stepTxt, _badgeFont, new Size(120, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
@@ -1762,15 +1863,7 @@ namespace Undervolty.App
             TextRenderer.DrawText(g, badgeTxt, _badgeFont, new Rectangle(badgeRect.X + 21, badgeRect.Y, badgeRect.Width - 25, badgeRect.Height), badgeCol, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
             // CPU Identity Pill to the left of health badge (bounded right of Simple|Expert toggle at x=650)
-            string cpuName = _snapshot.State.HasState
-                ? _snapshot.State.Hardware.CpuName
-                : _snapshot.LiveCpu.CpuName;
-            if (string.IsNullOrEmpty(cpuName)) cpuName = "AMD Ryzen AM5";
-            cpuName = FormatShortCpuName(cpuName);
-            int coreCnt = _snapshot.State.Hardware.PhysicalCores > 0 ? _snapshot.State.Hardware.PhysicalCores : _snapshot.LiveCpu.PhysicalCores;
-            string cpuSummary = coreCnt > 0
-                ? string.Format(CultureInfo.InvariantCulture, "{0} • {1}C", cpuName, coreCnt)
-                : cpuName;
+            string cpuSummary = ComputeHeaderCpuSummary();
             int minCpuLeft = 656;
             int maxCpuW = Math.Max(90, badgeRect.X - 10 - minCpuLeft);
             Size cpuSize = TextRenderer.MeasureText(g, cpuSummary, _bodyFont, new Size(maxCpuW, 28), TextFormatFlags.NoPrefix);
@@ -1784,6 +1877,24 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, cp, cpuRect, 15);
             }
             DarkTheme.DrawCenteredPillText(g, cpuSummary, _bodyFont, cpuRect, DarkTheme.TextPrimary, TextFormatFlags.EndEllipsis);
+        }
+
+        private string ComputeHeaderCpuSummary()
+        {
+            if (_snapshot == null) return "Ryzen AM5";
+            bool useLiveCpu = StateService.IsCpuMismatchWithSavedState(_snapshot) || !_snapshot.State.HasState;
+            string cpuName = useLiveCpu
+                ? _snapshot.LiveCpu.CpuName
+                : _snapshot.State.Hardware.CpuName;
+            if (string.IsNullOrEmpty(cpuName)) cpuName = _snapshot.LiveCpu.CpuName;
+            if (string.IsNullOrEmpty(cpuName)) cpuName = "AMD Ryzen AM5";
+            cpuName = FormatShortCpuName(cpuName);
+            int coreCnt = useLiveCpu
+                ? (_snapshot.LiveCpu.PhysicalCores > 0 ? _snapshot.LiveCpu.PhysicalCores : _snapshot.State.Hardware.PhysicalCores)
+                : (_snapshot.State.Hardware.PhysicalCores > 0 ? _snapshot.State.Hardware.PhysicalCores : _snapshot.LiveCpu.PhysicalCores);
+            return coreCnt > 0
+                ? string.Format(CultureInfo.InvariantCulture, "{0} • {1}C", cpuName, coreCnt)
+                : cpuName;
         }
 
         private static string FormatShortCpuName(string raw)
@@ -2064,23 +2175,42 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
+            bool isCpuUpgrade = IsCpuUpgradeWizardMode();
+            string cpu = FormatShortCpuName(
+                isCpuUpgrade && _snapshot != null && _snapshot.LiveCpu != null && !string.IsNullOrEmpty(_snapshot.LiveCpu.CpuName)
+                    ? _snapshot.LiveCpu.CpuName
+                    : (rep != null ? rep.CpuName : (_snapshot != null ? _snapshot.LiveCpu.CpuName : "Ryzen AM5")));
+            string board = (rep != null && !string.IsNullOrEmpty(rep.MbName)) ? rep.MbName : "AM5 Motherboard";
+            string prevCpu = GetPreviousCpuShortName();
+
+            string step1Title = isCpuUpgrade
+                ? string.Format(CultureInfo.InvariantCulture, "New CPU Detected: {0}!", cpu)
+                : "Let's Check Your PC";
             TextRenderer.DrawText(
                 g,
-                "Let's Check Your PC",
+                step1Title,
                 _wizardTitleFont,
-                new Rectangle(130, 30, 820, 38),
+                new Rectangle(100, 30, 880, 38),
                 DarkTheme.TextPrimary,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
-            string cpu = FormatShortCpuName(rep != null ? rep.CpuName : (_snapshot != null ? _snapshot.LiveCpu.CpuName : "Ryzen AM5"));
-            string board = (rep != null && !string.IsNullOrEmpty(rep.MbName)) ? rep.MbName : "AM5 Motherboard";
-            string hwSub = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}", cpu, board);
+            string hwSub;
+            if (isCpuUpgrade)
+            {
+                hwSub = !string.IsNullOrEmpty(prevCpu)
+                    ? string.Format(CultureInfo.InvariantCulture, "Upgraded from {0} (old profiles saved)  •  {1}", prevCpu, board)
+                    : string.Format(CultureInfo.InvariantCulture, "New processor installed  •  {0}", board);
+            }
+            else
+            {
+                hwSub = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}", cpu, board);
+            }
             TextRenderer.DrawText(
                 g,
                 hwSub,
                 _wizardSubFont,
-                new Rectangle(130, 72, 820, 26),
+                new Rectangle(100, 72, 880, 26),
                 DarkTheme.TextSecondary,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
@@ -2088,13 +2218,25 @@ namespace Undervolty.App
             bool needsBios = rep != null && rep.NeedsAnyBiosChange;
             bool hasExistingTune = HasExistingMatchingCompletedTune();
             int nChanges = (rep != null && rep.NeedsBiosChangeCount > 0) ? rep.NeedsBiosChangeCount : 1;
-            string pillText = needsBios
-                ? (nChanges == 1
-                    ? "⚠ 1 quick BIOS change recommended before tuning"
-                    : string.Format(CultureInfo.InvariantCulture, "⚠ {0} quick BIOS changes recommended before tuning", nChanges))
-                : (hasExistingTune
-                    ? ("✓ Active Tune: " + FormatExistingTuneSummary() + "  •  Hardware checks look great")
-                    : "✓ All hardware checks look great — ready to tune!");
+            string pillText;
+            if (isCpuUpgrade)
+            {
+                pillText = needsBios
+                    ? (nChanges == 1
+                        ? "⚠ CPU upgrade check: 1 BIOS setting recommended before tuning"
+                        : string.Format(CultureInfo.InvariantCulture, "⚠ CPU upgrade check: {0} BIOS settings recommended before tuning", nChanges))
+                    : string.Format(CultureInfo.InvariantCulture, "✓ BIOS ready for your new {0} — old CO safely paused at 0", cpu);
+            }
+            else
+            {
+                pillText = needsBios
+                    ? (nChanges == 1
+                        ? "⚠ 1 quick BIOS change recommended before tuning"
+                        : string.Format(CultureInfo.InvariantCulture, "⚠ {0} quick BIOS changes recommended before tuning", nChanges))
+                    : (hasExistingTune
+                        ? ("✓ Active Tune: " + FormatExistingTuneSummary() + "  •  Hardware checks look great")
+                        : "✓ All hardware checks look great — ready to tune!");
+            }
             Color pillAccent = needsBios ? DarkTheme.AccentAmber : DarkTheme.AccentGreen;
             Color pillTextCol = needsBios ? Color.FromArgb(251, 191, 36) : DarkTheme.AccentGreen;
 
@@ -2116,9 +2258,10 @@ namespace Undervolty.App
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+            bool isCpuUpgrade = IsCpuUpgradeWizardMode();
             TextRenderer.DrawText(
                 g,
-                "Quick BIOS Setup",
+                isCpuUpgrade ? "Quick BIOS Setup — New CPU" : "Quick BIOS Setup",
                 _wizardTitleFont,
                 new Rectangle(84, 16, 912, 36),
                 DarkTheme.TextPrimary,
@@ -2126,7 +2269,9 @@ namespace Undervolty.App
 
             TextRenderer.DrawText(
                 g,
-                "This app closes when you restart — snap a photo OR scan the QR code first:",
+                isCpuUpgrade
+                    ? "Swapping CPUs often resets BIOS — snap a photo OR scan the QR code first:"
+                    : "This app closes when you restart — snap a photo OR scan the QR code first:",
                 _wizardSubFont,
                 new Rectangle(84, 54, 912, 24),
                 DarkTheme.TextSecondary,
@@ -2199,17 +2344,37 @@ namespace Undervolty.App
                 return;
             }
 
-            TextRenderer.DrawText(
-                g,
-                "What Kind of Undervolt Would You Like?",
-                _wizardTitleFont,
-                new Rectangle(100, 42, 880, 38),
-                DarkTheme.TextPrimary,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            bool isCpuUpgrade = IsCpuUpgradeWizardMode();
+            string step3Title;
+            string step3Sub;
+            if (isCpuUpgrade)
+            {
+                string liveCpuShort = (_snapshot != null && _snapshot.LiveCpu != null && !string.IsNullOrEmpty(_snapshot.LiveCpu.CpuName))
+                    ? FormatShortCpuName(_snapshot.LiveCpu.CpuName)
+                    : "New CPU";
+                string prevCpuShort = GetPreviousCpuShortName();
+                step3Title = string.Format(CultureInfo.InvariantCulture, "Tune Your New {0}", liveCpuShort);
+                step3Sub = !string.IsNullOrEmpty(prevCpuShort)
+                    ? string.Format(CultureInfo.InvariantCulture, "Every chip is unique — your {0} profiles stay safe in Profiles.", prevCpuShort)
+                    : "Every chip is unique — pick a time span and hit Start!";
+            }
+            else
+            {
+                step3Title = "What Kind of Undervolt Would You Like?";
+                step3Sub = "Pick a time span and hit Start. A few restarts are normal — it resumes automatically!";
+            }
 
             TextRenderer.DrawText(
                 g,
-                "Pick a time span and hit Start. A few restarts are normal — it resumes automatically!",
+                step3Title,
+                _wizardTitleFont,
+                new Rectangle(100, 42, 880, 38),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(
+                g,
+                step3Sub,
                 _wizardSubFont,
                 new Rectangle(110, 88, 860, 28),
                 DarkTheme.TextSecondary,
@@ -2503,14 +2668,29 @@ namespace Undervolty.App
 
             bool needsBios = rep != null && rep.NeedsAnyBiosChange;
             bool hasExisting = HasExistingMatchingCompletedTune();
+            bool isCpuUpgrade = IsCpuUpgradeWizardMode();
             if (_btnWizardSkip != null)
             {
-                _btnWizardSkip.IsMutedGated = needsBios;
-                _btnWizardSkip.Text = (hasExisting && !needsBios) ? "Back to App →" : "Skip Setup →";
+                if (isCpuUpgrade)
+                {
+                    _btnWizardSkip.IsMutedGated = true;
+                    _btnWizardSkip.Text = "Skip for Now...";
+                }
+                else
+                {
+                    _btnWizardSkip.IsMutedGated = needsBios;
+                    _btnWizardSkip.Text = (hasExisting && !needsBios) ? "Back to App →" : "Skip Setup →";
+                }
             }
             if (_btnWizardStep1Primary != null)
             {
-                if (needsBios)
+                if (isCpuUpgrade)
+                {
+                    _btnWizardStep1Primary.Text = needsBios ? "Show BIOS Steps for New CPU →" : "Pick Tune for New CPU →";
+                    _btnWizardStep1Primary.Location = new Point(372, 514);
+                    _btnWizardStep1Primary.Size = new Size(336, 48);
+                }
+                else if (needsBios)
                 {
                     _btnWizardStep1Primary.Text = "Show Me How to Fix in BIOS →";
                     _btnWizardStep1Primary.Location = new Point(380, 514);
@@ -2588,6 +2768,14 @@ namespace Undervolty.App
         {
             if (_uiPrefs == null) _uiPrefs = new UiPreferences();
             _uiPrefs.OnboardingDismissed = true;
+            if (_snapshot != null && _snapshot.LiveCpu != null)
+            {
+                string liveKey = StateService.ComputeCpuOnboardingKey(_snapshot.LiveCpu);
+                if (!string.IsNullOrEmpty(liveKey))
+                {
+                    _uiPrefs.OnboardingDismissedCpuKey = liveKey;
+                }
+            }
             string prefDir = (_snapshot != null && !string.IsNullOrEmpty(_snapshot.StateDir))
                 ? _snapshot.StateDir
                 : _stateDirOverride;
@@ -2830,6 +3018,11 @@ namespace Undervolty.App
             _btnFreshCheckCloud.Size = new Size(184, 36);
             _btnFreshCheckCloud.Click += delegate
             {
+                if (_freshBannerOpensUpgradeWizard)
+                {
+                    ShowGuidedSetup();
+                    return;
+                }
                 SelectTab(2);
                 TriggerCloudLookupAsync();
             };
@@ -2841,7 +3034,16 @@ namespace Undervolty.App
             _btnFreshImport.AccentColor = DarkTheme.AccentGreen;
             _btnFreshImport.Location = new Point(844, 17);
             _btnFreshImport.Size = new Size(180, 36);
-            _btnFreshImport.Click += OnImportProfileClicked;
+            _btnFreshImport.Click += delegate(object s, EventArgs ev)
+            {
+                if (_freshBannerOpensUpgradeWizard)
+                {
+                    SelectTab(2);
+                    TriggerCloudLookupAsync();
+                    return;
+                }
+                OnImportProfileClicked(s, ev);
+            };
             _freshRestoreBanner.Controls.Add(_btnFreshImport);
 
             // Per-Core Curve Matrix (y = 178..518)
@@ -2917,13 +3119,16 @@ namespace Undervolty.App
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle r = new Rectangle(0, 0, _freshRestoreBanner.Width - 1, _freshRestoreBanner.Height - 1);
-            using (SolidBrush bg = new SolidBrush(Color.FromArgb(16, 36, 54)))
-            using (Pen bd = new Pen(Color.FromArgb(165, DarkTheme.AccentCyan), 1))
+            Color fillCol = _freshBannerOpensUpgradeWizard ? Color.FromArgb(44, 30, 14) : Color.FromArgb(16, 36, 54);
+            Color borderCol = _freshBannerOpensUpgradeWizard ? Color.FromArgb(180, DarkTheme.AccentAmber) : Color.FromArgb(165, DarkTheme.AccentCyan);
+            Color barCol = _freshBannerOpensUpgradeWizard ? DarkTheme.AccentAmber : DarkTheme.AccentGreen;
+            using (SolidBrush bg = new SolidBrush(fillCol))
+            using (Pen bd = new Pen(borderCol, 1))
             {
                 DarkTheme.FillRoundedRect(g, bg, r, 10);
                 DarkTheme.DrawRoundedRect(g, bd, r, 10);
             }
-            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentGreen))
+            using (SolidBrush bar = new SolidBrush(barCol))
             {
                 DarkTheme.FillRoundedRect(g, bar, new Rectangle(1, 12, 4, _freshRestoreBanner.Height - 24), 2);
             }
@@ -5772,7 +5977,14 @@ namespace Undervolty.App
             bool ramNeedsFix = HasRamExpoBiosFixNeeded(adv);
             if (_btnSetupGuide != null)
             {
-                if (needsAnyBios)
+                if (IsCpuUpgradeWizardMode())
+                {
+                    _btnSetupGuide.ShowAlertDot = true;
+                    _btnSetupGuide.Text = "New CPU Setup";
+                    _btnSetupGuide.Location = new Point(360, 17);
+                    _btnSetupGuide.Size = new Size(140, 30);
+                }
+                else if (needsAnyBios)
                 {
                     _btnSetupGuide.ShowAlertDot = true;
                     _btnSetupGuide.Text = ramNeedsFix
@@ -5838,19 +6050,20 @@ namespace Undervolty.App
             UpdateCurvePreviewUi();
 
             // Startup toggle switch, Quick Save, Reset to Stock, & Crash button
-            bool canToggleStartup = _snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective;
+            bool isCpuMismatchUi = StateService.IsCpuMismatchWithSavedState(_snapshot);
+            bool canToggleStartup = !isCpuMismatchUi && (_snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective);
             _btnToggleStartup.ShowToggleSwitch = true;
             _btnToggleStartup.Text = "Apply on Startup";
             _btnToggleStartup.IsPrimary = false;
-            _btnToggleStartup.Selected = _snapshot.StartupAutoApplyEffective;
-            _btnToggleStartup.AccentColor = _snapshot.StartupAutoApplyEffective ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
+            _btnToggleStartup.Selected = !isCpuMismatchUi && _snapshot.StartupAutoApplyEffective;
+            _btnToggleStartup.AccentColor = (!isCpuMismatchUi && _snapshot.StartupAutoApplyEffective) ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
             _btnToggleStartup.Enabled = canToggleStartup;
 
-            bool canSaveCurrent = (_snapshot.State.IsSampleShowcase || stateIsCompleted) && _snapshot.State.Cores.Count > 0;
+            bool canSaveCurrent = !isCpuMismatchUi && (_snapshot.State.IsSampleShowcase || stateIsCompleted) && _snapshot.State.Cores.Count > 0;
             _btnQuickSaveProfile.Enabled = canSaveCurrent;
             _btnResetWindows.Enabled = true;
 
-            bool showCrashBtn = StateService.IsCrashHoldActive(_snapshot);
+            bool showCrashBtn = !isCpuMismatchUi && StateService.IsCrashHoldActive(_snapshot);
             _btnReviewCrash.Visible = showCrashBtn;
             _lblFooterStatus.Location = showCrashBtn ? new Point(910, 532) : new Point(704, 532);
             _lblFooterStatus.Size = showCrashBtn ? new Size(130, 42) : new Size(336, 42);
@@ -5874,21 +6087,22 @@ namespace Undervolty.App
             if (_snapshot == null) return;
             UndervoltyState st = _snapshot.State;
 
-            bool isCompleted = st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
-            bool isAborted = st.HasState && st.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
-            bool isPausedOnLogon = st.HasState &&
+            bool isCpuMismatch = StateService.IsCpuMismatchWithSavedState(_snapshot);
+            bool isCompleted = !isCpuMismatch && st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool isAborted = !isCpuMismatch && st.HasState && st.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+            bool isPausedOnLogon = !isCpuMismatch && st.HasState &&
                 string.Equals(st.Status, "PAUSED", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(st.PauseReason, "USER_LOGGED_IN", StringComparison.OrdinalIgnoreCase);
 
             int[] dialVals = new int[] { 0, 1, 2, 3, 5 };
-            bool canDialOffsets = (isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0;
+            bool canDialOffsets = !isCpuMismatch && (isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0;
             for (int i = 0; i < _dialButtons.Length; i++)
             {
                 _dialButtons[i].Selected = (canDialOffsets && !_previewStockZero && _pendingSafetyAddCo == dialVals[i]);
                 _dialButtons[i].Enabled = canDialOffsets;
             }
-            _btnDialStock.Selected = _previewStockZero;
-            _btnDialStock.Enabled = st.HasState || st.IsSampleShowcase;
+            _btnDialStock.Selected = !isCpuMismatch && _previewStockZero;
+            _btnDialStock.Enabled = !isCpuMismatch && (st.HasState || st.IsSampleShowcase);
             if (_btnResetNudges != null) _btnResetNudges.Enabled = canDialOffsets;
 
             HardwareAdvisorReport adv = _snapshot.AdvisorReport;
@@ -5983,7 +6197,13 @@ namespace Undervolty.App
             if (_dialCard != null) _dialCard.Invalidate();
 
             // Hero Card 1: Curve Offset / Your Undervolt
-            if (isAborted)
+            if (isCpuMismatch)
+            {
+                _heroCoAvg.ValueText = "Stock CO = 0";
+                _heroCoAvg.SubText = "New CPU — not tuned yet";
+                _heroCoAvg.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (isAborted)
             {
                 _heroCoAvg.ValueText = "Aborted (CO=0)";
                 _heroCoAvg.SubText = string.Equals(st.AbortCategory, "ECLK_FREQUENCY_CEILING", StringComparison.OrdinalIgnoreCase)
@@ -6050,7 +6270,13 @@ namespace Undervolty.App
             }
 
             // Hero Card 2: Startup Auto-Apply / Windows Startup
-            if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
+            if (isCpuMismatch || _snapshot.HealthState == TrayHealthState.CpuChanged)
+            {
+                _heroStartup.ValueText = "Paused (New CPU)";
+                _heroStartup.SubText = "Old profile safely disabled";
+                _heroStartup.AccentColor = DarkTheme.AccentAmber;
+            }
+            else if (_snapshot.HealthState == TrayHealthState.WarningCrashHold)
             {
                 _heroStartup.ValueText = "Crash Hold";
                 _heroStartup.SubText = "Held at CO=0 — review recovery";
@@ -6061,12 +6287,6 @@ namespace Undervolty.App
                 _heroStartup.ValueText = "Run Aborted";
                 _heroStartup.SubText = "Load a profile or re-tune";
                 _heroStartup.AccentColor = DarkTheme.AccentRed;
-            }
-            else if (_snapshot.HealthState == TrayHealthState.CpuChanged)
-            {
-                _heroStartup.ValueText = "CPU Changed";
-                _heroStartup.SubText = "Boot apply paused for new CPU";
-                _heroStartup.AccentColor = DarkTheme.AccentAmber;
             }
             else if (_snapshot.BootMeta.Installed && !_snapshot.TaskManagerStartupApproved)
             {
@@ -6100,92 +6320,112 @@ namespace Undervolty.App
             }
 
             // Hero Card 3: Power & Temps
-            _heroThermal.ValueText = string.Format(CultureInfo.InvariantCulture, "{0:F0}°C Cap", st.Hardware.EffectiveMaxTempC);
-            if (pptBypassed)
+            if (isCpuMismatch)
             {
-                _heroThermal.SubText = "PPT: Auto (Full Board) • Cap Unlocked";
-                _heroThermal.AccentColor = DarkTheme.AccentGreen;
-            }
-            else if (st.PboEnvelope.Ppt.HasValue && st.PboEnvelope.Ppt.Value > 0)
-            {
-                int tdcVal = st.PboEnvelope.Tdc.HasValue ? st.PboEnvelope.Tdc.Value : 0;
-                int edcVal = st.PboEnvelope.Edc.HasValue ? st.PboEnvelope.Edc.Value : 0;
-                if (showPptUnlock)
-                {
-                    _heroThermal.SubText = IsExpertMode()
-                        ? string.Format(CultureInfo.InvariantCulture, "Thermal Cap: {0}W PPT • Auto TDC/EDC", st.PboEnvelope.Ppt.Value)
-                        : string.Format(CultureInfo.InvariantCulture, "Thermal Cap: {0}W Limit • Auto Board", st.PboEnvelope.Ppt.Value);
-                }
-                else if (tdcVal <= 0 && edcVal <= 0)
-                {
-                    _heroThermal.SubText = IsExpertMode()
-                        ? string.Format(CultureInfo.InvariantCulture, "{0} • {1}W PPT • Auto TDC/EDC", st.PboEnvelope.Mode, st.PboEnvelope.Ppt.Value)
-                        : string.Format(CultureInfo.InvariantCulture, "{0} • {1}W Limit • Auto Board", st.PboEnvelope.Mode, st.PboEnvelope.Ppt.Value);
-                }
-                else
-                {
-                    _heroThermal.SubText = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "{0} • {1}W / {2} / {3}",
-                        st.PboEnvelope.Mode,
-                        st.PboEnvelope.Ppt.Value,
-                        tdcVal > 0 ? (tdcVal.ToString(CultureInfo.InvariantCulture) + "A") : "Auto",
-                        edcVal > 0 ? (edcVal.ToString(CultureInfo.InvariantCulture) + "A") : "Auto");
-                }
-                _heroThermal.AccentColor = showPptUnlock ? DarkTheme.AccentAmber : DarkTheme.AccentPurple;
+                bool liveIsX3d = _snapshot.LiveCpu != null && _snapshot.LiveCpu.IsX3d;
+                _heroThermal.ValueText = liveIsX3d ? "90°C Cap" : "92°C Cap";
+                _heroThermal.SubText = liveIsX3d ? "V-Cache Guard • Stock CO=0" : "AM5 Watchdog • Stock CO=0";
+                _heroThermal.AccentColor = DarkTheme.AccentPurple;
             }
             else
             {
-                _heroThermal.SubText = string.Format(CultureInfo.InvariantCulture, "PBO: {0} • {1}", st.PboEnvelope.Mode, st.Hardware.IsX3d ? "V-Cache Guard" : "AM5 Watchdog");
-                _heroThermal.AccentColor = DarkTheme.AccentPurple;
+                _heroThermal.ValueText = string.Format(CultureInfo.InvariantCulture, "{0:F0}°C Cap", st.Hardware.EffectiveMaxTempC);
+                if (pptBypassed)
+                {
+                    _heroThermal.SubText = "PPT: Auto (Full Board) • Cap Unlocked";
+                    _heroThermal.AccentColor = DarkTheme.AccentGreen;
+                }
+                else if (st.PboEnvelope.Ppt.HasValue && st.PboEnvelope.Ppt.Value > 0)
+                {
+                    int tdcVal = st.PboEnvelope.Tdc.HasValue ? st.PboEnvelope.Tdc.Value : 0;
+                    int edcVal = st.PboEnvelope.Edc.HasValue ? st.PboEnvelope.Edc.Value : 0;
+                    if (showPptUnlock)
+                    {
+                        _heroThermal.SubText = IsExpertMode()
+                            ? string.Format(CultureInfo.InvariantCulture, "Thermal Cap: {0}W PPT • Auto TDC/EDC", st.PboEnvelope.Ppt.Value)
+                            : string.Format(CultureInfo.InvariantCulture, "Thermal Cap: {0}W Limit • Auto Board", st.PboEnvelope.Ppt.Value);
+                    }
+                    else if (tdcVal <= 0 && edcVal <= 0)
+                    {
+                        _heroThermal.SubText = IsExpertMode()
+                            ? string.Format(CultureInfo.InvariantCulture, "{0} • {1}W PPT • Auto TDC/EDC", st.PboEnvelope.Mode, st.PboEnvelope.Ppt.Value)
+                            : string.Format(CultureInfo.InvariantCulture, "{0} • {1}W Limit • Auto Board", st.PboEnvelope.Mode, st.PboEnvelope.Ppt.Value);
+                    }
+                    else
+                    {
+                        _heroThermal.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0} • {1}W / {2} / {3}",
+                            st.PboEnvelope.Mode,
+                            st.PboEnvelope.Ppt.Value,
+                            tdcVal > 0 ? (tdcVal.ToString(CultureInfo.InvariantCulture) + "A") : "Auto",
+                            edcVal > 0 ? (edcVal.ToString(CultureInfo.InvariantCulture) + "A") : "Auto");
+                    }
+                    _heroThermal.AccentColor = showPptUnlock ? DarkTheme.AccentAmber : DarkTheme.AccentPurple;
+                }
+                else
+                {
+                    _heroThermal.SubText = string.Format(CultureInfo.InvariantCulture, "PBO: {0} • {1}", st.PboEnvelope.Mode, st.Hardware.IsX3d ? "V-Cache Guard" : "AM5 Watchdog");
+                    _heroThermal.AccentColor = DarkTheme.AccentPurple;
+                }
             }
 
             // Hero Card 4: Stability
-            _heroProfile.ValueText = string.IsNullOrEmpty(st.ProfileName) ? "Ready" : st.ProfileName;
-            bool isEclkProfile = st.SiliconLottery.IsEclkOverclock || (st.Hardware.BclkMhz > 100.5 && isCompleted);
-            if (isEclkProfile)
+            if (isCpuMismatch)
             {
-                double displayBclk = (st.SiliconLottery.BclkMhz.HasValue && st.SiliconLottery.BclkMhz.Value >= 95.0)
-                    ? st.SiliconLottery.BclkMhz.Value
-                    : st.Hardware.BclkMhz;
-                if (st.Hardware.TruePeakFmaxMhz > 0)
-                {
-                    _heroProfile.SubText = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "eCLK {0:F1} MHz • {1} MHz • {2:F2}h",
-                        displayBclk,
-                        st.Hardware.TruePeakFmaxMhz,
-                        st.SoakHours);
-                }
-                else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) &&
-                         st.SiliconLottery.Tier.IndexOf("Bronze", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    _heroProfile.SubText = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "{0} • {1:F2}h",
-                        st.SiliconLottery.Tier,
-                        st.SoakHours);
-                }
-                else
-                {
-                    _heroProfile.SubText = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "eCLK {0:F1} MHz • {1:F2}h soak",
-                        displayBclk,
-                        st.SoakHours);
-                }
-            }
-            else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
-            {
-                _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
-            }
-            else if (st.HasState)
-            {
-                _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "Status: {0} • {1:F2}h soak", st.Status, st.SoakHours);
+                _heroProfile.ValueText = "New CPU";
+                _heroProfile.SubText = "Old tunes saved in Profiles";
+                _heroProfile.AccentColor = DarkTheme.AccentCyan;
             }
             else
             {
-                _heroProfile.SubText = "Start in Tune tab";
+                _heroProfile.ValueText = string.IsNullOrEmpty(st.ProfileName) ? "Ready" : st.ProfileName;
+                _heroProfile.AccentColor = DarkTheme.AccentAmber;
+                bool isEclkProfile = st.SiliconLottery.IsEclkOverclock || (st.Hardware.BclkMhz > 100.5 && isCompleted);
+                if (isEclkProfile)
+                {
+                    double displayBclk = (st.SiliconLottery.BclkMhz.HasValue && st.SiliconLottery.BclkMhz.Value >= 95.0)
+                        ? st.SiliconLottery.BclkMhz.Value
+                        : st.Hardware.BclkMhz;
+                    if (st.Hardware.TruePeakFmaxMhz > 0)
+                    {
+                        _heroProfile.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "eCLK {0:F1} MHz • {1} MHz • {2:F2}h",
+                            displayBclk,
+                            st.Hardware.TruePeakFmaxMhz,
+                            st.SoakHours);
+                    }
+                    else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) &&
+                             st.SiliconLottery.Tier.IndexOf("Bronze", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        _heroProfile.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0} • {1:F2}h",
+                            st.SiliconLottery.Tier,
+                            st.SoakHours);
+                    }
+                    else
+                    {
+                        _heroProfile.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "eCLK {0:F1} MHz • {1:F2}h soak",
+                            displayBclk,
+                            st.SoakHours);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
+                {
+                    _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
+                }
+                else if (st.HasState)
+                {
+                    _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "Status: {0} • {1:F2}h soak", st.Status, st.SoakHours);
+                }
+                else
+                {
+                    _heroProfile.SubText = "Start in Tune tab";
+                }
             }
 
             _heroCoAvg.Invalidate();
@@ -6194,21 +6434,30 @@ namespace Undervolty.App
             _heroProfile.Invalidate();
 
             string activeProfBadge = string.Empty;
-            if (!string.IsNullOrEmpty(_snapshot.ActiveSavedProfileName))
+            if (!isCpuMismatch && !string.IsNullOrEmpty(_snapshot.ActiveSavedProfileName))
             {
                 activeProfBadge = _snapshot.ActiveSavedProfileBclk.HasValue && Math.Abs(_snapshot.ActiveSavedProfileBclk.Value - 100.0) >= 0.05
                     ? string.Format(CultureInfo.InvariantCulture, "{0} • {1:F1} MHz", _snapshot.ActiveSavedProfileName, _snapshot.ActiveSavedProfileBclk.Value)
                     : _snapshot.ActiveSavedProfileName;
             }
-            bool matrixStockZero = _previewStockZero || isAborted || (!isCompleted && !st.IsSampleShowcase);
+            bool matrixStockZero = isCpuMismatch || _previewStockZero || isAborted || (!isCompleted && !st.IsSampleShowcase);
             _coreMatrix.SimpleMode = !IsExpertMode();
-            _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, matrixStockZero, activeProfBadge);
+            if (isCpuMismatch)
+            {
+                bool liveMultiCcd = _snapshot.LiveCpu != null && _snapshot.LiveCpu.Ccds > 1;
+                bool liveX3d = _snapshot.LiveCpu != null && _snapshot.LiveCpu.IsX3d;
+                _coreMatrix.SetData(new List<CoreRecord>(), 0, _pendingCoreAdjust, liveMultiCcd, liveX3d, true, string.Empty);
+            }
+            else
+            {
+                _coreMatrix.SetData(st.Cores, _pendingSafetyAddCo, _pendingCoreAdjust, st.Hardware.Ccds > 1, st.Hardware.IsX3d, matrixStockZero, activeProfBadge);
+            }
 
-            bool hasPending = HasPendingCurveChanges();
-            bool canApplyCurve = _previewStockZero
+            bool hasPending = !isCpuMismatch && HasPendingCurveChanges();
+            bool canApplyCurve = !isCpuMismatch && (_previewStockZero
                 ? (st.HasState || st.IsSampleShowcase)
-                : ((isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0);
-            bool startupActive = _snapshot != null && _snapshot.StartupAutoApplyEffective;
+                : ((isCompleted || st.IsSampleShowcase) && st.Cores.Count > 0));
+            bool startupActive = !isCpuMismatch && _snapshot != null && _snapshot.StartupAutoApplyEffective;
 
             if (isAborted && !_previewStockZero)
             {
@@ -6280,6 +6529,12 @@ namespace Undervolty.App
             {
                 _lblFooterStatus.Text = "Complete a tune first to unlock your undervolt.";
                 _lblFooterStatus.ForeColor = DarkTheme.TextSecondary;
+                return;
+            }
+            if (StateService.IsCpuMismatchWithSavedState(_snapshot) || IsCpuUpgradeWizardMode())
+            {
+                _lblFooterStatus.Text = "New CPU installed — click 'New CPU Setup' to check BIOS & start tuning.";
+                _lblFooterStatus.ForeColor = DarkTheme.AccentAmber;
                 return;
             }
             UndervoltyState st = _snapshot.State;
@@ -7217,12 +7472,52 @@ namespace Undervolty.App
         private void UpdateFreshInstallBannerVisibility()
         {
             if (_freshRestoreBanner == null || _dialCard == null || _snapshot == null) return;
+            bool isCpuUpgrade = IsCpuUpgradeWizardMode();
             bool showFresh = !_snapshot.State.HasState && !_snapshot.State.IsSampleShowcase;
-            bool showAborted = !showFresh && !_snapshot.State.IsSampleShowcase &&
+            bool showUpgradeBanner = isCpuUpgrade;
+            bool showAborted = !showFresh && !showUpgradeBanner && !_snapshot.State.IsSampleShowcase &&
                 _snapshot.State.HasState &&
                 _snapshot.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
 
-            _freshRestoreBanner.Visible = showFresh;
+            _freshBannerOpensUpgradeWizard = showUpgradeBanner;
+            _freshRestoreBanner.Visible = showFresh || showUpgradeBanner;
+            if (showUpgradeBanner)
+            {
+                string liveCpuShort = (_snapshot.LiveCpu != null && !string.IsNullOrEmpty(_snapshot.LiveCpu.CpuName))
+                    ? FormatShortCpuName(_snapshot.LiveCpu.CpuName)
+                    : "New CPU";
+                string prevCpuShort = GetPreviousCpuShortName();
+                _lblFreshTitle.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "New CPU Detected: {0} — Setup & Fresh Tune Needed",
+                    liveCpuShort);
+                _lblFreshTitle.ForeColor = DarkTheme.AccentAmber;
+                _lblFreshSub.Text = !string.IsNullOrEmpty(prevCpuShort)
+                    ? string.Format(CultureInfo.InvariantCulture, "CPU safely at stock CO = 0. Your {0} tunes are preserved in Profiles.", prevCpuShort)
+                    : "CPU safely at stock CO = 0. Run New CPU Setup to check BIOS & tune.";
+                _lblFreshSub.ForeColor = DarkTheme.TextPrimary;
+                _btnFreshCheckCloud.Text = "▶ Run New CPU Setup";
+                _btnFreshCheckCloud.AccentColor = DarkTheme.AccentAmber;
+                _btnFreshImport.Text = "Check Cloud Backup";
+                _btnFreshImport.AccentColor = DarkTheme.AccentCyan;
+                _freshRestoreBanner.Invalidate();
+            }
+            else if (showFresh)
+            {
+                _lblFreshTitle.Text = "Fresh Install Detected — Restore Your Previous AM5 Tune?";
+                _lblFreshTitle.ForeColor = DarkTheme.TextPrimary;
+                if (_detectedPortableFolders == null || _detectedPortableFolders.Count == 0)
+                {
+                    _lblFreshSub.Text = "Check your anonymous Cloud Backup (Motherboard + CPU) or import a portable Undervolty folder.";
+                    _lblFreshSub.ForeColor = DarkTheme.TextSecondary;
+                }
+                _btnFreshCheckCloud.Text = "Check Cloud Backup";
+                _btnFreshCheckCloud.AccentColor = DarkTheme.AccentCyan;
+                _btnFreshImport.Text = "Import Portable Tune...";
+                _btnFreshImport.AccentColor = DarkTheme.AccentGreen;
+                _freshRestoreBanner.Invalidate();
+            }
+
             _abortedBannerActive = showAborted;
             if (_abortedBanner != null)
             {
@@ -7252,9 +7547,9 @@ namespace Undervolty.App
                     _abortedBanner.Invalidate();
                 }
             }
-            _dialCard.Visible = (!showFresh && !showAborted);
+            _dialCard.Visible = (!showFresh && !showUpgradeBanner && !showAborted);
 
-            if (showFresh && !_portableScanStarted)
+            if (showFresh && !showUpgradeBanner && !_portableScanStarted)
             {
                 _portableScanStarted = true;
                 string dataRoot = _snapshot.DataRoot;
@@ -8073,19 +8368,29 @@ namespace Undervolty.App
             UndervoltyState st = _snapshot.State;
             BiosGuideInfo guide = _snapshot.BiosGuide;
             HardwareAdvisorReport adv = _snapshot.AdvisorReport ?? HardwareAdvisor.BuildReport(_snapshot, _uiPrefs, false);
+            bool isCpuMismatchTab3 = StateService.IsCpuMismatchWithSavedState(_snapshot);
 
-            string boardName = !string.IsNullOrEmpty(st.Hardware.MbName)
+            string boardName = !isCpuMismatchTab3 && !string.IsNullOrEmpty(st.Hardware.MbName)
                 ? st.Hardware.MbName
-                : (adv != null && !string.IsNullOrEmpty(adv.MbName) ? adv.MbName : "AM5 Motherboard");
+                : (adv != null && !string.IsNullOrEmpty(adv.MbName) ? adv.MbName
+                    : (_snapshot.LiveCpu != null && !string.IsNullOrEmpty(_snapshot.LiveCpu.MbName) ? _snapshot.LiveCpu.MbName : "AM5 Motherboard"));
+            string biosVerTab3 = !isCpuMismatchTab3 && !string.IsNullOrEmpty(st.Hardware.BiosVersion)
+                ? st.Hardware.BiosVersion
+                : (_snapshot.LiveCpu != null && !string.IsNullOrEmpty(_snapshot.LiveCpu.BiosVersion) ? _snapshot.LiveCpu.BiosVersion : "Auto");
+            double capTempTab3 = isCpuMismatchTab3
+                ? (_snapshot.LiveCpu != null && _snapshot.LiveCpu.IsX3d
+                    ? (string.Equals(_snapshot.LiveCpu.ArchGeneration, "Zen4", StringComparison.OrdinalIgnoreCase) ? 87.0 : 90.0)
+                    : 92.0)
+                : st.Hardware.EffectiveMaxTempC;
             string boardLine = string.Format(
                 CultureInfo.InvariantCulture,
                 "{0}  •  BIOS {1}  •  Thermal Cap {2:F0}°C",
                 boardName,
-                string.IsNullOrEmpty(st.Hardware.BiosVersion) ? "Auto" : st.Hardware.BiosVersion,
-                st.Hardware.EffectiveMaxTempC);
+                biosVerTab3,
+                capTempTab3);
 
-            bool isCompletedTab3 = st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
-            bool hasVerifiedCo = (isCompletedTab3 || st.IsSampleShowcase) && st.Cores.Count > 0;
+            bool isCompletedTab3 = !isCpuMismatchTab3 && st.HasState && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool hasVerifiedCo = !isCpuMismatchTab3 && (isCompletedTab3 || st.IsSampleShowcase) && st.Cores.Count > 0;
             string coSummaryText;
             string pboSummaryText;
 

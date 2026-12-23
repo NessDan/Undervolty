@@ -627,6 +627,40 @@ namespace Undervolty.App
             AppSnapshot snap = _latestSnapshot;
             if (snap == null) return;
 
+            bool cpuUpgradeActive = (StateService.IsCpuMismatchWithSavedState(snap) || snap.IsCpuUpgradePending) && !snap.IsRunActive;
+            if (cpuUpgradeActive)
+            {
+                UiPreferences trayPrefs = StateService.LoadUiPreferences(snap.StateDir);
+                string liveCpuKey = StateService.ComputeCpuOnboardingKey(snap.LiveCpu);
+                bool dismissedForNewCpu = trayPrefs != null &&
+                    trayPrefs.OnboardingDismissed &&
+                    !string.IsNullOrEmpty(trayPrefs.OnboardingDismissedCpuKey) &&
+                    !string.IsNullOrEmpty(liveCpuKey) &&
+                    string.Equals(trayPrefs.OnboardingDismissedCpuKey, liveCpuKey, StringComparison.OrdinalIgnoreCase);
+                if (!dismissedForNewCpu)
+                {
+                    try
+                    {
+                        string shortNewCpu = (snap.LiveCpu != null && !string.IsNullOrEmpty(snap.LiveCpu.CpuName))
+                            ? snap.LiveCpu.CpuName.Replace("AMD ", string.Empty).Replace(" Processor", string.Empty)
+                            : "New AM5 CPU";
+                        _notifyIcon.ShowBalloonTip(
+                            8000,
+                            "Undervolty — New CPU Detected",
+                            string.Format(
+                                CultureInfo.InvariantCulture,
+                                "{0} detected! Previous CPU tune paused safely at CO = 0. Guided Setup opened for your new processor.",
+                                shortNewCpu),
+                            ToolTipIcon.Info);
+                    }
+                    catch
+                    {
+                    }
+                    OpenMainWindow();
+                    return;
+                }
+            }
+
             if (StateService.ShouldAutoShowCrashDialog(snap))
             {
                 try
@@ -812,17 +846,22 @@ namespace Undervolty.App
         private void SyncMenuFromSnapshot(AppSnapshot snap)
         {
             if (snap == null) return;
-            string cpu = snap.State.HasState ? snap.State.Hardware.CpuName : snap.LiveCpu.CpuName;
+            bool isCpuMismatch = StateService.IsCpuMismatchWithSavedState(snap);
+            string cpu = (!isCpuMismatch && snap.State.HasState) ? snap.State.Hardware.CpuName : snap.LiveCpu.CpuName;
             if (string.IsNullOrEmpty(cpu)) cpu = "AMD Ryzen AM5";
             cpu = cpu.Replace(" Processor", string.Empty);
             if (cpu.Length > 28) cpu = cpu.Substring(0, 28);
             string verTag = StateService.GetAppVersionTag();
             _hdrCpuItem.Text = string.Format(CultureInfo.InvariantCulture, "{0}  •  {1}", verTag, cpu);
 
-            bool isCompleted = snap.State.HasState && string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
-            bool isAborted = snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+            bool isCompleted = !isCpuMismatch && snap.State.HasState && string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+            bool isAborted = !isCpuMismatch && snap.State.HasState && snap.State.Status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
 
-            if (isCompleted && snap.State.Cores.Count > 0)
+            if (isCpuMismatch || snap.HealthState == TrayHealthState.CpuChanged)
+            {
+                _hdrCoItem.Text = "Status: NEW CPU DETECTED (CO=0 Safe)";
+            }
+            else if (isCompleted && snap.State.Cores.Count > 0)
             {
                 double sum = 0.0;
                 for (int i = 0; i < snap.State.Cores.Count; i++) sum += snap.State.Cores[i].FinalRecommendedCo;
@@ -849,13 +888,13 @@ namespace Undervolty.App
                 _marginItems[i].Checked = (isCompleted && snap.State.UserSafetyAddCo == margins[i]);
                 _marginItems[i].Enabled = isCompleted;
             }
-            _pauseStockItem.Enabled = snap.State.HasState;
+            _pauseStockItem.Enabled = !isCpuMismatch && snap.State.HasState;
             RebuildSwitchProfileSubmenu(snap);
 
             _uiPrefs = StateService.LoadUiPreferences(snap.StateDir);
             SyncWindowBehaviorMenu();
 
-            bool canToggleStartup = snap.HasApplyScript || snap.StartupAutoApplyEffective;
+            bool canToggleStartup = !isCpuMismatch && (snap.HasApplyScript || snap.StartupAutoApplyEffective);
             _startupToggleItem.Enabled = canToggleStartup;
             _startupToggleItem.Checked = snap.StartupAutoApplyEffective;
             _startupToggleItem.Text = snap.StartupAutoApplyEffective

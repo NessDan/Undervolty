@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v3.1.1";
+            if (v == null) return "v3.1.2";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -1256,7 +1256,17 @@ namespace Undervolty.App
                 {
                     BackfillLiveMetadataIntoHardware(snap.State.Hardware, snap.LiveCpu);
                 }
-                snap.BiosGuide = ResolveVendorBiosGuide(snap.State.Hardware.MbVendor, snap.State.Hardware.MbName);
+                if (IsCpuMismatchWithSavedState(snap))
+                {
+                    string guideVendor = !string.IsNullOrEmpty(snap.LiveCpu.MbVendor) ? snap.LiveCpu.MbVendor : snap.State.Hardware.MbVendor;
+                    string guideBoard = !string.IsNullOrEmpty(snap.LiveCpu.MbName) ? snap.LiveCpu.MbName : snap.State.Hardware.MbName;
+                    snap.BiosGuide = ResolveVendorBiosGuide(guideVendor, guideBoard);
+                    snap.HasApplyScript = false;
+                }
+                else
+                {
+                    snap.BiosGuide = ResolveVendorBiosGuide(snap.State.Hardware.MbVendor, snap.State.Hardware.MbName);
+                }
                 MarkActiveSavedProfile(snap);
             }
             else
@@ -1276,10 +1286,14 @@ namespace Undervolty.App
                 BackfillLiveMetadataIntoHardware(snap.State.Hardware, snap.LiveCpu);
             }
 
-            // Determine Startup Auto-Apply effective status & overall tray health state
+            // Determine Startup Auto-Apply effective status & CPU-upgrade context
+            DetectCpuUpgradeContext(snap);
             bool bootInstalled = snap.BootMeta.Installed &&
                                  !string.Equals(snap.BootMeta.Status, "DISABLED_CPU_CHANGED", StringComparison.OrdinalIgnoreCase);
-            snap.StartupAutoApplyEffective = bootInstalled && snap.TaskManagerStartupApproved;
+            snap.StartupAutoApplyEffective = bootInstalled &&
+                                             snap.TaskManagerStartupApproved &&
+                                             !IsCpuMismatchWithSavedState(snap) &&
+                                             !snap.IsCpuUpgradePending;
 
             ComputeNextRecommendedProfile(snap);
             ComputeHealthState(snap);
@@ -1560,9 +1574,181 @@ namespace Undervolty.App
             return 0;
         }
 
+        public static string ComputeCpuOnboardingKey(CpuIdentity cpu)
+        {
+            if (cpu == null)
+            {
+                return string.Empty;
+            }
+            string cpuid8 = NormalizeCpuid8(cpu.Cpuid);
+            string cpuNorm = NormalizeWhitespace(cpu.CpuName).ToUpperInvariant();
+            if (string.IsNullOrEmpty(cpuid8) && string.IsNullOrEmpty(cpuNorm))
+            {
+                return string.Empty;
+            }
+            return cpuid8 + "|" + cpuNorm;
+        }
+
+        public static bool IsCpuMismatchWithSavedState(AppSnapshot snap)
+        {
+            if (snap == null || snap.State == null || !snap.State.HasState)
+            {
+                return false;
+            }
+            return snap.CpuMatch != null && !snap.CpuMatch.Matches;
+        }
+
+        public static void DetectCpuUpgradeContext(AppSnapshot snap)
+        {
+            if (snap == null)
+            {
+                return;
+            }
+            snap.IsCpuUpgradePending = false;
+            snap.PreviousCpuName = string.Empty;
+
+            bool explicitMismatch = snap.State != null && snap.State.HasState && snap.CpuMatch != null && !snap.CpuMatch.Matches;
+            if (snap.State != null && snap.State.IsSampleShowcase && !explicitMismatch)
+            {
+                return;
+            }
+            if (snap.IsRunActive && !explicitMismatch)
+            {
+                return;
+            }
+            if (snap.State != null && snap.State.HasState && snap.CpuMatch != null && snap.CpuMatch.Matches &&
+                (string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(snap.State.Status, "PAUSED", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(snap.State.Status, "RUNNING", StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            if (explicitMismatch)
+            {
+                snap.IsCpuUpgradePending = true;
+                snap.PreviousCpuName = (snap.State.Hardware != null && !string.IsNullOrEmpty(snap.State.Hardware.CpuName))
+                    ? snap.State.Hardware.CpuName
+                    : string.Empty;
+                return;
+            }
+
+            if (snap.LiveCpu == null || string.IsNullOrEmpty(snap.LiveCpu.CpuName))
+            {
+                return;
+            }
+
+            if (snap.BootMeta != null && snap.BootMeta.Exists && !string.IsNullOrEmpty(snap.BootMeta.CpuName))
+            {
+                HardwareInfo bootHw = new HardwareInfo
+                {
+                    CpuName = snap.BootMeta.CpuName,
+                    Cpuid = snap.BootMeta.Cpuid,
+                    PhysicalCores = snap.BootMeta.PhysicalCores
+                };
+                if (!CompareCpuIdentity(bootHw, snap.LiveCpu).Matches)
+                {
+                    snap.IsCpuUpgradePending = true;
+                    snap.PreviousCpuName = snap.BootMeta.CpuName;
+                    return;
+                }
+            }
+
+            if (snap.SavedProfiles != null && snap.SavedProfiles.Count > 0)
+            {
+                bool anyLiveProfile = false;
+                string otherCpu = string.Empty;
+                for (int i = 0; i < snap.SavedProfiles.Count; i++)
+                {
+                    SavedProfileEntry p = snap.SavedProfiles[i];
+                    if (p == null) continue;
+                    if (p.MatchesLiveCpu)
+                    {
+                        anyLiveProfile = true;
+                        break;
+                    }
+                    if (string.IsNullOrEmpty(otherCpu) && !string.IsNullOrEmpty(p.CpuName))
+                    {
+                        otherCpu = p.CpuName;
+                    }
+                }
+                if (!anyLiveProfile && !string.IsNullOrEmpty(otherCpu))
+                {
+                    snap.IsCpuUpgradePending = true;
+                    snap.PreviousCpuName = otherCpu;
+                    return;
+                }
+            }
+
+            if (snap.RunHistory != null && snap.RunHistory.Count > 0)
+            {
+                bool anyLiveHist = false;
+                string otherHistCpu = string.Empty;
+                for (int i = 0; i < snap.RunHistory.Count; i++)
+                {
+                    RunHistoryEntry h = snap.RunHistory[i];
+                    if (h == null || string.IsNullOrEmpty(h.CpuName)) continue;
+                    HardwareInfo histHw = new HardwareInfo
+                    {
+                        CpuName = h.CpuName,
+                        Cpuid = h.Cpuid,
+                        PhysicalCores = h.PhysicalCores
+                    };
+                    if (CompareCpuIdentity(histHw, snap.LiveCpu).Matches)
+                    {
+                        anyLiveHist = true;
+                        break;
+                    }
+                    if (string.IsNullOrEmpty(otherHistCpu))
+                    {
+                        otherHistCpu = h.CpuName;
+                    }
+                }
+                if (!anyLiveHist && !string.IsNullOrEmpty(otherHistCpu))
+                {
+                    snap.IsCpuUpgradePending = true;
+                    snap.PreviousCpuName = otherHistCpu;
+                }
+            }
+        }
+
+        public static bool IsCrashAlertForDifferentCpu(AppSnapshot snap)
+        {
+            if (snap == null)
+            {
+                return false;
+            }
+            if (IsCpuMismatchWithSavedState(snap))
+            {
+                return true;
+            }
+            if (snap.State != null && snap.State.HasState && snap.CpuMatch != null && !snap.CpuMatch.Matches)
+            {
+                return true;
+            }
+            if (snap.CrashAlert != null && snap.CrashAlert.Exists &&
+                !string.IsNullOrEmpty(snap.CrashAlert.CpuName) &&
+                snap.LiveCpu != null && !string.IsNullOrEmpty(snap.LiveCpu.CpuName))
+            {
+                HardwareInfo alertHw = new HardwareInfo { CpuName = snap.CrashAlert.CpuName };
+                if (!CompareCpuIdentity(alertHw, snap.LiveCpu).Matches)
+                {
+                    return true;
+                }
+            }
+            bool bootCpuChanged = (snap.BootGuard != null && string.Equals(snap.BootGuard.Status, "CPU_CHANGED", StringComparison.OrdinalIgnoreCase)) ||
+                                  (snap.BootMeta != null && string.Equals(snap.BootMeta.Status, "DISABLED_CPU_CHANGED", StringComparison.OrdinalIgnoreCase));
+            if (bootCpuChanged && (snap.State == null || !snap.State.HasState || (snap.CpuMatch != null && !snap.CpuMatch.Matches)))
+            {
+                return true;
+            }
+            return false;
+        }
+
         public static bool ShouldAutoShowCrashDialog(AppSnapshot snap)
         {
             if (snap == null) return false;
+            if (IsCrashAlertForDifferentCpu(snap)) return false;
             if (snap.CrashAlert != null && snap.CrashAlert.Exists)
             {
                 return snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged;
@@ -1578,6 +1764,7 @@ namespace Undervolty.App
         public static bool IsCrashHoldActive(AppSnapshot snap)
         {
             if (snap == null) return false;
+            if (IsCrashAlertForDifferentCpu(snap)) return false;
             if (snap.CrashAlert != null && snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged)
             {
                 return true;
@@ -1632,16 +1819,31 @@ namespace Undervolty.App
                                 string.Equals(snap.BootGuard.Status, "POST_CRASH_HOLD", StringComparison.OrdinalIgnoreCase);
             bool guardCpuChanged = string.Equals(snap.BootGuard.Status, "CPU_CHANGED", StringComparison.OrdinalIgnoreCase) ||
                                    string.Equals(snap.BootMeta.Status, "DISABLED_CPU_CHANGED", StringComparison.OrdinalIgnoreCase);
+            bool stateCpuMismatch = snap.State != null && snap.State.HasState && snap.CpuMatch != null && !snap.CpuMatch.Matches;
+            bool guardCpuChangedActive = !snap.IsRunActive && guardCpuChanged && (snap.State == null || !snap.State.HasState || stateCpuMismatch);
+            bool cpuUpgradeActive = !snap.IsRunActive && (guardCpuChangedActive || stateCpuMismatch || snap.IsCpuUpgradePending);
 
-            if ((snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged) || guardTripped)
+            if (snap.IsRunActive && !stateCpuMismatch)
             {
-                snap.HealthState = TrayHealthState.WarningCrashHold;
-                snap.HealthBadgeText = "POST-CRASH HOLD (CO=0)";
+                snap.HealthState = TrayHealthState.Running;
+                if (IsRapidCooldownStage(ResolveDisplayStageLabel(snap)))
+                {
+                    snap.HealthBadgeText = "COOLDOWN (CO=0)";
+                }
+                else
+                {
+                    snap.HealthBadgeText = string.Format(CultureInfo.InvariantCulture, "TUNING ({0:F0}%)", snap.State.Progress.PercentComplete);
+                }
             }
-            else if (guardCpuChanged || (snap.State.HasState && !snap.CpuMatch.Matches))
+            else if (cpuUpgradeActive)
             {
                 snap.HealthState = TrayHealthState.CpuChanged;
                 snap.HealthBadgeText = "NEW CPU DETECTED";
+            }
+            else if (((snap.CrashAlert.Active && !snap.CrashAlert.Acknowledged) || guardTripped) && !IsCrashAlertForDifferentCpu(snap))
+            {
+                snap.HealthState = TrayHealthState.WarningCrashHold;
+                snap.HealthBadgeText = "POST-CRASH HOLD (CO=0)";
             }
             else if (snap.IsRunActive)
             {
@@ -3219,6 +3421,7 @@ namespace Undervolty.App
             prefs.CloseAction = NormalizeCloseAction(GetString(d, "closeAction", UiPreferences.CloseActionAsk));
             prefs.ExperienceMode = NormalizeExperienceMode(GetString(d, "experienceMode", UiPreferences.ExperienceModeSimple));
             prefs.OnboardingDismissed = GetBool(d, "onboardingDismissed", false);
+            prefs.OnboardingDismissedCpuKey = GetString(d, "onboardingDismissedCpuKey", string.Empty);
             prefs.IgnoreThermalPptCapOnApply = GetBool(d, "ignoreThermalPptCapOnApply", false);
             return prefs;
         }
@@ -3232,6 +3435,7 @@ namespace Undervolty.App
                 normalized.CloseAction = NormalizeCloseAction(prefs.CloseAction);
                 normalized.ExperienceMode = NormalizeExperienceMode(prefs.ExperienceMode);
                 normalized.OnboardingDismissed = prefs.OnboardingDismissed;
+                normalized.OnboardingDismissedCpuKey = (prefs.OnboardingDismissedCpuKey ?? string.Empty).Trim();
                 normalized.IgnoreThermalPptCapOnApply = prefs.IgnoreThermalPptCapOnApply;
             }
 
@@ -3242,6 +3446,10 @@ namespace Undervolty.App
                 data["closeAction"] = normalized.CloseAction;
                 data["experienceMode"] = normalized.ExperienceMode;
                 data["onboardingDismissed"] = normalized.OnboardingDismissed;
+                if (!string.IsNullOrEmpty(normalized.OnboardingDismissedCpuKey))
+                {
+                    data["onboardingDismissedCpuKey"] = normalized.OnboardingDismissedCpuKey;
+                }
                 data["ignoreThermalPptCapOnApply"] = normalized.IgnoreThermalPptCapOnApply;
                 data["updatedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
                 string json = CreateSerializer().Serialize(data);
