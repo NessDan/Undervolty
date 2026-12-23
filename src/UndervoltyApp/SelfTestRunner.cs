@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.1.3.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.1.3", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.3", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.3 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.3 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.3", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.1.4.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.1.4", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.4", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.4 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.4 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.4", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -3268,6 +3268,141 @@ namespace Undervolty.App
                 check(v312DiskAutoOpenOk, "v312_cpu_upgrade_disk_auto_open_overrides_legacy_dismiss");
                 check(v312SkipGateOk, "v312_cpu_upgrade_skip_gate_dialog_and_gdi");
                 check(v312WizardAndTab0Ok && gdiUpgFormDelta <= 4, "v312_cpu_upgrade_wizard_steps_and_tab0_safety");
+
+                // 45. v3.1.4 Live SMU FMax PBO +200 MHz detection, 4800 RAM / non-zero CO warning parity, & 1:1 Expert Tab 3 badge invariant
+                int stock9950Ceil;
+                int stock8400Ceil;
+                int stock9800Ceil;
+                bool fmaxHelperOk =
+                    HardwareAdvisor.IsPboFmaxBoostOverrideActive("AMD Ryzen 9 9950X3D 16-Core Processor", true, 5950, out stock9950Ceil) &&
+                    stock9950Ceil == 5750 &&
+                    !HardwareAdvisor.IsPboFmaxBoostOverrideActive("AMD Ryzen 9 9950X3D 16-Core Processor", true, 5750, out stock9950Ceil) &&
+                    HardwareAdvisor.IsPboFmaxBoostOverrideActive("AMD Ryzen 5 8400F 6-Core Processor", true, 4950, out stock8400Ceil) &&
+                    stock8400Ceil == 4750 &&
+                    !HardwareAdvisor.IsPboFmaxBoostOverrideActive("AMD Ryzen 5 8400F 6-Core Processor", true, 4750, out stock8400Ceil) &&
+                    HardwareAdvisor.IsPboFmaxBoostOverrideActive("AMD Ryzen 7 9800X3D 8-Core Processor", true, 5450, out stock9800Ceil) &&
+                    stock9800Ceil == 5250;
+
+                // 45a. Paused 9950X3D with live FMax 5950 (+200) despite configuredPpt=170 <= fusedPpt=225
+                AppSnapshot snap9950PausedBoost = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2100.0, 1.20, 2, 64, 6000, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                snap9950PausedBoost.State.HasState = true;
+                snap9950PausedBoost.State.Status = "PAUSED";
+                snap9950PausedBoost.State.Hardware.InitialFmaxMhz = 5950;
+                snap9950PausedBoost.State.Hardware.FusedPowerLimitW = 225;
+                snap9950PausedBoost.State.Hardware.ConfiguredPowerLimitW = 170;
+                snap9950PausedBoost.LiveCpu.InitialFmaxMhz = 5950;
+                snap9950PausedBoost.LiveCpu.FusedPowerLimitW = 225;
+                snap9950PausedBoost.LiveCpu.ConfiguredPowerLimitW = 170;
+                snap9950PausedBoost.State.PboEnvelope.FmaxMhz = 5950;
+                HardwareAdvisorReport rep9950PausedBoost = HardwareAdvisor.BuildReport(snap9950PausedBoost, v3ExpertPrefs, false);
+                OnboardingChecklistStep s9950PausedPbo = FindOnboardingStep(rep9950PausedBoost, HardwareAdvisor.StepIdPboBoost);
+                AdvisorUnlockItem u9950PausedPbo = rep9950PausedBoost.FindUnlock(HardwareAdvisor.UnlockIdPboPower);
+
+                // 45b. Paused 9800X3D with live FMax 5450 (+200) -> 0 BIOS fixes needed, Setup Guide calm, Expert Tab 3 clean
+                AppSnapshot snap9800PausedBoost = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 7 9800X3D 8-Core Processor", "Zen5", true, 1, 8,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.20, 2, 32, 6000, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                snap9800PausedBoost.State.HasState = true;
+                snap9800PausedBoost.State.Status = "PAUSED";
+                snap9800PausedBoost.State.Hardware.InitialFmaxMhz = 5450;
+                snap9800PausedBoost.State.Hardware.FusedPowerLimitW = 162;
+                snap9800PausedBoost.State.Hardware.ConfiguredPowerLimitW = 120;
+                snap9800PausedBoost.LiveCpu.InitialFmaxMhz = 5450;
+                snap9800PausedBoost.LiveCpu.FusedPowerLimitW = 162;
+                snap9800PausedBoost.LiveCpu.ConfiguredPowerLimitW = 120;
+                snap9800PausedBoost.AdvisorReport = HardwareAdvisor.BuildReport(snap9800PausedBoost, v3ExpertPrefs, false);
+
+                // 45c. Stock 5750 MHz 9950X3D (NeedsAnyBiosChange=true from optional opportunities, 0 StatusWarning unlocks)
+                AppSnapshot snap9950StockNoWarn = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2100.0, 1.20, 2, 64, 6000, false, true, false,
+                    "BIOS_Current", null, 90.0);
+                snap9950StockNoWarn.State.Hardware.InitialFmaxMhz = 5750;
+                snap9950StockNoWarn.LiveCpu.InitialFmaxMhz = 5750;
+                snap9950StockNoWarn.AdvisorReport = HardwareAdvisor.BuildReport(snap9950StockNoWarn, v3ExpertPrefs, false);
+
+                // 45d. Slow 4800 RAM (EXPO off) -> StatusWarning + BIOS & Unlocks !
+                AdvisorUnlockItem uBegRamWarn = rep9950Beg.FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
+
+                // 45e. Non-zero initial BIOS CO before tuning -> bios_co_nonzero StatusWarning + BIOS & Unlocks !
+                AppSnapshot snapNonZeroCo = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 7 9800X3D 8-Core Processor", "Zen5", true, 1, 8,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.20, 2, 32, 6000, true, true, false,
+                    "BIOS_Current", null, 90.0);
+                snapNonZeroCo.State.Hardware.InitialFmaxMhz = 5450;
+                snapNonZeroCo.LiveCpu.InitialFmaxMhz = 5450;
+                snapNonZeroCo.AdvisorReport = HardwareAdvisor.BuildReport(snapNonZeroCo, v3ExpertPrefs, false);
+                AdvisorUnlockItem uNonZeroCo = snapNonZeroCo.AdvisorReport.FindUnlock(HardwareAdvisor.UnlockIdBiosCoNonZero);
+
+                bool v314BadgeUiOk = false;
+                string v314Dir = Path.Combine(tempRoot, "v314_tab3_badge");
+                Directory.CreateDirectory(v314Dir);
+                UiPreferences v314ExpPrefs = new UiPreferences { ExperienceMode = UiPreferences.ExperienceModeExpert, OnboardingDismissed = true };
+                UiPreferences v314SimpPrefs = new UiPreferences { ExperienceMode = UiPreferences.ExperienceModeSimple, OnboardingDismissed = true };
+                using (MainForm f314 = new MainForm(resolvedRepo, v314Dir, true, true))
+                {
+                    // Boosted 9800X3D -> Setup Guide (not Fix BIOS) + clean BIOS & Unlocks
+                    f314.ApplyCustomSnapshotForPreview(snap9800PausedBoost, v314ExpPrefs);
+                    f314.SelectTab(3);
+                    bool boostedCleanOk =
+                        string.Equals(f314.SetupGuideButtonText, "Setup Guide", StringComparison.Ordinal) &&
+                        FindChildByText(f314, "BIOS & Unlocks") != null &&
+                        FindChildByText(f314, "BIOS & Unlocks  !") == null;
+
+                    // Stock 5750 9950X3D (0 StatusWarning unlocks, NeedsAnyBiosChange=true):
+                    // Expert Tab 3 MUST be clean "BIOS & Unlocks" (matching 0 Issues), while Simple Tab 3 is "BIOS Guide  !"
+                    f314.ApplyCustomSnapshotForPreview(snap9950StockNoWarn, v314ExpPrefs);
+                    f314.SelectTab(3);
+                    bool expertNoPhantomOk =
+                        FindChildByText(f314, "BIOS & Unlocks") != null &&
+                        FindChildByText(f314, "BIOS & Unlocks  !") == null;
+
+                    f314.ApplyCustomSnapshotForPreview(snap9950StockNoWarn, v314SimpPrefs);
+                    f314.SelectTab(3);
+                    bool simpleShowsGuideAttnOk =
+                        FindChildByText(f314, "BIOS Guide  !") != null;
+
+                    // 4800 RAM (EXPO off) -> Expert Tab 3 shows "BIOS & Unlocks  !" matching Warning card
+                    snap9950Beginner.AdvisorReport = rep9950Beg;
+                    f314.ApplyCustomSnapshotForPreview(snap9950Beginner, v314ExpPrefs);
+                    f314.SelectTab(3);
+                    bool slowRamShowsAttnOk =
+                        FindChildByText(f314, "BIOS & Unlocks  !") != null;
+
+                    // Non-zero BIOS CO -> Expert Tab 3 shows "BIOS & Unlocks  !" matching bios_co_nonzero Warning card
+                    f314.ApplyCustomSnapshotForPreview(snapNonZeroCo, v314ExpPrefs);
+                    f314.SelectTab(3);
+                    bool nonZeroCoShowsAttnOk =
+                        FindChildByText(f314, "BIOS & Unlocks  !") != null;
+
+                    v314BadgeUiOk = boostedCleanOk && expertNoPhantomOk && simpleShowsGuideAttnOk && slowRamShowsAttnOk && nonZeroCoShowsAttnOk;
+                }
+
+                check(
+                    fmaxHelperOk &&
+                    s9950PausedPbo != null && !s9950PausedPbo.NeedsBiosChange &&
+                    string.Equals(s9950PausedPbo.LiveVerifyStatus, OnboardingChecklistStep.VerifyVerified, StringComparison.Ordinal) &&
+                    s9950PausedPbo.LiveVerifyText.IndexOf("5950", StringComparison.Ordinal) >= 0 &&
+                    u9950PausedPbo != null && !u9950PausedPbo.IsActionable &&
+                    string.Equals(u9950PausedPbo.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    u9950PausedPbo.BadgeText.IndexOf("5950", StringComparison.Ordinal) >= 0 &&
+                    !snap9800PausedBoost.AdvisorReport.NeedsAnyBiosChange &&
+                    snap9800PausedBoost.AdvisorReport.NeedsBiosChangeCount == 0 &&
+                    snap9950StockNoWarn.AdvisorReport.NeedsAnyBiosChange &&
+                    uBegRamWarn != null && string.Equals(uBegRamWarn.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    uBegRamWarn.BadgeText.IndexOf("Turn On EXPO", StringComparison.Ordinal) >= 0 &&
+                    uNonZeroCo != null && string.Equals(uNonZeroCo.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    uNonZeroCo.BadgeText.IndexOf("Reset CO = 0", StringComparison.Ordinal) >= 0 &&
+                    v314BadgeUiOk,
+                    "v314_fmax_pbo_detection_warning_parity_and_expert_tab3_badge_invariant");
             }
             catch (Exception ex)
             {

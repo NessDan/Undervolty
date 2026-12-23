@@ -391,6 +391,7 @@ namespace Undervolty.App
         public string ArchGeneration { get; set; }
         public bool IsX3d { get; set; }
         public int Ccds { get; set; }
+        public int InitialFmaxMhz { get; set; }
         public int FusedPowerLimitW { get; set; }
         public int ConfiguredPowerLimitW { get; set; }
         public int ConfiguredTempLimitC { get; set; }
@@ -418,6 +419,7 @@ namespace Undervolty.App
             BiosVersion = string.Empty;
             ArchGeneration = string.Empty;
             Ccds = 1;
+            InitialFmaxMhz = 0;
             UclkMode = string.Empty;
         }
     }

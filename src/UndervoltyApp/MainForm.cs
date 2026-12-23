@@ -3271,7 +3271,7 @@ namespace Undervolty.App
             HardwareAdvisorReport adv = (_snapshot != null) ? _snapshot.AdvisorReport : null;
             bool needsBios = adv != null && adv.NeedsAnyBiosChange;
             bool hasWarnUnlock = HasWarningUnlock(adv);
-            bool showWarn = expert ? (needsBios || hasWarnUnlock) : needsBios;
+            bool showWarn = expert ? hasWarnUnlock : needsBios;
 
             if (expert)
             {

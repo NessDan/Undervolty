@@ -2606,8 +2606,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.3'" -and $instRaw280 -match "'3\.1\.3\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.3 / 3.1.3.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.4'" -and $instRaw280 -match "'3\.1\.4\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.4 / 3.1.4.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3133,8 +3133,30 @@ return [PSCustomObject]@{
         -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
         -UclkMode '1:1' -MclkMhz 2400 -UclkMhz 2400 -FclkMhz 1800 -VddcrSocV 1.05 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 4800 -ExpoActive $false `
         -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
-    Assert-True ($adv9950Beg.needsAnyBiosChange -and $adv9950Beg.needsBiosChangeCount -eq 3 -and $adv9950Beg.biosChecklist[0].needsBiosChange -and $adv9950Beg.biosChecklist[0].plainStatusText -match '4800' -and $adv9950Beg.biosChecklist[1].needsBiosChange -and (-not $adv9950Beg.biosChecklist[2].needsBiosChange) -and $adv9950Beg.biosChecklist[3].needsBiosChange) `
-        "Get-Am5HardwareAdvisorReport 9950X3D beginner pre-check (4800 RAM, EXPO off, CO=0): flags 3/4 BIOS changes and keeps Starting Curve clean"
+    Assert-True ($adv9950Beg.needsAnyBiosChange -and $adv9950Beg.needsBiosChangeCount -eq 3 -and $adv9950Beg.biosChecklist[0].needsBiosChange -and $adv9950Beg.biosChecklist[0].plainStatusText -match '4800' -and $adv9950Beg.memoryAndFabric.status -eq 'Warning' -and $adv9950Beg.memoryAndFabric.badgeText -match 'Turn On EXPO' -and $adv9950Beg.biosChecklist[1].needsBiosChange -and (-not $adv9950Beg.biosChecklist[2].needsBiosChange) -and $adv9950Beg.biosChecklist[3].needsBiosChange) `
+        "Get-Am5HardwareAdvisorReport 9950X3D beginner pre-check (4800 RAM, EXPO off, CO=0): flags 3/4 BIOS changes, marks 4800 RAM as Warning, and keeps Starting Curve clean"
+
+    # 3e. v3.1.4 Live SMU FMax PBO +200 MHz detection (9950X3D paused at 5950 MHz with 170W <= 225W fused PPT) & non-zero BIOS CO Warning parity
+    $adv9950Boost = Get-Am5HardwareAdvisorReport -State @{ status = 'PAUSED'; hardware = @{ initialFmaxMhz = 5950; configuredPowerLimitW = 170; fusedPowerLimitW = 225 } } `
+        -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2100 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 6000 `
+        -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false `
+        -MockVcacheServiceRunning $true -MockGameModeEnabled $true -SkipLiveSystemQueries
+    $adv9950StockFmax = Get-Am5HardwareAdvisorReport -State @{ status = 'PAUSED'; hardware = @{ initialFmaxMhz = 5750; configuredPowerLimitW = 170; fusedPowerLimitW = 225 } } `
+        -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2100 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 6000 `
+        -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false `
+        -MockVcacheServiceRunning $true -MockGameModeEnabled $true -SkipLiveSystemQueries
+    $advNonZeroCo = Get-Am5HardwareAdvisorReport -State @{ status = 'PAUSED'; hardware = @{ initialFmaxMhz = 5450 } } `
+        -CpuName 'AMD Ryzen 7 9800X3D 8-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 1 `
+        -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+        -UclkMode '1:1' -MclkMhz 3000 -UclkMhz 3000 -FclkMhz 2000 -VddcrSocV 1.20 -DimmCount 2 -TotalRamGb 32 -ConfiguredRamMts 6000 `
+        -HasNonZeroCo $true -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
+    $coWarnUnlock = @($advNonZeroCo.unlocks | Where-Object { $_.id -eq 'bios_co_nonzero' })
+    Assert-True ((-not $adv9950Boost.needsAnyBiosChange) -and $adv9950Boost.needsBiosChangeCount -eq 0 -and (-not $adv9950Boost.biosChecklist[1].needsBiosChange) -and $adv9950Boost.biosChecklist[1].liveVerifyText -match '5950' -and $adv9950Boost.pboAndPower.status -eq 'Active' -and $adv9950Boost.pboAndPower.badgeText -match '5950' -and $adv9950StockFmax.needsAnyBiosChange -and $adv9950StockFmax.biosChecklist[1].needsBiosChange -and $adv9950StockFmax.pboAndPower.status -eq 'Opportunity' -and $coWarnUnlock.Count -eq 1 -and $coWarnUnlock[0].status -eq 'Warning' -and $coWarnUnlock[0].badgeText -match 'Reset CO = 0') `
+        "v3.1.4 Get-Am5HardwareAdvisorReport detects live 5950 MHz PBO +200 MHz override on paused 9950X3D (0 BIOS fixes), keeps stock 5750 MHz flagged, and surfaces bios_co_nonzero Warning"
 }
 finally {
     Remove-Item -Path $simV3Root -Recurse -Force -ErrorAction SilentlyContinue

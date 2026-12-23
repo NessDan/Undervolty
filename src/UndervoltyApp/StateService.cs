@@ -50,7 +50,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v3.1.3";
+            if (v == null) return "v3.1.4";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -824,6 +824,12 @@ namespace Undervolty.App
             if (fusedPpt <= 0 && rootDict != null) fusedPpt = GetInt(rootDict, "fusedPowerLimitW", 0);
             if (fusedPpt > 1000) fusedPpt = (int)Math.Round(fusedPpt / 1000.0);
 
+            int fmaxMhz = 0;
+            if (hwDict != null) fmaxMhz = GetInt(hwDict, "initialFmaxMhz", 0);
+            if (fmaxMhz <= 0 && pbo != null) fmaxMhz = GetInt(pbo, "fmaxMhz", 0);
+            if (fmaxMhz <= 0 && rootDict != null) fmaxMhz = GetInt(rootDict, "fmaxMhz", 0);
+            if (fmaxMhz < 2000 || fmaxMhz > 8000) fmaxMhz = 0;
+
             bool? hasNonZeroCo = null;
             if (hwDict != null) hasNonZeroCo = GetNullableBool(hwDict, "hasNonZeroInitialCo");
             if (!hasNonZeroCo.HasValue && pbo != null) hasNonZeroCo = GetNullableBool(pbo, "hasNonZeroCo");
@@ -905,6 +911,7 @@ namespace Undervolty.App
                 if (configuredPpt > 0) targetHw.ConfiguredPowerLimitW = configuredPpt;
                 if (configuredTemp > 0) targetHw.ConfiguredTempLimitC = configuredTemp;
                 if (fusedPpt > 0) targetHw.FusedPowerLimitW = fusedPpt;
+                if (fmaxMhz > 0 && targetHw.InitialFmaxMhz <= 0) targetHw.InitialFmaxMhz = fmaxMhz;
                 if (hasNonZeroCo.HasValue) targetHw.HasNonZeroInitialCo = hasNonZeroCo.Value;
                 if (mclk > 0.0) targetHw.MclkMhz = Math.Round(mclk, 1);
                 if (uclk > 0.0) targetHw.UclkMhz = Math.Round(uclk, 1);
@@ -925,6 +932,7 @@ namespace Undervolty.App
                 if (configuredPpt > 0) targetCpu.ConfiguredPowerLimitW = configuredPpt;
                 if (configuredTemp > 0) targetCpu.ConfiguredTempLimitC = configuredTemp;
                 if (fusedPpt > 0) targetCpu.FusedPowerLimitW = fusedPpt;
+                if (fmaxMhz > 0 && targetCpu.InitialFmaxMhz <= 0) targetCpu.InitialFmaxMhz = fmaxMhz;
                 if (hasNonZeroCo.HasValue) targetCpu.HasNonZeroInitialCo = hasNonZeroCo.Value;
                 if (mclk > 0.0) targetCpu.MclkMhz = Math.Round(mclk, 1);
                 if (uclk > 0.0) targetCpu.UclkMhz = Math.Round(uclk, 1);
@@ -1333,6 +1341,10 @@ namespace Undervolty.App
             if (hw.FusedPowerLimitW <= 0 && live.FusedPowerLimitW > 0)
             {
                 hw.FusedPowerLimitW = live.FusedPowerLimitW;
+            }
+            if (hw.InitialFmaxMhz <= 0 && live.InitialFmaxMhz > 0)
+            {
+                hw.InitialFmaxMhz = live.InitialFmaxMhz;
             }
             if (!hw.HasNonZeroInitialCo.HasValue && live.HasNonZeroInitialCo.HasValue)
             {

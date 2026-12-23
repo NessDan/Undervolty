@@ -20,6 +20,7 @@ namespace Undervolty.App
         public const string UnlockIdX3dParking = "x3d_dual_ccd_parking";
         public const string UnlockIdZen5CurveShaper = "zen5_curve_shaper";
         public const string UnlockIdPboPower = "pbo_power_envelope";
+        public const string UnlockIdBiosCoNonZero = "bios_co_nonzero";
 
         public const string StepIdRamExpo = "ram_expo";
         public const string StepIdPboBoost = "pbo_boost";
@@ -196,6 +197,13 @@ namespace Undervolty.App
 
             int configuredPptW = hw.ConfiguredPowerLimitW > 0 ? hw.ConfiguredPowerLimitW : live.ConfiguredPowerLimitW;
             int fusedPptW = hw.FusedPowerLimitW > 0 ? hw.FusedPowerLimitW : live.FusedPowerLimitW;
+            int liveFmaxMhz = cpuMismatch
+                ? live.InitialFmaxMhz
+                : (hw.InitialFmaxMhz > 0
+                    ? hw.InitialFmaxMhz
+                    : ((pbo != null && pbo.FmaxMhz.HasValue && pbo.FmaxMhz.Value > 0) ? pbo.FmaxMhz.Value : live.InitialFmaxMhz));
+            int stockFmaxCeilingMhz;
+            bool pboFmaxBoosted = IsPboFmaxBoostOverrideActive(cpuName, supportsFmaxBoost, liveFmaxMhz, out stockFmaxCeilingMhz);
 
             int thermalCapW;
             bool hasThermalPptCap = TryParseThermalSteppedPptW(pbo.Mode, pbo.Ppt, out thermalCapW);
@@ -269,7 +277,11 @@ namespace Undervolty.App
             {
                 report.Unlocks.Add(BuildZen5CurveShaperUnlock(vendor, csHasNonZero));
             }
-            report.Unlocks.Add(BuildPboPowerUnlock(guide, pbo, hw.EffectiveMaxTempC, supportsFmaxBoost, configuredPptW, fusedPptW, stateCompleted, hasThermalPptCap, thermalCapW, thermalCapBypassed));
+            report.Unlocks.Add(BuildPboPowerUnlock(guide, pbo, hw.EffectiveMaxTempC, supportsFmaxBoost, configuredPptW, fusedPptW, pboFmaxBoosted, liveFmaxMhz, stateCompleted, hasThermalPptCap, thermalCapW, thermalCapBypassed));
+            if (!stateCompleted && hasNonZeroInitialCo.HasValue && hasNonZeroInitialCo.Value)
+            {
+                report.Unlocks.Add(BuildBiosCoNonZeroUnlock(guide));
+            }
 
             // 5. Build Board- & CPU-Specific Pre-Flight BIOS Onboarding Checklist (3-4 steps)
             BuildOnboardingSteps(
@@ -279,6 +291,9 @@ namespace Undervolty.App
                 expoActive,
                 configuredPptW,
                 fusedPptW,
+                pboFmaxBoosted,
+                liveFmaxMhz,
+                stockFmaxCeilingMhz,
                 hasNonZeroInitialCo);
 
             // 6. Compute readiness summary, NeedsBiosChange counts & default offline Pocket-Card QR payload
@@ -387,6 +402,89 @@ namespace Undervolty.App
                 return false;
             }
             return true;
+        }
+
+        public static bool TryGetStockFusedFmaxCeilingMhz(string cpuName, out int stockCeilingMhz)
+        {
+            stockCeilingMhz = 0;
+            if (string.IsNullOrEmpty(cpuName))
+            {
+                return false;
+            }
+            Match m = CpuModelTagRegex.Match(cpuName);
+            if (!m.Success)
+            {
+                return false;
+            }
+            string tag = m.Groups[1].Value.ToUpperInvariant();
+            switch (tag)
+            {
+                case "9950X3D":
+                case "9950X":
+                    stockCeilingMhz = 5750;
+                    return true;
+                case "9900X":
+                    stockCeilingMhz = 5650;
+                    return true;
+                case "9900X3D":
+                case "9700X":
+                case "7700X":
+                    stockCeilingMhz = 5550;
+                    return true;
+                case "9600X":
+                case "7600X":
+                    stockCeilingMhz = 5450;
+                    return true;
+                case "9800X3D":
+                case "9600":
+                    stockCeilingMhz = 5250;
+                    return true;
+                case "9500F":
+                case "7500F":
+                case "8700F":
+                case "8600G":
+                case "8500G":
+                    stockCeilingMhz = 5050;
+                    return true;
+                case "7950X":
+                    stockCeilingMhz = 5850;
+                    return true;
+                case "7900X":
+                    stockCeilingMhz = 5700;
+                    return true;
+                case "7900":
+                    stockCeilingMhz = 5500;
+                    return true;
+                case "7700":
+                    stockCeilingMhz = 5350;
+                    return true;
+                case "7600":
+                case "8700G":
+                    stockCeilingMhz = 5150;
+                    return true;
+                case "8300G":
+                    stockCeilingMhz = 4950;
+                    return true;
+                case "8400F":
+                    stockCeilingMhz = 4750;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public static bool IsPboFmaxBoostOverrideActive(string cpuName, bool supportsFmaxBoost, int fmaxMhz, out int stockCeilingMhz)
+        {
+            stockCeilingMhz = 0;
+            if (!supportsFmaxBoost || fmaxMhz <= 0)
+            {
+                return false;
+            }
+            if (!TryGetStockFusedFmaxCeilingMhz(cpuName, out stockCeilingMhz) || stockCeilingMhz <= 0)
+            {
+                return false;
+            }
+            return fmaxMhz >= (stockCeilingMhz + 75);
         }
 
         public static bool TryParseThermalSteppedPptW(string pboMode, int? pboPpt, out int capW)
@@ -720,9 +818,9 @@ namespace Undervolty.App
             }
             else if ((ramSpeedMts > 0 && ramSpeedMts <= 4800) || (expoActive.HasValue && !expoActive.Value && ramSpeedMts <= 4800))
             {
-                item.Status = AdvisorUnlockItem.StatusOpportunity;
+                item.Status = AdvisorUnlockItem.StatusWarning;
                 item.IsActionable = true;
-                item.BadgeText = "★ Turn On EXPO";
+                item.BadgeText = "⚠ Turn On EXPO";
                 item.ShortSummary = ramSpeedMts > 0
                     ? string.Format(CultureInfo.InvariantCulture, "RAM stuck at slow {0}; turn on EXPO.", ramSpeedMts)
                     : "RAM at slow stock speed; turn on EXPO.";
@@ -872,6 +970,8 @@ namespace Undervolty.App
             bool supportsFmaxBoost,
             int configuredPptW,
             int fusedPptW,
+            bool pboFmaxBoosted,
+            int liveFmaxMhz,
             bool stateCompleted,
             bool hasThermalPptCap,
             int thermalCapW,
@@ -919,12 +1019,20 @@ namespace Undervolty.App
                 item.ShortSummary = "7000X3D locks boost; undervolting still adds speed.";
                 item.ActionHint = "Keep Boost Auto; let Undervolty tune cores.";
             }
-            else if (pboPptBoosted || pboExplicitMode || stateCompleted)
+            else if (pboPptBoosted || pboFmaxBoosted || pboExplicitMode || stateCompleted)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
                 item.IsActionable = false;
-                item.BadgeText = "✓ +200 Ready";
-                item.ShortSummary = "AMD boost and board power limits active.";
+                if (pboFmaxBoosted)
+                {
+                    item.BadgeText = string.Format(CultureInfo.InvariantCulture, "✓ {0} MHz", liveFmaxMhz);
+                    item.ShortSummary = string.Format(CultureInfo.InvariantCulture, "AMD PBO boost active ({0} MHz ceiling).", liveFmaxMhz);
+                }
+                else
+                {
+                    item.BadgeText = "✓ +200 Ready";
+                    item.ShortSummary = "AMD boost and board power limits active.";
+                }
                 item.ActionHint = "Ready for tuning; no BIOS change needed.";
             }
             else
@@ -938,6 +1046,22 @@ namespace Undervolty.App
             return item;
         }
 
+        private static AdvisorUnlockItem BuildBiosCoNonZeroUnlock(BiosGuideInfo guide)
+        {
+            AdvisorUnlockItem item = new AdvisorUnlockItem();
+            item.Id = UnlockIdBiosCoNonZero;
+            item.Title = "BIOS Curve Optimizer Active";
+            item.BiosPath = guide != null && !string.IsNullOrEmpty(guide.CurveOptimizerPath)
+                ? guide.CurveOptimizerPath
+                : "Advanced -> AMD Overclocking -> PBO -> Curve Optimizer";
+            item.Status = AdvisorUnlockItem.StatusWarning;
+            item.IsActionable = true;
+            item.BadgeText = "⚠ Reset CO = 0";
+            item.ShortSummary = "Existing BIOS undervolt detected before tuning.";
+            item.ActionHint = "Reset BIOS Curve Optimizer to 0 so every core tests cleanly.";
+            return item;
+        }
+
         private static void BuildOnboardingSteps(
             HardwareAdvisorReport report,
             string vendor,
@@ -945,6 +1069,9 @@ namespace Undervolty.App
             bool? expoActive,
             int configuredPptW,
             int fusedPptW,
+            bool pboFmaxBoosted,
+            int liveFmaxMhz,
+            int stockFmaxCeilingMhz,
             bool? hasNonZeroInitialCo)
         {
             // Step 1: RAM / EXPO
@@ -1063,6 +1190,13 @@ namespace Undervolty.App
             {
                 s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                 s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "✓ PBO ({0}W)", configuredPptW);
+                s2.PlainStatusText = "Ready";
+                s2.NeedsBiosChange = false;
+            }
+            else if (pboFmaxBoosted)
+            {
+                s2.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
+                s2.LiveVerifyText = string.Format(CultureInfo.InvariantCulture, "✓ {0} MHz (+{1})", liveFmaxMhz, liveFmaxMhz - stockFmaxCeilingMhz);
                 s2.PlainStatusText = "Ready";
                 s2.NeedsBiosChange = false;
             }

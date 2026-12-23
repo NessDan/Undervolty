@@ -39,6 +39,52 @@ function Resolve-Am5BiosEntryHelpers {
     }
 }
 
+function Get-Am5StockFusedFmaxCeilingMhz {
+    param([string]$CpuName = '')
+    if ([string]::IsNullOrWhiteSpace($CpuName)) { return 0 }
+    if ($CpuName -imatch '\b([5789]\d{3}(?:X3D|X|F|G|GT)?)\b') {
+        $tag = $Matches[1].ToUpperInvariant()
+        switch ($tag) {
+            '9950X3D' { return 5750 }
+            '9950X'   { return 5750 }
+            '9900X'   { return 5650 }
+            '9900X3D' { return 5550 }
+            '9700X'   { return 5550 }
+            '7700X'   { return 5550 }
+            '9600X'   { return 5450 }
+            '7600X'   { return 5450 }
+            '9800X3D' { return 5250 }
+            '9600'    { return 5250 }
+            '9500F'   { return 5050 }
+            '7500F'   { return 5050 }
+            '8700F'   { return 5050 }
+            '8600G'   { return 5050 }
+            '8500G'   { return 5050 }
+            '7950X'   { return 5850 }
+            '7900X'   { return 5700 }
+            '7900'    { return 5500 }
+            '7700'    { return 5350 }
+            '7600'    { return 5150 }
+            '8700G'   { return 5150 }
+            '8300G'   { return 4950 }
+            '8400F'   { return 4750 }
+        }
+    }
+    return 0
+}
+
+function Test-Am5PboFmaxBoostActive {
+    param(
+        [string]$CpuName = '',
+        [bool]$SupportsBoostOverride = $true,
+        [int]$FmaxMhz = 0
+    )
+    if (-not $SupportsBoostOverride -or $FmaxMhz -le 0) { return $false }
+    $stockCeiling = Get-Am5StockFusedFmaxCeilingMhz -CpuName $CpuName
+    if ($stockCeiling -le 0) { return $false }
+    return ($FmaxMhz -ge ($stockCeiling + 75))
+}
+
 function Get-Am5HardwareAdvisorReport {
     [CmdletBinding()]
     param(
@@ -69,6 +115,7 @@ function Get-Am5HardwareAdvisorReport {
         [Nullable[int]]$PboPptW = $null,
         [Nullable[int]]$ConfiguredPowerLimitW = $null,
         [Nullable[int]]$FusedPowerLimitW = $null,
+        [Nullable[int]]$InitialFmaxMhz = $null,
         [Nullable[bool]]$MockVcacheServiceRunning = $null,
         [Nullable[bool]]$MockGameModeEnabled = $null,
         [switch]$SkipLiveSystemQueries
@@ -314,6 +361,24 @@ function Get-Am5HardwareAdvisorReport {
         $null
     }
 
+    $liveFmaxRaw = if ($null -ne $InitialFmaxMhz -and [int]$InitialFmaxMhz -gt 0) {
+        [int]$InitialFmaxMhz
+    } else {
+        $sf = Get-Prop $smuPbo 'fmaxMhz' $null
+        if ($null -ne $sf -and [int]$sf -gt 0) { [int]$sf }
+        else {
+            $hf = Get-Prop $hw 'initialFmaxMhz' $null
+            if ($null -ne $hf -and [int]$hf -gt 0) { [int]$hf }
+            else {
+                $pf = Get-Prop $pboEnv 'fmaxMhz' $null
+                if ($null -ne $pf -and [int]$pf -gt 0) { [int]$pf } else { 0 }
+            }
+        }
+    }
+    $liveFmaxMhz = if ($liveFmaxRaw -ge 2000 -and $liveFmaxRaw -le 8000) { [int]$liveFmaxRaw } else { 0 }
+    $stockFmaxCeiling = Get-Am5StockFusedFmaxCeilingMhz -CpuName $cpuNameVal
+    $pboFmaxBoosted = Test-Am5PboFmaxBoostActive -CpuName $cpuNameVal -SupportsBoostOverride $supportsBoostOverride -FmaxMhz $liveFmaxMhz
+
     $hasThermalPptCap = ($pboSelVal -like 'ThermalStepped_*')
     $thermalPptCapW = $null
     if ($hasThermalPptCap) {
@@ -418,9 +483,9 @@ function Get-Am5HardwareAdvisorReport {
         $memHint = 'Lower RAM speed to 5200-5400 if unstable.'
     }
     elseif (($mtsVal -gt 0 -and $mtsVal -le 4800) -or ($expoOut -eq $false -and $mtsVal -le 4800)) {
-        $memStatus = 'Opportunity'
+        $memStatus = 'Warning'
         $memActionable = $true
-        $memBadge = '★ Turn On EXPO'
+        $memBadge = '⚠ Turn On EXPO'
         $memSummary = if ($mtsVal -gt 0) { "RAM stuck at slow ${mtsVal}; turn on EXPO." } else { 'RAM at slow stock speed; turn on EXPO.' }
         $memHint = if ($isDualRank) { 'Turn on EXPO (5400-6000) in BIOS first.' } else { 'Turn on EXPO in BIOS for free speed.' }
     }
@@ -683,11 +748,16 @@ function Get-Am5HardwareAdvisorReport {
         $pboSummary = '7000X3D locks boost; undervolting still adds speed.'
         $pboHint = 'Keep Boost Auto; let Undervolty tune cores.'
     }
-    elseif ($pboPptBoosted -or $pboExplicitMode -or $stateCompleted) {
+    elseif ($pboPptBoosted -or $pboFmaxBoosted -or $pboExplicitMode -or $stateCompleted) {
         $pboStatus = 'Active'
         $pboActionable = $false
-        $pboBadge = '✓ +200 Ready'
-        $pboSummary = 'AMD boost and board power limits active.'
+        if ($pboFmaxBoosted) {
+            $pboBadge = "✓ ${liveFmaxMhz} MHz"
+            $pboSummary = "AMD PBO boost active (${liveFmaxMhz} MHz ceiling)."
+        } else {
+            $pboBadge = '✓ +200 Ready'
+            $pboSummary = 'AMD boost and board power limits active.'
+        }
         $pboHint = 'Ready for tuning; no BIOS change needed.'
     }
     else {
@@ -775,6 +845,25 @@ function Get-Am5HardwareAdvisorReport {
         biosPath     = $pboBiosPath
         actionHint   = $pboHint
     })
+    if ((-not $stateCompleted) -and ($hasNonZeroCoVal -eq $true)) {
+        $coResetBiosPath = switch ($vendor) {
+            'ASUS'     { 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer' }
+            'MSI'      { 'OC -> AMD Overclocking -> Curve Optimizer' }
+            'Gigabyte' { 'Tweaker -> AMD Overclocking -> Curve Optimizer' }
+            'ASRock'   { 'OC Tweaker -> AMD Overclocking -> Curve Optimizer' }
+            default    { 'Advanced -> AMD Overclocking -> PBO -> Curve Optimizer' }
+        }
+        $unlocksList.Add([ordered]@{
+            id           = 'bios_co_nonzero'
+            title        = 'BIOS Curve Optimizer Active'
+            badgeText    = '⚠ Reset CO = 0'
+            status       = 'Warning'
+            isActionable = $true
+            shortSummary = 'Existing BIOS undervolt detected before tuning.'
+            biosPath     = $coResetBiosPath
+            actionHint   = 'Reset BIOS Curve Optimizer to 0 so every core tests cleanly.'
+        })
+    }
     $unlocks = $unlocksList.ToArray()
 
     # ==========================================================================
@@ -863,6 +952,11 @@ function Get-Am5HardwareAdvisorReport {
     if ($null -ne $cfgPptOut -and $null -ne $fusedPptOut -and $cfgPptOut -gt $fusedPptOut) {
         $pboVerifyStatus = 'Verified'
         $pboVerifyText = "✓ PBO (${cfgPptOut}W)"
+        $pboPlainStatus = 'Ready'
+        $pboNeedsBios = $false
+    } elseif ($pboFmaxBoosted) {
+        $pboVerifyStatus = 'Verified'
+        $pboVerifyText = "✓ ${liveFmaxMhz} MHz (+$($liveFmaxMhz - $stockFmaxCeiling))"
         $pboPlainStatus = 'Ready'
         $pboNeedsBios = $false
     } elseif ($stateCompleted) {
