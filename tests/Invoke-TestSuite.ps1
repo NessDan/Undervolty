@@ -823,10 +823,17 @@ try {
         CommandLine  = 'pwsh.exe -NoExit -File Start-OverclockFinder.ps1'
         CreationDate = $doneUtc.AddSeconds(10)
     }
+    $mockOtherRoot = [PSCustomObject]@{
+        ProcessId    = 999993
+        CommandLine  = 'pwsh.exe -File Start-OverclockFinder.ps1 -Simulate -RuntimeRootOverride "C:\Temp\unrelated-test-root"'
+        CreationDate = $doneUtc.AddSeconds(12)
+    }
     $wmiOldOnly = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockFinishedWindow))
     $wmiNewOnly = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockNewLaunch))
-    $wmiBoth    = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockFinishedWindow, $mockNewLaunch))
+    $wmiBoth    = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockFinishedWindow, $mockNewLaunch, $mockOtherRoot))
+    $wmiOtherOnly = @(Get-LiveOrchestratorWmiProcesses -Config $hbCfg -CandidateProcesses @($mockOtherRoot))
     Assert-True ($wmiOldOnly.Count -eq 0) "Get-LiveOrchestratorWmiProcesses filters out finished -NoExit console window when active_run.json is gone and state is COMPLETED"
+    Assert-True ($wmiOtherOnly.Count -eq 0) "Get-LiveOrchestratorWmiProcesses excludes isolated -RuntimeRootOverride processes belonging to a different DataRoot"
     Assert-True ($wmiNewOnly.Count -eq 1 -and $wmiBoth.Count -eq 1 -and [int]$wmiBoth[0].ProcessId -eq 999992) "Get-LiveOrchestratorWmiProcesses retains newly launched orchestrator started after previous COMPLETED state"
 }
 finally {
@@ -3690,7 +3697,19 @@ if ($null -ne $nodeCmd -and (Test-Path -Path $uiAuditScript)) {
             crashHistory = @()
         }
         $repArts = Export-FinalArtifacts -Config $uiRepCfg -State $uiState
-        $uiAuditArgs = @($uiAuditScript, '--static-report', $repArts.HtmlDashboard)
+        # Also verify empty biosVersion never emits an empty "BIOS " pill in static dashboard.html
+        $uiStateNoBios = [ordered]@{}
+        foreach ($k in $uiState.Keys) { $uiStateNoBios[$k] = $uiState[$k] }
+        $uiStateNoBios['hardware'] = [ordered]@{}
+        foreach ($hk in $uiState['hardware'].Keys) { $uiStateNoBios['hardware'][$hk] = $uiState['hardware'][$hk] }
+        $uiStateNoBios['hardware']['biosVersion'] = ''
+        $noBiosRoot = Join-Path $simUiReportRoot 'no_bios'
+        $noBiosCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $noBiosRoot
+        $noBiosArts = Export-FinalArtifacts -Config $noBiosCfg -State $uiStateNoBios
+        $noBiosHtml = Get-Content -Path $noBiosArts.HtmlDashboard -Raw
+        Assert-True ($noBiosHtml -notmatch '<span class="hw-tag">BIOS\s*</span>' -and $noBiosHtml -match '16C/32T' -and $noBiosHtml -match '2 CCD') `
+            "ReportGenerator.ps1 omits empty BIOS tag when biosVersion is blank and renders structured CPU spec tags"
+        $uiAuditArgs = @($uiAuditScript, '--require-browser', '--static-report', $repArts.HtmlDashboard)
         if (Test-Path -Path $ssrBiosDumpPath) {
             $uiAuditArgs += @('--ssr-bios', $ssrBiosDumpPath)
         }

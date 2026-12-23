@@ -69,6 +69,6 @@ What `tests/Invoke-WebUiAudit.mjs` gates automatically:
 
 ## Gotchas & Engineering Conventions
 
-- **Keep `/api/status` fast:** Never run uncached WMI/CIM queries (`Win32_OperatingSystem`, `Win32_BaseBoard`, task scheduler scans) or read full log/CSV files inside the hot `/api/status` loop. Use the existing caches (`Get-CachedOsLastBootUtc`, `Get-CachedMotherboardInfo`, `Get-CachedBootAutoApplyStatus`) and `Read-TailLinesShared` so mobile clients polling every few seconds never time out or flicker.
-- **Release CI:** `.github/workflows/release.yml` runs on `windows-latest` for `v*` tags / manual dispatch and gates releases on the `.NET` build, Web Dashboard SelfTest + `Invoke-WebUiAudit.mjs`, MSI/Portable packaging, and end-to-end MSI install/selftest/uninstall verification.
+- **Keep `/api/status` fast:** Never run uncached WMI/CIM queries (`Win32_OperatingSystem`, `Win32_BaseBoard`, `Win32_PhysicalMemory`, task scheduler scans) or read full log/CSV files inside the hot `/api/status` loop. Use the boot-lifetime hardware caches (`Get-CachedOsLastBootUtc`, `Get-CachedMotherboardInfo`, `Get-CachedRamAdvisory`), file-mtime-keyed `Get-CachedBootAutoApplyStatus` (300s TTL + instant invalidation on file/API change), startup cache pre-warming, and `Read-TailLinesShared` so mobile clients polling every few seconds never stall or flicker.
+- **Release CI:** `.github/workflows/release.yml` runs on `windows-latest` for `v*` tags / manual dispatch and gates releases on the `.NET` build, Web Dashboard SelfTest + `Invoke-WebUiAudit.mjs --require-browser`, MSI/Portable packaging, and end-to-end MSI install/selftest/uninstall verification.
 - **Keep `CLAUDE.md` as one line:** `@AGENTS.md`.

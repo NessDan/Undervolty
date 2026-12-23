@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -33,12 +33,13 @@ const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
-  const out = { screenshotsDir: '', staticReportPath: '', ssrBiosPath: '', verbose: false };
+  const out = { screenshotsDir: '', staticReportPath: '', ssrBiosPath: '', verbose: false, requireBrowser: false };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--screenshots' && argv[i + 1]) { out.screenshotsDir = path.resolve(argv[++i]); }
     else if (a === '--static-report' && argv[i + 1]) { out.staticReportPath = path.resolve(argv[++i]); }
     else if (a === '--ssr-bios' && argv[i + 1]) { out.ssrBiosPath = path.resolve(argv[++i]); }
+    else if (a === '--require-browser') { out.requireBrowser = true; }
     else if (a === '--verbose' || a === '-v') { out.verbose = true; }
   }
   return out;
@@ -54,6 +55,15 @@ function findBrowserExecutable() {
   ].filter(Boolean);
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
+  }
+  for (const bin of ['msedge.exe', 'chrome.exe', 'msedge', 'google-chrome', 'chromium']) {
+    try {
+      const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8', timeout: 3000 });
+      if (r.status === 0 && r.stdout) {
+        const hit = r.stdout.split(/\r?\n/).map((s) => s.trim()).find((s) => s && fs.existsSync(s));
+        if (hit) return hit;
+      }
+    } catch {}
   }
   return null;
 }
@@ -814,7 +824,12 @@ async function captureScreenshot(cdp, outPath, fullPage = false) {
 async function main() {
   const args = parseArgs(process.argv);
   const browserExe = findBrowserExecutable();
+  const mustHaveBrowser = args.requireBrowser || /^(1|true)$/i.test(String(process.env.CI || ''));
   if (!browserExe) {
+    if (mustHaveBrowser) {
+      console.error('[FAIL] No Microsoft Edge or Google Chrome executable found (required by --require-browser / CI).');
+      process.exit(2);
+    }
     console.log('[SKIP] No Microsoft Edge or Google Chrome executable found for headless UI audit.');
     process.exit(0);
   }
@@ -1070,12 +1085,37 @@ async function main() {
     }
 
     // Suite 2b: Wider Android-like font metrics + PAUSED/IDLE single-row hero controls at 360px
+    // Also verify tapping Pull while an auto-poll is already in flight cleanly awaits completion
     control.mode = 'RUNNING';
-    control.statusDelayMs = 0;
+    control.statusDelayMs = 240;
     control.failStatusCount = 0;
     await setViewport(cdp, 360, 800);
     await navigateAndSettle(cdp, `${baseUrl}/`);
     await cdp.evalJs(`pollAutoScheduled = false; if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }`);
+    await cdp.evalJs(`(() => { void refreshAll(false); return true; })()`);
+    await waitMs(40);
+    await cdp.evalJs(`(() => { void manualPullNow(); return true; })()`);
+    await waitMs(50);
+    const midConcurrent = await cdp.evalJs(`({
+      btnDisabled: !!document.getElementById('pullNowBtn')?.disabled,
+      btnLbl: document.getElementById('pullNowLabel')?.textContent?.trim() || '',
+      pillCls: document.getElementById('syncPill')?.className || '',
+      pillTxt: document.getElementById('syncText')?.textContent?.trim() || ''
+    })`);
+    await waitMs(280);
+    control.statusDelayMs = 0;
+    const afterConcurrent = await cdp.evalJs(`({
+      btnDisabled: !!document.getElementById('pullNowBtn')?.disabled,
+      btnLbl: document.getElementById('pullNowLabel')?.textContent?.trim() || '',
+      pillCls: document.getElementById('syncPill')?.className || ''
+    })`);
+    record(
+      midConcurrent.btnDisabled && midConcurrent.btnLbl === '...' && midConcurrent.pillCls.includes('syncing') && midConcurrent.pillTxt === 'Syncing...'
+        && !afterConcurrent.btnDisabled && afterConcurrent.btnLbl === 'Pull' && afterConcurrent.pillCls.includes('ok'),
+      '[mobile-360] Tapping Pull during an in-flight auto-poll cleanly awaits completion without premature reset',
+      `mid=${JSON.stringify(midConcurrent)}, after=${JSON.stringify(afterConcurrent)}`
+    );
+
     const fontCheck = await cdp.evalJs(`(() => {
       document.body.style.fontFamily = 'Arial, Helvetica, sans-serif';
       const txt = document.getElementById('syncText');
@@ -1162,14 +1202,30 @@ async function main() {
     // ------------------------------------------------------------------
     if (lanSim) {
       control.mode = 'RUNNING';
-      await setViewport(cdp, 390, 844);
+      for (const lanVp of [{ name: '360', w: 360, h: 800 }, { name: '390', w: 390, h: 844 }]) {
+        await setViewport(cdp, lanVp.w, lanVp.h);
+        await navigateAndSettle(cdp, `http://127.0.0.2:${lanSim.port}/`);
+        const lanAudit = await cdp.evalJs(AUDIT_PAGE_FN);
+        const lanMeta = await cdp.evalJs(`({ isHost: isHostBrowser, heroStopVisible: getComputedStyle(document.getElementById('heroStopBtn')).display !== 'none' })`);
+        record(
+          lanAudit.issueCount === 0 && lanMeta.isHost === false && lanMeta.heroStopVisible === true,
+          `[LAN_MOBILE 127.0.0.2 @ ${lanVp.name}] Non-localhost phone view has zero layout issues and shows Pause Run`,
+          `issues=${lanAudit.issueCount}, isHost=${lanMeta.isHost}, heroStopVisible=${lanMeta.heroStopVisible}`
+        );
+      }
+      control.mode = 'PAUSED';
+      await setViewport(cdp, 360, 800);
       await navigateAndSettle(cdp, `http://127.0.0.2:${lanSim.port}/`);
-      const lanAudit = await cdp.evalJs(AUDIT_PAGE_FN);
-      const lanMeta = await cdp.evalJs(`({ isHost: isHostBrowser, heroStopVisible: getComputedStyle(document.getElementById('heroStopBtn')).display !== 'none' })`);
+      const lanPausedAudit = await cdp.evalJs(AUDIT_PAGE_FN);
+      const lanPausedMeta = await cdp.evalJs(`({
+        isHost: isHostBrowser,
+        heroStopVisible: getComputedStyle(document.getElementById('heroStopBtn')).display !== 'none',
+        heroResumeVisible: getComputedStyle(document.getElementById('heroResumeBtn')).display !== 'none'
+      })`);
       record(
-        lanAudit.issueCount === 0 && lanMeta.isHost === false && lanMeta.heroStopVisible === true,
-        '[LAN_MOBILE 127.0.0.2 @ 390] Non-localhost phone view has zero layout issues and shows Pause Run',
-        `issues=${lanAudit.issueCount}, isHost=${lanMeta.isHost}, heroStopVisible=${lanMeta.heroStopVisible}`
+        lanPausedAudit.issueCount === 0 && !lanPausedMeta.isHost && !lanPausedMeta.heroStopVisible && !lanPausedMeta.heroResumeVisible,
+        '[LAN_MOBILE 127.0.0.2 PAUSED @ 360] Non-localhost paused phone view hides Pause/Resume buttons cleanly with zero layout issues',
+        `issues=${lanPausedAudit.issueCount}, meta=${JSON.stringify(lanPausedMeta)}`
       );
     }
 
@@ -1185,6 +1241,17 @@ async function main() {
         const summary = res.issues.slice(0, 6).map((x) => `${x.code}: ${x.detail}`).join(' | ');
         record(res.issueCount === 0, `[STATIC_REPORT @ ${vp.name}] Zero overflow, zero pill/table/vertical text crushes`, summary);
       }
+      const repMeta = await cdp.evalJs(`(() => {
+        const svg = document.querySelector('.rep-logo svg');
+        const hwItems = document.querySelectorAll('.hw-spec-bar .hw-item').length;
+        const emptyBios = Array.from(document.querySelectorAll('.hw-tag')).some(el => /^BIOS\s*$/i.test((el.textContent || '').trim()));
+        return { hasLogoSvg: !!svg, hwItems, emptyBios };
+      })()`);
+      record(
+        repMeta.hasLogoSvg && repMeta.hwItems >= 2 && !repMeta.emptyBios,
+        '[STATIC_REPORT] Renders Undervolty SVG logo, structured hardware strip, and zero empty BIOS pills',
+        JSON.stringify(repMeta)
+      );
     }
 
     if (ssrBiosHtml) {

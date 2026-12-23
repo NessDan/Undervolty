@@ -1165,7 +1165,9 @@ startValues = $ccValues
   .hw-item + .hw-item { padding-left: 16px; border-left: 1px solid var(--border); }
   .hw-k { display: inline-flex; align-items: center; font-size: 10px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: var(--accent); background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.28); border-radius: 5px; padding: 2px 6px; flex-shrink: 0; white-space: nowrap; }
   .hw-v { font-size: 13px; font-weight: 700; color: #f1f5f9; min-width: 0; overflow-wrap: break-word; word-break: normal; }
+  .hw-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .hw-tag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; color: #cbd5e1; background: rgba(30,41,59,.85); border: 1px solid rgba(51,65,85,.85); border-radius: 6px; padding: 1px 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .hw-tag.eclk { color: #fde68a; background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.42); }
   @media (max-width: 640px) { .hw-spec-bar { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 10px; } .hw-item + .hw-item { padding-left: 0; border-left: none; padding-top: 6px; border-top: 1px solid rgba(35,48,71,.85); } }
   .sub { color: var(--muted); font-size: 14px; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: break-word; }
   .badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; line-height: 1.25; background: #1e293b; border: 1px solid var(--border); max-width: 100%; overflow-wrap: break-word; word-break: normal; }
@@ -1249,8 +1251,7 @@ startValues = $ccValues
     <h1 style="margin:0;">Undervolty &mdash; AMD Ryzen AM5 Per-Core Dashboard</h1>
   </div>
   <div class="hw-spec-bar">
-    <div class="hw-item"><span class="hw-k">CPU</span><span class="hw-v">__CPU_NAME__</span></div>
-    <div class="hw-item"><span class="hw-k">BOARD</span><span class="hw-v">__MB_NAME__</span><span class="hw-tag">BIOS __BIOS_VER__</span></div>
+    __HW_BAR_HTML__
   </div>
   <div class="sub">
     <span class="badge __BADGE_CLASS__">__STATUS__</span>
@@ -1821,7 +1822,33 @@ document.getElementById('biosGuideBox').innerHTML = `
 </html>
 '@
 
+    $cpuShort = (($cpuName -replace '\s+\d+-Core\s+Processor\s*$', '') -replace '\s+Processor\s*$', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($cpuShort)) { $cpuShort = $cpuName }
+    $ccdsHw = [int](Get-Prop $hw 'ccds' 0)
+    $cpuTagsHtml = [System.Collections.Generic.List[string]]::new()
+    $archTagTxt = if (-not [string]::IsNullOrWhiteSpace($archGen)) { $archGen } elseif (-not [string]::IsNullOrWhiteSpace($codeName) -and $codeName -ne 'AM5') { $codeName } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($archTagTxt)) { $cpuTagsHtml.Add("<span class=`"hw-tag`">$(ConvertTo-HtmlSafe $archTagTxt)</span>") }
+    if ($coreCount -gt 0) {
+        $thrCount = if ($logicalThreads -gt 0) { $logicalThreads } else { $coreCount * 2 }
+        $cpuTagsHtml.Add("<span class=`"hw-tag`">${coreCount}C/${thrCount}T</span>")
+    }
+    if ($ccdsHw -gt 0) { $cpuTagsHtml.Add("<span class=`"hw-tag`">${ccdsHw} CCD</span>") }
+    if ($bclkMhz -gt 100.5) { $cpuTagsHtml.Add("<span class=`"hw-tag eclk`">eCLK $($bclkMhz.ToString('F1', [System.Globalization.CultureInfo]::InvariantCulture)) MHz</span>") }
+    $cpuMetaHtml = if ($cpuTagsHtml.Count -gt 0) { "<span class=`"hw-meta`">$($cpuTagsHtml -join '')</span>" } else { '' }
+    $hwBarItems = [System.Collections.Generic.List[string]]::new()
+    $hwBarItems.Add("<div class=`"hw-item`"><span class=`"hw-k`">CPU</span><span class=`"hw-v`">$(ConvertTo-HtmlSafe $cpuShort)</span>$cpuMetaHtml</div>")
+    $mbClean = if ($null -ne $mbName) { $mbName.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($mbClean)) {
+        $biosClean = if ($null -ne $biosVersion) { $biosVersion.Trim() } else { '' }
+        $biosTagHtml = if (-not [string]::IsNullOrWhiteSpace($biosClean) -and $biosClean -ine 'N/A') {
+            "<span class=`"hw-meta`"><span class=`"hw-tag`">BIOS $(ConvertTo-HtmlSafe $biosClean)</span></span>"
+        } else { '' }
+        $hwBarItems.Add("<div class=`"hw-item`"><span class=`"hw-k`">BOARD</span><span class=`"hw-v`">$(ConvertTo-HtmlSafe $mbClean)</span>$biosTagHtml</div>")
+    }
+    $hwBarHtml = $hwBarItems -join "`n    "
+
     $html = $htmlTemplate
+    $html = $html.Replace('__HW_BAR_HTML__', $hwBarHtml)
     $html = $html.Replace('__CPU_NAME__', (ConvertTo-HtmlSafe $cpuName))
     $html = $html.Replace('__MB_NAME__', (ConvertTo-HtmlSafe $mbName))
     $html = $html.Replace('__BIOS_VER__', (ConvertTo-HtmlSafe $biosVersion))

@@ -93,7 +93,7 @@ function Get-CachedBootAutoApplyStatus {
     }
     $cacheKey = ($stampParts -join '|')
     $ageSec = ([DateTime]::UtcNow - $script:BootAutoApplyCacheUtc).TotalSeconds
-    if ($null -ne $script:BootAutoApplyCache -and $script:BootAutoApplyCacheKey -eq $cacheKey -and $ageSec -lt 15) {
+    if ($null -ne $script:BootAutoApplyCache -and $script:BootAutoApplyCacheKey -eq $cacheKey -and $ageSec -lt 300) {
         return $script:BootAutoApplyCache
     }
     $fresh = Get-BootAutoApplyStatus -Config $cfg -LiveIdentity $LiveIdentity
@@ -104,9 +104,13 @@ function Get-CachedBootAutoApplyStatus {
 }
 
 function Get-CachedMotherboardInfo {
-    $ageSec = ([DateTime]::UtcNow - $script:BaseBoardCacheUtc).TotalSeconds
-    if ($null -ne $script:BaseBoardCache -and $ageSec -lt 120) {
-        return $script:BaseBoardCache
+    # Motherboard vendor, model, and BIOS version are immutable for the lifetime of a Windows boot.
+    if ($null -ne $script:BaseBoardCache) {
+        $hasRealBoard = (-not [string]::IsNullOrWhiteSpace([string]$script:BaseBoardCache.mbVendor)) -or ([string]$script:BaseBoardCache.mbName -ne 'AM5 Motherboard')
+        $ageSec = ([DateTime]::UtcNow - $script:BaseBoardCacheUtc).TotalSeconds
+        if ($hasRealBoard -or $ageSec -lt 60) {
+            return $script:BaseBoardCache
+        }
     }
     $vendor = ''
     $product = 'AM5 Motherboard'
@@ -135,9 +139,13 @@ function Get-CachedMotherboardInfo {
 }
 
 function Get-CachedRamAdvisory {
-    $ageSec = ([DateTime]::UtcNow - $script:RamAdvisoryCacheUtc).TotalSeconds
-    if ($null -ne $script:RamAdvisoryCache -and $ageSec -lt 60) {
-        return $script:RamAdvisoryCache
+    # Physical DDR5 DIMM layout and BIOS speed are immutable for the lifetime of a Windows boot.
+    if ($null -ne $script:RamAdvisoryCache) {
+        $hasDimms = ([int](Get-Prop $script:RamAdvisoryCache 'dimmCount' 0)) -gt 0
+        $ageSec = ([DateTime]::UtcNow - $script:RamAdvisoryCacheUtc).TotalSeconds
+        if ($hasDimms -or $ageSec -lt 60) {
+            return $script:RamAdvisoryCache
+        }
     }
     try {
         $adv = Get-Am5RamAndBiosAdvisory
@@ -3592,6 +3600,7 @@ let pollingActive = true;
 let pollTimer = null;
 let pollAutoScheduled = true;
 let refreshInFlight = false;
+let refreshInFlightPromise = null;
 let syncPillShowingFetching = false;
 let lastPullRingMode = '';
 let heroToastTimer = null;
@@ -5588,7 +5597,19 @@ async function loadDoctor(force) {
 }
 
 async function refreshAll(isManual) {
-  if (refreshInFlight) return;
+  if (refreshInFlight && refreshInFlightPromise) {
+    if (isManual) {
+      const pill = document.getElementById('syncPill');
+      const txt = document.getElementById('syncText');
+      if (pill && txt) {
+        syncPillShowingFetching = true;
+        pill.className = 'sync-pill syncing';
+        txt.textContent = 'Syncing...';
+        setPullRingMode('fetching');
+      }
+    }
+    return refreshInFlightPromise;
+  }
   refreshInFlight = true;
   syncPillShowingFetching = false;
   let slowTimer = null;
@@ -5605,35 +5626,40 @@ async function refreshAll(isManual) {
     if (isManual || lastPullOkMs === 0) showPullingNow();
     else slowTimer = setTimeout(showPullingNow, 650);
   }
-  try {
-    const [stRes] = await Promise.allSettled([loadStatus(), loadTelemetry(), loadEvents()]);
-    if (stRes.status !== 'fulfilled') throw stRes.reason || new Error('Status fetch failed');
-    lastPullOkMs = Date.now();
-    lastPullTimeStr = fmtLocalTime(new Date(lastPullOkMs).toISOString());
-    pullCount++;
-    consecutivePullFailures = 0;
-    syncPillShowingFetching = false;
-    updateSyncUi(true);
-    const offNote = document.getElementById('bpOfflineNote');
-    if (offNote) {
-      offNote.className = 'bp-offline-note';
-      offNote.textContent = 'Live synced — stays open on your phone while your PC restarts into BIOS.';
+  const runPromise = (async () => {
+    try {
+      const [stRes] = await Promise.allSettled([loadStatus(), loadTelemetry(), loadEvents()]);
+      if (stRes.status !== 'fulfilled') throw stRes.reason || new Error('Status fetch failed');
+      lastPullOkMs = Date.now();
+      lastPullTimeStr = fmtLocalTime(new Date(lastPullOkMs).toISOString());
+      pullCount++;
+      consecutivePullFailures = 0;
+      syncPillShowingFetching = false;
+      updateSyncUi(true);
+      const offNote = document.getElementById('bpOfflineNote');
+      if (offNote) {
+        offNote.className = 'bp-offline-note';
+        offNote.textContent = 'Live synced — stays open on your phone while your PC restarts into BIOS.';
+      }
+    } catch (err) {
+      consecutivePullFailures++;
+      syncPillShowingFetching = false;
+      updateSyncUi(false);
+      const offNote = document.getElementById('bpOfflineNote');
+      if (offNote && consecutivePullFailures >= 2) {
+        offNote.className = 'bp-offline-note rebooting';
+        offNote.textContent = 'PC is restarting or in BIOS — your guide stays cached right here on your phone.';
+      }
+    } finally {
+      if (slowTimer) clearTimeout(slowTimer);
+      syncPillShowingFetching = false;
+      refreshInFlight = false;
+      refreshInFlightPromise = null;
+      scheduleNextPoll();
     }
-  } catch (err) {
-    consecutivePullFailures++;
-    syncPillShowingFetching = false;
-    updateSyncUi(false);
-    const offNote = document.getElementById('bpOfflineNote');
-    if (offNote && consecutivePullFailures >= 2) {
-      offNote.className = 'bp-offline-note rebooting';
-      offNote.textContent = 'PC is restarting or in BIOS — your guide stays cached right here on your phone.';
-    }
-  } finally {
-    if (slowTimer) clearTimeout(slowTimer);
-    syncPillShowingFetching = false;
-    refreshInFlight = false;
-    scheduleNextPoll();
-  }
+  })();
+  refreshInFlightPromise = runPromise;
+  return runPromise;
 }
 
 (function initInitialView() {
@@ -5939,7 +5965,7 @@ if ($SelfTest) {
         if ($rRoot.StatusCode -ne 200 -or $rRoot.Body -notmatch 'Undervolty') {
             throw "SelfTest GET / failed (HTTP $($rRoot.StatusCode))"
         }
-        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'am5UnlocksWebList', 'unlock-cat-hdr', 'Needs Attention', 'Bonus Unlocks', 'Looks Good!', 'ram_expo', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo', 'uvLogoBolt', 'hw-spec-bar', 'renderHardwareBar', 'Pause Run', 'hist-comap', 'ccd-freq', 'heroToast', 'scheduleNextPoll')) {
+        foreach ($uiMarker in @('minmax(0,', 'table-scroll', 'doctor-body', 'syncStrip', 'pull-ring-svg', 'pullRingProg', 'adaptiveStack', 'corePillStrip', 'am5UnlocksWebCard', 'am5UnlocksWebList', 'unlock-cat-hdr', 'Needs Attention', 'Bonus Unlocks', 'Looks Good!', 'ram_expo', 'secondaryDivider', 'manualPullNow', 'siliconVfCard', 'vfBclkSlider', 'vfCorePills', 'optSmartVfSeed', '/api/predict', 'biosPocketView', 'navTabBios', '.brand > div:not(.logo)', 'resolveActiveCoreAndCo', 'uvLogoBolt', 'hw-spec-bar', 'renderHardwareBar', 'Pause Run', 'hist-comap', 'ccd-freq', 'heroToast', 'scheduleNextPoll', 'refreshInFlightPromise')) {
             if ($rRoot.Body -notmatch [regex]::Escape($uiMarker)) {
                 throw "SelfTest GET / missing mobile/sync/vf/bios UI marker '$uiMarker'"
             }
@@ -6393,6 +6419,15 @@ if (Test-LocalTcpPortOpen -Port $Port -TimeoutMs 250) {
     }
     exit 0
 }
+
+# Pre-warm immutable hardware & boot-profile caches before accepting traffic so the very first /api/status poll is instant (<100ms)
+try {
+    $warmHw = Get-LiveProcessorIdentity
+    [void](Get-CachedOsLastBootUtc)
+    [void](Get-CachedMotherboardInfo)
+    [void](Get-CachedRamAdvisory)
+    [void](Get-CachedBootAutoApplyStatus -LiveIdentity $warmHw)
+} catch {}
 
 $listener = $null
 if (-not $NoLan) {

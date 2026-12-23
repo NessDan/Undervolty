@@ -53,7 +53,7 @@ jobs:
             Write-Host "::error::Start-WebDashboard.ps1 -SelfTest failed with exit code $LASTEXITCODE"
             throw "Start-WebDashboard.ps1 -SelfTest failed."
           }
-          node .\tests\Invoke-WebUiAudit.mjs --ssr-bios $ssrBios
+          node .\tests\Invoke-WebUiAudit.mjs --require-browser --ssr-bios $ssrBios
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::tests/Invoke-WebUiAudit.mjs failed with exit code $LASTEXITCODE"
             throw "tests/Invoke-WebUiAudit.mjs failed."

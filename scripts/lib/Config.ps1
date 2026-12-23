@@ -831,6 +831,30 @@ function Get-LiveOrchestratorWmiProcesses {
     })
     if ($procs.Count -eq 0) { return @() }
 
+    # Exclude isolated test/override runs whose -RuntimeRootOverride targets a different DataRoot
+    $cfgRootNorm = ''
+    try {
+        if (-not [string]::IsNullOrWhiteSpace([string]$Config.Paths.StateDir)) {
+            $cfgRootNorm = [System.IO.Path]::GetFullPath((Split-Path -Path $Config.Paths.StateDir -Parent)).TrimEnd('\', '/')
+        }
+    } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($cfgRootNorm)) {
+        $procs = @($procs | Where-Object {
+            $cmd = [string](Get-Prop $_ 'CommandLine' '')
+            if ($cmd -imatch '-RuntimeRootOverride(?:\s+|:)(?:"([^"]+)"|''([^'']+)''|(\S+))') {
+                $ovRaw = if (-not [string]::IsNullOrWhiteSpace($Matches[1])) { $Matches[1] } elseif (-not [string]::IsNullOrWhiteSpace($Matches[2])) { $Matches[2] } else { $Matches[3] }
+                try {
+                    $ovNorm = [System.IO.Path]::GetFullPath($ovRaw).TrimEnd('\', '/')
+                    return ($ovNorm -ieq $cfgRootNorm)
+                } catch {
+                    return ($ovRaw.TrimEnd('\', '/') -ieq $cfgRootNorm)
+                }
+            }
+            return $true
+        })
+        if ($procs.Count -eq 0) { return @() }
+    }
+
     # If active_run.json is absent AND state.json exists with status != 'RUNNING',
     # filter out idle '-NoExit' console windows left open from before the run finished!
     $hbPath = Join-Path $Config.Paths.StateDir 'active_run.json'
