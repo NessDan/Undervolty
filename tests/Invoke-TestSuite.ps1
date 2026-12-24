@@ -3126,15 +3126,15 @@ return [PSCustomObject]@{
         -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false `
         -MockVcacheServiceRunning $false -MockGameModeEnabled $true -SkipLiveSystemQueries
     $ids9950 = @($adv9950.unlocks | ForEach-Object { $_.id })
-    Assert-True ((($ids9950 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,x3d_dual_ccd_parking,zen5_curve_shaper,pbo_power_envelope') -and $adv9950.isDualCcdX3d -and $adv9950.hasAsyncEclk -and $adv9950.biosEntryKey -eq 'Del or F2' -and $adv9950.biosAdvancedHint -eq 'Press F7 for Advanced Mode' -and $adv9950.biosSaveKey -eq 'F10' -and $adv9950.asyncEclk.status -eq 'Opportunity' -and $adv9950.x3dDualCcdParking.status -eq 'Warning' -and $adv9950.zen5CurveShaper.applicable -and $adv9950.biosChecklist.Count -eq 4 -and $adv9950.biosChecklist[3].id -eq 'cppc_driver' -and $adv9950.biosChecklist[3].targetValuePill -eq 'Driver') `
-        "Get-Am5HardwareAdvisorReport 9950X3D + ASUS X870E-E: all 5 unlocks (async_eclk + zen5_curve_shaper + x3d_dual_ccd_parking) & 4-step CPPC=Driver checklist"
+    Assert-True ((($ids9950 -join ',') -eq 'async_eclk,ddr5_uclk_fclk,x3d_dual_ccd_parking,zen5_curve_shaper,pbo_power_envelope') -and $adv9950.isDualCcdX3d -and $adv9950.hasAsyncEclk -and $adv9950.biosEntryKey -eq 'Del or F2' -and $adv9950.biosAdvancedHint -eq 'Press F7 for Advanced Mode' -and $adv9950.biosSaveKey -eq 'F10' -and $adv9950.asyncEclk.status -eq 'Opportunity' -and $adv9950.x3dDualCcdParking.status -eq 'Warning' -and $adv9950.zen5CurveShaper.applicable -and $adv9950.biosChecklist.Count -eq 4 -and $adv9950.biosChecklist[3].id -eq 'cppc_driver' -and $adv9950.biosChecklist[3].targetValuePill -eq 'Auto (or Driver)') `
+        "Get-Am5HardwareAdvisorReport 9950X3D + ASUS X870E-E: all 5 unlocks (async_eclk + zen5_curve_shaper + x3d_dual_ccd_parking) & 4-step CPPC Auto (or Driver) checklist"
 
     $adv9950Beg = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
         -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
         -UclkMode '1:1' -MclkMhz 2400 -UclkMhz 2400 -FclkMhz 1800 -VddcrSocV 1.05 -DimmCount 2 -TotalRamGb 64 -ConfiguredRamMts 4800 -ExpoActive $false `
         -HasNonZeroCo $false -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
-    Assert-True ($adv9950Beg.needsAnyBiosChange -and $adv9950Beg.needsBiosChangeCount -eq 3 -and $adv9950Beg.biosChecklist[0].needsBiosChange -and $adv9950Beg.biosChecklist[0].plainStatusText -match '4800' -and $adv9950Beg.memoryAndFabric.status -eq 'Warning' -and $adv9950Beg.memoryAndFabric.badgeText -match 'Turn On EXPO' -and $adv9950Beg.biosChecklist[1].needsBiosChange -and (-not $adv9950Beg.biosChecklist[2].needsBiosChange) -and $adv9950Beg.biosChecklist[3].needsBiosChange) `
-        "Get-Am5HardwareAdvisorReport 9950X3D beginner pre-check (4800 RAM, EXPO off, CO=0): flags 3/4 BIOS changes, marks 4800 RAM as Warning, and keeps Starting Curve clean"
+    Assert-True ($adv9950Beg.needsAnyBiosChange -and $adv9950Beg.needsBiosChangeCount -eq 2 -and $adv9950Beg.biosChecklist[0].needsBiosChange -and $adv9950Beg.biosChecklist[0].plainStatusText -match '4800' -and $adv9950Beg.memoryAndFabric.status -eq 'Warning' -and $adv9950Beg.memoryAndFabric.badgeText -match 'Turn On EXPO' -and $adv9950Beg.biosChecklist[1].needsBiosChange -and (-not $adv9950Beg.biosChecklist[2].needsBiosChange) -and (-not $adv9950Beg.biosChecklist[3].needsBiosChange)) `
+        "Get-Am5HardwareAdvisorReport 9950X3D beginner pre-check (4800 RAM, EXPO off, CO=0, unprobed CPPC): flags 2/4 BIOS changes (EXPO + PBO), marks 4800 RAM as Warning, and keeps Starting Curve & unprobed CPPC clean"
 
     # 3e. v3.1.4 Live SMU FMax PBO +200 MHz detection (9950X3D paused at 5950 MHz with 170W <= 225W fused PPT) & non-zero BIOS CO Warning parity
     $adv9950Boost = Get-Am5HardwareAdvisorReport -State @{ status = 'PAUSED'; hardware = @{ initialFmaxMhz = 5950; configuredPowerLimitW = 170; fusedPowerLimitW = 225 } } `
@@ -3157,6 +3157,50 @@ return [PSCustomObject]@{
     $coWarnUnlock = @($advNonZeroCo.unlocks | Where-Object { $_.id -eq 'bios_co_nonzero' })
     Assert-True ((-not $adv9950Boost.needsAnyBiosChange) -and $adv9950Boost.needsBiosChangeCount -eq 0 -and (-not $adv9950Boost.biosChecklist[1].needsBiosChange) -and $adv9950Boost.biosChecklist[1].liveVerifyText -match '5950' -and $adv9950Boost.pboAndPower.status -eq 'Active' -and $adv9950Boost.pboAndPower.badgeText -match '5950' -and $adv9950StockFmax.needsAnyBiosChange -and $adv9950StockFmax.biosChecklist[1].needsBiosChange -and $adv9950StockFmax.pboAndPower.status -eq 'Opportunity' -and $coWarnUnlock.Count -eq 1 -and $coWarnUnlock[0].status -eq 'Warning' -and $coWarnUnlock[0].badgeText -match 'Reset CO = 0') `
         "v3.1.4 Get-Am5HardwareAdvisorReport detects live 5950 MHz PBO +200 MHz override on paused 9950X3D (0 BIOS fixes), keeps stock 5750 MHz flagged, and surfaces bios_co_nonzero Warning"
+
+    # 3f. v3.2.0 5-State Dual-CCD X3D CPPC Auto/Driver & Windows Chipset Driver classification
+    $cppcBaseParams = @{
+        State                  = @{ status = 'PAUSED'; hardware = @{ initialFmaxMhz = 5950; configuredPowerLimitW = 170; fusedPowerLimitW = 225 } }
+        CpuName                = 'AMD Ryzen 9 9950X3D 16-Core Processor'
+        ArchGeneration         = 'Zen5'
+        IsX3d                  = $true
+        Ccds                   = 2
+        MbVendor               = 'ASUSTeK COMPUTER INC.'
+        MbName                 = 'ROG STRIX X870E-E GAMING WIFI'
+        BclkMhz                = 100.0
+        UclkMode               = '1:1'
+        MclkMhz                = 3000
+        UclkMhz                = 3000
+        FclkMhz                = 2000
+        VddcrSocV              = 1.20
+        DimmCount              = 2
+        TotalRamGb             = 64
+        ConfiguredRamMts       = 6000
+        HasNonZeroCo           = $false
+        CurveShaperSupported   = $true
+        CurveShaperHasNonZero  = $false
+        SkipLiveSystemQueries  = $true
+    }
+    $cppcMissing  = Get-Am5HardwareAdvisorReport @cppcBaseParams -MockVcacheServiceInstalled $false -MockVcacheServiceRunning $false -MockGameModeEnabled $true
+    $cppcStopped  = Get-Am5HardwareAdvisorReport @cppcBaseParams -MockVcacheServiceInstalled $true  -MockVcacheServiceRunning $false -MockGameModeEnabled $true
+    $cppcGmOff    = Get-Am5HardwareAdvisorReport @cppcBaseParams -MockVcacheServiceInstalled $true  -MockVcacheServiceRunning $true  -MockGameModeEnabled $false
+    $cppcActive   = Get-Am5HardwareAdvisorReport @cppcBaseParams -MockVcacheServiceInstalled $true  -MockVcacheServiceRunning $true  -MockGameModeEnabled $true
+    $cppcUnprobed = Get-Am5HardwareAdvisorReport @cppcBaseParams
+
+    Assert-True (
+        $cppcMissing.x3dDualCcdParking.vcacheServiceProbed -and ($cppcMissing.x3dDualCcdParking.vcacheServiceInstalled -eq $false) -and
+        $cppcMissing.x3dDualCcdParking.status -eq 'Warning' -and $cppcMissing.x3dDualCcdParking.badgeText -eq '⚠ Install AMD Driver' -and
+        (-not $cppcMissing.biosChecklist[3].needsBiosChange) -and $cppcMissing.biosChecklist[3].targetValuePill -eq 'AMD Chipset Driver' -and
+        $cppcStopped.x3dDualCcdParking.vcacheServiceProbed -and ($cppcStopped.x3dDualCcdParking.vcacheServiceInstalled -eq $true) -and
+        $cppcStopped.x3dDualCcdParking.status -eq 'Warning' -and $cppcStopped.x3dDualCcdParking.badgeText -eq '⚠ Check CPPC Auto' -and
+        $cppcStopped.biosChecklist[3].needsBiosChange -and $cppcStopped.biosChecklist[3].targetValuePill -eq 'Auto (or Driver)' -and
+        $cppcGmOff.x3dDualCcdParking.status -eq 'Warning' -and $cppcGmOff.x3dDualCcdParking.badgeText -eq '⚠ Game Mode Off' -and
+        (-not $cppcGmOff.biosChecklist[3].needsBiosChange) -and $cppcGmOff.biosChecklist[3].targetValuePill -eq 'Game Mode On' -and
+        $cppcActive.x3dDualCcdParking.status -eq 'Active' -and $cppcActive.x3dDualCcdParking.badgeText -eq '✓ Active' -and
+        (-not $cppcActive.biosChecklist[3].needsBiosChange) -and $cppcActive.biosChecklist[3].targetValuePill -eq 'Auto / Driver' -and
+        (-not $cppcUnprobed.x3dDualCcdParking.vcacheServiceProbed) -and $cppcUnprobed.x3dDualCcdParking.status -eq 'Opportunity' -and
+        (-not $cppcUnprobed.biosChecklist[3].needsBiosChange) -and $cppcUnprobed.biosChecklist[3].targetValuePill -eq 'Auto / Driver'
+    ) "v3.2.0 Get-Am5HardwareAdvisorReport 5-state Dual-CCD X3D CPPC parity (Missing->Warning/Install AMD Driver/no BIOS, Stopped->Warning/needsBiosChange, GameModeOff->Warning/no BIOS, Active->Active/no BIOS, Unprobed->Opportunity/no BIOS)"
 }
 finally {
     Remove-Item -Path $simV3Root -Recurse -Force -ErrorAction SilentlyContinue
