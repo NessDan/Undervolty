@@ -53,6 +53,7 @@ param(
     [switch]$SimInjectBaselineFail,
     [switch]$SimInjectPhase2ZeroFail,
     [switch]$SimInjectPhase4CeilingFail,
+    [int]$SimInjectRampSoftFailPct = 0,
     [double]$SimBclkMhz = 100.0,
     [string]$StatePathOverride = '',
     [string]$RuntimeRootOverride = ''
@@ -1102,6 +1103,10 @@ function Convert-StateForProfileUpgrade {
         rotateStartCore         = 0
         rounds                  = 0
         done                    = $false
+        rampDone                = $false
+        rampCurrentPct          = 0
+        rampLastCleanPct        = 0
+        rampLastCleanMap        = $null
         hardCrashes             = 0
         consecutiveHardCrashes  = 0
         stageOrder              = @(0, 1, 2, 3, 4)
@@ -1754,6 +1759,10 @@ function New-InitialState {
             rotateStartCore         = 0
             rounds                  = 0
             done                    = $false
+            rampDone                = $false
+            rampCurrentPct          = 0
+            rampLastCleanPct        = 0
+            rampLastCleanMap        = $null
             hardCrashes             = 0
             consecutiveHardCrashes  = 0
             stageOrder              = @(0, 1, 2, 3, 4)
@@ -2630,6 +2639,10 @@ function Record-FailureAndBackoff {
                     rotateStartCore         = 0
                     rounds                  = 0
                     done                    = $false
+                    rampDone                = $false
+                    rampCurrentPct          = 0
+                    rampLastCleanPct        = 0
+                    rampLastCleanMap        = $null
                     hardCrashes             = 0
                     consecutiveHardCrashes  = 0
                     stageOrder              = @(0, 1, 2, 3, 4)
@@ -2647,6 +2660,19 @@ function Record-FailureAndBackoff {
                 }
             }
 
+            # Backfill crashEntry.offset on unattributed Phase 5 failures so Curve Shaper crash-ceiling cap sees the exact failing depth
+            if ($null -eq $crashEntry['offset'] -and $preCombMap.Count -gt 0) {
+                $validScopeForOff = [int[]]@($CandidateCores | Where-Object { $null -ne $_ -and $preCombMap.ContainsKey("$_") } | ForEach-Object { [int]$_ })
+                $offVals = if ($validScopeForOff.Count -gt 0) {
+                    @($validScopeForOff | ForEach-Object { [int]$preCombMap["$_"] })
+                } else {
+                    @($preCombMap.Values | ForEach-Object { [int]$_ })
+                }
+                if ($offVals.Count -gt 0) {
+                    $crashEntry['offset'] = [int](($offVals | Measure-Object -Minimum).Minimum)
+                }
+            }
+
             $combHardTot = [int](Get-Prop $State.combined 'hardCrashes' 0)
             $combConsec = [int](Get-Prop $State.combined 'consecutiveHardCrashes' 0)
             if ($isHard) {
@@ -2655,6 +2681,65 @@ function Record-FailureAndBackoff {
                 $State.combined['hardCrashes'] = $combHardTot
                 $State.combined['consecutiveHardCrashes'] = $combConsec
                 $State.combined['multiCrashReliefApplied'] = $true
+            }
+
+            # Safe-Side Progressive Ramp crash recovery: land directly on rampLastCleanMap lifted +2 toward 0 (one-shot convergence!)
+            if ($TestName -like 'Combined-Ramp-*') {
+                $lastCleanRampMap = Get-Prop $State.combined 'rampLastCleanMap' $null
+                $clampedRampCores = [System.Collections.Generic.List[string]]::new()
+                if ($null -ne $lastCleanRampMap -and ($lastCleanRampMap -is [System.Collections.IDictionary] -or $lastCleanRampMap -is [PSCustomObject])) {
+                    for ($ciRc = 0; $ciRc -lt $physCores; $ciRc++) {
+                        if (-not $State.cores.Contains("$ciRc")) { continue }
+                        $csRc = $State.cores["$ciRc"]
+                        $curRc = [int](Get-Prop $csRc 'combinedCandidate' 0)
+                        $cleanRcRaw = Get-Prop $lastCleanRampMap "$ciRc" $null
+                        $cleanRc = if ($null -ne $cleanRcRaw) { [int]$cleanRcRaw } else { $curRc }
+                        $liftedRc = if ($cleanRc -lt 0) { [Math]::Min(0, $cleanRc + 2) } else { [Math]::Min($coMax, $cleanRc) }
+                        $targetRc = [Math]::Min($coMax, [Math]::Max($curRc, $liftedRc))
+                        $flRc = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csRc -ProposedOffset $targetRc -CoMax $coMax
+                        if ($flRc.CeilingExhausted) {
+                            Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                                -Reason "Core $ciRc monotonic failedOffsets floor ($($flRc.MaxFailed)) exhausted maximum positive offset CO=$coMax during $TestName recovery ($Reason)"
+                        }
+                        if ([int]$flRc.Offset -ne $curRc) {
+                            $csRc['combinedCandidate'] = [int]$flRc.Offset
+                            $clampedRampCores.Add("C${ciRc}:${curRc}->$($flRc.Offset)")
+                        }
+                    }
+                    $State.combined['rampDone'] = $true
+                    $State.combined['stageIdx'] = 0
+                    $State.combined['rotateCoreIdx'] = 0
+                    $State.combined['rounds'] = [int](Get-Prop $State.combined 'rounds' 0) + 1
+                    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_RAMP_CRASH_RECOVERY' -Level 'WARN' `
+                        -Message "Crash recovery during $TestName -> clamped combinedCandidate to rampLastCleanMap lifted +2 toward 0 ($($clampedRampCores -join ', ')) and marked rampDone=true."
+                    break
+                }
+                else {
+                    # Rung 0 (55%) crashed before any clean map existed: clamp negative candidates to 55% lifted +4 toward 0
+                    for ($ciR0 = 0; $ciR0 -lt $physCores; $ciR0++) {
+                        if (-not $State.cores.Contains("$ciR0")) { continue }
+                        $csR0 = $State.cores["$ciR0"]
+                        $curR0 = [int](Get-Prop $csR0 'combinedCandidate' 0)
+                        $scaledR0 = if ($curR0 -lt 0) { [Math]::Min(0, [int][Math]::Truncate(([decimal]$curR0 * [decimal]55) / [decimal]100) + 4) } else { [Math]::Min($coMax, $curR0) }
+                        $targetR0 = [Math]::Min($coMax, [Math]::Max($curR0, $scaledR0))
+                        $flR0 = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csR0 -ProposedOffset $targetR0 -CoMax $coMax
+                        if ($flR0.CeilingExhausted) {
+                            Stop-RunForBaselineInstability -State $State -Phase $Phase `
+                                -Reason "Core $ciR0 monotonic failedOffsets floor ($($flR0.MaxFailed)) exhausted maximum positive offset CO=$coMax during $TestName recovery ($Reason)"
+                        }
+                        if ([int]$flR0.Offset -ne $curR0) {
+                            $csR0['combinedCandidate'] = [int]$flR0.Offset
+                            $clampedRampCores.Add("C${ciR0}:${curR0}->$($flR0.Offset)")
+                        }
+                    }
+                    $State.combined['rampDone'] = $true
+                    $State.combined['stageIdx'] = 0
+                    $State.combined['rotateCoreIdx'] = 0
+                    $State.combined['rounds'] = [int](Get-Prop $State.combined 'rounds' 0) + 1
+                    Write-RunEvent -Config $cfg -Phase $Phase -EventType 'COMBINED_RAMP_CRASH_RECOVERY' -Level 'WARN' `
+                        -Message "Crash recovery on initial rung $TestName -> clamped combinedCandidate to safe 55%+4 plateau ($($clampedRampCores -join ', ')) and marked rampDone=true."
+                    break
+                }
             }
             $combPrimaryStep = if ($isHard) {
                 Get-AdaptiveHardCrashBackoffStep -ConsecutiveCrashes $combConsec -BaseStep $baseHardStep -MaxStep $maxHardStep
@@ -2913,6 +2998,19 @@ function Resolve-InterruptedTest {
     param([Parameter(Mandatory)][hashtable]$State)
     $act = Get-Prop $State 'activeTest' $null
     if ($null -eq $act) { return }
+    if ($act -is [string]) {
+        $act = [ordered]@{
+            phase             = [string](Get-Prop $State 'currentPhase' 'Phase5_CombinedValidation')
+            testName          = $act
+            targetCore        = $null
+            candidateOffset   = $null
+            offsetMap         = $null
+            stageCanonicalIdx = -1
+            startedUtc        = [string](Get-Prop $State 'updatedUtc' ([DateTime]::UtcNow.AddMinutes(-5).ToString('O')))
+            bootTimeUtc       = ''
+            simulatedReboot   = $Simulate
+        }
+    }
 
     $currentBootUtc = Get-SystemBootTimeUtc
     $prevBootUtc = ConvertFrom-UtcTimestamp -Value (Get-Prop $act 'bootTimeUtc' $null)
@@ -3721,8 +3819,34 @@ function Invoke-Phase2BinarySearch {
         $vfUnc       = if ($hasVfCore -and $null -ne $vfUncRaw) { [Math]::Max(1, [int]$vfUncRaw) } else { 3 }
         $vfPhase2StopFloor = if ($hasVfCore) { [Math]::Max($coMin, [Math]::Min($vfPredRough, $vfPredDeep - 4)) } else { $coMin }
 
+        # Faster Express scaling on >= 12-core Dual-CCD CPUs: once >= 2 cores on the same CCD finish at <= (coMin + 2)
+        # with 0 hard crashes, seed remaining unstarted cores on that CCD at Round(ccdFloor * 0.75) after CO=0 anchor verification!
+        $expressCcdSeed = $null
+        if ($cfg.ProfileName -eq 'Express' -and @($State.cores.Keys).Count -ge 12 -and (-not $hasVfCore) -and (-not $isStartFromCurrent) -and
+            (-not [bool](Get-Prop $cs 'bsInitialized' $false)) -and ([int](Get-Prop $cs 'hardCrashes' 0) -eq 0) -and
+            (@(Get-Prop $cs 'failedOffsets' @()).Count -eq 0) -and ($bclkVal -le 100.5)) {
+            $curCcdP2 = [int](Get-Prop $cs 'ccd' 0)
+            $qualCcdCores = @(0..($physCores - 1) |
+                Where-Object { $_ -ne $k -and $State.cores.Contains("$_") } |
+                ForEach-Object { $State.cores["$_"] } |
+                Where-Object {
+                    [bool](Get-Prop $_ 'bsDone' $false) -and
+                    ([int](Get-Prop $_ 'ccd' -1) -eq $curCcdP2) -and
+                    ($null -ne (Get-Prop $_ 'roughLimit' $null)) -and
+                    ([int]$_.roughLimit -le ($coMin + 2)) -and
+                    ([int](Get-Prop $_ 'hardCrashes' 0) -eq 0)
+                })
+            if ($qualCcdCores.Count -ge 2) {
+                $ccdFloor = [int](($qualCcdCores | ForEach-Object { [int]$_.roughLimit } | Measure-Object -Maximum).Maximum)
+                $candSeed = [Math]::Max($coMin, [Math]::Min(-1, [int][Math]::Round($ccdFloor * 0.75)))
+                if ($candSeed -lt $initProbe) {
+                    $expressCcdSeed = $candSeed
+                }
+            }
+        }
+
         Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
-            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep$(if ($hasVfCore) { ", vfSeed: final=$vfPredFinal, deep=$vfPredDeep, rough=$vfPredRough, floor=$vfPhase2StopFloor" } else { '' }))..."
+            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep$(if ($hasVfCore) { ", vfSeed: final=$vfPredFinal, deep=$vfPredDeep, rough=$vfPredRough, floor=$vfPhase2StopFloor" } elseif ($null -ne $expressCcdSeed) { ", expressCcdSeed=$expressCcdSeed" } else { '' }))..."
 
         while ($true) {
             # 1. Enforce monotonic failedOffsets floor before selecting next probe
@@ -3809,6 +3933,15 @@ function Invoke-Phase2BinarySearch {
                         $usedVfSelector = $true
                     }
                 }
+            }
+
+            if ((-not $usedVfSelector) -and ($null -ne $expressCcdSeed) -and $zeroVerified -and $passVerified -and ($passB -eq 0) -and ($failB -lt $coMin) -and (-not [bool](Get-Prop $cs 'bsExpressCcdSeeded' $false))) {
+                $probe = [int]$expressCcdSeed
+                $cs['bsExpressCcdSeeded'] = $true
+                $cs['bsInitialized'] = $true
+                $usedVfSelector = $true
+                Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'EXPRESS_CCD_SEED' -Level 'INFO' `
+                    -Message "Core $k (CCD $(Get-Prop $cs 'ccd' 0)): >= 2 sibling cores verified deep at <= $($coMin + 2) with 0 crashes -> seeding initial negative probe at CO=$probe after CO=0 anchor."
             }
 
             if (-not $usedVfSelector) {
@@ -4420,6 +4553,13 @@ function Invoke-Phase5CombinedValidation {
     if (-not $State.combined.Contains('lastFailedStageIdx')) { $State.combined['lastFailedStageIdx'] = -1 }
     if (-not $State.combined.Contains('priorityPartialKey')) { $State.combined['priorityPartialKey'] = '' }
     if (-not $State.combined.Contains('multiCrashReliefApplied')) { $State.combined['multiCrashReliefApplied'] = $false }
+    if (-not $State.combined.Contains('rampDone')) {
+        # Preserve mid-Phase-5 resumed pre-v3.2.0 runs cleanly while running the ramp on all newly entered Phase 5 states
+        $State.combined['rampDone'] = ([bool](Get-Prop $State.combined 'done' $false) -or [int](Get-Prop $State.combined 'rounds' 0) -gt 0 -or [int](Get-Prop $State.combined 'stageIdx' 0) -gt 0)
+    }
+    if (-not $State.combined.Contains('rampCurrentPct')) { $State.combined['rampCurrentPct'] = 0 }
+    if (-not $State.combined.Contains('rampLastCleanPct')) { $State.combined['rampLastCleanPct'] = 0 }
+    if (-not $State.combined.Contains('rampLastCleanMap')) { $State.combined['rampLastCleanMap'] = $null }
 
     $p5HardHist = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
         $null -ne $_ -and
@@ -4476,6 +4616,222 @@ function Invoke-Phase5CombinedValidation {
         $reliefMapStr = Format-CoMapString -Map (Get-CombinedOffsetMap -State $State)
         Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_MULTICRASH_RELIEF' -Level 'WARN' `
             -Message "Detected $($p5HardHist.Count) prior Phase 5 hard crashes -> applied coupled shared-rail catch-up relief on cores ($($liftedCores -join ',')) [$reliefMapStr] and prioritized failing stage first."
+    }
+
+    # Safe-Side Progressive All-Core Ramp (55% -> 70% -> 85%) before jumping all cores to 100% simultaneously:
+    # Prevents instantaneous shared-rail VDDCR_CPU sync-floods (Q-Code 00) on 6C-16C CPUs when isolated testing reached deep negative COs.
+    if ((-not [bool](Get-Prop $State.combined 'done' $false)) -and (-not [bool](Get-Prop $State.combined 'rampDone' $false))) {
+        $minCombForRamp = 999
+        for ($ciRm = 0; $ciRm -lt $physCores; $ciRm++) {
+            $cvRm = [int](Get-Prop $State.cores["$ciRm"] 'combinedCandidate' 0)
+            if ($cvRm -lt $minCombForRamp) { $minCombForRamp = $cvRm }
+        }
+
+        if (@($State.cores.Keys).Count -ge 6 -and $minCombForRamp -le -18) {
+            $fullTargetMap = Get-CombinedOffsetMap -State $State
+            $fullTargetStr = Format-CoMapString -Map $fullTargetMap
+            $rampRungs = [System.Collections.Generic.List[object]]::new()
+            $prevRungStr = ''
+
+            foreach ($pctCand in @(55, 70, 85)) {
+                if ($pctCand -le 0 -or $pctCand -ge 100) { continue }
+                $rMap = [ordered]@{}
+                $rMin = 999
+                for ($ciRg = 0; $ciRg -lt $physCores; $ciRg++) {
+                    $cFull = [int]$fullTargetMap["$ciRg"]
+                    $cScaled = if ($cFull -lt 0) {
+                        [int][Math]::Truncate(([decimal]$cFull * [decimal]$pctCand) / [decimal]100)
+                    } else {
+                        $cFull
+                    }
+                    $rMap["$ciRg"] = $cScaled
+                    if ($cScaled -lt $rMin) { $rMin = $cScaled }
+                }
+                $rMapStr = Format-CoMapString -Map $rMap
+                if ($rMapStr -eq $prevRungStr -or $rMapStr -eq $fullTargetStr) { continue }
+                $prevRungStr = $rMapStr
+                $rampRungs.Add([PSCustomObject]@{
+                    Pct    = [int]$pctCand
+                    Map    = $rMap
+                    MapStr = $rMapStr
+                    MinCo  = $rMin
+                })
+            }
+
+            $baseRampAcObj = Get-Prop (Get-Prop $State 'baseline' $null) 'allCoreBench' $null
+            $baseRampAcScore = [double](Get-Prop $baseRampAcObj 'totalScoreOpsPerSec' (Get-Prop $baseRampAcObj 'scoreOpsPerSec' 0.0))
+            $rampMaxDropPct = [double](Get-Prop $cfg.Safety 'clockStretchPerfDropPct' 1.5) * 2.0
+
+            for ($rIdx = 0; $rIdx -lt $rampRungs.Count; $rIdx++) {
+                $rung = $rampRungs[$rIdx]
+                $pct = [int]$rung.Pct
+                if ([int](Get-Prop $State.combined 'rampLastCleanPct' 0) -ge $pct) { continue }
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+
+                $rungTestName = "Combined-Ramp-${pct}pct"
+                $rungMap = $rung.Map
+                $rungStr = $rung.MapStr
+                $State.combined['rampCurrentPct'] = $pct
+
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Safe-Side All-Core Ramp (${pct}%)"
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_RAMP_PROBE' -Level 'INFO' `
+                    -Message "Safe-side progressive all-core ramp (${pct}%): probing [$rungStr] (6s y-cruncher Kizuna + All-Core MicroBench + 5s Synchronized Cliff-Drop)..."
+
+                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $rungTestName `
+                    -CandidateOffset ([int]$rung.MinCo) -OffsetMap $rungMap -StageCanonicalIdx -1
+                Set-SmuCoMap -Config $cfg -OffsetMap $rungMap | Out-Null
+
+                $rampRes = $null
+                if ($Simulate -and $SimInjectRampSoftFailPct -gt 0 -and $pct -ge $SimInjectRampSoftFailPct) {
+                    $rampRes = [PSCustomObject]@{
+                        Passed        = $false
+                        Status        = 'CALC_ERROR'
+                        Reason        = "[SIM] Injected soft Combined Canary failure at ${pct}% ramp rung ($rungStr)"
+                        OffendingCore = -1
+                    }
+                }
+                else {
+                    $rampRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec 6 `
+                        -BinaryProfile Kizuna -Tests @('VT3') -MemoryMB 1024 `
+                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true
+
+                    if ($rampRes.Passed) {
+                        $rampMb = Invoke-AllCoreMicroBench -Config $cfg -DurationSec 3
+                        if (-not [bool](Get-Prop $rampMb 'Ok' $false)) {
+                            $rampRes = [PSCustomObject]@{
+                                Passed        = $false
+                                Status        = 'CALC_ERROR'
+                                Reason        = "All-Core MicroBench checksum failed at ${pct}% ramp rung"
+                                OffendingCore = -1
+                            }
+                        }
+                        elseif ($baseRampAcScore -gt 0.0 -and [double]$rampMb.TotalScoreOpsPerSec -gt 0.0) {
+                            $rampDropNow = (($baseRampAcScore - [double]$rampMb.TotalScoreOpsPerSec) / $baseRampAcScore) * 100.0
+                            if ($rampDropNow -gt $rampMaxDropPct) {
+                                $rampRes = [PSCustomObject]@{
+                                    Passed        = $false
+                                    Status        = 'CLOCK_STRETCH'
+                                    Reason        = ("All-Core MicroBench throughput sagged {0:F2}% (> {1:F1}% ramp stretch gate) at ${pct}% rung" -f $rampDropNow, $rampMaxDropPct)
+                                    OffendingCore = -1
+                                }
+                            }
+                        }
+                    }
+
+                    if ($rampRes.Passed) {
+                        $rampRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec 5 `
+                            -Mode 'cliff' -SyncDrop `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true
+                    }
+                }
+
+                Reset-SmuCo -Config $cfg | Out-Null
+                End-GuardedTest -State $State
+
+                if ($rampRes.Status -eq 'DESKTOP_YIELD') {
+                    Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $rampRes.Reason
+                }
+                if ($rampRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
+                    Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
+                }
+                if ($rampRes.Status -eq 'THERMAL_LIMIT') {
+                    [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $rampRes.Reason)
+                    $rIdx--
+                    continue
+                }
+
+                if ($rampRes.Passed) {
+                    $cleanCopy = [ordered]@{}
+                    foreach ($rk in $rungMap.Keys) { $cleanCopy["$rk"] = [int]$rungMap[$rk] }
+                    $State.combined['rampLastCleanMap'] = $cleanCopy
+                    $State.combined['rampLastCleanPct'] = $pct
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_RAMP_PASS' -Level 'SUCCESS' `
+                        -Message "Safe-side progressive all-core ramp (${pct}%) PASSED [$rungStr]."
+                }
+                elseif ($rampRes.Status -eq 'HARD_CRASH') {
+                    Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
+                        -Reason $rampRes.Reason -ErrorType 'HARD_CRASH' `
+                        -TargetCore $(if ($rampRes.OffendingCore -ge 0) { $rampRes.OffendingCore } else { $null }) `
+                        -CandidateOffset ([int]$rung.MinCo) -AttributedCore $rampRes.OffendingCore `
+                        -FailedStageIdx -1 -TestName $rungTestName
+                    break
+                }
+                else {
+                    # Soft recoverable error (CALC_ERROR / WHEA_ERROR / CLOCK_STRETCH): clamp deeper candidates to rampLastCleanMap
+                    # (or failing rung + 2 toward 0 if rung 0 failed) and enter full 5-stage Phase 5 validation with ZERO hard crashes!
+                    $lastClean = Get-Prop $State.combined 'rampLastCleanMap' $null
+                    $hasLastClean = ($null -ne $lastClean -and ($lastClean -is [System.Collections.IDictionary] -or $lastClean -is [PSCustomObject]))
+                    $clampedDesc = [System.Collections.Generic.List[string]]::new()
+
+                    for ($ciClamp = 0; $ciClamp -lt $physCores; $ciClamp++) {
+                        $csClamp = $State.cores["$ciClamp"]
+                        $curCandVal = [int](Get-Prop $csClamp 'combinedCandidate' 0)
+                        $ceilingVal = if ($hasLastClean -and $null -ne (Get-Prop $lastClean "$ciClamp" $null)) {
+                            [int](Get-Prop $lastClean "$ciClamp" $curCandVal)
+                        }
+                        else {
+                            $failRungVal = [int]$rungMap["$ciClamp"]
+                            if ($failRungVal -lt 0) { [Math]::Min(0, $failRungVal + 2) } else { $failRungVal }
+                        }
+
+                        if ($curCandVal -lt $ceilingVal) {
+                            $flClamp = Get-NextSafeOffsetAboveFailedFloor -CoreObj $csClamp -ProposedOffset $ceilingVal -CoMax $coMaxP5
+                            if ($flClamp.CeilingExhausted) {
+                                Stop-RunForBaselineInstability -State $State -Phase 'Phase5_CombinedValidation' `
+                                    -Reason "Core $ciClamp monotonic failedOffsets floor ($($flClamp.MaxFailed)) exhausted maximum positive offset CO=$coMaxP5 during $rungTestName."
+                            }
+                            $csClamp['combinedCandidate'] = [int]$flClamp.Offset
+                            $clampedDesc.Add("C${ciClamp}:${curCandVal}->$($flClamp.Offset)")
+                        }
+                    }
+
+                    $attrRampCore = if ($rampRes.OffendingCore -ge 0 -and $rampRes.OffendingCore -lt $physCores) { [int]$rampRes.OffendingCore } else { -1 }
+                    $failOffsetRec = if ($attrRampCore -ge 0) { [int]$rungMap["$attrRampCore"] } else { [int]$rung.MinCo }
+                    if ($attrRampCore -ge 0) {
+                        $State.cores["$attrRampCore"]['softErrors'] = [int](Get-Prop $State.cores["$attrRampCore"] 'softErrors' 0) + 1
+                    }
+                    $softEntry = [ordered]@{
+                        timestampUtc = [DateTime]::UtcNow.ToString('O')
+                        phase        = 'Phase5_CombinedValidation'
+                        type         = [string]$rampRes.Status
+                        core         = if ($attrRampCore -ge 0) { $attrRampCore } else { $null }
+                        offset       = $failOffsetRec
+                        reason       = "${rungTestName}: $($rampRes.Reason)"
+                    }
+                    $histSoft = [System.Collections.Generic.List[object]]::new()
+                    foreach ($hItem in @(Get-Prop $State 'crashHistory' @())) { $histSoft.Add($hItem) }
+                    $histSoft.Add($softEntry)
+                    $State['crashHistory'] = $histSoft.ToArray()
+
+                    $State.combined['rampDone'] = $true
+                    $State.combined['stageIdx'] = 0
+                    $State.combined['rotateCoreIdx'] = 0
+                    Save-State -State $State
+
+                    $clampedMapStr = Format-CoMapString -Map (Get-CombinedOffsetMap -State $State)
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_RAMP_SOFT_CEILING' -Level 'WARN' `
+                        -Message "Safe-side ramp caught soft $($rampRes.Status) at ${pct}% ($($rampRes.Reason)) with 0 hard crashes -> clamped combinedCandidate to [$clampedMapStr] ($($clampedDesc -join ', ')) for full 5-stage validation." `
+                        -Data $softEntry
+                    break
+                }
+            }
+
+            if (-not [bool](Get-Prop $State.combined 'rampDone' $false)) {
+                $State.combined['rampDone'] = $true
+                Save-State -State $State
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_RAMP_DONE' -Level 'SUCCESS' `
+                    -Message "Safe-side progressive all-core ramp (55%/70%/85%) PASSED cleanly; proceeding to 100% 5-stage Phase 5 validation."
+            }
+        }
+        else {
+            $State.combined['rampDone'] = $true
+            Save-State -State $State
+        }
     }
 
     while (-not [bool](Get-Prop $State.combined 'done' $false)) {
@@ -4813,10 +5169,78 @@ function Invoke-Zen5CurveShaperPass {
     $finalCoMap = Get-CombinedOffsetMap -State $State -UseFinal
     $finalCoStr = Format-CoMapString -Map $finalCoMap
 
-    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_START' -Level 'INFO' `
-        -Message "Starting automated Zen 5 Curve Shaper polish on top of verified CO [$finalCoStr] (step=-$stepSize, High limit=$maxNegHigh, Max limit=$maxNegMax, backoff=+$safetyBackoff, probe=${probeSec}s)..."
+    # Compute $minFinalCo and $phase5FailCeiling so High-Freq Curve Shaper never stacks effective CO past
+    # an observed Phase 5 multi-core failure ceiling (+safetyBuffer) or past -36 (Dual-CCD) / -38 (Single-CCD)!
+    $minFinalCo = 0
+    if ($finalCoMap.Count -gt 0) {
+        $minFinalCo = [int](($finalCoMap.Values | ForEach-Object { [int]$_ } | Measure-Object -Minimum).Minimum)
+    }
+    $safetyBufferCs = [int](Get-Prop $State 'safetyBufferCo' (Get-EffectiveSafetyBufferCo))
+    $ccdsCs = [int](Get-Prop $State.hardware 'ccds' $(if ($physCores -gt 8) { 2 } else { 1 }))
+    $absEffectiveCoCap = if ($ccdsCs -gt 1) { -36 } else { -38 }
 
-    # Band 1: High Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $maxNegHigh)
+    $p5CrashEntries = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
+        $null -ne $_ -and
+        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
+        ([string](Get-Prop $_ 'reason' '')) -notmatch '^CurveShaper'
+    })
+    $hadP5Failure = ($p5CrashEntries.Count -gt 0) -or
+                    ([int](Get-Prop (Get-Prop $State 'combined' $null) 'rounds' 0) -gt 0) -or
+                    ([int](Get-Prop (Get-Prop $State 'combined' $null) 'hardCrashes' 0) -gt 0)
+    $p5NegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    if ($hadP5Failure) {
+        foreach ($ce in $p5CrashEntries) {
+            $ceOff = Get-Prop $ce 'offset' $null
+            if ($null -ne $ceOff -and [int]$ceOff -lt 0) {
+                $p5NegFailOffsets.Add([int]$ceOff)
+            }
+        }
+        if ($p5NegFailOffsets.Count -eq 0) {
+            $hadP5Hard = (@($p5CrashEntries | Where-Object { ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' }).Count -gt 0) -or
+                         ([int](Get-Prop (Get-Prop $State 'combined' $null) 'hardCrashes' 0) -gt 0)
+            $estBackoff = if ($hadP5Hard) { [Math]::Max(1, [int]$cfg.Safety.hardCrashBackoffStep) } else { [Math]::Max(1, [int]$cfg.Safety.softErrorBackoffStep) }
+            for ($ciP5F = 0; $ciP5F -lt $physCores; $ciP5F++) {
+                $cObjF = $State.cores["$ciP5F"]
+                $dLimF = Get-Prop $cObjF 'deepIsolatedLimit' $null
+                $cLimF = Get-Prop $cObjF 'combinedLimit' (Get-Prop $cObjF 'combinedCandidate' $null)
+                if ($null -ne $dLimF -and $null -ne $cLimF -and [int]$cLimF -gt [int]$dLimF) {
+                    $inferredFail = [Math]::Max([int]$dLimF, [int]$cLimF - $estBackoff)
+                    if ($inferredFail -lt 0) {
+                        $p5NegFailOffsets.Add($inferredFail)
+                    }
+                }
+            }
+        }
+    }
+    $phase5FailCeiling = if ($p5NegFailOffsets.Count -gt 0) {
+        [int](($p5NegFailOffsets | Measure-Object -Maximum).Maximum)
+    } else {
+        $null
+    }
+
+    $effectiveHighCoFloor = if ($null -ne $phase5FailCeiling) {
+        [Math]::Max($absEffectiveCoCap, [int]$phase5FailCeiling + $safetyBufferCs)
+    } else {
+        $absEffectiveCoCap
+    }
+    $effectiveMaxNegHigh = [Math]::Min(0, [Math]::Max($maxNegHigh, $effectiveHighCoFloor - $minFinalCo))
+    $csSt['phase5FailCeiling'] = $phase5FailCeiling
+    $csSt['headroomCapHigh'] = $effectiveMaxNegHigh
+
+    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_START' -Level 'INFO' `
+        -Message "Starting automated Zen 5 Curve Shaper polish on top of verified CO [$finalCoStr] (step=-$stepSize, High limit=$effectiveMaxNegHigh [cfg=$maxNegHigh], Max limit=$maxNegMax, backoff=+$safetyBackoff, probe=${probeSec}s)..."
+
+    if ($effectiveMaxNegHigh -gt $maxNegHigh) {
+        $ceilReason = if ($null -ne $phase5FailCeiling) {
+            "phase5FailCeiling=$phase5FailCeiling + safetyBuffer=+$safetyBufferCs => floor=$effectiveHighCoFloor (absCap=$absEffectiveCoCap)"
+        } else {
+            "absEffectiveCoCap=$absEffectiveCoCap (${ccdsCs}-CCD)"
+        }
+        Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_HEADROOM_CAP' -Level 'INFO' `
+            -Message "Capped Zen 5 Curve Shaper High-Freq probe depth from $maxNegHigh -> $effectiveMaxNegHigh on minFinalCo=$minFinalCo ($ceilReason) so effective High-Freq CO never exceeds $effectiveHighCoFloor."
+    }
+
+    # Band 1: High Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $effectiveMaxNegHigh)
     if (-not [bool](Get-Prop $csSt 'highBandDone' $false)) {
         try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
         Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap | Out-Null
@@ -4825,14 +5249,15 @@ function Invoke-Zen5CurveShaperPass {
         $baseAcScore = [double](Get-Prop $baseAc 'TotalScoreOpsPerSec' 0.0)
 
         $lastPassedHigh = [int](Get-Prop $csSt 'highFreqRaw' 0)
-        for ($cand = ($lastPassedHigh - $stepSize); $cand -ge $maxNegHigh; $cand -= $stepSize) {
+        $highIdleCliffSec = 6
+        for ($cand = ($lastPassedHigh - $stepSize); $cand -ge $effectiveMaxNegHigh; $cand -= $stepSize) {
             if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
             $specCand = Format-CurveShaperSpec -HighFreqMargin $cand -MaxFreqMargin 0
             $csSt['activeBand'] = 'High'
             $csSt['activeCandidate'] = $cand
             Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper High-Freq ($specCand)"
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
-                -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench)..."
+                -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${highIdleCliffSec}s Sync Idle Cliff-Drop)..."
 
             Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-High-M$cand" `
                 -CandidateOffset $cand -OffsetMap $finalCoMap
@@ -4858,18 +5283,6 @@ function Invoke-Zen5CurveShaperPass {
                 $acRes = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec
             }
 
-            try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-            Reset-SmuCo -Config $cfg | Out-Null
-            End-GuardedTest -State $State
-
-            if ($ycRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $ycRes.Reason }
-            if ($ycRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-            if ($ycRes.Status -eq 'THERMAL_LIMIT') {
-                [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $ycRes.Reason)
-                $cand += $stepSize
-                continue
-            }
-
             $perfDropOk = $true
             $dropDetail = ''
             if ($ycRes.Passed -and $null -ne $acRes) {
@@ -4886,15 +5299,42 @@ function Invoke-Zen5CurveShaperPass {
                 }
             }
 
+            $highCliffRes = $null
             if ($ycRes.Passed -and $perfDropOk) {
+                $highCliffRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $highIdleCliffSec `
+                    -Mode 'cliff' -SyncDrop `
+                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true
+            }
+
+            try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+            Reset-SmuCo -Config $cfg | Out-Null
+            End-GuardedTest -State $State
+
+            $activeHighFail = if (-not $ycRes.Passed) { $ycRes } elseif ($null -ne $highCliffRes -and (-not $highCliffRes.Passed)) { $highCliffRes } else { $null }
+            if ($null -ne $activeHighFail) {
+                if ($activeHighFail.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason }
+                if ($activeHighFail.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                if ($activeHighFail.Status -eq 'THERMAL_LIMIT') {
+                    [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason)
+                    $cand += $stepSize
+                    continue
+                }
+            }
+            elseif (Test-StopRequested) {
+                Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
+            }
+
+            if ($ycRes.Passed -and $perfDropOk -and ($null -ne $highCliffRes -and $highCliffRes.Passed)) {
                 $lastPassedHigh = $cand
                 $csSt['highFreqRaw'] = $lastPassedHigh
                 Save-State -State $State
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
-                    -Message "Zen 5 Curve Shaper High-Freq PASSED $specCand (allCore=$($acRes.TotalScoreOpsPerSec) ops/s vs base $baseAcScore)."
+                    -Message "Zen 5 Curve Shaper High-Freq PASSED $specCand (allCore=$($acRes.TotalScoreOpsPerSec) ops/s vs base $baseAcScore, syncCliff=${highIdleCliffSec}s PASS)."
             }
             else {
-                $failMsg = if (-not $ycRes.Passed) { "$($ycRes.Status): $($ycRes.Reason)" } else { $dropDetail }
+                $failMsg = if (-not $ycRes.Passed) { "$($ycRes.Status): $($ycRes.Reason)" } elseif (-not $perfDropOk) { $dropDetail } else { "SyncIdleCliffDrop $($highCliffRes.Status): $($highCliffRes.Reason)" }
                 $csSt['highBandFailedAt'] = $cand
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
                     -Message "Zen 5 Curve Shaper High-Freq reached limit at $cand ($failMsg); locking High band from raw=$lastPassedHigh."
@@ -5288,38 +5728,20 @@ function Invoke-Phase7FinalReport {
     Update-RunProgress -State $State -ActiveStageLabel 'Completed'
     Save-State -State $State
 
-    # Strictly opt-in anonymous community analytics + Silicon Lottery Percentile (non-fatal if offline)
-    if (-not $Simulate) {
+    # IMMEDIATELY write all local artifacts, archive run_history.json, and disarm resume tasks BEFORE any network call!
+    $artifacts = Export-FinalArtifacts -Config $cfg -State $State
+    $archivedHistDir = ''
+    if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
         try {
-            $consent = Get-TelemetryConsent -Config $cfg
-            if ($consent.OptedIn) {
-                $tRes = Send-UndervoltyTelemetry -Config $cfg -State $State
-                if ($tRes.Ok -and $null -ne $tRes.SiliconLottery) {
-                    $sl = $tRes.SiliconLottery
-                    $slMsg = if ([bool](Get-Prop $sl 'isEclkOverclock' $false)) {
-                        "eCLK Overclock Telemetry: $($sl['tier']) ($(Get-Prop $sl 'vfTier' 'V/F Ranked'), Top $($sl['topPercent'])% V/F) vs $($sl['cohortLabel'])."
-                    } else {
-                        "Silicon Lottery Percentile: Top $($sl['topPercent'])% ($($sl['percentile'])th percentile - $($sl['tier'])) vs $($sl['cohortLabel'])."
-                    }
-                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_SUBMITTED' -Level 'SUCCESS' `
-                        -Message $slMsg
-                }
-                elseif (-not $tRes.Ok) {
-                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
-                        -Message "Optional anonymous telemetry did not complete ($($tRes.Reason)); local reports unaffected."
+            $syncedHist = @(Sync-CompletedRunHistory -Config $cfg -CurrentState $State -Artifacts $artifacts)
+            foreach ($he in $syncedHist) {
+                $archScriptPath = [string](Get-Prop $he 'archivedApplyScript' '')
+                if (-not [string]::IsNullOrWhiteSpace($archScriptPath) -and
+                    ([string](Get-Prop $he 'completedUtc' '')) -eq $State['completedUtc']) {
+                    $archivedHistDir = Split-Path -Path $archScriptPath -Parent
+                    break
                 }
             }
-        }
-        catch {
-            Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
-                -Message "Optional anonymous telemetry unavailable offline ($($_.Exception.Message)); local reports unaffected."
-        }
-    }
-
-    $artifacts = Export-FinalArtifacts -Config $cfg -State $State
-    if (-not $Simulate -and (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue)) {
-        try {
-            Sync-CompletedRunHistory -Config $cfg -CurrentState $State -Artifacts $artifacts | Out-Null
         } catch {}
     }
 
@@ -5336,6 +5758,48 @@ function Invoke-Phase7FinalReport {
             }
         } catch {}
         Resume-BootProfileTaskAfterRun -State $State
+    }
+
+    # Strictly opt-in anonymous community analytics + Silicon Lottery Percentile (non-fatal if offline)
+    if (-not $Simulate) {
+        try {
+            $consent = Get-TelemetryConsent -Config $cfg
+            if ($consent.OptedIn) {
+                $tRes = Send-UndervoltyTelemetry -Config $cfg -State $State
+                if ($tRes.Ok -and $null -ne $tRes.SiliconLottery) {
+                    $sl = $tRes.SiliconLottery
+                    $slMsg = if ([bool](Get-Prop $sl 'isEclkOverclock' $false)) {
+                        "eCLK Overclock Telemetry: $($sl['tier']) ($(Get-Prop $sl 'vfTier' 'V/F Ranked'), Top $($sl['topPercent'])% V/F) vs $($sl['cohortLabel'])."
+                    } else {
+                        "Silicon Lottery Percentile: Top $($sl['topPercent'])% ($($sl['percentile'])th percentile - $($sl['tier'])) vs $($sl['cohortLabel'])."
+                    }
+                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_SUBMITTED' -Level 'SUCCESS' `
+                        -Message $slMsg
+
+                    # Re-export local reports & refresh run_history.json idempotently so Silicon Lottery badge is embedded
+                    $artifacts = Export-FinalArtifacts -Config $cfg -State $State
+                    if (-not [string]::IsNullOrWhiteSpace($archivedHistDir) -and (Test-Path -Path $archivedHistDir)) {
+                        $srcMd = [string](Get-Prop $artifacts 'MarkdownReport' '')
+                        if (-not [string]::IsNullOrWhiteSpace($srcMd) -and (Test-Path -Path $srcMd)) {
+                            try { Copy-Item -Path $srcMd -Destination (Join-Path $archivedHistDir (Split-Path -Leaf $srcMd)) -Force } catch {}
+                        }
+                    }
+                    if (Get-Command Sync-CompletedRunHistory -ErrorAction SilentlyContinue) {
+                        try {
+                            Sync-CompletedRunHistory -Config $cfg -CurrentState $State | Out-Null
+                        } catch {}
+                    }
+                }
+                elseif (-not $tRes.Ok) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
+                        -Message "Optional anonymous telemetry did not complete ($($tRes.Reason)); local reports unaffected."
+                }
+            }
+        }
+        catch {
+            Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'TELEMETRY_WARN' -Level 'WARN' `
+                -Message "Optional anonymous telemetry unavailable offline ($($_.Exception.Message)); local reports unaffected."
+        }
     }
 
     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'COMPLETED' -Level 'SUCCESS' `

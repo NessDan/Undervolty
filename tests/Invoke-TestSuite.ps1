@@ -2606,8 +2606,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.1\.4'" -and $instRaw280 -match "'3\.1\.4\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.1.4 / 3.1.4.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.2\.0'" -and $instRaw280 -match "'3\.2\.0\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.2.0 / 3.2.0.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -3200,11 +3200,12 @@ try {
     $z5Html = Get-Content -Path (Join-Path $zen5Dir 'reports\dashboard.html') -Raw
     $z5Cs = $z5State['curveShaper']
     $z5HadCliffStage = @($z5Events | Where-Object { $_.eventType -eq 'COMBINED_CLIFF_DROP' }).Count -ge 1
+    $z5HadHeadroomCap = @($z5Events | Where-Object { $_.eventType -eq 'CURVE_SHAPER_HEADROOM_CAP' }).Count -ge 1
     Assert-True ($z5Exit -eq 0 -and $z5State.status -eq 'COMPLETED' -and $z5HadCliffStage -and $z5State.pboEnvelope.selectedName -eq 'BIOS_Current' -and $null -eq $z5State.pboEnvelope.ppt) `
         "Simulated Zen 5 Express run completes with Stage 5/5 COMBINED_CLIFF_DROP and BIOS_Current (no auto PPT cap)"
-    Assert-True ($null -ne $z5Cs -and [bool]$z5Cs.done -and [bool]$z5Cs.tuned -and [int]$z5Cs.highFreqRaw -eq -9 -and [int]$z5Cs.highFreqFinal -eq -6 -and [int]$z5Cs.maxFreqRaw -eq -6 -and [int]$z5Cs.maxFreqFinal -eq -3 -and $z5Cs.spec -eq 'high:0,-6,-6;max:0,-3,-3') `
-        "Zen 5 Curve Shaper discovers High=-9->-6 & Max=-6->-3 and locks spec 'high:0,-6,-6;max:0,-3,-3' (got '$($z5Cs.spec)')"
-    Assert-True ($z5Apply -match "set-cs --spec 'high:0,-6,-6;max:0,-3,-3'" -and $z5Md -match 'Zen 5 Curve Shaper' -and $z5Md -match 'high:0,-6,-6;max:0,-3,-3' -and $z5Html -match 'curveShaperCard') `
+    Assert-True ($null -ne $z5Cs -and [bool]$z5Cs.done -and [bool]$z5Cs.tuned -and $z5HadHeadroomCap -and [int]$z5Cs.highFreqRaw -eq 0 -and [int]$z5Cs.highFreqFinal -eq 0 -and [int]$z5Cs.maxFreqRaw -eq -6 -and [int]$z5Cs.maxFreqFinal -eq -3 -and $z5Cs.spec -eq 'max:0,-3,-3') `
+        "Zen 5 Curve Shaper enforces Phase 5 crash-ceiling headroom cap on High band (0) while discovering Max=-6->-3 ('max:0,-3,-3', got '$($z5Cs.spec)')"
+    Assert-True ($z5Apply -match "set-cs --spec 'max:0,-3,-3'" -and $z5Md -match 'Zen 5 Curve Shaper' -and $z5Md -match 'max:0,-3,-3' -and $z5Html -match 'curveShaperCard') `
         "Zen 5 ReportGenerator emits set-cs in Apply-FinalOverclock.ps1 and renders Curve Shaper summary in FINAL_REPORT.md & dashboard.html"
 
     # 3. Simulated Zen 4 Express E2E: Curve Shaper auto-skips in 0ms + Phase 5 Stage 5/5 cliff-drop runs cleanly
@@ -3750,6 +3751,423 @@ if ($null -ne $nodeCmd -and (Test-Path -Path $uiAuditScript)) {
 }
 else {
     Write-Host "  [SKIP] node.exe not found; skipping headless Web UI audit." -ForegroundColor Gray
+}
+
+# ==============================================================================
+# 10n. v3.2.0 Finish-Line Order, Phase 5 Safe-Side Ramp, Curve Shaper Cap, 12C+ Express Seed & UV1 Transfer Codec
+# ==============================================================================
+Write-Host "`n=== 10n. v3.2.0 Finish-Line Durability, Phase 5 Safe-Side Ramp, Curve Shaper Cap & UV1 Transfer Codec ===" -ForegroundColor Cyan
+
+$simV320Root = Join-Path ([System.IO.Path]::GetTempPath()) "undervolty-v320-$PID"
+try {
+    New-Item -ItemType Directory -Force -Path $simV320Root | Out-Null
+    $orchAst320 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
+
+    # (a) Phase 7 Finish-Line Order-of-Operations: local artifacts + run_history.json + resume task disable happen BEFORE telemetry!
+    $p7Ast320 = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Phase7FinalReport' }, $true)
+    $p7OfflineDir = Join-Path $simV320Root 'p7_offline'
+    $p7OfflineCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $p7OfflineDir
+    Initialize-WorkingDirectories -Config $p7OfflineCfg
+    $p7OnlineDir = Join-Path $simV320Root 'p7_online'
+    $p7OnlineCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $p7OnlineDir
+    Initialize-WorkingDirectories -Config $p7OnlineCfg
+
+    $mkP7State320 = {
+        $c16 = [ordered]@{}
+        for ($i = 0; $i -lt 16; $i++) {
+            $coV = if ($i -lt 8) { -30 } else { -27 }
+            $c16["$i"] = [ordered]@{
+                logicalCore = $i; physicalSlot = ($i % 8); ccd = $(if ($i -lt 8) { 0 } else { 1 }); cppcPerfRank = (200 - $i * 2)
+                roughLimit = ($coV - 4); perfKnee = ($coV - 4); deepIsolatedLimit = ($coV - 2); combinedLimit = ($coV - 2)
+                discoveredFinalCo = $coV; userAdjustCo = 0; finalRecommendedCo = $coV; hardCrashes = 0; softErrors = 0
+            }
+        }
+        $tsNow = [DateTime]::UtcNow.ToString('O')
+        return [ordered]@{
+            schemaVersion = 2; status = 'RUNNING'; profileName = 'Express'; currentPhase = 'Phase7_FinalBenchmarkAndReport'
+            simulated = $false; bclkMhz = 100.0; safetyBufferCo = 2; userSafetyAddCo = 0
+            startedUtc = $tsNow; attemptStartedUtc = $tsNow; updatedUtc = $tsNow
+            hardware = [ordered]@{
+                cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16; logicalThreads = 32; threadsPerCore = 2
+                ccds = 2; isX3d = $true; archGeneration = 'Zen5'; codeName = 'GraniteRidge'; coMin = -40; coMax = 5; bclkMhz = 100.0
+                initialFmaxMhz = 5950; truePeakFmaxMhz = 5950; effectiveMaxTempC = 90.0
+                mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'; biosVersion = '2604'
+            }
+            pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 5950; scalar = 1 }
+            baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 68200.0; peakTempC = 76.0 }; ycruncherMulti = [ordered]@{ computeTimeSec = 3.85; peakTempC = 78.0 } }
+            soak = [ordered]@{ cleanSecondsElapsed = 300.0; done = $true }
+            cores = $c16
+            crashHistory = @()
+        }
+    }
+
+    $p7OrderScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$st = `$args[1]
+`$telemMode = `$args[2]
+`$Simulate = `$false
+`$script:DisabledTasks = [System.Collections.Generic.List[string]]::new()
+`$script:BootResumedBeforeTelem = `$false
+`$script:BootResumedFlag = `$false
+`$script:PreTelemCheck = `$null
+
+function Update-RunProgress { param(`$State, [string]`$ActiveStageLabel = '') `$State['progress'] = [ordered]@{ activeStageLabel = `$ActiveStageLabel; percentComplete = 100.0 } }
+function Save-State { param(`$State) `$State['updatedUtc'] = [DateTime]::UtcNow.ToString('O'); Save-JsonAtomic -Path `$cfg.Paths.StateFile -Data `$State }
+function Test-StopRequested { return `$false }
+function Get-Session0DesktopYieldDecision { return [PSCustomObject]@{ ShouldYield = `$false; WaitForLogonBurst = `$false; Reason = '' } }
+function Apply-ActivePboEnvelope { param(`$State) }
+function Apply-ActiveCurveShaper { param(`$State) }
+function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
+function Format-CoMapString { param(`$Map) return ((`$Map.Keys | Sort-Object { [int]`$_ } | ForEach-Object { "`${_}:`$(`$Map[`$_])" }) -join ',') }
+function Set-SmuCoMap { param(`$Config, `$OffsetMap) return @{ ok = `$true } }
+function Get-EffectiveIncludeCinebench { param(`$State) return `$false }
+function Invoke-VerificationBenchmarkSuite { param(`$State, `$CbRepeats, `$MicroBenchSec, `$AllCoreBenchSec, `$EnableCinebench, `$Label) return [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 71450.0; peakTempC = 74.5 }; ycruncherMulti = [ordered]@{ computeTimeSec = 3.62; peakTempC = 76.2 } } }
+function Get-ScheduledTask { param([string]`$TaskName, `$ErrorAction) if (`$TaskName -eq 'Undervolty-Resume') { return [PSCustomObject]@{ TaskName = `$TaskName; State = 'Ready' } }; return `$null }
+function Disable-ScheduledTask { param([string]`$TaskName, `$ErrorAction) `$script:DisabledTasks.Add(`$TaskName) }
+function Resume-BootProfileTaskAfterRun { param(`$State) `$script:BootResumedFlag = `$true }
+function Ensure-BackgroundWebDashboard { param([int]`$Port = 8484) }
+function Open-CompletedResultsInBrowser { param(`$Config, `$State, [int]`$Port = 8484) return `$false }
+function Get-TelemetryConsent { param(`$Config) return [PSCustomObject]@{ HasDecision = `$true; OptedIn = `$true } }
+function Send-UndervoltyTelemetry {
+    param(`$Config, `$State)
+    `$applyP = Join-Path `$Config.Paths.ReportsDir 'Apply-FinalOverclock.ps1'
+    `$mdP    = Join-Path `$Config.Paths.ReportsDir 'FINAL_REPORT.md'
+    `$htmlP  = Join-Path `$Config.Paths.ReportsDir 'dashboard.html'
+    `$histP  = Join-Path `$Config.Paths.StateDir 'run_history.json'
+    `$script:BootResumedBeforeTelem = `$script:BootResumedFlag
+    `$script:PreTelemCheck = [PSCustomObject]@{
+        ApplyExists      = (Test-Path -Path `$applyP)
+        MdExists         = (Test-Path -Path `$mdP)
+        HtmlExists       = (Test-Path -Path `$htmlP)
+        HistExists       = (Test-Path -Path `$histP)
+        ResumeDisarmed   = (`$script:DisabledTasks -contains 'Undervolty-Resume')
+        BootTaskResumed  = `$script:BootResumedBeforeTelem
+    }
+    if (`$telemMode -eq 'throw') {
+        throw 'Simulated network timeout during telemetry POST'
+    }
+    `$sl = [ordered]@{ tier = 'Gold Silicon'; topPercent = 8; percentile = 92; yourAvgCo = -28.5; cohortMeanCo = -21.0; cohortTop10Co = -27.5; cohortLabel = 'Ryzen 9 9950X3D'; liveSampleCount = 42 }
+    `$State['siliconLottery'] = `$sl
+    Save-JsonAtomic -Path `$Config.Paths.StateFile -Data `$State
+    return [PSCustomObject]@{ Ok = `$true; Sent = `$true; SiliconLottery = `$sl }
+}
+$($p7Ast320.Extent.Text)
+Invoke-Phase7FinalReport -State `$st
+return `$script:PreTelemCheck
+"@
+
+    $stP7Off = & $mkP7State320
+    $preOff = & ([scriptblock]::Create($p7OrderScript)) $p7OfflineCfg $stP7Off 'throw'
+    $histOff = Read-JsonShared -Path (Join-Path $p7OfflineCfg.Paths.StateDir 'run_history.json')
+    Assert-True (
+        $null -ne $preOff -and $preOff.ApplyExists -and $preOff.MdExists -and $preOff.HtmlExists -and $preOff.HistExists -and
+        $preOff.ResumeDisarmed -and $preOff.BootTaskResumed -and @($histOff).Count -eq 1
+    ) "v3.2.0 Phase 7 writes Apply-FinalOverclock.ps1, FINAL_REPORT.md, dashboard.html, and run_history.json & disables Undervolty-Resume BEFORE Send-UndervoltyTelemetry (survives offline failure)"
+
+    $stP7On = & $mkP7State320
+    $preOn = & ([scriptblock]::Create($p7OrderScript)) $p7OnlineCfg $stP7On 'ok'
+    $histOn = @(Read-JsonShared -Path (Join-Path $p7OnlineCfg.Paths.StateDir 'run_history.json'))
+    $mdOn = Get-Content -Path (Join-Path $p7OnlineCfg.Paths.ReportsDir 'FINAL_REPORT.md') -Raw
+    $htmlOn = Get-Content -Path (Join-Path $p7OnlineCfg.Paths.ReportsDir 'dashboard.html') -Raw
+    $histArchiveDirs = @(Get-ChildItem -Path (Join-Path $p7OnlineCfg.Paths.ReportsDir 'history') -Directory -ErrorAction SilentlyContinue)
+    Assert-True (
+        $preOn.ApplyExists -and $histOn.Count -eq 1 -and $histOn[0].siliconTier -eq 'Gold Silicon' -and [int]$histOn[0].siliconTopPercent -eq 8 -and
+        $mdOn -match 'Gold Silicon' -and $htmlOn -match 'Gold Silicon' -and $histArchiveDirs.Count -eq 1
+    ) "v3.2.0 Phase 7 idempotently refreshes FINAL_REPORT.md, dashboard.html, and run_history.json with Silicon Lottery badge without duplicating history entries (entries=$($histOn.Count), dirs=$($histArchiveDirs.Count))"
+
+    # (b) Phase 5 Safe-Side Progressive All-Core Ramp (-Simulate -SimInjectRampSoftFailPct 70) + Ramp Crash Recovery
+    $rampDir = Join-Path $simV320Root 'p5_ramp_soft70'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Express -Fresh -Simulate `
+        -SimDualCcd -SimArchGeneration Zen5 -SimInjectRampSoftFailPct 70 -RuntimeRootOverride $rampDir *> $null
+    $rampExit = $LASTEXITCODE
+    $rampState = Read-JsonShared -Path (Join-Path $rampDir 'state\state.json') -AsHashtable
+    $rampEvents = @(Get-Content -Path (Join-Path $rampDir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $rampPass55 = @($rampEvents | Where-Object { $_.eventType -eq 'COMBINED_RAMP_PASS' -and $_.message -match '55%' }).Count -eq 1
+    $rampSoft70 = @($rampEvents | Where-Object { $_.eventType -eq 'COMBINED_RAMP_SOFT_CEILING' -and $_.message -match '70%' }).Count -eq 1
+    $rampHardCrashes = @(@($rampState['crashHistory']) | Where-Object { $null -ne $_ -and ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' }).Count
+    # Core 2 on Dual-CCD sim enters Phase 5 at deepIsolatedLimit=-30 -> 55% rung = Truncate(-30*0.55) = -16; 70% soft-fails -> clamped to -16!
+    $c2CombLim = [int]$rampState.cores.'2'.combinedLimit
+    Assert-True (
+        $rampExit -eq 0 -and $rampState.status -eq 'COMPLETED' -and [bool]$rampState.combined.rampDone -and
+        $rampPass55 -and $rampSoft70 -and $rampHardCrashes -eq 0 -and $c2CombLim -eq -16
+    ) "v3.2.0 Phase 5 Safe-Side Progressive Ramp (-SimInjectRampSoftFailPct 70) passes 55%, catches 70% soft failure with 0 hard crashes, clamps combinedCandidate to 55% clean map (C2=-16), and completes"
+
+    # Ramp Hard-Crash Recovery (AST-extracted Record-FailureAndBackoff on Combined-Ramp-70pct lifts rampLastCleanMap +2 toward 0 and marks rampDone=true)
+    $recFailAst320 = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Record-FailureAndBackoff' }, $true)
+    $addFailAst320 = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-FailedOffsetRecord' }, $true)
+    $rampCrashScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$script:Events = [System.Collections.Generic.List[string]]::new()
+function Get-Prop { param(`$Obj, [string]`$Name, `$Default = `$null) if (`$null -eq `$Obj) { return `$Default }; if (`$Obj -is [System.Collections.IDictionary] -and `$Obj.Contains(`$Name) -and `$null -ne `$Obj[`$Name]) { return `$Obj[`$Name] }; `$p = `$Obj.PSObject.Properties[`$Name]; if (`$null -ne `$p -and `$null -ne `$p.Value) { return `$p.Value }; return `$Default }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level, `$Message, `$Data) `$script:Events.Add(`$EventType) }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Invoke-ThermalLimitMitigation { param(`$State, `$Phase, `$Reason) return `$true }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+$($addFailAst320.Extent.Text)
+$($recFailAst320.Extent.Text)
+
+`$cores16 = [ordered]@{}
+`$cleanMap55 = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) {
+    `$cores16["`$i"] = @{ combinedCandidate = -40; failedOffsets = @(); hardCrashes = 0; softErrors = 0; consecutiveCrashes = 0 }
+    `$cleanMap55["`$i"] = -22
+}
+`$stRampCrash = @{
+    hardware = @{ coMax = 5; physicalCores = 16 }; crashHistory = @()
+    combined = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0; done = `$false; rampDone = `$false; rampCurrentPct = 70; rampLastCleanPct = 55; rampLastCleanMap = `$cleanMap55; hardCrashes = 0; consecutiveHardCrashes = 0 }
+    cores = `$cores16
+}
+Record-FailureAndBackoff -State `$stRampCrash -Phase 'Phase5_CombinedValidation' -Reason 'Hard reboot during Combined-Ramp-70pct' -ErrorType 'HARD_CRASH' -AttributedCore -1 -TestName 'Combined-Ramp-70pct'
+return [PSCustomObject]@{
+    RampDone = [bool]`$stRampCrash.combined['rampDone']
+    Core0    = [int]`$stRampCrash.cores['0']['combinedCandidate']
+    Core15   = [int]`$stRampCrash.cores['15']['combinedCandidate']
+    Events   = (`$script:Events -join ',')
+}
+"@
+    $rcRes = & ([scriptblock]::Create($rampCrashScript)) $cfgStandard
+    Assert-True ($rcRes.RampDone -and $rcRes.Core0 -eq -20 -and $rcRes.Core15 -eq -20 -and $rcRes.Events -match 'COMBINED_RAMP_CRASH_RECOVERY') `
+        "v3.2.0 Combined-Ramp-* reboot crash recovery clamps 16 cores from -40 to rampLastCleanMap (-22) + 2 = -20 in 1 step and marks rampDone=true"
+
+    # (c) Zen 5 Curve Shaper Crash-Ceiling Cap (-27 final CO with -31 Phase 5 crash floor) & 6s Synchronized Idle Cliff-Drop Gate
+    $csPassAst320 = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Zen5CurveShaperPass' }, $true)
+    $fmtCsAst320  = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Format-CurveShaperSpec' }, $true)
+    $csCapScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$csTestMode = `$args[1]
+`$Simulate = `$true
+`$script:CsEvents = [System.Collections.Generic.List[object]]::new()
+`$script:SyncCliffCalls = 0
+
+function Update-RunProgress { param(`$State, [string]`$ActiveStageLabel = '') }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Begin-GuardedTest { param(`$State, `$Phase, `$TestName, `$TargetCore, `$CandidateOffset, `$OffsetMap, `$StageCanonicalIdx = -1) }
+function End-GuardedTest { param(`$State) }
+function Test-StopRequested { return `$false }
+function Get-ApicToCoreMap { param(`$State) return @{} }
+function Get-EffectiveMaxTempC { param(`$State) return 90.0 }
+function Get-EffectiveSafetyBufferCo { return 2 }
+function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
+function Format-CoMapString { param(`$Map) return ((`$Map.Keys | Sort-Object { [int]`$_ } | ForEach-Object { "`${_}:`$(`$Map[`$_])" }) -join ',') }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) `$script:CsEvents.Add([PSCustomObject]@{ EventType = `$EventType; Message = `$Message }) }
+function Set-SmuCoMap { param(`$Config, `$OffsetMap) return @{ ok = `$true } }
+function Reset-SmuCo { param(`$Config) return @{ ok = `$true } }
+function Set-SmuCurveShaper { param(`$Config, [string]`$Spec) return @{ ok = `$true } }
+function Reset-SmuCurveShaper { param(`$Config) return @{ ok = `$true } }
+function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
+function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined) `$stNow = if (`$CoMapStr -match 'max:0,-9') { 'CALC_ERROR' } else { 'PASS' }; return [PSCustomObject]@{ Passed = (`$stNow -eq 'PASS'); Status = `$stNow; Reason = 'sim' } }
+function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.992; ScoreOpsPerSec = 4500.0 } }
+function Invoke-PulseStress {
+    param(`$Config, [int]`$TargetCore, [int]`$DurationSec, [string]`$Mode = 'mixed', [switch]`$SyncDrop, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined)
+    if (`$TargetCore -eq -1 -and `$Mode -eq 'cliff' -and `$SyncDrop -and `$DurationSec -eq 6) {
+        `$script:SyncCliffCalls++
+        if (`$csTestMode -eq 'cliff_catch' -and `$CoMapStr -match 'high:0,-9,-9') {
+            return [PSCustomObject]@{ Passed = `$false; Status = 'WHEA_ERROR'; Reason = 'Idle C-state cliff transition WHEA' }
+        }
+    }
+    return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' }
+}
+$($fmtCsAst320.Extent.Text)
+$($csPassAst320.Extent.Text)
+
+if (`$csTestMode -eq 'cap_9950x3d') {
+    # 9950X3D with -27 final CO (+2 safetyBuffer) and observed -31 Phase 5 crash floor -> floor = -31 + 2 = -29 -> High CS cap = -2 (blocks -3/-6/-9!)
+    `$cMap = [ordered]@{}
+    for (`$i = 0; `$i -lt 16; `$i++) { `$cMap["`$i"] = @{ cppcPerfRank = (200 - `$i); deepIsolatedLimit = -35; combinedLimit = -29; finalRecommendedCo = -27 } }
+    `$st = @{
+        safetyBufferCo = 2
+        hardware = @{ archGeneration = 'Zen5'; physicalCores = 16; threadsPerCore = 2; ccds = 2 }
+        combined = @{ rounds = 2; hardCrashes = 1; done = `$true }
+        cores = `$cMap
+        crashHistory = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 8; offset = -31; reason = 'Hard reboot during Combined-Rotate-Core8' } )
+    }
+    Invoke-Zen5CurveShaperPass -State `$st
+    return [PSCustomObject]@{ Cs = `$st['curveShaper']; Events = `$script:CsEvents; SyncCliffCalls = `$script:SyncCliffCalls }
+}
+else {
+    # Zen 5 with ample headroom (-20 final CO, 0 Phase 5 failures) -> probes -3, -6, -9 with 6s sync idle cliff-drop and catches -9 on cliff-drop!
+    `$cMap = [ordered]@{}
+    for (`$i = 0; `$i -lt 8; `$i++) { `$cMap["`$i"] = @{ cppcPerfRank = (200 - `$i); deepIsolatedLimit = -22; combinedLimit = -22; finalRecommendedCo = -20 } }
+    `$st = @{
+        safetyBufferCo = 2
+        hardware = @{ archGeneration = 'Zen5'; physicalCores = 8; threadsPerCore = 2; ccds = 1 }
+        combined = @{ rounds = 0; hardCrashes = 0; done = `$true }
+        cores = `$cMap
+        crashHistory = @()
+    }
+    Invoke-Zen5CurveShaperPass -State `$st
+    return [PSCustomObject]@{ Cs = `$st['curveShaper']; Events = `$script:CsEvents; SyncCliffCalls = `$script:SyncCliffCalls }
+}
+"@
+    $csCap9950 = & ([scriptblock]::Create($csCapScript)) $cfgExpress 'cap_9950x3d'
+    $hadCapEv9950 = @($csCap9950.Events | Where-Object { $_.EventType -eq 'CURVE_SHAPER_HEADROOM_CAP' }).Count -eq 1
+    $hadHighProbe9950 = @($csCap9950.Events | Where-Object { $_.EventType -eq 'CURVE_SHAPER_PROBE' -and $_.Message -match 'Band 1' }).Count
+    Assert-True (
+        $hadCapEv9950 -and [int]$csCap9950.Cs['phase5FailCeiling'] -eq -31 -and [int]$csCap9950.Cs['headroomCapHigh'] -eq -2 -and
+        $hadHighProbe9950 -eq 0 -and [int]$csCap9950.Cs['highFreqFinal'] -eq 0 -and [int]$csCap9950.Cs['maxFreqFinal'] -eq -3
+    ) "v3.2.0 Zen 5 Curve Shaper enforces Phase 5 crash-ceiling headroom cap (does not stack High CS past -31 fail floor on -27 final CO; High=0, Max=-3)"
+
+    $csCliffCatch = & ([scriptblock]::Create($csCapScript)) $cfgExpress 'cliff_catch'
+    Assert-True (
+        $csCliffCatch.SyncCliffCalls -eq 3 -and [int]$csCliffCatch.Cs['highFreqRaw'] -eq -6 -and [int]$csCliffCatch.Cs['highFreqFinal'] -eq -3 -and
+        [int]$csCliffCatch.Cs['highBandFailedAt'] -eq -9 -and $csCliffCatch.Cs['spec'] -eq 'high:0,-3,-3;max:0,-3,-3'
+    ) "v3.2.0 Zen 5 Curve Shaper Band 1 runs 6s synchronized all-core idle cliff-drop on every probe (calls=$($csCliffCatch.SyncCliffCalls)) and catches light/idle cliff failures cleanly"
+
+    # (d) Faster Express Scaling on >= 12-Core Dual-CCD CPUs (Invoke-Phase2BinarySearch seeds remaining CCD cores at Round(ccdFloor * 0.75) = -30 after CO=0 anchor)
+    $p2Ast320 = $orchAst320.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Phase2BinarySearch' }, $true)
+    $p2Express16Script = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$Simulate = `$false
+`$SimInjectPhase2ZeroFail = `$false
+`$script:ProbesByCore = @{}
+`$script:SeedEvents = 0
+
+function Apply-ActivePboEnvelope { param(`$State) }
+function Update-RunProgress { param(`$State, [string]`$ActiveStageLabel = '') }
+function Save-State { param(`$State) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Begin-GuardedTest { param(`$State, `$Phase, `$TestName, `$TargetCore, `$CandidateOffset) }
+function End-GuardedTest { param(`$State) }
+function Test-StopRequested { return `$false }
+function Set-SmuCoIsolate { param(`$Config, `$Core, `$Offset) return @{ ok = `$true } }
+function Reset-SmuCo { param(`$Config) return @{ ok = `$true } }
+function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) if (`$EventType -eq 'EXPRESS_CCD_SEED') { `$script:SeedEvents++ } }
+function Invoke-FastSensitivityBattery {
+    param(`$State, [int]`$Core, [int]`$Offset)
+    if (-not `$script:ProbesByCore.ContainsKey("`$Core")) { `$script:ProbesByCore["`$Core"] = [System.Collections.Generic.List[int]]::new() }
+    `$script:ProbesByCore["`$Core"].Add(`$Offset)
+    # Core 3 is a weaker core on CCD 0 (true limit -22); all other CCD 0 cores pass down to -40; CCD 1 cores have limit -28
+    `$trueLim = if (`$Core -eq 3) { -22 } elseif (`$Core -lt 8) { -42 } else { -28 }
+    if (`$Offset -lt `$trueLim) {
+        return [PSCustomObject]@{ Passed = `$false; Status = 'CALC_ERROR'; Reason = 'sim limit'; OffendingCore = `$Core; PeakTempC = 65.0; MinStretchRatio = 0.99 }
+    }
+    return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = ''; OffendingCore = -1; PeakTempC = 65.0; MinStretchRatio = 0.99 }
+}
+$($addFailAst320.Extent.Text)
+$($recFailAst320.Extent.Text)
+$($p2Ast320.Extent.Text)
+
+`$c16P2 = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) {
+    `$ccdNow = if (`$i -lt 8) { 0 } else { 1 }
+    `$c16P2["`$i"] = [ordered]@{
+        logicalCore = `$i; ccd = `$ccdNow; physicalSlot = (`$i % 8)
+        bsFailBound = -41; bsPassBound = 5; bsSeedOffset = `$null; bsInitialized = `$false
+        bsZeroVerified = `$false; bsPassVerified = `$false; bsFailWasHard = `$false; bsDone = `$false; roughLimit = `$null
+        hardCrashes = 0; softErrors = 0; consecutiveCrashes = 0; failedOffsets = @()
+    }
+}
+`$stP2 = @{
+    startFromCurrentCo = `$false; bclkMhz = 100.0; crashHistory = @()
+    siliconVfSeed = @{ enabled = `$false }
+    hardware = @{ physicalCores = 16; coMin = -40; coMax = 5; bclkMhz = 100.0 }
+    cores = `$c16P2
+}
+Invoke-Phase2BinarySearch -State `$stP2
+return [PSCustomObject]@{
+    C0Probes = @(`$script:ProbesByCore['0'])
+    C2Probes = @(`$script:ProbesByCore['2'])
+    C3Limit  = [int]`$stP2.cores['3']['roughLimit']
+    C8Probes = @(`$script:ProbesByCore['8'])
+    SeedEvs  = `$script:SeedEvents
+}
+"@
+    $p2ExpRes = & ([scriptblock]::Create($p2Express16Script)) $cfgExpress
+    Assert-True (
+        $p2ExpRes.C0Probes.Count -eq 7 -and
+        (($p2ExpRes.C2Probes -join ',') -eq '0,-30,-35,-40') -and
+        $p2ExpRes.C3Limit -ge -22 -and $p2ExpRes.C3Limit -le -20 -and
+        (($p2ExpRes.C8Probes[0..1] -join ',') -eq '0,-10') -and
+        $p2ExpRes.SeedEvs -eq 6
+    ) "v3.2.0 Express 16C CCD seeding cuts CCD0 sibling probes from 7 -> 4 (0,-30,-35,-40), brackets weaker C3 accurately ($($p2ExpRes.C3Limit)), and keeps CCD1 independent"
+
+    # (e) Offline UV1:... Transfer Code Codec (ConvertTo-UndervoltyTransferCode / Import-UndervoltyTransferCode) for 6C and 16C + Zen 5 Curve Shaper
+    $uvDirSrc = Join-Path $simV320Root 'uv1_src'
+    $uvDirDst = Join-Path $simV320Root 'uv1_dst'
+    $uvCfgSrc = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $uvDirSrc
+    $uvCfgDst = Get-UndervoltConfig -ProfileName Overnight -RuntimeRootOverride $uvDirDst
+    Initialize-WorkingDirectories -Config $uvCfgSrc
+    Initialize-WorkingDirectories -Config $uvCfgDst
+
+    # 6C Profile (8400F @ 103.5 MHz eCLK, Tuned_105W, path stripping check)
+    $cores6Uv = [ordered]@{}
+    $cos6Expected = @(-5, -9, -8, -9, -10, -6)
+    for ($i = 0; $i -lt 6; $i++) {
+        $cores6Uv["$i"] = [ordered]@{
+            logicalCore = $i; physicalSlot = $i; ccd = 0; cppcPerfRank = (204 - $i * 4)
+            discoveredFinalCo = $cos6Expected[$i]; finalRecommendedCo = $cos6Expected[$i]; combinedLimit = ($cos6Expected[$i] - 1)
+        }
+    }
+    $st6Uv = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; userSafetyAddCo = 0; bclkMhz = 103.5
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; cpuid = '0x00A70F52'; physicalCores = 6; logicalThreads = 12; ccds = 1; isX3d = $false; archGeneration = 'Zen4'; coMax = 15; bclkMhz = 103.5; initialFmaxMhz = 4950 }
+        pboEnvelope = [ordered]@{ selectedName = 'Tuned_105W'; ppt = 105; tdc = 85; edc = 155; fmaxMhz = 4950; scalar = 1 }
+        cores = $cores6Uv
+    }
+    $saved6Uv = Save-NamedProfile -Config $uvCfgSrc -State $st6Uv -Name '8400F Daily 103.5' -Notes 'Saved from C:\Users\danie\Desktop\bench.txt stable' -BclkMhz 103.5
+    $code6 = ConvertTo-UndervoltyTransferCode -Profile $saved6Uv
+    Assert-True ($code6.StartsWith('UV1:') -and ($code6 -notmatch '[=+/]') -and $code6.Length -lt 420) `
+        "ConvertTo-UndervoltyTransferCode produces compact URL-safe UV1:... code for 6C profile (len=$($code6.Length))"
+
+    $imp6 = Import-UndervoltyTransferCode -Config $uvCfgDst -TransferCode $code6
+    Assert-True (
+        $null -ne $imp6 -and $imp6['name'] -eq '8400F Daily 103.5' -and $imp6['cpuName'] -eq 'AMD Ryzen 5 8400F 6-Core Processor' -and
+        $imp6['cpuid'] -eq '0x00A70F52' -and [int]$imp6['physicalCores'] -eq 6 -and [Math]::Abs([double]$imp6['bclkMhz'] - 103.5) -lt 0.001 -and
+        $imp6['coSummary'] -eq '0:-5,1:-9,2:-8,3:-9,4:-10,5:-6' -and [int]$imp6['pboPpt'] -eq 105 -and [int]$imp6['fmaxMhz'] -eq 4950 -and
+        ($imp6['notes'] -notmatch 'C:\\Users')
+    ) "Import-UndervoltyTransferCode roundtrips 6C eCLK profile (CO map, BCLK 103.5, PPT 105W, FMax 4950) and strips local filesystem paths"
+
+    # 16C Dual-CCD Profile (9950X3D + Zen 5 Curve Shaper 'high:0,-6,-6;max:0,-3,-3')
+    $cores16Uv = [ordered]@{}
+    $cos16Expected = @(-34, -32, -35, -30, -33, -31, -34, -29, -26, -25, -27, -24, -28, -25, -26, -23)
+    for ($i = 0; $i -lt 16; $i++) {
+        $cores16Uv["$i"] = [ordered]@{
+            logicalCore = $i; physicalSlot = $i; ccd = $(if ($i -lt 8) { 0 } else { 1 }); cppcPerfRank = (210 - $i * 2)
+            discoveredFinalCo = $cos16Expected[$i]; finalRecommendedCo = $cos16Expected[$i]; combinedLimit = ($cos16Expected[$i] - 2)
+        }
+    }
+    $st16Uv = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 2; userSafetyAddCo = 0; bclkMhz = 100.0
+        hardware = [ordered]@{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 16; logicalThreads = 32; ccds = 2; isX3d = $true; archGeneration = 'Zen5'; coMax = 5; bclkMhz = 100.0; initialFmaxMhz = 5950 }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 5950; scalar = 1 }
+        curveShaper = [ordered]@{ supported = $true; tuned = $true; done = $true; spec = 'high:0,-6,-6;max:0,-3,-3'; highFreqFinal = -6; maxFreqFinal = -3 }
+        cores = $cores16Uv
+    }
+    $saved16Uv = Save-NamedProfile -Config $uvCfgSrc -State $st16Uv -Name '9950X3D Zen5 Polish' -Notes 'Dual-CCD + CS verified' -BclkMhz 100.0
+    $code16 = ConvertTo-UndervoltyTransferCode -Profile $saved16Uv
+    $imp16 = Import-UndervoltyTransferCode -Config $uvCfgDst -TransferCode "  `"$code16`"  "
+    $reEncoded16 = ConvertTo-UndervoltyTransferCode -Profile $imp16
+    $dec16Check = ConvertFrom-UndervoltyTransferCode -TransferCode $reEncoded16
+    $expected16Summary = (0..15 | ForEach-Object { "${_}:$($cos16Expected[$_])" }) -join ','
+    Assert-True (
+        $code16.StartsWith('UV1:') -and ($code16 -notmatch '[=+/]') -and
+        $imp16['coSummary'] -eq $expected16Summary -and [int]$imp16['ccds'] -eq 2 -and [bool]$imp16['isX3d'] -and
+        $imp16['state']['hardware']['archGeneration'] -eq 'Zen5' -and
+        [bool]$imp16['state']['curveShaper']['tuned'] -and
+        $imp16['state']['curveShaper']['spec'] -eq 'high:0,-6,-6;max:0,-3,-3' -and
+        [int]$imp16['state']['cores']['8']['ccd'] -eq 1 -and [int]$imp16['state']['cores']['8']['physicalSlot'] -eq 8 -and
+        $dec16Check.CurveShaperSpec -eq 'high:0,-6,-6;max:0,-3,-3' -and (($dec16Check.CoOffsets -join ',') -eq ($cos16Expected -join ','))
+    ) "UV1:... codec roundtrips 16C Dual-CCD 9950X3D profile with Zen 5 Curve Shaper ('high:0,-6,-6;max:0,-3,-3') and 2-CCD topology intact"
+
+    $badCodeRejected = $false
+    try {
+        [void](Import-UndervoltyTransferCode -Config $uvCfgDst -TransferCode 'UV2:badpayload')
+    }
+    catch {
+        $badCodeRejected = $true
+    }
+    Assert-True $badCodeRejected "Import-UndervoltyTransferCode cleanly rejects unsupported or corrupt transfer codes"
+}
+finally {
+    Remove-Item -Path $simV320Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Verify ZERO pollution of live repo logs\events.jsonl and state\state.json across ALL tests (skip if a real hardware run is currently active!)

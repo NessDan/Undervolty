@@ -553,6 +553,10 @@ function Import-SavedProfile {
         [string]$VaultHashOverride = '',
         [string]$VaultBaseUrlOverride = ''
     )
+    if (-not [string]::IsNullOrWhiteSpace($SourcePath) -and $SourcePath.Trim().StartsWith('UV1:', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return (Import-UndervoltyTransferCode -Config $Config -TransferCode $SourcePath -Name $Name -Notes $Notes `
+            -BclkMhz $BclkMhz -SyncCloud:$SyncCloud -VaultHashOverride $VaultHashOverride -VaultBaseUrlOverride $VaultBaseUrlOverride)
+    }
     if ([string]::IsNullOrWhiteSpace($SourcePath) -or (-not (Test-Path -Path $SourcePath))) {
         throw "Import path not found: '$SourcePath'."
     }
@@ -735,4 +739,590 @@ function Find-ImportablePortableTunes {
 
     if ($results.Count -eq 0) { return @() }
     return @($results | Sort-Object -Property UpdatedUtc -Descending)
+}
+
+function ConvertTo-SanitizedTransferString {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Text = '',
+        [int]$MaxLength = 240
+    )
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    if (Get-Command ConvertTo-SafeCloudString -ErrorAction SilentlyContinue) {
+        return (ConvertTo-SafeCloudString -Text $Text -MaxLength $MaxLength)
+    }
+    $clean = $Text.Trim()
+    $clean = $clean -replace '\\\\[^\s"''<>|]+', '[path]'
+    $clean = $clean -replace '[A-Za-z]:(?:\\|/)[^\s"''<>|]+', '[path]'
+    $clean = $clean -replace '/(?:Users|home)/[^\s"''<>|]+', '[path]'
+    if ($clean.Length -gt $MaxLength) { $clean = $clean.Substring(0, $MaxLength) }
+    return $clean.Trim()
+}
+
+function ConvertTo-NormalizedCurveShaperSpec {
+    param([AllowNull()][AllowEmptyString()][string]$Spec = '')
+    if ([string]::IsNullOrWhiteSpace($Spec)) { return '' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($seg in ($Spec.Trim() -split ';')) {
+        $s = $seg.Trim()
+        if ([string]::IsNullOrWhiteSpace($s)) { continue }
+        if ($s -imatch '^(min|low|med|high|max)\s*:\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)$') {
+            $tier = $Matches[1].ToLowerInvariant()
+            $lo = [Math]::Max(-30, [Math]::Min(30, [int]$Matches[2]))
+            $md = [Math]::Max(-30, [Math]::Min(30, [int]$Matches[3]))
+            $hi = [Math]::Max(-30, [Math]::Min(30, [int]$Matches[4]))
+            if ($lo -ne 0 -or $md -ne 0 -or $hi -ne 0) {
+                $parts.Add("${tier}:${lo},${md},${hi}")
+            }
+        }
+    }
+    return ($parts -join ';')
+}
+
+function ConvertTo-UndervoltyTransferCode {
+    param(
+        $Profile = $null,
+        $State = $null,
+        $Config = $null,
+        [string]$ProfileId = '',
+        [string]$Name = '',
+        [string]$Notes = '',
+        [Nullable[double]]$BclkMhz = $null
+    )
+    $profObj = $Profile
+    if ($null -eq $profObj -and (-not [string]::IsNullOrWhiteSpace($ProfileId))) {
+        if ($null -eq $Config) {
+            throw 'Specify -Config when passing -ProfileId to ConvertTo-UndervoltyTransferCode.'
+        }
+        $profObj = Get-SavedProfileById -Config $Config -ProfileId $ProfileId -AsHashtable
+        if ($null -eq $profObj) {
+            throw "Saved profile '$ProfileId' not found."
+        }
+    }
+
+    $stateObj = $State
+    $metaName = $Name
+    $metaNotes = $Notes
+    $metaBclk = $BclkMhz
+
+    if ($null -ne $profObj) {
+        $nestedSt = Get-Prop $profObj 'state' (Get-Prop $profObj 'RawState' $null)
+        if ($null -ne $nestedSt) {
+            $stateObj = $nestedSt
+        }
+        elseif ($null -eq $stateObj -and ($null -ne (Get-Prop $profObj 'cores' $null) -or $null -ne (Get-Prop $profObj 'hardware' $null))) {
+            $stateObj = $profObj
+        }
+        if ([string]::IsNullOrWhiteSpace($metaName)) {
+            $metaName = [string](Get-Prop $profObj 'name' (Get-Prop $profObj 'Name' ''))
+        }
+        if ([string]::IsNullOrWhiteSpace($metaNotes)) {
+            $metaNotes = [string](Get-Prop $profObj 'notes' (Get-Prop $profObj 'Notes' ''))
+        }
+        if ($null -eq $metaBclk) {
+            $bCand = Get-Prop $profObj 'bclkMhz' (Get-Prop $profObj 'BclkMhz' $null)
+            if ($null -ne $bCand) { $metaBclk = ConvertTo-SafeBclkMhz -Value $bCand }
+        }
+    }
+
+    if ($null -eq $stateObj -and $null -eq $profObj) {
+        throw 'Provide -Profile, -State, or (-Config and -ProfileId) to ConvertTo-UndervoltyTransferCode.'
+    }
+
+    $stStatus = if ($null -ne $stateObj) { [string](Get-Prop $stateObj 'status' '') } else { 'COMPLETED' }
+    if ($stStatus -like 'ABORTED*') {
+        throw "Refusing to encode transfer code for aborted state (status='$stStatus')."
+    }
+
+    $hw = if ($null -ne $stateObj) { Get-Prop $stateObj 'hardware' $null } else { $null }
+    $pbo = if ($null -ne $stateObj) { Get-Prop $stateObj 'pboEnvelope' $null } else { $null }
+    $csObj = if ($null -ne $stateObj) { Get-Prop $stateObj 'curveShaper' $null } else { $null }
+    $coresMap = if ($null -ne $stateObj) { Get-Prop $stateObj 'cores' $null } else { $null }
+
+    $cpuNameRaw = if ($null -ne $hw) { [string](Get-Prop $hw 'cpuName' '') } else { '' }
+    if ([string]::IsNullOrWhiteSpace($cpuNameRaw) -and $null -ne $profObj) {
+        $cpuNameRaw = [string](Get-Prop $profObj 'cpuName' (Get-Prop $profObj 'CpuName' ''))
+    }
+    if ([string]::IsNullOrWhiteSpace($cpuNameRaw)) { $cpuNameRaw = 'AMD Ryzen AM5' }
+    $cleanCpu = ConvertTo-SanitizedTransferString -Text (Convert-NormalizedCpuName $cpuNameRaw) -MaxLength 96
+
+    $cpuidRaw = if ($null -ne $hw) { [string](Get-Prop $hw 'cpuid' '') } else { '' }
+    if ([string]::IsNullOrWhiteSpace($cpuidRaw) -and $null -ne $profObj) {
+        $cpuidRaw = [string](Get-Prop $profObj 'cpuid' (Get-Prop $profObj 'Cpuid' ''))
+    }
+    $cleanCpuid = if (-not [string]::IsNullOrWhiteSpace($cpuidRaw)) { Convert-NormalizedCpuid $cpuidRaw } else { '' }
+
+    $safetyBuf = if ($null -ne $stateObj) { [int](Get-Prop $stateObj 'safetyBufferCo' 2) } else { 2 }
+    $safetyBuf = [Math]::Max(0, [Math]::Min(15, $safetyBuf))
+    $coMax = if ($null -ne $hw) { [int](Get-Prop $hw 'coMax' 5) } else { 5 }
+
+    $coList = [System.Collections.Generic.List[int]]::new()
+    $physCores = if ($null -ne $hw) { [int](Get-Prop $hw 'physicalCores' 0) } else { 0 }
+    if ($physCores -le 0 -and $null -ne $profObj) {
+        $physCores = [int](Get-Prop $profObj 'physicalCores' (Get-Prop $profObj 'PhysicalCores' 0))
+    }
+
+    if ($null -ne $coresMap) {
+        if ($physCores -le 0) {
+            $physCores = if ($coresMap -is [System.Collections.IDictionary]) { $coresMap.Count } else { @($coresMap.PSObject.Properties).Count }
+        }
+        for ($i = 0; $i -lt $physCores; $i++) {
+            $cEntry = Get-Prop $coresMap "$i" $null
+            if ($null -eq $cEntry) {
+                throw "Missing per-core Curve Optimizer entry for logical core $i."
+            }
+            $finRec = Get-Prop $cEntry 'finalRecommendedCo' $null
+            $comb = Get-Prop $cEntry 'combinedLimit' $null
+            $deep = Get-Prop $cEntry 'deepIsolatedLimit' $null
+            $disc = Get-Prop $cEntry 'discoveredFinalCo' $null
+            $finVal = if ($null -ne $finRec) { [int]$finRec }
+                      elseif ($null -ne $disc) { [int]$disc }
+                      elseif ($null -ne $comb) { [Math]::Min($coMax, [int]$comb + $safetyBuf) }
+                      elseif ($null -ne $deep) { [Math]::Min($coMax, [int]$deep + $safetyBuf) }
+                      else { $null }
+            if ($null -eq $finVal) {
+                throw "Core $i has no verified Curve Optimizer offset."
+            }
+            $coList.Add([Math]::Max(-50, [Math]::Min(30, $finVal)))
+        }
+    }
+    elseif ($null -ne $profObj) {
+        $coSumRaw = [string](Get-Prop $profObj 'coSummary' (Get-Prop $profObj 'CoSummary' ''))
+        $byIdx = @{}
+        foreach ($tok in ($coSumRaw -split ',')) {
+            if ($tok.Trim() -match '^(\d+):(-?\d+)$') {
+                $byIdx[[int]$Matches[1]] = [Math]::Max(-50, [Math]::Min(30, [int]$Matches[2]))
+            }
+        }
+        if ($physCores -le 0) { $physCores = $byIdx.Count }
+        for ($i = 0; $i -lt $physCores; $i++) {
+            if (-not $byIdx.ContainsKey($i)) {
+                throw "coSummary is missing logical core $i."
+            }
+            $coList.Add([int]$byIdx[$i])
+        }
+    }
+
+    if ($coList.Count -lt 1 -or $coList.Count -gt 64) {
+        throw "Invalid core count ($($coList.Count)) for Undervolty transfer code."
+    }
+    $physCores = $coList.Count
+
+    $bclkResolved = if ($null -ne $metaBclk) {
+        ConvertTo-SafeBclkMhz -Value $metaBclk
+    } elseif ($null -ne $stateObj) {
+        $hwB = if ($null -ne $hw) { Get-Prop $hw 'bclkMhz' $null } else { $null }
+        ConvertTo-SafeBclkMhz -Value (Get-Prop $stateObj 'bclkMhz' $hwB)
+    } else {
+        100.0
+    }
+
+    $tpRaw = if ($null -ne $profObj) { [string](Get-Prop $profObj 'tuningProfile' (Get-Prop $profObj 'TuningProfile' '')) } else { '' }
+    if ([string]::IsNullOrWhiteSpace($tpRaw) -and $null -ne $stateObj) {
+        $tpRaw = [string](Get-Prop $stateObj 'profileName' '')
+    }
+    if ([string]::IsNullOrWhiteSpace($tpRaw)) { $tpRaw = 'Standard' }
+    $cleanTp = ConvertTo-SanitizedTransferString -Text $tpRaw -MaxLength 32
+
+    if ([string]::IsNullOrWhiteSpace($metaName)) {
+        $avgNow = [Math]::Round((($coList | Measure-Object -Average).Average), 1)
+        $avgFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $avgNow)
+        $metaName = "$cleanTp (Avg CO $avgFmt)"
+    }
+    $cleanName = ConvertTo-SanitizedTransferString -Text $metaName -MaxLength 80
+    if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = 'Transferred Tune' }
+
+    if ([string]::IsNullOrWhiteSpace($metaNotes) -and $null -ne $stateObj) {
+        $metaNotes = [string](Get-Prop $stateObj 'notes' '')
+    }
+    $cleanNotes = ConvertTo-SanitizedTransferString -Text $metaNotes -MaxLength 240
+
+    $pmRaw = if ($null -ne $pbo) { [string](Get-Prop $pbo 'selectedName' '') } else { '' }
+    if ([string]::IsNullOrWhiteSpace($pmRaw) -and $null -ne $profObj) {
+        $pmRaw = [string](Get-Prop $profObj 'pboMode' (Get-Prop $profObj 'PboMode' ''))
+    }
+    if ([string]::IsNullOrWhiteSpace($pmRaw)) { $pmRaw = 'BIOS_Current' }
+    $cleanPm = ConvertTo-SanitizedTransferString -Text $pmRaw -MaxLength 40
+
+    $pptVal = if ($null -ne $pbo) { Get-Prop $pbo 'ppt' $null } else { $null }
+    if ($null -eq $pptVal -and $null -ne $profObj) { $pptVal = Get-Prop $profObj 'pboPpt' (Get-Prop $profObj 'PboPpt' $null) }
+    $cleanPpt = if ($null -ne $pptVal -and [int]$pptVal -gt 0) { [Math]::Max(20, [Math]::Min(1000, [int]$pptVal)) } else { $null }
+
+    $fmVal = if ($null -ne $pbo) { Get-Prop $pbo 'fmaxMhz' $null } else { $null }
+    if ($null -eq $fmVal -and $null -ne $hw) { $fmVal = Get-Prop $hw 'initialFmaxMhz' $null }
+    if ($null -eq $fmVal -and $null -ne $profObj) { $fmVal = Get-Prop $profObj 'fmaxMhz' (Get-Prop $profObj 'FmaxMhz' $null) }
+    $cleanFm = if ($null -ne $fmVal -and [int]$fmVal -gt 0) { [Math]::Max(1000, [Math]::Min(10000, [int]$fmVal)) } else { $null }
+
+    $csRaw = ''
+    if ($null -ne $csObj) {
+        $csTuned = [bool](Get-Prop $csObj 'tuned' $false)
+        $csSpecCand = [string](Get-Prop $csObj 'spec' '')
+        if ($csTuned -or (-not [string]::IsNullOrWhiteSpace($csSpecCand))) {
+            $csRaw = $csSpecCand
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($csRaw) -and $null -ne $profObj) {
+        $csRaw = [string](Get-Prop $profObj 'curveShaperSpec' (Get-Prop $profObj 'CurveShaperSpec' ''))
+    }
+    $cleanCs = ConvertTo-NormalizedCurveShaperSpec -Spec $csRaw
+
+    $payload = [ordered]@{
+        v   = 1
+        n   = $cleanName
+        cpu = $cleanCpu
+        id  = $cleanCpuid
+        pc  = [int]$physCores
+        b   = $bclkResolved
+        tp  = $cleanTp
+        sb  = [int]$safetyBuf
+        pm  = $cleanPm
+        ppt = $cleanPpt
+        fm  = $cleanFm
+        nt  = $cleanNotes
+        cs  = $cleanCs
+        co  = [int[]]$coList.ToArray()
+    }
+
+    $compactJson = ConvertTo-Json -InputObject $payload -Depth 4 -Compress
+    if (Get-Command Assert-TelemetryPayloadHasNoPii -ErrorAction SilentlyContinue) {
+        Assert-TelemetryPayloadHasNoPii -JsonText $compactJson
+    }
+
+    $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($compactJson)
+    $ms = [System.IO.MemoryStream]::new()
+    try {
+        $deflate = [System.IO.Compression.DeflateStream]::new($ms, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+        try {
+            $deflate.Write($utf8Bytes, 0, $utf8Bytes.Length)
+        }
+        finally {
+            $deflate.Dispose()
+        }
+        $compressedBytes = $ms.ToArray()
+    }
+    finally {
+        $ms.Dispose()
+    }
+
+    $b64Url = [Convert]::ToBase64String($compressedBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    return "UV1:$b64Url"
+}
+
+function ConvertFrom-UndervoltyTransferCode {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$TransferCode
+    )
+    if ([string]::IsNullOrWhiteSpace($TransferCode)) {
+        throw 'Transfer code cannot be empty.'
+    }
+    $trimmed = $TransferCode.Trim().Trim('"', "'")
+    $compactCode = ($trimmed -replace '\s+', '')
+    if ($compactCode.Length -gt 16384) {
+        throw 'Transfer code exceeds maximum allowed length.'
+    }
+    if (-not $compactCode.StartsWith('UV1:', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsupported or invalid offline transfer code prefix (expected 'UV1:...')."
+    }
+
+    $b64Url = $compactCode.Substring(4)
+    if ([string]::IsNullOrWhiteSpace($b64Url) -or ($b64Url -notmatch '^[A-Za-z0-9\-_]+$')) {
+        throw 'Transfer code payload is not valid URL-safe Base64.'
+    }
+
+    $b64 = $b64Url.Replace('-', '+').Replace('_', '/')
+    $mod = $b64.Length % 4
+    if ($mod -eq 2) { $b64 += '==' }
+    elseif ($mod -eq 3) { $b64 += '=' }
+    elseif ($mod -eq 1) { throw 'Transfer code Base64 payload has invalid length.' }
+
+    $compressedBytes = try {
+        [Convert]::FromBase64String($b64)
+    }
+    catch {
+        throw "Failed to decode Base64 transfer code: $($_.Exception.Message)"
+    }
+    if ($null -eq $compressedBytes -or $compressedBytes.Length -eq 0) {
+        throw 'Transfer code compressed payload is empty.'
+    }
+
+    $maxExpandedBytes = 65536
+    $inMs = [System.IO.MemoryStream]::new($compressedBytes)
+    $outMs = [System.IO.MemoryStream]::new()
+    try {
+        $deflate = [System.IO.Compression.DeflateStream]::new($inMs, [System.IO.Compression.CompressionMode]::Decompress)
+        try {
+            $buf = [byte[]]::new(4096)
+            $totalRead = 0
+            while ($true) {
+                $nRead = $deflate.Read($buf, 0, $buf.Length)
+                if ($nRead -le 0) { break }
+                $totalRead += $nRead
+                if ($totalRead -gt $maxExpandedBytes) {
+                    throw 'Transfer code decompressed payload exceeds 64 KB safety cap.'
+                }
+                $outMs.Write($buf, 0, $nRead)
+            }
+        }
+        finally {
+            $deflate.Dispose()
+        }
+        $jsonText = [System.Text.Encoding]::UTF8.GetString($outMs.ToArray())
+    }
+    catch {
+        if ($_.Exception.Message -like 'Transfer code*') { throw }
+        throw "Failed to decompress UV1 transfer code: $($_.Exception.Message)"
+    }
+    finally {
+        $outMs.Dispose()
+        $inMs.Dispose()
+    }
+
+    $doc = try {
+        $jsonText | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    }
+    catch {
+        throw "Transfer code did not contain valid JSON: $($_.Exception.Message)"
+    }
+    if ($null -eq $doc -or (-not ($doc -is [System.Collections.IDictionary]))) {
+        throw 'Transfer code JSON root must be an object.'
+    }
+
+    $ver = [int](Get-Prop $doc 'v' 0)
+    if ($ver -ne 1) {
+        throw "Unsupported UV1 schema version '$ver' (expected v=1)."
+    }
+
+    $rawCo = Get-Prop $doc 'co' $null
+    if ($null -eq $rawCo -or ($rawCo -is [string]) -or (-not ($rawCo -is [System.Collections.IEnumerable]))) {
+        throw "Transfer code is missing per-core 'co' array."
+    }
+    $coVals = [System.Collections.Generic.List[int]]::new()
+    foreach ($item in $rawCo) {
+        if ($null -eq $item) { throw "Transfer code 'co' array contains a null element." }
+        $parsedCo = 0
+        if (-not [int]::TryParse(([string]$item).Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedCo)) {
+            throw "Transfer code 'co' array contains non-integer value '$item'."
+        }
+        $coVals.Add([Math]::Max(-50, [Math]::Min(30, $parsedCo)))
+    }
+    if ($coVals.Count -lt 1 -or $coVals.Count -gt 64) {
+        throw "Transfer code 'co' count ($($coVals.Count)) must be between 1 and 64."
+    }
+
+    $declaredPc = [int](Get-Prop $doc 'pc' $coVals.Count)
+    if ($declaredPc -gt 0 -and $declaredPc -ne $coVals.Count) {
+        throw "Transfer code core count mismatch (pc=$declaredPc vs co.Length=$($coVals.Count))."
+    }
+    $physCores = $coVals.Count
+
+    $cleanName = ConvertTo-SanitizedTransferString -Text ([string](Get-Prop $doc 'n' '')) -MaxLength 80
+    $cleanCpu = ConvertTo-SanitizedTransferString -Text (Convert-NormalizedCpuName ([string](Get-Prop $doc 'cpu' 'AMD Ryzen AM5'))) -MaxLength 96
+    if ([string]::IsNullOrWhiteSpace($cleanCpu)) { $cleanCpu = 'AMD Ryzen AM5' }
+    $rawId = ([string](Get-Prop $doc 'id' '')).Trim()
+    $cleanCpuid = if (-not [string]::IsNullOrWhiteSpace($rawId) -and $rawId -match '^(?:0[xX])?[0-9A-Fa-f]{4,16}$') {
+        Convert-NormalizedCpuid $rawId
+    } else { '' }
+    $cleanBclk = ConvertTo-SafeBclkMhz -Value (Get-Prop $doc 'b' 100.0)
+    $cleanTp = ConvertTo-SanitizedTransferString -Text ([string](Get-Prop $doc 'tp' 'Standard')) -MaxLength 32
+    if ([string]::IsNullOrWhiteSpace($cleanTp)) { $cleanTp = 'Standard' }
+    $cleanSb = [Math]::Max(0, [Math]::Min(15, [int](Get-Prop $doc 'sb' 2)))
+    $cleanPm = ConvertTo-SanitizedTransferString -Text ([string](Get-Prop $doc 'pm' 'BIOS_Current')) -MaxLength 40
+    if ([string]::IsNullOrWhiteSpace($cleanPm)) { $cleanPm = 'BIOS_Current' }
+
+    $rawPpt = Get-Prop $doc 'ppt' $null
+    $cleanPpt = if ($null -ne $rawPpt -and [int]$rawPpt -gt 0) { [Math]::Max(20, [Math]::Min(1000, [int]$rawPpt)) } else { $null }
+    $rawFm = Get-Prop $doc 'fm' $null
+    $cleanFm = if ($null -ne $rawFm -and [int]$rawFm -gt 0) { [Math]::Max(1000, [Math]::Min(10000, [int]$rawFm)) } else { $null }
+    $cleanNotes = ConvertTo-SanitizedTransferString -Text ([string](Get-Prop $doc 'nt' '')) -MaxLength 240
+    $cleanCs = ConvertTo-NormalizedCurveShaperSpec -Spec ([string](Get-Prop $doc 'cs' ''))
+
+    if ([string]::IsNullOrWhiteSpace($cleanName)) {
+        $avgDec = [Math]::Round((($coVals | Measure-Object -Average).Average), 1)
+        $avgDecFmt = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1}', $avgDec)
+        $cleanName = "Transferred: $cleanTp (Avg CO $avgDecFmt)"
+    }
+
+    $isX3d = ($cleanCpu -imatch 'X3D')
+    $isZen5 = (-not [string]::IsNullOrWhiteSpace($cleanCs)) -or ($cleanCpuid -imatch '^0x00B[0-9A-F]') -or ($cleanCpu -imatch '\b9\d{3}')
+    $archGen = if ($isZen5) { 'Zen5' } else { 'Zen4' }
+    $ccds = if ($physCores -gt 8) { 2 } else { 1 }
+    $coresPerCcd = if ($ccds -gt 1) { [int][Math]::Ceiling($physCores / 2.0) } else { $physCores }
+    $effMaxTemp = if ($isX3d) { if ($archGen -eq 'Zen5') { 90.0 } else { 87.0 } } else { 92.0 }
+
+    $maxCoSeen = [int](($coVals | Measure-Object -Maximum).Maximum)
+    $coMaxState = if ($cleanBclk -gt 100.5 -or $maxCoSeen -gt 5) { [Math]::Min(30, [Math]::Max(15, $maxCoSeen)) } else { 5 }
+
+    $coresDict = [ordered]@{}
+    for ($i = 0; $i -lt $physCores; $i++) {
+        $ccdIdx = if ($ccds -gt 1 -and $i -ge $coresPerCcd) { 1 } else { 0 }
+        $slotInCcd = if ($ccdIdx -eq 0) { $i } else { $i - $coresPerCcd }
+        $physSlot = if ($ccds -gt 1) { ($ccdIdx * 8) + $slotInCcd } else { $i }
+        $finCoVal = [int]$coVals[$i]
+        $combVal = [Math]::Max(-50, $finCoVal - $cleanSb)
+        $coresDict["$i"] = [ordered]@{
+            logicalCore        = $i
+            physicalSlot       = $physSlot
+            ccd                = $ccdIdx
+            ccx                = $ccdIdx
+            cppcPerfRank       = 0
+            roughLimit         = $combVal
+            perfKnee           = $combVal
+            deepIsolatedLimit  = $combVal
+            combinedLimit      = $combVal
+            discoveredFinalCo  = $finCoVal
+            userAdjustCo       = 0
+            finalRecommendedCo = $finCoVal
+            hardCrashes        = 0
+            softErrors         = 0
+            perfCurve          = @()
+            failedOffsets      = @()
+        }
+    }
+
+    $csHighVal = 0
+    $csMaxVal = 0
+    $hwTiers = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($cleanCs)) {
+        foreach ($seg in ($cleanCs -split ';')) {
+            if ($seg -imatch '^(min|low|med|high|max):(-?\d+),(-?\d+),(-?\d+)$') {
+                $tName = $Matches[1].Substring(0, 1).ToUpperInvariant() + $Matches[1].Substring(1).ToLowerInvariant()
+                $tLo = [int]$Matches[2]; $tMd = [int]$Matches[3]; $tHi = [int]$Matches[4]
+                if ($tName -eq 'High') { $csHighVal = $tHi }
+                elseif ($tName -eq 'Max') { $csMaxVal = $tHi }
+                $hwTiers.Add([ordered]@{ tier = $tName; low = $tLo; med = $tMd; high = $tHi })
+            }
+        }
+    }
+    $hasCs = (-not [string]::IsNullOrWhiteSpace($cleanCs))
+    $truePeakFmax = if ($null -ne $cleanFm -and $cleanFm -gt 0) {
+        [int][Math]::Round($cleanFm * ($cleanBclk / 100.0), [System.MidpointRounding]::AwayFromZero)
+    } else { 0 }
+
+    $nowIso = [DateTime]::UtcNow.ToString('O')
+    $stateHt = [ordered]@{
+        schemaVersion            = 2
+        status                   = 'COMPLETED'
+        simulated                = $false
+        currentPhase             = 'Phase7_FinalBenchmarkAndReport'
+        profileName              = $cleanTp
+        safetyBufferCo           = $cleanSb
+        userSafetyAddCo          = 0
+        bclkMhz                  = $cleanBclk
+        notes                    = $cleanNotes
+        startedUtc               = $nowIso
+        completedUtc             = $nowIso
+        updatedUtc               = $nowIso
+        importedFromTransferCode = $true
+        hardware                 = [ordered]@{
+            cpuName             = $cleanCpu
+            cpuid               = $cleanCpuid
+            physicalCores       = $physCores
+            logicalThreads      = $physCores * 2
+            threadsPerCore      = 2
+            ccds                = $ccds
+            isX3d               = $isX3d
+            archGeneration      = $archGen
+            bclkMhz             = $cleanBclk
+            initialFmaxMhz      = if ($null -ne $cleanFm) { [int]$cleanFm } else { 0 }
+            truePeakFmaxMhz     = $truePeakFmax
+            recommendedMaxTempC = $effMaxTemp
+            effectiveMaxTempC   = $effMaxTemp
+            coMin               = -50
+            coMax               = $coMaxState
+            curveShaper         = [ordered]@{
+                supported  = ($archGen -eq 'Zen5')
+                hasNonZero = $hasCs
+                tiers      = $hwTiers.ToArray()
+            }
+        }
+        pboEnvelope              = [ordered]@{
+            selectedName = $cleanPm
+            ppt          = $cleanPpt
+            tdc          = $null
+            edc          = $null
+            fmaxMhz      = $cleanFm
+            scalar       = 1
+        }
+        curveShaper              = [ordered]@{
+            supported     = ($archGen -eq 'Zen5')
+            probeVerified = $hasCs
+            done          = $true
+            tuned         = $hasCs
+            skippedReason = if ($hasCs) { '' } elseif ($archGen -ne 'Zen5') { "Not Zen 5 ($archGen)" } else { '' }
+            spec          = $cleanCs
+            highFreqRaw   = $csHighVal
+            highFreqFinal = $csHighVal
+            maxFreqRaw    = $csMaxVal
+            maxFreqFinal  = $csMaxVal
+            highBandDone  = $true
+            maxBandDone   = $true
+        }
+        cores                    = $coresDict
+        baseline                 = $null
+        finalBench               = $null
+        soak                     = [ordered]@{
+            cleanSecondsElapsed = 0.0
+            adjustments         = 0
+            done                = $true
+        }
+        progress                 = [ordered]@{
+            phaseIndex            = 8
+            totalPhases           = 8
+            percentComplete       = 100.0
+            estimatedRemainingMin = 0.0
+            activeStageLabel      = 'Imported from Offline Transfer Code'
+        }
+        crashHistory             = @()
+    }
+
+    return [PSCustomObject]@{
+        Version          = 1
+        Name             = $cleanName
+        CpuName          = $cleanCpu
+        Cpuid            = $cleanCpuid
+        PhysicalCores    = $physCores
+        BclkMhz          = $cleanBclk
+        TuningProfile    = $cleanTp
+        SafetyBufferCo   = $cleanSb
+        PboMode          = $cleanPm
+        PboPpt           = $cleanPpt
+        FmaxMhz          = $cleanFm
+        Notes            = $cleanNotes
+        CurveShaperSpec  = $cleanCs
+        CoOffsets        = [int[]]$coVals.ToArray()
+        State            = $stateHt
+    }
+}
+
+function Import-UndervoltyTransferCode {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$TransferCode,
+        [string]$Name = '',
+        [string]$Notes = '',
+        [Nullable[double]]$BclkMhz = $null,
+        [switch]$SyncCloud,
+        [string]$SlugOverride = '',
+        [string]$VaultHashOverride = '',
+        [string]$VaultBaseUrlOverride = ''
+    )
+    $decoded = ConvertFrom-UndervoltyTransferCode -TransferCode $TransferCode
+    $finalName = if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        ConvertTo-SanitizedTransferString -Text $Name -MaxLength 80
+    } else {
+        $decoded.Name
+    }
+    $finalNotes = if (-not [string]::IsNullOrWhiteSpace($Notes)) {
+        ConvertTo-SanitizedTransferString -Text $Notes -MaxLength 500
+    } else {
+        $decoded.Notes
+    }
+    $finalBclk = if ($null -ne $BclkMhz) {
+        ConvertTo-SafeBclkMhz -Value $BclkMhz
+    } else {
+        $decoded.BclkMhz
+    }
+
+    return (Save-NamedProfile -Config $Config -State $decoded.State -Name $finalName -Notes $finalNotes `
+        -BclkMhz $finalBclk -SyncCloud:$SyncCloud -SlugOverride $SlugOverride `
+        -VaultHashOverride $VaultHashOverride -VaultBaseUrlOverride $VaultBaseUrlOverride)
 }
