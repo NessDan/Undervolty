@@ -14,13 +14,16 @@ This directory contains the 100% open-source **Cloudflare Worker + D1** backend 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/` and `/stats` | Public interactive **AM5 Silicon Lottery & Community Stats** dashboard (supports `?cpu=<CPU Name>` shareable links) |
-| `GET` | `/b` and `/bios` | Stateless mobile UEFI BIOS Curve Optimizer cheat-sheet for QR codes |
-| `GET` | `/health` | Service health check (`version: 3.1.1`) |
+| `GET` | `/b` and `/bios` | Stateless anywhere-on-earth mobile UEFI BIOS cheat-sheet for QR codes (interactive vendor switcher, BCLK/Curve Shaper/transfer code params) |
+| `GET` | `/health` | Service health check (`version: 3.2.0`) |
 | `POST` | `/api/v1/telemetry` | Upserts an anonymous tuning summary (`?dryRun=1` computes preview percentile without writing to D1) and returns your live **Silicon Lottery Percentile** |
 | `GET` | `/api/v1/stats` | Public aggregate AM5 community analytics JSON (filterable with `?cpu=<CPU Name>`) |
 | `POST` | `/api/v1/vault/save` | Opt-in Cloud Profile Vault upsert (max 15 profiles per `vaultHash`, <= 24 KB, strict allowlist & path redaction) |
 | `POST` | `/api/v1/vault/lookup` | Retrieves up to 15 backed-up named CO profiles matching a non-reversible local `vaultHash` (Motherboard + CPU SHA-256) |
 | `POST` | `/api/v1/vault/delete` | Deletes a single backed-up profile by `profileSlug` or all profiles (`deleteAll: true`) for a `vaultHash` |
+| `POST` | `/api/v1/vault/share` | Publishes a zero-PII profile snapshot under a 90-day 8-char `XXXX-XXXX` cross-PC transfer code (no `vaultHash` required) |
+| `GET` | `/api/v1/vault/share?code=...` | Claims a shared profile by 8-char transfer code (`XXXX-XXXX`, case/hyphen/`UV-` normalized) |
+| `POST` | `/api/v1/vault/claim` | Claims a shared profile by JSON `{ shareCode }` in the exact `/api/v1/vault/lookup` profile shape |
 
 ## Deploying Your Own Instance
 

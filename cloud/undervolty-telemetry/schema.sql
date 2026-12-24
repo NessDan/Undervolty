@@ -114,3 +114,31 @@ CREATE TABLE IF NOT EXISTS profile_vault (
 );
 
 CREATE INDEX IF NOT EXISTS idx_profile_vault_hash ON profile_vault(vault_hash, updated_utc DESC);
+
+-- Cross-PC / Cross-Motherboard 8-Char Cloud Transfer Codes (zero PII, 90-day expiry)
+-- Allows transferring a saved tuning profile to another PC or motherboard via XXXX-XXXX code.
+
+CREATE TABLE IF NOT EXISTS profile_shares (
+  share_code TEXT PRIMARY KEY,
+  created_utc TEXT NOT NULL,
+  expires_utc TEXT NOT NULL,
+  profile_slug TEXT,
+  profile_label TEXT,
+  notes TEXT,
+  bclk_mhz REAL,
+  tuning_profile TEXT,
+  cpu_name TEXT,
+  cpuid TEXT,
+  physical_cores INTEGER,
+  avg_co REAL,
+  pbo_ppt INTEGER,
+  pbo_tdc INTEGER,
+  pbo_edc INTEGER,
+  pbo_fmax_mhz INTEGER,
+  pbo_scalar REAL,
+  safety_buffer_co INTEGER,
+  cores_json TEXT,
+  payload_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_shares_expires ON profile_shares(expires_utc);

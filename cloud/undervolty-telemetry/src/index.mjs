@@ -12,6 +12,11 @@ const MAX_VAULT_CONTROL_BYTES = 4096;
 const MAX_VAULT_PROFILES = 15;
 const VAULT_HASH_RE = /^[0-9a-f]{64}$/;
 const PROFILE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const SHARE_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const SHARE_CODE_RAW_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+const SHARE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const SHARE_CODE_MAX_RETRIES = 8;
+const initializedSharesDbs = new WeakSet();
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 const CORS_HEADERS = {
@@ -1549,6 +1554,435 @@ async function handlePostVaultLookup(request, env) {
   }, 200, NO_STORE_HEADERS);
 }
 
+async function ensureProfileSharesTable(db) {
+  if (!db || initializedSharesDbs.has(db)) return;
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS profile_shares (
+      share_code TEXT PRIMARY KEY,
+      created_utc TEXT NOT NULL,
+      expires_utc TEXT NOT NULL,
+      profile_slug TEXT,
+      profile_label TEXT,
+      notes TEXT,
+      bclk_mhz REAL,
+      tuning_profile TEXT,
+      cpu_name TEXT,
+      cpuid TEXT,
+      physical_cores INTEGER,
+      avg_co REAL,
+      pbo_ppt INTEGER,
+      pbo_tdc INTEGER,
+      pbo_edc INTEGER,
+      pbo_fmax_mhz INTEGER,
+      pbo_scalar REAL,
+      safety_buffer_co INTEGER,
+      cores_json TEXT,
+      payload_json TEXT
+    )
+  `).run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_profile_shares_expires ON profile_shares(expires_utc)').run();
+  initializedSharesDbs.add(db);
+}
+
+function generateShareCode() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += SHARE_CODE_ALPHABET[bytes[i] & 31];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+function normalizeShareCode(raw) {
+  if (typeof raw !== 'string') return null;
+  let s = raw.trim().toUpperCase();
+  if (!s) return null;
+  // Strip optional leading "UV-" prefix before stripping separators so valid codes starting with "UV" (e.g. "UV23-4567") stay intact
+  s = s.replace(/^UV\s*-\s*/, '');
+  s = s.replace(/[\s-]+/g, '');
+  if (s.length === 10 && s.startsWith('UV')) {
+    s = s.slice(2);
+  }
+  if (!SHARE_CODE_RAW_RE.test(s)) return null;
+  return `${s.slice(0, 4)}-${s.slice(4, 8)}`;
+}
+
+function deriveSafeProfileSlug(label) {
+  const slug = String(label || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63);
+  return PROFILE_SLUG_RE.test(slug) ? slug : 'shared-profile';
+}
+
+function extractShortCpuLabel(cpuName) {
+  const raw = sanitizeStr(cpuName, 120) || '';
+  if (!raw) return '';
+  const m = /\b(\d{4}X3D|\d{4}X|\d{4}F|\d{4}G|\d{4})\b/i.exec(raw);
+  if (m) return m[1].toUpperCase();
+  return raw
+    .replace(/^AMD\s+Ryzen\s+\d+\s+/i, '')
+    .replace(/\s+\d+-Core\s+Processor$/i, '')
+    .trim()
+    .slice(0, 24);
+}
+
+function compactCurveShaperParam(rawSpec) {
+  const s = sanitizeStr(rawSpec, 120);
+  if (!s) return '';
+  const parts = [];
+  const highM = /high\s*:\s*[^,;]*,\s*(-?\d+)/i.exec(s);
+  const maxM = /max\s*:\s*[^,;]*,\s*(-?\d+)/i.exec(s);
+  if (highM && Number(highM[1]) !== 0) parts.push(`H${Number(highM[1]) > 0 ? '+' + Number(highM[1]) : Number(highM[1])}`);
+  if (maxM && Number(maxM[1]) !== 0) parts.push(`M${Number(maxM[1]) > 0 ? '+' + Number(maxM[1]) : Number(maxM[1])}`);
+  if (parts.length > 0) return parts.join(',');
+  return s.slice(0, 28);
+}
+
+function buildShareBiosUrl(origin, data) {
+  const params = new URLSearchParams();
+  const vRaw = String(data.mbVendor || '').toUpperCase();
+  let vCode = '';
+  if (vRaw.includes('ASUS')) vCode = 'A';
+  else if (vRaw.includes('MSI')) vCode = 'M';
+  else if (vRaw.includes('GIGABYTE') || vRaw.includes('AORUS')) vCode = 'G';
+  else if (vRaw.includes('ASROCK')) vCode = 'R';
+  if (vCode) params.set('v', vCode);
+
+  const offsets = [];
+  if (Array.isArray(data.cores) && data.cores.length > 0) {
+    const sorted = [...data.cores].sort((a, b) => (a.logicalCore ?? 0) - (b.logicalCore ?? 0));
+    for (const c of sorted) {
+      const val = clampNum(c.finalRecommendedCo, -60, 30, true);
+      if (val !== null) offsets.push(val);
+    }
+  } else if (data.coSummary) {
+    for (const item of String(data.coSummary).split(',')) {
+      const kv = item.split(':');
+      if (kv.length === 2) {
+        const val = clampNum(kv[1], -60, 30, true);
+        if (val !== null) offsets.push(val);
+      }
+    }
+  }
+  if (offsets.length > 0) {
+    const hex = offsets.map((v) => (v + 128).toString(16).padStart(2, '0')).join('');
+    params.set('h', hex);
+  }
+
+  const cap = (data.effectiveMaxTempC !== null && data.effectiveMaxTempC >= 60 && data.effectiveMaxTempC <= 105)
+    ? Math.round(data.effectiveMaxTempC)
+    : 92;
+  params.set('t', String(cap));
+  if (data.pboPpt !== null && data.pboPpt > 0 && data.pboPpt <= 500) {
+    params.set('p', String(data.pboPpt));
+  }
+  if (data.bclkMhz !== null && data.bclkMhz >= 90 && data.bclkMhz <= 135) {
+    params.set('b', String(data.bclkMhz));
+  }
+  const shortCpu = extractShortCpuLabel(data.cpuName);
+  if (shortCpu) params.set('cpu', shortCpu);
+  const csCompact = compactCurveShaperParam(data.curveShaperSpec);
+  if (csCompact) params.set('cs', csCompact);
+  if (data.profileLabel) params.set('n', data.profileLabel.slice(0, 48));
+  if (data.shareCode) params.set('code', data.shareCode);
+
+  return `${origin}/b?${params.toString()}`;
+}
+
+function hydrateSharedProfileRow(row) {
+  const rawPayload = safeJsonParseObject(row.payload_json);
+  const meta = (rawPayload._meta && typeof rawPayload._meta === 'object' && !Array.isArray(rawPayload._meta))
+    ? rawPayload._meta
+    : {};
+  let cores = Array.isArray(rawPayload.cores) ? rawPayload.cores : [];
+  if (!cores.length && row.cores_json) {
+    try {
+      const parsedCores = JSON.parse(row.cores_json);
+      if (Array.isArray(parsedCores)) cores = parsedCores;
+    } catch {}
+  }
+  const coSummary = (typeof meta.coSummary === 'string' && meta.coSummary)
+    ? meta.coSummary
+    : cores.map((c) => `${c.logicalCore}:${c.finalRecommendedCo}`).join(',');
+
+  const payload = {
+    mbVendor: rawPayload.mbVendor ?? null,
+    mbName: rawPayload.mbName ?? null,
+    effectiveMaxTempC: rawPayload.effectiveMaxTempC ?? null,
+    userSafetyAddCo: rawPayload.userSafetyAddCo ?? 0,
+    safetyBufferCo: rawPayload.safetyBufferCo ?? row.safety_buffer_co ?? null,
+    bclkMhz: rawPayload.bclkMhz ?? row.bclk_mhz ?? null,
+    pboPpt: rawPayload.pboPpt ?? row.pbo_ppt ?? null,
+    pboTdc: rawPayload.pboTdc ?? row.pbo_tdc ?? null,
+    pboEdc: rawPayload.pboEdc ?? row.pbo_edc ?? null,
+    pboMode: rawPayload.pboMode ?? null,
+    pboFmaxMhz: rawPayload.pboFmaxMhz ?? row.pbo_fmax_mhz ?? null,
+    cores,
+  };
+  if (row.pbo_scalar !== null && row.pbo_scalar !== undefined) {
+    payload.pboScalar = row.pbo_scalar;
+  } else if (rawPayload.pboScalar !== undefined && rawPayload.pboScalar !== null) {
+    payload.pboScalar = rawPayload.pboScalar;
+  }
+  if (typeof rawPayload.curveShaperSpec === 'string' && rawPayload.curveShaperSpec) {
+    payload.curveShaperSpec = rawPayload.curveShaperSpec;
+  }
+
+  const profile = {
+    profileSlug: row.profile_slug,
+    profileLabel: row.profile_label,
+    notes: row.notes,
+    bclkMhz: row.bclk_mhz,
+    tuningProfile: row.tuning_profile,
+    cpuName: row.cpu_name,
+    cpuid: row.cpuid,
+    physicalCores: row.physical_cores,
+    ccds: meta.ccds ?? 1,
+    isX3d: Boolean(meta.isX3d ?? String(row.cpu_name || '').toUpperCase().includes('X3D')),
+    siliconVector: meta.siliconVector ?? null,
+    avgFinalCo: row.avg_co,
+    coSummary,
+    pboMode: payload.pboMode,
+    pboPpt: row.pbo_ppt,
+    pboTdc: row.pbo_tdc,
+    pboEdc: row.pbo_edc,
+    pboFmaxMhz: row.pbo_fmax_mhz,
+    allCoreOpsPerSec: meta.allCoreOpsPerSec ?? null,
+    peakTempC: meta.peakTempC ?? null,
+    lotteryTier: meta.lotteryTier ?? null,
+    lotteryPercentile: meta.lotteryPercentile ?? null,
+    updatedUtc: row.created_utc,
+    payload,
+  };
+  if (payload.pboScalar !== undefined) {
+    profile.pboScalar = payload.pboScalar;
+  }
+  if (payload.curveShaperSpec !== undefined) {
+    profile.curveShaperSpec = payload.curveShaperSpec;
+  }
+  return profile;
+}
+
+async function handlePostVaultShare(request, env, url) {
+  const parsed = await readJsonObjectBody(request, MAX_VAULT_PAYLOAD_BYTES, NO_STORE_HEADERS);
+  if (parsed.errorResponse) return parsed.errorResponse;
+  const body = parsed.body;
+
+  const profileLabel = sanitizeStr(body.profileLabel, 80);
+  if (!profileLabel) {
+    return jsonResponse({ ok: false, error: 'profileLabel is required.' }, 400, NO_STORE_HEADERS);
+  }
+
+  let profileSlug;
+  if (body.profileSlug !== undefined && body.profileSlug !== null && body.profileSlug !== '') {
+    if (typeof body.profileSlug !== 'string' || !PROFILE_SLUG_RE.test(body.profileSlug)) {
+      return jsonResponse({ ok: false, error: 'Invalid profileSlug (expected lowercase alphanumeric/hyphen slug, 1..63 chars).' }, 400, NO_STORE_HEADERS);
+    }
+    profileSlug = body.profileSlug;
+  } else {
+    profileSlug = deriveSafeProfileSlug(profileLabel);
+  }
+
+  const cpuName = sanitizeStr(body.cpuName, 120);
+  if (!cpuName) {
+    return jsonResponse({ ok: false, error: 'cpuName is required.' }, 400, NO_STORE_HEADERS);
+  }
+
+  const physicalCores = parseIntInRange(body.physicalCores, 2, 64);
+  const avgFinalCo = clampNum(body.avgFinalCo ?? body.avgCo, -60, 30);
+  if (physicalCores === null || avgFinalCo === null) {
+    return jsonResponse({ ok: false, error: 'physicalCores (2..64) and avgFinalCo (-60..30) are required.' }, 400, NO_STORE_HEADERS);
+  }
+
+  const srcPayload = (body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload))
+    ? body.payload
+    : {};
+
+  const cores = sanitizeVaultCores(body.cores ?? srcPayload.cores);
+
+  let coSummary = sanitizeStr(body.coSummary, 512);
+  if (!coSummary && cores.length > 0) {
+    coSummary = cores.map((c) => `${c.logicalCore}:${c.finalRecommendedCo}`).join(',').slice(0, 512);
+  }
+  if (!coSummary) {
+    return jsonResponse({ ok: false, error: 'coSummary (or non-empty cores array) is required.' }, 400, NO_STORE_HEADERS);
+  }
+
+  const notes = sanitizeStr(body.notes, 300);
+  const tuningProfile = sanitizeStr(body.tuningProfile, 48) || 'Custom';
+  const cpuid = sanitizeStr(body.cpuid, 24);
+  const siliconVector = sanitizeStr(body.siliconVector, 160);
+  const pboMode = sanitizeStr(body.pboMode ?? srcPayload.pboMode, 48);
+  const lotteryTier = sanitizeStr(body.lotteryTier, 40);
+  const mbVendor = sanitizeStr(body.mbVendor ?? srcPayload.mbVendor, 64);
+  const mbName = sanitizeStr(body.mbName ?? srcPayload.mbName, 96);
+  const curveShaperSpec = sanitizeStr(body.curveShaperSpec ?? srcPayload.curveShaperSpec, 120);
+
+  const ccds = clampNum(body.ccds, 1, 8, true) ?? 1;
+  const isX3d = (body.isX3d === true || body.isX3d === 1) ? 1 : 0;
+  const bclkMhz = clampPositiveOptional(body.bclkMhz ?? srcPayload.bclkMhz, 95, 120);
+  const pboPpt = clampNum(body.pboPpt ?? srcPayload.pboPpt, 0, 500, true);
+  const pboTdc = clampNum(body.pboTdc ?? srcPayload.pboTdc, 0, 400, true);
+  const pboEdc = clampNum(body.pboEdc ?? srcPayload.pboEdc, 0, 500, true);
+  const pboFmaxMhz = clampNum(body.pboFmaxMhz ?? body.fmaxMhz ?? srcPayload.pboFmaxMhz, 0, 7500, true);
+  const pboScalar = clampPositiveOptional(body.pboScalar ?? srcPayload.pboScalar, 1, 10);
+  const allCoreOpsPerSec = clampNum(body.allCoreOpsPerSec ?? body.allCoreOps, 0, 1e8);
+  const peakTempC = clampNum(body.peakTempC, 0, 130);
+  const lotteryPercentile = clampPositiveOptional(body.lotteryPercentile, 1, 99, true);
+  const userSafetyAddCo = clampNum(body.userSafetyAddCo ?? srcPayload.userSafetyAddCo, 0, 15, true) ?? 0;
+  const safetyBufferCo = clampNum(body.safetyBufferCo ?? srcPayload.safetyBufferCo, 0, 15, true);
+  const effectiveMaxTempC = clampPositiveOptional(body.effectiveMaxTempC ?? srcPayload.effectiveMaxTempC, 50, 115);
+
+  const storedPayload = {
+    mbVendor,
+    mbName,
+    effectiveMaxTempC,
+    userSafetyAddCo,
+    safetyBufferCo,
+    bclkMhz,
+    pboPpt,
+    pboTdc,
+    pboEdc,
+    pboMode,
+    pboFmaxMhz,
+    cores,
+    _meta: {
+      ccds,
+      isX3d: Boolean(isX3d),
+      siliconVector,
+      coSummary,
+      allCoreOpsPerSec,
+      peakTempC,
+      lotteryTier,
+      lotteryPercentile,
+    },
+  };
+  if (pboScalar !== null) storedPayload.pboScalar = pboScalar;
+  if (curveShaperSpec) storedPayload.curveShaperSpec = curveShaperSpec;
+
+  const coresJson = JSON.stringify(cores);
+  const payloadJson = JSON.stringify(storedPayload);
+  const nowMs = Date.now();
+  const createdUtc = new Date(nowMs).toISOString();
+  const expiresUtc = new Date(nowMs + SHARE_TTL_MS).toISOString();
+
+  await ensureProfileSharesTable(env.DB);
+  await env.DB.prepare('DELETE FROM profile_shares WHERE expires_utc <= ?1').bind(createdUtc).run();
+
+  let shareCode = null;
+  for (let attempt = 0; attempt < SHARE_CODE_MAX_RETRIES; attempt++) {
+    const candidate = generateShareCode();
+    const insRes = await env.DB.prepare(`
+      INSERT OR IGNORE INTO profile_shares (
+        share_code, created_utc, expires_utc,
+        profile_slug, profile_label, notes, bclk_mhz, tuning_profile,
+        cpu_name, cpuid, physical_cores, avg_co,
+        pbo_ppt, pbo_tdc, pbo_edc, pbo_fmax_mhz, pbo_scalar,
+        safety_buffer_co, cores_json, payload_json
+      ) VALUES (
+        ?1, ?2, ?3,
+        ?4, ?5, ?6, ?7, ?8,
+        ?9, ?10, ?11, ?12,
+        ?13, ?14, ?15, ?16, ?17,
+        ?18, ?19, ?20
+      )
+    `).bind(
+      candidate, createdUtc, expiresUtc,
+      profileSlug, profileLabel, notes, bclkMhz, tuningProfile,
+      cpuName, cpuid, physicalCores, avgFinalCo,
+      pboPpt, pboTdc, pboEdc, pboFmaxMhz, pboScalar,
+      safetyBufferCo, coresJson, payloadJson
+    ).run();
+    const changes = Number(insRes?.meta?.changes ?? insRes?.changes ?? 0);
+    if (changes === 1) {
+      shareCode = candidate;
+      break;
+    }
+  }
+
+  if (!shareCode) {
+    return jsonResponse(
+      { ok: false, error: 'Unable to generate a unique transfer code; please retry.' },
+      503,
+      NO_STORE_HEADERS
+    );
+  }
+
+  const biosUrl = buildShareBiosUrl(url.origin, {
+    shareCode,
+    mbVendor,
+    cpuName,
+    bclkMhz,
+    effectiveMaxTempC,
+    pboPpt,
+    curveShaperSpec,
+    profileLabel,
+    cores,
+    coSummary,
+  });
+
+  return jsonResponse({
+    ok: true,
+    shareCode,
+    expiresUtc,
+    biosUrl,
+  }, 200, NO_STORE_HEADERS);
+}
+
+async function lookupSharedProfileByCode(db, rawCode) {
+  const shareCode = normalizeShareCode(rawCode);
+  if (!shareCode) {
+    return jsonResponse(
+      { ok: false, error: 'Invalid transfer code (expected 8 valid characters, e.g. XXXX-XXXX).' },
+      400,
+      NO_STORE_HEADERS
+    );
+  }
+
+  await ensureProfileSharesTable(db);
+  const nowUtc = new Date().toISOString();
+  const row = await db
+    .prepare('SELECT * FROM profile_shares WHERE share_code = ?1')
+    .bind(shareCode)
+    .first();
+
+  if (!row || !row.expires_utc || String(row.expires_utc) <= nowUtc) {
+    if (row && row.expires_utc && String(row.expires_utc) <= nowUtc) {
+      await db
+        .prepare('DELETE FROM profile_shares WHERE share_code = ?1 AND expires_utc <= ?2')
+        .bind(shareCode, nowUtc)
+        .run();
+    }
+    return jsonResponse(
+      { ok: false, error: 'Transfer code not found or expired.' },
+      404,
+      NO_STORE_HEADERS
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    shareCode: row.share_code,
+    expiresUtc: row.expires_utc,
+    profile: hydrateSharedProfileRow(row),
+  }, 200, NO_STORE_HEADERS);
+}
+
+async function handlePostVaultClaim(request, env) {
+  const parsed = await readJsonObjectBody(request, MAX_VAULT_CONTROL_BYTES, NO_STORE_HEADERS);
+  if (parsed.errorResponse) return parsed.errorResponse;
+  const body = parsed.body;
+  return await lookupSharedProfileByCode(env.DB, body.shareCode ?? body.code);
+}
+
+async function handleGetVaultShare(env, url) {
+  const rawCode = url.searchParams.get('code') ?? url.searchParams.get('shareCode');
+  return await lookupSharedProfileByCode(env.DB, rawCode);
+}
+
 async function handlePostVaultDelete(request, env) {
   const parsed = await readJsonObjectBody(request, MAX_VAULT_CONTROL_BYTES, NO_STORE_HEADERS);
   if (parsed.errorResponse) return parsed.errorResponse;
@@ -1619,7 +2053,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '3.1.1',
+          version: '3.2.0',
           endpoints: [
             'GET /',
             'GET /stats',
@@ -1631,6 +2065,9 @@ export default {
             'POST /api/v1/vault/save',
             'POST /api/v1/vault/lookup',
             'POST /api/v1/vault/delete',
+            'POST /api/v1/vault/share',
+            'GET /api/v1/vault/share',
+            'POST /api/v1/vault/claim',
           ],
         });
       }
@@ -1648,6 +2085,15 @@ export default {
       }
       if (method === 'POST' && path === '/api/v1/vault/delete') {
         return await handlePostVaultDelete(request, env);
+      }
+      if (method === 'POST' && path === '/api/v1/vault/share') {
+        return await handlePostVaultShare(request, env, url);
+      }
+      if (method === 'GET' && path === '/api/v1/vault/share') {
+        return await handleGetVaultShare(env, url);
+      }
+      if (method === 'POST' && path === '/api/v1/vault/claim') {
+        return await handlePostVaultClaim(request, env);
       }
       return jsonResponse({ ok: false, error: `Not found: ${method} ${path}` }, 404);
     } catch (err) {

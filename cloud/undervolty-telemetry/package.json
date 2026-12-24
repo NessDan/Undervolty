@@ -1,6 +1,6 @@
 {
   "name": "undervolty-telemetry",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "description": "Open-source Cloudflare Workers + D1 anonymous telemetry, Silicon Lottery Percentile, and opt-in Cloud Profile Vault backend for Undervolty.",

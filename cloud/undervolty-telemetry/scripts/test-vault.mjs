@@ -146,15 +146,18 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 3.1.1 with all 3 vault endpoints', async () => {
+test('GET /health returns version 3.2.0 with all vault and transfer endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '3.1.1');
+  assert.equal(r.json.version, '3.2.0');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
+  assert.ok(r.json.endpoints.includes('POST /api/v1/vault/share'));
+  assert.ok(r.json.endpoints.includes('GET /api/v1/vault/share'));
+  assert.ok(r.json.endpoints.includes('POST /api/v1/vault/claim'));
 });
 
 test('OPTIONS preflight and GET rejection on vault routes', async () => {
@@ -1054,6 +1057,321 @@ test('CPU leaderboard totalUniqueChips avoids double-counting stock+eCLK chips w
   assert.equal(stats.json.cpus[0].totalUniqueChips, 2);
   assert.equal(stats.json.cpus[1].cpuName, 'AMD Ryzen 5 8400F 6-Core Processor');
   assert.equal(stats.json.cpus[1].totalUniqueChips, 1);
+});
+
+test('POST /api/v1/vault/share + POST /claim + GET /share roundtrip matches /vault/lookup shape without vaultHash', async () => {
+  const env = { DB: createMockD1() };
+  const basePayload = sampleSavePayload();
+
+  // Save identically to /vault/save so we can verify exact key parity with /vault/lookup profiles[0]
+  const saveRes = await reqJson(env, 'POST', '/api/v1/vault/save', basePayload);
+  assert.equal(saveRes.status, 200);
+  const lookRes = await reqJson(env, 'POST', '/api/v1/vault/lookup', { vaultHash: HASH_A });
+  assert.equal(lookRes.status, 200);
+  const lookupProfile = lookRes.json.profiles[0];
+
+  // Share payload WITHOUT vaultHash (plus injected unallowlisted PII fields that must be stripped)
+  const shareInput = sampleSavePayload({
+    evilBlob: 'MUST_BE_DROPPED',
+    username: 'secret-user',
+    clientIp: '10.0.0.5',
+    pboScalar: 4,
+    curveShaperSpec: 'high:0,-9,-9;max:0,-3,-3',
+  });
+  delete shareInput.vaultHash;
+
+  const shareRes = await reqJson(env, 'POST', '/api/v1/vault/share', shareInput);
+  assert.equal(shareRes.status, 200);
+  assert.equal(shareRes.headers.get('cache-control'), 'no-store');
+  assert.equal(shareRes.json.ok, true);
+  assert.match(shareRes.json.shareCode, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  assert.match(shareRes.json.expiresUtc, /^\d{4}-\d{2}-\d{2}T/);
+  const ttlDays = (Date.parse(shareRes.json.expiresUtc) - Date.now()) / (24 * 60 * 60 * 1000);
+  assert.ok(ttlDays > 89 && ttlDays < 91, `Expected ~90 day expiry, got ${ttlDays.toFixed(2)} days`);
+
+  // Verify returned biosUrl points to /b with transfer code & hardware params and renders cleanly
+  assert.ok(shareRes.json.biosUrl.startsWith('https://undervolty-api.undervolty.workers.dev/b?'));
+  const biosUrlObj = new URL(shareRes.json.biosUrl);
+  assert.equal(biosUrlObj.searchParams.get('code'), shareRes.json.shareCode);
+  assert.equal(biosUrlObj.searchParams.get('v'), 'A');
+  assert.equal(biosUrlObj.searchParams.get('cpu'), '8400F');
+  assert.equal(biosUrlObj.searchParams.get('b'), '100');
+  assert.equal(biosUrlObj.searchParams.get('cs'), 'H-9,M-3');
+  const biosPageRes = await worker.fetch(new Request(shareRes.json.biosUrl), env);
+  assert.equal(biosPageRes.status, 200);
+  const biosPageHtml = await biosPageRes.text();
+  assert.ok(biosPageHtml.includes(shareRes.json.shareCode));
+
+  // Verify pbo_scalar persisted directly in profile_shares column
+  const shareRow = env.DB._sqlite.prepare('SELECT share_code, pbo_scalar, avg_co, safety_buffer_co FROM profile_shares WHERE share_code = ?1').get(shareRes.json.shareCode);
+  assert.equal(shareRow.pbo_scalar, 4);
+  assert.equal(shareRow.avg_co, -36);
+  assert.equal(shareRow.safety_buffer_co, 2);
+
+  // Claim via POST /api/v1/vault/claim
+  const claimRes = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: shareRes.json.shareCode });
+  assert.equal(claimRes.status, 200);
+  assert.equal(claimRes.headers.get('cache-control'), 'no-store');
+  assert.equal(claimRes.json.ok, true);
+  assert.equal(claimRes.json.shareCode, shareRes.json.shareCode);
+  assert.equal(claimRes.json.expiresUtc, shareRes.json.expiresUtc);
+
+  const claimed = claimRes.json.profile;
+  // Every single key from /vault/lookup profiles[0] must exist with matching value
+  for (const key of Object.keys(lookupProfile)) {
+    if (key === 'updatedUtc') {
+      assert.match(claimed.updatedUtc, /^\d{4}-\d{2}-\d{2}T/);
+    } else if (key === 'payload') {
+      for (const pk of Object.keys(lookupProfile.payload)) {
+        assert.deepEqual(claimed.payload[pk], lookupProfile.payload[pk], `payload.${pk} mismatch`);
+      }
+    } else {
+      assert.deepEqual(claimed[key], lookupProfile[key], `profile.${key} mismatch`);
+    }
+  }
+  assert.equal(claimed.pboScalar, 4);
+  assert.equal(claimed.payload.pboScalar, 4);
+  assert.equal(claimed.curveShaperSpec, 'high:0,-9,-9;max:0,-3,-3');
+  assert.equal(claimed.payload.curveShaperSpec, 'high:0,-9,-9;max:0,-3,-3');
+  assert.equal(claimed.vaultHash, undefined);
+  assert.equal(claimed.evilBlob, undefined);
+  assert.equal(claimed.username, undefined);
+  assert.equal(claimed.clientIp, undefined);
+  assert.equal(claimed.payload._meta, undefined);
+
+  // Claim via GET /api/v1/vault/share?code=... returns identical result
+  const getRes = await reqJson(env, 'GET', `/api/v1/vault/share?code=${encodeURIComponent(shareRes.json.shareCode)}`);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(getRes.json, claimRes.json);
+
+  // Sharing without profileSlug auto-derives a valid lowercase slug
+  const noSlugInput = sampleSavePayload({ profileLabel: 'My 9950X3D Daily!' });
+  delete noSlugInput.vaultHash;
+  delete noSlugInput.profileSlug;
+  const noSlugShare = await reqJson(env, 'POST', '/api/v1/vault/share', noSlugInput);
+  assert.equal(noSlugShare.status, 200);
+  const noSlugClaim = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: noSlugShare.json.shareCode });
+  assert.equal(noSlugClaim.status, 200);
+  assert.equal(noSlugClaim.json.profile.profileSlug, 'my-9950x3d-daily');
+});
+
+test('Transfer code normalization (case, spaces, hyphens, UV- prefix, UV-prefixed codes) and 400/404 handling', async () => {
+  const env = { DB: createMockD1() };
+  const payload = sampleSavePayload();
+  delete payload.vaultHash;
+  const shareRes = await reqJson(env, 'POST', '/api/v1/vault/share', payload);
+  assert.equal(shareRes.status, 200);
+  const code = shareRes.json.shareCode; // e.g. "ABCD-EFGH"
+  const raw8 = code.replace('-', '');
+
+  const variants = [
+    code,
+    code.toLowerCase(),
+    `  ${raw8.slice(0, 4)} ${raw8.slice(4)}  `,
+    raw8.toLowerCase(),
+    `UV-${code}`,
+    `uv-${code.toLowerCase()}`,
+    `UV-${raw8}`,
+    `  uv - ${raw8.slice(0, 4)} - ${raw8.slice(4)} `,
+    `UV ${raw8.slice(0, 4)} ${raw8.slice(4)}`,
+  ];
+
+  for (const variant of variants) {
+    const rPost = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: variant });
+    assert.equal(rPost.status, 200, `POST claim failed for variant "${variant}": ${rPost.text}`);
+    assert.equal(rPost.json.shareCode, code);
+
+    const rGet = await reqJson(env, 'GET', `/api/v1/vault/share?code=${encodeURIComponent(variant)}`);
+    assert.equal(rGet.status, 200, `GET share failed for variant "${variant}": ${rGet.text}`);
+    assert.equal(rGet.json.shareCode, code);
+  }
+
+  // Real 8-char code that literally starts with "UV" (e.g. "UV23-4567") must work both bare and with UV- prefix
+  env.DB._sqlite.prepare(`
+    UPDATE profile_shares SET share_code = 'UV23-4567' WHERE share_code = ?1
+  `).run(code);
+  for (const uvVariant of ['UV23-4567', 'uv234567', 'UV23 4567', 'UV-UV23-4567', 'uv-uv234567', 'UV UV23 4567']) {
+    const r = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: uvVariant });
+    assert.equal(r.status, 200, `Expected 200 for UV-leading code variant "${uvVariant}", got ${r.status}`);
+    assert.equal(r.json.shareCode, 'UV23-4567');
+  }
+
+  // Missing valid-format code -> HTTP 404 with exact error message
+  const notFoundPost = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: '2345-6789' });
+  assert.equal(notFoundPost.status, 404);
+  assert.equal(notFoundPost.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(notFoundPost.json, { ok: false, error: 'Transfer code not found or expired.' });
+
+  const notFoundGet = await reqJson(env, 'GET', '/api/v1/vault/share?code=UV-2345-6789');
+  assert.equal(notFoundGet.status, 404);
+  assert.equal(notFoundGet.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(notFoundGet.json, { ok: false, error: 'Transfer code not found or expired.' });
+
+  // Invalid alphabet (0, O, 1, I) or wrong length -> HTTP 400
+  for (const badCode of ['', '   ', 'ABC', 'ABCD-EFG', '0000-2222', 'OOOO-2222', '1111-2222', 'IIII-2222', 'ABCD-EFGH-23', "'; DROP TABLE"]) {
+    const r1 = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: badCode });
+    assert.equal(r1.status, 400, `Expected 400 POST claim for badCode="${badCode}", got ${r1.status}`);
+    const r2 = await reqJson(env, 'GET', `/api/v1/vault/share?code=${encodeURIComponent(badCode)}`);
+    assert.equal(r2.status, 400, `Expected 400 GET share for badCode="${badCode}", got ${r2.status}`);
+  }
+});
+
+test('Share endpoint enforces path-stripping, MAX_VAULT_PAYLOAD_BYTES, expired 404, and opportunistic pruning', async () => {
+  const env = { DB: createMockD1() };
+
+  // Oversized payload (> 24576 bytes) rejected with 413
+  const bigPayload = sampleSavePayload({ notes: 'x'.repeat(25000) });
+  delete bigPayload.vaultHash;
+  const tooBig = await reqJson(env, 'POST', '/api/v1/vault/share', bigPayload);
+  assert.equal(tooBig.status, 413);
+  assert.equal(tooBig.headers.get('cache-control'), 'no-store');
+
+  // Path redaction on share payload
+  const dirtyPayload = sampleSavePayload({
+    profileLabel: 'Rig (C:\\Users\\Daniel\\state.json)',
+    notes: 'Copied from D:/Undervolty/p.json and \\\\SERVER\\share\\a.json and /home/dan/x and /Users/dan/y and https://undervolty.dev/ok',
+    mbVendor: 'C:\\Users\\Secret\\ASUS',
+    mbName: '/Users/dan/ROG-X870E',
+  });
+  delete dirtyPayload.vaultHash;
+  const shareRes = await reqJson(env, 'POST', '/api/v1/vault/share', dirtyPayload);
+  assert.equal(shareRes.status, 200);
+
+  const claimRes = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: shareRes.json.shareCode });
+  assert.equal(claimRes.status, 200);
+  const p = claimRes.json.profile;
+  assert.equal(p.profileLabel, 'Rig ([redacted])');
+  assert.ok(!p.notes.includes('Daniel'));
+  assert.ok(!p.notes.includes('D:/Undervolty'));
+  assert.ok(!p.notes.includes('\\\\SERVER'));
+  assert.ok(!p.notes.includes('/home/dan'));
+  assert.ok(!p.notes.includes('/Users/dan'));
+  assert.ok(p.notes.includes('https://undervolty.dev/ok'));
+  assert.equal(p.payload.mbVendor, '[redacted]');
+  assert.equal(p.payload.mbName, '[redacted]');
+
+  // Expire this code and verify 404 on claim + deletion
+  env.DB._sqlite.prepare('UPDATE profile_shares SET expires_utc = ?1 WHERE share_code = ?2')
+    .run('2020-01-01T00:00:00.000Z', shareRes.json.shareCode);
+  const expiredClaim = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: shareRes.json.shareCode });
+  assert.equal(expiredClaim.status, 404);
+  assert.deepEqual(expiredClaim.json, { ok: false, error: 'Transfer code not found or expired.' });
+
+  // Insert another expired row directly and verify POST /api/v1/vault/share opportunistically prunes it
+  env.DB._sqlite.prepare(`
+    INSERT INTO profile_shares (share_code, created_utc, expires_utc, profile_label, cpu_name, physical_cores, avg_co)
+    VALUES ('ZZZZ-YYYY', '2020-01-01T00:00:00.000Z', '2020-04-01T00:00:00.000Z', 'Old', 'Ryzen', 6, -20)
+  `).run();
+  const cleanPayload = sampleSavePayload();
+  delete cleanPayload.vaultHash;
+  const freshShare = await reqJson(env, 'POST', '/api/v1/vault/share', cleanPayload);
+  assert.equal(freshShare.status, 200);
+  const prunedCheck = env.DB._sqlite.prepare("SELECT COUNT(*) AS cnt FROM profile_shares WHERE share_code = 'ZZZZ-YYYY'").get();
+  assert.equal(prunedCheck.cnt, 0, 'Expired share row should be pruned opportunistically on new share');
+});
+
+test('Share/claim auto-create profile_shares idempotently on pre-migration D1 and retry on share_code collision', async () => {
+  // 1. Legacy D1 without profile_shares table — claim first, then share, then claim!
+  const legacyDb = createMockD1();
+  legacyDb._sqlite.exec('DROP TABLE profile_shares;');
+  const legacyEnv = { DB: legacyDb };
+
+  const preClaim = await reqJson(legacyEnv, 'POST', '/api/v1/vault/claim', { shareCode: '2345-6789' });
+  assert.equal(preClaim.status, 404);
+  assert.deepEqual(preClaim.json, { ok: false, error: 'Transfer code not found or expired.' });
+
+  // Also test share first on a brand-new pre-migration DB
+  const legacyDb2 = createMockD1();
+  legacyDb2._sqlite.exec('DROP TABLE profile_shares;');
+  const legacyEnv2 = { DB: legacyDb2 };
+  const p1 = sampleSavePayload();
+  delete p1.vaultHash;
+  const s1 = await reqJson(legacyEnv2, 'POST', '/api/v1/vault/share', p1);
+  assert.equal(s1.status, 200);
+  const c1 = await reqJson(legacyEnv2, 'GET', `/api/v1/vault/share?code=${s1.json.shareCode}`);
+  assert.equal(c1.status, 200);
+  assert.equal(c1.json.shareCode, s1.json.shareCode);
+
+  // 2. Deterministic collision retry test using temporary crypto.getRandomValues stub
+  const env = { DB: createMockD1() };
+  const origGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  let calls = 0;
+  globalThis.crypto.getRandomValues = (arr) => {
+    calls++;
+    // Calls 1 & 2 return all 0s -> "2222-2222" (attempt 1 succeeds, second share attempt 1 collides!)
+    // Call 3 returns all 1s -> "3333-3333" (second share attempt 2 succeeds!)
+    arr.fill(calls <= 2 ? 0 : 1);
+    return arr;
+  };
+  try {
+    const first = await reqJson(env, 'POST', '/api/v1/vault/share', p1);
+    assert.equal(first.status, 200);
+    assert.equal(first.json.shareCode, '2222-2222');
+
+    const second = await reqJson(env, 'POST', '/api/v1/vault/share', p1);
+    assert.equal(second.status, 200);
+    assert.equal(second.json.shareCode, '3333-3333');
+    assert.equal(calls, 3, 'Expected collision retry to invoke crypto.getRandomValues a 3rd time');
+  } finally {
+    globalThis.crypto.getRandomValues = origGetRandomValues;
+  }
+});
+
+test('Upgraded Anywhere-on-Earth /b and /bios HTML renders SVG logo, vendor switcher, and cpu/b/cs/n/code params', async () => {
+  const env = { DB: createMockD1() };
+  // 8 cores: -30, -28, -25, -20, 0, +5, +12, +25 (encoded as co+128 hex)
+  const hex = [-30, -28, -25, -20, 0, 5, 12, 25]
+    .map((v) => (v + 128).toString(16).padStart(2, '0'))
+    .join('');
+
+  for (const route of ['/b', '/bios']) {
+    const url = `https://undervolty-api.undervolty.workers.dev${route}?v=A&h=${hex}&t=89&p=200&cpu=9950X3D&b=105.5&cs=H-9,M-3&n=Gaming%20eCLK&code=uv-k7m9-p4x2`;
+    const res = await worker.fetch(new Request(url), env);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+
+    // Cyan Undervolty lightning-bolt SVG logo (no emoji bolt)
+    assert.ok(html.includes('<svg class="uv-logo"'), `${route} must render Undervolty SVG logo`);
+    assert.ok(html.includes('#38bdf8') && html.includes('polygon points='), `${route} SVG must include cyan lightning bolt`);
+    assert.ok(!html.includes('&#9889;'), `${route} should replace legacy emoji bolt with SVG logo`);
+
+    // Optional params rendered cleanly
+    assert.ok(html.includes('9950X3D'), `${route} should render cpu param`);
+    assert.ok(html.includes('105.5 MHz'), `${route} should render bclk param`);
+    assert.ok(html.includes('H-9,M-3'), `${route} should render Curve Shaper cs param`);
+    assert.ok(html.includes('Gaming eCLK'), `${route} should render profile label n param`);
+    assert.ok(html.includes('K7M9-P4X2'), `${route} should render normalized transfer code badge`);
+    assert.ok(html.includes('copyTransferCode()'), `${route} should wire 1-tap copy on transfer code`);
+    assert.ok(html.includes('200W PPT') && html.includes('89&deg;C'), `${route} should render PPT & thermal cap`);
+    assert.ok(html.includes('Negative <strong>30</strong>') && html.includes('Positive <strong>25</strong>'));
+
+    // Interactive client-side Motherboard Vendor Switcher (ASUS | MSI | Gigabyte | ASRock)
+    assert.ok(html.includes('id="vendorSwitcher"'), `${route} must include vendor switcher`);
+    for (const vName of ['ASUS', 'MSI', 'Gigabyte', 'ASRock']) {
+      assert.ok(html.includes(`>${vName}</button>`), `${route} vendor switcher missing ${vName}`);
+    }
+    assert.ok(html.includes('Ai Tweaker -&gt; PBO = Enabled') || html.includes('Ai Tweaker -> PBO = Enabled'), `${route} ASUS guide must note PBO = Enabled is Motherboard limits`);
+    assert.ok(html.includes('F7 (Advanced Mode)') && html.includes('F2 (Advanced Mode)') && html.includes('F6 (Advanced Mode)'));
+    assert.ok(html.includes('white-space:nowrap'), `${route} pills/badges must use white-space:nowrap`);
+
+    // Inline script must parse with zero syntax errors
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, `${route} expected inline <script> block`);
+    new Function(scriptMatch[1]);
+  }
+
+  // XSS & local path injection defense on query params
+  const xssUrl = 'https://undervolty-api.undervolty.workers.dev/b?v=M&cpu=%3Cscript%3Ealert(1)%3C/script%3E&n=C:%5CUsers%5CAdmin%5Crun.json&code=%3Cimg%3E&c=-30x4';
+  const xssRes = await worker.fetch(new Request(xssUrl), env);
+  assert.equal(xssRes.status, 200);
+  const xssHtml = await xssRes.text();
+  assert.ok(!xssHtml.includes('<script>alert(1)'), 'Unescaped <script> must never appear in HTML');
+  assert.ok(!xssHtml.includes('C:\\Users\\Admin'), 'Windows path must be redacted in profile label');
+  assert.ok(!xssHtml.includes('id="transferCodeBanner"'), 'Malformed code param must not render transfer code banner');
+  const xssScript = xssHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(xssScript);
+  new Function(xssScript[1]);
 });
 
 let passed = 0;
