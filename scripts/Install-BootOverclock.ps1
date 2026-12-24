@@ -1190,6 +1190,10 @@ if ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin') {
         if ($null -eq $artifacts -or [string]::IsNullOrWhiteSpace([string]$artifacts.ApplyScript) -or (-not (Test-Path -Path $artifacts.ApplyScript))) {
             throw "Refusing to apply live silicon offsets: Export-FinalArtifacts did not generate a fresh verified Apply-FinalOverclock.ps1 (state must be COMPLETED)."
         }
+        $isRealHostLive = [string]::IsNullOrWhiteSpace($RuntimeRootOverride) -and [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)
+        if ($isRealHostLive) {
+            [void](Ensure-PawnIoDriverRunning -VendorRoot $cfg.Paths.VendorDir -Quiet)
+        }
         $freshApplyScript = [string]$artifacts.ApplyScript
         $applyArgs = @{}
         if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
@@ -1201,6 +1205,17 @@ if ($PSCmdlet.ParameterSetName -eq 'SetSafetyMargin') {
             throw "Apply-FinalOverclock.ps1 failed with exit code $LASTEXITCODE."
         }
         $appliedLive = $true
+        if ($isRealHostLive -and (Test-Path -Path $cfg.Paths.SmuCtlExe)) {
+            try {
+                $infoRawApply = (& $cfg.Paths.SmuCtlExe info 2>$null | Out-String)
+                if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRawApply))) {
+                    $infoObjApply = $infoRawApply | ConvertFrom-Json
+                    if ($null -ne $infoObjApply -and [bool](Get-Prop $infoObjApply 'ok' $false)) {
+                        [void](Save-LiveSmuCacheSnapshot -Config $cfg -SmuInfoObject $infoObjApply -Source 'boot_apply')
+                    }
+                }
+            } catch {}
+        }
         if ($null -ne $existingMeta) {
             $existingMeta['lastAppliedUtc'] = [DateTime]::UtcNow.ToString('O')
             $existingMeta['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
@@ -1323,14 +1338,20 @@ if ($PSCmdlet.ParameterSetName -eq 'DismissCrashAlert') {
 # MODE 5: -Install
 # ==============================================================================
 if ($Install) {
+    $stCheckObj = $null
+    $stCheckStatus = ''
     if ([string]::IsNullOrWhiteSpace($ProfileScriptPath)) {
         $stFileCheck = Join-Path $stateDir 'state.json'
         if (Test-Path -Path $stFileCheck) {
-            $stCheckObj = Read-JsonShared -Path $stFileCheck
+            $stCheckObj = Read-JsonShared -Path $stFileCheck -AsHashtable
             $stCheckStatus = if ($null -ne $stCheckObj) { [string](Get-Prop $stCheckObj 'status' '') } else { '' }
             if (-not [string]::IsNullOrWhiteSpace($stCheckStatus) -and $stCheckStatus -ne 'COMPLETED') {
                 throw "Cannot install boot overclock while state.json status is '$stCheckStatus' (must be COMPLETED). Finish a tuning run or activate a verified saved profile first."
             }
+        }
+        if ((-not (Test-Path $applyScript)) -and $null -ne $stCheckObj -and $stCheckStatus -eq 'COMPLETED') {
+            New-Item -ItemType Directory -Force -Path $stateDir, $logsDir, $reportsDir | Out-Null
+            [void](Export-FinalArtifacts -Config $cfg -State $stCheckObj)
         }
     }
     if (-not (Test-Path $applyScript)) {
@@ -1439,6 +1460,10 @@ if ($Install) {
 
     if ($ApplyImmediately) {
         Write-Host "Applying profile immediately to live silicon (-ApplyImmediately)..." -ForegroundColor Cyan
+        $isRealHostImm = [string]::IsNullOrWhiteSpace($RuntimeRootOverride) -and [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)
+        if ($isRealHostImm) {
+            [void](Ensure-PawnIoDriverRunning -VendorRoot $cfg.Paths.VendorDir -Quiet)
+        }
         $applyArgs = @{}
         if (-not [string]::IsNullOrWhiteSpace($SmuCtlPathOverride)) {
             $applyArgs['SmuCtlPathOverride'] = $SmuCtlPathOverride
@@ -1447,6 +1472,17 @@ if ($Install) {
         & $applyScript @applyArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Apply-FinalOverclock.ps1 failed during -ApplyImmediately (exit $LASTEXITCODE)."
+        }
+        if ($isRealHostImm -and (Test-Path -Path $cfg.Paths.SmuCtlExe)) {
+            try {
+                $infoRawImm = (& $cfg.Paths.SmuCtlExe info 2>$null | Out-String)
+                if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRawImm))) {
+                    $infoObjImm = $infoRawImm | ConvertFrom-Json
+                    if ($null -ne $infoObjImm -and [bool](Get-Prop $infoObjImm 'ok' $false)) {
+                        [void](Save-LiveSmuCacheSnapshot -Config $cfg -SmuInfoObject $infoObjImm -Source 'boot_install')
+                    }
+                }
+            } catch {}
         }
         $metaData['lastAppliedUtc'] = [DateTime]::UtcNow.ToString('O')
         $metaData['updatedUtc'] = $metaData['lastAppliedUtc']

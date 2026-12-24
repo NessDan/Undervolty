@@ -512,21 +512,59 @@ function Test-IsStoreMsixPwshPath {
     return ($Path -imatch '\\WindowsApps\\')
 }
 
+function Test-ValidPwshExecutablePath {
+    param([string]$CandidatePath = '')
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $CandidatePath -PathType Leaf -ErrorAction SilentlyContinue)) { return $false }
+        $fi = Get-Item -LiteralPath $CandidatePath -ErrorAction SilentlyContinue
+        if ($null -eq $fi -or $fi.Length -le 0) { return $false }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Resolve-PwshExecutable {
-    $candidates = @(
-        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
-        'C:\Program Files\PowerShell\7\pwsh.exe',
-        (Join-Path $env:ProgramFiles 'PowerShell\7-preview\pwsh.exe'),
-        'C:\Program Files\PowerShell\7-preview\pwsh.exe'
-    )
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $candidates.Add((Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'))
+        $candidates.Add((Join-Path $env:ProgramFiles 'PowerShell\7-preview\pwsh.exe'))
+    }
+    $candidates.Add('C:\Program Files\PowerShell\7\pwsh.exe')
+    $candidates.Add('C:\Program Files\PowerShell\7-preview\pwsh.exe')
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\PowerShell\7\pwsh.exe'))
+    }
+
+    try {
+        $regRoot = 'HKLM:\SOFTWARE\Microsoft\PowerShellCore\InstalledVersions'
+        if (Test-Path -LiteralPath $regRoot) {
+            foreach ($sk in @(Get-ChildItem -LiteralPath $regRoot -ErrorAction SilentlyContinue)) {
+                try {
+                    $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+                    if ($null -ne $props -and $null -ne $props.PSObject.Properties['ApplicationBase']) {
+                        $appBase = [string]$props.ApplicationBase
+                        if (-not [string]::IsNullOrWhiteSpace($appBase)) {
+                            $candidates.Add((Join-Path $appBase 'pwsh.exe'))
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } catch {}
+
     foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -Path $c)) {
+        if ((-not (Test-IsStoreMsixPwshPath -Path $c)) -and (Test-ValidPwshExecutablePath -CandidatePath $c)) {
             return $c
         }
     }
     $cmd = Get-Command -Name 'pwsh' -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
-        return $cmd.Source
+        if (Test-ValidPwshExecutablePath -CandidatePath $cmd.Source) {
+            return $cmd.Source
+        }
     }
     return 'pwsh.exe'
 }
@@ -2295,4 +2333,149 @@ function Get-BootAutoApplyStatus {
         wrapperExists          = (Test-Path -Path $wrapperPath)
         meta                   = $meta
     }
+}
+
+function Ensure-PawnIoDriverRunning {
+    param(
+        [string]$VendorRoot = '',
+        [switch]$Quiet
+    )
+    $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pawnSvc) {
+        if ($pawnSvc.State -ne 'Running') {
+            if (-not $Quiet) {
+                Write-Host "[1/8] PawnIO driver is installed (State=$($pawnSvc.State)) — starting service..." -ForegroundColor Yellow
+            }
+            try { Start-Service -Name 'PawnIO' -ErrorAction Stop } catch { & sc.exe start PawnIO 2>&1 | Out-Null }
+            $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        if ($pawnSvc -and $pawnSvc.State -eq 'Running') {
+            if (-not $Quiet) {
+                Write-Host "[1/8] PawnIO driver installed and running (State=Running)." -ForegroundColor Green
+            }
+            return $true
+        }
+        if (-not $Quiet) {
+            Write-Warning "PawnIO driver is installed but State=$(if ($pawnSvc) { $pawnSvc.State } else { 'Unknown' }). A reboot may be required before SMU access succeeds."
+        }
+        return $false
+    }
+
+    if (-not $Quiet) {
+        Write-Host "[1/8] Installing PawnIO signed driver..." -ForegroundColor Yellow
+    }
+    $installed = $false
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        try {
+            if ($Quiet) {
+                & winget install --id namazso.PawnIO -e --silent --accept-source-agreements --accept-package-agreements 2>&1 | Out-Null
+            } else {
+                & winget install --id namazso.PawnIO -e --accept-source-agreements --accept-package-agreements
+            }
+            if ($LASTEXITCODE -eq 0) { $installed = $true }
+        } catch {}
+    }
+
+    if (-not $installed) {
+        $baseVendor = if (-not [string]::IsNullOrWhiteSpace($VendorRoot)) {
+            $VendorRoot
+        } else {
+            Join-Path ([System.IO.Path]::GetTempPath()) 'Undervolty-PawnIO'
+        }
+        $tmpDir = Join-Path $baseVendor 'PawnIO'
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        $setupExe = Join-Path $tmpDir 'PawnIO_setup.exe'
+        $setupPart = "$setupExe.part"
+        $pawnUrl = 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe'
+        if (-not $Quiet) {
+            Write-Host "Downloading PawnIO_setup.exe from GitHub..." -ForegroundColor Yellow
+        }
+        Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
+        $dlOk = $false
+        try {
+            Invoke-WebRequest -Uri $pawnUrl -OutFile $setupPart -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+            if ((Test-Path -Path $setupPart) -and (Get-Item -Path $setupPart).Length -ge 50000) {
+                $dlOk = $true
+            }
+        } catch {
+            $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
+            if (Test-Path -Path $curlExe) {
+                try {
+                    & $curlExe -fsSL --max-time 60 -o $setupPart $pawnUrl 2>&1 | Out-Null
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -Path $setupPart) -and (Get-Item -Path $setupPart).Length -ge 50000) {
+                        $dlOk = $true
+                    }
+                } catch {}
+            }
+        }
+        if (-not $dlOk) {
+            Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
+            throw "Downloaded PawnIO_setup.exe was incomplete or blocked by antivirus. Download PawnIO manually from https://github.com/namazso/PawnIO.Setup/releases and re-run setup."
+        }
+        Move-Item -Path $setupPart -Destination $setupExe -Force
+        $pawnProc = Start-Process -FilePath $setupExe -ArgumentList '-install', '-silent' -Wait -PassThru
+        if ($null -ne $pawnProc -and $pawnProc.ExitCode -ne 0 -and (-not $Quiet)) {
+            Write-Warning "PawnIO_setup.exe exited with code $($pawnProc.ExitCode)."
+        }
+    }
+
+    $pawnVerify = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $pawnVerify) {
+        throw "PawnIO driver was not registered after installation (antivirus or SmartScreen may have blocked PawnIO_setup.exe). Install PawnIO manually and re-run setup."
+    }
+    if ($pawnVerify.State -ne 'Running') {
+        try { Start-Service -Name 'PawnIO' -ErrorAction SilentlyContinue } catch { & sc.exe start PawnIO 2>&1 | Out-Null }
+        $pawnVerify = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if (-not $Quiet) {
+        Write-Host "[OK] PawnIO driver verified (State=$(if ($pawnVerify) { $pawnVerify.State } else { 'Unknown' }))." -ForegroundColor Green
+    }
+    return ($null -ne $pawnVerify -and $pawnVerify.State -eq 'Running')
+}
+
+function Save-LiveSmuCacheSnapshot {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$SmuInfoObject,
+        [string]$Source = 'smu_info'
+    )
+    if ($null -eq $Config -or $null -eq $SmuInfoObject) { return '' }
+    $stateDir = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateDir' '')
+    if ([string]::IsNullOrWhiteSpace($stateDir)) { return '' }
+    if (-not (Test-Path -Path $stateDir)) {
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    }
+
+    $bootUtc = ''
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $os -and $null -ne $os.LastBootUpTime) {
+            $bootUtc = $os.LastBootUpTime.ToUniversalTime().ToString('O')
+        }
+    } catch {}
+    if ([string]::IsNullOrWhiteSpace($bootUtc)) {
+        try {
+            $bootUtc = [DateTime]::UtcNow.AddMilliseconds(-[double][Environment]::TickCount64).ToString('O')
+        } catch {
+            $bootUtc = [DateTime]::UtcNow.ToString('O')
+        }
+    }
+
+    $payload = [ordered]@{
+        schemaVersion   = 1
+        source          = if ([string]::IsNullOrWhiteSpace($Source)) { 'smu_info' } else { $Source }
+        bootTimeUtc     = $bootUtc
+        probedUtc       = [DateTime]::UtcNow.ToString('O')
+        cpu             = Get-Prop $SmuInfoObject 'cpu' $null
+        topology        = Get-Prop $SmuInfoObject 'topology' $null
+        pbo             = Get-Prop $SmuInfoObject 'pbo' $null
+        memoryAndFabric = Get-Prop $SmuInfoObject 'memoryAndFabric' $null
+        clocksAndPower  = Get-Prop $SmuInfoObject 'clocksAndPower' $null
+        curveShaper     = Get-Prop $SmuInfoObject 'curveShaper' $null
+    }
+
+    $cachePath = Join-Path $stateDir 'live_smu_cache.json'
+    Save-JsonAtomic -Path $cachePath -Data $payload
+    return $cachePath
 }

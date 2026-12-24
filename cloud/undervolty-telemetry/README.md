@@ -15,7 +15,7 @@ This directory contains the 100% open-source **Cloudflare Worker + D1** backend 
 |---|---|---|
 | `GET` | `/` and `/stats` | Public interactive **AM5 Silicon Lottery & Community Stats** dashboard (supports `?cpu=<CPU Name>` shareable links) |
 | `GET` | `/b` and `/bios` | Stateless anywhere-on-earth mobile UEFI BIOS cheat-sheet for QR codes (interactive vendor switcher, BCLK/Curve Shaper/transfer code params) |
-| `GET` | `/health` | Service health check (`version: 3.2.0`) |
+| `GET` | `/health` | Service health check (`version: 3.2.1`) |
 | `POST` | `/api/v1/telemetry` | Upserts an anonymous tuning summary (`?dryRun=1` computes preview percentile without writing to D1) and returns your live **Silicon Lottery Percentile** |
 | `GET` | `/api/v1/stats` | Public aggregate AM5 community analytics JSON (filterable with `?cpu=<CPU Name>`) |
 | `POST` | `/api/v1/vault/save` | Opt-in Cloud Profile Vault upsert (max 15 profiles per `vaultHash`, <= 24 KB, strict allowlist & path redaction) |

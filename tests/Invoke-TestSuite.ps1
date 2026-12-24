@@ -2606,8 +2606,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.2\.0'" -and $instRaw280 -match "'3\.2\.0\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.2.0 / 3.2.0.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.2\.1'" -and $instRaw280 -match "'3\.2\.1\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.2.1 / 3.2.1.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -4209,6 +4209,43 @@ return [PSCustomObject]@{
         $badCodeRejected = $true
     }
     Assert-True $badCodeRejected "Import-UndervoltyTransferCode cleanly rejects unsupported or corrupt transfer codes"
+
+    # 3. v3.2.1 Windows PowerShell 5.1 Bootstrapper SelfTest, Invoke-SmuHardwareProbe live_smu_cache.json, & Install-BootOverclock auto-generate check
+    $ps51ExePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $bootstrapScriptPath = Join-Path $repoRoot 'scripts\Bootstrap-PowerShell7.ps1'
+    if (Test-Path -Path $ps51ExePath) {
+        $bsOut = (& $ps51ExePath -NoProfile -ExecutionPolicy Bypass -File $bootstrapScriptPath -SelfTest 2>&1 | Out-String)
+        $bsExit = $LASTEXITCODE
+        Assert-True ($bsExit -eq 0 -and $bsOut -match 'BOOTSTRAP_SELFTEST_OK') `
+            "v3.2.1 Bootstrap-PowerShell7.ps1 parses & passes -SelfTest cleanly under Windows PowerShell 5.1 (exit=$bsExit)"
+    }
+
+    $v321ProbeDir = Join-Path $simV320Root 'v321_probe'
+    $v321ProbeState = Join-Path $v321ProbeDir 'state'
+    New-Item -ItemType Directory -Force -Path $v321ProbeState | Out-Null
+    $mockSmuJsonPath = Join-Path $v321ProbeDir 'mock_smu_info.json'
+    Set-Content -Path $mockSmuJsonPath -Encoding utf8NoBOM -Value '{"ok":true,"cpu":{"name":"AMD Ryzen 5 8400F 6-Core Processor","cpuid":"0x00A70F52","archGeneration":"Zen4","isX3d":false,"mbVendor":"ASRock","mbName":"B650M-HDV/M.2"},"topology":{"physicalCores":6,"logicalThreads":12,"ccds":1},"pbo":{"fmaxMhz":4950,"configuredPowerLimitW":65,"fusedPowerLimitW":88,"hasNonZeroCo":false},"memoryAndFabric":{"mclkMhz":3000,"uclkMhz":3000,"fclkMhz":2000,"vddcrSocV":1.21,"uclkMode":"1:1","expoActive":true}}'
+    $mockSmuCmdPath = Join-Path $v321ProbeDir 'MockSmuCtl.cmd'
+    Set-Content -Path $mockSmuCmdPath -Encoding ascii -Value "@echo off`r`ntype `"$mockSmuJsonPath`"`r`nexit /b 0"
+
+    $probeScriptPath = Join-Path $repoRoot 'scripts\Invoke-SmuHardwareProbe.ps1'
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $probeScriptPath -RuntimeRootOverride $v321ProbeDir -SmuCtlPathOverride $mockSmuCmdPath -Quiet *> $null
+    $probeExit = $LASTEXITCODE
+    $cacheJsonPath = Join-Path $v321ProbeState 'live_smu_cache.json'
+    $cacheObj = if (Test-Path -Path $cacheJsonPath) { Read-JsonShared -Path $cacheJsonPath -AsHashtable } else { $null }
+    Assert-True (
+        $probeExit -eq 0 -and $null -ne $cacheObj -and $cacheObj['source'] -eq 'smu_probe' -and
+        (-not [string]::IsNullOrWhiteSpace([string]$cacheObj['bootTimeUtc'])) -and
+        [int]$cacheObj['pbo']['fmaxMhz'] -eq 4950 -and [int]$cacheObj['pbo']['configuredPowerLimitW'] -eq 65 -and
+        $cacheObj['cpu']['cpuid'] -eq '0x00A70F52'
+    ) "v3.2.1 Invoke-SmuHardwareProbe.ps1 writes boot-bound state\live_smu_cache.json with FMax 4950 MHz"
+
+    # Verify Install-BootOverclock.ps1 -Install includes automatic Apply-FinalOverclock.ps1 generation & PawnIO helper wiring
+    $bootInstallSrc = Get-Content -Path (Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1') -Raw
+    Assert-True (
+        ($bootInstallSrc -match 'Export-FinalArtifacts\s+-Config\s+\$cfg\s+-State\s+\$stCheckObj') -and
+        ($bootInstallSrc -match 'Ensure-PawnIoDriverRunning')
+    ) "v3.2.1 Install-BootOverclock.ps1 auto-generates missing Apply-FinalOverclock.ps1 on -Install and ensures PawnIO before live apply"
 }
 finally {
     Remove-Item -Path $simV320Root -Recurse -Force -ErrorAction SilentlyContinue

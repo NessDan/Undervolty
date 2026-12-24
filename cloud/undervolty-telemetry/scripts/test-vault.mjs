@@ -146,12 +146,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 3.2.0 with all vault and transfer endpoints', async () => {
+test('GET /health returns version 3.2.1 with all vault and transfer endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '3.2.0');
+  assert.equal(r.json.version, '3.2.1');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));
@@ -1372,6 +1372,45 @@ test('Upgraded Anywhere-on-Earth /b and /bios HTML renders SVG logo, vendor swit
   const xssScript = xssHtml.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(xssScript);
   new Function(xssScript[1]);
+});
+
+test('GET /b?m=setup renders Pre-Flight Quick BIOS Setup checklist for ASRock 8400F, 9950X3D, and locked 7800X3D', async () => {
+  const env = { DB: createMockD1() };
+
+  // 1. ASRock 8400F setup checklist (3 steps: EXPO, PBO +200 MHz, CO = 0)
+  const r1 = await worker.fetch(new Request('https://undervolty-api.undervolty.workers.dev/b?v=R&cpu=8400F&m=setup'), env);
+  assert.equal(r1.status, 200);
+  const h1 = await r1.text();
+  assert.ok(h1.includes('Pre-Flight Quick BIOS Setup'), 'setup mode subtitle expected');
+  assert.ok(h1.includes('ASRock UEFI'), 'ASRock vendor pill expected');
+  assert.ok(h1.includes('8400F'), 'CPU chip expected');
+  assert.ok(h1.includes('1. Memory Speed (EXPO)'), 'Step 1 EXPO expected');
+  assert.ok(h1.includes('2. AMD Boost (PBO)'), 'Step 2 PBO expected');
+  assert.ok(h1.includes('+200 MHz'), '8400F should include +200 MHz boost');
+  assert.ok(h1.includes('3. Starting Curve Optimizer'), 'Step 3 CO=0 expected');
+  assert.ok(!h1.includes('4. 3D V-Cache Game Parking'), 'Single-CCD 8400F should omit Step 4');
+  assert.ok(!h1.includes('No Curve Optimizer values were passed'), 'Should never show empty CO message in setup mode');
+  const s1 = h1.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(s1);
+  new Function(s1[1]);
+
+  // 2. ASUS 9950X3D Dual-CCD X3D (4 steps including CPPC Auto/Driver + AMD Chipset Driver)
+  const r2 = await worker.fetch(new Request('https://undervolty-api.undervolty.workers.dev/b?v=A&cpu=9950X3D&m=setup&x3d=2'), env);
+  assert.equal(r2.status, 200);
+  const h2 = await r2.text();
+  assert.ok(h2.includes('ASUS UEFI'));
+  assert.ok(h2.includes('4. 3D V-Cache Game Parking'), 'Dual-CCD X3D should include Step 4');
+  assert.ok(h2.includes('0 / 4 steps ready'));
+  const s2 = h2.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(s2);
+  new Function(s2[1]);
+
+  // 3. Locked 7800X3D with 4 DIMMs (fmax=0, d=4)
+  const r3 = await worker.fetch(new Request('https://undervolty-api.undervolty.workers.dev/b?v=M&cpu=7800X3D&m=setup&fmax=0&d=4'), env);
+  assert.equal(r3.status, 200);
+  const h3 = await r3.text();
+  assert.ok(h3.includes('5200-5400'), '4-DIMM setup should recommend 5200-5400');
+  assert.ok(h3.includes('Motherboard Limits (No +200)'), 'Locked 7800X3D should omit +200 MHz');
 });
 
 let passed = 0;

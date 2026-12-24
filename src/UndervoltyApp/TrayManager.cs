@@ -453,18 +453,19 @@ namespace Undervolty.App
                 if (string.Equals(action, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase))
                 {
                     string err;
-                    bool ok = StateService.LaunchElevatedBootOverclock(_repoRoot, "-PauseAtStockNow", true, out err);
+                    bool ok = StateService.LaunchStockResetForExit(_repoRoot, _latestSnapshot, out err);
                     if (!ok)
                     {
+                        bool wasCancelled = StateService.IsUserCancelledError(err);
                         try
                         {
                             _notifyIcon.ShowBalloonTip(
                                 4500,
-                                "Undervolty — Exit Cancelled",
-                                string.IsNullOrEmpty(err)
+                                wasCancelled ? "Undervolty — Exit Cancelled" : "Undervolty — Stock Reset Failed",
+                                wasCancelled
                                     ? "Reset to Stock CO = 0 was cancelled; Undervolty stayed active."
-                                    : ("Reset to Stock CO = 0 cancelled: " + err),
-                                ToolTipIcon.Warning);
+                                    : ("Reset to Stock CO = 0 failed: " + (string.IsNullOrEmpty(err) ? "Unknown error." : err)),
+                                wasCancelled ? ToolTipIcon.Warning : ToolTipIcon.Error);
                         }
                         catch
                         {
@@ -894,7 +895,7 @@ namespace Undervolty.App
             _uiPrefs = StateService.LoadUiPreferences(snap.StateDir);
             SyncWindowBehaviorMenu();
 
-            bool canToggleStartup = !isCpuMismatch && (snap.HasApplyScript || snap.StartupAutoApplyEffective);
+            bool canToggleStartup = !isCpuMismatch && (snap.HasApplyScript || snap.StartupAutoApplyEffective || StateService.HasCompletedVerifiedState(snap));
             _startupToggleItem.Enabled = canToggleStartup;
             _startupToggleItem.Checked = snap.StartupAutoApplyEffective;
             _startupToggleItem.Text = snap.StartupAutoApplyEffective

@@ -104,7 +104,9 @@ namespace Undervolty.App
         private PillButton _btnOnboardingCopyQr;
         private string _currentOnboardingQrPayload;
         private PillButton _btnWizardStep2Back;
+        private PillButton _btnWizardStep2Verify;
         private PillButton _btnWizardStep2Next;
+        private bool _pdhBoostProbeStarted;
         private PillButton _btnWizardModeDeepen;
         private PillButton _btnWizardModeFresh;
         private WizardTimeSpanCard[] _wizardTimeCards;
@@ -959,6 +961,7 @@ namespace Undervolty.App
             };
 
             RefreshData(true);
+            StartBackgroundPdhBoostProbeIfNeeded();
             if (ShouldAutoOpenGuidedSetup())
             {
                 ShowGuidedSetup();
@@ -967,6 +970,38 @@ namespace Undervolty.App
             {
                 SelectTab(0);
             }
+        }
+
+        private void StartBackgroundPdhBoostProbeIfNeeded()
+        {
+            if (_pdhBoostProbeStarted || _allowSampleFallback || _snapshot == null) return;
+            if (_snapshot.State != null && (_snapshot.State.IsSampleShowcase || _snapshot.State.IsSimulated)) return;
+            if (_snapshot.LiveCpu == null || _snapshot.LiveCpu.InitialFmaxMhz > 0) return;
+            if (_snapshot.AdvisorReport == null || !_snapshot.AdvisorReport.SupportsFmaxBoostOverride) return;
+
+            _pdhBoostProbeStarted = true;
+            CpuIdentity probeCpu = StateService.CloneCpuIdentity(_snapshot.LiveCpu);
+            string probeStateDir = _snapshot.StateDir;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    int peakMhz;
+                    if (StateService.TryProbePositivePboBoostMhz(probeCpu, probeStateDir, out peakMhz) && peakMhz > 0)
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                RefreshData(false);
+                            });
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1162,15 +1197,16 @@ namespace Undervolty.App
                     SetStatusMessage("Resetting live CPU to Stock CO = 0 via UAC before exiting...", DarkTheme.AccentAmber);
                     Update();
                     string err;
-                    bool resetOk = StateService.LaunchElevatedBootOverclock(_repoRoot, "-PauseAtStockNow", true, out err);
+                    bool resetOk = StateService.LaunchStockResetForExit(_repoRoot, _snapshot, out err);
                     if (!resetOk)
                     {
                         e.Cancel = true;
+                        bool wasCancelled = StateService.IsUserCancelledError(err);
                         SetStatusMessage(
-                            string.IsNullOrEmpty(err)
+                            wasCancelled
                                 ? "Reset to Stock CO = 0 was cancelled — Undervolty stayed open."
-                                : ("Reset to Stock CO = 0 cancelled: " + err),
-                            DarkTheme.AccentAmber);
+                                : ("Reset to Stock CO = 0 failed: " + (string.IsNullOrEmpty(err) ? "Unknown error." : err)),
+                            wasCancelled ? DarkTheme.AccentAmber : DarkTheme.AccentRed);
                         return;
                     }
                 }
@@ -2003,6 +2039,17 @@ namespace Undervolty.App
             _btnWizardStep2Back.Click += delegate { SetWizardStep(1); };
             _wizardStep2Panel.Controls.Add(_btnWizardStep2Back);
 
+            _btnWizardStep2Verify = new PillButton();
+            _btnWizardStep2Verify.Text = "↻ Already Changed in BIOS? Re-Check Now";
+            _btnWizardStep2Verify.Font = _btnFont;
+            _btnWizardStep2Verify.IsPrimary = false;
+            _btnWizardStep2Verify.AccentColor = DarkTheme.AccentGreen;
+            _btnWizardStep2Verify.CornerRadius = 10;
+            _btnWizardStep2Verify.Location = new Point(214, 550);
+            _btnWizardStep2Verify.Size = new Size(554, 44);
+            _btnWizardStep2Verify.Click += OnWizardStep2VerifyBiosClicked;
+            _wizardStep2Panel.Controls.Add(_btnWizardStep2Verify);
+
             _btnWizardStep2Next = new PillButton();
             _btnWizardStep2Next.Text = "Skip BIOS Setup...";
             _btnWizardStep2Next.Font = _btnFont;
@@ -2292,27 +2339,73 @@ namespace Undervolty.App
                 g.DrawEllipse(orp, orMedallion);
             }
             DarkTheme.DrawCenteredPillText(g, "OR", _btnFont, orMedallion, DarkTheme.TextPrimary);
+        }
 
-            // Bottom center reassurance callout when NeedsAnyBiosChange
-            HardwareAdvisorReport rep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
-            bool needsBios = rep != null && rep.NeedsAnyBiosChange;
-            if (needsBios)
+        private void OnWizardStep2VerifyBiosClicked(object sender, EventArgs e)
+        {
+            if (_btnWizardStep2Verify == null || !_btnWizardStep2Verify.Enabled) return;
+            if (_snapshot != null && _snapshot.State != null && _snapshot.State.IsSampleShowcase)
             {
-                Rectangle calloutRect = new Rectangle(214, 550, 554, 44);
-                using (SolidBrush cb = new SolidBrush(DarkTheme.BgCard))
-                using (Pen cp = new Pen(Color.FromArgb(110, DarkTheme.AccentGreen), 1.0f))
-                {
-                    DarkTheme.FillRoundedRect(g, cb, calloutRect, 10);
-                    DarkTheme.DrawRoundedRect(g, cp, calloutRect, 10);
-                }
-                DarkTheme.DrawCenteredPillText(
-                    g,
-                    "⟳ Ready? Restart your PC now — Undervolty continues automatically after BIOS.",
-                    _bodyFont,
-                    calloutRect,
-                    DarkTheme.TextPrimary,
-                    TextFormatFlags.EndEllipsis);
+                _btnWizardStep2Verify.ShowTransientFeedback("✓ Sample Preview", DarkTheme.AccentGreen, 1800);
+                return;
             }
+
+            _btnWizardStep2Verify.Enabled = false;
+            _btnWizardStep2Verify.Text = "Checking Ryzen BIOS & SMU (Approve UAC)...";
+            Update();
+
+            string repoRoot = _repoRoot;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StateService.LaunchElevatedSmuHardwareProbe(repoRoot, out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            _btnWizardStep2Verify.Enabled = true;
+                            _btnWizardStep2Verify.Text = "↻ Already Changed in BIOS? Re-Check Now";
+                            if (ok)
+                            {
+                                StateService.InvalidateLiveCpuCache();
+                                RefreshData(true);
+                                HardwareAdvisorReport updatedRep = (_snapshot != null) ? _snapshot.AdvisorReport : null;
+                                if (updatedRep != null && !updatedRep.NeedsAnyBiosChange)
+                                {
+                                    _btnWizardStep2Verify.ShowTransientFeedback("✓ BIOS Verified!", DarkTheme.AccentGreen, 1800);
+                                    SetWizardStep(3);
+                                }
+                                else
+                                {
+                                    _btnWizardStep2Verify.ShowTransientFeedback("Still Needed — See Step 2 Above", DarkTheme.AccentAmber, 2600);
+                                }
+                            }
+                            else
+                            {
+                                bool wasCancelled = StateService.IsUserCancelledError(err);
+                                _btnWizardStep2Verify.ShowTransientFeedback(
+                                    wasCancelled ? "Cancelled" : "Check Failed",
+                                    wasCancelled ? DarkTheme.AccentAmber : DarkTheme.AccentRed,
+                                    2400);
+                                if (!wasCancelled && !string.IsNullOrEmpty(err))
+                                {
+                                    MessageBox.Show(
+                                        this,
+                                        "Could not verify Ryzen SMU settings:\n\n" + err,
+                                        "Undervolty — BIOS Re-Check",
+                                        MessageBoxButtons.OK,
+                                        MessageBoxIcon.Warning);
+                                }
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         private void PaintWizardStep3Panel(object sender, PaintEventArgs e)
@@ -2710,6 +2803,10 @@ namespace Undervolty.App
                     _btnWizardStep1Primary.Size = new Size(300, 48);
                 }
             }
+            if (_btnWizardStep2Verify != null)
+            {
+                _btnWizardStep2Verify.Visible = needsBios;
+            }
             if (_btnWizardStep2Next != null)
             {
                 if (needsBios)
@@ -2726,11 +2823,19 @@ namespace Undervolty.App
                 }
             }
 
-            string lanIp = (_snapshot.State != null && _snapshot.State.IsSampleShowcase)
-                ? "192.168.1.66"
-                : StateService.ResolveLocalLanIPv4();
-            string lanBase = StateService.BuildLanDashboardUrl(lanIp, 8484);
-            string payload = HardwareAdvisor.BuildBiosPocketQrPayload(_snapshot, rep, lanBase);
+            bool isSampleSnap = _snapshot.State != null && _snapshot.State.IsSampleShowcase;
+            bool useLanQr = isSampleSnap || StateService.IsLocalPortOpenCached(8484, 50);
+            string payload;
+            if (useLanQr)
+            {
+                string lanIp = isSampleSnap ? "192.168.1.66" : StateService.ResolveLocalLanIPv4();
+                string lanBase = StateService.BuildLanDashboardUrl(lanIp, 8484);
+                payload = HardwareAdvisor.BuildBiosPocketQrPayload(_snapshot, rep, lanBase);
+            }
+            else
+            {
+                payload = HardwareAdvisor.BuildAnywhereBiosSetupQrUrl(rep);
+            }
             if (!string.Equals(_currentOnboardingQrPayload, payload, StringComparison.Ordinal))
             {
                 _currentOnboardingQrPayload = payload;
@@ -6088,7 +6193,7 @@ namespace Undervolty.App
 
             // Startup toggle switch, Quick Save, Reset to Stock, & Crash button
             bool isCpuMismatchUi = StateService.IsCpuMismatchWithSavedState(_snapshot);
-            bool canToggleStartup = !isCpuMismatchUi && (_snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective);
+            bool canToggleStartup = !isCpuMismatchUi && (_snapshot.HasApplyScript || _snapshot.State.IsSampleShowcase || _snapshot.StartupAutoApplyEffective || StateService.HasCompletedVerifiedState(_snapshot));
             _btnToggleStartup.ShowToggleSwitch = true;
             _btnToggleStartup.Text = "Apply on Startup";
             _btnToggleStartup.IsPrimary = false;
@@ -7391,12 +7496,15 @@ namespace Undervolty.App
             }
             else
             {
-                _btnLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
-                if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                bool wasCancelled = StateService.IsUserCancelledError(err);
+                string fbLabel = wasCancelled ? "Cancelled" : "Launch Error";
+                Color fbColor = wasCancelled ? DarkTheme.AccentAmber : DarkTheme.AccentRed;
+                _btnLaunchTune.ShowTransientFeedback(fbLabel, fbColor, 2200);
+                if (_btnSimpleLaunchTune != null) _btnSimpleLaunchTune.ShowTransientFeedback(fbLabel, fbColor, 2200);
                 ShowTab1TransientBanner(
                     "Run did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
-                    DarkTheme.AccentAmber,
-                    6000);
+                    fbColor,
+                    7000);
             }
         }
 
@@ -7435,11 +7543,14 @@ namespace Undervolty.App
             }
             else
             {
-                _btnRunAbBench.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                bool wasCancelled = StateService.IsUserCancelledError(err);
+                string fbLabel = wasCancelled ? "Cancelled" : "Launch Error";
+                Color fbColor = wasCancelled ? DarkTheme.AccentAmber : DarkTheme.AccentRed;
+                _btnRunAbBench.ShowTransientFeedback(fbLabel, fbColor, 2200);
                 ShowTab1TransientBanner(
                     "A/B Benchmark did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
-                    DarkTheme.AccentAmber,
-                    6000);
+                    fbColor,
+                    7000);
             }
         }
 
@@ -7476,13 +7587,16 @@ namespace Undervolty.App
             }
             else
             {
+                bool wasCancelled = StateService.IsUserCancelledError(err);
+                string fbLabel = wasCancelled ? "Cancelled" : "Launch Error";
+                Color fbColor = wasCancelled ? DarkTheme.AccentAmber : DarkTheme.AccentRed;
                 if (_btnVerifyRamImc != null)
                 {
-                    _btnVerifyRamImc.ShowTransientFeedback("Cancelled", DarkTheme.AccentAmber, 1800);
+                    _btnVerifyRamImc.ShowTransientFeedback(fbLabel, fbColor, 2200);
                 }
                 SetStatusMessage(
                     "RAM & IMC test did not start: " + (string.IsNullOrEmpty(err) ? "Cancelled." : err),
-                    DarkTheme.AccentAmber);
+                    fbColor);
             }
         }
 
@@ -8660,9 +8774,17 @@ namespace Undervolty.App
             {
                 coSummaryText = "Complete a tune to populate per-core CO values.";
                 pboSummaryText = "Scan the Phone BIOS Pocket QR for pre-flight setup steps.";
-                string lanIp = st.IsSampleShowcase ? "192.168.1.66" : StateService.ResolveLocalLanIPv4();
-                string lanBase = StateService.BuildLanDashboardUrl(lanIp, 8484);
-                _currentQrPayload = HardwareAdvisor.BuildBiosPocketQrPayload(_snapshot, adv, lanBase);
+                bool useLanTab3 = st.IsSampleShowcase || StateService.IsLocalPortOpenCached(8484, 50);
+                if (useLanTab3)
+                {
+                    string lanIp = st.IsSampleShowcase ? "192.168.1.66" : StateService.ResolveLocalLanIPv4();
+                    string lanBase = StateService.BuildLanDashboardUrl(lanIp, 8484);
+                    _currentQrPayload = HardwareAdvisor.BuildBiosPocketQrPayload(_snapshot, adv, lanBase);
+                }
+                else
+                {
+                    _currentQrPayload = HardwareAdvisor.BuildAnywhereBiosSetupQrUrl(adv);
+                }
                 _qrDisplay.SetPayload(_currentQrPayload);
                 bool isUrl = !string.IsNullOrEmpty(_currentQrPayload) && _currentQrPayload.StartsWith("http", StringComparison.OrdinalIgnoreCase);
                 _lblQrCaption.Text = isUrl

@@ -7,9 +7,11 @@ const VENDOR_GUIDES = {
     vendor: 'ASUS',
     entryKey: 'Del or F2',
     advancedKey: 'F7 (Advanced Mode)',
+    expoPath: 'Ai Tweaker -> Ai Overclock Tuner (EXPO)',
     pboPath: 'Ai Tweaker -> Precision Boost Overdrive',
     coPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer',
     csPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper',
+    cppcPath: 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores',
     saveKey: 'F10',
     pboMotherboardLabel: 'Enabled (Motherboard limits)',
     note: 'On ASUS, Ai Tweaker -> PBO = Enabled applies Motherboard limits. Or use Advanced -> AMD Overclocking -> PBO (only configure one menu, never both).',
@@ -19,9 +21,11 @@ const VENDOR_GUIDES = {
     vendor: 'MSI',
     entryKey: 'Del',
     advancedKey: 'F7 (Advanced Mode)',
+    expoPath: 'OC -> EXPO / A-XMP & UCLK DIV1 MODE (UCLK=MEMCLK)',
     pboPath: 'OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive',
     coPath: 'OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Optimizer',
     csPath: 'OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Shaper',
+    cppcPath: 'OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores',
     saveKey: 'F10',
     pboMotherboardLabel: 'Motherboard',
     note: 'Press F7 for Advanced Mode, then accept the AMD Overclocking disclaimer if prompted. Set PBO = Advanced -> PBO Limits = Motherboard (or Manual).',
@@ -31,9 +35,11 @@ const VENDOR_GUIDES = {
     vendor: 'Gigabyte',
     entryKey: 'Del',
     advancedKey: 'F2 (Advanced Mode)',
+    expoPath: 'Tweaker -> Extreme Memory Profile (EXPO) & UCLK DIV1 MODE',
     pboPath: 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive',
     coPath: 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Optimizer',
     csPath: 'Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Shaper',
+    cppcPath: 'Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores',
     saveKey: 'F10',
     pboMotherboardLabel: 'Motherboard',
     note: 'Press F2 for Advanced Mode. Configure PBO/CO under Tweaker -> Advanced CPU Settings -> AMD Overclocking and avoid conflicting entries under Settings -> AMD Overclocking.',
@@ -43,9 +49,11 @@ const VENDOR_GUIDES = {
     vendor: 'ASRock',
     entryKey: 'F2 or Del',
     advancedKey: 'F6 (Advanced Mode)',
+    expoPath: 'OC Tweaker -> DRAM Profile Configuration (EXPO) & UCLK=MEMCLK',
     pboPath: 'OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive',
     coPath: 'OC Tweaker -> AMD Overclocking -> PBO -> Curve Optimizer',
     csPath: 'OC Tweaker -> AMD Overclocking -> PBO -> Curve Shaper',
+    cppcPath: 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores',
     saveKey: 'F10',
     pboMotherboardLabel: 'Motherboard',
     note: 'Press F6 for Advanced Mode. Configure in OC Tweaker or Advanced -> AMD Overclocking, never both.',
@@ -57,9 +65,11 @@ const GENERIC_GUIDE = {
   vendor: 'AM5',
   entryKey: 'Del or F2',
   advancedKey: 'Advanced Mode',
+  expoPath: 'BIOS Memory -> EXPO / XMP & UCLK DIV1 MODE (UCLK=MEMCLK)',
   pboPath: 'Advanced -> AMD Overclocking -> Precision Boost Overdrive',
   coPath: 'Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer',
   csPath: 'Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Shaper',
+  cppcPath: 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores',
   saveKey: 'F10',
   pboMotherboardLabel: 'Motherboard',
   note: 'Select your motherboard vendor above (ASUS, MSI, Gigabyte, or ASRock) for exact UEFI keys and menu paths.',
@@ -185,6 +195,55 @@ export function renderBiosCheatSheetHtml(urlObj) {
   const profileLabel = sanitizeParamStr(sp.get('n'), 64);
   const transferCode = sanitizeTransferCodeParam(sp.get('code'));
   const offsets = parseCoreOffsets(sp);
+  const modeParam = String(sp.get('m') || '').trim().toLowerCase();
+  const isSetupMode = modeParam === 'setup' || offsets.length === 0;
+  const dimmRaw = Number(sp.get('d') || 0);
+  const dimmCount = Number.isFinite(dimmRaw) && dimmRaw >= 1 && dimmRaw <= 8 ? Math.round(dimmRaw) : 0;
+  const supportsFmax = String(sp.get('fmax') || '1').trim() !== '0';
+  const isDualCcdX3d = String(sp.get('x3d') || '').trim() === '2';
+
+  const setupSteps = isSetupMode
+    ? [
+        {
+          id: 'expo',
+          title: '1. Memory Speed (EXPO)',
+          target: dimmCount >= 4 ? 'EXPO • 5200-5400 (1:1)' : 'EXPO I • 6000 (1:1 UCLK=MEMCLK)',
+          pathKey: 'expoPath',
+          path: guide.expoPath,
+          detail: dimmCount >= 4
+            ? '4 sticks put extra load on the memory controller — start at 5200-5400 MT/s in 1:1 mode.'
+            : 'Enable EXPO I and verify UCLK=MEMCLK (1:1) with CPU SOC <= 1.25V.',
+        },
+        {
+          id: 'pbo',
+          title: '2. AMD Boost (PBO)',
+          target: supportsFmax ? (guide.pboMotherboardLabel + ' • +200 MHz') : 'Motherboard Limits (No +200)',
+          pathKey: 'pboPath',
+          path: guide.pboPath,
+          detail: supportsFmax
+            ? 'Set PBO Limits to Motherboard/Enabled and Max CPU Boost Clock Override to +200 MHz.'
+            : '7000X3D locks max boost override — set PBO Limits to Motherboard and leave boost override Auto.',
+        },
+        {
+          id: 'co',
+          title: '3. Starting Curve Optimizer',
+          target: 'Disabled / 0',
+          pathKey: 'coPath',
+          path: guide.coPath,
+          detail: 'Start clean at stock 0 so Undervolty tests every core accurately from a known baseline.',
+        },
+        ...(isDualCcdX3d
+          ? [{
+              id: 'cppc',
+              title: '4. 3D V-Cache Game Parking',
+              target: 'Auto (or Driver)',
+              pathKey: 'cppcPath',
+              path: guide.cppcPath,
+              detail: 'Keep CPPC Dynamic Preferred Cores on Auto (or Driver) and install the AMD Chipset Driver in Windows.',
+            }]
+          : []),
+      ]
+    : [];
 
   const pboLabel = pboPpt > 0 ? `Manual (${pboPpt}W PPT)` : guide.pboMotherboardLabel;
   const pboChipValue = pboPpt > 0 ? `${pboPpt}W PPT` : (guide.key === 'A' ? 'Enabled (MB)' : 'Motherboard');
@@ -194,7 +253,7 @@ export function renderBiosCheatSheetHtml(urlObj) {
     bclkText ? `<span class="meta-chip${isEclk ? ' eclk' : ''}">BCLK: <strong>${escHtml(bclkText)}</strong></span>` : '',
     curveShaper ? `<span class="meta-chip cs">CS: <strong>${escHtml(curveShaper)}</strong></span>` : '',
     `<span class="meta-chip">PBO: <strong id="metaPboVal">${escHtml(pboChipValue)}</strong></span>`,
-    `<span class="meta-chip">Cap: <strong>${thermalCapC}&deg;C</strong></span>`,
+    isSetupMode ? `<span class="meta-chip">Boost: <strong>${supportsFmax ? '+200 MHz' : 'Auto (Locked)'}</strong></span>` : `<span class="meta-chip">Cap: <strong>${thermalCapC}&deg;C</strong></span>`,
     `<span class="meta-chip">Save: <strong id="metaSaveKey">${escHtml(guide.saveKey)}</strong></span>`,
   ].filter(Boolean).join('');
 
@@ -226,8 +285,19 @@ export function renderBiosCheatSheetHtml(urlObj) {
     return `<button type="button" class="v-btn${active ? ' active' : ''}" data-vendor="${k}" aria-pressed="${active ? 'true' : 'false'}" onclick="selectVendor('${k}')">${escHtml(g.vendor)}</button>`;
   }).join('');
 
-  const rowsHtml = offsets.length
-    ? offsets.map((val, idx) => {
+  const rowsHtml = isSetupMode
+    ? setupSteps.map((st) => `<button type="button" class="core-row setup-row" data-step="${escHtml(st.id)}" onclick="toggleCore(this)">
+          <span class="check-box" aria-hidden="true"></span>
+          <span class="setup-body">
+            <span class="setup-top">
+              <span class="core-name">${escHtml(st.title)}</span>
+              <span class="core-badge" id="setupTarget_${escHtml(st.id)}">${escHtml(st.target)}</span>
+            </span>
+            <span class="setup-path" id="setupPath_${escHtml(st.id)}">${escHtml(st.path)}</span>
+            <span class="setup-detail">${escHtml(st.detail)}</span>
+          </span>
+        </button>`).join('')
+    : offsets.map((val, idx) => {
         const sign = val < 0 ? 'Negative' : (val > 0 ? 'Positive' : 'Stock');
         const mag = Math.abs(val);
         const signedStr = val > 0 ? `+${val}` : `${val}`;
@@ -239,13 +309,17 @@ export function renderBiosCheatSheetHtml(urlObj) {
           <span class="core-val">${valText}</span>
           <span class="${badgeCls}">${signedStr}</span>
         </button>`;
-      }).join('')
-    : '<div class="empty">No Curve Optimizer values were passed in the QR link.</div>';
+      }).join('');
 
   const clientState = {
     activeVendor: guide.key,
     vendors: VENDOR_GUIDES,
     generic: GENERIC_GUIDE,
+    isSetupMode,
+    dimmCount,
+    supportsFmax,
+    isDualCcdX3d,
+    setupCount: setupSteps.length,
     pboPpt,
     thermalCapC,
     cpuLabel,
@@ -303,6 +377,11 @@ export function renderBiosCheatSheetHtml(urlObj) {
   .progress-bar { font-size:12px; color:var(--green); font-weight:600; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
   .core-list { display:flex; flex-direction:column; gap:7px; }
   .core-row { width:100%; display:grid; grid-template-columns:22px 62px minmax(0,1fr) auto; align-items:center; gap:8px; padding:11px 11px; border-radius:11px; border:1px solid var(--border); background:var(--surface); color:var(--text); font-size:14.5px; cursor:pointer; text-align:left; transition:all .12s ease; }
+  .core-row.setup-row { grid-template-columns:22px minmax(0,1fr); align-items:flex-start; gap:10px; }
+  .setup-body { display:flex; flex-direction:column; gap:4px; min-width:0; }
+  .setup-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .setup-path { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; color:#7dd3fc; background:#0b1220; border:1px solid rgba(56,189,248,.22); border-radius:6px; padding:3px 7px; overflow-wrap:anywhere; }
+  .setup-detail { font-size:12px; color:var(--muted); line-height:1.4; }
   .core-row.done { background:rgba(52,211,153,.14); border-color:rgba(52,211,153,.55); }
   .check-box { width:20px; height:20px; border-radius:6px; border:2px solid #475569; display:inline-flex; align-items:center; justify-content:center; font-size:13px; font-weight:800; color:#052e16; flex-shrink:0; }
   .core-row.done .check-box { background:var(--green); border-color:var(--green); }
@@ -341,13 +420,13 @@ export function renderBiosCheatSheetHtml(urlObj) {
       </svg>
       <div class="brand-txt">
         <h1>Undervolty BIOS</h1>
-        <div class="brand-sub">Standalone UEFI Cheat-Sheet</div>
+        <div class="brand-sub">${isSetupMode ? 'Pre-Flight Quick BIOS Setup' : 'Standalone UEFI Cheat-Sheet'}</div>
       </div>
     </div>
     <span class="pill" id="vendorPill">${escHtml(guide.vendor)} UEFI</span>
   </div>
   ${profileLineHtml}
-  <div class="sub">Works offline on cellular anywhere. Keep this tab open while entering UEFI BIOS and tap each core as you enter it.</div>
+  <div class="sub">${isSetupMode ? 'Stays open on your phone while restarting into UEFI BIOS. Tap each setting as you apply it, then press F10 to Save &amp; Restart.' : 'Works offline on cellular anywhere. Keep this tab open while entering UEFI BIOS and tap each core as you enter it.'}</div>
   ${codeCardHtml}
 
   <div class="card">
@@ -357,25 +436,28 @@ export function renderBiosCheatSheetHtml(urlObj) {
     </div>
     <ol class="steps">
       <li>Reboot PC &amp; press <strong id="guideEntryKey">${escHtml(guide.entryKey)}</strong> &rarr; <strong id="guideAdvKey">${escHtml(guide.advancedKey)}</strong>.</li>
-      ${bclkStepHtml}
+      ${isSetupMode
+        ? `<li>Complete the checklist below, then press <strong id="guideSaveKeyStep">${escHtml(guide.saveKey)}</strong> to <strong>Save &amp; Restart</strong> into Windows.</li>
+           <li>Open Undervolty after reboot &mdash; click <strong>Re-Check Now</strong> to verify your BIOS changes.</li>`
+        : `${bclkStepHtml}
       <li>Open <code id="guidePboPath">${escHtml(guide.pboPath)}</code>.</li>
       <li>Set <strong>PBO Limits</strong> = <code id="guidePboLimits">${escHtml(pboLabel)}</code> and <strong>Platform Thermal Throttle Limit</strong> = <code>${thermalCapC}&deg;C</code>.</li>
       <li>Open <code id="guideCoPath">${escHtml(guide.coPath)}</code> &rarr; set <strong>Per Core</strong>.</li>
-      ${csStepHtml}
+      ${csStepHtml}`}
     </ol>
     <div class="meta-row">${metaChipsHtml}</div>
     <div class="note" id="guideNote">${escHtml(guide.note)}</div>
   </div>
 
   <div class="card">
-    <h2>2. Per-Core Curve Optimizer Values</h2>
+    <h2>${isSetupMode ? '2. Quick BIOS Setup Checklist' : '2. Per-Core Curve Optimizer Values'}</h2>
     <div class="progress-bar">
-      <span id="doneCount">0 / ${offsets.length} cores entered</span>
+      <span id="doneCount">${isSetupMode ? `0 / ${setupSteps.length} steps ready` : `0 / ${offsets.length} cores entered`}</span>
       <span style="color:var(--muted);font-weight:500;">Tap a row to check off</span>
     </div>
     <div class="core-list" id="coreList">${rowsHtml}</div>
     <div class="btn-row">
-      <button type="button" class="btn" onclick="copyAll()">Copy BIOS Values</button>
+      <button type="button" class="btn" onclick="copyAll()">${isSetupMode ? 'Copy Checklist' : 'Copy BIOS Values'}</button>
       <button type="button" class="btn sec" onclick="resetChecks()">Reset</button>
     </div>
     <div class="toast" id="copyToast"></div>
@@ -388,6 +470,16 @@ function getGuide(key) {
 }
 function buildCopyText() {
   const g = getGuide(STATE.activeVendor);
+  if (STATE.isSetupMode) {
+    const parts = ['Undervolty ' + g.vendor + ' Pre-Flight BIOS Setup'];
+    if (STATE.cpuLabel) parts.push('CPU:' + STATE.cpuLabel);
+    parts.push('1) EXPO: ' + g.expoPath + (STATE.dimmCount >= 4 ? ' (5200-5400 1:1)' : ' (EXPO I 6000 1:1)'));
+    parts.push('2) PBO: ' + g.pboPath + ' (' + (STATE.supportsFmax ? (g.pboMotherboardLabel + ' +200 MHz') : 'Motherboard Limits') + ')');
+    parts.push('3) CO: ' + g.coPath + ' (Disabled / 0)');
+    if (STATE.isDualCcdX3d) parts.push('4) CPPC: ' + g.cppcPath + ' (Auto or Driver + AMD Chipset Driver)');
+    parts.push('Save: ' + g.saveKey);
+    return parts.join(' | ');
+  }
   const pboTxt = STATE.pboPpt > 0 ? ('Manual (' + STATE.pboPpt + 'W PPT)') : g.pboMotherboardLabel;
   const parts = ['Undervolty ' + g.vendor + ' BIOS'];
   if (STATE.cpuLabel) parts.push('CPU:' + STATE.cpuLabel);
@@ -411,14 +503,22 @@ function selectVendor(key) {
   setTxt('vendorPill', g.vendor + ' UEFI');
   setTxt('guideEntryKey', g.entryKey);
   setTxt('guideAdvKey', g.advancedKey);
+  setTxt('guideSaveKeyStep', g.saveKey);
   setTxt('guidePboPath', g.pboPath);
   setTxt('guidePboLimits', pboTxt);
   setTxt('guideCoPath', g.coPath);
   setTxt('guideCsPath', g.csPath);
+  setTxt('setupPath_expo', g.expoPath);
+  setTxt('setupPath_pbo', g.pboPath);
+  setTxt('setupPath_co', g.coPath);
+  setTxt('setupPath_cppc', g.cppcPath);
+  if (STATE.isSetupMode && STATE.supportsFmax) {
+    setTxt('setupTarget_pbo', g.pboMotherboardLabel + ' • +200 MHz');
+  }
   setTxt('guideNote', g.note);
   setTxt('metaPboVal', pboChip);
   setTxt('metaSaveKey', g.saveKey);
-  document.title = 'Undervolty BIOS Cheat-Sheet — ' + g.vendor;
+  document.title = (STATE.isSetupMode ? 'Undervolty Quick BIOS Setup — ' : 'Undervolty BIOS Cheat-Sheet — ') + g.vendor;
   document.querySelectorAll('#vendorSwitcher .v-btn').forEach((btn) => {
     const isAct = btn.getAttribute('data-vendor') === g.key;
     btn.classList.toggle('active', isAct);
@@ -428,10 +528,16 @@ function selectVendor(key) {
 }
 function updateCount() {
   const done = document.querySelectorAll('.core-row.done').length;
-  const total = STATE.offsets.length;
+  const total = STATE.isSetupMode ? STATE.setupCount : STATE.offsets.length;
   const g = getGuide(STATE.activeVendor);
   const el = document.getElementById('doneCount');
-  if (el) el.textContent = done + ' / ' + total + (done === total && total > 0 ? ' cores entered — press ' + g.saveKey + ' to Save!' : ' cores entered');
+  if (el) {
+    if (STATE.isSetupMode) {
+      el.textContent = done + ' / ' + total + (done === total && total > 0 ? ' steps ready — press ' + g.saveKey + ' to Save & Restart!' : ' steps ready');
+    } else {
+      el.textContent = done + ' / ' + total + (done === total && total > 0 ? ' cores entered — press ' + g.saveKey + ' to Save!' : ' cores entered');
+    }
+  }
 }
 function toggleCore(btn) {
   btn.classList.toggle('done');

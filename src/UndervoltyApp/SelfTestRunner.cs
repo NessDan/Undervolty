@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.2.0.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.2.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.2.0", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.2.0 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.2.0 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.2.0", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.2.1.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.2.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.2.1", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.2.1 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.2.1 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.2.1", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -3793,6 +3793,130 @@ namespace Undervolty.App
                     !sCppcUnprobed.NeedsBiosChange &&
                     string.Equals(sCppcUnprobed.TargetValuePill, "Auto / Driver", StringComparison.Ordinal),
                     "v320_cppc_5state_driver_vs_bios");
+
+                // 47. v3.2.1 Fresh Windows 11 Bootstrapper, Cancel vs Launch Error Classification,
+                //     Boot-Bound live_smu_cache.json (8400F + ASRock +200 MHz), & Anywhere Setup BIOS QR URL
+                // 47a. BuildBootstrapPowerShell51Arguments UTF-16LE Base64 roundtrip & Windows PowerShell 5.1 resolution
+                string repoRootV321 = StateService.ResolveRepoRoot();
+                string bootScriptSample = Path.Combine(repoRootV321, "scripts", "Bootstrap-PowerShell7.ps1");
+                string rawPwshArgs = "-NoProfile -ExecutionPolicy Bypass -NoExit -File \"C:\\Program Files\\Undervolty\\scripts\\Start-OverclockFinder.ps1\" -Profile Standard -SkipBootGrace";
+                string ps51Args = StateService.BuildBootstrapPowerShell51Arguments(bootScriptSample, repoRootV321, rawPwshArgs, string.Empty, true, false);
+                string expectedB64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(rawPwshArgs));
+                string ps51HiddenArgs = StateService.BuildBootstrapPowerShell51Arguments(bootScriptSample, repoRootV321, string.Empty, "QUJD", false, true);
+                string ps51Exe = StateService.ResolveWindowsPowerShell51Executable();
+                check(
+                    !string.IsNullOrEmpty(ps51Exe) &&
+                    ps51Exe.EndsWith("powershell.exe", StringComparison.OrdinalIgnoreCase) &&
+                    ps51Args.IndexOf("-FullPwshArgsB64 \"" + expectedB64 + "\"", StringComparison.Ordinal) > 0 &&
+                    ps51Args.IndexOf("-KeepOpen", StringComparison.Ordinal) > 0 &&
+                    ps51Args.IndexOf("-WindowStyle Hidden", StringComparison.Ordinal) < 0 &&
+                    ps51HiddenArgs.IndexOf("-WindowStyle Hidden", StringComparison.Ordinal) > 0 &&
+                    ps51HiddenArgs.IndexOf("-TargetEncodedCommand \"QUJD\"", StringComparison.Ordinal) > 0 &&
+                    ps51HiddenArgs.IndexOf("-Quiet", StringComparison.Ordinal) > 0,
+                    "v321_bootstrap_ps51_args_and_roundtrip");
+
+                // 47b. IsUserCancelledError classification (prevents launch errors from masquerading as "Cancelled")
+                check(
+                    StateService.IsUserCancelledError("Elevation was cancelled by user.") &&
+                    StateService.IsUserCancelledError("Operation canceled by user") &&
+                    !StateService.IsUserCancelledError("The system cannot find the file specified") &&
+                    !StateService.IsUserCancelledError("Elevated action exited with code 1.") &&
+                    !StateService.IsUserCancelledError(string.Empty),
+                    "v321_cancel_vs_launch_error_classification");
+
+                // 47c. Boot-bound live_smu_cache.json loading for fresh ASRock + 8400F (65W TDP <= 88W fused, FMax = 4950 MHz)
+                //      AND stale bootTimeUtc rejection across reboots
+                string v321SmuDir = Path.Combine(tempRoot, "v321_smu_cache");
+                Directory.CreateDirectory(v321SmuDir);
+                DateTime testBootUtc = new DateTime(2026, 12, 24, 10, 0, 0, DateTimeKind.Utc);
+                string smuCacheJson =
+                    "{\"schemaVersion\":1,\"source\":\"smu_probe\",\"bootTimeUtc\":\"" + testBootUtc.ToString("O", CultureInfo.InvariantCulture) + "\"," +
+                    "\"cpu\":{\"name\":\"AMD Ryzen 5 8400F 6-Core Processor\",\"cpuid\":\"0x00A70F52\",\"archGeneration\":\"Zen4\",\"isX3d\":false,\"mbVendor\":\"ASRock\",\"mbName\":\"B650M-HDV/M.2\"}," +
+                    "\"topology\":{\"physicalCores\":6,\"logicalThreads\":12,\"ccds\":1}," +
+                    "\"pbo\":{\"fmaxMhz\":4950,\"configuredPowerLimitW\":65,\"fusedPowerLimitW\":88,\"hasNonZeroCo\":false}," +
+                    "\"memoryAndFabric\":{\"mclkMhz\":3000,\"uclkMhz\":3000,\"fclkMhz\":2000,\"vddcrSocV\":1.21,\"uclkMode\":\"1:1\",\"expoActive\":true}}";
+                File.WriteAllText(Path.Combine(v321SmuDir, "live_smu_cache.json"), smuCacheJson, new UTF8Encoding(false));
+
+                CpuIdentity fresh8400Live = new CpuIdentity();
+                fresh8400Live.CpuName = "AMD Ryzen 5 8400F 6-Core Processor";
+                fresh8400Live.Cpuid = "0x00A70F52";
+                fresh8400Live.PhysicalCores = 6;
+                fresh8400Live.LogicalThreads = 12;
+                fresh8400Live.Ccds = 1;
+                fresh8400Live.MbVendor = "ASRock";
+                fresh8400Live.MbName = "B650M-HDV/M.2";
+                fresh8400Live.DimmCount = 1;
+                fresh8400Live.TotalRamGb = 16;
+                fresh8400Live.RamSpeedMts = 6000;
+                HardwareInfo fresh8400Hw = new HardwareInfo();
+                fresh8400Hw.CpuName = fresh8400Live.CpuName;
+                fresh8400Hw.MbVendor = fresh8400Live.MbVendor;
+                fresh8400Hw.MbName = fresh8400Live.MbName;
+
+                bool loadedSameBoot = StateService.LoadLiveSmuCacheIfCurrentBoot(v321SmuDir, fresh8400Live, fresh8400Hw, testBootUtc.AddSeconds(45));
+                AppSnapshot fresh8400Snap = new AppSnapshot();
+                fresh8400Snap.LiveCpu = fresh8400Live;
+                fresh8400Snap.State.Hardware = fresh8400Hw;
+                fresh8400Snap.BiosGuide = StateService.ResolveVendorBiosGuide("ASRock", "B650M-HDV/M.2");
+                HardwareAdvisorReport repFresh8400 = HardwareAdvisor.BuildReport(fresh8400Snap, null, false);
+                OnboardingChecklistStep pboStep8400 = FindOnboardingStep(repFresh8400, HardwareAdvisor.StepIdPboBoost);
+
+                // Stale boot (10 minutes later = new boot session) MUST be rejected!
+                CpuIdentity stale8400Live = StateService.CloneCpuIdentity(fresh8400Live);
+                stale8400Live.InitialFmaxMhz = 0;
+                stale8400Live.ConfiguredPowerLimitW = 0;
+                stale8400Live.FusedPowerLimitW = 0;
+                bool loadedStaleBoot = StateService.LoadLiveSmuCacheIfCurrentBoot(v321SmuDir, stale8400Live, null, testBootUtc.AddMinutes(10));
+
+                // Mismatched CPUID MUST be rejected!
+                CpuIdentity swapped9950Live = new CpuIdentity();
+                swapped9950Live.CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor";
+                swapped9950Live.Cpuid = "0x00B40F40";
+                bool loadedWrongCpu = StateService.LoadLiveSmuCacheIfCurrentBoot(v321SmuDir, swapped9950Live, null, testBootUtc.AddSeconds(10));
+
+                check(
+                    loadedSameBoot &&
+                    fresh8400Live.InitialFmaxMhz == 4950 &&
+                    fresh8400Live.ConfiguredPowerLimitW == 65 &&
+                    fresh8400Live.FusedPowerLimitW == 88 &&
+                    pboStep8400 != null &&
+                    !pboStep8400.NeedsBiosChange &&
+                    pboStep8400.LiveVerifyText.IndexOf("4950", StringComparison.Ordinal) >= 0 &&
+                    !repFresh8400.NeedsAnyBiosChange &&
+                    !loadedStaleBoot &&
+                    stale8400Live.InitialFmaxMhz == 0 &&
+                    !loadedWrongCpu &&
+                    swapped9950Live.InitialFmaxMhz == 0,
+                    "v321_live_smu_cache_boot_bound_and_asrock_8400f_pbo_verified");
+
+                // 47d. BuildAnywhereBiosSetupQrUrl for ASRock 8400F, 9950X3D Dual-CCD, and locked 7800X3D + 4 DIMMs
+                string setupUrl8400 = HardwareAdvisor.BuildAnywhereBiosSetupQrUrl(repFresh8400);
+                string setupUrl9950 = HardwareAdvisor.BuildAnywhereBiosSetupQrUrl(repCppcActive);
+                HardwareAdvisorReport rep7800D4 = new HardwareAdvisorReport();
+                rep7800D4.MbVendor = "MSI";
+                rep7800D4.CpuName = "AMD Ryzen 7 7800X3D 8-Core Processor";
+                rep7800D4.DimmCount = 4;
+                rep7800D4.SupportsFmaxBoostOverride = false;
+                rep7800D4.IsDualCcdX3d = false;
+                string setupUrl7800 = HardwareAdvisor.BuildAnywhereBiosSetupQrUrl(rep7800D4);
+
+                bool[,] qrSetup8400 = QrMatrix.Encode(setupUrl8400);
+                bool[,] qrSetup9950 = QrMatrix.Encode(setupUrl9950);
+                bool[,] qrSetup7800 = QrMatrix.Encode(setupUrl7800);
+                check(
+                    setupUrl8400.StartsWith("https://undervolty-api.undervolty.workers.dev/b?v=R&cpu=8400F&m=setup", StringComparison.Ordinal) &&
+                    Encoding.UTF8.GetByteCount(setupUrl8400) <= 130 &&
+                    setupUrl9950.IndexOf("v=A&cpu=9950X3D&m=setup", StringComparison.Ordinal) > 0 &&
+                    setupUrl9950.IndexOf("&x3d=2", StringComparison.Ordinal) > 0 &&
+                    Encoding.UTF8.GetByteCount(setupUrl9950) <= 130 &&
+                    setupUrl7800.IndexOf("v=M&cpu=7800X3D&m=setup", StringComparison.Ordinal) > 0 &&
+                    setupUrl7800.IndexOf("&d=4", StringComparison.Ordinal) > 0 &&
+                    setupUrl7800.IndexOf("&fmax=0", StringComparison.Ordinal) > 0 &&
+                    Encoding.UTF8.GetByteCount(setupUrl7800) <= 130 &&
+                    qrSetup8400 != null && qrSetup8400.GetLength(0) >= 21 &&
+                    qrSetup9950 != null && qrSetup9950.GetLength(0) >= 21 &&
+                    qrSetup7800 != null && qrSetup7800.GetLength(0) >= 21,
+                    "v321_anywhere_bios_setup_qr_url_and_matrix");
             }
             catch (Exception ex)
             {

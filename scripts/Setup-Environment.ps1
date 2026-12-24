@@ -283,54 +283,7 @@ Write-Host "=== Undervolty AM5 Environment Setup (Profile: $Profile) ===" -Foreg
 
 # 1. Install PawnIO signed kernel driver
 if (-not $SkipPawnIO) {
-    $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($pawnSvc) {
-        if ($pawnSvc.State -ne 'Running') {
-            Write-Host "[1/8] PawnIO driver is installed (State=$($pawnSvc.State)) — starting service..." -ForegroundColor Yellow
-            try { Start-Service -Name 'PawnIO' -ErrorAction Stop } catch { & sc.exe start PawnIO 2>&1 | Out-Null }
-            $pawnSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
-        }
-        if ($pawnSvc -and $pawnSvc.State -eq 'Running') {
-            Write-Host "[1/8] PawnIO driver installed and running (State=Running)." -ForegroundColor Green
-        } else {
-            Write-Warning "PawnIO driver is installed but State=$(if ($pawnSvc) { $pawnSvc.State } else { 'Unknown' }). A reboot may be required before SMU access succeeds."
-        }
-    }
-    else {
-        Write-Host "[1/8] Installing PawnIO signed driver..." -ForegroundColor Yellow
-        $winget = Get-Command winget -ErrorAction SilentlyContinue
-        $installed = $false
-        if ($winget) {
-            & winget install --id namazso.PawnIO -e --accept-source-agreements --accept-package-agreements
-            if ($LASTEXITCODE -eq 0) { $installed = $true }
-        }
-        if (-not $installed) {
-            $tmpDir = Join-Path $vendorRoot 'PawnIO'
-            New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-            $setupExe = Join-Path $tmpDir 'PawnIO_setup.exe'
-            $setupPart = "$setupExe.part"
-            Write-Host "Downloading PawnIO_setup.exe from GitHub..." -ForegroundColor Yellow
-            Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
-            Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile $setupPart -UseBasicParsing
-            if (-not (Test-Path -Path $setupPart) -or (Get-Item -Path $setupPart).Length -lt 50000) {
-                Remove-Item -Path $setupPart -Force -ErrorAction SilentlyContinue
-                throw "Downloaded PawnIO_setup.exe was incomplete or blocked by antivirus. Download PawnIO manually from https://github.com/namazso/PawnIO.Setup/releases and re-run setup."
-            }
-            Move-Item -Path $setupPart -Destination $setupExe -Force
-            $pawnProc = Start-Process -FilePath $setupExe -ArgumentList '-install', '-silent' -Wait -PassThru
-            if ($null -ne $pawnProc -and $pawnProc.ExitCode -ne 0) {
-                Write-Warning "PawnIO_setup.exe exited with code $($pawnProc.ExitCode)."
-            }
-        }
-        $pawnVerify = Get-CimInstance Win32_SystemDriver -Filter "Name='PawnIO'" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $pawnVerify) {
-            throw "PawnIO driver was not registered after installation (antivirus or SmartScreen may have blocked PawnIO_setup.exe). Install PawnIO manually and re-run setup."
-        }
-        if ($pawnVerify.State -ne 'Running') {
-            try { Start-Service -Name 'PawnIO' -ErrorAction SilentlyContinue } catch {}
-        }
-        Write-Host "[OK] PawnIO driver verified (State=$($pawnVerify.State))." -ForegroundColor Green
-    }
+    [void](Ensure-PawnIoDriverRunning -VendorRoot $vendorRoot)
 }
 
 # 2. Build SmuCtl.exe from source (or reuse up-to-date prebuilt binary cleanly)
@@ -652,6 +605,17 @@ if (-not $SkipStartupTask) {
 }
 
 if ($AutoBootstrap) {
+    try {
+        if (Test-Path -Path $cfg.Paths.SmuCtlExe) {
+            $infoRawBoot = (& $cfg.Paths.SmuCtlExe info 2>$null | Out-String)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRawBoot))) {
+                $infoObjBoot = $infoRawBoot | ConvertFrom-Json
+                if ($null -ne $infoObjBoot -and [bool](Get-Prop $infoObjBoot 'ok' $false)) {
+                    [void](Save-LiveSmuCacheSnapshot -Config $cfg -SmuInfoObject $infoObjBoot -Source 'setup_bootstrap')
+                }
+            }
+        }
+    } catch {}
     Write-Host "[OK] Automatic Undervolty environment bootstrap complete — proceeding directly to tuning!" -ForegroundColor Green
     exit 0
 }
@@ -664,6 +628,16 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning "SmuCtl selftest returned exit code $LASTEXITCODE. If PawnIO was just installed, try rebooting once and re-running selftest."
     exit $LASTEXITCODE
 }
+
+try {
+    $infoRawSetup = (& $cfg.Paths.SmuCtlExe info 2>$null | Out-String)
+    if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRawSetup))) {
+        $infoObjSetup = $infoRawSetup | ConvertFrom-Json
+        if ($null -ne $infoObjSetup -and [bool](Get-Prop $infoObjSetup 'ok' $false)) {
+            [void](Save-LiveSmuCacheSnapshot -Config $cfg -SmuInfoObject $infoObjSetup -Source 'setup_env')
+        }
+    }
+} catch {}
 
 # 8. Run Pre-Flight AM5 System Doctor
 Write-Host "[8/8] Running Pre-Flight AM5 System Doctor..." -ForegroundColor Yellow

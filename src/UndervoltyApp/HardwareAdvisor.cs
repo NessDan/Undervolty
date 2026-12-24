@@ -620,6 +620,48 @@ namespace Undervolty.App
             return ClampUtf8Bytes(text, 130);
         }
 
+        public static string BuildAnywhereBiosSetupQrUrl(HardwareAdvisorReport report)
+        {
+            const string baseUrl = "https://undervolty-api.undervolty.workers.dev/b";
+            string vendorName = (report != null && !string.IsNullOrEmpty(report.MbVendor)) ? report.MbVendor : string.Empty;
+            string vCode = StateService.NormalizeBiosVendorCode(vendorName);
+            if (string.Equals(vCode, "X", StringComparison.Ordinal))
+            {
+                vCode = "A";
+            }
+
+            string cpuTag = ExtractShortCpuTag(report != null ? report.CpuName : string.Empty);
+            StringBuilder url = new StringBuilder(96);
+            url.Append(baseUrl);
+            url.Append("?v=");
+            url.Append(vCode);
+            if (!string.IsNullOrEmpty(cpuTag) && !string.Equals(cpuTag, "AM5", StringComparison.OrdinalIgnoreCase))
+            {
+                url.Append("&cpu=");
+                url.Append(Uri.EscapeDataString(cpuTag));
+            }
+            url.Append("&m=setup");
+            if (report != null && report.DimmCount >= 4)
+            {
+                url.Append("&d=4");
+            }
+            if (report != null && !report.SupportsFmaxBoostOverride)
+            {
+                url.Append("&fmax=0");
+            }
+            if (report != null && report.IsDualCcdX3d)
+            {
+                url.Append("&x3d=2");
+            }
+
+            string result = url.ToString();
+            if (Encoding.UTF8.GetByteCount(result) <= 130)
+            {
+                return result;
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0}?v={1}&m=setup", baseUrl, vCode);
+        }
+
         public static void ProbeVCacheParkingLive(out bool serviceInstalled, out bool serviceRunning, out bool? gameModeEnabled)
         {
             serviceInstalled = false;

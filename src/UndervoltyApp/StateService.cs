@@ -34,11 +34,60 @@ namespace Undervolty.App
         private static readonly object CpuCacheLock = new object();
         private static readonly object BoardIdCacheLock = new object();
         private static readonly object LanIpCacheLock = new object();
+        private static readonly object BootTimeCacheLock = new object();
+        private static readonly object WebPortCacheLock = new object();
         private static CpuIdentity _cachedLiveCpu;
         private static string _cachedBoardId;
         private static string _cachedLanIp;
         private static ulong _cachedLanIpTick;
+        private static DateTime _cachedBootTimeUtc;
+        private static bool _hasCachedBootTimeUtc;
+        private static bool _cachedWebPort8484Open;
+        private static ulong _cachedWebPort8484Tick;
         private static int _bgWebLaunchInFlight;
+
+        private const uint ScManagerConnect = 0x0001;
+        private const uint ServiceQueryStatus = 0x0004;
+        private const uint PdhCstatusValidData = 0x00000000;
+        private const uint PdhCstatusNewData = 0x00000001;
+        private const uint PdhFmtDoubleNoCap100 = 0x00008200;
+
+        [StructLayout(LayoutKind.Explicit, Size = 16)]
+        private struct PdhFmtCounterValue
+        {
+            [FieldOffset(0)] public uint CStatus;
+            [FieldOffset(8)] public double DoubleValue;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenSCManagerW(string lpMachineName, string lpDatabaseName, uint dwDesiredAccess);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhOpenQueryW(string szDataSource, IntPtr dwUserData, out IntPtr phQuery);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhAddEnglishCounterW(IntPtr hQuery, string szFullCounterPath, IntPtr dwUserData, out IntPtr phCounter);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCollectQueryData(IntPtr hQuery);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhGetFormattedCounterValue(IntPtr hCounter, uint dwFormat, out uint lpdwType, out PdhFmtCounterValue pValue);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCloseQuery(IntPtr hQuery);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentThread();
+
+        [DllImport("kernel32.dll")]
+        private static extern UIntPtr SetThreadAffinityMask(IntPtr hThread, UIntPtr dwThreadAffinityMask);
 
         public static JavaScriptSerializer CreateSerializer()
         {
@@ -51,7 +100,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v3.2.0";
+            if (v == null) return "v3.2.1";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -521,6 +570,321 @@ namespace Undervolty.App
                     Marshal.ReleaseComObject(link);
                 }
             }
+        }
+
+        public static void InvalidateLiveCpuCache()
+        {
+            lock (CpuCacheLock)
+            {
+                _cachedLiveCpu = null;
+            }
+        }
+
+        public static CpuIdentity CloneCpuIdentity(CpuIdentity src)
+        {
+            CpuIdentity copy = new CpuIdentity();
+            if (src == null) return copy;
+            copy.CpuName = src.CpuName;
+            copy.Cpuid = src.Cpuid;
+            copy.PhysicalCores = src.PhysicalCores;
+            copy.LogicalThreads = src.LogicalThreads;
+            copy.BclkMhz = src.BclkMhz;
+            copy.MbVendor = src.MbVendor;
+            copy.MbName = src.MbName;
+            copy.BiosVersion = src.BiosVersion;
+            copy.ArchGeneration = src.ArchGeneration;
+            copy.IsX3d = src.IsX3d;
+            copy.Ccds = src.Ccds;
+            copy.DimmCount = src.DimmCount;
+            copy.TotalRamGb = src.TotalRamGb;
+            copy.RamSpeedMts = src.RamSpeedMts;
+            copy.IsDualRankRam = src.IsDualRankRam;
+            copy.ConfiguredPowerLimitW = src.ConfiguredPowerLimitW;
+            copy.FusedPowerLimitW = src.FusedPowerLimitW;
+            copy.InitialFmaxMhz = src.InitialFmaxMhz;
+            copy.HasNonZeroInitialCo = src.HasNonZeroInitialCo;
+            copy.MclkMhz = src.MclkMhz;
+            copy.UclkMhz = src.UclkMhz;
+            copy.FclkMhz = src.FclkMhz;
+            copy.VddcrSocV = src.VddcrSocV;
+            copy.UclkMode = src.UclkMode;
+            copy.ExpoActive = src.ExpoActive;
+            copy.CurveShaperSupported = src.CurveShaperSupported;
+            copy.CurveShaperHasNonZero = src.CurveShaperHasNonZero;
+            return copy;
+        }
+
+        public static DateTime GetCurrentOsBootTimeUtc()
+        {
+            lock (BootTimeCacheLock)
+            {
+                if (_hasCachedBootTimeUtc)
+                {
+                    return _cachedBootTimeUtc;
+                }
+                DateTime bootUtc = DateTime.UtcNow.AddMilliseconds(-(double)NativeMethods.GetTickCount64());
+                _cachedBootTimeUtc = bootUtc;
+                _hasCachedBootTimeUtc = true;
+                return _cachedBootTimeUtc;
+            }
+        }
+
+        public static bool LoadLiveSmuCacheIfCurrentBoot(string stateDir, CpuIdentity liveCpu, HardwareInfo targetHw)
+        {
+            return LoadLiveSmuCacheIfCurrentBoot(stateDir, liveCpu, targetHw, GetCurrentOsBootTimeUtc());
+        }
+
+        public static bool LoadLiveSmuCacheIfCurrentBoot(string stateDir, CpuIdentity liveCpu, HardwareInfo targetHw, DateTime currentBootUtc)
+        {
+            if (string.IsNullOrEmpty(stateDir))
+            {
+                return false;
+            }
+            string cachePath = Path.Combine(stateDir, "live_smu_cache.json");
+            if (!File.Exists(cachePath))
+            {
+                return false;
+            }
+            IDictionary<string, object> doc = ParseJsonObject(ReadTextShared(cachePath));
+            if (doc == null)
+            {
+                return false;
+            }
+
+            string bootStr = GetString(doc, "bootTimeUtc", string.Empty);
+            DateTime cachedBootUtc;
+            if (string.IsNullOrEmpty(bootStr) ||
+                !DateTime.TryParse(bootStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out cachedBootUtc))
+            {
+                return false;
+            }
+            if (cachedBootUtc.Kind == DateTimeKind.Unspecified)
+            {
+                cachedBootUtc = DateTime.SpecifyKind(cachedBootUtc, DateTimeKind.Utc);
+            }
+            else
+            {
+                cachedBootUtc = cachedBootUtc.ToUniversalTime();
+            }
+
+            DateTime curUtc = currentBootUtc.Kind == DateTimeKind.Unspecified
+                ? DateTime.SpecifyKind(currentBootUtc, DateTimeKind.Utc)
+                : currentBootUtc.ToUniversalTime();
+            if (Math.Abs((cachedBootUtc - curUtc).TotalSeconds) > 180.0)
+            {
+                return false;
+            }
+
+            IDictionary<string, object> cpuDict = GetDict(doc, "cpu");
+            if (cpuDict != null && liveCpu != null)
+            {
+                string cCpuid = NormalizeCpuid8(GetString(cpuDict, "cpuid", string.Empty));
+                string lCpuid = NormalizeCpuid8(liveCpu.Cpuid);
+                if (!string.IsNullOrEmpty(cCpuid) && !string.IsNullOrEmpty(lCpuid) &&
+                    !string.Equals(cCpuid, lCpuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                string cName = NormalizeWhitespace(GetString(cpuDict, "name", string.Empty));
+                string lName = NormalizeWhitespace(liveCpu.CpuName);
+                if (!string.IsNullOrEmpty(cName) && !string.IsNullOrEmpty(lName) &&
+                    !string.Equals(cName, lName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return ApplySmuInfoJson(doc, targetHw, liveCpu);
+        }
+
+        public static bool TryProbePositivePboBoostMhz(CpuIdentity liveCpu, string stateDir, out int observedPeakMhz)
+        {
+            observedPeakMhz = 0;
+            if (liveCpu == null || string.IsNullOrEmpty(liveCpu.CpuName))
+            {
+                return false;
+            }
+
+            bool isZen5 = HardwareAdvisor.DetectIsZen5(liveCpu.CpuName, liveCpu.ArchGeneration, string.Empty);
+            if (!HardwareAdvisor.SupportsFmaxBoostOverride(liveCpu.CpuName, liveCpu.IsX3d, isZen5))
+            {
+                return false;
+            }
+            int stockCeiling;
+            if (!HardwareAdvisor.TryGetStockFusedFmaxCeilingMhz(liveCpu.CpuName, out stockCeiling) || stockCeiling <= 0)
+            {
+                return false;
+            }
+
+            int totalThreads = Environment.ProcessorCount;
+            if (totalThreads <= 0)
+            {
+                return false;
+            }
+            List<int> threadsToProbe = new List<int>();
+            threadsToProbe.Add(0);
+            if (liveCpu.Ccds >= 2 && totalThreads >= 4)
+            {
+                int ccd1First = Math.Min(totalThreads - 1, totalThreads / 2);
+                if (ccd1First > 0 && ccd1First < 64)
+                {
+                    threadsToProbe.Add(ccd1First);
+                }
+            }
+
+            IntPtr hQuery = IntPtr.Zero;
+            double bestMhz = 0.0;
+            try
+            {
+                if (PdhOpenQueryW(null, IntPtr.Zero, out hQuery) != 0 || hQuery == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < threadsToProbe.Count; i++)
+                {
+                    int tid = threadsToProbe[i];
+                    if (tid < 0 || tid >= 63) continue;
+
+                    IntPtr hPerf;
+                    IntPtr hFreq;
+                    string perfPath = string.Format(CultureInfo.InvariantCulture, "\\Processor Information(0,{0})\\% Processor Performance", tid);
+                    string freqPath = string.Format(CultureInfo.InvariantCulture, "\\Processor Information(0,{0})\\Processor Frequency", tid);
+                    if (PdhAddEnglishCounterW(hQuery, perfPath, IntPtr.Zero, out hPerf) != 0 || hPerf == IntPtr.Zero)
+                    {
+                        continue;
+                    }
+                    if (PdhAddEnglishCounterW(hQuery, freqPath, IntPtr.Zero, out hFreq) != 0 || hFreq == IntPtr.Zero)
+                    {
+                        continue;
+                    }
+
+                    int running = 1;
+                    using (ManualResetEvent started = new ManualResetEvent(false))
+                    {
+                        int pinnedTid = tid;
+                        Thread worker = new Thread(delegate()
+                        {
+                            Thread.BeginThreadAffinity();
+                            UIntPtr prev = UIntPtr.Zero;
+                            try
+                            {
+                                prev = SetThreadAffinityMask(GetCurrentThread(), (UIntPtr)(1UL << pinnedTid));
+                                started.Set();
+                                ulong x = 0x123456789ABCDEFUL;
+                                while (Interlocked.CompareExchange(ref running, 1, 1) == 1)
+                                {
+                                    x ^= x << 13;
+                                    x ^= x >> 7;
+                                    x ^= x << 17;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                if (prev != UIntPtr.Zero)
+                                {
+                                    try { SetThreadAffinityMask(GetCurrentThread(), prev); } catch { }
+                                }
+                                Thread.EndThreadAffinity();
+                            }
+                        });
+                        worker.IsBackground = true;
+                        worker.Start();
+                        started.WaitOne(150);
+                        Thread.Sleep(20);
+                        PdhCollectQueryData(hQuery);
+                        Thread.Sleep(80);
+                        PdhCollectQueryData(hQuery);
+                        Interlocked.Exchange(ref running, 0);
+                        worker.Join(200);
+                    }
+
+                    uint t1;
+                    uint t2;
+                    PdhFmtCounterValue vp;
+                    PdhFmtCounterValue vf;
+                    if (PdhGetFormattedCounterValue(hPerf, PdhFmtDoubleNoCap100, out t1, out vp) == 0 &&
+                        PdhGetFormattedCounterValue(hFreq, PdhFmtDoubleNoCap100, out t2, out vf) == 0 &&
+                        (vp.CStatus == PdhCstatusValidData || vp.CStatus == PdhCstatusNewData) &&
+                        (vf.CStatus == PdhCstatusValidData || vf.CStatus == PdhCstatusNewData) &&
+                        vf.DoubleValue >= 500.0 && vp.DoubleValue > 0.0)
+                    {
+                        double mhz = (vf.DoubleValue * vp.DoubleValue) / 100.0;
+                        if (mhz > bestMhz && mhz <= 8000.0)
+                        {
+                            bestMhz = mhz;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hQuery != IntPtr.Zero)
+                {
+                    try { PdhCloseQuery(hQuery); } catch { }
+                }
+            }
+
+            int roundedPeak = (int)Math.Round(bestMhz);
+            if (roundedPeak < (stockCeiling + 75))
+            {
+                return false;
+            }
+
+            observedPeakMhz = roundedPeak;
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                try
+                {
+                    string cachePath = Path.Combine(stateDir, "live_smu_cache.json");
+                    bool preserveExisting = false;
+                    if (File.Exists(cachePath))
+                    {
+                        IDictionary<string, object> existing = ParseJsonObject(ReadTextShared(cachePath));
+                        if (existing != null)
+                        {
+                            string src = GetString(existing, "source", string.Empty);
+                            string bStr = GetString(existing, "bootTimeUtc", string.Empty);
+                            DateTime bDt;
+                            if (!string.Equals(src, "pdh_positive_probe", StringComparison.OrdinalIgnoreCase) &&
+                                DateTime.TryParse(bStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out bDt) &&
+                                Math.Abs((bDt.ToUniversalTime() - GetCurrentOsBootTimeUtc()).TotalSeconds) <= 180.0)
+                            {
+                                preserveExisting = true;
+                            }
+                        }
+                    }
+                    if (!preserveExisting)
+                    {
+                        Dictionary<string, object> cpuObj = new Dictionary<string, object>();
+                        cpuObj["name"] = liveCpu.CpuName ?? string.Empty;
+                        cpuObj["cpuid"] = liveCpu.Cpuid ?? string.Empty;
+
+                        Dictionary<string, object> pboObj = new Dictionary<string, object>();
+                        pboObj["fmaxMhz"] = observedPeakMhz;
+
+                        Dictionary<string, object> doc = new Dictionary<string, object>();
+                        doc["schemaVersion"] = 1;
+                        doc["source"] = "pdh_positive_probe";
+                        doc["bootTimeUtc"] = GetCurrentOsBootTimeUtc().ToString("O", CultureInfo.InvariantCulture);
+                        doc["probedUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                        doc["cpu"] = cpuObj;
+                        doc["pbo"] = pboObj;
+                        WriteTextAtomic(cachePath, CreateSerializer().Serialize(doc));
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return true;
         }
 
         public static CpuIdentity GetLiveCpuIdentity()
@@ -1213,7 +1577,7 @@ namespace Undervolty.App
             string logsDir = snap.LogsDir;
             string reportsDir = snap.ReportsDir;
 
-            snap.LiveCpu = GetLiveCpuIdentity();
+            snap.LiveCpu = CloneCpuIdentity(GetLiveCpuIdentity());
             snap.TelemetryConsent = LoadTelemetryConsent(snap.StateDir);
             string liveVaultHash = ComputeCloudVaultHash();
             snap.CloudVaultHashPrefix = (!string.IsNullOrEmpty(liveVaultHash) && liveVaultHash.Length >= 8)
@@ -1260,6 +1624,10 @@ namespace Undervolty.App
             }
             else if (snap.State.HasState)
             {
+                if (!snap.State.IsSimulated)
+                {
+                    LoadLiveSmuCacheIfCurrentBoot(snap.StateDir, snap.LiveCpu, null);
+                }
                 snap.CpuMatch = CompareCpuIdentity(snap.State.Hardware, snap.LiveCpu);
                 if (snap.CpuMatch.Matches && !snap.State.IsSimulated)
                 {
@@ -1281,6 +1649,7 @@ namespace Undervolty.App
             }
             else
             {
+                LoadLiveSmuCacheIfCurrentBoot(snap.StateDir, snap.LiveCpu, snap.State.Hardware);
                 snap.BiosGuide = ResolveVendorBiosGuide(snap.LiveCpu.MbVendor, snap.LiveCpu.MbName);
                 snap.State.Hardware.CpuName = string.IsNullOrEmpty(snap.LiveCpu.CpuName) ? "AMD Ryzen AM5" : snap.LiveCpu.CpuName;
                 snap.State.Hardware.Cpuid = snap.LiveCpu.Cpuid;
@@ -2398,23 +2767,384 @@ namespace Undervolty.App
             WriteTextAtomic(stopFile, payload);
         }
 
-        public static string ResolvePwshExecutable()
+        private static bool IsValidNonEmptyExeFile(string candidatePath)
         {
+            if (string.IsNullOrEmpty(candidatePath)) return false;
+            try
+            {
+                if (!File.Exists(candidatePath)) return false;
+                FileInfo fi = new FileInfo(candidatePath);
+                return fi.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsStoreWindowsAppsPath(string path)
+        {
+            return !string.IsNullOrEmpty(path) &&
+                path.IndexOf("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool TryFindInstalledPwshExecutable(out string pwshPath)
+        {
+            pwshPath = string.Empty;
+            List<string> candidates = new List<string>();
             string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            string[] candidates = new string[]
+            if (!string.IsNullOrEmpty(pf))
             {
-                Path.Combine(pf, "PowerShell", "7", "pwsh.exe"),
-                @"C:\Program Files\PowerShell\7\pwsh.exe",
-                Path.Combine(pf, "PowerShell", "7-preview", "pwsh.exe")
-            };
-            for (int i = 0; i < candidates.Length; i++)
+                candidates.Add(Path.Combine(pf, "PowerShell", "7", "pwsh.exe"));
+                candidates.Add(Path.Combine(pf, "PowerShell", "7-preview", "pwsh.exe"));
+            }
+            candidates.Add(@"C:\Program Files\PowerShell\7\pwsh.exe");
+            candidates.Add(@"C:\Program Files\PowerShell\7-preview\pwsh.exe");
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp))
             {
-                if (File.Exists(candidates[i]))
+                candidates.Add(Path.Combine(localApp, "Programs", "PowerShell", "7", "pwsh.exe"));
+            }
+
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey instKey = hklm.OpenSubKey(@"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions", false))
                 {
-                    return candidates[i];
+                    if (instKey != null)
+                    {
+                        string[] subNames = instKey.GetSubKeyNames();
+                        for (int i = 0; i < subNames.Length; i++)
+                        {
+                            using (RegistryKey sk = instKey.OpenSubKey(subNames[i], false))
+                            {
+                                if (sk == null) continue;
+                                string appBase = sk.GetValue("ApplicationBase") as string;
+                                if (!string.IsNullOrEmpty(appBase))
+                                {
+                                    candidates.Add(Path.Combine(appBase.Trim(), "pwsh.exe"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            catch
+            {
+            }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string c = candidates[i];
+                if (!IsStoreWindowsAppsPath(c) && IsValidNonEmptyExeFile(c))
+                {
+                    pwshPath = c;
+                    return true;
+                }
+            }
+
+            string storeFallback = string.Empty;
+            try
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                string[] dirs = pathEnv.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string dir = dirs[i].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    string cand = Path.Combine(dir, "pwsh.exe");
+                    if (!IsValidNonEmptyExeFile(cand)) continue;
+                    if (!IsStoreWindowsAppsPath(cand))
+                    {
+                        pwshPath = cand;
+                        return true;
+                    }
+                    if (string.IsNullOrEmpty(storeFallback))
+                    {
+                        storeFallback = cand;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (!string.IsNullOrEmpty(storeFallback))
+            {
+                pwshPath = storeFallback;
+                return true;
+            }
+            return false;
+        }
+
+        public static string ResolvePwshExecutable()
+        {
+            string found;
+            if (TryFindInstalledPwshExecutable(out found))
+            {
+                return found;
+            }
             return "pwsh.exe";
+        }
+
+        public static string ResolveWindowsPowerShell51Executable()
+        {
+            string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            if (!string.IsNullOrEmpty(sysDir))
+            {
+                string c1 = Path.Combine(sysDir, "WindowsPowerShell", "v1.0", "powershell.exe");
+                if (File.Exists(c1)) return c1;
+            }
+            const string c2 = @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+            if (File.Exists(c2)) return c2;
+            return "powershell.exe";
+        }
+
+        public static bool IsUserCancelledError(string errorMsg)
+        {
+            if (string.IsNullOrEmpty(errorMsg)) return false;
+            return errorMsg.IndexOf("cancelled by user", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                errorMsg.IndexOf("canceled by user", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool HasCompletedVerifiedState(AppSnapshot snap)
+        {
+            return snap != null &&
+                snap.State != null &&
+                snap.State.HasState &&
+                string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                snap.State.Cores != null &&
+                snap.State.Cores.Count > 0;
+        }
+
+        public static bool IsPawnIoServiceInstalled()
+        {
+            IntPtr scMgr = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                scMgr = OpenSCManagerW(null, null, ScManagerConnect);
+                if (scMgr != IntPtr.Zero)
+                {
+                    svc = OpenServiceW(scMgr, "PawnIO", ServiceQueryStatus);
+                    return svc != IntPtr.Zero;
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero)
+                {
+                    try { CloseServiceHandle(svc); } catch { }
+                }
+                if (scMgr != IntPtr.Zero)
+                {
+                    try { CloseServiceHandle(scMgr); } catch { }
+                }
+            }
+            return false;
+        }
+
+        public static string BuildBootstrapPowerShell51Arguments(
+            string bootstrapScriptPath,
+            string repoRoot,
+            string fullPwshArgs,
+            string targetEncodedCommand,
+            bool keepOpen,
+            bool quiet)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("-NoProfile -ExecutionPolicy Bypass");
+            if (quiet)
+            {
+                sb.Append(" -WindowStyle Hidden");
+            }
+            sb.AppendFormat(CultureInfo.InvariantCulture, " -File \"{0}\"", bootstrapScriptPath ?? string.Empty);
+            if (!string.IsNullOrEmpty(repoRoot))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, " -RepoRoot \"{0}\"", repoRoot);
+            }
+            if (!string.IsNullOrEmpty(targetEncodedCommand))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, " -TargetEncodedCommand \"{0}\"", targetEncodedCommand);
+            }
+            else if (!string.IsNullOrEmpty(fullPwshArgs))
+            {
+                string b64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(fullPwshArgs));
+                sb.AppendFormat(CultureInfo.InvariantCulture, " -FullPwshArgsB64 \"{0}\"", b64);
+            }
+            if (keepOpen)
+            {
+                sb.Append(" -KeepOpen");
+            }
+            if (quiet)
+            {
+                sb.Append(" -Quiet");
+            }
+            return sb.ToString();
+        }
+
+        private static bool ConfigurePwshOrBootstrapStartInfo(
+            ProcessStartInfo psi,
+            string repoRoot,
+            string fullPwshArgs,
+            string targetEncodedCommand,
+            bool keepOpen,
+            bool quiet,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string pwshPath;
+            if (TryFindInstalledPwshExecutable(out pwshPath))
+            {
+                psi.FileName = pwshPath;
+                if (!string.IsNullOrEmpty(targetEncodedCommand))
+                {
+                    psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + targetEncodedCommand;
+                }
+                else
+                {
+                    psi.Arguments = fullPwshArgs ?? string.Empty;
+                }
+                psi.WindowStyle = quiet ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal;
+                return true;
+            }
+
+            string bootstrapScript = Path.Combine(repoRoot ?? string.Empty, "scripts", "Bootstrap-PowerShell7.ps1");
+            if (!File.Exists(bootstrapScript))
+            {
+                errorMsg = "PowerShell 7 (pwsh.exe) is not installed and scripts\\Bootstrap-PowerShell7.ps1 was not found. Install PowerShell 7 via 'winget install Microsoft.PowerShell'.";
+                return false;
+            }
+
+            psi.FileName = ResolveWindowsPowerShell51Executable();
+            psi.Arguments = BuildBootstrapPowerShell51Arguments(
+                bootstrapScript,
+                repoRoot,
+                fullPwshArgs,
+                targetEncodedCommand,
+                keepOpen,
+                quiet);
+            psi.WindowStyle = quiet ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal;
+            return true;
+        }
+
+        public static bool LaunchStockResetForExit(string repoRoot, AppSnapshot snap, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            bool pawnInstalled = IsPawnIoServiceInstalled();
+            bool bootInstalled = snap != null && snap.BootMeta != null && snap.BootMeta.Installed;
+            if (!pawnInstalled && !bootInstalled)
+            {
+                return true;
+            }
+
+            string pwshPath;
+            if (TryFindInstalledPwshExecutable(out pwshPath))
+            {
+                return LaunchElevatedBootOverclock(repoRoot, "-PauseAtStockNow", true, out errorMsg);
+            }
+
+            string smuExe = Path.Combine(repoRoot ?? string.Empty, "bin", "SmuCtl", "SmuCtl.exe");
+            if (!File.Exists(smuExe))
+            {
+                return true;
+            }
+            try
+            {
+                string smuEsc = smuExe.Replace("'", "''");
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("$ErrorActionPreference = 'Continue'");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "& '{0}' reset-co 2>$null | Out-Null\n", smuEsc);
+                sb.AppendFormat(CultureInfo.InvariantCulture, "& '{0}' reset-cs 2>$null | Out-Null\n", smuEsc);
+                sb.AppendLine("exit 0");
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(sb.ToString()));
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ResolveWindowsPowerShell51Executable();
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encoded;
+                psi.WorkingDirectory = string.IsNullOrEmpty(repoRoot) ? Environment.CurrentDirectory : repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(15000);
+                    }
+                }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool LaunchElevatedSmuHardwareProbe(string repoRoot, out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            string scriptPath = Path.Combine(repoRoot ?? string.Empty, "scripts", "Invoke-SmuHardwareProbe.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "Invoke-SmuHardwareProbe.ps1 was not found in scripts\\.";
+                return false;
+            }
+
+            string pwshArgs = string.Format(
+                CultureInfo.InvariantCulture,
+                "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -Quiet",
+                scriptPath);
+
+            try
+            {
+                string foundPwsh;
+                bool needsBootstrap = !TryFindInstalledPwshExecutable(out foundPwsh);
+                ProcessStartInfo psi = new ProcessStartInfo();
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, pwshArgs, string.Empty, false, true, out errorMsg))
+                {
+                    return false;
+                }
+                psi.WorkingDirectory = repoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+
+                int timeoutMs = needsBootstrap ? 180000 : 60000;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(timeoutMs);
+                        if (p.HasExited && p.ExitCode != 0)
+                        {
+                            errorMsg = string.Format(CultureInfo.InvariantCulture, "BIOS hardware check exited with code {0}.", p.ExitCode);
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                errorMsg = wex.NativeErrorCode == 1223 ? "Elevation was cancelled by user." : wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
         }
 
         internal static string BuildElevatedStockResetWrapperCommand(string scriptPath, string scriptArgs, string smuExe)
@@ -2462,19 +3192,28 @@ namespace Undervolty.App
 
             try
             {
+                string foundPwsh;
+                bool needsBootstrap = !TryFindInstalledPwshExecutable(out foundPwsh);
+                string fullPwshArgs = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" {1}",
+                    scriptPath,
+                    scriptArgs);
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" {1}", scriptPath, scriptArgs);
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, fullPwshArgs, string.Empty, false, true, out errorMsg))
+                {
+                    return false;
+                }
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
 
+                int waitMs = needsBootstrap ? 180000 : 60000;
                 using (Process p = Process.Start(psi))
                 {
                     if (p != null && waitForExit)
                     {
-                        p.WaitForExit(30000);
+                        p.WaitForExit(waitMs);
                         if (p.HasExited && p.ExitCode != 0)
                         {
                             errorMsg = string.Format(CultureInfo.InvariantCulture, "Elevated action exited with code {0}.", p.ExitCode);
@@ -2655,12 +3394,13 @@ namespace Undervolty.App
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = argString;
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, argString, string.Empty, true, false, out errorMsg))
+                {
+                    return false;
+                }
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Normal;
                 using (Process p = Process.Start(psi))
                 {
                 }
@@ -2696,12 +3436,13 @@ namespace Undervolty.App
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = args;
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, args, string.Empty, true, false, out errorMsg))
+                {
+                    return false;
+                }
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Normal;
                 using (Process p = Process.Start(psi))
                 {
                 }
@@ -2743,12 +3484,13 @@ namespace Undervolty.App
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = args;
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, args, string.Empty, true, false, out errorMsg))
+                {
+                    return false;
+                }
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Normal;
                 using (Process p = Process.Start(psi))
                 {
                 }
@@ -2773,13 +3515,14 @@ namespace Undervolty.App
                 try
                 {
                     bool ready = IsLocalPortOpen(port, 250);
-                    if (!ready)
+                    string pwshExe;
+                    if (!ready && TryFindInstalledPwshExecutable(out pwshExe))
                     {
                         string webScript = Path.Combine(repoRoot, "scripts", "Start-WebDashboard.ps1");
                         if (File.Exists(webScript))
                         {
                             ProcessStartInfo psi = new ProcessStartInfo();
-                            psi.FileName = ResolvePwshExecutable();
+                            psi.FileName = pwshExe;
                             psi.Arguments = string.Format(
                                 CultureInfo.InvariantCulture,
                                 "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -Port {1} -NoBrowser",
@@ -2970,13 +3713,18 @@ namespace Undervolty.App
                     {
                         return;
                     }
+                    string pwshExe;
+                    if (!TryFindInstalledPwshExecutable(out pwshExe))
+                    {
+                        return;
+                    }
                     string webScript = Path.Combine(repoRoot, "scripts", "Start-WebDashboard.ps1");
                     if (!File.Exists(webScript))
                     {
                         return;
                     }
                     ProcessStartInfo psi = new ProcessStartInfo();
-                    psi.FileName = ResolvePwshExecutable();
+                    psi.FileName = pwshExe;
                     psi.Arguments = string.Format(
                         CultureInfo.InvariantCulture,
                         "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -Port {1} -NoBrowser",
@@ -2997,6 +3745,29 @@ namespace Undervolty.App
                     Interlocked.Exchange(ref _bgWebLaunchInFlight, 0);
                 }
             });
+        }
+
+        public static bool IsLocalPortOpenCached(int port, int timeoutMs)
+        {
+            if (port != 8484)
+            {
+                return IsLocalPortOpen(port, timeoutMs);
+            }
+            ulong now = NativeMethods.GetTickCount64();
+            lock (WebPortCacheLock)
+            {
+                if (_cachedWebPort8484Tick != 0UL && (now - _cachedWebPort8484Tick) < 3000UL)
+                {
+                    return _cachedWebPort8484Open;
+                }
+            }
+            bool open = IsLocalPortOpen(port, timeoutMs);
+            lock (WebPortCacheLock)
+            {
+                _cachedWebPort8484Open = open;
+                _cachedWebPort8484Tick = NativeMethods.GetTickCount64();
+            }
+            return open;
         }
 
         public static bool IsLocalPortOpen(int port, int timeoutMs)
@@ -3830,19 +4601,23 @@ namespace Undervolty.App
             try
             {
                 string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(scriptBody ?? string.Empty));
+                string foundPwsh;
+                bool needsBootstrap = !TryFindInstalledPwshExecutable(out foundPwsh);
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
-                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encoded;
+                if (!ConfigurePwshOrBootstrapStartInfo(psi, repoRoot, string.Empty, encoded, false, true, out errorMsg))
+                {
+                    return false;
+                }
                 psi.WorkingDirectory = string.IsNullOrEmpty(repoRoot) ? Environment.CurrentDirectory : repoRoot;
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
 
+                int effectiveTimeout = needsBootstrap ? Math.Max(180000, timeoutMs) : (timeoutMs > 0 ? timeoutMs : 30000);
                 using (Process p = Process.Start(psi))
                 {
                     if (p != null && waitForExit)
                     {
-                        p.WaitForExit(timeoutMs > 0 ? timeoutMs : 30000);
+                        p.WaitForExit(effectiveTimeout);
                         if (p.HasExited && p.ExitCode != 0)
                         {
                             errorMsg = string.Format(CultureInfo.InvariantCulture, "Elevated action exited with code {0}.", p.ExitCode);
@@ -4534,8 +5309,13 @@ namespace Undervolty.App
                     args.AppendFormat(CultureInfo.InvariantCulture, " -RuntimeRootOverride \"{0}\"", runtimeRoot);
                 }
 
+                string pwshExe;
+                if (!TryFindInstalledPwshExecutable(out pwshExe))
+                {
+                    return;
+                }
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = ResolvePwshExecutable();
+                psi.FileName = pwshExe;
                 psi.Arguments = args.ToString();
                 psi.WorkingDirectory = repoRoot;
                 psi.UseShellExecute = false;
@@ -4980,7 +5760,7 @@ namespace Undervolty.App
                 req.Method = "POST";
                 req.ContentType = "application/json; charset=utf-8";
                 req.Accept = "application/json";
-                req.UserAgent = "Undervolty/3.2.0";
+                req.UserAgent = "Undervolty/3.2.1";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.ContentLength = bodyBytes.Length;
