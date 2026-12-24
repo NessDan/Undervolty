@@ -631,9 +631,35 @@ if (Get-Command Get-Am5HardwareAdvisorReport -ErrorAction SilentlyContinue) {
         # 3. Dual-CCD 3D V-Cache Game Parking (only emitted on Dual-CCD X3D CPUs like 9950X3D / 7950X3D)
         $x3dPark = $advisorReport.x3dDualCcdParking
         if ($x3dPark.applicable) {
-            $x3dDocStatus = if ($x3dPark.status -eq 'Warning') { 'WARN' } elseif ($x3dPark.status -eq 'Active') { 'PASS' } else { 'INFO' }
-            $x3dFix = if ($x3dDocStatus -ne 'PASS') { $x3dPark.actionHint } else { '' }
-            Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status $x3dDocStatus -Detail $x3dPark.shortSummary -Fix $x3dFix
+            $vcSvcSt = [string](Get-Prop $x3dPark 'vcacheServiceStatus' 'Unknown')
+            $vcInst = Get-Prop $x3dPark 'vcacheServiceInstalled' $null
+            $vcRun = Get-Prop $x3dPark 'vcacheServiceRunning' $null
+            $vcGm = Get-Prop $x3dPark 'gameModeEnabled' $null
+            if ($vcSvcSt -eq 'Missing' -or $vcInst -eq $false) {
+                Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status 'WARN' `
+                    -Detail 'AMD 3D V-Cache Performance Optimizer (amd3dvcacheSvc) is not installed in Windows. On modern AM5 BIOS, CPPC Dynamic Preferred Cores = Auto already defaults to Driver once installed.' `
+                    -Fix 'Install the AMD Chipset Driver in Windows (includes AMD 3D V-Cache Performance Optimizer) and reboot — no BIOS change needed when CPPC is set to Auto.'
+            }
+            elseif ($vcInst -eq $true -and $vcRun -eq $false) {
+                Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status 'WARN' `
+                    -Detail "AMD 3D V-Cache service (amd3dvcacheSvc) is installed in Windows but currently '$vcSvcSt'." `
+                    -Fix 'Keep BIOS CPPC Dynamic Preferred Cores on Auto (or Driver), ensure Windows Balanced power plan is active, and reboot.'
+            }
+            elseif ($vcRun -eq $true -and $vcGm -eq $false) {
+                Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status 'WARN' `
+                    -Detail 'AMD 3D V-Cache service (amd3dvcacheSvc) is Running, but Windows Game Mode is Off (core parking requires Game Mode).' `
+                    -Fix 'Enable Windows Settings -> Gaming -> Game Mode (no BIOS edit needed).'
+            }
+            elseif ($vcRun -eq $true) {
+                Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status 'PASS' `
+                    -Detail 'AMD 3D V-Cache Performance Optimizer (amd3dvcacheSvc) is Running with Windows Game Mode active (BIOS CPPC Auto = Driver).' `
+                    -Fix ''
+            }
+            else {
+                $x3dDocStatus = if ($x3dPark.status -eq 'Warning') { 'WARN' } elseif ($x3dPark.status -eq 'Active') { 'PASS' } else { 'INFO' }
+                $x3dFix = if ($x3dDocStatus -ne 'PASS') { $x3dPark.actionHint } else { '' }
+                Add-DoctorCheck -Name 'AM5 Dual-CCD V-Cache Parking' -Status $x3dDocStatus -Detail $x3dPark.shortSummary -Fix $x3dFix
+            }
         }
 
         # 4. Zen 5 Curve Shaper Companion (only emitted on Zen 5 / Ryzen 9000+ CPUs)

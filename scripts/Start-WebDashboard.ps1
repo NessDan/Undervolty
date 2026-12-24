@@ -59,6 +59,8 @@ $script:BaseBoardCacheUtc = [DateTime]::MinValue
 $script:BootAutoApplyCache = $null
 $script:BootAutoApplyCacheUtc = [DateTime]::MinValue
 $script:BootAutoApplyCacheKey = ''
+$script:VcacheParkingCache = $null
+$script:VcacheParkingCacheUtc = [DateTime]::MinValue
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
 
 function Clear-BootAutoApplyStatusCache {
@@ -165,6 +167,131 @@ function Get-CachedRamAdvisory {
         $script:RamAdvisoryCacheUtc = [DateTime]::UtcNow
     } catch {}
     return $script:RamAdvisoryCache
+}
+
+function Get-CachedVcacheParkingStatus {
+    param([switch]$ForceRefresh)
+    $ageSec = ([DateTime]::UtcNow - $script:VcacheParkingCacheUtc).TotalSeconds
+    if (-not $ForceRefresh -and $null -ne $script:VcacheParkingCache -and $ageSec -lt 60) {
+        return $script:VcacheParkingCache
+    }
+    $probed = $false
+    $installed = $false
+    $running = $false
+    $svcStatus = 'Unknown'
+    $gameMode = $null
+    try {
+        $svc = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+        $probed = $true
+        if ($null -eq $svc) {
+            $installed = $false
+            $running = $false
+            $svcStatus = 'Missing'
+        }
+        elseif ([string]$svc.Status -eq 'Running') {
+            $installed = $true
+            $running = $true
+            $svcStatus = 'Running'
+        }
+        else {
+            $installed = $true
+            $running = $false
+            $svcStatus = [string]$svc.Status
+        }
+    }
+    catch {
+        $probed = $false
+        $installed = $false
+        $running = $false
+        $svcStatus = 'Unknown'
+    }
+    try {
+        $gbKey = 'HKCU:\Software\Microsoft\GameBar'
+        if (Test-Path -Path $gbKey) {
+            $gbProps = Get-ItemProperty -Path $gbKey -ErrorAction SilentlyContinue
+            $autoGm = Get-Prop $gbProps 'AutoGameModeEnabled' $null
+            $allowGm = Get-Prop $gbProps 'AllowAutoGameMode' $null
+            if ($null -ne $autoGm) { $gameMode = ([int]$autoGm -ne 0) }
+            elseif ($null -ne $allowGm) { $gameMode = ([int]$allowGm -ne 0) }
+            else { $gameMode = $true }
+        }
+        else {
+            $gameMode = $true
+        }
+    }
+    catch {
+        $gameMode = $null
+    }
+    $script:VcacheParkingCache = [ordered]@{
+        probed          = $probed
+        installed       = $installed
+        running         = $running
+        serviceStatus   = $svcStatus
+        gameModeEnabled = $gameMode
+    }
+    $script:VcacheParkingCacheUtc = [DateTime]::UtcNow
+    return $script:VcacheParkingCache
+}
+
+function Get-WebCompletedRunHistoryReadOnly {
+    param([Parameter(Mandatory)]$Config)
+    $histPath = Join-Path $Config.Paths.StateDir 'run_history.json'
+    if (-not (Test-Path -Path $histPath)) {
+        return @()
+    }
+    try {
+        $parsed = Read-JsonShared -Path $histPath
+        if ($null -ne $parsed) { return @($parsed) }
+    } catch {}
+    return @()
+}
+
+function Merge-CompletedStateIntoRunHistory {
+    param(
+        $RunHistory = @(),
+        $State = $null
+    )
+    $existing = @($RunHistory)
+    if ($null -eq $State) { return $existing }
+    if ([string](Get-Prop $State 'status' '') -ne 'COMPLETED') { return $existing }
+    if ([bool](Get-Prop $State 'simulated' $false)) { return $existing }
+
+    $synth = Build-RunHistoryEntry -State $State
+    if ($null -eq $synth) { return $existing }
+
+    $synthId = [string](Get-Prop $synth 'id' '')
+    $synthCompIso = Convert-IsoUtcString (Get-Prop $synth 'completedUtc' '')
+    $synthCompDt = ConvertFrom-UtcTimestamp -Value $synthCompIso
+    $synthCpu = Convert-NormalizedCpuName ([string](Get-Prop $synth 'cpuName' ''))
+    $synthCoMap = ([string](Get-Prop $synth 'coMap' '')).Trim()
+
+    foreach ($h in $existing) {
+        if ($null -eq $h) { continue }
+        $hId = [string](Get-Prop $h 'id' '')
+        if (-not [string]::IsNullOrWhiteSpace($synthId) -and $hId -ieq $synthId) {
+            return $existing
+        }
+        $hCompIso = Convert-IsoUtcString (Get-Prop $h 'completedUtc' '')
+        if (-not [string]::IsNullOrWhiteSpace($synthCompIso) -and -not [string]::IsNullOrWhiteSpace($hCompIso)) {
+            if ($hCompIso -ieq $synthCompIso) { return $existing }
+            $hCompDt = ConvertFrom-UtcTimestamp -Value $hCompIso
+            if ($synthCompDt -gt [DateTime]::MinValue -and $hCompDt -gt [DateTime]::MinValue -and
+                [Math]::Abs(($synthCompDt - $hCompDt).TotalSeconds) -le 2.0) {
+                return $existing
+            }
+        }
+        $hCpu = Convert-NormalizedCpuName ([string](Get-Prop $h 'cpuName' ''))
+        $hCoMap = ([string](Get-Prop $h 'coMap' '')).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($synthCpu) -and $hCpu -ieq $synthCpu -and
+            -not [string]::IsNullOrWhiteSpace($synthCoMap) -and $hCoMap -ieq $synthCoMap) {
+            return $existing
+        }
+    }
+
+    $merged = [System.Collections.Generic.List[object]]::new()
+    $merged.Add($synth)
+    foreach ($h in $existing) { $merged.Add($h) }
+    return $merged.ToArray()
 }
 $script:LanBound = $false
 $script:ListenPort = $Port
@@ -1341,23 +1468,75 @@ function Get-WebBiosChecklistSteps {
     })
 
     if ($isDualCcdX3d) {
-        $x3dStatus = 'ActionNeeded'
-        $x3dTxt = 'Set in BIOS'
+        $x3dProbed = $false
+        $x3dInstalled = $null
+        $x3dRunning = $null
+        $x3dGameMode = $null
+        $x3dSvcSt = 'Unknown'
         if ($null -ne $AdvisorObj) {
             $x3dObj = Get-Prop $AdvisorObj 'x3dDualCcdParking' $null
-            $svcOk = [bool](Get-Prop $x3dObj 'vcacheServiceRunning' (Get-Prop $x3dObj 'serviceRunning' $false))
-            if ($svcOk) { $x3dStatus = 'Verified'; $x3dTxt = 'Driver Active' }
+            if ($null -ne $x3dObj) {
+                $x3dSvcSt = [string](Get-Prop $x3dObj 'vcacheServiceStatus' 'Unknown')
+                $x3dRunning = Get-Prop $x3dObj 'vcacheServiceRunning' (Get-Prop $x3dObj 'serviceRunning' $null)
+                $x3dInstalled = Get-Prop $x3dObj 'vcacheServiceInstalled' $null
+                $x3dGameMode = Get-Prop $x3dObj 'gameModeEnabled' $null
+                $x3dProbed = [bool](Get-Prop $x3dObj 'vcacheServiceProbed' (($x3dSvcSt -notin @('Unknown', 'NotApplicable', '')) -or ($null -ne $x3dRunning)))
+                if ($null -eq $x3dInstalled -and $x3dProbed) {
+                    $x3dInstalled = ($x3dSvcSt -ne 'Missing')
+                }
+            }
+        }
+        $x3dStepTitle = '3D V-Cache Game Parking'
+        $x3dCrumbs = switch ($Vendor) {
+            'MSI'      { @('OC', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
+            'Gigabyte' { @('Settings', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
+            default    { @('Advanced', 'AMD CBS', 'SMU', 'CPPC Preferred Cores') }
+        }
+        $x3dTarget = 'Auto / Driver'
+        $x3dWhy = 'Keeps games running on your fast V-Cache cores.'
+        if ($x3dProbed -and ($x3dSvcSt -eq 'Missing' -or $x3dInstalled -eq $false)) {
+            $x3dStepTitle = '3D V-Cache Chipset Driver'
+            $x3dCrumbs = @('Windows', 'AMD Chipset Driver')
+            $x3dTarget = 'AMD Chipset Driver'
+            $x3dWhy = 'Installs AMD 3D V-Cache service (BIOS Auto works automatically).'
+            $x3dStatus = 'Info'
+            $x3dTxt = 'Install in Windows'
+            $x3dPlain = 'Install AMD Chipset Driver in Windows'
+            $x3dNeedsBios = $false
+        } elseif ($x3dProbed -and $x3dInstalled -eq $true -and $x3dRunning -eq $false) {
+            $x3dTarget = 'Auto (or Driver)'
+            $x3dStatus = 'ActionNeeded'
+            $x3dTxt = 'Set Auto / Driver'
+            $x3dPlain = 'Set CPPC to Auto (or Driver) in BIOS'
+            $x3dNeedsBios = $true
+        } elseif ($x3dProbed -and $x3dRunning -eq $true -and $x3dGameMode -eq $false) {
+            $x3dCrumbs = @('Windows Settings', 'Gaming', 'Game Mode')
+            $x3dTarget = 'Game Mode On'
+            $x3dStatus = 'Info'
+            $x3dTxt = 'Enable Game Mode'
+            $x3dPlain = 'Turn on Windows Game Mode'
+            $x3dNeedsBios = $false
+        } elseif ($x3dProbed -and $x3dRunning -eq $true) {
+            $x3dStatus = 'Verified'
+            $x3dTxt = '✓ V-Cache Active'
+            $x3dPlain = 'Active'
+            $x3dNeedsBios = $false
+        } else {
+            $x3dStatus = 'Info'
+            $x3dTxt = 'Auto + AMD Driver'
+            $x3dPlain = 'Keep BIOS Auto + AMD Chipset Driver'
+            $x3dNeedsBios = $false
         }
         $steps.Add([ordered]@{
             stepNumber       = 4
             id               = 'cppc_driver'
-            title            = '3D V-Cache Game Parking'
+            title            = $x3dStepTitle
             plainTitle       = '3D V-Cache Gaming'
-            plainStatusText  = if ($x3dStatus -eq 'Verified') { 'Active' } else { 'Set to Driver in BIOS' }
-            needsBiosChange  = ($x3dStatus -ne 'Verified')
-            breadcrumbPills  = @('Advanced', 'AMD CBS', 'SMU', 'CPPC Preferred Cores')
-            targetValuePill  = 'Driver'
-            whyShort         = 'Keeps games running on your fast V-Cache cores.'
+            plainStatusText  = $x3dPlain
+            needsBiosChange  = [bool]$x3dNeedsBios
+            breadcrumbPills  = $x3dCrumbs
+            targetValuePill  = $x3dTarget
+            whyShort         = $x3dWhy
             liveVerifyStatus = $x3dStatus
             liveVerifyText   = $x3dTxt
         })
@@ -1384,7 +1563,11 @@ function Get-PocketFriendlyStepTitle {
         'ram_expo'    { return 'Turn On Memory Speed (EXPO)' }
         'pbo_boost'   { return 'Turn On AMD Boost (PBO)' }
         'reset_co'    { return 'Set Curve Optimizer to 0' }
-        'cppc_driver' { return '3D V-Cache = Driver' }
+        'cppc_driver' {
+            $t = [string](Get-Prop $StepObj 'title' '')
+            if ($t -eq '3D V-Cache Chipset Driver') { return '3D V-Cache Chipset Driver' }
+            return '3D V-Cache (Auto / Driver)'
+        }
         default {
             $t = [string](Get-Prop $StepObj 'title' '')
             if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
@@ -1467,6 +1650,22 @@ function Get-WebHardwareAdvisor {
             if ($advCmd.Parameters.ContainsKey('Ccds') -and $ccds -gt 0) { $splat['Ccds'] = $ccds }
             if ($advCmd.Parameters.ContainsKey('IsX3d')) { $splat['IsX3d'] = $isX3d }
             if ($advCmd.Parameters.ContainsKey('HasNonZeroCo') -and $null -ne $hasNonZeroCoRaw) { $splat['HasNonZeroCo'] = [bool]$hasNonZeroCoRaw }
+            $liveHostCpuName = if ($null -ne $LiveIdentity) {
+                [string](Get-Prop $LiveIdentity 'CpuName' (Get-Prop $LiveIdentity 'cpuName' ''))
+            } else { '' }
+            $matchesHostCpu = (-not $isSimState) -and (-not [string]::IsNullOrWhiteSpace($liveHostCpuName)) -and (
+                [string]::IsNullOrWhiteSpace($cpuName) -or
+                ($cpuName.Trim() -ieq $liveHostCpuName.Trim())
+            )
+            $isDualCcdCand = $isX3d -and ($ccds -ge 2 -or $cpuName -imatch '\b(7900|7950|9900|9950)X3D')
+            if ($matchesHostCpu -and $isDualCcdCand) {
+                $vcCache = Get-CachedVcacheParkingStatus
+                if ($null -ne $vcCache -and [bool]$vcCache['probed']) {
+                    if ($advCmd.Parameters.ContainsKey('MockVcacheServiceInstalled')) { $splat['MockVcacheServiceInstalled'] = [bool]$vcCache['installed'] }
+                    if ($advCmd.Parameters.ContainsKey('MockVcacheServiceRunning')) { $splat['MockVcacheServiceRunning'] = [bool]$vcCache['running'] }
+                    if ($advCmd.Parameters.ContainsKey('MockGameModeEnabled') -and $null -ne $vcCache['gameModeEnabled']) { $splat['MockGameModeEnabled'] = [bool]$vcCache['gameModeEnabled'] }
+                }
+            }
             if ($advCmd.Parameters.ContainsKey('SkipLiveSystemQueries')) { $splat['SkipLiveSystemQueries'] = $true }
             $rawAdv = & $advCmd @splat
         } catch {
@@ -1522,10 +1721,10 @@ function Get-WebHardwareAdvisor {
             $unlocksList.Add([ordered]@{
                 id           = 'x3d_dual_ccd_parking'
                 title        = 'Dual-CCD 3D V-Cache Parking'
-                badgeText    = 'Set CPPC Driver'
+                badgeText    = '★ X3D Parking'
                 status       = 'Opportunity'
                 isActionable = $true
-                shortSummary = 'Set BIOS CPPC = Driver for 3D V-Cache games.'
+                shortSummary = 'Keep BIOS CPPC on Auto (or Driver) + AMD Chipset Driver.'
             })
         }
         if ($isZen5) {
@@ -1736,7 +1935,7 @@ function Get-StatusApiPayload {
     $bootStatus = Get-CachedBootAutoApplyStatus -LiveIdentity $liveHw
     $bootAutoEnabled = [bool]$bootStatus.isActive
     $bootMetaObj = $bootStatus.meta
-    $runHistoryList = @(Get-CompletedRunHistory -Config $cfg)
+    $runHistoryList = @(Get-WebCompletedRunHistoryReadOnly -Config $cfg)
 
     $lanUrlVal = if ($script:LanBound -and -not [string]::IsNullOrWhiteSpace($script:CachedLanIp)) {
         "http://$($script:CachedLanIp):$($script:ListenPort)"
@@ -2048,6 +2247,8 @@ function Get-StatusApiPayload {
         } catch {}
     }
 
+    $runHistoryList = @(Merge-CompletedStateIntoRunHistory -RunHistory $runHistoryList -State $state)
+
     return [ordered]@{
         ok                        = $true
         hasState                  = $true
@@ -2217,6 +2418,10 @@ function Get-DoctorApiPayload {
     $ageSec = ([DateTime]::UtcNow - $script:DoctorCacheUtc).TotalSeconds
     if (-not $ForceRefresh -and $null -ne $script:DoctorCache -and $ageSec -lt 30) {
         return $script:DoctorCache
+    }
+    if ($ForceRefresh) {
+        $script:VcacheParkingCache = $null
+        $script:VcacheParkingCacheUtc = [DateTime]::MinValue
     }
     $doctorScript = Join-Path $PSScriptRoot 'Test-SystemDoctor.ps1'
     if (-not (Test-Path -Path $doctorScript)) {
@@ -4686,7 +4891,7 @@ function getPocketStepTitle(s) {
   if (sid === 'ram_expo') return 'Turn On Memory Speed (EXPO)';
   if (sid === 'pbo_boost') return 'Turn On AMD Boost (PBO)';
   if (sid === 'reset_co') return 'Set Curve Optimizer to 0';
-  if (sid === 'cppc_driver') return '3D V-Cache = Driver';
+  if (sid === 'cppc_driver') return (s && s.title === '3D V-Cache Chipset Driver') ? '3D V-Cache Chipset Driver' : '3D V-Cache (Auto / Driver)';
   return (s && (s.title || s.plainTitle)) || 'BIOS Step';
 }
 
@@ -6358,6 +6563,48 @@ if ($SelfTest) {
                 throw "SelfTest GET /?view=bios (Gigabyte) expected Del key and NO F7 pill in bpHowToEnterPills, got '$gbEnterHtml'"
             }
 
+            # Verify read-only in-memory completed-run history backfill in /api/status (never creates/mutates run_history.json on disk)
+            $histFileTmp = Join-Path $cfg.Paths.StateDir 'run_history.json'
+            Remove-Item -Path $histFileTmp -Force -ErrorAction SilentlyContinue
+            $synthCompUtc = [DateTime]::UtcNow.AddMinutes(-12).ToString('O')
+            Save-JsonAtomic -Path $cfg.Paths.StateFile -Data ([ordered]@{
+                status = 'COMPLETED'; profileName = 'Overnight'; safetyBufferCo = 1; simulated = $false; bclkMhz = 100.0
+                startedUtc = [DateTime]::UtcNow.AddHours(-4).ToString('O'); completedUtc = $synthCompUtc; updatedUtc = $synthCompUtc
+                hardware = [ordered]@{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; physicalCores = 2; logicalThreads = 4; isX3d = $true; ccds = 2; archGeneration = 'Zen5'; coMax = 5; bclkMhz = 100.0; effectiveMaxTempC = 90.0 }
+                cores = [ordered]@{
+                    '0' = [ordered]@{ logicalCore = 0; ccd = 0; physicalSlot = 0; cppcPerfRank = 200; discoveredFinalCo = -28; finalRecommendedCo = -28; hardCrashes = 0; softErrors = 0 }
+                    '1' = [ordered]@{ logicalCore = 1; ccd = 1; physicalSlot = 1; cppcPerfRank = 190; discoveredFinalCo = -24; finalRecommendedCo = -24; hardCrashes = 0; softErrors = 0 }
+                }
+            })
+            $rSynthSt = & $invokeTest 'GET' '/api/status'
+            $jSynthSt = $rSynthSt.Body | ConvertFrom-Json
+            $synthHistArr = @(Get-Prop $jSynthSt 'runHistory' @())
+            if ($rSynthSt.StatusCode -ne 200 -or (Test-Path -Path $histFileTmp) -or $synthHistArr.Count -ne 1 -or [string]$synthHistArr[0].coMap -ne '0:-28,1:-24' -or [string]$synthHistArr[0].cpuName -notmatch '9950X3D') {
+                throw "SelfTest /api/status read-only completed-run history backfill failed (diskExists=$(Test-Path $histFileTmp), count=$($synthHistArr.Count), body=$($rSynthSt.Body))"
+            }
+            # Duplicate prevention when run_history.json already contains an entry with the same CPU + CO map (and prepends when older different run exists)
+            Save-JsonAtomic -Path $histFileTmp -Data @([ordered]@{
+                id = 'Standard|2026-12-01T00:00:00|0:-35,1:-32'; completedUtc = '2026-12-01T00:00:00.0000000Z'; profileName = 'Standard'
+                cpuName = 'AMD Ryzen 5 8400F 6-Core Processor'; physicalCores = 2; bclkMhz = 100.0; avgFinalCo = -33.5; coMap = '0:-35,1:-32'; soakHours = 1.0
+            })
+            $rSynthPrepend = & $invokeTest 'GET' '/api/status'
+            $jSynthPrepend = $rSynthPrepend.Body | ConvertFrom-Json
+            $prependArr = @(Get-Prop $jSynthPrepend 'runHistory' @())
+            if ($rSynthPrepend.StatusCode -ne 200 -or $prependArr.Count -ne 2 -or [string]$prependArr[0].coMap -ne '0:-28,1:-24' -or [string]$prependArr[1].coMap -ne '0:-35,1:-32') {
+                throw "SelfTest /api/status completed-run history prepend order failed (count=$($prependArr.Count))"
+            }
+            Save-JsonAtomic -Path $histFileTmp -Data @([ordered]@{
+                id = 'Overnight|2026-12-20T00:00:00|0:-28,1:-24'; completedUtc = '2026-12-20T00:00:00.0000000Z'; profileName = 'Overnight'
+                cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; physicalCores = 2; bclkMhz = 100.0; avgFinalCo = -26.0; coMap = '0:-28,1:-24'; soakHours = 4.0
+            })
+            $rSynthDedup = & $invokeTest 'GET' '/api/status'
+            $jSynthDedup = $rSynthDedup.Body | ConvertFrom-Json
+            $dedupArr = @(Get-Prop $jSynthDedup 'runHistory' @())
+            if ($rSynthDedup.StatusCode -ne 200 -or $dedupArr.Count -ne 1) {
+                throw "SelfTest /api/status completed-run history dedup failed (expected 1, got $($dedupArr.Count))"
+            }
+            Remove-Item -Path $histFileTmp -Force -ErrorAction SilentlyContinue
+
             # Verify tail-chunk log/telemetry reader returns exact header & trailing rows even when file >> TailBytes
             $bigEvFile = Join-Path $tmpStopDir 'big_events.jsonl'
             $bigCsvFile = Join-Path $tmpStopDir 'big_telemetry.csv'
@@ -6427,6 +6674,7 @@ try {
     [void](Get-CachedMotherboardInfo)
     [void](Get-CachedRamAdvisory)
     [void](Get-CachedBootAutoApplyStatus -LiveIdentity $warmHw)
+    [void](Get-CachedVcacheParkingStatus)
 } catch {}
 
 $listener = $null

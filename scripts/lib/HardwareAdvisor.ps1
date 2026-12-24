@@ -116,6 +116,7 @@ function Get-Am5HardwareAdvisorReport {
         [Nullable[int]]$ConfiguredPowerLimitW = $null,
         [Nullable[int]]$FusedPowerLimitW = $null,
         [Nullable[int]]$InitialFmaxMhz = $null,
+        [Nullable[bool]]$MockVcacheServiceInstalled = $null,
         [Nullable[bool]]$MockVcacheServiceRunning = $null,
         [Nullable[bool]]$MockGameModeEnabled = $null,
         [switch]$SkipLiveSystemQueries
@@ -554,41 +555,66 @@ function Get-Am5HardwareAdvisorReport {
     # (Blissful Ignorance: ONLY added to $unlocks when $isDualCcdX3d is true!)
     # ==========================================================================
     $x3dBiosPath = switch ($vendor) {
-        'MSI'      { 'OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
-        'Gigabyte' { 'Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
-        default    { 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver' }
+        'MSI'      { 'OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)' }
+        'Gigabyte' { 'Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)' }
+        default    { 'Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)' }
     }
+    $vcacheProbed = $false
+    $vcacheSvcInstalled = $null
     $vcacheSvcStatus = 'NotApplicable'
     $vcacheSvcRunning = $null
     $gameModeEnabled = $null
 
     if ($isDualCcdX3d) {
-        if ($null -ne $MockVcacheServiceRunning) {
-            $vcacheSvcRunning = [bool]$MockVcacheServiceRunning
-            $vcacheSvcStatus = if ($vcacheSvcRunning) { 'Running' } else { 'Stopped' }
+        if ($null -ne $MockVcacheServiceInstalled -or $null -ne $MockVcacheServiceRunning) {
+            $vcacheProbed = $true
+            if ($MockVcacheServiceInstalled -eq $false) {
+                $vcacheSvcInstalled = $false
+                $vcacheSvcRunning = $false
+                $vcacheSvcStatus = 'Missing'
+            }
+            elseif ($MockVcacheServiceRunning -eq $true) {
+                $vcacheSvcInstalled = $true
+                $vcacheSvcRunning = $true
+                $vcacheSvcStatus = 'Running'
+            }
+            else {
+                # Installed-but-stopped default when MockVcacheServiceRunning=$false and MockVcacheServiceInstalled=$null (or $true)
+                $vcacheSvcInstalled = $true
+                $vcacheSvcRunning = $false
+                $vcacheSvcStatus = 'Stopped'
+            }
         }
         elseif (-not $SkipLiveSystemQueries) {
             try {
                 $svc = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+                $vcacheProbed = $true
                 if ($null -eq $svc) {
+                    $vcacheSvcInstalled = $false
                     $vcacheSvcStatus = 'Missing'
                     $vcacheSvcRunning = $false
                 }
                 elseif ([string]$svc.Status -eq 'Running') {
+                    $vcacheSvcInstalled = $true
                     $vcacheSvcStatus = 'Running'
                     $vcacheSvcRunning = $true
                 }
                 else {
+                    $vcacheSvcInstalled = $true
                     $vcacheSvcStatus = [string]$svc.Status
                     $vcacheSvcRunning = $false
                 }
             }
             catch {
+                $vcacheProbed = $false
+                $vcacheSvcInstalled = $null
                 $vcacheSvcStatus = 'Unknown'
                 $vcacheSvcRunning = $null
             }
         }
         else {
+            $vcacheProbed = $false
+            $vcacheSvcInstalled = $null
             $vcacheSvcStatus = 'Unknown'
         }
 
@@ -615,33 +641,40 @@ function Get-Am5HardwareAdvisorReport {
             }
         }
 
-        if ($vcacheSvcRunning -eq $false) {
+        if ($vcacheProbed -and ($vcacheSvcStatus -eq 'Missing' -or $vcacheSvcInstalled -eq $false)) {
             $x3dStatus = 'Warning'
             $x3dActionable = $true
-            $x3dBadge = '⚠ Fix Parking'
-            $x3dSummary = '3D V-Cache service stopped; games lose speed.'
-            $x3dHint = 'Install AMD Chipset Driver and set BIOS Driver.'
+            $x3dBadge = '⚠ Install AMD Driver'
+            $x3dSummary = 'AMD 3D V-Cache driver missing in Windows (BIOS Auto is fine).'
+            $x3dHint = 'Install AMD Chipset Driver in Windows — no BIOS edit needed.'
         }
-        elseif ($gameModeEnabled -eq $false) {
+        elseif ($vcacheProbed -and $vcacheSvcInstalled -eq $true -and $vcacheSvcRunning -eq $false) {
+            $x3dStatus = 'Warning'
+            $x3dActionable = $true
+            $x3dBadge = '⚠ Check CPPC Auto'
+            $x3dSummary = '3D V-Cache service is installed but stopped.'
+            $x3dHint = 'Keep BIOS CPPC Preferred Cores on Auto (or Driver) and reboot.'
+        }
+        elseif ($vcacheProbed -and $vcacheSvcRunning -eq $true -and $gameModeEnabled -eq $false) {
             $x3dStatus = 'Warning'
             $x3dActionable = $true
             $x3dBadge = '⚠ Game Mode Off'
-            $x3dSummary = 'Windows Game Mode is off; turn it on.'
-            $x3dHint = 'Enable Windows Game Mode for 3D V-Cache games.'
+            $x3dSummary = 'Windows Game Mode is off; turn it on for core parking.'
+            $x3dHint = 'Enable Windows Settings -> Gaming -> Game Mode (no BIOS edit).'
         }
-        elseif ($vcacheSvcRunning -eq $true) {
+        elseif ($vcacheProbed -and $vcacheSvcRunning -eq $true) {
             $x3dStatus = 'Active'
             $x3dActionable = $false
             $x3dBadge = '✓ Active'
-            $x3dSummary = '3D V-Cache gaming service is running smoothly.'
+            $x3dSummary = '3D V-Cache gaming service active (BIOS Auto = Driver).'
             $x3dHint = 'Keep Windows Game Mode and Balanced power on.'
         }
         else {
             $x3dStatus = 'Opportunity'
             $x3dActionable = $true
             $x3dBadge = '★ X3D Parking'
-            $x3dSummary = 'Set CPPC to Driver for faster gaming.'
-            $x3dHint = 'Enable AMD Chipset Driver and Windows Game Mode.'
+            $x3dSummary = 'Keep BIOS CPPC on Auto (or Driver) + AMD Chipset Driver.'
+            $x3dHint = 'BIOS Auto works automatically once AMD Chipset Driver is installed.'
         }
     }
     else {
@@ -653,18 +686,20 @@ function Get-Am5HardwareAdvisorReport {
     }
 
     $x3dDualCcdObj = [ordered]@{
-        id                   = 'x3d_dual_ccd_parking'
-        applicable           = [bool]$isDualCcdX3d
-        vcacheServiceStatus  = $vcacheSvcStatus
-        vcacheServiceRunning = $vcacheSvcRunning
-        gameModeEnabled      = $gameModeEnabled
-        recommendedCppcMode  = if ($isDualCcdX3d) { 'Driver' } else { 'Auto' }
-        status               = $x3dStatus
-        isActionable         = [bool]$x3dActionable
-        badgeText            = $x3dBadge
-        shortSummary         = $x3dSummary
-        biosPath             = $x3dBiosPath
-        actionHint           = $x3dHint
+        id                     = 'x3d_dual_ccd_parking'
+        applicable             = [bool]$isDualCcdX3d
+        vcacheServiceProbed    = [bool]$vcacheProbed
+        vcacheServiceInstalled = $vcacheSvcInstalled
+        vcacheServiceStatus    = $vcacheSvcStatus
+        vcacheServiceRunning   = $vcacheSvcRunning
+        gameModeEnabled        = $gameModeEnabled
+        recommendedCppcMode    = if ($isDualCcdX3d) { 'Auto (Driver)' } else { 'Auto' }
+        status                 = $x3dStatus
+        isActionable           = [bool]$x3dActionable
+        badgeText              = $x3dBadge
+        shortSummary           = $x3dSummary
+        biosPath               = $x3dBiosPath
+        actionHint             = $x3dHint
     }
 
     # ==========================================================================
@@ -1039,42 +1074,59 @@ function Get-Am5HardwareAdvisorReport {
         liveVerifyText   = $coVerifyText
     })
     if ($isDualCcdX3d) {
-        if ($vcacheSvcRunning -eq $false) {
+        $cppcStepTitle = '3D V-Cache Game Parking'
+        $cppcStepPlainTitle = '3D V-Cache Gaming'
+        $cppcStepPills = $cppcPills
+        $cppcTargetPill = 'Auto / Driver'
+        $cppcWhyShort = 'Keeps games running on your fast V-Cache cores.'
+
+        if ($vcacheProbed -and ($vcacheSvcStatus -eq 'Missing' -or $vcacheSvcInstalled -eq $false)) {
+            $cppcStepTitle = '3D V-Cache Chipset Driver'
+            $cppcStepPlainTitle = '3D V-Cache Gaming'
+            $cppcStepPills = @('Windows', 'AMD Chipset Driver')
+            $cppcTargetPill = 'AMD Chipset Driver'
+            $cppcWhyShort = 'Installs AMD 3D V-Cache service (BIOS Auto works automatically).'
+            $cppcVerifyStatus = 'Info'
+            $cppcVerifyText = 'Install in Windows'
+            $cppcPlainStatus = 'Install AMD Chipset Driver in Windows'
+            $cppcNeedsBios = $false
+        } elseif ($vcacheProbed -and $vcacheSvcInstalled -eq $true -and $vcacheSvcRunning -eq $false) {
+            $cppcStepTitle = '3D V-Cache Game Parking'
+            $cppcTargetPill = 'Auto (or Driver)'
             $cppcVerifyStatus = 'ActionNeeded'
-            $cppcVerifyText = 'Install Chipset Driver'
-            $cppcPlainStatus = 'Set to Driver in BIOS'
+            $cppcVerifyText = 'Set Auto / Driver'
+            $cppcPlainStatus = 'Set CPPC to Auto (or Driver) in BIOS'
             $cppcNeedsBios = $true
-        } elseif ($gameModeEnabled -eq $false) {
-            $cppcVerifyStatus = 'ActionNeeded'
+        } elseif ($vcacheProbed -and $vcacheSvcRunning -eq $true -and $gameModeEnabled -eq $false) {
+            $cppcStepPills = @('Windows Settings', 'Gaming', 'Game Mode')
+            $cppcTargetPill = 'Game Mode On'
+            $cppcVerifyStatus = 'Info'
             $cppcVerifyText = 'Enable Game Mode'
             $cppcPlainStatus = 'Turn on Windows Game Mode'
-            $cppcNeedsBios = $true
-        } elseif ($vcacheSvcRunning -eq $true) {
+            $cppcNeedsBios = $false
+        } elseif ($vcacheProbed -and $vcacheSvcRunning -eq $true) {
+            $cppcTargetPill = 'Auto / Driver'
             $cppcVerifyStatus = 'Verified'
             $cppcVerifyText = '✓ V-Cache Active'
             $cppcPlainStatus = 'Active'
             $cppcNeedsBios = $false
-        } elseif ($stateCompleted) {
-            $cppcVerifyStatus = 'Verified'
-            $cppcVerifyText = '✓ V-Cache Ready'
-            $cppcPlainStatus = 'Active'
-            $cppcNeedsBios = $false
         } else {
-            $cppcVerifyStatus = 'ActionNeeded'
-            $cppcVerifyText = 'Set in BIOS'
-            $cppcPlainStatus = 'Set to Driver in BIOS'
-            $cppcNeedsBios = $true
+            $cppcTargetPill = 'Auto / Driver'
+            $cppcVerifyStatus = if ($stateCompleted) { 'Verified' } else { 'Info' }
+            $cppcVerifyText = if ($stateCompleted) { '✓ V-Cache Ready' } else { 'Auto + AMD Driver' }
+            $cppcPlainStatus = if ($stateCompleted) { 'Active' } else { 'Keep BIOS Auto + AMD Chipset Driver' }
+            $cppcNeedsBios = $false
         }
         $biosChecklist.Add([ordered]@{
             stepNumber       = 4
             id               = 'cppc_driver'
-            title            = '3D V-Cache Game Parking'
-            plainTitle       = '3D V-Cache Gaming'
+            title            = $cppcStepTitle
+            plainTitle       = $cppcStepPlainTitle
             plainStatusText  = $cppcPlainStatus
             needsBiosChange  = [bool]$cppcNeedsBios
-            breadcrumbPills  = $cppcPills
-            targetValuePill  = 'Driver'
-            whyShort         = 'Keeps games running on your fast V-Cache cores.'
+            breadcrumbPills  = $cppcStepPills
+            targetValuePill  = $cppcTargetPill
+            whyShort         = $cppcWhyShort
             liveVerifyStatus = $cppcVerifyStatus
             liveVerifyText   = $cppcVerifyText
         })

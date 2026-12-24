@@ -90,10 +90,22 @@ namespace Undervolty.App
         public static HardwareAdvisorReport BuildReport(AppSnapshot snap, UiPreferences prefs)
         {
             bool allowLive = ShouldProbeLiveOs(snap);
-            return BuildReport(snap, prefs, allowLive);
+            return BuildReport(snap, prefs, allowLive, null, false, false, null);
         }
 
         public static HardwareAdvisorReport BuildReport(AppSnapshot snap, UiPreferences prefs, bool allowLiveOsProbes)
+        {
+            return BuildReport(snap, prefs, allowLiveOsProbes, null, false, false, null);
+        }
+
+        public static HardwareAdvisorReport BuildReport(
+            AppSnapshot snap,
+            UiPreferences prefs,
+            bool allowLiveOsProbes,
+            bool? mockVcacheProbed,
+            bool mockVcacheInstalled,
+            bool mockVcacheRunning,
+            bool? mockGameModeEnabled)
         {
             HardwareAdvisorReport report = new HardwareAdvisorReport();
             UndervoltyState state = (snap != null && snap.State != null) ? snap.State : new UndervoltyState();
@@ -216,10 +228,23 @@ namespace Undervolty.App
             bool vCacheInstalled = false;
             bool vCacheRunning = false;
             bool? gameModeEnabled = null;
-            if (isDualCcdX3d && allowLiveOsProbes)
+            if (isDualCcdX3d)
             {
-                vCacheProbed = true;
-                ProbeVCacheParkingLive(out vCacheInstalled, out vCacheRunning, out gameModeEnabled);
+                if (mockVcacheProbed.HasValue)
+                {
+                    vCacheProbed = mockVcacheProbed.Value;
+                    if (vCacheProbed)
+                    {
+                        vCacheInstalled = mockVcacheInstalled || mockVcacheRunning;
+                        vCacheRunning = mockVcacheRunning;
+                        gameModeEnabled = mockGameModeEnabled;
+                    }
+                }
+                else if (allowLiveOsProbes)
+                {
+                    vCacheProbed = true;
+                    ProbeVCacheParkingLive(out vCacheInstalled, out vCacheRunning, out gameModeEnabled);
+                }
             }
 
             // Populate top-level report summary fields
@@ -271,7 +296,7 @@ namespace Undervolty.App
             report.Unlocks.Add(BuildDdr5FabricUnlock(vendor, uclkMode, vddcrSocV, dimmCount, ramSpeedMts, isDualRank, expoActive, hasUclkPenalty, hasHighVsoc));
             if (isDualCcdX3d)
             {
-                report.Unlocks.Add(BuildX3dParkingUnlock(vendor, vCacheProbed, vCacheRunning, gameModeEnabled));
+                report.Unlocks.Add(BuildX3dParkingUnlock(vendor, vCacheProbed, vCacheInstalled, vCacheRunning, gameModeEnabled));
             }
             if (isZen5)
             {
@@ -642,6 +667,10 @@ namespace Undervolty.App
                     if (key != null)
                     {
                         object val = key.GetValue("AutoGameModeEnabled");
+                        if (val == null)
+                        {
+                            val = key.GetValue("AllowAutoGameMode");
+                        }
                         if (val != null)
                         {
                             int num = Convert.ToInt32(val, CultureInfo.InvariantCulture);
@@ -892,6 +921,7 @@ namespace Undervolty.App
         private static AdvisorUnlockItem BuildX3dParkingUnlock(
             string vendor,
             bool vCacheProbed,
+            bool vCacheInstalled,
             bool vCacheRunning,
             bool? gameModeEnabled)
         {
@@ -900,28 +930,36 @@ namespace Undervolty.App
             item.Title = "Dual-CCD 3D V-Cache Parking";
             item.BiosPath = ResolveCppcBiosPath(vendor);
 
-            if (vCacheProbed && !vCacheRunning)
+            if (vCacheProbed && !vCacheInstalled)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
                 item.IsActionable = true;
-                item.BadgeText = "⚠ Fix Parking";
-                item.ShortSummary = "3D V-Cache service stopped; games lose speed.";
-                item.ActionHint = "Install AMD Chipset Driver and set BIOS Driver.";
+                item.BadgeText = "⚠ Install AMD Driver";
+                item.ShortSummary = "AMD 3D V-Cache driver missing in Windows (BIOS Auto is fine).";
+                item.ActionHint = "Install AMD Chipset Driver in Windows — no BIOS edit needed.";
             }
-            else if (vCacheProbed && gameModeEnabled.HasValue && !gameModeEnabled.Value)
+            else if (vCacheProbed && vCacheInstalled && !vCacheRunning)
+            {
+                item.Status = AdvisorUnlockItem.StatusWarning;
+                item.IsActionable = true;
+                item.BadgeText = "⚠ Check CPPC Auto";
+                item.ShortSummary = "3D V-Cache service is installed but stopped.";
+                item.ActionHint = "Keep BIOS CPPC Preferred Cores on Auto (or Driver) and reboot.";
+            }
+            else if (vCacheProbed && vCacheRunning && gameModeEnabled.HasValue && !gameModeEnabled.Value)
             {
                 item.Status = AdvisorUnlockItem.StatusWarning;
                 item.IsActionable = true;
                 item.BadgeText = "⚠ Game Mode Off";
-                item.ShortSummary = "Windows Game Mode is off; turn it on.";
-                item.ActionHint = "Enable Windows Game Mode for 3D V-Cache games.";
+                item.ShortSummary = "Windows Game Mode is off; turn it on for core parking.";
+                item.ActionHint = "Enable Windows Settings -> Gaming -> Game Mode (no BIOS edit).";
             }
             else if (vCacheProbed && vCacheRunning)
             {
                 item.Status = AdvisorUnlockItem.StatusActive;
                 item.IsActionable = false;
                 item.BadgeText = "✓ Active";
-                item.ShortSummary = "3D V-Cache gaming service is running smoothly.";
+                item.ShortSummary = "3D V-Cache gaming service active (BIOS Auto = Driver).";
                 item.ActionHint = "Keep Windows Game Mode and Balanced power on.";
             }
             else
@@ -929,8 +967,8 @@ namespace Undervolty.App
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
                 item.IsActionable = true;
                 item.BadgeText = "★ X3D Parking";
-                item.ShortSummary = "Set CPPC to Driver for faster gaming.";
-                item.ActionHint = "Enable AMD Chipset Driver and Windows Game Mode.";
+                item.ShortSummary = "Keep BIOS CPPC on Auto (or Driver) + AMD Chipset Driver.";
+                item.ActionHint = "BIOS Auto works automatically once AMD Chipset Driver is installed.";
             }
             return item;
         }
@@ -1271,43 +1309,54 @@ namespace Undervolty.App
                 s4.Title = "3D V-Cache Game Parking";
                 s4.PlainTitle = "3D V-Cache Gaming";
                 s4.BreadcrumbPills = ResolveCppcBreadcrumbs(vendor);
-                s4.TargetValuePill = "Driver";
+                s4.TargetValuePill = "Auto / Driver";
                 s4.WhyShort = "Keeps games running on your fast V-Cache cores.";
 
-                if (report.VCacheServiceProbed && !report.VCacheServiceRunning)
+                if (report.VCacheServiceProbed && !report.VCacheServiceInstalled)
                 {
+                    s4.Title = "3D V-Cache Chipset Driver";
+                    s4.PlainTitle = "3D V-Cache Gaming";
+                    s4.BreadcrumbPills = new string[] { "Windows", "AMD Chipset Driver" };
+                    s4.TargetValuePill = "AMD Chipset Driver";
+                    s4.WhyShort = "Installs AMD 3D V-Cache service (BIOS Auto works automatically).";
+                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
+                    s4.LiveVerifyText = "Install in Windows";
+                    s4.PlainStatusText = "Install AMD Chipset Driver in Windows";
+                    s4.NeedsBiosChange = false;
+                }
+                else if (report.VCacheServiceProbed && report.VCacheServiceInstalled && !report.VCacheServiceRunning)
+                {
+                    s4.Title = "3D V-Cache Game Parking";
+                    s4.TargetValuePill = "Auto (or Driver)";
                     s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
-                    s4.LiveVerifyText = "Install Chipset Driver";
-                    s4.PlainStatusText = "Set to Driver in BIOS";
+                    s4.LiveVerifyText = "Set Auto / Driver";
+                    s4.PlainStatusText = "Set CPPC to Auto (or Driver) in BIOS";
                     s4.NeedsBiosChange = true;
                 }
-                else if (report.VCacheServiceProbed && report.WindowsGameModeEnabled.HasValue && !report.WindowsGameModeEnabled.Value)
+                else if (report.VCacheServiceProbed && report.VCacheServiceRunning && report.WindowsGameModeEnabled.HasValue && !report.WindowsGameModeEnabled.Value)
                 {
-                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
+                    s4.BreadcrumbPills = new string[] { "Windows Settings", "Gaming", "Game Mode" };
+                    s4.TargetValuePill = "Game Mode On";
+                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyInfo;
                     s4.LiveVerifyText = "Enable Game Mode";
                     s4.PlainStatusText = "Turn on Windows Game Mode";
-                    s4.NeedsBiosChange = true;
+                    s4.NeedsBiosChange = false;
                 }
                 else if (report.VCacheServiceProbed && report.VCacheServiceRunning)
                 {
+                    s4.TargetValuePill = "Auto / Driver";
                     s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
                     s4.LiveVerifyText = "✓ V-Cache Active";
                     s4.PlainStatusText = "Active";
                     s4.NeedsBiosChange = false;
                 }
-                else if (stateCompleted)
-                {
-                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyVerified;
-                    s4.LiveVerifyText = "✓ V-Cache Ready";
-                    s4.PlainStatusText = "Active";
-                    s4.NeedsBiosChange = false;
-                }
                 else
                 {
-                    s4.LiveVerifyStatus = OnboardingChecklistStep.VerifyActionNeeded;
-                    s4.LiveVerifyText = "Set in BIOS";
-                    s4.PlainStatusText = "Set to Driver in BIOS";
-                    s4.NeedsBiosChange = true;
+                    s4.TargetValuePill = "Auto / Driver";
+                    s4.LiveVerifyStatus = stateCompleted ? OnboardingChecklistStep.VerifyVerified : OnboardingChecklistStep.VerifyInfo;
+                    s4.LiveVerifyText = stateCompleted ? "✓ V-Cache Ready" : "Auto + AMD Driver";
+                    s4.PlainStatusText = stateCompleted ? "Active" : "Keep BIOS Auto + AMD Chipset Driver";
+                    s4.NeedsBiosChange = false;
                 }
                 report.OnboardingSteps.Add(s4);
             }
@@ -1369,9 +1418,9 @@ namespace Undervolty.App
 
         private static string ResolveCppcBiosPath(string vendor)
         {
-            if (vendor == "MSI") return "OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver";
-            if (vendor == "Gigabyte") return "Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver";
-            return "Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Driver";
+            if (vendor == "MSI") return "OC -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)";
+            if (vendor == "Gigabyte") return "Settings -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)";
+            return "Advanced -> AMD CBS -> SMU Common Options -> CPPC Dynamic Preferred Cores = Auto (or Driver)";
         }
 
         private static string ResolveCurveShaperBiosPath(string vendor)
