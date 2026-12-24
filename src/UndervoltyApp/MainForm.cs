@@ -151,6 +151,7 @@ namespace Undervolty.App
         // Tab 2 (Profiles & Cloud) controls
         private DoubleBufferedPanel _vaultActionCard;
         private PillButton _btnVaultSaveCurrent;
+        private PillButton _btnVaultView;
         private PillButton _btnVaultImport;
         private PillButton _btnVaultExport;
         private PillButton _btnVaultRefresh;
@@ -305,7 +306,7 @@ namespace Undervolty.App
                 return !IsExpertMode() &&
                     _profileVaultControl != null &&
                     _profileVaultControl.SimpleMode &&
-                    (!Visible || (_btnVaultImport != null && !_btnVaultImport.Visible && _cloudBackupsList != null && !_cloudBackupsList.Visible));
+                    (!Visible || (_btnVaultImport != null && _btnVaultImport.Visible && _btnVaultExport != null && !_btnVaultExport.Visible && _cloudBackupsList != null && !_cloudBackupsList.Visible));
             }
         }
 
@@ -3727,12 +3728,29 @@ namespace Undervolty.App
                 }
                 if (_btnVaultSaveCurrent != null)
                 {
-                    _btnVaultSaveCurrent.Text = "Save Current as Profile...";
-                    _btnVaultSaveCurrent.Location = new Point(412, 14);
-                    _btnVaultSaveCurrent.Size = new Size(198, 36);
+                    _btnVaultSaveCurrent.Text = "Save Current...";
+                    _btnVaultSaveCurrent.Location = new Point(382, 14);
+                    _btnVaultSaveCurrent.Size = new Size(136, 36);
                 }
-                if (_btnVaultImport != null) _btnVaultImport.Visible = true;
-                if (_btnVaultExport != null) _btnVaultExport.Visible = true;
+                if (_btnVaultView != null)
+                {
+                    _btnVaultView.Visible = true;
+                    _btnVaultView.Location = new Point(526, 14);
+                    _btnVaultView.Size = new Size(114, 36);
+                }
+                if (_btnVaultImport != null)
+                {
+                    _btnVaultImport.Visible = true;
+                    _btnVaultImport.Text = "Import / Code...";
+                    _btnVaultImport.Location = new Point(648, 14);
+                    _btnVaultImport.Size = new Size(138, 36);
+                }
+                if (_btnVaultExport != null)
+                {
+                    _btnVaultExport.Visible = true;
+                    _btnVaultExport.Location = new Point(794, 14);
+                    _btnVaultExport.Size = new Size(148, 36);
+                }
                 if (_btnVaultRefresh != null) _btnVaultRefresh.Visible = true;
 
                 if (_profileVaultControl != null)
@@ -3776,13 +3794,20 @@ namespace Undervolty.App
                     _vaultActionCard.Size = new Size(1040, 58);
                     _vaultActionCard.Invalidate();
                 }
+                if (_btnVaultImport != null)
+                {
+                    _btnVaultImport.Visible = true;
+                    _btnVaultImport.Text = "Import / Code...";
+                    _btnVaultImport.Location = new Point(676, 11);
+                    _btnVaultImport.Size = new Size(148, 36);
+                }
                 if (_btnVaultSaveCurrent != null)
                 {
                     _btnVaultSaveCurrent.Text = "+ Save Current Tune";
                     _btnVaultSaveCurrent.Location = new Point(834, 11);
                     _btnVaultSaveCurrent.Size = new Size(190, 36);
                 }
-                if (_btnVaultImport != null) _btnVaultImport.Visible = false;
+                if (_btnVaultView != null) _btnVaultView.Visible = false;
                 if (_btnVaultExport != null) _btnVaultExport.Visible = false;
                 if (_btnVaultRefresh != null) _btnVaultRefresh.Visible = false;
 
@@ -5355,21 +5380,30 @@ namespace Undervolty.App
             _tab2Panel.Controls.Add(_vaultActionCard);
 
             _btnVaultSaveCurrent = new PillButton();
-            _btnVaultSaveCurrent.Text = "Save Current as Profile...";
+            _btnVaultSaveCurrent.Text = "Save Current...";
             _btnVaultSaveCurrent.Font = _btnFont;
             _btnVaultSaveCurrent.IsPrimary = true;
             _btnVaultSaveCurrent.AccentColor = DarkTheme.AccentCyan;
-            _btnVaultSaveCurrent.Location = new Point(412, 14);
-            _btnVaultSaveCurrent.Size = new Size(198, 36);
+            _btnVaultSaveCurrent.Location = new Point(382, 14);
+            _btnVaultSaveCurrent.Size = new Size(136, 36);
             _btnVaultSaveCurrent.Click += OnSaveCurrentProfileClicked;
             _vaultActionCard.Controls.Add(_btnVaultSaveCurrent);
 
+            _btnVaultView = new PillButton();
+            _btnVaultView.Text = "View / QR...";
+            _btnVaultView.Font = _btnFont;
+            _btnVaultView.AccentColor = DarkTheme.AccentCyan;
+            _btnVaultView.Location = new Point(526, 14);
+            _btnVaultView.Size = new Size(114, 36);
+            _btnVaultView.Click += OnViewSelectedProfileClicked;
+            _vaultActionCard.Controls.Add(_btnVaultView);
+
             _btnVaultImport = new PillButton();
-            _btnVaultImport.Text = "Import File / Folder...";
+            _btnVaultImport.Text = "Import / Code...";
             _btnVaultImport.Font = _btnFont;
             _btnVaultImport.AccentColor = DarkTheme.AccentGreen;
-            _btnVaultImport.Location = new Point(618, 14);
-            _btnVaultImport.Size = new Size(168, 36);
+            _btnVaultImport.Location = new Point(648, 14);
+            _btnVaultImport.Size = new Size(138, 36);
             _btnVaultImport.Click += OnImportProfileClicked;
             _vaultActionCard.Controls.Add(_btnVaultImport);
 
@@ -5403,7 +5437,9 @@ namespace Undervolty.App
             _profileVaultControl.ProfileActionClicked += OnProfileRowActionClicked;
             _profileVaultControl.SelectedProfileChanged += delegate
             {
-                _btnVaultExport.Enabled = (_profileVaultControl.SelectedProfile != null);
+                bool hasSel = (_profileVaultControl.SelectedProfile != null);
+                _btnVaultExport.Enabled = hasSel;
+                if (_btnVaultView != null) _btnVaultView.Enabled = hasSel;
             };
             _tab2Panel.Controls.Add(_profileVaultControl);
 
@@ -5503,7 +5539,7 @@ namespace Undervolty.App
                     g,
                     subText,
                     _bodyFont,
-                    new Rectangle(2, 32, 816, 20),
+                    new Rectangle(2, 32, 662, 20),
                     subColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 return;
@@ -5517,7 +5553,7 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, bp, r, 10);
             }
 
-            TextRenderer.DrawText(g, "Named Profile Vault & Portable Importer", _sectionTitleFont, new Rectangle(16, 10, 386, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Profile Vault & Cross-PC Transfer", _sectionTitleFont, new Rectangle(16, 10, 356, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             SiliconVfModel vf = (_snapshot != null) ? _snapshot.SiliconModel : null;
             if (vf != null && vf.HasHistory)
             {
@@ -5526,11 +5562,11 @@ namespace Undervolty.App
                     "Zero-CO Sweet Spot: ~{0:F1} MHz • Mean 0 CO: ~{1:F1} MHz",
                     vf.SweetSpotZeroWeakestBclk,
                     vf.SweetSpotZeroMeanBclk);
-                TextRenderer.DrawText(g, sweetSub, _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, sweetSub, _smallFont, new Rectangle(16, 34, 356, 18), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             else
             {
-                TextRenderer.DrawText(g, "Save BCLK2 / BIOS variants, compare ops/s, or import portable tunes", _smallFont, new Rectangle(16, 34, 386, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "Inspect BIOS / QR, share 8-char PC codes, or import tunes", _smallFont, new Rectangle(16, 34, 356, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -5810,6 +5846,7 @@ namespace Undervolty.App
             _historyControl.Size = new Size(1040, 534);
             _historyControl.Visible = false;
             _historyControl.CopyBiosClicked += OnCopyHistoryBiosClicked;
+            _historyControl.ViewHistoryClicked += OnViewHistoryEntryClicked;
             _tab3Panel.Controls.Add(_historyControl);
         }
 
@@ -7604,7 +7641,9 @@ namespace Undervolty.App
 
             _profileVaultControl.SetProfiles(_snapshot.SavedProfiles, _snapshot.State.AllCoreOpsPerSec, activeAvg);
             _btnVaultSaveCurrent.Enabled = (isCompletedTab2 || _snapshot.State.IsSampleShowcase) && _snapshot.State.Cores.Count > 0;
-            _btnVaultExport.Enabled = (_profileVaultControl.SelectedProfile != null);
+            bool hasSelectedProf = (_profileVaultControl.SelectedProfile != null);
+            _btnVaultExport.Enabled = hasSelectedProf;
+            if (_btnVaultView != null) _btnVaultView.Enabled = hasSelectedProf;
 
             if (_snapshot.IsCloudShowcaseSynced && !_hasQueriedCloud && _snapshot.CloudProfiles != null && _snapshot.CloudProfiles.Count > 0)
             {
@@ -7747,7 +7786,18 @@ namespace Undervolty.App
 
             using (ImportSourceDialog dlg = new ImportSourceDialog(candidates))
             {
-                if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(dlg.SelectedPath))
+                if (dlg.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(dlg.TransferCodeText))
+                {
+                    ImportFromTransferCode(dlg.TransferCodeText);
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(dlg.SelectedPath))
                 {
                     return;
                 }
@@ -7765,29 +7815,189 @@ namespace Undervolty.App
                     return;
                 }
 
-                bool wasFresh = !_snapshot.State.HasState;
-                if (wasFresh && imported.MatchesLiveCpu)
+                FinishImportedProfile(imported, "file/folder", false);
+            }
+        }
+
+        private void ImportFromTransferCode(string rawCode)
+        {
+            if (_snapshot == null || string.IsNullOrEmpty(rawCode)) return;
+            string trimmed = rawCode.Trim();
+
+            if (trimmed.StartsWith("UV1:", StringComparison.OrdinalIgnoreCase))
+            {
+                SavedProfileEntry decoded;
+                string decErr;
+                if (!StateService.TryDecodeOfflineTransferCode(trimmed, _snapshot.LiveCpu, out decoded, out decErr) || decoded == null)
                 {
-                    DialogResult activateChoice = MessageBox.Show(
-                        this,
-                        string.Format(
-                            CultureInfo.InvariantCulture,
-                            "Imported '{0}' (Avg {1:F1} CO) into your Profile Vault.\n\nLoad it as your active tune now? (Nothing is applied to hardware until you approve UAC.)",
-                            imported.Name,
-                            imported.AvgCo),
-                        "Undervolty — Activate Imported Tune?",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question);
-                    if (activateChoice == DialogResult.Yes)
-                    {
-                        ActivateSavedProfileAsync(imported, 0);
-                        return;
-                    }
+                    SetVaultStatus(string.IsNullOrEmpty(decErr) ? "Invalid offline UV1:... transfer code." : decErr, DarkTheme.AccentRed);
+                    return;
                 }
 
-                RefreshData(false);
-                SelectTab(2);
+                string saveErr;
+                SavedProfileEntry saved = StateService.SaveProfileEntry(decoded, _snapshot.ProfilesDir, _snapshot.LiveCpu, out saveErr);
+                if (saved == null)
+                {
+                    SetVaultStatus(string.IsNullOrEmpty(saveErr) ? "Could not save imported offline profile." : saveErr, DarkTheme.AccentRed);
+                    return;
+                }
+
+                FinishImportedProfile(saved, "Offline Transfer Code", true);
+                return;
+            }
+
+            if (_cloudBusy)
+            {
+                SetVaultStatus("Cloud request already in progress — please wait a moment.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            string profilesDir = _snapshot.ProfilesDir;
+            CpuIdentity liveCpu = _snapshot.LiveCpu;
+            _cloudBusy = true;
+            SetVaultStatus("Claiming 8-char Cross-PC Transfer Code...", DarkTheme.AccentCyan);
+            BindTab2ProfilesAndCloud();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CloudVaultProfile claimed;
+                string normCode;
+                string claimErr;
+                bool ok = StateService.ClaimProfileFromCloudCode(trimmed, out claimed, out normCode, out claimErr);
+
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (IsDisposed) return;
+                            _cloudBusy = false;
+                            if (!ok || claimed == null)
+                            {
+                                BindTab2ProfilesAndCloud();
+                                SetVaultStatus(string.IsNullOrEmpty(claimErr) ? "Could not claim transfer code." : claimErr, DarkTheme.AccentRed);
+                                return;
+                            }
+
+                            string saveErr;
+                            SavedProfileEntry saved = StateService.RestoreCloudProfileToVault(claimed, profilesDir, liveCpu, out saveErr);
+                            if (saved == null)
+                            {
+                                BindTab2ProfilesAndCloud();
+                                SetVaultStatus(string.IsNullOrEmpty(saveErr) ? "Could not save claimed profile." : saveErr, DarkTheme.AccentRed);
+                                return;
+                            }
+
+                            FinishImportedProfile(saved, "Transfer Code " + normCode, true);
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void FinishImportedProfile(SavedProfileEntry imported, string sourceLabel, bool fromTransferCode)
+        {
+            if (imported == null || _snapshot == null) return;
+            bool wasFresh = !_snapshot.State.HasState;
+            if (wasFresh && imported.MatchesLiveCpu && !fromTransferCode)
+            {
+                DialogResult activateChoice = MessageBox.Show(
+                    this,
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Imported '{0}' (Avg {1:F1} CO) into your Profile Vault.\n\nLoad it as your active tune now? (Nothing is applied to hardware until you approve UAC.)",
+                        imported.Name,
+                        imported.AvgCo),
+                    "Undervolty — Activate Imported Tune?",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (activateChoice == DialogResult.Yes)
+                {
+                    ActivateSavedProfileAsync(imported, 0);
+                    return;
+                }
+            }
+
+            RefreshData(false);
+            SelectTab(2);
+            if (_profileVaultControl != null)
+            {
+                _profileVaultControl.SelectProfileById(imported.Id);
+            }
+
+            if (fromTransferCode)
+            {
+                if (imported.MatchesLiveCpu)
+                {
+                    SetVaultStatus(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Imported '{0}' via {1} — if this is a new motherboard, start with '+2 Safe' for VRM differences!",
+                            imported.Name,
+                            sourceLabel),
+                        DarkTheme.AccentGreen);
+                }
+                else
+                {
+                    SetVaultStatus(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Imported '{0}' via {1} (Other CPU) — click 'View / QR' to inspect BIOS values or phone QR.",
+                            imported.Name,
+                            sourceLabel),
+                        DarkTheme.AccentCyan);
+                }
+            }
+            else
+            {
                 SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Imported '{0}' into Profile Vault.", imported.Name), DarkTheme.AccentGreen);
+            }
+        }
+
+        private void OnViewSelectedProfileClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _profileVaultControl == null) return;
+            SavedProfileEntry sel = _profileVaultControl.SelectedProfile;
+            if (sel == null)
+            {
+                SetVaultStatus("Select a saved profile first to view BIOS values or QR.", DarkTheme.AccentAmber);
+                return;
+            }
+            OpenProfileInspector(sel, false);
+        }
+
+        private void OpenProfileInspector(SavedProfileEntry profile, bool allowSaveToProfiles)
+        {
+            if (profile == null) return;
+            string initVendor = (_snapshot != null && _snapshot.BiosGuide != null && !string.IsNullOrEmpty(_snapshot.BiosGuide.Vendor))
+                ? _snapshot.BiosGuide.Vendor
+                : ((_snapshot != null && _snapshot.LiveCpu != null) ? _snapshot.LiveCpu.MbVendor : "ASUS");
+
+            bool canSave = allowSaveToProfiles && _snapshot != null && !_snapshot.State.IsSampleShowcase;
+            Func<SavedProfileEntry, string> saveCallback = null;
+            if (canSave)
+            {
+                saveCallback = delegate(SavedProfileEntry p)
+                {
+                    string err;
+                    SavedProfileEntry saved = StateService.SaveProfileEntry(p, _snapshot.ProfilesDir, _snapshot.LiveCpu, out err);
+                    if (saved == null)
+                    {
+                        return string.IsNullOrEmpty(err) ? "Could not save profile to vault." : err;
+                    }
+                    RefreshData(false);
+                    SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Saved '{0}' from Tune History into Profile Vault.", saved.Name), DarkTheme.AccentGreen);
+                    return string.Empty;
+                };
+            }
+
+            using (ProfileInspectorDialog dlg = new ProfileInspectorDialog(profile, initVendor, canSave, saveCallback))
+            {
+                dlg.ShowDialog(this);
             }
         }
 
@@ -7831,6 +8041,11 @@ namespace Undervolty.App
         private void OnProfileRowActionClicked(object sender, SavedProfileActionEventArgs e)
         {
             if (e == null || e.Profile == null || _snapshot == null) return;
+            if (e.Action == SavedProfileRowAction.View)
+            {
+                OpenProfileInspector(e.Profile, false);
+                return;
+            }
             if (_snapshot.State.IsSampleShowcase)
             {
                 SetVaultStatus("Sample preview active — run or import a tune to manage profiles.", DarkTheme.AccentAmber);
@@ -8539,6 +8754,19 @@ namespace Undervolty.App
                 _btnCopyBios.ShowTransientFeedback("✓ Copied BIOS Values!", DarkTheme.AccentGreen, 1600);
             }
             SetStatusMessage("Copied per-core UEFI BIOS entry guide to clipboard.", DarkTheme.AccentGreen);
+        }
+
+        private void OnViewHistoryEntryClicked(object sender, HistoryCopyEventArgs e)
+        {
+            if (e == null || e.Entry == null) return;
+            CpuIdentity liveCpu = (_snapshot != null) ? _snapshot.LiveCpu : null;
+            SavedProfileEntry prof = StateService.BuildSavedProfileFromHistoryEntry(e.Entry, liveCpu);
+            if (prof == null)
+            {
+                SetStatusMessage("Selected history entry has no per-core CO offsets to inspect.", DarkTheme.AccentAmber);
+                return;
+            }
+            OpenProfileInspector(prof, true);
         }
 
         private void OnCopyHistoryBiosClicked(object sender, HistoryCopyEventArgs e)

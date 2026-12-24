@@ -448,6 +448,14 @@ namespace Undervolty.App
         Aborted
     }
 
+    public enum SavedProfileRowAction
+    {
+        View,
+        Load,
+        LoadSafePlus2,
+        Delete
+    }
+
     public sealed class SavedProfileEntry
     {
         public int SchemaVersion { get; set; }

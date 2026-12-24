@@ -993,7 +993,14 @@ namespace Undervolty.App
 
     public sealed class TuneHistoryControl : Control
     {
-        private struct RowCopyHit
+        private struct RowActionHit
+        {
+            public Rectangle Rect;
+            public RunHistoryEntry Entry;
+            public bool IsView;
+        }
+
+        private struct HistoryRowHit
         {
             public Rectangle Rect;
             public RunHistoryEntry Entry;
@@ -1004,12 +1011,14 @@ namespace Undervolty.App
         private readonly Font _cellFont;
         private readonly Font _monoFont;
         private readonly Font _btnFont;
-        private readonly List<RowCopyHit> _copyHits;
+        private readonly List<RowActionHit> _actionHits;
+        private readonly List<HistoryRowHit> _rowHits;
         private List<RunHistoryEntry> _entries;
         private int _hoverHit;
         private int _pressedHit;
 
         public event EventHandler<HistoryCopyEventArgs> CopyBiosClicked;
+        public event EventHandler<HistoryCopyEventArgs> ViewHistoryClicked;
 
         public TuneHistoryControl()
         {
@@ -1020,7 +1029,8 @@ namespace Undervolty.App
             _cellFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
             _monoFont = DarkTheme.CreateMonoFont(11f, FontStyle.Regular);
             _btnFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
-            _copyHits = new List<RowCopyHit>();
+            _actionHits = new List<RowActionHit>();
+            _rowHits = new List<HistoryRowHit>();
             _entries = new List<RunHistoryEntry>();
             _hoverHit = -1;
             _pressedHit = -1;
@@ -1037,9 +1047,9 @@ namespace Undervolty.App
         protected override void OnMouseMove(MouseEventArgs e)
         {
             int found = -1;
-            for (int i = 0; i < _copyHits.Count; i++)
+            for (int i = 0; i < _actionHits.Count; i++)
             {
-                if (_copyHits[i].Rect.Contains(e.Location))
+                if (_actionHits[i].Rect.Contains(e.Location))
                 {
                     found = i;
                     break;
@@ -1071,9 +1081,9 @@ namespace Undervolty.App
             if (e.Button == MouseButtons.Left)
             {
                 int found = -1;
-                for (int i = 0; i < _copyHits.Count; i++)
+                for (int i = 0; i < _actionHits.Count; i++)
                 {
-                    if (_copyHits[i].Rect.Contains(e.Location))
+                    if (_actionHits[i].Rect.Contains(e.Location))
                     {
                         found = i;
                         break;
@@ -1102,14 +1112,25 @@ namespace Undervolty.App
         {
             if (e.Button == MouseButtons.Left)
             {
-                for (int i = 0; i < _copyHits.Count; i++)
+                for (int i = 0; i < _actionHits.Count; i++)
                 {
-                    if (_copyHits[i].Rect.Contains(e.Location))
+                    if (_actionHits[i].Rect.Contains(e.Location))
                     {
-                        EventHandler<HistoryCopyEventArgs> handler = CopyBiosClicked;
-                        if (handler != null)
+                        if (_actionHits[i].IsView)
                         {
-                            handler(this, new HistoryCopyEventArgs(_copyHits[i].Entry));
+                            EventHandler<HistoryCopyEventArgs> viewHandler = ViewHistoryClicked;
+                            if (viewHandler != null)
+                            {
+                                viewHandler(this, new HistoryCopyEventArgs(_actionHits[i].Entry));
+                            }
+                        }
+                        else
+                        {
+                            EventHandler<HistoryCopyEventArgs> copyHandler = CopyBiosClicked;
+                            if (copyHandler != null)
+                            {
+                                copyHandler(this, new HistoryCopyEventArgs(_actionHits[i].Entry));
+                            }
                         }
                         return;
                     }
@@ -1118,12 +1139,33 @@ namespace Undervolty.App
             base.OnMouseClick(e);
         }
 
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                for (int i = 0; i < _rowHits.Count; i++)
+                {
+                    if (_rowHits[i].Rect.Contains(e.Location))
+                    {
+                        EventHandler<HistoryCopyEventArgs> viewHandler = ViewHistoryClicked;
+                        if (viewHandler != null)
+                        {
+                            viewHandler(this, new HistoryCopyEventArgs(_rowHits[i].Entry));
+                        }
+                        return;
+                    }
+                }
+            }
+            base.OnMouseDoubleClick(e);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            _copyHits.Clear();
+            _actionHits.Clear();
+            _rowHits.Clear();
 
             Rectangle card = new Rectangle(0, 0, Width - 1, Height - 1);
             using (SolidBrush bg = new SolidBrush(DarkTheme.BgCard))
@@ -1135,20 +1177,21 @@ namespace Undervolty.App
 
             string hdr = string.Format(CultureInfo.InvariantCulture, "Saved Local Tune History ({0})", _entries.Count);
             TextRenderer.DrawText(g, hdr, _titleFont, new Rectangle(16, 10, 420, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Click View / QR (or double-click a row) to inspect BIOS values, QR, or save to Profiles", _headerFont, new Rectangle(430, 11, Width - 446, 22), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             using (Pen div = new Pen(DarkTheme.Border, 1))
             {
                 g.DrawLine(div, 14, 38, Width - 14, 38);
             }
 
-            int xDate = 16, wDate = 114;
-            int xCpu = xDate + wDate, wCpu = 186;
-            int xProf = xCpu + wCpu, wProf = 90;
-            int xAvg = xProf + wProf, wAvg = 68;
-            int xMap = xAvg + wAvg, wMap = Math.Max(180, Width - (xAvg + wAvg) - 246);
-            int xSoak = xMap + wMap, wSoak = 64;
-            int xRank = xSoak + wSoak, wRank = 92;
-            int xAct = xRank + wRank, wAct = 78;
+            int xDate = 16, wDate = 112;
+            int xCpu = xDate + wDate, wCpu = 178;
+            int xProf = xCpu + wCpu, wProf = 86;
+            int xAvg = xProf + wProf, wAvg = 64;
+            int xMap = xAvg + wAvg, wMap = Math.Max(130, Width - (xAvg + wAvg) - 310);
+            int xSoak = xMap + wMap, wSoak = 58;
+            int xRank = xSoak + wSoak, wRank = 90;
+            int xAct = xRank + wRank, wAct = 148;
 
             Rectangle hdrBar = new Rectangle(14, 44, Width - 28, 24);
             using (SolidBrush hb = new SolidBrush(DarkTheme.BgInput))
@@ -1163,7 +1206,7 @@ namespace Undervolty.App
             DrawCol(g, "PER-CORE MAP", xMap, 44, wMap, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.Left);
             DrawCol(g, "SOAK", xSoak, 44, wSoak, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
             DrawCol(g, "RANK", xRank, 44, wRank, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.Left);
-            DrawCol(g, "BIOS", xAct, 44, wAct, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
+            DrawCol(g, "ACTIONS", xAct, 44, wAct, 24, _headerFont, DarkTheme.TextMuted, TextFormatFlags.HorizontalCenter);
 
             if (_entries.Count == 0)
             {
@@ -1183,11 +1226,14 @@ namespace Undervolty.App
             {
                 RunHistoryEntry item = _entries[i];
                 int ry = 72 + (i * rowH);
+                Rectangle rowBounds = new Rectangle(14, ry, Width - 28, rowH - 2);
+                _rowHits.Add(new HistoryRowHit { Rect = rowBounds, Entry = item });
+
                 if (i % 2 == 1)
                 {
                     using (SolidBrush alt = new SolidBrush(Color.FromArgb(14, 255, 255, 255)))
                     {
-                        DarkTheme.FillRoundedRect(g, alt, new Rectangle(14, ry, Width - 28, rowH - 2), 4);
+                        DarkTheme.FillRoundedRect(g, alt, rowBounds, 4);
                     }
                 }
 
@@ -1209,25 +1255,34 @@ namespace Undervolty.App
                 DrawCol(g, soakTxt, xSoak, ry, wSoak, rowH - 2, _cellFont, DarkTheme.TextSecondary, TextFormatFlags.HorizontalCenter);
                 DrawCol(g, rankTxt, xRank, ry, wRank - 4, rowH - 2, _cellFont, DarkTheme.AccentPurple, TextFormatFlags.Left);
 
-                Rectangle btnRect = new Rectangle(xAct + 4, ry + 4, wAct - 10, rowH - 10);
-                int hitIdx = _copyHits.Count;
-                _copyHits.Add(new RowCopyHit { Rect = btnRect, Entry = item });
-                bool hov = (_hoverHit == hitIdx);
-                bool prs = (_pressedHit == hitIdx);
-                Rectangle drawBtnRect = prs ? new Rectangle(btnRect.X, btnRect.Y + 1, btnRect.Width, btnRect.Height) : btnRect;
-                Color btnBg = prs
-                    ? DarkTheme.BlendColor(DarkTheme.AccentCyan, Color.Black, 0.22f)
-                    : (hov ? DarkTheme.AccentCyan : DarkTheme.BgElevated);
-                Color btnBd = (prs || hov) ? DarkTheme.AccentCyan : DarkTheme.BorderBright;
+                Rectangle viewRect = new Rectangle(xAct + 2, ry + 4, 72, rowH - 10);
+                DrawHistoryActionBtn(g, viewRect, "View / QR", DarkTheme.AccentCyan, item, true);
 
-                using (SolidBrush bb = new SolidBrush(btnBg))
-                using (Pen bp = new Pen(btnBd, 1))
-                {
-                    DarkTheme.FillRoundedRect(g, bb, drawBtnRect, 5);
-                    DarkTheme.DrawRoundedRect(g, bp, drawBtnRect, 5);
-                }
-                DarkTheme.DrawCenteredPillText(g, "Copy BIOS", _btnFont, drawBtnRect, (prs || hov) ? DarkTheme.BgCanvas : DarkTheme.TextPrimary);
+                Rectangle copyRect = new Rectangle(xAct + 78, ry + 4, 62, rowH - 10);
+                DrawHistoryActionBtn(g, copyRect, "Copy", DarkTheme.TextSecondary, item, false);
             }
+        }
+
+        private void DrawHistoryActionBtn(Graphics g, Rectangle btnRect, string label, Color accent, RunHistoryEntry item, bool isView)
+        {
+            int hitIdx = _actionHits.Count;
+            _actionHits.Add(new RowActionHit { Rect = btnRect, Entry = item, IsView = isView });
+            bool hov = (_hoverHit == hitIdx);
+            bool prs = (_pressedHit == hitIdx);
+            Rectangle drawBtnRect = prs ? new Rectangle(btnRect.X, btnRect.Y + 1, btnRect.Width, btnRect.Height) : btnRect;
+            Color btnBg = prs
+                ? DarkTheme.BlendColor(accent, Color.Black, 0.22f)
+                : (hov ? accent : (isView ? Color.FromArgb(24, accent) : DarkTheme.BgElevated));
+            Color btnBd = (prs || hov) ? accent : (isView ? Color.FromArgb(140, accent) : DarkTheme.BorderBright);
+            Color txtCol = (prs || hov) ? DarkTheme.BgCanvas : (isView ? accent : DarkTheme.TextPrimary);
+
+            using (SolidBrush bb = new SolidBrush(btnBg))
+            using (Pen bp = new Pen(btnBd, 1))
+            {
+                DarkTheme.FillRoundedRect(g, bb, drawBtnRect, 5);
+                DarkTheme.DrawRoundedRect(g, bp, drawBtnRect, 5);
+            }
+            DarkTheme.DrawCenteredPillText(g, label, _btnFont, drawBtnRect, txtCol);
         }
 
         private static void DrawCol(Graphics g, string text, int x, int y, int w, int h, Font font, Color color, TextFormatFlags align)
@@ -1247,13 +1302,6 @@ namespace Undervolty.App
             }
             base.Dispose(disposing);
         }
-    }
-
-    public enum SavedProfileRowAction
-    {
-        Load,
-        LoadSafePlus2,
-        Delete
     }
 
     public sealed class SavedProfileActionEventArgs : EventArgs
@@ -1397,6 +1445,50 @@ namespace Undervolty.App
             if (_scrollOffset < 0) _scrollOffset = 0;
 
             Invalidate();
+        }
+
+        public bool SelectProfileById(string profileId)
+        {
+            if (string.IsNullOrEmpty(profileId) || _profiles == null) return false;
+            for (int i = 0; i < _profiles.Count; i++)
+            {
+                if (string.Equals(_profiles[i].Id, profileId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _selectedIndex = i;
+                    int maxVis = GetMaxVisibleRows();
+                    if (_selectedIndex < _scrollOffset)
+                    {
+                        _scrollOffset = _selectedIndex;
+                    }
+                    else if (_selectedIndex >= _scrollOffset + maxVis)
+                    {
+                        _scrollOffset = Math.Max(0, _selectedIndex - maxVis + 1);
+                    }
+                    Invalidate();
+                    EventHandler<SavedProfileEntry> selHandler = SelectedProfileChanged;
+                    if (selHandler != null)
+                    {
+                        selHandler(this, SelectedProfile);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public bool HasEnabledActionForProfile(string profileId, SavedProfileRowAction action)
+        {
+            if (string.IsNullOrEmpty(profileId)) return false;
+            for (int i = 0; i < _actionHits.Count; i++)
+            {
+                ActionHit h = _actionHits[i];
+                if (h.Enabled && h.Action == action && h.Profile != null &&
+                    string.Equals(h.Profile.Id, profileId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private int GetMaxVisibleRows()
@@ -1545,6 +1637,39 @@ namespace Undervolty.App
             base.OnMouseClick(e);
         }
 
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                for (int i = 0; i < _actionHits.Count; i++)
+                {
+                    if (_actionHits[i].Rect.Contains(e.Location))
+                    {
+                        return;
+                    }
+                }
+                for (int i = 0; i < _rowHits.Count; i++)
+                {
+                    if (_rowHits[i].Rect.Contains(e.Location))
+                    {
+                        int idx = _rowHits[i].Index;
+                        if (idx >= 0 && idx < _profiles.Count)
+                        {
+                            _selectedIndex = idx;
+                            Invalidate();
+                            EventHandler<SavedProfileActionEventArgs> handler = ProfileActionClicked;
+                            if (handler != null)
+                            {
+                                handler(this, new SavedProfileActionEventArgs(_profiles[idx], SavedProfileRowAction.View));
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            base.OnMouseDoubleClick(e);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -1579,8 +1704,8 @@ namespace Undervolty.App
             }
 
             string hintTxt = _profiles.Count > GetMaxVisibleRows()
-                ? string.Format(CultureInfo.InvariantCulture, "Showing {0}-{1} of {2} (scroll)  •  Click row to select", _scrollOffset + 1, Math.Min(_profiles.Count, _scrollOffset + GetMaxVisibleRows()), _profiles.Count)
-                : "Click a row to select for Export  •  Use Load / +2 Safe to switch";
+                ? string.Format(CultureInfo.InvariantCulture, "Showing {0}-{1} of {2} (scroll)  •  Double-click or View to inspect", _scrollOffset + 1, Math.Min(_profiles.Count, _scrollOffset + GetMaxVisibleRows()), _profiles.Count)
+                : "Double-click or View to inspect / QR  •  Load / +2 Safe to switch";
             TextRenderer.DrawText(g, hintTxt, _subFont, new Rectangle(Width - 400, 11, 384, 22), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
             using (Pen div = new Pen(DarkTheme.Border, 1))
@@ -1590,13 +1715,13 @@ namespace Undervolty.App
 
             // Column layout (total 1040px wide, usable 14..1026)
             int xProf = 18, wProf = 278;
-            int xCpu = 300, wCpu = 94;
-            int xDepth = 398, wDepth = 84;
-            int xAvg = 486, wAvg = 68;
-            int xOps = 558, wOps = 142;
-            int xTemp = 704, wTemp = 62;
-            int xCloud = 770, wCloud = 78;
-            int xAct = 852, wAct = 172;
+            int xCpu = 298, wCpu = 84;
+            int xDepth = 386, wDepth = 80;
+            int xAvg = 470, wAvg = 64;
+            int xOps = 538, wOps = 136;
+            int xTemp = 678, wTemp = 56;
+            int xCloud = 738, wCloud = 68;
+            int xAct = 810, wAct = 216;
 
             Rectangle hdrBar = new Rectangle(14, 44, Width - 28, 24);
             using (SolidBrush hb = new SolidBrush(DarkTheme.BgInput))
@@ -1617,7 +1742,7 @@ namespace Undervolty.App
             {
                 TextRenderer.DrawText(
                     g,
-                    "No named profiles saved yet.\nClick 'Save Current as Profile...' to snapshot your active tune with BCLK / BIOS notes, or 'Import File / Folder...' to bring in a portable tune.",
+                    "No named profiles saved yet.\nClick 'Save Current...' to snapshot your active tune with BCLK / BIOS notes, or 'Import / Code...' to bring in a transfer code or portable tune.",
                     _subFont,
                     new Rectangle(30, 86, Width - 60, Height - 100),
                     DarkTheme.TextSecondary,
@@ -1700,7 +1825,7 @@ namespace Undervolty.App
                 // Col 2: CPU match badge
                 Color cpuBadgeCol = p.MatchesLiveCpu ? DarkTheme.AccentGreen : DarkTheme.AccentAmber;
                 string cpuBadgeTxt = p.MatchesLiveCpu ? "This CPU" : "Other CPU";
-                Rectangle cpuPill = new Rectangle(xCpu + 8, ry + 12, wCpu - 16, 22);
+                Rectangle cpuPill = new Rectangle(xCpu + 5, ry + 12, wCpu - 10, 22);
                 using (SolidBrush cpb = new SolidBrush(Color.FromArgb(30, cpuBadgeCol)))
                 using (Pen cpp = new Pen(Color.FromArgb(120, cpuBadgeCol), 1))
                 {
@@ -1782,20 +1907,22 @@ namespace Undervolty.App
                 // Col 7: Cloud Sync status
                 bool cloudSynced = !string.IsNullOrEmpty(p.CloudSyncedUtc);
                 Color cloudCol = cloudSynced ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
-                Rectangle cloudPill = new Rectangle(xCloud + 8, ry + 12, wCloud - 16, 22);
+                Rectangle cloudPill = new Rectangle(xCloud + 5, ry + 12, wCloud - 10, 22);
                 using (SolidBrush clb = new SolidBrush(Color.FromArgb(cloudSynced ? 32 : 18, cloudCol)))
                 {
                     DarkTheme.FillRoundedRect(g, clb, cloudPill, 5);
                 }
                 DarkTheme.DrawCenteredPillText(g, cloudSynced ? "Synced" : "Local", _badgeFont, cloudPill, cloudCol);
 
-                // Col 8: 1-click Load, +2 Safe, Del buttons
+                // Col 8: 1-click View (always enabled!), Load, +2 Safe, Del buttons
                 int btnY = ry + 10;
                 int btnH = 26;
-                Rectangle rLoad = new Rectangle(xAct, btnY, 48, btnH);
-                Rectangle rSafe = new Rectangle(xAct + 53, btnY, 64, btnH);
-                Rectangle rDel = new Rectangle(xAct + 122, btnY, 46, btnH);
+                Rectangle rView = new Rectangle(xAct, btnY, 46, btnH);
+                Rectangle rLoad = new Rectangle(xAct + 50, btnY, 46, btnH);
+                Rectangle rSafe = new Rectangle(xAct + 100, btnY, 64, btnH);
+                Rectangle rDel = new Rectangle(xAct + 168, btnY, 46, btnH);
 
+                DrawRowButton(g, rView, "View", DarkTheme.AccentCyan, p, SavedProfileRowAction.View, true);
                 DrawRowButton(g, rLoad, "Load", DarkTheme.AccentCyan, p, SavedProfileRowAction.Load, p.MatchesLiveCpu);
                 DrawRowButton(g, rSafe, "+2 Safe", DarkTheme.AccentGreen, p, SavedProfileRowAction.LoadSafePlus2, p.MatchesLiveCpu);
                 DrawRowButton(g, rDel, "Del", DarkTheme.AccentRed, p, SavedProfileRowAction.Delete, true);
@@ -1878,37 +2005,40 @@ namespace Undervolty.App
                     DarkTheme.DrawRoundedRect(g, bd, cardRect, 11);
                 }
 
-                // Right action region (width ~206px)
-                int rightZoneX = Width - 210;
+                // Right action region: always includes enabled View / QR (even for Other CPU!)
                 int btnY = ry + 18;
                 int btnH = 32;
-                Rectangle rDel = new Rectangle(Width - 88, btnY, 72, btnH);
+                Rectangle rDel = new Rectangle(Width - 82, btnY, 68, btnH);
+                int rightZoneX;
 
-                if (p.IsActiveMatch)
+                if (p.MatchesLiveCpu)
                 {
-                    Rectangle rInUse = new Rectangle(Width - 186, btnY, 90, btnH);
-                    using (SolidBrush ub = new SolidBrush(Color.FromArgb(24, DarkTheme.AccentGreen)))
-                    using (Pen up = new Pen(Color.FromArgb(100, DarkTheme.AccentGreen), 1))
+                    rightZoneX = Width - 286;
+                    Rectangle rView = new Rectangle(Width - 274, btnY, 88, btnH);
+                    DrawSimpleOutlineButton(g, rView, "View / QR", DarkTheme.AccentCyan, p, SavedProfileRowAction.View);
+
+                    if (p.IsActiveMatch)
                     {
-                        DarkTheme.FillRoundedRect(g, ub, rInUse, 7);
-                        DarkTheme.DrawRoundedRect(g, up, rInUse, 7);
+                        Rectangle rInUse = new Rectangle(Width - 178, btnY, 88, btnH);
+                        using (SolidBrush ub = new SolidBrush(Color.FromArgb(24, DarkTheme.AccentGreen)))
+                        using (Pen up = new Pen(Color.FromArgb(100, DarkTheme.AccentGreen), 1))
+                        {
+                            DarkTheme.FillRoundedRect(g, ub, rInUse, 7);
+                            DarkTheme.DrawRoundedRect(g, up, rInUse, 7);
+                        }
+                        DarkTheme.DrawCenteredPillText(g, "✓ In Use", _simpleBtnFont, rInUse, DarkTheme.AccentGreen);
                     }
-                    DarkTheme.DrawCenteredPillText(g, "✓ In Use", _simpleBtnFont, rInUse, DarkTheme.AccentGreen);
-                }
-                else if (p.MatchesLiveCpu)
-                {
-                    Rectangle rUse = new Rectangle(Width - 186, btnY, 90, btnH);
-                    DrawSimplePrimaryButton(g, rUse, "Use Tune", DarkTheme.AccentCyan, p, SavedProfileRowAction.Load);
+                    else
+                    {
+                        Rectangle rUse = new Rectangle(Width - 178, btnY, 88, btnH);
+                        DrawSimplePrimaryButton(g, rUse, "Use Tune", DarkTheme.AccentCyan, p, SavedProfileRowAction.Load);
+                    }
                 }
                 else
                 {
-                    TextRenderer.DrawText(
-                        g,
-                        "Different CPU",
-                        _simpleMetaFont,
-                        new Rectangle(Width - 196, btnY, 100, btnH),
-                        DarkTheme.TextMuted,
-                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                    rightZoneX = Width - 200;
+                    Rectangle rView = new Rectangle(Width - 186, btnY, 96, btnH);
+                    DrawSimpleOutlineButton(g, rView, "View / QR", DarkTheme.AccentCyan, p, SavedProfileRowAction.View);
                 }
 
                 DrawSimpleMutedButton(g, rDel, "Delete", p, SavedProfileRowAction.Delete);
@@ -1961,7 +2091,15 @@ namespace Undervolty.App
                 }
                 else
                 {
-                    metaLine = "Saved for " + FormatSimpleCpuShort(p.CpuName);
+                    string otherAvgStr = p.AvgCo > 0.05
+                        ? string.Format(CultureInfo.InvariantCulture, "+{0:F1}", p.AvgCo)
+                        : string.Format(CultureInfo.InvariantCulture, "{0:F1}", p.AvgCo);
+                    metaLine = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Saved for {0}  •  Avg {1} CO  •  {2:F1} MHz",
+                        FormatSimpleCpuShort(p.CpuName),
+                        otherAvgStr,
+                        p.BclkMhz > 0 ? p.BclkMhz : 100.0);
                 }
 
                 TextRenderer.DrawText(
@@ -1989,6 +2127,29 @@ namespace Undervolty.App
                     DarkTheme.TextMuted,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
+        }
+
+        private void DrawSimpleOutlineButton(Graphics g, Rectangle rect, string label, Color accent, SavedProfileEntry profile, SavedProfileRowAction action)
+        {
+            int hitIdx = _actionHits.Count;
+            _actionHits.Add(new ActionHit { Rect = rect, Profile = profile, Action = action, Enabled = true });
+            bool hov = (_hoverActionIndex == hitIdx);
+            bool prs = (_pressedActionIndex == hitIdx);
+            Rectangle drawRect = prs ? new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height) : rect;
+
+            Color bgCol = prs
+                ? DarkTheme.BlendColor(accent, Color.Black, 0.22f)
+                : (hov ? Color.FromArgb(46, accent) : Color.FromArgb(20, accent));
+            Color bdCol = (hov || prs) ? DarkTheme.BlendColor(accent, Color.White, 0.25f) : Color.FromArgb(165, accent);
+            Color txtCol = prs ? DarkTheme.BgCanvas : (hov ? Color.White : accent);
+
+            using (SolidBrush bb = new SolidBrush(bgCol))
+            using (Pen bp = new Pen(bdCol, hov ? 1.4f : 1.0f))
+            {
+                DarkTheme.FillRoundedRect(g, bb, drawRect, 7);
+                DarkTheme.DrawRoundedRect(g, bp, drawRect, 7);
+            }
+            DarkTheme.DrawCenteredPillText(g, label, _simpleBtnFont, drawRect, txtCol);
         }
 
         private void DrawSimplePrimaryButton(Graphics g, Rectangle rect, string label, Color accent, SavedProfileEntry profile, SavedProfileRowAction action)

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -50,7 +51,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v3.1.4";
+            if (v == null) return "v3.2.0";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -1276,6 +1277,7 @@ namespace Undervolty.App
                     snap.BiosGuide = ResolveVendorBiosGuide(snap.State.Hardware.MbVendor, snap.State.Hardware.MbName);
                 }
                 MarkActiveSavedProfile(snap);
+                EnsureCompletedStateInRunHistory(snap);
             }
             else
             {
@@ -4963,7 +4965,9 @@ namespace Undervolty.App
 
             string json = CreateSerializer().Serialize(payload);
             byte[] bodyBytes = new UTF8Encoding(false).GetBytes(json);
-            if (string.Equals(endpointSuffix, "save", StringComparison.OrdinalIgnoreCase) && bodyBytes.Length > MaxCloudSaveBytes)
+            if ((string.Equals(endpointSuffix, "save", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(endpointSuffix, "share", StringComparison.OrdinalIgnoreCase)) &&
+                bodyBytes.Length > MaxCloudSaveBytes)
             {
                 errorMsg = "Profile payload exceeds 24 KB Cloud Vault limit.";
                 return null;
@@ -4976,7 +4980,7 @@ namespace Undervolty.App
                 req.Method = "POST";
                 req.ContentType = "application/json; charset=utf-8";
                 req.Accept = "application/json";
-                req.UserAgent = "Undervolty/2.5.0";
+                req.UserAgent = "Undervolty/3.2.0";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.ContentLength = bodyBytes.Length;
@@ -5109,6 +5113,11 @@ namespace Undervolty.App
             payload["effectiveMaxTempC"] = effMaxTemp;
             payload["userSafetyAddCo"] = userSafetyAdd;
             payload["safetyBufferCo"] = safetyBuf;
+            string csSpecForCloud = ExtractCurveShaperSpec(profile);
+            if (!string.IsNullOrEmpty(csSpecForCloud))
+            {
+                payload["curveShaperSpec"] = StripLocalPathsForCloud(csSpecForCloud);
+            }
             payload["cores"] = coreArr.ToArray();
             return payload;
         }
@@ -5407,6 +5416,19 @@ namespace Undervolty.App
             state["progress"] = prog;
             state["cores"] = coresDict;
 
+            if (pl != null)
+            {
+                string csSpecRestored = StripLocalPathsForCloud(GetString(pl, "curveShaperSpec", string.Empty));
+                if (!string.IsNullOrEmpty(csSpecRestored))
+                {
+                    Dictionary<string, object> csDict = BuildCurveShaperStateDict(csSpecRestored);
+                    if (csDict != null)
+                    {
+                        state["curveShaper"] = csDict;
+                    }
+                }
+            }
+
             if (cp.AllCoreOpsPerSec.HasValue || cp.PeakTempC.HasValue)
             {
                 Dictionary<string, object> acb = new Dictionary<string, object>();
@@ -5497,6 +5519,1366 @@ namespace Undervolty.App
                 }
             }
             return restored;
+        }
+
+        private static string NormalizeCoMapKey(string coMap)
+        {
+            if (string.IsNullOrEmpty(coMap)) return string.Empty;
+            StringBuilder sb = new StringBuilder(coMap.Length);
+            for (int i = 0; i < coMap.Length; i++)
+            {
+                char ch = coMap[i];
+                if (!char.IsWhiteSpace(ch))
+                {
+                    sb.Append(char.ToUpperInvariant(ch));
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static void EnsureCompletedStateInRunHistory(AppSnapshot snap)
+        {
+            if (snap == null || snap.State == null || !snap.State.HasState || snap.State.IsSampleShowcase)
+            {
+                return;
+            }
+            if (!string.Equals(snap.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            if (snap.CpuMatch == null || !snap.CpuMatch.Matches)
+            {
+                return;
+            }
+            if (snap.State.Cores == null || snap.State.Cores.Count == 0)
+            {
+                return;
+            }
+
+            if (snap.RunHistory == null)
+            {
+                snap.RunHistory = new List<RunHistoryEntry>();
+            }
+
+            string stateCompletedUtc = !string.IsNullOrEmpty(snap.State.CompletedUtc)
+                ? snap.State.CompletedUtc
+                : snap.State.UpdatedUtc;
+            string stateCoMap = !string.IsNullOrEmpty(snap.State.CoSummary)
+                ? snap.State.CoSummary
+                : BuildCoSummaryFromCores(snap.State.Cores);
+            string normStateCo = NormalizeCoMapKey(stateCoMap);
+
+            DateTime stateDt;
+            bool hasStateDt = TryParseUtcTimestamp(stateCompletedUtc, out stateDt);
+            string stateCpuNorm = NormalizeWhitespace(snap.State.Hardware != null ? snap.State.Hardware.CpuName : string.Empty).ToUpperInvariant();
+            string stateCpuid8 = NormalizeCpuid8(snap.State.Hardware != null ? snap.State.Hardware.Cpuid : string.Empty);
+
+            for (int i = 0; i < snap.RunHistory.Count; i++)
+            {
+                RunHistoryEntry existing = snap.RunHistory[i];
+                if (existing == null) continue;
+
+                // Match 1: exact CompletedUtc (or within 2s parse tolerance)
+                if (!string.IsNullOrEmpty(stateCompletedUtc) && !string.IsNullOrEmpty(existing.CompletedUtc))
+                {
+                    if (string.Equals(stateCompletedUtc.Trim(), existing.CompletedUtc.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                    DateTime histDtExact;
+                    if (hasStateDt && TryParseUtcTimestamp(existing.CompletedUtc, out histDtExact) &&
+                        Math.Abs((stateDt - histDtExact).TotalSeconds) <= 2.0)
+                    {
+                        return;
+                    }
+                }
+
+                // Match 2: same CPU + same CO map within 5 minutes
+                string histCo = NormalizeCoMapKey(existing.CoMap);
+                if (!string.IsNullOrEmpty(normStateCo) && string.Equals(normStateCo, histCo, StringComparison.Ordinal))
+                {
+                    string histCpuNorm = NormalizeWhitespace(existing.CpuName).ToUpperInvariant();
+                    string histCpuid8 = NormalizeCpuid8(existing.Cpuid);
+                    bool sameCpu = (!string.IsNullOrEmpty(stateCpuid8) && !string.IsNullOrEmpty(histCpuid8))
+                        ? string.Equals(stateCpuid8, histCpuid8, StringComparison.OrdinalIgnoreCase)
+                        : string.Equals(stateCpuNorm, histCpuNorm, StringComparison.OrdinalIgnoreCase);
+
+                    if (sameCpu)
+                    {
+                        DateTime histDt;
+                        if (hasStateDt && TryParseUtcTimestamp(existing.CompletedUtc, out histDt))
+                        {
+                            if (Math.Abs((stateDt - histDt).TotalMinutes) <= 5.0)
+                            {
+                                return;
+                            }
+                        }
+                        else if (!hasStateDt)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            double sumCo = 0.0;
+            for (int i = 0; i < snap.State.Cores.Count; i++)
+            {
+                sumCo += snap.State.Cores[i].FinalRecommendedCo;
+            }
+            double avgCo = Math.Round(sumCo / snap.State.Cores.Count, 2);
+
+            RunHistoryEntry synth = new RunHistoryEntry();
+            synth.Id = "state-" + SanitizeProfileSlug(string.IsNullOrEmpty(stateCompletedUtc) ? "completed" : stateCompletedUtc);
+            synth.CompletedUtc = stateCompletedUtc ?? string.Empty;
+            synth.ProfileName = string.IsNullOrEmpty(snap.State.ProfileName) ? "Custom" : snap.State.ProfileName;
+            synth.UpgradedFromProfile = snap.State.UpgradedFromProfile ?? string.Empty;
+            synth.CpuName = (snap.State.Hardware != null && !string.IsNullOrEmpty(snap.State.Hardware.CpuName))
+                ? snap.State.Hardware.CpuName
+                : (snap.LiveCpu != null && !string.IsNullOrEmpty(snap.LiveCpu.CpuName) ? snap.LiveCpu.CpuName : "AMD Ryzen AM5");
+            synth.Cpuid = snap.State.Hardware != null ? (snap.State.Hardware.Cpuid ?? string.Empty) : string.Empty;
+            synth.PhysicalCores = (snap.State.Hardware != null && snap.State.Hardware.PhysicalCores > 0)
+                ? snap.State.Hardware.PhysicalCores
+                : snap.State.Cores.Count;
+            synth.AvgFinalCo = avgCo;
+            synth.CoMap = stateCoMap;
+            synth.SoakHours = snap.State.SoakHours;
+            if (snap.State.SiliconLottery != null)
+            {
+                synth.SiliconTier = snap.State.SiliconLottery.Tier ?? string.Empty;
+                synth.SiliconTopPercent = snap.State.SiliconLottery.TopPercent;
+            }
+            if (snap.State.Hardware != null && snap.State.Hardware.BclkMhz >= 95.0 && snap.State.Hardware.BclkMhz <= 120.0)
+            {
+                synth.BclkMhz = Math.Round(snap.State.Hardware.BclkMhz, 2);
+            }
+            if (snap.State.Hardware != null && snap.State.Hardware.TruePeakFmaxMhz > 0)
+            {
+                synth.TruePeakFmaxMhz = snap.State.Hardware.TruePeakFmaxMhz;
+            }
+            synth.PeakTempC = snap.State.PeakTempC;
+            if (snap.State.PboEnvelope != null && snap.State.PboEnvelope.Ppt.HasValue && snap.State.PboEnvelope.Ppt.Value > 0)
+            {
+                synth.PboPpt = snap.State.PboEnvelope.Ppt.Value;
+            }
+
+            snap.RunHistory.Insert(0, synth);
+        }
+
+        public static int[] ParseCoMapOffsets(string coMap)
+        {
+            if (string.IsNullOrEmpty(coMap))
+            {
+                return new int[0];
+            }
+            SortedDictionary<int, int> map = new SortedDictionary<int, int>();
+            string[] parts = coMap.Split(new char[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string token = parts[i].Trim();
+                int colon = token.IndexOf(':');
+                if (colon <= 0 || colon >= token.Length - 1) continue;
+                string keyPart = token.Substring(0, colon).Trim();
+                if (keyPart.Length > 1 && (keyPart[0] == 'C' || keyPart[0] == 'c'))
+                {
+                    keyPart = keyPart.Substring(1);
+                }
+                string valPart = token.Substring(colon + 1).Trim();
+                int coreIdx;
+                int coVal;
+                if (int.TryParse(keyPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out coreIdx) &&
+                    int.TryParse(valPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out coVal) &&
+                    coreIdx >= 0 && coreIdx < 64)
+                {
+                    map[coreIdx] = Math.Max(-60, Math.Min(30, coVal));
+                }
+            }
+            if (map.Count == 0)
+            {
+                return new int[0];
+            }
+            List<int> list = new List<int>(map.Count);
+            foreach (KeyValuePair<int, int> kv in map)
+            {
+                list.Add(kv.Value);
+            }
+            return list.ToArray();
+        }
+
+        public static int[] ExtractCoreOffsets(SavedProfileEntry profile)
+        {
+            if (profile == null) return new int[0];
+            IDictionary<string, object> rawState = profile.RawState;
+            if (rawState != null)
+            {
+                IDictionary<string, object> coresDict = GetDict(rawState, "cores");
+                if (coresDict != null && coresDict.Count > 0)
+                {
+                    int userSafetyAdd = ClampSafetyMargin(GetInt(rawState, "userSafetyAddCo", 0));
+                    SortedDictionary<int, int> ordered = new SortedDictionary<int, int>();
+                    foreach (KeyValuePair<string, object> kv in coresDict)
+                    {
+                        IDictionary<string, object> cd = kv.Value as IDictionary<string, object>;
+                        if (cd == null) continue;
+                        int idx;
+                        if (!int.TryParse(kv.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
+                        {
+                            idx = GetInt(cd, "logicalCore", -1);
+                        }
+                        if (idx < 0 || idx >= 64) continue;
+                        int? discVal = GetNullableInt(cd, "discoveredFinalCo");
+                        int? finVal = GetNullableInt(cd, "finalRecommendedCo");
+                        int adj = ClampCoreAdjust(GetInt(cd, "userAdjustCo", 0));
+                        int eff;
+                        if (discVal.HasValue)
+                        {
+                            eff = ResolveEffectiveCo(discVal.Value, userSafetyAdd, adj);
+                        }
+                        else if (finVal.HasValue)
+                        {
+                            eff = finVal.Value;
+                        }
+                        else
+                        {
+                            eff = 0;
+                        }
+                        ordered[idx] = Math.Max(-60, Math.Min(30, eff));
+                    }
+                    if (ordered.Count > 0)
+                    {
+                        List<int> list = new List<int>(ordered.Count);
+                        foreach (KeyValuePair<int, int> kv in ordered)
+                        {
+                            list.Add(kv.Value);
+                        }
+                        return list.ToArray();
+                    }
+                }
+            }
+            return ParseCoMapOffsets(profile.CoSummary);
+        }
+
+        public static string ExtractCurveShaperSpec(SavedProfileEntry profile)
+        {
+            if (profile == null || profile.RawState == null) return string.Empty;
+            IDictionary<string, object> cs = GetDict(profile.RawState, "curveShaper");
+            if (cs != null)
+            {
+                string spec = GetString(cs, "spec", string.Empty).Trim();
+                if (!string.IsNullOrEmpty(spec) && HasNonZeroCurveShaperMargin(spec))
+                {
+                    return spec;
+                }
+            }
+            string flatSpec = GetString(profile.RawState, "curveShaperSpec", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(flatSpec) && HasNonZeroCurveShaperMargin(flatSpec))
+            {
+                return flatSpec;
+            }
+            return string.Empty;
+        }
+
+        private static bool HasNonZeroCurveShaperMargin(string csSpec)
+        {
+            if (string.IsNullOrEmpty(csSpec)) return false;
+            MatchCollection mc = Regex.Matches(csSpec, @"-?\d+");
+            for (int i = 0; i < mc.Count; i++)
+            {
+                int val;
+                if (int.TryParse(mc[i].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) && val != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void ParseCurveShaperHighMax(string csSpec, out int highVal, out int maxVal)
+        {
+            highVal = 0;
+            maxVal = 0;
+            if (string.IsNullOrEmpty(csSpec)) return;
+            string[] entries = csSpec.Split(new char[] { ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < entries.Length; i++)
+            {
+                string entry = entries[i].Trim();
+                int colon = entry.IndexOf(':');
+                if (colon <= 0 || colon >= entry.Length - 1) continue;
+                string band = entry.Substring(0, colon).Trim();
+                string[] nums = entry.Substring(colon + 1).Split(',');
+                int bandVal = 0;
+                for (int j = nums.Length - 1; j >= 0; j--)
+                {
+                    int n;
+                    if (int.TryParse(nums[j].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n != 0)
+                    {
+                        bandVal = Math.Max(-30, Math.Min(30, n));
+                        break;
+                    }
+                }
+                if (string.Equals(band, "high", StringComparison.OrdinalIgnoreCase))
+                {
+                    highVal = bandVal;
+                }
+                else if (string.Equals(band, "max", StringComparison.OrdinalIgnoreCase))
+                {
+                    maxVal = bandVal;
+                }
+            }
+        }
+
+        public static string FormatCompactCurveShaperQueryParam(string csSpec)
+        {
+            if (string.IsNullOrEmpty(csSpec)) return string.Empty;
+            int highVal;
+            int maxVal;
+            ParseCurveShaperHighMax(csSpec, out highVal, out maxVal);
+            List<string> parts = new List<string>();
+            if (highVal != 0)
+            {
+                parts.Add("H" + FormatSigned(highVal));
+            }
+            if (maxVal != 0)
+            {
+                parts.Add("M" + FormatSigned(maxVal));
+            }
+            return string.Join(",", parts.ToArray());
+        }
+
+        public static string FormatCurveShaperDisplaySummary(string csSpec)
+        {
+            if (string.IsNullOrEmpty(csSpec)) return string.Empty;
+            int highVal;
+            int maxVal;
+            ParseCurveShaperHighMax(csSpec, out highVal, out maxVal);
+            List<string> parts = new List<string>();
+            if (highVal != 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "High Freq {0}", FormatSigned(highVal)));
+            }
+            if (maxVal != 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "Max Freq {0}", FormatSigned(maxVal)));
+            }
+            if (parts.Count == 0)
+            {
+                return csSpec;
+            }
+            return string.Join("  •  ", parts.ToArray());
+        }
+
+        public static Dictionary<string, object> BuildCurveShaperStateDict(string csSpec)
+        {
+            string clean = (csSpec ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(clean) || !HasNonZeroCurveShaperMargin(clean))
+            {
+                return null;
+            }
+            int highVal;
+            int maxVal;
+            ParseCurveShaperHighMax(clean, out highVal, out maxVal);
+            Dictionary<string, object> cs = new Dictionary<string, object>();
+            cs["tuned"] = true;
+            cs["spec"] = clean;
+            cs["highFreqFinal"] = highVal;
+            cs["maxFreqFinal"] = maxVal;
+            return cs;
+        }
+
+        public static string NormalizeBiosVendorCode(string vendorOrCode)
+        {
+            string v = (vendorOrCode ?? string.Empty).Trim().ToUpperInvariant();
+            if (v == "A" || v.IndexOf("ASUS", StringComparison.Ordinal) >= 0) return "A";
+            if (v == "M" || v.IndexOf("MSI", StringComparison.Ordinal) >= 0 || v.IndexOf("MICRO-STAR", StringComparison.Ordinal) >= 0) return "M";
+            if (v == "G" || v.IndexOf("GIGABYTE", StringComparison.Ordinal) >= 0 || v.IndexOf("AORUS", StringComparison.Ordinal) >= 0) return "G";
+            if (v == "R" || v.IndexOf("ASROCK", StringComparison.Ordinal) >= 0) return "R";
+            return "X";
+        }
+
+        public static BiosGuideInfo ResolveVendorBiosGuideByCode(string vendorCode)
+        {
+            string c = NormalizeBiosVendorCode(vendorCode);
+            if (c == "A") return ResolveVendorBiosGuide("ASUS", string.Empty);
+            if (c == "M") return ResolveVendorBiosGuide("MSI", string.Empty);
+            if (c == "G") return ResolveVendorBiosGuide("Gigabyte", string.Empty);
+            if (c == "R") return ResolveVendorBiosGuide("ASRock", string.Empty);
+            return ResolveVendorBiosGuide(string.Empty, string.Empty);
+        }
+
+        public static string ExtractShortCpuTag(string cpuName)
+        {
+            if (string.IsNullOrEmpty(cpuName)) return string.Empty;
+            Match m = Regex.Match(cpuName, @"\b(\d{4}[A-Za-z0-9]{0,4})\b");
+            if (m.Success)
+            {
+                return m.Groups[1].Value.ToUpperInvariant();
+            }
+            string cleaned = cpuName.Replace("AMD ", string.Empty)
+                .Replace("Ryzen ", string.Empty)
+                .Replace("Processor", string.Empty)
+                .Trim();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < cleaned.Length && sb.Length < 12; i++)
+            {
+                char ch = cleaned[i];
+                if (char.IsLetterOrDigit(ch) || ch == '-' || ch == '_')
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static SavedProfileEntry BuildSavedProfileFromHistoryEntry(RunHistoryEntry entry)
+        {
+            return BuildSavedProfileFromHistoryEntry(entry, GetLiveCpuIdentity());
+        }
+
+        public static SavedProfileEntry BuildSavedProfileFromHistoryEntry(RunHistoryEntry entry, CpuIdentity liveCpu)
+        {
+            if (entry == null) return null;
+            int[] offsets = ParseCoMapOffsets(entry.CoMap);
+            if (offsets.Length == 0)
+            {
+                return null;
+            }
+
+            int physCores = entry.PhysicalCores > 0 ? entry.PhysicalCores : offsets.Length;
+            int ccds = physCores >= 12 ? 2 : 1;
+            string cpuName = string.IsNullOrEmpty(entry.CpuName) ? "AMD Ryzen AM5" : NormalizeWhitespace(entry.CpuName);
+            bool isX3d = cpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0;
+            double bclk = (entry.BclkMhz.HasValue && entry.BclkMhz.Value >= 95.0 && entry.BclkMhz.Value <= 120.0)
+                ? Math.Round(entry.BclkMhz.Value, 2)
+                : 100.0;
+            string tuningProf = string.IsNullOrEmpty(entry.ProfileName) ? "Custom" : entry.ProfileName.Trim();
+            string utcStamp = !string.IsNullOrEmpty(entry.CompletedUtc)
+                ? entry.CompletedUtc
+                : DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+
+            int maxCo = offsets[0];
+            Dictionary<string, object> coresDict = new Dictionary<string, object>();
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                int co = offsets[i];
+                if (co > maxCo) maxCo = co;
+
+                int ccdIdx = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                Dictionary<string, object> cm = new Dictionary<string, object>();
+                cm["logicalCore"] = i;
+                cm["physicalSlot"] = i;
+                cm["ccd"] = ccdIdx;
+                cm["cppcPerfRank"] = 0;
+                cm["discoveredFinalCo"] = co;
+                cm["userAdjustCo"] = 0;
+                cm["finalRecommendedCo"] = co;
+                coresDict[i.ToString(CultureInfo.InvariantCulture)] = cm;
+            }
+
+            int coMax = (bclk > 100.5 || maxCo > 5) ? Math.Min(30, Math.Max(15, maxCo)) : 5;
+            Dictionary<string, object> hw = new Dictionary<string, object>();
+            hw["cpuName"] = cpuName;
+            hw["cpuid"] = entry.Cpuid ?? string.Empty;
+            hw["physicalCores"] = physCores;
+            hw["logicalThreads"] = physCores * 2;
+            hw["ccds"] = ccds;
+            hw["isX3d"] = isX3d;
+            hw["bclkMhz"] = bclk;
+            hw["mbVendor"] = string.Empty;
+            hw["mbName"] = "AM5 Motherboard";
+            hw["effectiveMaxTempC"] = 92.0;
+            hw["coMax"] = coMax;
+            if (entry.TruePeakFmaxMhz.HasValue && entry.TruePeakFmaxMhz.Value > 0)
+            {
+                hw["truePeakFmaxMhz"] = entry.TruePeakFmaxMhz.Value;
+                hw["initialFmaxMhz"] = entry.TruePeakFmaxMhz.Value;
+            }
+
+            Dictionary<string, object> pbo = new Dictionary<string, object>();
+            pbo["selectedName"] = (entry.PboPpt.HasValue && entry.PboPpt.Value > 0)
+                ? string.Format(CultureInfo.InvariantCulture, "Manual_{0}W", entry.PboPpt.Value)
+                : "BIOS_Current";
+            pbo["ppt"] = (entry.PboPpt.HasValue && entry.PboPpt.Value > 0) ? (object)entry.PboPpt.Value : null;
+            pbo["tdc"] = null;
+            pbo["edc"] = null;
+            pbo["fmaxMhz"] = (entry.TruePeakFmaxMhz.HasValue && entry.TruePeakFmaxMhz.Value > 0) ? (object)entry.TruePeakFmaxMhz.Value : null;
+
+            Dictionary<string, object> prog = new Dictionary<string, object>();
+            prog["phaseIndex"] = 8;
+            prog["totalPhases"] = 8;
+            prog["percentComplete"] = 100.0;
+            prog["activeStageLabel"] = "Archived Tune History";
+
+            string shortTag = ExtractShortCpuTag(cpuName);
+            string displayName = !string.IsNullOrEmpty(shortTag)
+                ? string.Format(CultureInfo.InvariantCulture, "{0} — {1} ({2:F1} MHz)", shortTag, tuningProf, bclk)
+                : string.Format(CultureInfo.InvariantCulture, "{0} ({1:F1} MHz)", tuningProf, bclk);
+            string slugSeed = !string.IsNullOrEmpty(entry.Id) ? (displayName + "-" + entry.Id) : displayName;
+            string slug = SanitizeProfileSlug(slugSeed);
+
+            Dictionary<string, object> rawState = new Dictionary<string, object>();
+            rawState["schemaVersion"] = 2;
+            rawState["status"] = "COMPLETED";
+            rawState["simulated"] = false;
+            rawState["profileName"] = tuningProf;
+            rawState["currentPhase"] = "Phase7_FinalBenchmarkAndReport";
+            rawState["completedUtc"] = utcStamp;
+            rawState["updatedUtc"] = utcStamp;
+            rawState["safetyBufferCo"] = 2;
+            rawState["userSafetyAddCo"] = 0;
+            rawState["activeProfileId"] = slug;
+            rawState["activeProfileName"] = displayName;
+            rawState["hardware"] = hw;
+            rawState["pboEnvelope"] = pbo;
+            rawState["progress"] = prog;
+            rawState["cores"] = coresDict;
+
+            if (entry.PeakTempC.HasValue && entry.PeakTempC.Value > 0.0)
+            {
+                Dictionary<string, object> acb = new Dictionary<string, object>();
+                acb["peakTempC"] = entry.PeakTempC.Value;
+                Dictionary<string, object> fb = new Dictionary<string, object>();
+                fb["allCoreBench"] = acb;
+                rawState["finalBench"] = fb;
+            }
+            if (!string.IsNullOrEmpty(entry.SiliconTier) || entry.SiliconTopPercent.HasValue)
+            {
+                Dictionary<string, object> sl = new Dictionary<string, object>();
+                sl["tier"] = entry.SiliconTier ?? string.Empty;
+                if (entry.SiliconTopPercent.HasValue)
+                {
+                    sl["topPercent"] = entry.SiliconTopPercent.Value;
+                    sl["percentile"] = Math.Max(1, Math.Min(99, 100 - (int)Math.Round(entry.SiliconTopPercent.Value)));
+                }
+                rawState["siliconLottery"] = sl;
+            }
+
+            string notes = entry.SoakHours > 0.0
+                ? string.Format(CultureInfo.InvariantCulture, "From Tune History ({0} • {1:F2}h soak)", FormatShortUtc(utcStamp), entry.SoakHours)
+                : string.Format(CultureInfo.InvariantCulture, "From Tune History ({0})", FormatShortUtc(utcStamp));
+
+            Dictionary<string, object> doc = BuildSavedProfileDocument(
+                rawState,
+                slug,
+                displayName,
+                notes,
+                bclk,
+                utcStamp,
+                string.Empty);
+
+            return ParseSavedProfileDict(doc, string.Empty, liveCpu ?? GetLiveCpuIdentity());
+        }
+
+        private static string ResolveUniqueProfileSlug(string profilesDir, string preferredSlug)
+        {
+            string baseSlug = SanitizeProfileSlug(preferredSlug);
+            if (string.IsNullOrEmpty(profilesDir)) return baseSlug;
+            string candidatePath = ResolveSafeProfilePath(profilesDir, baseSlug);
+            if (string.IsNullOrEmpty(candidatePath) || !File.Exists(candidatePath))
+            {
+                return baseSlug;
+            }
+            for (int n = 2; n <= 99; n++)
+            {
+                string suffix = "-" + n.ToString(CultureInfo.InvariantCulture);
+                int maxBase = 63 - suffix.Length;
+                string stem = baseSlug.Length > maxBase ? baseSlug.Substring(0, maxBase).TrimEnd('-') : baseSlug;
+                string cand = SanitizeProfileSlug(stem + suffix);
+                string p = ResolveSafeProfilePath(profilesDir, cand);
+                if (!string.IsNullOrEmpty(p) && !File.Exists(p))
+                {
+                    return cand;
+                }
+            }
+            return baseSlug;
+        }
+
+        private static Dictionary<string, object> EnsureRawStateForProfile(SavedProfileEntry profile)
+        {
+            if (profile == null) return null;
+            if (profile.RawState != null && GetDict(profile.RawState, "cores") != null)
+            {
+                Dictionary<string, object> copy = new Dictionary<string, object>(profile.RawState);
+                return copy;
+            }
+
+            int[] offsets = ExtractCoreOffsets(profile);
+            if (offsets.Length == 0) return null;
+
+            int physCores = profile.PhysicalCores > 0 ? profile.PhysicalCores : offsets.Length;
+            int ccds = Math.Max(1, profile.Ccds > 0 ? profile.Ccds : (physCores >= 12 ? 2 : 1));
+            double bclk = (profile.BclkMhz >= 95.0 && profile.BclkMhz <= 120.0) ? Math.Round(profile.BclkMhz, 2) : 100.0;
+            int maxCo = offsets[0];
+            Dictionary<string, object> coresDict = new Dictionary<string, object>();
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                int co = offsets[i];
+                if (co > maxCo) maxCo = co;
+                Dictionary<string, object> cm = new Dictionary<string, object>();
+                cm["logicalCore"] = i;
+                cm["physicalSlot"] = i;
+                cm["ccd"] = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                cm["cppcPerfRank"] = 0;
+                cm["discoveredFinalCo"] = co;
+                cm["userAdjustCo"] = 0;
+                cm["finalRecommendedCo"] = co;
+                coresDict[i.ToString(CultureInfo.InvariantCulture)] = cm;
+            }
+
+            Dictionary<string, object> hw = new Dictionary<string, object>();
+            hw["cpuName"] = string.IsNullOrEmpty(profile.CpuName) ? "AMD Ryzen AM5" : profile.CpuName;
+            hw["cpuid"] = profile.Cpuid ?? string.Empty;
+            hw["physicalCores"] = physCores;
+            hw["logicalThreads"] = physCores * 2;
+            hw["ccds"] = ccds;
+            hw["isX3d"] = profile.IsX3d;
+            hw["bclkMhz"] = bclk;
+            hw["mbVendor"] = string.Empty;
+            hw["mbName"] = "AM5 Motherboard";
+            hw["effectiveMaxTempC"] = 92.0;
+            hw["coMax"] = (bclk > 100.5 || maxCo > 5) ? Math.Min(30, Math.Max(15, maxCo)) : 5;
+
+            Dictionary<string, object> pbo = new Dictionary<string, object>();
+            pbo["selectedName"] = string.IsNullOrEmpty(profile.PboMode) ? "BIOS_Current" : profile.PboMode;
+            pbo["ppt"] = profile.PboPpt.HasValue ? (object)profile.PboPpt.Value : null;
+            pbo["tdc"] = profile.PboTdc.HasValue ? (object)profile.PboTdc.Value : null;
+            pbo["edc"] = profile.PboEdc.HasValue ? (object)profile.PboEdc.Value : null;
+            pbo["fmaxMhz"] = profile.FmaxMhz.HasValue ? (object)profile.FmaxMhz.Value : null;
+
+            string utc = string.IsNullOrEmpty(profile.SavedUtc)
+                ? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                : profile.SavedUtc;
+
+            Dictionary<string, object> state = new Dictionary<string, object>();
+            state["schemaVersion"] = 2;
+            state["status"] = "COMPLETED";
+            state["simulated"] = false;
+            state["profileName"] = string.IsNullOrEmpty(profile.TuningProfile) ? "Custom" : profile.TuningProfile;
+            state["currentPhase"] = "Phase7_FinalBenchmarkAndReport";
+            state["completedUtc"] = utc;
+            state["updatedUtc"] = utc;
+            state["safetyBufferCo"] = 2;
+            state["userSafetyAddCo"] = 0;
+            state["hardware"] = hw;
+            state["pboEnvelope"] = pbo;
+            state["cores"] = coresDict;
+            return state;
+        }
+
+        public static SavedProfileEntry SaveProfileEntry(
+            SavedProfileEntry profile,
+            string profilesDir,
+            CpuIdentity liveCpu,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (profile == null)
+            {
+                errorMsg = "No profile provided to save.";
+                return null;
+            }
+            if (string.IsNullOrEmpty(profilesDir))
+            {
+                errorMsg = "Profiles directory is not configured.";
+                return null;
+            }
+
+            Dictionary<string, object> rawState = EnsureRawStateForProfile(profile);
+            if (rawState == null)
+            {
+                errorMsg = "Profile does not contain valid per-core Curve Optimizer data.";
+                return null;
+            }
+
+            string preferredSlug = !string.IsNullOrEmpty(profile.Id)
+                ? profile.Id
+                : SanitizeProfileSlug(profile.Name);
+            string finalSlug = ResolveUniqueProfileSlug(profilesDir, preferredSlug);
+            string targetPath = ResolveSafeProfilePath(profilesDir, finalSlug);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                errorMsg = "Could not build a safe filename for the saved profile.";
+                return null;
+            }
+
+            string savedUtc = !string.IsNullOrEmpty(profile.SavedUtc)
+                ? profile.SavedUtc
+                : DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+
+            Dictionary<string, object> doc = BuildSavedProfileDocument(
+                rawState,
+                finalSlug,
+                string.IsNullOrEmpty(profile.Name) ? finalSlug : profile.Name,
+                profile.Notes ?? string.Empty,
+                profile.BclkMhz > 0 ? profile.BclkMhz : 100.0,
+                savedUtc,
+                profile.CloudSyncedUtc ?? string.Empty);
+
+            try
+            {
+                WriteTextAtomic(targetPath, CreateSerializer().Serialize(doc));
+                return ParseSavedProfileDict(doc, targetPath, liveCpu ?? GetLiveCpuIdentity());
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Failed to save profile: " + ex.Message;
+                return null;
+            }
+        }
+
+        public static SavedProfileEntry RestoreCloudProfileToVault(
+            CloudVaultProfile cloudProf,
+            string profilesDir,
+            CpuIdentity liveCpu,
+            out string errorMsg)
+        {
+            errorMsg = string.Empty;
+            if (cloudProf == null)
+            {
+                errorMsg = "No cloud profile provided.";
+                return null;
+            }
+            Dictionary<string, object> stateDict = ReconstructStateFromCloudVaultProfile(cloudProf);
+            IDictionary<string, object> coresDict = GetDict(stateDict, "cores");
+            if (coresDict == null || coresDict.Count == 0)
+            {
+                errorMsg = "Transferred cloud profile does not contain valid per-core offsets.";
+                return null;
+            }
+
+            string baseSlug = !string.IsNullOrEmpty(cloudProf.ProfileSlug)
+                ? cloudProf.ProfileSlug
+                : SanitizeProfileSlug(cloudProf.ProfileLabel);
+            double bclk = cloudProf.BclkMhz.HasValue ? cloudProf.BclkMhz.Value : 100.0;
+            Dictionary<string, object> previewDoc = BuildSavedProfileDocument(
+                stateDict,
+                baseSlug,
+                string.IsNullOrEmpty(cloudProf.ProfileLabel) ? baseSlug : cloudProf.ProfileLabel,
+                cloudProf.Notes ?? string.Empty,
+                bclk,
+                cloudProf.UpdatedUtc,
+                cloudProf.UpdatedUtc);
+            SavedProfileEntry entry = ParseSavedProfileDict(previewDoc, string.Empty, liveCpu ?? GetLiveCpuIdentity());
+            return SaveProfileEntry(entry, profilesDir, liveCpu ?? GetLiveCpuIdentity(), out errorMsg);
+        }
+
+        public static string BuildBiosCopyText(SavedProfileEntry profile, BiosGuideInfo guide)
+        {
+            if (profile == null) return string.Empty;
+            BiosGuideInfo g = guide ?? ResolveVendorBiosGuide(string.Empty, string.Empty);
+            int[] offsets = ExtractCoreOffsets(profile);
+            double effTemp = 92.0;
+            if (profile.RawState != null)
+            {
+                IDictionary<string, object> hw = GetDict(profile.RawState, "hardware");
+                if (hw != null)
+                {
+                    double t = GetDouble(hw, "effectiveMaxTempC", 92.0);
+                    if (t >= 60.0 && t <= 105.0) effTemp = t;
+                }
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Undervolty BIOS Entry Guide ({0})\r\n", g.Vendor);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Profile: {0} | CPU: {1} ({2}C)\r\n",
+                string.IsNullOrEmpty(profile.Name) ? "Saved Tune" : profile.Name,
+                string.IsNullOrEmpty(profile.CpuName) ? "AMD Ryzen AM5" : profile.CpuName,
+                profile.PhysicalCores > 0 ? profile.PhysicalCores : offsets.Length);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "BCLK: {0:F1} MHz | Depth: {1} | Avg CO: {2:F1}\r\n",
+                profile.BclkMhz > 0 ? profile.BclkMhz : 100.0,
+                string.IsNullOrEmpty(profile.TuningProfile) ? "Custom" : profile.TuningProfile,
+                profile.AvgCo);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Entry Key: {0}\r\n", g.EntryKey);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Curve Optimizer Path: {0}\r\n", g.CurveOptimizerPath);
+            if (profile.PboPpt.HasValue && profile.PboPpt.Value > 0)
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "PBO Limits: Manual (PPT={0}W) | Thermal Cap: {1:F0}C\r\n",
+                    profile.PboPpt.Value, effTemp);
+            }
+            else
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "PBO Limits: Motherboard / BIOS Current | Thermal Cap: {0:F0}C\r\n", effTemp);
+            }
+            string csSpec = ExtractCurveShaperSpec(profile);
+            if (!string.IsNullOrEmpty(csSpec))
+            {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "Zen 5 Curve Shaper: {0} ({1})\r\n",
+                    FormatCurveShaperDisplaySummary(csSpec), csSpec);
+            }
+            sb.AppendLine("Per-Core Curve Optimizer:");
+            int ccds = Math.Max(1, profile.Ccds > 0 ? profile.Ccds : (offsets.Length >= 12 ? 2 : 1));
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                int co = offsets[i];
+                string sign = co <= 0 ? "Negative" : "Positive";
+                int ccdIdx = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                sb.AppendFormat(CultureInfo.InvariantCulture, "  Core {0,2} (CCD {1}): {2} {3}\r\n",
+                    i, ccdIdx, sign, Math.Abs(co));
+            }
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Save & Exit: {0}\r\n", g.SaveKey);
+            return sb.ToString();
+        }
+
+        public static string BuildAnywhereBiosQrUrl(SavedProfileEntry profile, string vendorCode)
+        {
+            return BuildAnywhereBiosQrUrl(profile, vendorCode, string.Empty);
+        }
+
+        public static string BuildAnywhereBiosQrUrl(SavedProfileEntry profile, string vendorCode, string shareCode)
+        {
+            const int maxQrBytes = 130;
+            const string baseUrl = "https://undervolty-api.undervolty.workers.dev/b";
+            string vCode = NormalizeBiosVendorCode(vendorCode);
+            if (vCode == "X") vCode = "A";
+
+            int[] offsets = ExtractCoreOffsets(profile);
+            int count = Math.Min(32, offsets.Length);
+            StringBuilder hex = new StringBuilder(count * 2);
+            for (int i = 0; i < count; i++)
+            {
+                int clamped = Math.Max(-60, Math.Min(30, offsets[i]));
+                hex.Append((clamped + 128).ToString("x2", CultureInfo.InvariantCulture));
+            }
+
+            int thermalCapC = 92;
+            if (profile != null && profile.RawState != null)
+            {
+                IDictionary<string, object> hw = GetDict(profile.RawState, "hardware");
+                if (hw != null)
+                {
+                    double t = GetDouble(hw, "effectiveMaxTempC", 92.0);
+                    if (t >= 60.0 && t <= 105.0)
+                    {
+                        thermalCapC = (int)Math.Round(t);
+                    }
+                }
+            }
+
+            string url = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}?v={1}&h={2}&t={3}",
+                baseUrl,
+                vCode,
+                hex.ToString(),
+                thermalCapC);
+
+            if (profile == null)
+            {
+                return url;
+            }
+
+            // Optional params added greedily while staying strictly <= 130 UTF-8 bytes for QrMatrix V1-V6
+            double bclk = (profile.BclkMhz >= 95.0 && profile.BclkMhz <= 120.0) ? Math.Round(profile.BclkMhz, 2) : 100.0;
+            string bclkStr = Math.Abs(bclk - Math.Round(bclk)) < 0.01
+                ? ((int)Math.Round(bclk)).ToString(CultureInfo.InvariantCulture)
+                : bclk.ToString("0.##", CultureInfo.InvariantCulture);
+            url = TryAppendQrQueryParam(url, "&b=" + bclkStr, maxQrBytes);
+
+            string cpuTag = ExtractShortCpuTag(profile.CpuName);
+            if (!string.IsNullOrEmpty(cpuTag))
+            {
+                url = TryAppendQrQueryParam(url, "&cpu=" + Uri.EscapeDataString(cpuTag), maxQrBytes);
+            }
+
+            string csCompact = FormatCompactCurveShaperQueryParam(ExtractCurveShaperSpec(profile));
+            if (!string.IsNullOrEmpty(csCompact))
+            {
+                url = TryAppendQrQueryParam(url, "&cs=" + csCompact, maxQrBytes);
+            }
+
+            string normShare;
+            if (!string.IsNullOrEmpty(shareCode) && TryNormalizeCloudShareCode(shareCode, out normShare))
+            {
+                url = TryAppendQrQueryParam(url, "&code=" + normShare, maxQrBytes);
+            }
+
+            if (profile.PboPpt.HasValue && profile.PboPpt.Value > 0 && profile.PboPpt.Value <= 400)
+            {
+                url = TryAppendQrQueryParam(url, "&p=" + profile.PboPpt.Value.ToString(CultureInfo.InvariantCulture), maxQrBytes);
+            }
+
+            string shortName = StripLocalPathsForCloud(profile.Name);
+            if (!string.IsNullOrEmpty(shortName))
+            {
+                if (shortName.Length > 18) shortName = shortName.Substring(0, 18).Trim();
+                string escName = Uri.EscapeDataString(shortName);
+                url = TryAppendQrQueryParam(url, "&n=" + escName, maxQrBytes);
+            }
+
+            return url;
+        }
+
+        private static string TryAppendQrQueryParam(string currentUrl, string suffix, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(suffix)) return currentUrl;
+            string candidate = currentUrl + suffix;
+            if (Encoding.UTF8.GetByteCount(candidate) <= maxBytes)
+            {
+                return candidate;
+            }
+            return currentUrl;
+        }
+
+        public static string EncodeOfflineTransferCode(SavedProfileEntry profile)
+        {
+            if (profile == null) return string.Empty;
+            int[] offsets = ExtractCoreOffsets(profile);
+            if (offsets.Length == 0) return string.Empty;
+
+            int safetyBuf = 2;
+            if (profile.RawState != null)
+            {
+                safetyBuf = Math.Max(0, Math.Min(15, GetInt(profile.RawState, "safetyBufferCo", 2)));
+            }
+
+            string name = StripLocalPathsForCloud(profile.Name);
+            if (name.Length > 100) name = name.Substring(0, 100).Trim();
+            string cpu = StripLocalPathsForCloud(profile.CpuName);
+            if (cpu.Length > 100) cpu = cpu.Substring(0, 100).Trim();
+            string notes = StripLocalPathsForCloud(profile.Notes);
+            if (notes.Length > 280) notes = notes.Substring(0, 280).Trim();
+            string csSpec = StripLocalPathsForCloud(ExtractCurveShaperSpec(profile));
+
+            Dictionary<string, object> compact = new Dictionary<string, object>();
+            compact["v"] = 1;
+            compact["n"] = string.IsNullOrEmpty(name) ? "Transferred Tune" : name;
+            compact["cpu"] = string.IsNullOrEmpty(cpu) ? "AMD Ryzen AM5" : cpu;
+            compact["id"] = NormalizeCpuid8(profile.Cpuid);
+            compact["pc"] = Math.Max(1, Math.Min(64, profile.PhysicalCores > 0 ? profile.PhysicalCores : offsets.Length));
+            compact["b"] = Math.Round((profile.BclkMhz >= 95.0 && profile.BclkMhz <= 120.0) ? profile.BclkMhz : 100.0, 2);
+            compact["tp"] = string.IsNullOrEmpty(profile.TuningProfile) ? "Custom" : StripLocalPathsForCloud(profile.TuningProfile);
+            compact["sb"] = safetyBuf;
+            compact["pm"] = string.IsNullOrEmpty(profile.PboMode) ? "BIOS_Current" : StripLocalPathsForCloud(profile.PboMode);
+            compact["ppt"] = (profile.PboPpt.HasValue && profile.PboPpt.Value > 0) ? (object)Math.Min(500, profile.PboPpt.Value) : null;
+            compact["fm"] = (profile.FmaxMhz.HasValue && profile.FmaxMhz.Value > 0) ? (object)Math.Min(7500, profile.FmaxMhz.Value) : null;
+            compact["nt"] = notes;
+            compact["cs"] = csSpec;
+            compact["co"] = offsets;
+
+            string json = CreateSerializer().Serialize(compact);
+            byte[] utf8 = new UTF8Encoding(false).GetBytes(json);
+
+            byte[] deflated;
+            using (MemoryStream outMs = new MemoryStream())
+            {
+                using (DeflateStream ds = new DeflateStream(outMs, CompressionMode.Compress, true))
+                {
+                    ds.Write(utf8, 0, utf8.Length);
+                }
+                deflated = outMs.ToArray();
+            }
+
+            string b64 = Convert.ToBase64String(deflated)
+                .Replace('+', '-')
+                .Replace('/', '_')
+                .TrimEnd('=');
+            return "UV1:" + b64;
+        }
+
+        public static bool TryDecodeOfflineTransferCode(string rawCode, out SavedProfileEntry profile, out string error)
+        {
+            return TryDecodeOfflineTransferCode(rawCode, GetLiveCpuIdentity(), out profile, out error);
+        }
+
+        public static bool TryDecodeOfflineTransferCode(string rawCode, CpuIdentity liveCpu, out SavedProfileEntry profile, out string error)
+        {
+            profile = null;
+            error = string.Empty;
+
+            if (string.IsNullOrEmpty(rawCode))
+            {
+                error = "Please paste a UV1:... offline transfer code.";
+                return false;
+            }
+
+            StringBuilder cleaned = new StringBuilder(rawCode.Length);
+            for (int i = 0; i < rawCode.Length; i++)
+            {
+                if (!char.IsWhiteSpace(rawCode[i]))
+                {
+                    cleaned.Append(rawCode[i]);
+                }
+            }
+            string compactCode = cleaned.ToString();
+            if (!compactCode.StartsWith("UV1:", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Offline transfer codes must start with 'UV1:'.";
+                return false;
+            }
+            if (compactCode.Length <= 4 || compactCode.Length > 8192)
+            {
+                error = "Offline transfer code length is invalid.";
+                return false;
+            }
+
+            string payloadB64Url = compactCode.Substring(4);
+            if ((payloadB64Url.Length % 4) == 1)
+            {
+                error = "Offline transfer code is corrupted or truncated.";
+                return false;
+            }
+            string stdB64 = payloadB64Url.Replace('-', '+').Replace('_', '/');
+            int mod = stdB64.Length % 4;
+            if (mod == 2) stdB64 += "==";
+            else if (mod == 3) stdB64 += "=";
+
+            byte[] compressed;
+            try
+            {
+                compressed = Convert.FromBase64String(stdB64);
+            }
+            catch
+            {
+                error = "Offline transfer code contains invalid Base64 characters.";
+                return false;
+            }
+
+            string json;
+            try
+            {
+                const int maxDecompressedBytes = 65536;
+                using (MemoryStream inMs = new MemoryStream(compressed))
+                using (DeflateStream ds = new DeflateStream(inMs, CompressionMode.Decompress))
+                using (MemoryStream outMs = new MemoryStream())
+                {
+                    byte[] buf = new byte[4096];
+                    int total = 0;
+                    int read;
+                    while ((read = ds.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += read;
+                        if (total > maxDecompressedBytes)
+                        {
+                            error = "Offline transfer code payload exceeds safety size limit.";
+                            return false;
+                        }
+                        outMs.Write(buf, 0, read);
+                    }
+                    json = Encoding.UTF8.GetString(outMs.ToArray());
+                }
+            }
+            catch
+            {
+                error = "Could not decompress offline transfer code — make sure the entire UV1:... string was copied.";
+                return false;
+            }
+
+            IDictionary<string, object> doc = ParseJsonObject(json);
+            if (doc == null)
+            {
+                error = "Offline transfer code does not contain valid JSON.";
+                return false;
+            }
+
+            int ver = GetInt(doc, "v", 0);
+            if (ver != 1)
+            {
+                error = string.Format(CultureInfo.InvariantCulture, "Unsupported offline transfer code version ({0}).", ver);
+                return false;
+            }
+
+            object coObj;
+            if (!TryGetValueIgnoreCase(doc, "co", out coObj) || !(coObj is object[]))
+            {
+                error = "Offline transfer code is missing per-core Curve Optimizer values.";
+                return false;
+            }
+            object[] rawCoArr = (object[])coObj;
+            if (rawCoArr.Length == 0 || rawCoArr.Length > 64)
+            {
+                error = "Offline transfer code has an invalid core count.";
+                return false;
+            }
+
+            int[] offsets = new int[rawCoArr.Length];
+            for (int i = 0; i < rawCoArr.Length; i++)
+            {
+                try
+                {
+                    int val = Convert.ToInt32(rawCoArr[i], CultureInfo.InvariantCulture);
+                    offsets[i] = Math.Max(-60, Math.Min(30, val));
+                }
+                catch
+                {
+                    error = "Offline transfer code contains a non-numeric CO offset.";
+                    return false;
+                }
+            }
+
+            string name = StripLocalPathsForCloud(GetString(doc, "n", "Transferred Tune"));
+            if (string.IsNullOrEmpty(name)) name = "Transferred Tune";
+            if (name.Length > 100) name = name.Substring(0, 100).Trim();
+
+            string cpuName = StripLocalPathsForCloud(GetString(doc, "cpu", "AMD Ryzen AM5"));
+            if (string.IsNullOrEmpty(cpuName)) cpuName = "AMD Ryzen AM5";
+            if (cpuName.Length > 100) cpuName = cpuName.Substring(0, 100).Trim();
+
+            string cpuid = NormalizeCpuid8(GetString(doc, "id", string.Empty));
+            int physCores = Math.Max(offsets.Length, Math.Min(64, GetInt(doc, "pc", offsets.Length)));
+            if (physCores != offsets.Length) physCores = offsets.Length;
+            int ccds = physCores >= 12 ? 2 : 1;
+            bool isX3d = cpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            double bclkRaw = GetDouble(doc, "b", 100.0);
+            double bclk = (bclkRaw >= 95.0 && bclkRaw <= 120.0) ? Math.Round(bclkRaw, 2) : 100.0;
+            string tuningProf = StripLocalPathsForCloud(GetString(doc, "tp", "Custom"));
+            if (string.IsNullOrEmpty(tuningProf)) tuningProf = "Custom";
+            int safetyBuf = Math.Max(0, Math.Min(15, GetInt(doc, "sb", 2)));
+            string pboMode = StripLocalPathsForCloud(GetString(doc, "pm", "BIOS_Current"));
+            if (string.IsNullOrEmpty(pboMode)) pboMode = "BIOS_Current";
+
+            int? ppt = GetNullableInt(doc, "ppt");
+            if (ppt.HasValue && (ppt.Value <= 0 || ppt.Value > 500)) ppt = null;
+            int? fmax = GetNullableInt(doc, "fm");
+            if (fmax.HasValue && (fmax.Value < 1000 || fmax.Value > 7500)) fmax = null;
+
+            string notes = StripLocalPathsForCloud(GetString(doc, "nt", string.Empty));
+            if (notes.Length > 280) notes = notes.Substring(0, 280).Trim();
+            string csSpec = StripLocalPathsForCloud(GetString(doc, "cs", string.Empty));
+
+            int maxCo = offsets[0];
+            Dictionary<string, object> coresDict = new Dictionary<string, object>();
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                int co = offsets[i];
+                if (co > maxCo) maxCo = co;
+                Dictionary<string, object> cm = new Dictionary<string, object>();
+                cm["logicalCore"] = i;
+                cm["physicalSlot"] = i;
+                cm["ccd"] = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                cm["cppcPerfRank"] = 0;
+                cm["discoveredFinalCo"] = co;
+                cm["userAdjustCo"] = 0;
+                cm["finalRecommendedCo"] = co;
+                coresDict[i.ToString(CultureInfo.InvariantCulture)] = cm;
+            }
+
+            Dictionary<string, object> hw = new Dictionary<string, object>();
+            hw["cpuName"] = cpuName;
+            hw["cpuid"] = cpuid;
+            hw["physicalCores"] = physCores;
+            hw["logicalThreads"] = physCores * 2;
+            hw["ccds"] = ccds;
+            hw["isX3d"] = isX3d;
+            hw["bclkMhz"] = bclk;
+            hw["mbVendor"] = string.Empty;
+            hw["mbName"] = "AM5 Motherboard";
+            hw["effectiveMaxTempC"] = 92.0;
+            hw["coMax"] = (bclk > 100.5 || maxCo > 5) ? Math.Min(30, Math.Max(15, maxCo)) : 5;
+            if (fmax.HasValue)
+            {
+                hw["initialFmaxMhz"] = fmax.Value;
+                hw["truePeakFmaxMhz"] = fmax.Value;
+            }
+
+            Dictionary<string, object> pbo = new Dictionary<string, object>();
+            pbo["selectedName"] = pboMode;
+            pbo["ppt"] = ppt.HasValue ? (object)ppt.Value : null;
+            pbo["tdc"] = null;
+            pbo["edc"] = null;
+            pbo["fmaxMhz"] = fmax.HasValue ? (object)fmax.Value : null;
+
+            Dictionary<string, object> prog = new Dictionary<string, object>();
+            prog["phaseIndex"] = 8;
+            prog["totalPhases"] = 8;
+            prog["percentComplete"] = 100.0;
+            prog["activeStageLabel"] = "Imported via Offline Transfer Code";
+
+            string utcNow = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            string slug = SanitizeProfileSlug(name);
+
+            Dictionary<string, object> rawState = new Dictionary<string, object>();
+            rawState["schemaVersion"] = 2;
+            rawState["status"] = "COMPLETED";
+            rawState["simulated"] = false;
+            rawState["profileName"] = tuningProf;
+            rawState["currentPhase"] = "Phase7_FinalBenchmarkAndReport";
+            rawState["completedUtc"] = utcNow;
+            rawState["updatedUtc"] = utcNow;
+            rawState["safetyBufferCo"] = safetyBuf;
+            rawState["userSafetyAddCo"] = 0;
+            rawState["activeProfileId"] = slug;
+            rawState["activeProfileName"] = name;
+            rawState["hardware"] = hw;
+            rawState["pboEnvelope"] = pbo;
+            rawState["progress"] = prog;
+            rawState["cores"] = coresDict;
+
+            Dictionary<string, object> csDict = BuildCurveShaperStateDict(csSpec);
+            if (csDict != null)
+            {
+                rawState["curveShaper"] = csDict;
+            }
+
+            Dictionary<string, object> profDoc = BuildSavedProfileDocument(
+                rawState,
+                slug,
+                name,
+                notes,
+                bclk,
+                utcNow,
+                string.Empty);
+
+            profile = ParseSavedProfileDict(profDoc, string.Empty, liveCpu ?? GetLiveCpuIdentity());
+            if (profile == null)
+            {
+                error = "Failed to build profile from offline transfer code.";
+                return false;
+            }
+            return true;
+        }
+
+        public static bool TryNormalizeCloudShareCode(string rawCode, out string normalizedCode)
+        {
+            normalizedCode = string.Empty;
+            if (string.IsNullOrEmpty(rawCode)) return false;
+
+            string s = rawCode.Trim().ToUpperInvariant();
+            if (s.StartsWith("UV-", StringComparison.Ordinal) ||
+                s.StartsWith("UV:", StringComparison.Ordinal) ||
+                s.StartsWith("UV ", StringComparison.Ordinal))
+            {
+                s = s.Substring(3).Trim();
+            }
+
+            StringBuilder alnum = new StringBuilder(8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == '-' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+                {
+                    continue;
+                }
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+                {
+                    alnum.Append(ch);
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            if (alnum.Length != 8)
+            {
+                return false;
+            }
+
+            string clean = alnum.ToString();
+            normalizedCode = clean.Substring(0, 4) + "-" + clean.Substring(4, 4);
+            return true;
+        }
+
+        public static bool ShareProfileToCloudCode(
+            SavedProfileEntry profile,
+            out string shareCode,
+            out string expiresUtc,
+            out string error)
+        {
+            shareCode = string.Empty;
+            expiresUtc = string.Empty;
+            error = string.Empty;
+
+            if (profile == null)
+            {
+                error = "No profile selected to share.";
+                return false;
+            }
+
+            SavedProfileEntry shareTarget = profile;
+            if (shareTarget.RawState == null)
+            {
+                Dictionary<string, object> synthRaw = EnsureRawStateForProfile(profile);
+                if (synthRaw != null)
+                {
+                    Dictionary<string, object> doc = BuildSavedProfileDocument(
+                        synthRaw,
+                        SanitizeProfileSlug(string.IsNullOrEmpty(profile.Id) ? profile.Name : profile.Id),
+                        profile.Name,
+                        profile.Notes,
+                        profile.BclkMhz > 0 ? profile.BclkMhz : 100.0,
+                        profile.SavedUtc,
+                        profile.CloudSyncedUtc);
+                    shareTarget = ParseSavedProfileDict(doc, profile.FilePath, GetLiveCpuIdentity());
+                }
+            }
+
+            Dictionary<string, object> payload = BuildCloudVaultSavePayload(shareTarget, string.Empty);
+            payload.Remove("vaultHash");
+            object coresVal;
+            if (!payload.TryGetValue("cores", out coresVal) || !(coresVal is object[]) || ((object[])coresVal).Length == 0)
+            {
+                error = "Profile does not contain valid per-core Curve Optimizer values.";
+                return false;
+            }
+
+            int status;
+            string reqErr;
+            IDictionary<string, object> resp = PostCloudVaultJson("share", payload, 12000, out status, out reqErr);
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                error = string.IsNullOrEmpty(reqErr) ? "Could not generate an 8-character transfer code." : reqErr;
+                return false;
+            }
+
+            shareCode = GetString(resp, "shareCode", string.Empty).Trim();
+            expiresUtc = GetString(resp, "expiresUtc", string.Empty).Trim();
+            if (string.IsNullOrEmpty(shareCode))
+            {
+                error = "Cloud service returned an empty transfer code.";
+                return false;
+            }
+            return true;
+        }
+
+        public static bool ClaimProfileFromCloudCode(
+            string rawCode,
+            out CloudVaultProfile claimedProfile,
+            out string normalizedCode,
+            out string error)
+        {
+            claimedProfile = null;
+            normalizedCode = string.Empty;
+            error = string.Empty;
+
+            if (!TryNormalizeCloudShareCode(rawCode, out normalizedCode))
+            {
+                error = "Enter an 8-character transfer code (e.g. ABCD-EFGH) or an offline UV1:... code.";
+                return false;
+            }
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["shareCode"] = normalizedCode;
+
+            int status;
+            string reqErr;
+            IDictionary<string, object> resp = PostCloudVaultJson("claim", payload, 12000, out status, out reqErr);
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                if (status == 404)
+                {
+                    error = string.Format(CultureInfo.InvariantCulture, "Transfer code '{0}' was not found or has expired.", normalizedCode);
+                }
+                else
+                {
+                    error = string.IsNullOrEmpty(reqErr) ? "Could not claim transfer code." : reqErr;
+                }
+                return false;
+            }
+
+            IDictionary<string, object> profDict = GetDict(resp, "profile");
+            if (profDict == null)
+            {
+                error = "Transfer code response did not contain profile data.";
+                return false;
+            }
+
+            claimedProfile = ParseCloudVaultProfile(profDict);
+            if (claimedProfile == null)
+            {
+                error = "Could not parse transferred profile data.";
+                return false;
+            }
+            return true;
         }
 
         public static void ApplySampleShowcase(AppSnapshot snap)

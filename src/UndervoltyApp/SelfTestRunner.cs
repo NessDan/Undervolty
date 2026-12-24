@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.1.4.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.1.4", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.1.4", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.1.4 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.1.4 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.1.4", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.2.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.2.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.2.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.2.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.2.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.2.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -2902,11 +2902,13 @@ namespace Undervolty.App
                         RunOffscreenFormAction(f310, delegate()
                         {
                             Control saveBtn = FindChildByText(f310, "+ Save Current Tune");
+                            Control importSimpleBtn = FindChildByText(f310, "Import / Code...");
                             Control restoreBtn = FindChildByText(f310, "Restore...");
                             Control autoToggle = FindChildByText(f310, "Auto Backup");
                             simplePartOk =
                                 f310.IsSimpleProfilesLayout &&
                                 saveBtn != null && saveBtn.Visible &&
+                                importSimpleBtn != null && importSimpleBtn.Visible &&
                                 restoreBtn != null && restoreBtn.Visible &&
                                 autoToggle != null && autoToggle.Visible &&
                                 HasRenderedUiContent(bmpProfSimple);
@@ -2918,11 +2920,13 @@ namespace Undervolty.App
                             bool expertPartOk = false;
                             RunOffscreenFormAction(f310, delegate()
                             {
-                                Control importBtn = FindChildByText(f310, "Import File / Folder...");
+                                Control importBtn = FindChildByText(f310, "Import / Code...");
+                                Control viewBtn = FindChildByText(f310, "View / QR...");
                                 Control syncAllBtn = FindChildByText(f310, "Sync Profiles to Cloud");
                                 expertPartOk =
                                     !f310.IsSimpleProfilesLayout &&
                                     importBtn != null && importBtn.Visible &&
+                                    viewBtn != null && viewBtn.Visible &&
                                     syncAllBtn != null && syncAllBtn.Visible &&
                                     HasRenderedUiContent(bmpProfExpert);
                             });
@@ -3403,6 +3407,348 @@ namespace Undervolty.App
                     uNonZeroCo.BadgeText.IndexOf("Reset CO = 0", StringComparison.Ordinal) >= 0 &&
                     v314BadgeUiOk,
                     "v314_fmax_pbo_detection_warning_parity_and_expert_tab3_badge_invariant");
+
+                // 46. v3.2.0 Cross-PC Offline UV1:... Transfer Code Codec, Cloud Code Normalization, Anywhere Phone QR URL,
+                //     In-Memory Completed-Run History Backfill, History-to-Profile Conversion, ProfileInspectorDialog,
+                //     Upgraded ImportSourceDialog, & Other-CPU View/QR Enablement + Zero GDI Leaks
+                RunHistoryEntry hist8400 = new RunHistoryEntry
+                {
+                    Id = "hist-8400f-100",
+                    CompletedUtc = "2026-12-11T04:35:00Z",
+                    ProfileName = "Overnight",
+                    CpuName = "AMD Ryzen 5 8400F 6-Core Processor",
+                    Cpuid = "00A70F52",
+                    PhysicalCores = 6,
+                    AvgFinalCo = -36.0,
+                    CoMap = "0:-36,1:-36,2:-35,3:-37,4:-36,5:-36",
+                    SoakHours = 4.25,
+                    SiliconTier = "Platinum",
+                    SiliconTopPercent = 5.0,
+                    BclkMhz = 100.0,
+                    TruePeakFmaxMhz = 4950,
+                    PeakTempC = 64.2
+                };
+                CpuIdentity fakeLive9950 = new CpuIdentity
+                {
+                    CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
+                    Cpuid = "00B40F40",
+                    PhysicalCores = 16,
+                    LogicalThreads = 32,
+                    Ccds = 2,
+                    IsX3d = true,
+                    BclkMhz = 100.0,
+                    MbVendor = "ASUSTeK COMPUTER INC.",
+                    MbName = "ROG STRIX X870E-E GAMING WIFI"
+                };
+
+                SavedProfileEntry prof8400Other = StateService.BuildSavedProfileFromHistoryEntry(hist8400, fakeLive9950);
+                if (prof8400Other != null)
+                {
+                    prof8400Other.Notes = @"Exported from C:\Users\Daniel\Desktop\old-8400f.json on B650M";
+                }
+                string uv1_6c = StateService.EncodeOfflineTransferCode(prof8400Other);
+                SavedProfileEntry dec6c;
+                string dec6cErr;
+                bool dec6cOk = StateService.TryDecodeOfflineTransferCode(uv1_6c, fakeLive9950, out dec6c, out dec6cErr);
+                int[] dec6cCos = StateService.ExtractCoreOffsets(dec6c);
+
+                // 16C 9950X3D + Zen 5 Curve Shaper roundtrip
+                Dictionary<string, object> raw16State = new Dictionary<string, object>();
+                Dictionary<string, object> raw16Hw = new Dictionary<string, object>();
+                raw16Hw["cpuName"] = "AMD Ryzen 9 9950X3D 16-Core Processor";
+                raw16Hw["cpuid"] = "00B40F40";
+                raw16Hw["physicalCores"] = 16;
+                raw16Hw["ccds"] = 2;
+                raw16Hw["isX3d"] = true;
+                raw16Hw["bclkMhz"] = 100.0;
+                raw16Hw["effectiveMaxTempC"] = 90.0;
+                Dictionary<string, object> raw16Cores = new Dictionary<string, object>();
+                for (int ci16 = 0; ci16 < 16; ci16++)
+                {
+                    int co16 = -27 + (ci16 % 5);
+                    Dictionary<string, object> cm16 = new Dictionary<string, object>();
+                    cm16["logicalCore"] = ci16;
+                    cm16["physicalSlot"] = ci16;
+                    cm16["ccd"] = ci16 >= 8 ? 1 : 0;
+                    cm16["discoveredFinalCo"] = co16;
+                    cm16["userAdjustCo"] = 0;
+                    cm16["finalRecommendedCo"] = co16;
+                    raw16Cores[ci16.ToString(CultureInfo.InvariantCulture)] = cm16;
+                }
+                raw16State["status"] = "COMPLETED";
+                raw16State["profileName"] = "Overnight";
+                raw16State["safetyBufferCo"] = 3;
+                raw16State["hardware"] = raw16Hw;
+                raw16State["cores"] = raw16Cores;
+                raw16State["curveShaper"] = StateService.BuildCurveShaperStateDict("high:0,-9,-9;max:0,-6,-6");
+                SavedProfileEntry prof16Cs = new SavedProfileEntry
+                {
+                    Id = "9950x3d-cs",
+                    Name = "9950X3D — Daily + Curve Shaper",
+                    CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor",
+                    Cpuid = "00B40F40",
+                    PhysicalCores = 16,
+                    Ccds = 2,
+                    IsX3d = true,
+                    BclkMhz = 100.0,
+                    TuningProfile = "Overnight",
+                    PboMode = "BIOS_Current",
+                    PboPpt = 200,
+                    FmaxMhz = 5950,
+                    Notes = "PBO Motherboard + Zen 5 CS",
+                    AvgCo = -25.1,
+                    MinCo = -27,
+                    MaxCo = -23,
+                    MatchesLiveCpu = true,
+                    RawState = raw16State
+                };
+                string uv1_16c = StateService.EncodeOfflineTransferCode(prof16Cs);
+                SavedProfileEntry dec16c;
+                string dec16cErr;
+                bool dec16cOk = StateService.TryDecodeOfflineTransferCode(uv1_16c, fakeLive9950, out dec16c, out dec16cErr);
+                int[] dec16cCos = StateService.ExtractCoreOffsets(dec16c);
+                string dec16CsSpec = StateService.ExtractCurveShaperSpec(dec16c);
+
+                // Corrupt UV1 rejection
+                SavedProfileEntry badProf;
+                string badErr1;
+                string badErr2;
+                string badErr3;
+                bool rejectBad1 = !StateService.TryDecodeOfflineTransferCode("NOTUV1:abc", fakeLive9950, out badProf, out badErr1) && !string.IsNullOrEmpty(badErr1);
+                bool rejectBad2 = !StateService.TryDecodeOfflineTransferCode("UV1:!!!corrupt***", fakeLive9950, out badProf, out badErr2) && !string.IsNullOrEmpty(badErr2);
+                bool rejectBad3 = !StateService.TryDecodeOfflineTransferCode("UV1:AAAA", fakeLive9950, out badProf, out badErr3) && !string.IsNullOrEmpty(badErr3);
+
+                // 8-char cloud code normalization
+                string nc1;
+                string nc2;
+                string nc3;
+                string ncBad;
+                bool cloudNormOk =
+                    StateService.TryNormalizeCloudShareCode(" abcd efgh ", out nc1) && string.Equals(nc1, "ABCD-EFGH", StringComparison.Ordinal) &&
+                    StateService.TryNormalizeCloudShareCode("uv-2345-6789", out nc2) && string.Equals(nc2, "2345-6789", StringComparison.Ordinal) &&
+                    StateService.TryNormalizeCloudShareCode("UV:a2b3c4d5", out nc3) && string.Equals(nc3, "A2B3-C4D5", StringComparison.Ordinal) &&
+                    !StateService.TryNormalizeCloudShareCode("short", out ncBad) &&
+                    !StateService.TryNormalizeCloudShareCode("ABCD-EFG!", out ncBad);
+
+                check(
+                    prof8400Other != null &&
+                    !prof8400Other.MatchesLiveCpu &&
+                    uv1_6c.StartsWith("UV1:", StringComparison.Ordinal) &&
+                    dec6cOk && string.IsNullOrEmpty(dec6cErr) &&
+                    dec6c != null &&
+                    dec6cCos.Length == 6 && dec6cCos[0] == -36 && dec6cCos[2] == -35 && dec6cCos[3] == -37 &&
+                    dec6c.Notes.IndexOf(@"C:\Users\", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    dec6c.Notes.IndexOf("[path]", StringComparison.Ordinal) >= 0 &&
+                    uv1_16c.StartsWith("UV1:", StringComparison.Ordinal) &&
+                    dec16cOk && string.IsNullOrEmpty(dec16cErr) &&
+                    dec16c != null && dec16cCos.Length == 16 && dec16cCos[0] == -27 && dec16cCos[15] == -27 &&
+                    string.Equals(dec16CsSpec, "high:0,-9,-9;max:0,-6,-6", StringComparison.Ordinal) &&
+                    dec16c.PboPpt.HasValue && dec16c.PboPpt.Value == 200 &&
+                    dec16c.FmaxMhz.HasValue && dec16c.FmaxMhz.Value == 5950 &&
+                    rejectBad1 && rejectBad2 && rejectBad3 &&
+                    cloudNormOk,
+                    "v320_offline_uv1_transfer_codec_and_cloud_code_normalization");
+
+                // 46b. BuildAnywhereBiosQrUrl (6C, 16C + Curve Shaper, 32C worst-case <= 130 UTF-8 bytes + valid QrMatrix + vendor switching)
+                StringBuilder co32Summary = new StringBuilder();
+                for (int c32 = 0; c32 < 32; c32++)
+                {
+                    if (c32 > 0) co32Summary.Append(',');
+                    co32Summary.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", c32, -30 + (c32 % 11));
+                }
+                SavedProfileEntry prof32Worst = new SavedProfileEntry
+                {
+                    Id = "tr-32c-extreme",
+                    Name = "Very Long 32-Core Stress Profile With Lots Of Extra Words",
+                    CpuName = "AMD Ryzen Threadripper 9970X 32-Core Processor",
+                    PhysicalCores = 32,
+                    Ccds = 4,
+                    BclkMhz = 102.5,
+                    CoSummary = co32Summary.ToString()
+                };
+
+                string qrUrl6A = StateService.BuildAnywhereBiosQrUrl(prof8400Other, "A");
+                string qrUrl6M = StateService.BuildAnywhereBiosQrUrl(prof8400Other, "M");
+                string qrUrl6G = StateService.BuildAnywhereBiosQrUrl(prof8400Other, "G");
+                string qrUrl6R = StateService.BuildAnywhereBiosQrUrl(prof8400Other, "R");
+                string qrUrl16 = StateService.BuildAnywhereBiosQrUrl(prof16Cs, "A");
+                string qrUrl32 = StateService.BuildAnywhereBiosQrUrl(prof32Worst, "G");
+
+                bool[,] qrMat6 = QrMatrix.Encode(qrUrl6A);
+                bool[,] qrMat16 = QrMatrix.Encode(qrUrl16);
+                bool[,] qrMat32 = QrMatrix.Encode(qrUrl32);
+
+                check(
+                    qrUrl6A.StartsWith("https://undervolty-api.undervolty.workers.dev/b?v=A&h=", StringComparison.Ordinal) &&
+                    qrUrl6M.IndexOf("?v=M&", StringComparison.Ordinal) > 0 &&
+                    qrUrl6G.IndexOf("?v=G&", StringComparison.Ordinal) > 0 &&
+                    qrUrl6R.IndexOf("?v=R&", StringComparison.Ordinal) > 0 &&
+                    qrUrl6A.IndexOf("&b=100", StringComparison.Ordinal) > 0 &&
+                    qrUrl6A.IndexOf("&cpu=8400F", StringComparison.Ordinal) > 0 &&
+                    Encoding.UTF8.GetByteCount(qrUrl6A) <= 130 &&
+                    qrUrl16.IndexOf("&cs=H-9,M-6", StringComparison.Ordinal) > 0 &&
+                    Encoding.UTF8.GetByteCount(qrUrl16) <= 130 &&
+                    qrUrl32.StartsWith("https://undervolty-api.undervolty.workers.dev/b?v=G&h=", StringComparison.Ordinal) &&
+                    Encoding.UTF8.GetByteCount(qrUrl32) <= 130 &&
+                    qrMat6 != null && qrMat6.GetLength(0) >= 21 &&
+                    qrMat16 != null && qrMat16.GetLength(0) >= 21 &&
+                    qrMat32 != null && qrMat32.GetLength(0) >= 21,
+                    "v320_anywhere_bios_qr_url_6c_16c_cs_32c_and_vendor_switch");
+
+                // 46c. In-memory completed-run history backfill (without mutating disk) + History -> SaveProfileEntry
+                string v320HistRoot = Path.Combine(tempRoot, "v320_hist_backfill");
+                string v320HistStateDir = Path.Combine(v320HistRoot, "state");
+                string v320HistProfDir = Path.Combine(v320HistRoot, "profiles");
+                Directory.CreateDirectory(v320HistStateDir);
+                Directory.CreateDirectory(v320HistProfDir);
+                CpuIdentity realLiveCpu = StateService.GetLiveCpuIdentity();
+                string liveCpuSafe = string.IsNullOrEmpty(realLiveCpu.CpuName) ? "AMD Ryzen 5 8400F 6-Core Processor" : realLiveCpu.CpuName;
+                int liveCoresSafe = realLiveCpu.PhysicalCores > 0 ? realLiveCpu.PhysicalCores : 6;
+                StringBuilder liveCoresJson = new StringBuilder();
+                for (int lcIdx = 0; lcIdx < liveCoresSafe; lcIdx++)
+                {
+                    if (lcIdx > 0) liveCoresJson.Append(',');
+                    liveCoresJson.AppendFormat(
+                        CultureInfo.InvariantCulture,
+                        "\"{0}\":{{\"logicalCore\":{0},\"ccd\":0,\"discoveredFinalCo\":-24,\"userAdjustCo\":0,\"finalRecommendedCo\":-24}}",
+                        lcIdx);
+                }
+                string backfillStateJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"schemaVersion\":2,\"status\":\"COMPLETED\",\"profileName\":\"Express\",\"completedUtc\":\"2026-12-23T18:30:00Z\",\"updatedUtc\":\"2026-12-23T18:30:00Z\",\"safetyBufferCo\":2,\"hardware\":{{\"cpuName\":{0},\"cpuid\":{1},\"physicalCores\":{2},\"bclkMhz\":100.0,\"effectiveMaxTempC\":92.0}},\"cores\":{{{3}}}}}",
+                    StateService.CreateSerializer().Serialize(liveCpuSafe),
+                    StateService.CreateSerializer().Serialize(realLiveCpu.Cpuid ?? string.Empty),
+                    liveCoresSafe,
+                    liveCoresJson.ToString());
+                StateService.WriteTextAtomic(Path.Combine(v320HistStateDir, "state.json"), backfillStateJson);
+
+                string histFilePath = Path.Combine(v320HistStateDir, "run_history.json");
+                AppSnapshot bfSnap = StateService.LoadSnapshot(v320HistRoot, v320HistStateDir, false);
+                bool bfInsertedNoDiskWrite =
+                    bfSnap.RunHistory != null &&
+                    bfSnap.RunHistory.Count == 1 &&
+                    string.Equals(bfSnap.RunHistory[0].CompletedUtc, "2026-12-23T18:30:00Z", StringComparison.Ordinal) &&
+                    !File.Exists(histFilePath);
+
+                // Calling EnsureCompletedStateInRunHistory again does NOT duplicate (within 5 min / same CompletedUtc)
+                StateService.EnsureCompletedStateInRunHistory(bfSnap);
+                bool bfIdempotent = bfSnap.RunHistory != null && bfSnap.RunHistory.Count == 1;
+
+                // Save History-converted 8400F profile into profiles\ via SaveProfileEntry
+                string saveHistErr;
+                SavedProfileEntry savedHistProf = StateService.SaveProfileEntry(prof8400Other, v320HistProfDir, fakeLive9950, out saveHistErr);
+                List<SavedProfileEntry> reloadedHistProfs = StateService.LoadSavedProfiles(v320HistProfDir, fakeLive9950);
+
+                check(
+                    bfInsertedNoDiskWrite &&
+                    bfIdempotent &&
+                    savedHistProf != null &&
+                    string.IsNullOrEmpty(saveHistErr) &&
+                    reloadedHistProfs.Count == 1 &&
+                    reloadedHistProfs[0].PhysicalCores == 6 &&
+                    !reloadedHistProfs[0].MatchesLiveCpu,
+                    "v320_in_memory_history_backfill_and_history_to_profile_save");
+
+                // 46d. Offscreen render + GDI leak check (<= 2 handles) for ProfileInspectorDialog (8400F Other CPU + 16C CS),
+                //      upgraded ImportSourceDialog, ProfileVaultControl Simple/Expert (View / QR enabled on Other CPU!), and TuneHistoryControl
+                // Warm up GDI fonts/caches once before measuring delta
+                using (ProfileInspectorDialog warmInsp = new ProfileInspectorDialog(prof8400Other, "ASUS", true, null))
+                using (Bitmap wInspBmp = warmInsp.RenderDialogBitmap())
+                {
+                    if (wInspBmp == null || wInspBmp.Width < 700) throw new InvalidOperationException("Unexpected ProfileInspectorDialog width.");
+                }
+                using (ImportSourceDialog warmImp = new ImportSourceDialog(new List<PortableFolderCandidate>()))
+                using (Bitmap wImpBmp = warmImp.RenderOffscreenBitmap())
+                {
+                    if (wImpBmp == null || wImpBmp.Width < 500) throw new InvalidOperationException("Unexpected ImportSourceDialog width.");
+                }
+
+                uint gdiV320Before = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool v320InspectorOk = false;
+                bool v320ImportDlgOk = false;
+                bool v320VaultOtherCpuOk = false;
+                bool v320HistoryCtrlOk = false;
+
+                using (ProfileInspectorDialog insp8400 = new ProfileInspectorDialog(prof8400Other, "ASUS", false, null))
+                {
+                    string initUrl = insp8400.CurrentQrUrl;
+                    insp8400.SelectVendorForTest("M");
+                    string msiUrl = insp8400.CurrentQrUrl;
+                    insp8400.SelectVendorForTest("G");
+                    string gigUrl = insp8400.CurrentQrUrl;
+                    insp8400.SelectVendorForTest("R");
+                    string asrUrl = insp8400.CurrentQrUrl;
+                    insp8400.SelectVendorForTest("A");
+                    using (Bitmap bmpInsp8400 = insp8400.RenderDialogBitmap())
+                    using (ProfileInspectorDialog insp16 = new ProfileInspectorDialog(prof16Cs, "MSI", true, null))
+                    using (Bitmap bmpInsp16 = insp16.RenderDialogBitmap())
+                    {
+                        v320InspectorOk =
+                            initUrl.IndexOf("?v=A&", StringComparison.Ordinal) > 0 &&
+                            msiUrl.IndexOf("?v=M&", StringComparison.Ordinal) > 0 &&
+                            gigUrl.IndexOf("?v=G&", StringComparison.Ordinal) > 0 &&
+                            asrUrl.IndexOf("?v=R&", StringComparison.Ordinal) > 0 &&
+                            HasDialogRenderedContent(bmpInsp8400, bmpInsp8400.Width, bmpInsp8400.Height) &&
+                            HasDialogRenderedContent(bmpInsp16, bmpInsp16.Width, bmpInsp16.Height);
+                    }
+                }
+
+                using (ImportSourceDialog impV320 = new ImportSourceDialog(new List<PortableFolderCandidate>()))
+                using (Bitmap bmpImpV320 = impV320.RenderOffscreenBitmap())
+                {
+                    v320ImportDlgOk = bmpImpV320 != null && HasDialogRenderedContent(bmpImpV320, bmpImpV320.Width, bmpImpV320.Height);
+                }
+
+                using (ProfileVaultControl pvV320 = new ProfileVaultControl())
+                {
+                    pvV320.Size = new Size(1040, 320);
+                    List<SavedProfileEntry> mixedProfs = new List<SavedProfileEntry> { prof16Cs, prof8400Other };
+                    pvV320.SetProfiles(mixedProfs, 74200.0, -25.1);
+
+                    pvV320.SimpleMode = true;
+                    using (Bitmap bmpSimpleV = new Bitmap(1040, 320, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        pvV320.DrawToBitmap(bmpSimpleV, new Rectangle(0, 0, 1040, 320));
+                        bool simpleViewOtherEnabled = pvV320.HasEnabledActionForProfile(prof8400Other.Id, SavedProfileRowAction.View);
+                        bool simpleLoadOtherDisabled = !pvV320.HasEnabledActionForProfile(prof8400Other.Id, SavedProfileRowAction.Load);
+                        bool simpleViewMatchEnabled = pvV320.HasEnabledActionForProfile(prof16Cs.Id, SavedProfileRowAction.View);
+
+                        pvV320.SimpleMode = false;
+                        using (Bitmap bmpExpertV = new Bitmap(1040, 320, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                        {
+                            pvV320.DrawToBitmap(bmpExpertV, new Rectangle(0, 0, 1040, 320));
+                            bool expViewOtherEnabled = pvV320.HasEnabledActionForProfile(prof8400Other.Id, SavedProfileRowAction.View);
+                            bool expLoadOtherDisabled = !pvV320.HasEnabledActionForProfile(prof8400Other.Id, SavedProfileRowAction.Load);
+                            bool expDelOtherEnabled = pvV320.HasEnabledActionForProfile(prof8400Other.Id, SavedProfileRowAction.Delete);
+                            v320VaultOtherCpuOk =
+                                simpleViewOtherEnabled && simpleLoadOtherDisabled && simpleViewMatchEnabled &&
+                                expViewOtherEnabled && expLoadOtherDisabled && expDelOtherEnabled &&
+                                HasDialogRenderedContent(bmpSimpleV, 1040, 320) &&
+                                HasDialogRenderedContent(bmpExpertV, 1040, 320);
+                        }
+                    }
+                }
+
+                using (TuneHistoryControl thV320 = new TuneHistoryControl())
+                {
+                    thV320.Size = new Size(1040, 220);
+                    thV320.SetEntries(new List<RunHistoryEntry> { hist8400 });
+                    using (Bitmap bmpHist = new Bitmap(1040, 220, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        thV320.DrawToBitmap(bmpHist, new Rectangle(0, 0, 1040, 220));
+                        v320HistoryCtrlOk = HasDialogRenderedContent(bmpHist, 1040, 220);
+                    }
+                }
+
+                uint gdiV320After = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiV320Delta = (int)gdiV320After - (int)gdiV320Before;
+                check(
+                    v320InspectorOk &&
+                    v320ImportDlgOk &&
+                    v320VaultOtherCpuOk &&
+                    v320HistoryCtrlOk &&
+                    gdiV320Delta <= 2,
+                    "v320_profile_inspector_import_dialog_other_cpu_view_qr_and_gdi");
             }
             catch (Exception ex)
             {
