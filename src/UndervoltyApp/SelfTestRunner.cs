@@ -1822,14 +1822,14 @@ namespace Undervolty.App
                     u9950Cs != null && u9950Cs.IsActionable && string.Equals(u9950Cs.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
                     s9950Cppc != null &&
                     s9950Cppc.StepNumber == 4 &&
-                    string.Equals(s9950Cppc.TargetValuePill, "Driver", StringComparison.Ordinal) &&
+                    string.Equals(s9950Cppc.TargetValuePill, "Auto / Driver", StringComparison.Ordinal) &&
                     s9950Cppc.BreadcrumbPills.Length >= 3 &&
                     string.Equals(qr9950Lan, "http://192.168.1.66:8484/?view=bios", StringComparison.Ordinal) &&
                     Encoding.UTF8.GetByteCount(qr9950Off) <= 130 &&
                     qr9950Off.IndexOf("4)CPPC=Driver", StringComparison.Ordinal) >= 0 &&
                     qr9950OffMat != null && qr9950OffMat.GetLength(0) <= 41 &&
                     rep9950Beg.NeedsAnyBiosChange &&
-                    rep9950Beg.NeedsBiosChangeCount == 3 &&
+                    rep9950Beg.NeedsBiosChangeCount == 2 &&
                     begRam != null && begRam.NeedsBiosChange && begRam.PlainStatusText.IndexOf("4800", StringComparison.Ordinal) >= 0 &&
                     begPbo != null && begPbo.NeedsBiosChange &&
                     begCo != null && !begCo.NeedsBiosChange && begCo.PlainStatusText.IndexOf("Clean", StringComparison.OrdinalIgnoreCase) >= 0,
@@ -3749,6 +3749,50 @@ namespace Undervolty.App
                     v320HistoryCtrlOk &&
                     gdiV320Delta <= 2,
                     "v320_profile_inspector_import_dialog_other_cpu_view_qr_and_gdi");
+
+                // 46e. v3.2.0 5-State Dual-CCD X3D CPPC Auto/Driver vs Windows Chipset Driver check
+                AppSnapshot snapCppc9950 = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.22, 2, 64, 6000, true, true, false,
+                    "BIOS_Current", null, 92.0);
+                HardwareAdvisorReport repCppcMissing = HardwareAdvisor.BuildReport(snapCppc9950, null, false, true, false, false, true);
+                HardwareAdvisorReport repCppcStopped = HardwareAdvisor.BuildReport(snapCppc9950, null, false, true, true, false, true);
+                HardwareAdvisorReport repCppcGmOff = HardwareAdvisor.BuildReport(snapCppc9950, null, false, true, true, true, false);
+                HardwareAdvisorReport repCppcActive = HardwareAdvisor.BuildReport(snapCppc9950, null, false, true, true, true, true);
+                HardwareAdvisorReport repCppcUnprobed = HardwareAdvisor.BuildReport(snapCppc9950, null, false, false, false, false, null);
+
+                AdvisorUnlockItem uCppcMissing = repCppcMissing.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                OnboardingChecklistStep sCppcMissing = FindOnboardingStep(repCppcMissing, HardwareAdvisor.StepIdCppcDriver);
+                AdvisorUnlockItem uCppcStopped = repCppcStopped.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                OnboardingChecklistStep sCppcStopped = FindOnboardingStep(repCppcStopped, HardwareAdvisor.StepIdCppcDriver);
+                AdvisorUnlockItem uCppcGmOff = repCppcGmOff.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                OnboardingChecklistStep sCppcGmOff = FindOnboardingStep(repCppcGmOff, HardwareAdvisor.StepIdCppcDriver);
+                AdvisorUnlockItem uCppcActive = repCppcActive.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                OnboardingChecklistStep sCppcActive = FindOnboardingStep(repCppcActive, HardwareAdvisor.StepIdCppcDriver);
+                AdvisorUnlockItem uCppcUnprobed = repCppcUnprobed.FindUnlock(HardwareAdvisor.UnlockIdX3dParking);
+                OnboardingChecklistStep sCppcUnprobed = FindOnboardingStep(repCppcUnprobed, HardwareAdvisor.StepIdCppcDriver);
+
+                check(
+                    uCppcMissing != null && sCppcMissing != null &&
+                    string.Equals(uCppcMissing.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    string.Equals(uCppcMissing.BadgeText, "⚠ Install AMD Driver", StringComparison.Ordinal) &&
+                    !sCppcMissing.NeedsBiosChange &&
+                    uCppcStopped != null && sCppcStopped != null &&
+                    string.Equals(uCppcStopped.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    sCppcStopped.NeedsBiosChange &&
+                    string.Equals(sCppcStopped.TargetValuePill, "Auto (or Driver)", StringComparison.Ordinal) &&
+                    uCppcGmOff != null && sCppcGmOff != null &&
+                    string.Equals(uCppcGmOff.Status, AdvisorUnlockItem.StatusWarning, StringComparison.Ordinal) &&
+                    !sCppcGmOff.NeedsBiosChange &&
+                    uCppcActive != null && sCppcActive != null &&
+                    string.Equals(uCppcActive.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    !sCppcActive.NeedsBiosChange &&
+                    uCppcUnprobed != null && sCppcUnprobed != null &&
+                    string.Equals(uCppcUnprobed.Status, AdvisorUnlockItem.StatusOpportunity, StringComparison.Ordinal) &&
+                    !sCppcUnprobed.NeedsBiosChange &&
+                    string.Equals(sCppcUnprobed.TargetValuePill, "Auto / Driver", StringComparison.Ordinal),
+                    "v320_cppc_5state_driver_vs_bios");
             }
             catch (Exception ex)
             {
