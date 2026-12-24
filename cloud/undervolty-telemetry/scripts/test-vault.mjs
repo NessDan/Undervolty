@@ -1229,10 +1229,10 @@ test('Share endpoint enforces path-stripping, MAX_VAULT_PAYLOAD_BYTES, expired 4
 
   // Path redaction on share payload
   const dirtyPayload = sampleSavePayload({
-    profileLabel: 'Rig (C:\\Users\\Daniel\\state.json)',
-    notes: 'Copied from D:/Undervolty/p.json and \\\\SERVER\\share\\a.json and /home/dan/x and /Users/dan/y and https://undervolty.dev/ok',
+    profileLabel: 'Rig (C:\\Users\\Alice\\state.json)',
+    notes: 'Copied from D:/Undervolty/p.json and \\\\SERVER\\share\\a.json and /home/alice/x and /Users/bob/y and https://undervolty.dev/ok',
     mbVendor: 'C:\\Users\\Secret\\ASUS',
-    mbName: '/Users/dan/ROG-X870E',
+    mbName: '/Users/bob/ROG-X870E',
   });
   delete dirtyPayload.vaultHash;
   const shareRes = await reqJson(env, 'POST', '/api/v1/vault/share', dirtyPayload);
@@ -1242,11 +1242,11 @@ test('Share endpoint enforces path-stripping, MAX_VAULT_PAYLOAD_BYTES, expired 4
   assert.equal(claimRes.status, 200);
   const p = claimRes.json.profile;
   assert.equal(p.profileLabel, 'Rig ([redacted])');
-  assert.ok(!p.notes.includes('Daniel'));
+  assert.ok(!p.profileLabel.includes('Alice'));
   assert.ok(!p.notes.includes('D:/Undervolty'));
   assert.ok(!p.notes.includes('\\\\SERVER'));
-  assert.ok(!p.notes.includes('/home/dan'));
-  assert.ok(!p.notes.includes('/Users/dan'));
+  assert.ok(!p.notes.includes('/home/alice'));
+  assert.ok(!p.notes.includes('/Users/bob'));
   assert.ok(p.notes.includes('https://undervolty.dev/ok'));
   assert.equal(p.payload.mbVendor, '[redacted]');
   assert.equal(p.payload.mbName, '[redacted]');
