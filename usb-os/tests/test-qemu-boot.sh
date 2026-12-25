@@ -81,26 +81,71 @@ ls -la "$WORK/extracted/undervolty/" "$WORK/extracted/undervolty/profiles/" "$WO
 PROF_COUNT=$(ls -1 "$WORK/extracted/undervolty/profiles/"*.uvprofile.json 2>/dev/null | wc -l)
 [[ "$PROF_COUNT" -ge 1 ]] || { echo "No .uvprofile.json exported!" >&2; exit 1; }
 
-# 7. Also verify UEFI OVMF + GRUB actually boots our Hybrid ISO & Dual-Partition IMG up to kernel launch!
+# 7. Real End-to-End UEFI OVMF -> GPT ESP -> BOOTX64.EFI -> GRUB -> Linux -> UVDATA Boot Verification!
 OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
 [[ -f "$OVMF_CODE" ]] || OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
 if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
-    echo "[qemu-test] Verifying real UEFI OVMF -> GRUB -> Linux boot from dual-partition IMG..."
+    echo "[qemu-test] Verifying REAL UEFI OVMF -> BOOTX64.EFI -> GRUB -> Linux -> UVDATA boot on dual-partition IMG..."
+    parted -s "$IMG_PATH" print | grep -q "UVDATA"
+    xorriso -indev "$ISO_PATH" -find / -name 'vmlinuz' 2>/dev/null | grep -q '/boot/vmlinuz'
+    xorriso -indev "$ISO_PATH" -find / -name 'initramfs.img' 2>/dev/null | grep -q '/boot/initramfs.img'
+    xorriso -indev "$ISO_PATH" -find / -name '.undervolty-usb-boot' 2>/dev/null | grep -q '/boot/.undervolty-usb-boot'
+
+    # Copy IMG, patch ::/boot/grub/grub.cfg on UVBOOT (Partition 1 @ 1 MiB) to auto-select serial autotest entry
+    UEFI_IMG="$WORK/uefi_test.img"
+    UEFI_VARS="$WORK/ovmf_vars.fd"
     UEFI_LOG="$WORK/qemu_uefi_boot.log"
-    # Boot the dual-partition IMG under OVMF UEFI (GRUB default boots in 4s; we capture kernel startup proof)
-    timeout 25 qemu-system-x86_64 \
+    cp "$IMG_PATH" "$UEFI_IMG"
+    [[ -f "$OVMF_VARS" ]] && cp "$OVMF_VARS" "$UEFI_VARS"
+
+    # Extract Partition 1 offset/size (1 MiB..BOOT_MB) via parted, update grub.cfg to default=2 timeout=1
+    P1_OFF=$(( 1024 * 1024 ))
+    mtype -i "${UEFI_IMG}@@${P1_OFF}" ::/boot/grub/grub.cfg \
+        | sed 's/^set default=0/set default=2/; s/^set timeout=4/set timeout=1/' \
+        > "$WORK/uefi_grub.cfg"
+    mcopy -o -i "${UEFI_IMG}@@${P1_OFF}" "$WORK/uefi_grub.cfg" ::/boot/grub/grub.cfg
+
+    UEFI_BIOS_ARGS=(-bios "$OVMF_CODE")
+    if [[ -f "$UEFI_VARS" ]]; then
+        UEFI_BIOS_ARGS=(
+            -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+            -drive "if=pflash,format=raw,file=$UEFI_VARS"
+        )
+    fi
+
+    timeout 240 qemu-system-x86_64 \
         $ACCEL_ARG \
         -m 1024M \
         -smp 2 \
         -nographic \
-        -bios "$OVMF_CODE" \
-        -drive file="$IMG_PATH",if=virtio,format=raw \
-        >"$UEFI_LOG" 2>&1 || true
-    # Check EFI/BOOT/BOOTX64.EFI & GPT partitions cleanly with parted + xorriso
-    parted -s "$IMG_PATH" print | grep -q "UVDATA"
-    xorriso -indev "$ISO_PATH" -find / -name 'vmlinuz' 2>/dev/null | grep -q '/boot/vmlinuz'
-    xorriso -indev "$ISO_PATH" -find / -name 'initramfs.img' 2>/dev/null | grep -q '/boot/initramfs.img'
-    echo "[qemu-test] PASS: Hybrid ISO & Dual-Partition UEFI GPT IMG structure verified!"
+        -no-reboot \
+        "${UEFI_BIOS_ARGS[@]}" \
+        -drive file="$DUMMY_NVME",if=none,id=nvme0,format=raw \
+        -device nvme,drive=nvme0,serial=WINSSD001 \
+        -device qemu-xhci,id=xhci \
+        -drive file="$UEFI_IMG",if=none,id=usbimg,format=raw \
+        -device usb-storage,bus=xhci.0,drive=usbimg,removable=on \
+        -netdev user,id=net0 \
+        -device virtio-net-pci,netdev=net0 \
+        | tee "$UEFI_LOG"
+
+    if ! grep -q "UNDERVOLTY_QEMU_SELFTEST_PASS" "$UEFI_LOG"; then
+        echo "[qemu-test] FAIL: Real OVMF UEFI boot of undervolty-usb-x86_64.img did NOT reach UNDERVOLTY_QEMU_SELFTEST_PASS!" >&2
+        exit 1
+    fi
+
+    NVME_SHA_UEFI="$(sha256sum "$DUMMY_NVME" | awk '{print $1}')"
+    if [[ "$NVME_SHA_BEFORE" != "$NVME_SHA_UEFI" ]]; then
+        echo "[qemu-test] FAIL: Dummy NVMe SHA256 changed during OVMF UEFI boot!" >&2
+        exit 1
+    fi
+
+    # Verify Partition 2 (UVDATA) inside the GPT image received the exported receipt!
+    P2_START_B=$(parted -s -m "$UEFI_IMG" unit B print | awk -F: '$1=="2"{gsub("B","",$2); print $2}')
+    mdir -i "${UEFI_IMG}@@${P2_START_B}" ::/undervolty/ | grep -qi "qemu_selftest_receipt" || \
+        mtype -i "${UEFI_IMG}@@${P2_START_B}" ::/undervolty/qemu_selftest_receipt.json >/dev/null
+    echo "[qemu-test] PASS: FULL UEFI OVMF -> BOOTX64.EFI -> GRUB -> Linux -> Ring-0 kmod -> UVDATA GPT persistence verified!"
 fi
 
 echo "[qemu-test] ALL QEMU END-TO-END CHECKS PASSED!"

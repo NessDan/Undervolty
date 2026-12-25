@@ -20,8 +20,10 @@ _QR_SPECS = [
     (6,  172, 18, 2, 68, 0,  0, 1, (6, 34)),       # V6-L (max 134B)
     (7,  196, 20, 2, 78, 0,  0, 1, (6, 22, 38)),   # V7-L (max 154B)
     (8,  242, 24, 2, 97, 0,  0, 1, (6, 24, 42)),   # V8-L (max 192B)
-    (9,  292, 30, 2, 116, 0, 0, 1, (6, 26, 46)),   # V9-L (max 230B)
-    (10, 346, 18, 2, 68, 2, 69, 1, (6, 28, 50)),   # V10-L (max 271B)
+    (9,  292, 30, 2, 116, 0,  0, 1, (6, 26, 46)),   # V9-L (max 230B)
+    (10, 346, 18, 2,  68, 2, 69, 1, (6, 28, 50)),   # V10-L (max 271B)
+    (11, 404, 20, 4,  81, 0,  0, 1, (6, 30, 54)),   # V11-L (max 321B)
+    (12, 466, 24, 2,  92, 2, 93, 1, (6, 32, 58)),   # V12-L (max 367B)
 ]
 
 
@@ -175,7 +177,7 @@ def encode_qr(text: str) -> List[List[bool]]:
             chosen = spec
             break
     if chosen is None:
-        raise ValueError(f"QR payload too long for Versions 1-10 ({len(payload)} bytes)")
+        raise ValueError(f"QR payload too long for Versions 1-12 ({len(payload)} bytes)")
 
     ver, _tot, ecc_len, b1, d1, b2, d2, ecc_fmt, align_pts = chosen
     data_cap = b1 * d1 + b2 * d2

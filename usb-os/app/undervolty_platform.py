@@ -39,10 +39,23 @@ def parse_cpulist(spec: str) -> List[int]:
     return sorted(set(cpus))
 
 
+def get_all_online_cpus() -> List[int]:
+    """Return all online OS logical CPU IDs (including isolated CPUs)."""
+    try:
+        if os.path.exists("/sys/devices/system/cpu/online"):
+            with open("/sys/devices/system/cpu/online", "r", encoding="utf-8") as f:
+                cpus = parse_cpulist(f.read())
+                if cpus:
+                    return cpus
+    except Exception:
+        pass
+    return list(range(max(1, os.cpu_count() or 1)))
+
+
 def pin_to_housekeeping_cpu() -> List[int]:
     """Pin current process/thread to non-isolated housekeeping CPU(s) (default CPU 0)."""
     try:
-        online = set(os.sched_getaffinity(0))
+        online = set(get_all_online_cpus())
         isolated: set[int] = set()
         if os.path.exists("/sys/devices/system/cpu/isolated"):
             with open("/sys/devices/system/cpu/isolated", "r", encoding="utf-8") as f:
@@ -54,6 +67,63 @@ def pin_to_housekeeping_cpu() -> List[int]:
         return hk
     except Exception:
         return [0]
+
+
+class OrchestratorLock:
+    """Cross-process exclusive flock preventing Web UI, TUI, and init auto-resume
+    from ever launching duplicate concurrent orchestrator instances."""
+
+    def __init__(self, data_root: str) -> None:
+        self.state_dir = os.path.join(os.path.abspath(data_root), "state")
+        self.lock_path = os.path.join(self.state_dir, "orchestrator.lock")
+        self._fd: Optional[int] = None
+
+    def acquire(self) -> bool:
+        os.makedirs(self.state_dir, exist_ok=True)
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = None
+
+
+def is_orchestrator_running(data_root: str) -> bool:
+    """Return True if any process currently holds the exclusive orchestrator flock."""
+    lock_path = os.path.join(os.path.abspath(data_root), "state", "orchestrator.lock")
+    if not os.path.exists(lock_path):
+        return False
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class HardwareWatchdog:
@@ -168,8 +238,8 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
 
 
 def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[str]]:
-    """Locate native Linux y-cruncher and mprime binaries on rootfs or USB persistence partition."""
-    search_dirs = list(extra_dirs) + [
+    """Locate native Linux y-cruncher (launcher + Kizuna/Kagari profile binaries) and mprime."""
+    base_dirs = list(extra_dirs) + [
         "/opt/undervolty/stressers/y-cruncher",
         "/opt/undervolty/stressers/mprime",
         "/opt/undervolty/stressers",
@@ -179,15 +249,48 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
         "/usr/local/bin",
         "/usr/bin",
     ]
-    found: Dict[str, Optional[str]] = {"ycruncher": None, "mprime": None}
-    for d in search_dirs:
+    # Expand 1 level of subdirectories (e.g. extracted "y-cruncher v0.8.6.9545-static/")
+    search_dirs: List[str] = []
+    seen_dirs: set[str] = set()
+    for d in base_dirs:
         if not d or not os.path.isdir(d):
             continue
+        if d not in seen_dirs:
+            seen_dirs.add(d)
+            search_dirs.append(d)
+        try:
+            for entry in sorted(os.listdir(d)):
+                sub = os.path.join(d, entry)
+                if os.path.isdir(sub) and sub not in seen_dirs:
+                    seen_dirs.add(sub)
+                    search_dirs.append(sub)
+        except OSError:
+            pass
+
+    found: Dict[str, Optional[str]] = {
+        "ycruncher": None,
+        "ycruncher_kizuna": None,
+        "ycruncher_kagari": None,
+        "mprime": None,
+    }
+    for d in search_dirs:
         if not found["ycruncher"]:
             for name in ("y-cruncher", "y-cruncher-bin"):
                 cand = os.path.join(d, name)
                 if os.path.isfile(cand) and os.access(cand, os.X_OK):
                     found["ycruncher"] = cand
+                    break
+        if not found["ycruncher_kizuna"]:
+            for rel in ("Binaries/22-ZN4 ~ Kizuna", "22-ZN4 ~ Kizuna"):
+                cand = os.path.join(d, rel)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found["ycruncher_kizuna"] = cand
+                    break
+        if not found["ycruncher_kagari"]:
+            for rel in ("Binaries/19-ZN2 ~ Kagari", "19-ZN2 ~ Kagari"):
+                cand = os.path.join(d, rel)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found["ycruncher_kagari"] = cand
                     break
         if not found["mprime"]:
             for name in ("mprime", "prime95"):
@@ -196,6 +299,58 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
                     found["mprime"] = cand
                     break
     return found
+
+
+YCRUNCHER_ERROR_RE = re.compile(
+    r"Coefficient is too large|Hardware Error|Logical Error|Computation failed|"
+    r"AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|"
+    r"CORRUPTION|[1-9]\d*\s+error\(s\)\s+(?:detected|encountered)|"
+    r"Total Errors:\s*[1-9]|Stopping test|FATAL ERROR|ROUNDING|ILLEGAL SUMOUT",
+    re.I,
+)
+
+
+def build_ycruncher_stress_cfg(
+    workload: str,
+    os_cpus: Sequence[int],
+    duration_sec: float,
+) -> str:
+    """Generate an official y-cruncher StressTest config file (matching scripts/lib/StressRunners.ps1)."""
+    effective_cpus = list(os_cpus) if os_cpus else get_all_online_cpus()
+    if "vt3" in workload:
+        tests = ["VT3"]
+        mem_mb = 512
+    elif "kizuna" in workload:
+        tests = ["BKT", "BBP", "VT3"]
+        mem_mb = 512 if len(effective_cpus) > 2 else 256
+    else:
+        tests = ["VT3", "BBP", "BKT"]
+        mem_mb = 512 if len(effective_cpus) > 2 else 256
+
+    total_sec = max(5, int(round(duration_sec)))
+    max_tests = max(1, total_sec // 8)
+    tests = tests[:max_tests]
+    per_test_sec = max(5, total_sec // max(1, len(tests)))
+    total_mem_bytes = int(mem_mb) * 1024 * 1024
+    tests_block = "\n".join(f'            "{t}"' for t in tests)
+    cores_block = " ".join(str(int(c)) for c in effective_cpus)
+
+    return (
+        "{\n"
+        '    Action : "StressTest"\n'
+        "    StressTest : {\n"
+        '        AllocateLocally : "true"\n'
+        f"        LogicalCores : [{cores_block}]\n"
+        f"        TotalMemory : {total_mem_bytes}\n"
+        f"        SecondsPerTest : {per_test_sec}\n"
+        f"        SecondsTotal : {total_sec}\n"
+        '        StopOnError : "true"\n'
+        "        Tests : [\n"
+        f"{tests_block}\n"
+        "        ]\n"
+        "    }\n"
+        "}\n"
+    )
 
 
 class HardwareBackend:
@@ -335,12 +490,19 @@ class HardwareBackend:
             return self._finalize_workload(workload, res, pre_events)
 
         yc_bin = self.stress_bins.get("ycruncher")
+        yc_kzn = self.stress_bins.get("ycruncher_kizuna")
+        yc_kgr = self.stress_bins.get("ycruncher_kagari")
         mp_bin = self.stress_bins.get("mprime")
 
-        if workload.startswith("ycruncher_") and yc_bin:
-            return self._run_linux_ycruncher(yc_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+        if "ycruncher" in workload and (yc_bin or yc_kzn or yc_kgr):
+            chosen_yc = (
+                (yc_kzn or yc_bin or yc_kgr)
+                if "kizuna" in workload
+                else (yc_kgr or yc_bin or yc_kzn)
+            )
+            return self._run_linux_ycruncher(chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)  # type: ignore[arg-type]
 
-        if workload.startswith("mprime_") and mp_bin:
+        if "mprime" in workload and mp_bin:
             return self._run_linux_mprime(mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
 
         # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled
@@ -371,35 +533,51 @@ class HardwareBackend:
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
         max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
     ) -> Dict[str, Any]:
-        # KZN = Kizuna (AVX-512), KGR/VT3 = Kagari/VT3 (AVX2 / IMC)
-        test_flag = "-T:KZN" if "kizuna" in workload else ("-T:VT3" if "vt3" in workload else "-T:KGR")
-        mem_mb = 512 if "vt3" in workload else 256
-        cmd = [binary, "skip-warnings", "stress", f"-TL:{int(max(5, duration_sec))}", f"-M:{mem_mb}", test_flag]
-        return self._run_external_pinned(cmd, workload, "y-cruncher", os_cpus, duration_sec + 20, max_temp_c, pre_events, watchdog)
+        work_dir = tempfile.mkdtemp(prefix="uv-yc-")
+        try:
+            cfg_path = os.path.join(work_dir, "stress_run.cfg")
+            with open(cfg_path, "w", encoding="ascii") as f:
+                f.write(build_ycruncher_stress_cfg(workload, os_cpus, duration_sec))
+            cmd = [binary, "pause:-2", "skip-warnings", "config", cfg_path]
+            return self._run_external_pinned(
+                cmd, workload, "y-cruncher", os_cpus, duration_sec + 25.0,
+                max_temp_c, pre_events, watchdog, cwd=os.path.dirname(binary) or None,
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def _run_linux_mprime(
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
         max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
     ) -> Dict[str, Any]:
         work_dir = tempfile.mkdtemp(prefix="uv-mprime-")
+        effective_cpus = list(os_cpus) if os_cpus else get_all_online_cpus()
         try:
             if "sse" in workload:
-                min_fft, max_fft, avx2, avx512 = 4096, 8192, 0, 0
+                min_fft, max_fft, avx, avx2, avx512, mem_mb = 4096, 8192, 0, 0, 0, 512
             elif "avx2" in workload:
-                min_fft, max_fft, avx2, avx512 = 36, 128, 1, 0
+                min_fft, max_fft, avx, avx2, avx512, mem_mb = 36, 128, 1, 1, 0, 256
             else:
-                min_fft, max_fft, avx2, avx512 = 8, 4096, 1, 0
+                min_fft, max_fft, avx, avx2, avx512, mem_mb = 8, 4096, 1, 1, 0, 512
 
             with open(os.path.join(work_dir, "local.txt"), "w", encoding="utf-8") as f:
-                f.write(f"CpuSupportsAVX2={avx2}\nCpuSupportsAVX512F={avx512}\n")
+                f.write(
+                    f"CpuSupportsAVX={avx}\n"
+                    f"CpuSupportsAVX2={avx2}\n"
+                    f"CpuSupportsAVX512F={avx512}\n"
+                )
             with open(os.path.join(work_dir, "prime.txt"), "w", encoding="utf-8") as f:
                 f.write(
                     f"V24OptionsConverted=1\nStressTester=1\nUsePrimenet=0\n"
                     f"MinTortureFFT={min_fft}\nMaxTortureFFT={max_fft}\n"
-                    f"TortureThreads={max(1, len(os_cpus))}\nTortureTime=1\n"
+                    f"TortureMem={mem_mb}\nTortureWeak=0\n"
+                    f"TortureThreads={max(1, len(effective_cpus))}\nTortureTime=1\n"
                 )
             cmd = [binary, "-t", "-W" + work_dir]
-            res = self._run_external_pinned(cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c, pre_events, watchdog, stop_at_duration=True)
+            res = self._run_external_pinned(
+                cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c,
+                pre_events, watchdog, stop_at_duration=True, cwd=work_dir,
+            )
             res_txt = os.path.join(work_dir, "results.txt")
             if os.path.exists(res_txt):
                 with open(res_txt, "r", encoding="utf-8", errors="replace") as f:
@@ -414,16 +592,24 @@ class HardwareBackend:
     def _run_external_pinned(
         self, cmd: List[str], workload: str, engine: str, os_cpus: List[int],
         limit_sec: float, max_temp_c: float, pre_events: int,
-        watchdog: Optional[HardwareWatchdog], stop_at_duration: bool = False
+        watchdog: Optional[HardwareWatchdog], stop_at_duration: bool = False,
+        cwd: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # CRITICAL: Orchestrator is pinned to housekeeping CPU 0; all-core workloads (os_cpus == [])
+        # MUST explicitly restore child affinity to ALL online CPUs so stressers aren't trapped on CPU 0!
+        target_affinity = set(os_cpus) if os_cpus else set(get_all_online_cpus())
+
         def _preexec() -> None:
-            if os_cpus:
+            if target_affinity:
                 try:
-                    os.sched_setaffinity(0, set(os_cpus))
+                    os.sched_setaffinity(0, target_affinity)
                 except OSError:
                     pass
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=_preexec)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, preexec_fn=_preexec, cwd=cwd,
+        )
         t0 = time.monotonic()
         peak_temp = 0.0
         thermal_abort = False
@@ -455,7 +641,8 @@ class HardwareBackend:
 
         smca_post = self.poll_smca()
         new_smca = max(0, int(smca_post.get("eventCount", 0)) - pre_events)
-        calc_err = bool(re.search(r"ERROR|MISMATCH|FATAL|FAILURE|CORRUPT", out or "", re.I))
+        # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
+        calc_err = bool(YCRUNCHER_ERROR_RE.search(out or ""))
         if thermal_abort:
             passed, reason = False, "THERMAL_LIMIT"
         elif new_smca > 0:
@@ -527,7 +714,7 @@ class SimHardwareBackend:
             slot = i if ccd == 0 else (i - per_ccd)
             cores.append({
                 "logicalCore": i,
-                "physicalSlot": ccd * 8 + slot if self.ccds > 1 else slot,
+                "physicalSlot": slot,
                 "ccd": ccd,
                 "ccx": ccd,
                 "osThreads": [i * 2, i * 2 + 1],

@@ -109,19 +109,29 @@ try {
         Assert-Check ($LASTEXITCODE -eq 0 -and $nodeOut -match 'BIOS_RENDER_OK:') "biosPage.mjs rendered USB /b?... URL cleanly ($nodeOut)"
     }
 
-    # 5. Verify New-UndervoltyUsb.ps1 -ListDrives works under StrictMode & safety guard blocks Disk 0
+    # 5. Verify New-UndervoltyUsb.ps1 -ListDrives works under StrictMode & safety guard genuinely blocks Disk 0
     Write-Host "[5/5] Testing New-UndervoltyUsb.ps1 -ListDrives & non-USB Disk 0 safety block..." -ForegroundColor Cyan
     & (Join-Path $repoRoot 'scripts\New-UndervoltyUsb.ps1') -ListDrives | Out-Null
     Assert-Check ($LASTEXITCODE -eq 0) "New-UndervoltyUsb.ps1 -ListDrives exited cleanly under StrictMode"
+    # Stage dummy boot files so New-UndervoltyUsb.ps1 CANNOT fail early on missing files — MUST hit SAFETY BLOCK!
+    $dummyStage = Join-Path $tempRoot 'dummy-dist\usb-boot-files'
+    New-Item -ItemType Directory -Force -Path (Join-Path $dummyStage 'EFI\BOOT'), (Join-Path $dummyStage 'boot\grub') | Out-Null
+    Set-Content -Path (Join-Path $dummyStage 'EFI\BOOT\BOOTX64.EFI') -Value 'stub'
+    Set-Content -Path (Join-Path $dummyStage 'boot\vmlinuz') -Value 'stub'
+    Set-Content -Path (Join-Path $dummyStage 'boot\initramfs.img') -Value 'stub'
+    Set-Content -Path (Join-Path $dummyStage 'boot\.undervolty-usb-boot') -Value 'stub'
+    Set-Content -Path (Join-Path $dummyStage 'boot\grub\grub.cfg') -Value 'stub'
     $blocked = $false
+    $blockMsg = ''
     try {
-        & (Join-Path $repoRoot 'scripts\New-UndervoltyUsb.ps1') -DiskNumber 0 -DistDir $tempRoot -WhatIf -ErrorAction Stop | Out-Null
+        & (Join-Path $repoRoot 'scripts\New-UndervoltyUsb.ps1') -DiskNumber 0 -DistDir (Join-Path $tempRoot 'dummy-dist') -WhatIf -ErrorAction Stop | Out-Null
     } catch {
-        if ($_.Exception.Message -match 'SAFETY BLOCK|Required boot file missing') {
+        $blockMsg = $_.Exception.Message
+        if ($blockMsg -match 'SAFETY BLOCK') {
             $blocked = $true
         }
     }
-    Assert-Check $blocked "New-UndervoltyUsb.ps1 refused unsafe Disk 0 write"
+    Assert-Check $blocked "New-UndervoltyUsb.ps1 triggered explicit SAFETY BLOCK on Disk 0 ($blockMsg)"
 
     if ($IncludeWslBuildAndQemu) {
         Write-Host "[EXTRA] Running full WSL2 ISO/IMG build + QEMU UEFI/Ring-0 boot verification..." -ForegroundColor Cyan

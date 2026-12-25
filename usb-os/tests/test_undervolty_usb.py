@@ -31,13 +31,23 @@ APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 sys.path.insert(0, APP_DIR)
 
 from undervolty_orchestrator import UndervoltyOrchestrator
-from undervolty_platform import SimHardwareBackend
+from undervolty_platform import (
+    HardwareBackend,
+    OrchestratorLock,
+    SimHardwareBackend,
+    YCRUNCHER_ERROR_RE,
+    build_ycruncher_stress_cfg,
+    find_stress_binaries,
+    get_all_online_cpus,
+    is_orchestrator_running,
+)
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_ansi_halfblock, render_svg
 from undervolty_transfer import (
     build_uvprofile_object,
     decode_uv1_transfer_code,
     encode_uv1_transfer_code,
     export_all_usb_artifacts,
+    save_atomic_fsync,
 )
 from undervolty_tui import render_dashboard_frame
 from undervolty_web import create_server
@@ -170,6 +180,198 @@ class TestOrchestratorAndExports(unittest.TestCase):
             with self.assertRaises(Exception):
                 decode_uv1_transfer_code(bad)
 
+    def test_phase2_resume_sign_order_never_retests_below_highest_failure(self) -> None:
+        """Regression: failedOffsets={-30, -24} must treat -24 (max) as worst_fail, never -30 (min)."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-p2sign-") as td:
+            probed_c0 = []
+
+            class RecordingSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    if core == 0:
+                        probed_c0.append(offset)
+                    return super().isolate_co(core, offset)
+
+            sim = RecordingSim(true_limits=[-22, -26], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            state = orch._init_fresh_state(sim.info())
+            state["baseline"] = {"ramGatePassed": True, "allCoreBench": {}, "perCoreBench": {}}
+            state["currentPhase"] = "Phase2_BinarySearch"
+            state["cores"]["0"]["failedOffsets"] = [-30, -24]
+            orch.state = state
+            orch.save_state()
+
+            res = orch.run(fresh=False)
+            self.assertEqual(res["status"], "COMPLETED")
+            # Must NEVER probe at or below -24 during Phase 2 recovery!
+            bad_probes = [v for v in probed_c0 if v <= -24]
+            self.assertEqual(bad_probes, [], f"Re-probed at or below highest failure -24: {probed_c0}")
+
+    def test_phase4_and_phase6_never_infinite_loop_on_persistent_failure(self) -> None:
+        """Regression: persistent failures in Phase 4 or Phase 6 must abort cleanly, never spin forever."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-p4inf-") as td:
+            class Phase4AlwaysFailSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None):
+                    if workload == "ycruncher_kizuna" and core_index == 0:
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog)
+
+            sim4 = Phase4AlwaysFailSim(true_limits=[-20, -20], hard_crash_core=-1)
+            orch4 = UndervoltyOrchestrator(data_root=td, backend=sim4, profile_name="SelfTest", use_watchdog=False)
+            st4 = orch4.run(fresh=True)
+            self.assertEqual(st4["status"], "ABORTED_BASELINE_UNSTABLE")
+            self.assertEqual(st4["abortCategory"], "CORE_FREQUENCY_CEILING")
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6inf-") as td:
+            class Phase6AlwaysFailSim(SimHardwareBackend):
+                def __init__(self):
+                    super().__init__(true_limits=[-20, -20], hard_crash_core=-1)
+                    self.in_soak = False
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None):
+                    if workload == "ycruncher_kagari" and core_index == -1:
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog)
+
+            sim6 = Phase6AlwaysFailSim()
+            orch6 = UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False)
+            st6 = orch6.run(fresh=True)
+            self.assertEqual(st6["status"], "ABORTED_BASELINE_UNSTABLE")
+            self.assertEqual(st6["abortCategory"], "SOAK_INSTABILITY")
+
+    def test_stale_pause_command_cleared_and_flock_blocks_duplicate_runner(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uv-test-lock-") as td:
+            # Stale pause command written before start must NOT pause a fresh run
+            cmd_path = os.path.join(td, "control", "command.json")
+            save_atomic_fsync(cmd_path, json.dumps({"action": "pause"}).encode("utf-8"))
+            sim = SimHardwareBackend(true_limits=[-22, -20], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch.run(fresh=True)
+            self.assertEqual(st["status"], "COMPLETED")
+            self.assertFalse(is_orchestrator_running(td))
+
+            # Holding OrchestratorLock must block a second orchestrator instance
+            lock = OrchestratorLock(td)
+            self.assertTrue(lock.acquire())
+            try:
+                self.assertTrue(is_orchestrator_running(td))
+                orch2 = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+                with self.assertRaises(RuntimeError):
+                    orch2.run(fresh=True)
+            finally:
+                lock.release()
+            self.assertFalse(is_orchestrator_running(td))
+
+    def test_ycruncher_config_error_regex_and_binary_discovery(self) -> None:
+        """Regression: y-cruncher uses config files (not -T:KZN), and 'Total Errors: 0' must NOT trigger CALC_ERROR."""
+        cfg = build_ycruncher_stress_cfg("ycruncher_kizuna", [2, 3], 30.0)
+        self.assertIn('Action : "StressTest"', cfg)
+        self.assertIn("LogicalCores : [2 3]", cfg)
+        self.assertIn('"VT3"', cfg)
+        self.assertIn('StopOnError : "true"', cfg)
+
+        # Clean y-cruncher output contains 'Total Errors: 0', '0 error(s) detected', 'StopOnError'
+        clean_out = "StopOnError : true\nTest Passed!\nTotal Errors: 0\n0 error(s) detected\n"
+        self.assertIsNone(YCRUNCHER_ERROR_RE.search(clean_out))
+        for bad_out in (
+            "Hardware Error: Checksum Mismatch!",
+            "Coefficient is too large",
+            "Total Errors: 1",
+            "1 error(s) detected",
+            "FATAL ERROR: Rounding was 0.5, expected less than 0.4",
+        ):
+            self.assertIsNotNone(YCRUNCHER_ERROR_RE.search(bad_out), f"Failed to detect: {bad_out}")
+
+        # Verify nested Binaries/22-ZN4 ~ Kizuna & 19-ZN2 ~ Kagari discovery + execution via mock script
+        with tempfile.TemporaryDirectory(prefix="uv-test-yc-") as td:
+            yc_dir = os.path.join(td, "y-cruncher v0.8.6-static")
+            bin_dir = os.path.join(yc_dir, "Binaries")
+            os.makedirs(bin_dir, exist_ok=True)
+            kzn = os.path.join(bin_dir, "22-ZN4 ~ Kizuna")
+            with open(kzn, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'StopOnError : true'\necho 'Total Errors: 0'\nexit 0\n")
+            os.chmod(kzn, 0o755)
+            found = find_stress_binaries(extra_dirs=[td])
+            self.assertEqual(found["ycruncher_kizuna"], kzn)
+
+            # End-to-end mock execution verifying CLI args, config file, clean pass, and affinity restoration!
+            args_log = os.path.join(td, "yc_args.txt")
+            with open(kzn, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    f"with open({args_log!r}, 'w') as o:\n"
+                    "    o.write('ARGS=' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                    "    o.write('AFF=' + str(len(os.sched_getaffinity(0))) + '\\n')\n"
+                    "    cfg_p = sys.argv[-1]\n"
+                    "    o.write(open(cfg_p).read())\n"
+                    "print('StopOnError : true')\n"
+                    "print('Total Errors: 0')\n"
+                )
+            os.chmod(kzn, 0o755)
+
+            mp = os.path.join(td, "mprime")
+            mp_log = os.path.join(td, "mp_args.txt")
+            with open(mp, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys, time\n"
+                    "wdir = [a[2:] for a in sys.argv[1:] if a.startswith('-W')][0]\n"
+                    f"with open({mp_log!r}, 'w') as o:\n"
+                    "    o.write(open(os.path.join(wdir, 'prime.txt')).read())\n"
+                    "print('Self-test 4096K passed!')\n"
+                    "sys.stdout.flush()\n"
+                    "time.sleep(0.2)\n"
+                )
+            os.chmod(mp, 0o755)
+
+            class StubHwBackend(HardwareBackend):
+                def __init__(self):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.stress_bins = find_stress_binaries(extra_dirs=[td])
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0}
+
+                def telemetry(self):
+                    return {"ok": True, "tctlC": 55.0}
+
+            # Pin parent process to CPU 0 to prove all-core child restores full CPU affinity!
+            orig_aff = os.sched_getaffinity(0)
+            all_online = get_all_online_cpus()
+            try:
+                os.sched_setaffinity(0, {all_online[0]})
+                hb = StubHwBackend()
+                r_yc = hb.run_workload("ycruncher_kizuna", [], -1, 1.0, 90.0)
+                self.assertTrue(r_yc["passed"], f"Clean mock y-cruncher failed: {r_yc}")
+                self.assertEqual(r_yc["engine"], "y-cruncher")
+                with open(args_log, encoding="utf-8") as f_yc:
+                    yc_seen = f_yc.read()
+                self.assertIn("ARGS=pause:-2 skip-warnings config ", yc_seen)
+                self.assertIn('Action : "StressTest"', yc_seen)
+                self.assertIn(f"AFF={len(all_online)}", yc_seen)
+
+                r_mp = hb.run_workload("mprime_blend", [], -1, 1.0, 90.0)
+                self.assertTrue(r_mp["passed"], f"Clean mock mprime failed: {r_mp}")
+                with open(mp_log, encoding="utf-8") as f_mp:
+                    mp_seen = f_mp.read()
+                self.assertIn(f"TortureThreads={len(all_online)}", mp_seen)
+            finally:
+                os.sched_setaffinity(0, orig_aff)
+
+    def test_qr_versions_v11_v12_for_32core_urls(self) -> None:
+        url32 = build_bios_cheat_url(
+            [-20 - (i % 10) for i in range(32)],
+            mb_vendor="ASUS", thermal_cap_c=90, pbo_ppt=350, bclk_mhz=102.5,
+            cpu_name="AMD Ryzen Threadripper 9970X",
+            curve_shaper_spec="high:0,-6,-6;max:0,-3,-3",
+            profile_label="32C Extreme Validation Profile",
+            share_code="ABCD-EFGH",
+        )
+        mat = encode_qr(url32)
+        self.assertEqual(len(mat), len(mat[0]))
+        self.assertGreaterEqual(len(mat), 53)
+
 
 class TestWebControlCenterAndTui(unittest.TestCase):
     def test_web_endpoints_headers_and_csrf(self) -> None:
@@ -207,6 +409,7 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                     bios_html = r.read().decode("utf-8")
                 self.assertIn("UEFI BIOS Pocket Guide", bios_html)
                 self.assertIn("<svg", bios_html)
+                self.assertIn("high%3A0%2C-6%2C-6", bios_html)
 
                 with urllib.request.urlopen(f"{base}/api/export/profile.uvprofile.json", timeout=5) as r:
                     prof = json.loads(r.read().decode("utf-8"))

@@ -20,6 +20,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from typing import Any, Dict, Optional
 
@@ -27,6 +28,7 @@ from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
 from undervolty_platform import (
     HardwareBackend,
     check_uefi_bios_reboot_supported,
+    is_orchestrator_running,
     pin_to_housekeeping_cpu,
     reboot_to_uefi_bios,
 )
@@ -54,6 +56,8 @@ class ControlCenterContext:
         self.runner_proc: Optional[subprocess.Popen] = None
         self.backend = HardwareBackend(hwctl_bin=hwctl_bin) if (not simulate and os.path.exists(hwctl_bin)) else None
         self._hw_cache: Optional[Dict[str, Any]] = None
+        self._tel_cache: Dict[str, Any] = {}
+        self._tel_cache_ts: float = 0.0
 
     def read_state(self) -> Optional[Dict[str, Any]]:
         path = os.path.join(self.data_root, "state", "state.json")
@@ -78,12 +82,21 @@ class ControlCenterContext:
 
         tel: Dict[str, Any] = {}
         if self.backend is not None:
-            try:
-                tel = self.backend.telemetry()
-            except Exception:
-                tel = {}
+            now_mono = time.monotonic()
+            if (now_mono - self._tel_cache_ts) < 1.0 and self._tel_cache:
+                tel = self._tel_cache
+            else:
+                try:
+                    tel = self.backend.telemetry()
+                    self._tel_cache = tel
+                    self._tel_cache_ts = now_mono
+                except Exception:
+                    tel = self._tel_cache
 
-        runner_alive = (self.runner_proc is not None and self.runner_proc.poll() is None)
+        runner_alive = (
+            (self.runner_proc is not None and self.runner_proc.poll() is None)
+            or is_orchestrator_running(self.data_root)
+        )
         exports = (st or {}).get("exports") or {}
         return {
             "ok": True,
@@ -130,8 +143,14 @@ class ControlCenterContext:
                 return {"ok": True, "action": "reset_co", "simulated": True}
 
             if action in ("start", "resume", "ram_gate", "bench_ab"):
-                if self.runner_proc is not None and self.runner_proc.poll() is None:
+                if (self.runner_proc is not None and self.runner_proc.poll() is None) or is_orchestrator_running(self.data_root):
                     return {"ok": False, "error": "ALREADY_RUNNING", "message": "A tuning run is already active."}
+                # Clear any stale pause/abort command before launching a new/resumed run
+                if os.path.isfile(cmd_path):
+                    try:
+                        os.unlink(cmd_path)
+                    except OSError:
+                        pass
                 profile = str(body.get("profile") or "Standard")
                 if profile not in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
                     profile = "Standard"
@@ -372,8 +391,23 @@ def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
     qr_svg = ""
     bios_url = ""
     if offsets:
-        bios_url = build_bios_cheat_url(offsets, mb_vendor=hw.get("mbVendor", ""), cpu_name=hw.get("cpuName", ""))
-        qr_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+        pbo = st.get("pboEnvelope") or {}
+        cs = st.get("curveShaper") or {}
+        ex = st.get("exports") or {}
+        bios_url = ex.get("biosQrUrl") or build_bios_cheat_url(
+            offsets,
+            mb_vendor=hw.get("mbVendor", ""),
+            thermal_cap_c=int(round(float(hw.get("effectiveMaxTempC", 90)))),
+            pbo_ppt=pbo.get("ppt"),
+            bclk_mhz=st.get("bclkMhz", 100.0),
+            cpu_name=hw.get("cpuName", ""),
+            curve_shaper_spec=cs.get("spec", ""),
+            share_code=ex.get("cloudShareCode", ""),
+        )
+        try:
+            qr_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+        except ValueError:
+            qr_svg = ""
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

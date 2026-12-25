@@ -50,19 +50,15 @@ load_mod() {
 }
 
 if [ -d "$MODROOT" ]; then
-    # Storage for USB persistence partition (NEVER nvme!)
-    for m in usb-storage uas virtio_blk virtio_scsi \
+    # USB keyboard/HID & storage for USB persistence partition (NEVER nvme!)
+    for m in usbhid hid-generic hid-apple hid-logitech-dj hid-logitech-hidpp \
+             usb-storage uas virtio_blk virtio_scsi \
              nls_iso8859-1 nls_utf8 exfat; do
         load_mod "$m"
     done
 
     # AM5 platform telemetry, 3D V-Cache deterministic mode, hardware watchdog
     for m in msr cpuid k10temp amd_3d_vcache sp5100_tco; do
-        load_mod "$m"
-    done
-
-    # Networking (Ethernet + common AM5 Wi-Fi + QEMU virtio_net/e1000)
-    for m in virtio_net e1000 e1000e igc r8169 iwlwifi mt7925e ath12k; do
         load_mod "$m"
     done
 
@@ -127,7 +123,7 @@ if [ "$USB_MOUNTED" = "0" ]; then
             [ -b "$part" ] || continue
             ptype=$(blkid "$part" 2>/dev/null || true)
             case "$ptype" in
-                *iso9660*) continue ;;
+                *iso9660*|*LABEL=\"UVBOOT\"*) continue ;;
                 *vfat*|*exfat*) mount_usb_candidate "$part" && break 2 ;;
             esac
         done
@@ -140,6 +136,20 @@ if [ "$USB_MOUNTED" = "0" ]; then
     echo "[init] diag parts=$(cat /proc/partitions | tr '\n' ';')"
     echo "[init] diag devs=$(ls /dev/sd* /dev/vd* 2>/dev/null | tr '\n' ' ') blkid=$(blkid 2>&1 | tr '\n' ';')"
     mkdir -p "$DATA_ROOT/state" "$DATA_ROOT/profiles" "$DATA_ROOT/exports" "$DATA_ROOT/reports" "$DATA_ROOT/logs"
+fi
+
+# Stage any optional user-provided NIC/Wi-Fi firmware blobs from UVDATA before loading network drivers
+if [ -d "$DATA_ROOT/firmware" ]; then
+    mkdir -p /lib/firmware
+    cp -a "$DATA_ROOT/firmware/"* /lib/firmware/ 2>/dev/null || true
+fi
+
+# Load Ethernet & AM5 Wi-Fi drivers now that /lib/firmware is ready
+if [ -d "$MODROOT" ]; then
+    for m in virtio_net e1000 e1000e igc realtek r8169 atlantic r8152 \
+             iwlwifi iwlmvm mt7921e mt7925e ath11k_pci ath12k rtw89_8852ce; do
+        load_mod "$m"
+    done
 fi
 
 # Configure loopback + Ethernet DHCP networking

@@ -30,6 +30,8 @@
 #include <linux/topology.h>
 #include <linux/capability.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
+#include <linux/cpu.h>
 
 #include <asm/msr.h>
 #include <asm/processor.h>
@@ -37,6 +39,8 @@
 #include <asm/tsc.h>
 #include <asm/apic.h>
 #include <asm/irqflags.h>
+#include <asm/mwait.h>
+#include <asm/amd_nb.h>
 
 #include "undervolty_smu_uapi.h"
 
@@ -50,6 +54,7 @@
 /* Thermal SMN registers (k10temp / ZenStates-Core) */
 #define THM_CUR_TEMP_REG         0x00059800U
 #define THM_PROCHOT_REG          0x00059804U
+#define THM_F19H_GENOA_CCD_BASE  0x00059B00U
 #define THM_F19H_CCD_BASE        0x00059B08U
 #define THM_TURIN_CCD_BASE       0x000599F0U
 #define THM_RANGE_SEL_MASK       BIT(19)
@@ -70,11 +75,15 @@
 #ifndef MSR_AMD_CPPC_CAP1
 #define MSR_AMD_CPPC_CAP1        0xC00102B0U
 #endif
+#ifndef MSR_AMD_HW_PSTATE_STATUS
+#define MSR_AMD_HW_PSTATE_STATUS 0xC0010293U
+#endif
 #ifndef MSR_IA32_MCG_CAP
 #define MSR_IA32_MCG_CAP         0x00000179U
 #endif
 #define UV_MSR_SMCA_BASE         0xC0002000U
 #define UV_MSR_MCA_BASE          0x00000400U
+#define UV_MAX_MCA_BANKS         64U
 
 /* MCA status bits */
 #define UV_MCI_STATUS_VAL        BIT_ULL(63)
@@ -133,9 +142,14 @@ struct uv_smu_ops_cfg {
 	u32 msg_set_scalar;
 	u32 msg_get_expo;
 
-	/* MP1 commands */
+	/* MP1 commands (fallback for PBO limits & primary for CO) */
 	u32 msg_set_co_mp1;
 	u32 msg_set_co_all_mp1;
+	u32 msg_set_ppt_mp1;
+	u32 msg_set_slow_mp1;
+	u32 msg_set_tdc_mp1;
+	u32 msg_set_edc_mp1;
+	u32 msg_set_tctl_mp1;
 	u32 msg_set_scalar_mp1;
 };
 
@@ -180,6 +194,13 @@ static int smn_read_locked(struct uv_driver_ctx *ctx, u32 addr, u32 *val)
 {
 	int err;
 
+	/* Prefer kernel-synchronized amd_smn_read() so we never race k10temp/amd_nb on PCI 0x60/0x64 */
+	err = amd_smn_read(0, addr, val);
+	if (err == 0)
+		return 0;
+	if (err != -ENODEV)
+		return err;
+
 	if (!ctx->nb_dev)
 		return -ENODEV;
 
@@ -194,6 +215,13 @@ static int smn_write_locked(struct uv_driver_ctx *ctx, u32 addr, u32 val)
 {
 	int err;
 
+	/* Prefer kernel-synchronized amd_smn_write() so we never race k10temp/amd_nb on PCI 0x60/0x64 */
+	err = amd_smn_write(0, addr, val);
+	if (err == 0)
+		return 0;
+	if (err != -ENODEV)
+		return err;
+
 	if (!ctx->nb_dev)
 		return -ENODEV;
 
@@ -202,6 +230,34 @@ static int smn_write_locked(struct uv_driver_ctx *ctx, u32 addr, u32 val)
 		return err;
 
 	return pci_write_config_dword(ctx->nb_dev, SMN_DATA_REG, val);
+}
+
+/*
+ * Decode IEEE-754 single-precision float returned by SMU GetPBOScalar (RSMU 0x6D)
+ * into integer x100 fixed point (e.g., 0x3F800000 -> 100, 0x41200000 -> 1000)
+ * without touching FPU registers in kernel space.
+ */
+static u32 decode_pbo_scalar_x100(u32 raw)
+{
+	u32 sign = (raw >> 31) & 1U;
+	int exp = (int)((raw >> 23) & 0xFFU) - 127;
+	u64 mant;
+
+	/* Some firmwares or sim mode may already provide x100 integer (100..1000) */
+	if (raw >= 50U && raw <= 2000U)
+		return raw;
+	if (sign || exp < -7 || exp > 10)
+		return 100U;
+
+	mant = (1ULL << 23) | (u64)(raw & 0x7FFFFFU);
+	if (exp >= 0) {
+		u64 scaled = (mant * 100ULL) << exp;
+		return (u32)((scaled + (1ULL << 22)) >> 23);
+	} else {
+		int shift = 23 - exp;
+		u64 scaled = mant * 100ULL;
+		return (u32)((scaled + (1ULL << (shift - 1))) >> shift);
+	}
 }
 
 static int smu_wait_done_locked(struct uv_driver_ctx *ctx,
@@ -355,9 +411,9 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 			cfg->arch_gen = 4U;
 			cfg->is_apu = false;
 			cfg->cs_supported = false;
-			cfg->ccd_temp_base = THM_F19H_CCD_BASE;
+			cfg->ccd_temp_base = (c->x86_model == 0x61) ? THM_F19H_CCD_BASE : THM_F19H_GENOA_CCD_BASE;
 			cfg->vid_smn_addr = 0x73014U;
-			strscpy(ctx->codename, "Raphael", sizeof(ctx->codename));
+			strscpy(ctx->codename, (c->x86_model == 0x61) ? "Raphael" : "Genoa", sizeof(ctx->codename));
 			break;
 		case 0x74: /* Phoenix / Hawk Point */
 		case 0x75:
@@ -441,6 +497,11 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 
 		cfg->msg_set_co_mp1      = 0x35U;
 		cfg->msg_set_co_all_mp1  = 0x36U;
+		cfg->msg_set_ppt_mp1     = 0x3EU;
+		cfg->msg_set_slow_mp1    = 0x5FU;
+		cfg->msg_set_tdc_mp1     = 0x3CU;
+		cfg->msg_set_edc_mp1     = 0x3DU;
+		cfg->msg_set_tctl_mp1    = 0x3FU;
 		cfg->msg_set_scalar_mp1  = 0x2FU;
 	} else if (cfg->smu_type == UV_SMU_TYPE_PHOENIX_APU || cfg->smu_type == UV_SMU_TYPE_STRIX_APU) {
 		cfg->rsmu.addr_msg = 0x03B10A20U;
@@ -475,6 +536,11 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 
 		cfg->msg_set_co_mp1      = 0x4BU;
 		cfg->msg_set_co_all_mp1  = 0x4CU;
+		cfg->msg_set_ppt_mp1     = 0x15U;
+		cfg->msg_set_slow_mp1    = 0x16U;
+		cfg->msg_set_tdc_mp1     = 0x1AU;
+		cfg->msg_set_edc_mp1     = 0x1CU;
+		cfg->msg_set_tctl_mp1    = 0x19U;
 		cfg->msg_set_scalar_mp1  = 0x63U;
 	}
 }
@@ -592,7 +658,19 @@ static int smu_write_co_locked(struct uv_driver_ctx *ctx,
 
 	if (status_out)
 		*status_out = st;
-	return (st == UV_SMU_STATUS_OK) ? 0 : -EIO;
+	if (st == UV_SMU_STATUS_OK) {
+		u32 i;
+
+		for (i = 0; i < ctx->core_count; i++) {
+			if (ctx->cores[i].ccd == ccd && ctx->cores[i].physical_slot == slot) {
+				ctx->cores[i].co_offset = offset;
+				ctx->cores[i].co_valid = 1;
+				break;
+			}
+		}
+		return 0;
+	}
+	return -EIO;
 }
 
 static int smu_write_co_all_locked(struct uv_driver_ctx *ctx, s32 offset, u32 *status_out)
@@ -631,7 +709,16 @@ static int smu_write_co_all_locked(struct uv_driver_ctx *ctx, s32 offset, u32 *s
 
 	if (status_out)
 		*status_out = st;
-	return (st == UV_SMU_STATUS_OK) ? 0 : -EIO;
+	if (st == UV_SMU_STATUS_OK) {
+		u32 i;
+
+		for (i = 0; i < ctx->core_count; i++) {
+			ctx->cores[i].co_offset = offset;
+			ctx->cores[i].co_valid = 1;
+		}
+		return 0;
+	}
+	return -EIO;
 }
 
 static void build_topology_locked(struct uv_driver_ctx *ctx)
@@ -659,7 +746,7 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 			cd->logical_core = i;
 			cd->ccd = ccd;
 			cd->ccx = ccd;
-			cd->physical_slot = (ccds > 1) ? (ccd * 8U + slot) : slot;
+			cd->physical_slot = slot;
 			cd->os_cpu_primary = (online_cpus > 0) ? (i % online_cpus) : 0U;
 			cd->os_cpu_sibling = (online_cpus > n) ? ((i + n) % online_cpus) : 0xFFFFFFFFU;
 			cd->apic_id_primary = (ccds > 1) ? (ccd * 16U + slot * 2U) : (i * 2U);
@@ -741,10 +828,12 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 		/* Probe hardware SMU slots to skip factory-fused disabled cores accurately */
 		if (ctx->hw_ready && ctx->cfg.msg_get_co) {
 			u32 ccd, slot;
-			u32 max_ccds = ctx->cfg.is_apu ? 1U : 2U;
+			u32 max_ccds = 2U;
 
 			if (ctx->core_count > 16U)
 				max_ccds = 8U;
+			else if (ctx->cfg.is_apu && ctx->core_count <= 8U)
+				max_ccds = 1U;
 
 			for (ccd = 0; ccd < max_ccds && probed_cnt < UV_MAX_CORES; ccd++) {
 				for (slot = 0; slot < 8U && probed_cnt < UV_MAX_CORES; slot++) {
@@ -871,6 +960,7 @@ struct uv_stretch_work {
 	struct uv_stretch_req *req;
 	bool sim;
 	s32 sim_core_co;
+	u32 fallback_rep_khz;
 };
 
 static noinline u64 ring0_micro_alu_burst(u32 loops)
@@ -889,6 +979,38 @@ static noinline u64 ring0_micro_alu_burst(u32 loops)
 	return a ^ b ^ c;
 }
 
+/*
+ * Decode hardware PLL / P-State requested clock from AMD MSR_AMD_HW_PSTATE_STATUS (0xC0010293).
+ * Unlike amd-pstate scaling_cur_freq (which already computes APERF/MPERF effective freq),
+ * HW_PSTATE_STATUS reflects the unstretched PLL target frequency so effective/reported
+ * detects genuine silicon clock stretching at < 0.05% resolution!
+ */
+static u32 read_amd_pll_khz_local(void)
+{
+	u64 pstat = 0;
+	u32 val;
+
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD)
+		return 0;
+	if (rdmsrl_safe(MSR_AMD_HW_PSTATE_STATUS, &pstat) != 0)
+		return 0;
+
+	val = (u32)pstat;
+	if (boot_cpu_data.x86 >= 0x1A) {
+		/* Zen 5+: CurCpuFid[11:0] * 5 MHz = * 5000 kHz */
+		u32 fid = val & 0xFFFU;
+		return fid * 5000U;
+	}
+	if (boot_cpu_data.x86 == 0x19 || boot_cpu_data.x86 == 0x17) {
+		/* Zen 1..4: 200 MHz * CurCpuFid[7:0] / CurCpuDfsId[13:8] */
+		u32 fid = val & 0xFFU;
+		u32 dfsid = (val >> 8) & 0x3FU;
+		if (dfsid > 0U)
+			return (u32)div_u64((u64)fid * 200000ULL, dfsid);
+	}
+	return 0;
+}
+
 static void sample_stretch_on_cpu(void *info)
 {
 	struct uv_stretch_work *w = info;
@@ -900,17 +1022,23 @@ static void sample_stretch_on_cpu(void *info)
 	u64 t0, t1, ns0, ns1;
 	u32 win_us = clamp_val(r->window_us, 20U, 1000U);
 	u32 base_khz = tsc_khz ? tsc_khz : 3000000U;
-	u32 rep_khz;
+	u32 pll_khz0 = 0, pll_khz1 = 0, rep_khz = 0;
 	u64 sink = 0;
 	int err_a0, err_m0, err_a1, err_m1;
-
-	rep_khz = cpufreq_quick_get(smp_processor_id());
-	if (!rep_khz)
-		rep_khz = base_khz;
 
 	if (irq_off)
 		local_irq_save(irq_flags);
 
+	/* Brief ~15 us warmup so a sleeping core settles at active boost P-state before t0 */
+	if (with_load) {
+		u64 warm_start = rdtsc_ordered();
+		u64 warm_ticks = div_u64((u64)base_khz * 15U, 1000U);
+
+		while ((rdtsc_ordered() - warm_start) < warm_ticks)
+			sink ^= ring0_micro_alu_burst(32);
+	}
+
+	pll_khz0 = read_amd_pll_khz_local();
 	ns0 = ktime_get_raw_ns();
 	t0 = rdtsc_ordered();
 	err_a0 = rdmsrl_safe(MSR_IA32_APERF, &a0);
@@ -931,9 +1059,19 @@ static void sample_stretch_on_cpu(void *info)
 	rdmsrl_safe(MSR_AMD64_IRPERF, &i1);
 	t1 = rdtsc_ordered();
 	ns1 = ktime_get_raw_ns();
+	pll_khz1 = read_amd_pll_khz_local();
 
 	if (irq_off)
 		local_irq_restore(irq_flags);
+
+	if (pll_khz0 && pll_khz1)
+		rep_khz = (pll_khz0 + pll_khz1) / 2U;
+	else if (pll_khz1)
+		rep_khz = pll_khz1;
+	else if (pll_khz0)
+		rep_khz = pll_khz0;
+	else
+		rep_khz = w->fallback_rep_khz ? w->fallback_rep_khz : base_khz;
 
 	WRITE_ONCE(r->reserved, (u32)(sink & 0xFFU));
 	r->tsc_delta = t1 - t0;
@@ -1002,16 +1140,13 @@ static DEFINE_PER_CPU_ALIGNED(u8[64], uv_mwaitx_line);
 
 static inline void uv_do_monitorx_mwaitx(void *addr, u32 hint, u32 tsc_timeout)
 {
-	/* MONITORX: RAX=addr, RCX=extensions(0), RDX=hints(0) */
-	asm volatile(".byte 0x0f, 0x01, 0xfa"
-		     :
-		     : "a"(addr), "c"(0UL), "d"(0UL)
-		     : "memory");
-	/* MWAITX: RAX=hint, RBX=0x2 (bit 1: timer enable), RCX=tsc_timeout */
-	asm volatile(".byte 0x0f, 0x01, 0xfb"
-		     :
-		     : "a"((unsigned long)hint), "b"(0x2UL), "c"((unsigned long)tsc_timeout)
-		     : "memory");
+	/*
+	 * AMD APM Vol. 3 & Linux <asm/mwait.h>:
+	 *   MONITORX: RAX=addr, RCX=0 (extensions), RDX=0 (hints)
+	 *   MWAITX:   RAX=hint, RBX=tsc_timeout (P0/TSC cycles), RCX=0x2 (bit 1: timer enable; bits[31:2] MUST be 0 or #GP!)
+	 */
+	__monitorx(addr, 0UL, 0UL);
+	__mwaitx((unsigned long)hint, (unsigned long)tsc_timeout, 0x2UL);
 }
 
 struct uv_mwaitx_work {
@@ -1019,7 +1154,12 @@ struct uv_mwaitx_work {
 	bool use_mwaitx;
 };
 
-static void run_mwaitx_sweep_on_cpu(void *info)
+/*
+ * Executed via work_on_cpu_safe() in kernel process context on target CPU
+ * (IRQs enabled, cond_resched() between steps) so multi-millisecond resonant
+ * droop sweeps NEVER starve interrupts, trip NMI hardlockup, or cause RCU stalls.
+ */
+static long run_mwaitx_sweep_on_cpu(void *info)
 {
 	struct uv_mwaitx_work *w = info;
 	struct uv_mwaitx_req *r = w->req;
@@ -1029,7 +1169,6 @@ static void run_mwaitx_sweep_on_cpu(void *info)
 	u32 iters = clamp_val(r->iterations ? r->iterations : 8U, 1U, 200U);
 	u32 load_iters = clamp_val(r->load_iters ? r->load_iters : 128U, 16U, 4096U);
 	u32 khz = tsc_khz ? tsc_khz : 3000000U;
-	u8 *mon_line = this_cpu_ptr(uv_mwaitx_line);
 	u64 acc = 0xA5A55A5AF0F00F0FULL;
 	u64 exp = 0xA5A55A5AF0F00F0FULL;
 	u64 bursts = 0;
@@ -1047,13 +1186,18 @@ static void run_mwaitx_sweep_on_cpu(void *info)
 			acc ^= (v1 + ((u64)us << 16) + k);
 			exp ^= (v2 + ((u64)us << 16) + k);
 
-			if (w->use_mwaitx)
+			if (w->use_mwaitx) {
+				u8 *mon_line = get_cpu_ptr(uv_mwaitx_line);
+
 				uv_do_monitorx_mwaitx(mon_line, r->cstate_hint, ticks32);
-			else
+				put_cpu_ptr(uv_mwaitx_line);
+			} else {
 				udelay(us);
+			}
 
 			bursts++;
 		}
+		cond_resched();
 	}
 
 	r->bursts_completed = bursts;
@@ -1063,6 +1207,7 @@ static void run_mwaitx_sweep_on_cpu(void *info)
 	r->used_mwaitx = w->use_mwaitx ? 1U : 0U;
 	r->elapsed_ns = ktime_get_raw_ns() - ns0;
 	r->status = 0;
+	return 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -1119,12 +1264,13 @@ static void scan_smca_on_cpu(void *info)
 	if (rdmsrl_safe(MSR_IA32_MCG_CAP, &mcg_cap) != 0)
 		return;
 
-	num_banks = min_t(u32, (u32)(mcg_cap & 0xFFULL), 32U);
-	if (boot_cpu_data.x86_vendor == X86_VENDOR_AMD) {
+	num_banks = min_t(u32, (u32)(mcg_cap & 0xFFULL), UV_MAX_MCA_BANKS);
+	has_smca = boot_cpu_has(X86_FEATURE_SMCA);
+	if (!has_smca && boot_cpu_data.x86_vendor == X86_VENDOR_AMD) {
 		cpuid(0x80000000U, &eax, &ebx, &ecx, &edx);
 		if (eax >= 0x80000007U) {
 			cpuid(0x80000007U, &eax, &ebx, &ecx, &edx);
-			has_smca = !!(ebx & BIT(0));
+			has_smca = !!(ebx & BIT(3)); /* CPUID 0x80000007 EBX[3] = ScalableMca */
 		}
 	}
 
@@ -1132,6 +1278,12 @@ static void scan_smca_on_cpu(void *info)
 		u32 msr_status = has_smca ? (UV_MSR_SMCA_BASE + b * 0x10U + 1U)
 					  : (UV_MSR_MCA_BASE + b * 4U + 1U);
 		u64 status = 0;
+		u64 ipid = 0;
+
+		if (has_smca) {
+			if (rdmsrl_safe(UV_MSR_SMCA_BASE + b * 0x10U + 5U, &ipid) != 0 || ipid == 0ULL)
+				continue;
+		}
 
 		if (rdmsrl_safe(msr_status, &status) != 0)
 			continue;
@@ -1302,7 +1454,7 @@ static long uv_handle_get_info(struct uv_driver_ctx *ctx, void __user *argp)
 			memset(args, 0, sizeof(args));
 			if (smu_send_cmd_locked(ctx, &ctx->cfg.rsmu,
 						ctx->cfg.msg_get_scalar, args) == UV_SMU_STATUS_OK)
-				info.pbo_scalar_x100 = args[0];
+				info.pbo_scalar_x100 = decode_pbo_scalar_x100(args[0]);
 		}
 		if (ctx->cfg.msg_get_expo) {
 			memset(args, 0, sizeof(args));
@@ -1557,22 +1709,33 @@ static long uv_handle_set_pbo(struct uv_driver_ctx *ctx, void __user *argp)
 		return 0;
 	}
 
-#define SEND_PBO_VAL(flag_bit, msg_field, val_expr) do { \
-	if (!err && (req.flags & (flag_bit)) && ctx->cfg.msg_field) { \
-		memset(args, 0, sizeof(args)); \
-		args[0] = (val_expr); \
-		st = smu_send_cmd_locked(ctx, &ctx->cfg.rsmu, ctx->cfg.msg_field, args); \
+#define SEND_PBO_VAL(flag_bit, msg_rsmu, msg_mp1, val_expr) do { \
+	if (!err && (req.flags & (flag_bit)) && ((msg_rsmu) || (msg_mp1))) { \
+		u32 _v = (val_expr); \
+		u32 _mr = (msg_rsmu); \
+		u32 _mm = (msg_mp1); \
+		st = UV_SMU_STATUS_UNKNOWN_CMD; \
+		if (_mr) { \
+			memset(args, 0, sizeof(args)); \
+			args[0] = _v; \
+			st = smu_send_cmd_locked(ctx, &ctx->cfg.rsmu, _mr, args); \
+		} \
+		if (st != UV_SMU_STATUS_OK && _mm) { \
+			memset(args, 0, sizeof(args)); \
+			args[0] = _v; \
+			st = smu_send_cmd_locked(ctx, &ctx->cfg.mp1, _mm, args); \
+		} \
 		if (st != UV_SMU_STATUS_OK) \
 			err = -EIO; \
 	} \
 } while (0)
 
-	SEND_PBO_VAL(UV_PBO_SET_PPT,  msg_set_ppt,  clamp_val(req.ppt_w, 25U, 500U) * 1000U);
-	SEND_PBO_VAL(UV_PBO_SET_SLOW, msg_set_slow, clamp_val(req.slow_w, 25U, 500U) * 1000U);
-	SEND_PBO_VAL(UV_PBO_SET_TDC,  msg_set_tdc,  clamp_val(req.tdc_a, 25U, 400U) * 1000U);
-	SEND_PBO_VAL(UV_PBO_SET_EDC,  msg_set_edc,  clamp_val(req.edc_a, 25U, 500U) * 1000U);
-	SEND_PBO_VAL(UV_PBO_SET_TCTL, msg_set_tctl, clamp_val(req.tctl_c, 60U, 105U));
-	SEND_PBO_VAL(UV_PBO_SET_FMAX, msg_set_fmax, clamp_val(req.fmax_mhz, 2000U, 7500U) & 0xFFFFFU);
+	SEND_PBO_VAL(UV_PBO_SET_PPT,  ctx->cfg.msg_set_ppt,  ctx->cfg.msg_set_ppt_mp1,  clamp_val(req.ppt_w, 25U, 500U) * 1000U);
+	SEND_PBO_VAL(UV_PBO_SET_SLOW, ctx->cfg.msg_set_slow, ctx->cfg.msg_set_slow_mp1, clamp_val(req.slow_w, 25U, 500U) * 1000U);
+	SEND_PBO_VAL(UV_PBO_SET_TDC,  ctx->cfg.msg_set_tdc,  ctx->cfg.msg_set_tdc_mp1,  clamp_val(req.tdc_a, 25U, 400U) * 1000U);
+	SEND_PBO_VAL(UV_PBO_SET_EDC,  ctx->cfg.msg_set_edc,  ctx->cfg.msg_set_edc_mp1,  clamp_val(req.edc_a, 25U, 500U) * 1000U);
+	SEND_PBO_VAL(UV_PBO_SET_TCTL, ctx->cfg.msg_set_tctl, ctx->cfg.msg_set_tctl_mp1, clamp_val(req.tctl_c, 60U, 105U));
+	SEND_PBO_VAL(UV_PBO_SET_FMAX, ctx->cfg.msg_set_fmax, 0U,                        clamp_val(req.fmax_mhz, 2000U, 7500U) & 0xFFFFFU);
 
 	if (!err && (req.flags & UV_PBO_SET_SCALAR)) {
 		u32 sc = clamp_val(req.scalar, 1U, 10U) * 100U;
@@ -1660,15 +1823,20 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
 
+		cpus_read_lock();
 		target_cpu = req.cpu;
 		if (ctx->sim_active && target_cpu >= num_online_cpus())
 			target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
-		if (!cpu_online((int)target_cpu))
+		if (!cpu_online((int)target_cpu)) {
+			cpus_read_unlock();
 			return -EINVAL;
+		}
 
 		work.req = &req;
 		work.sim = ctx->sim_active;
 		work.sim_core_co = 0;
+		/* Pre-fetch cpufreq in process context (NEVER inside IPI handler) as fallback only */
+		work.fallback_rep_khz = cpufreq_quick_get((int)target_cpu);
 		if (ctx->sim_active) {
 			u32 idx = req.cpu < ctx->core_count ? req.cpu : 0U;
 
@@ -1678,6 +1846,7 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		}
 
 		err = smp_call_function_single((int)target_cpu, sample_stretch_on_cpu, &work, 1);
+		cpus_read_unlock();
 		if (err)
 			return err;
 		if (copy_to_user(argp, &req, sizeof(req)))
@@ -1690,6 +1859,7 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		struct uv_mwaitx_work work;
 		struct uv_smca_req *smca_post;
 		u32 target_cpu;
+		long wrc;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -1703,9 +1873,10 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		work.req = &req;
 		work.use_mwaitx = (!ctx->sim_active && ctx->mwaitx_supported);
 
-		err = smp_call_function_single((int)target_cpu, run_mwaitx_sweep_on_cpu, &work, 1);
-		if (err)
-			return err;
+		/* Run in process context on exact target CPU so MWAITX never starves IRQs/RCU */
+		wrc = work_on_cpu_safe((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
+		if (wrc < 0)
+			return (int)wrc;
 
 		smca_post = kzalloc(sizeof(*smca_post), GFP_KERNEL);
 		if (smca_post) {

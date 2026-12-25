@@ -418,12 +418,30 @@ def export_all_usb_artifacts(
             save_atomic_fsync(url_path, (bios_url + "\n").encode("utf-8"))
             outputs["biosQrUrl"] = bios_url
 
-            bios_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+            try:
+                bios_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+            except ValueError:
+                # If an extraordinarily long 64C URL exceeds QR V12, trim profile label cleanly
+                short_url = build_bios_cheat_url(
+                    core_offsets=co_list,
+                    mb_vendor=hw.get("mbVendor", ""),
+                    thermal_cap_c=int(round(float(hw.get("effectiveMaxTempC", 90)))),
+                    pbo_ppt=pbo.get("ppt"),
+                    bclk_mhz=state.get("bclkMhz", 100.0),
+                    cpu_name=hw.get("cpuName", ""),
+                    curve_shaper_spec=cs.get("spec", ""),
+                    profile_label="",
+                    share_code=share_code,
+                )
+                bios_svg = render_svg(encode_qr(short_url), quiet=2, cell_px=5)
+                bios_url = short_url
+                save_atomic_fsync(url_path, (bios_url + "\n").encode("utf-8"))
+                outputs["biosQrUrl"] = bios_url
             svg_path = os.path.join(exp_dir, "bios_qr.svg")
             save_atomic_fsync(svg_path, bios_svg.encode("utf-8"))
             outputs["biosQrSvgPath"] = svg_path
-        except Exception:
-            pass
+        except Exception as exc:
+            outputs["exportError"] = str(exc)
 
     if share_code:
         sc_path = os.path.join(exp_dir, "cloud_transfer_code.txt")

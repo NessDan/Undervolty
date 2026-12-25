@@ -9,6 +9,7 @@ Wi-Fi setup wizard, and 1-key UEFI Reboot-to-BIOS on tty1/framebuffer.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import select
@@ -22,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
 from undervolty_platform import (
     HardwareBackend,
+    is_orchestrator_running,
     pin_to_housekeeping_cpu,
     reboot_to_uefi_bios,
 )
@@ -73,6 +75,7 @@ def render_dashboard_frame(
     port: int,
     status_msg: str = "",
     qr_fullscreen: bool = False,
+    selected_profile: str = "Standard",
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -85,7 +88,10 @@ def render_dashboard_frame(
         lines = [ANSI_CLEAR, f"{ANSI_BOLD}{ANSI_CYAN}=== UNDERVOLTY USB — PHONE QR CODES & TRANSFER ==={ANSI_RESET}", ""]
         if bios_url:
             lines.append(f"{ANSI_GREEN}Phone BIOS Cheat-Sheet QR (works anywhere on cellular):{ANSI_RESET}")
-            lines.extend(render_ansi_halfblock(encode_qr(bios_url), quiet=2))
+            try:
+                lines.extend(render_ansi_halfblock(encode_qr(bios_url), quiet=2))
+            except ValueError as exc:
+                lines.append(f"{ANSI_YELLOW}(QR omitted: {exc}){ANSI_RESET}")
             lines.append(f"{ANSI_DIM}{bios_url}{ANSI_RESET}\n")
         elif control_url:
             lines.append(f"{ANSI_CYAN}Live Phone Control Center QR (same LAN / Wi-Fi):{ANSI_RESET}")
@@ -136,7 +142,8 @@ def render_dashboard_frame(
         lines.append(f" {ANSI_BOLD}{'Core':<6} {'CCD':<5} {'CPPC':<5} {'EffMHz':<7} {'Stretch':<8} {'Rough':<6} {'Knee':<6} {'Deep':<6} {'Final':<6} {'Crash':<5}{ANSI_RESET}")
         lines.append(" " + "─" * 74)
         cores = state.get("cores") or {}
-        for k in sorted(cores.keys(), key=int)[:16]:
+        sorted_keys = sorted(cores.keys(), key=int)
+        for k in sorted_keys[:16]:
             c = cores[k]
             sp = f"{c.get('lastStretchPpm', 1000000) / 10000.0:.2f}%"
             em = f"{c.get('lastEffectiveMhz', 0.0):.0f}" if c.get("lastEffectiveMhz") else "--"
@@ -145,16 +152,18 @@ def render_dashboard_frame(
                 f"{str(c.get('roughLimit','—')):<6s} {str(c.get('perfKnee','—')):<6s} "
                 f"{str(c.get('deepIsolatedLimit','—')):<6s} {str(c.get('finalRecommendedCo','—')):<6s} {c.get('hardCrashes',0):<5d}"
             )
+        if len(sorted_keys) > 16:
+            lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 16} more cores (view full matrix in Phone Web UI){ANSI_RESET}")
     else:
-        lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start Express/Standard/Overnight tune!{ANSI_RESET}")
+        lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start {selected_profile} tune ([M] to change profile).{ANSI_RESET}")
 
     if status_msg:
         lines.append(f"\n {ANSI_CYAN}» {status_msg}{ANSI_RESET}")
 
     lines.extend([
         "",
-        f" {ANSI_BOLD}[S]{ANSI_RESET} Start Fresh   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM/EXPO Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench   {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi",
-        f" {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR Code {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0      {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> UEFI BIOS",
+        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({selected_profile})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench",
+        f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
     ])
     return "\n".join(lines)
 
@@ -174,13 +183,25 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     old_tty = termios.tcgetattr(fd) if sys.stdin.isatty() else None
     runner_proc: Optional[subprocess.Popen] = None
     qr_mode = False
+    profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
+    profile_idx = 1  # Standard
+    confirm_bios_until = 0.0
     status_msg = "USB persistence ready at " + data_root
+
+    def _is_running() -> bool:
+        return (runner_proc is not None and runner_proc.poll() is None) or is_orchestrator_running(data_root)
 
     def _launch(extra_args: List[str]) -> None:
         nonlocal runner_proc, status_msg
-        if runner_proc is not None and runner_proc.poll() is None:
+        if _is_running():
             status_msg = "Orchestrator already running!"
             return
+        cmd_p = os.path.join(data_root, "control", "command.json")
+        if os.path.isfile(cmd_p):
+            try:
+                os.unlink(cmd_p)
+            except OSError:
+                pass
         cmd = [sys.executable, orchestrator_script, "--data-root", data_root, "--hwctl", hwctl_bin] + extra_args
         runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         status_msg = f"Launched orchestrator (pid {runner_proc.pid})"
@@ -191,28 +212,45 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
         while True:
             tel = backend.telemetry() if backend else {}
             st = _read_json(os.path.join(data_root, "state", "state.json"))
-            sys.stdout.write(render_dashboard_frame(data_root, hw_info, tel, st, port, status_msg, qr_mode))
+            sys.stdout.write(
+                render_dashboard_frame(
+                    data_root, hw_info, tel, st, port, status_msg, qr_mode,
+                    selected_profile=profile_choices[profile_idx],
+                )
+            )
             sys.stdout.flush()
 
             rlist, _, _ = select.select([sys.stdin], [], [], 2.0)
             if not rlist:
                 continue
             ch = sys.stdin.read(1).lower()
+            if ch == "y" and time.monotonic() < confirm_bios_until:
+                if backend:
+                    backend.reset_co()
+                status_msg = "Rebooting directly into UEFI BIOS..."
+                reboot_to_uefi_bios(dry_run=False)
+                time.sleep(2.0)
+                continue
+            confirm_bios_until = 0.0
+
             if ch == "q":
                 qr_mode = not qr_mode
+            elif ch == "m":
+                profile_idx = (profile_idx + 1) % len(profile_choices)
+                status_msg = f"Selected tuning profile: {profile_choices[profile_idx]}"
             elif ch == "s":
-                _launch(["--profile", "Standard", "--fresh"])
+                _launch(["--profile", profile_choices[profile_idx], "--fresh"])
             elif ch == "r":
                 _launch(["--ram-gate-only"])
             elif ch == "b":
                 _launch(["--benchmark-ab-only"])
             elif ch == "p":
-                if runner_proc is not None and runner_proc.poll() is None:
+                if _is_running():
                     cmd_p = os.path.join(data_root, "control", "command.json")
                     save_atomic_fsync(cmd_p, json.dumps({"action": "pause", "utc": utc_now_iso()}).encode("utf-8"))
                     status_msg = "Pause requested (SMU resetting safely to CO=0)..."
                 else:
-                    _launch(["--profile", (st or {}).get("profileName", "Standard")])
+                    _launch(["--profile", (st or {}).get("profileName", profile_choices[profile_idx])])
             elif ch == "0":
                 if backend:
                     backend.reset_co()
@@ -238,19 +276,21 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                 ssids = scan_wifi_ssids()
                 for idx, s in enumerate(ssids[:12], 1):
                     print(f"  {idx}. {s}")
-                ssid = input("Enter SSID (or blank to cancel): ").strip()
+                choice = input("Enter SSID or list number (blank to cancel): ").strip()
+                ssid = ""
+                if choice.isdigit() and 1 <= int(choice) <= len(ssids[:12]):
+                    ssid = ssids[int(choice) - 1]
+                else:
+                    ssid = choice
                 if ssid:
-                    psk = input("Enter WPA2/WPA3 Password: ").strip()
+                    psk = getpass.getpass("Enter WPA2/WPA3 Password (hidden): ").strip()
                     res = connect_wifi(ssid, psk, save_conf_path=os.path.join(data_root, "wifi.conf"))
                     status_msg = f"Wi-Fi connected: {res.get('ip')}" if res.get("ok") else f"Wi-Fi failed: {res.get('error')}"
                 if old_tty is not None:
                     tty.setcbreak(fd)
             elif ch == "x":
-                if backend:
-                    backend.reset_co()
-                status_msg = "Rebooting directly into UEFI BIOS..."
-                reboot_to_uefi_bios(dry_run=False)
-                time.sleep(2.0)
+                confirm_bios_until = time.monotonic() + 8.0
+                status_msg = "Press [Y] within 8s to confirm Reboot -> UEFI BIOS (any other key cancels)."
     except KeyboardInterrupt:
         pass
     finally:

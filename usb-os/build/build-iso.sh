@@ -8,20 +8,24 @@ USB_OS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${OUT_DIR:-$USB_OS_DIR/dist}"
 WORK_DIR="${WORK_DIR:-/tmp/undervolty-usb-build}"
 BUNDLE_STRESSERS=0
+INCLUDE_WIFI_FW=0
+STRESSERS_DIR=""
 INSTALL_DEPS=0
 BUILD_IMG=1
 KVER=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out-dir)          OUT_DIR="$2"; shift 2 ;;
-        --work-dir)         WORK_DIR="$2"; shift 2 ;;
-        --kver)             KVER="$2"; shift 2 ;;
-        --bundle-stressers) BUNDLE_STRESSERS=1; shift ;;
-        --install-deps)     INSTALL_DEPS=1; shift ;;
-        --iso-only)         BUILD_IMG=0; shift ;;
+        --out-dir)              OUT_DIR="$2"; shift 2 ;;
+        --work-dir)             WORK_DIR="$2"; shift 2 ;;
+        --kver)                 KVER="$2"; shift 2 ;;
+        --stressers-dir)        STRESSERS_DIR="$2"; shift 2 ;;
+        --bundle-stressers)     BUNDLE_STRESSERS=1; shift ;;
+        --include-wifi-firmware) INCLUDE_WIFI_FW=1; shift ;;
+        --install-deps)         INSTALL_DEPS=1; shift ;;
+        --iso-only)             BUILD_IMG=0; shift ;;
         -h|--help)
-            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--bundle-stressers] [--install-deps] [--iso-only]"
+            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--stressers-dir DIR] [--bundle-stressers] [--include-wifi-firmware] [--install-deps] [--iso-only]"
             exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -31,13 +35,18 @@ log() { echo "[build-iso] $*"; }
 
 if [[ "$INSTALL_DEPS" == "1" ]]; then
     log "Installing build dependencies via apt-get..."
+    EXTRA_PKGS=""
+    if [[ "$INCLUDE_WIFI_FW" == "1" ]]; then
+        EXTRA_PKGS="linux-firmware"
+    fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential bc bison flex libelf-dev libssl-dev \
         linux-image-6.14.0-37-generic linux-modules-6.14.0-37-generic \
         linux-modules-extra-6.14.0-37-generic linux-headers-6.14.0-37-generic \
         xorriso grub-efi-amd64-bin grub-pc-bin grub-common mtools dosfstools \
-        parted cpio zstd busybox-static kmod iproute2 iw wpasupplicant ca-certificates curl
+        parted cpio zstd busybox-static kmod iproute2 iw wpasupplicant ca-certificates curl \
+        $EXTRA_PKGS
 fi
 
 # Auto-detect newest installed x86-64 kernel with matching headers & /boot/vmlinuz-*
@@ -201,12 +210,14 @@ copy_mod_with_deps() {
     done
 }
 
-log "Copying targeted AM5, USB, FAT, Watchdog & NIC kernel modules (excluding NVMe)..."
-for m in scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci \
+log "Copying targeted AM5, USB HID keyboard, storage, FAT, Watchdog & NIC/Wi-Fi kernel modules (excluding NVMe)..."
+for m in usbhid hid-generic hid-apple hid-logitech-dj hid-logitech-hidpp \
+         scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci \
          usb-storage uas virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
          fat vfat nls_cp437 nls_iso8859-1 nls_utf8 exfat \
          msr cpuid k10temp amd_3d_vcache sp5100_tco \
-         virtio_net e1000 e1000e igc r8169 iwlwifi mt7925e ath12k; do
+         virtio_net e1000 e1000e igc realtek r8169 atlantic r8152 \
+         iwlwifi iwlmvm mt7921e mt7925e ath11k_pci ath12k rtw89_8852ce; do
     copy_mod_with_deps "$m"
 done
 # Decompress .ko.zst modules to raw .ko so the single solid zstd initramfs compresses better
@@ -218,16 +229,43 @@ depmod -b "$ROOT" "$KVER"
 mkdir -p "$ROOT/usr/lib"
 ln -sfn /lib/modules "$ROOT/usr/lib/modules"
 
+# Always include tiny regulatory DB & Realtek NIC firmware if present on host
+mkdir -p "$ROOT/lib/firmware"
+for fw in /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s; do
+    [[ -f "$fw" ]] && cp -a "$fw" "$ROOT/lib/firmware/" || true
+done
+if [[ -d /lib/firmware/rtl_nic ]]; then
+    mkdir -p "$ROOT/lib/firmware/rtl_nic"
+    cp -a /lib/firmware/rtl_nic/rtl8125* /lib/firmware/rtl_nic/rtl8126* /lib/firmware/rtl_nic/rtl8168* "$ROOT/lib/firmware/rtl_nic/" 2>/dev/null || true
+fi
+
+# Optional targeted AM5 Wi-Fi 6E/7 firmware blobs (only when --include-wifi-firmware is passed)
+if [[ "$INCLUDE_WIFI_FW" == "1" ]]; then
+    log "Staging targeted AM5 Wi-Fi 6E/7 firmware blobs from /lib/firmware..."
+    mkdir -p "$ROOT/lib/firmware/mediatek" "$ROOT/lib/firmware/ath12k" "$ROOT/lib/firmware/ath11k" "$ROOT/lib/firmware/rtw89"
+    cp -a /lib/firmware/mediatek/mt7925* /lib/firmware/mediatek/WIFI_*MT7922* /lib/firmware/mediatek/WIFI_*MT7961* "$ROOT/lib/firmware/mediatek/" 2>/dev/null || true
+    cp -a /lib/firmware/iwlwifi-ty-* /lib/firmware/iwlwifi-ma-* /lib/firmware/iwlwifi-so-* /lib/firmware/iwlwifi-gl-* "$ROOT/lib/firmware/" 2>/dev/null || true
+    cp -a /lib/firmware/ath12k/WCN7850 "$ROOT/lib/firmware/ath12k/" 2>/dev/null || true
+    cp -a /lib/firmware/ath11k/WCN6855 "$ROOT/lib/firmware/ath11k/" 2>/dev/null || true
+    cp -a /lib/firmware/rtw89/rtw8852c* "$ROOT/lib/firmware/rtw89/" 2>/dev/null || true
+fi
+
+# Optional local stressers staging (y-cruncher / mprime binaries provided by user)
+if [[ -n "$STRESSERS_DIR" && -d "$STRESSERS_DIR" ]]; then
+    log "Bundling local stressers from $STRESSERS_DIR..."
+    cp -a "$STRESSERS_DIR/"* "$ROOT/opt/undervolty/stressers/" 2>/dev/null || true
+fi
+
 # Optional native Linux y-cruncher & mprime bundler
 if [[ "$BUNDLE_STRESSERS" == "1" ]]; then
-    log "Attempting optional download of native Linux y-cruncher & mprime..."
+    log "Attempting optional download of native Linux mprime..."
     mkdir -p "$WORK_DIR/dl"
     if curl -fsSL --max-time 60 "https://www.mersenne.org/download/software/v30/30.19/p95v3019b20.linux64.tar.gz" -o "$WORK_DIR/dl/mprime.tar.gz"; then
         mkdir -p "$ROOT/opt/undervolty/stressers/mprime"
         tar -xzf "$WORK_DIR/dl/mprime.tar.gz" -C "$ROOT/opt/undervolty/stressers/mprime" mprime 2>/dev/null || true
         chmod +x "$ROOT/opt/undervolty/stressers/mprime/mprime" 2>/dev/null || true
     else
-        log "WARN: Could not download mprime; users can also place Linux mprime in UVDATA/undervolty/tools/."
+        log "WARN: Could not download mprime; users can also place Linux y-cruncher/mprime in UVDATA/undervolty/tools/."
     fi
 fi
 
@@ -235,16 +273,18 @@ fi
 log "Packing zstd RAM-resident initramfs..."
 (cd "$ROOT" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | zstd -T0 -12 -q -o "$WORK_DIR/iso/boot/initramfs.img")
 cp -L "/boot/vmlinuz-$KVER" "$WORK_DIR/iso/boot/vmlinuz"
+echo "undervolty-usb-v1" > "$WORK_DIR/iso/boot/.undervolty-usb-boot"
 
 INITRD_MB=$(du -m "$WORK_DIR/iso/boot/initramfs.img" | awk '{print $1}')
 VMLINUZ_MB=$(du -m "$WORK_DIR/iso/boot/vmlinuz" | awk '{print $1}')
 log "Kernel: ${VMLINUZ_MB} MB | RAM initramfs: ${INITRD_MB} MB"
 
 # 4. Write GRUB boot configuration (UEFI + Legacy BIOS + standalone USB)
+# Uses unique /boot/.undervolty-usb-boot marker so multi-boot Linux SSDs are NEVER matched by mistake!
 cat > "$WORK_DIR/iso/boot/grub/grub.cfg" <<'EOF'
 set timeout=4
 set default=0
-search --no-floppy --file --set=root /boot/vmlinuz
+search --no-floppy --file --set=root /boot/.undervolty-usb-boot
 
 menuentry "Undervolty USB — AM5 Layer-0 Tuning Appliance (Full +200 MHz PBO, RAM-Boot)" {
     linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme isolcpus=managed_irq,domain,1-63 nohz_full=1-63 rcu_nocbs=1-63 quiet loglevel=3
@@ -257,13 +297,22 @@ menuentry "Undervolty USB — Safe Verbose Mode (No Isolcpus, Full Console Logs)
 }
 
 menuentry "Undervolty USB — Serial Console + QEMU Simulation Self-Test" {
-    linux /boot/vmlinuz console=ttyS0,115200n8 console=tty0 modprobe.blacklist=nvme undervolty.sim=1 undervolty.autotest=1
+    linux /boot/vmlinuz console=tty0 console=ttyS0,115200n8 panic=1 modprobe.blacklist=nvme undervolty.sim=1 undervolty.autotest=1
     initrd /boot/initramfs.img
 }
 
 menuentry "Reboot into UEFI Firmware Setup (BIOS)" {
     fwsetup
 }
+EOF
+
+# Tiny stub embedded in BOOTX64.EFI so UVBOOT:/boot/grub/grub.cfg is loaded dynamically and editable!
+cat > "$WORK_DIR/efi_stub.cfg" <<'EOF'
+search --no-floppy --file --set=root /boot/.undervolty-usb-boot
+if [ -f ($root)/boot/grub/grub.cfg ]; then
+    set prefix=($root)/boot/grub
+    configfile ($root)/boot/grub/grub.cfg
+fi
 EOF
 
 # 5. Build Hybrid UEFI + Legacy BIOS Bootable ISO
@@ -278,10 +327,11 @@ rm -rf "$STAGE_USB"
 mkdir -p "$STAGE_USB/EFI/BOOT" "$STAGE_USB/boot/grub"
 grub-mkstandalone -O x86_64-efi \
     -o "$STAGE_USB/EFI/BOOT/BOOTX64.EFI" \
-    --modules="part_gpt part_msdos fat exfat iso9660 normal linux search search_label configfile echo test all_video gfxterm" \
-    "boot/grub/grub.cfg=$WORK_DIR/iso/boot/grub/grub.cfg"
+    --modules="part_gpt part_msdos fat exfat iso9660 normal linux search search_fs_file search_label configfile echo test all_video gfxterm serial terminal efifwsetup" \
+    "boot/grub/grub.cfg=$WORK_DIR/efi_stub.cfg"
 cp -a "$WORK_DIR/iso/boot/vmlinuz" "$STAGE_USB/boot/vmlinuz"
 cp -a "$WORK_DIR/iso/boot/initramfs.img" "$STAGE_USB/boot/initramfs.img"
+cp -a "$WORK_DIR/iso/boot/.undervolty-usb-boot" "$STAGE_USB/boot/.undervolty-usb-boot"
 cp -a "$WORK_DIR/iso/boot/grub/grub.cfg" "$STAGE_USB/boot/grub/grub.cfg"
 cp -a "$WORK_DIR/kmod/undervolty_smu.ko" "$OUT_DIR/undervolty_smu.ko"
 cp -a "$WORK_DIR/tools/uv-hwctl" "$OUT_DIR/uv-hwctl"
@@ -315,9 +365,10 @@ if [[ "$BUILD_IMG" == "1" ]]; then
     mcopy -i "$P1_IMG" "$STAGE_USB/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "$P1_IMG" "$STAGE_USB/boot/vmlinuz" ::/boot/vmlinuz
     mcopy -i "$P1_IMG" "$STAGE_USB/boot/initramfs.img" ::/boot/initramfs.img
+    mcopy -i "$P1_IMG" "$STAGE_USB/boot/.undervolty-usb-boot" ::/boot/.undervolty-usb-boot
     mcopy -i "$P1_IMG" "$STAGE_USB/boot/grub/grub.cfg" ::/boot/grub/grub.cfg
 
-    mmd -i "$P2_IMG" ::/undervolty ::/undervolty/state ::/undervolty/profiles ::/undervolty/exports ::/undervolty/reports ::/undervolty/logs ::/undervolty/tools
+    mmd -i "$P2_IMG" ::/undervolty ::/undervolty/state ::/undervolty/profiles ::/undervolty/exports ::/undervolty/reports ::/undervolty/logs ::/undervolty/tools ::/undervolty/firmware
     cat > "$WORK_DIR/wifi.conf.example" <<'EOF'
 # Optional pre-seeded Wi-Fi credentials for Undervolty USB
 # Rename this file to wifi.conf on the UVDATA partition before booting.

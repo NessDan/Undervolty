@@ -9,7 +9,15 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from typing import Dict, List, Optional, Tuple
+
+
+def get_interface_ipv4(iface: str) -> Optional[str]:
+    for name, ip in list_ipv4_addresses():
+        if name == iface and not ip.startswith("169.254."):
+            return ip
+    return None
 
 
 def list_ipv4_addresses() -> List[Tuple[str, str]]:
@@ -90,6 +98,25 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
     subprocess.run(["ip", "link", "set", target, "up"], check=False, stderr=subprocess.DEVNULL)
     subprocess.run(["wpa_supplicant", "-B", "-i", target, "-c", conf_path], check=False, stderr=subprocess.DEVNULL)
 
+    # Wait up to 8s for WPA2/WPA3 association before requesting DHCP lease
+    carrier_path = f"/sys/class/net/{target}/carrier"
+    oper_path = f"/sys/class/net/{target}/operstate"
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        try:
+            with open(oper_path, "r", encoding="utf-8") as f:
+                if f.read().strip() == "up":
+                    break
+        except OSError:
+            pass
+        try:
+            with open(carrier_path, "r", encoding="utf-8") as f:
+                if f.read().strip() == "1":
+                    break
+        except OSError:
+            pass
+        time.sleep(0.4)
+
     if shutil.which("udhcpc"):
         subprocess.run(["udhcpc", "-i", target, "-n", "-q", "-t", "6", "-s", "/usr/share/undervolty/udhcpc.script"],
                        check=False, timeout=20)
@@ -102,7 +129,7 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
         except OSError:
             pass
 
-    ip = get_primary_lan_ip()
+    ip = get_interface_ipv4(target)
     return {"ok": bool(ip), "iface": target, "ip": ip or ""}
 
 

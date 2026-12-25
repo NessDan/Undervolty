@@ -78,6 +78,23 @@ def main() -> int:
     assert_true(int(smca_inj.get("eventCount", 0)) == 1 and smca_inj["events"][0]["bankName"] == "EX",
                 "Ring-0 SMCA #MC bank inspector decoded EX bank error & cleared")
 
+    # Verify USB HID keyboard modules are present in RAM initramfs (prevents dead keyboards on bare metal!)
+    kver = os.uname().release
+    hid_found = any(
+        os.path.exists(p)
+        for p in (
+            f"/lib/modules/{kver}/kernel/drivers/hid/usbhid/usbhid.ko",
+            "/sys/module/usbhid",
+        )
+    )
+    assert_true(hid_found, "USB HID keyboard driver (usbhid) present/loaded in RAM initramfs")
+
+    # Verify uv-hwctl negative-path JSON correctness (set-co --map failure & invalid set-cs spec)
+    bad_map = hw._run(["set-co", "--map", "0:-10,999:-10"])
+    assert_true(bad_map.get("ok") is False, f"uv-hwctl set-co --map invalid core emits ok=false ({bad_map})")
+    bad_cs = hw._run(["set-cs", "--spec", "bogus_spec"])
+    assert_true(bad_cs.get("ok") is False, f"uv-hwctl set-cs invalid spec emits ok=false ({bad_cs})")
+
     hw.reset_co()
     hw.reset_cs()
 

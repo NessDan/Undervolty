@@ -19,7 +19,9 @@
 param(
     [string]$WslDistro = 'Ubuntu',
     [string]$OutDir = '',
+    [string]$StressersDir = '',
     [switch]$InstallDeps,
+    [switch]$IncludeWifiFirmware,
     [switch]$BundleStressers,
     [switch]$IsoOnly,
     [switch]$RunQemuTest
@@ -53,9 +55,17 @@ $wslOut  = ConvertTo-WslPath -WinPath $outFull
 
 $buildFlags = [System.Collections.Generic.List[string]]::new()
 $buildFlags.Add("--out-dir '$wslOut'")
-if ($InstallDeps)     { $buildFlags.Add('--install-deps') }
-if ($BundleStressers) { $buildFlags.Add('--bundle-stressers') }
-if ($IsoOnly)         { $buildFlags.Add('--iso-only') }
+if ($InstallDeps)         { $buildFlags.Add('--install-deps') }
+if ($IncludeWifiFirmware) { $buildFlags.Add('--include-wifi-firmware') }
+if ($BundleStressers)     { $buildFlags.Add('--bundle-stressers') }
+if ($IsoOnly)             { $buildFlags.Add('--iso-only') }
+if (-not [string]::IsNullOrWhiteSpace($StressersDir)) {
+    if (-not (Test-Path -Path $StressersDir -PathType Container)) {
+        throw "Specified -StressersDir not found: '$StressersDir'"
+    }
+    $wslStress = ConvertTo-WslPath -WinPath (Resolve-Path -Path $StressersDir).Path
+    $buildFlags.Add("--stressers-dir '$wslStress'")
+}
 $flagStr = $buildFlags -join ' '
 
 Write-Host ""

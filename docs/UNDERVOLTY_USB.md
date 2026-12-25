@@ -32,8 +32,10 @@ From the repository root in PowerShell 7:
 # First time (installs Linux 6.14 kernel/headers, ISO tools, and QEMU inside WSL2 Ubuntu):
 .\scripts\Build-UndervoltyUsb.ps1 -InstallDeps
 
-# Optional: also download native Linux mprime into the image & run the automated QEMU verification test:
-.\scripts\Build-UndervoltyUsb.ps1 -BundleStressers -RunQemuTest
+# Optional: include targeted AM5 Wi-Fi 6E/7 firmware blobs (MT7925/Intel/Qualcomm/Realtek),
+# bundle local Linux y-cruncher/mprime binaries, and run the automated OVMF UEFI + QEMU verification:
+.\scripts\Build-UndervoltyUsb.ps1 -InstallDeps -IncludeWifiFirmware -RunQemuTest
+.\scripts\Build-UndervoltyUsb.ps1 -StressersDir "C:\path\to\linux-stressers" -RunQemuTest
 ```
 
 Outputs are written to `usb-os\dist\`:
@@ -67,8 +69,9 @@ This creates two partitions on the USB stick:
 - **balenaEtcher / Rufus (DD mode):** Flash `usb-os\dist\undervolty-usb-x86_64.img` directly to get both `UVBOOT` and writable `UVDATA` automatically.
 - **Ventoy:** Copy `undervolty-usb-x86_64.iso` onto your Ventoy USB drive (Undervolty will automatically persist to a writable FAT32/exFAT USB partition).
 
-#### Optional: Adding Native Linux `y-cruncher` & `mprime` Binaries
-Undervolty USB ships with its own compiled native C AVX/FMA checksummed benchmark, Ring-0 `MONITORX`/`MWAITX` resonant droop sweeper, and cliff-drop stresser out of the box. For maximum AM5 stress coverage, drop official Linux x64 binaries of `y-cruncher` and/or `mprime` into `UVDATA:\undervolty\tools\` (or build with `-BundleStressers`). Undervolty auto-discovers and pins them to each tested core automatically.
+#### Optional: Adding Native Linux `y-cruncher`, `mprime`, or Extra Wi-Fi Firmware
+- **Stressers:** Undervolty USB ships with its own compiled native C AVX/FMA checksummed benchmark, Ring-0 `MONITORX`/`MWAITX` resonant droop sweeper, and cliff-drop stresser out of the box. For maximum AM5 stress coverage, extract official Linux x64 `y-cruncher` (including its `Binaries/22-ZN4 ~ Kizuna` and `Binaries/19-ZN2 ~ Kagari` profiles) and/or `mprime` into `UVDATA:\undervolty\tools\` (or build with `-StressersDir <path>` / `-BundleStressers`). Undervolty auto-discovers them, generates official `stress_run.cfg` / `prime.txt` configs, and pins them cleanly to each tested core.
+- **Wi-Fi Firmware:** Wired Ethernet (Realtek 2.5G/5G, Intel I225/I226, Aquantia 10GbE, USB-C Ethernet) works out of the box. For onboard AM5 Wi-Fi 6E/7 without Ethernet, either build with `-IncludeWifiFirmware` or drop matching Linux firmware files into `UVDATA:\undervolty\firmware\` (staged into `/lib/firmware/` automatically on boot).
 
 ### Step 4 — BIOS Prep & Booting From USB
 1. **Disable Secure Boot temporarily** in UEFI BIOS (required because `undervolty_smu.ko` is a locally compiled Ring-0 kernel module). You can re-enable Secure Boot after finishing tuning and returning to Windows.
@@ -84,15 +87,15 @@ Undervolty USB ships with its own compiled native C AVX/FMA checksummed benchmar
 
 ### Step 5 — Controlling Your Run (Monitor TUI or Phone!)
 - **On Your PC Monitor (TUI Hotkeys):**
-  - `[S]` Start Fresh tuning run (`Standard` default — or pick `Express`/`Standard`/`Overnight`/`FullWeek` from the Phone UI)
-  - `[P]` Pause / Resume (resets SMU safely to `CO = 0` whenever paused)
+  - `[S]` Start Fresh tuning run using the selected profile (`[M]` cycles `Express` / `Standard` / `Overnight` / `FullWeek`)
+  - `[P]` Pause / Resume (shared lock with Phone Web UI; resets SMU safely to `CO = 0` whenever paused)
   - `[R]` Pre-Flight DDR5/EXPO/IMC Stability Gate only
   - `[B]` A/B Stock `CO=0` vs Tuned Benchmark Summary
-  - `[W]` Interactive Wi-Fi Scanner & Connect (wired Ethernet auto-connects via DHCP)
+  - `[W]` Interactive Wi-Fi Scanner & Connect (select SSID by number, hidden password entry; wired Ethernet auto-connects via DHCP)
   - `[Q]` Full-Screen Scannable QR Codes (Live Phone Control Center + Phone BIOS Cheat-Sheet)
   - `[U]` Generate Opt-In 8-Char Cloud Transfer Code (`XXXX-XXXX`)
   - `[0]` Emergency SMU Reset (`CO = 0` on all cores)
-  - `[X]` **Reboot Directly into UEFI BIOS** (sets EFI `OsIndications` so you land straight in BIOS!)
+  - `[X]` then `[Y]` **Reboot Directly into UEFI BIOS** (sets EFI `OsIndications` so you land straight in BIOS!)
 - **On Your Phone (Same LAN / Wi-Fi):**
   - Press `[Q]` on the PC screen and scan the QR code (or open `http://<LAN_IP>:8484`).
   - Monitor live `Tctl`/`CCD0`/`CCD1` temps, per-core CO, Ring-0 micro-stretch %, SMCA error count, and pause/resume/export from your phone.

@@ -53,25 +53,27 @@ if ($ListDrives -or $DiskNumber -lt 0) {
     exit 0
 }
 
-$bootStage = Join-Path $DistDir 'usb-boot-files'
-$reqFiles = @(
-    (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI'),
-    (Join-Path $bootStage 'boot\vmlinuz'),
-    (Join-Path $bootStage 'boot\initramfs.img'),
-    (Join-Path $bootStage 'boot\grub\grub.cfg')
-)
-foreach ($rf in $reqFiles) {
-    if (-not (Test-Path -Path $rf -PathType Leaf)) {
-        throw "Required boot file missing: '$rf'. Run .\scripts\Build-UndervoltyUsb.ps1 first!"
-    }
-}
-
+# Enforce hard USB-only safety gate BEFORE checking payload files
 $targetDisk = Get-Disk -Number $DiskNumber -ErrorAction Stop
 if ($targetDisk.BusType -ne 'USB' -or $targetDisk.IsSystem -or $targetDisk.IsBoot) {
     throw "SAFETY BLOCK: Disk $DiskNumber ('$($targetDisk.FriendlyName)', BusType=$($targetDisk.BusType), IsSystem=$($targetDisk.IsSystem), IsBoot=$($targetDisk.IsBoot)) is NOT a safe removable USB drive. Aborting!"
 }
 if ($targetDisk.Size -lt 512MB) {
     throw "USB Disk $DiskNumber is too small ($([Math]::Round($targetDisk.Size / 1MB, 1)) MB). Minimum 512 MB required."
+}
+
+$bootStage = Join-Path $DistDir 'usb-boot-files'
+$reqFiles = @(
+    (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI'),
+    (Join-Path $bootStage 'boot\vmlinuz'),
+    (Join-Path $bootStage 'boot\initramfs.img'),
+    (Join-Path $bootStage 'boot\.undervolty-usb-boot'),
+    (Join-Path $bootStage 'boot\grub\grub.cfg')
+)
+foreach ($rf in $reqFiles) {
+    if (-not (Test-Path -Path $rf -PathType Leaf)) {
+        throw "Required boot file missing: '$rf'. Run .\scripts\Build-UndervoltyUsb.ps1 first!"
+    }
 }
 
 $desc = "ERASE Disk $DiskNumber ($($targetDisk.FriendlyName), $([Math]::Round($targetDisk.Size / 1GB, 2)) GB USB) and write Undervolty USB (UVBOOT + UVDATA)"
@@ -91,7 +93,9 @@ Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false
 Initialize-Disk -Number $DiskNumber -PartitionStyle GPT
 
 Write-Host "[2/4] Creating UVBOOT (FAT32 UEFI ESP, 256 MB) & UVDATA (FAT32 Writable Persistence)..." -ForegroundColor Cyan
-$pBoot = New-Partition -DiskNumber $DiskNumber -Size 256MB -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -AssignDriveLetter
+# Create Partition 1 as Basic Data first so Windows reliably assigns a drive letter for file copy,
+# then flip its GPT type to UEFI ESP ({c12a7328-f81f-11d2-ba4b-00a0c93ec93b}) and hide the letter at the end!
+$pBoot = New-Partition -DiskNumber $DiskNumber -Size 256MB -AssignDriveLetter
 Format-Volume -Partition $pBoot -FileSystem FAT32 -NewFileSystemLabel 'UVBOOT' -Confirm:$false | Out-Null
 
 # FAT32 max partition size in Windows Format-Volume is 32 GB
@@ -99,6 +103,20 @@ $availBytes = (Get-Disk -Number $DiskNumber).LargestFreeExtent
 $dataSize = [Math]::Min($availBytes, 31GB)
 $pData = New-Partition -DiskNumber $DiskNumber -Size $dataSize -AssignDriveLetter
 Format-Volume -Partition $pData -FileSystem FAT32 -NewFileSystemLabel 'UVDATA' -Confirm:$false | Out-Null
+
+$pBoot = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber
+$pData = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pData.PartitionNumber
+if (-not $pBoot.DriveLetter -or "$($pBoot.DriveLetter)" -notmatch '^[A-Za-z]$') {
+    Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber -AssignDriveLetter
+    $pBoot = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber
+}
+if (-not $pData.DriveLetter -or "$($pData.DriveLetter)" -notmatch '^[A-Za-z]$') {
+    Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $pData.PartitionNumber -AssignDriveLetter
+    $pData = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pData.PartitionNumber
+}
+if ("$($pBoot.DriveLetter)" -notmatch '^[A-Za-z]$' -or "$($pData.DriveLetter)" -notmatch '^[A-Za-z]$') {
+    throw "Windows failed to assign drive letters to the new USB partitions (UVBOOT='$($pBoot.DriveLetter)', UVDATA='$($pData.DriveLetter)')."
+}
 
 $bootRoot = "$($pBoot.DriveLetter):\"
 $dataRoot = "$($pData.DriveLetter):\"
@@ -108,11 +126,12 @@ New-Item -ItemType Directory -Force -Path (Join-Path $bootRoot 'EFI\BOOT'), (Joi
 Copy-Item -Path (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI') -Destination (Join-Path $bootRoot 'EFI\BOOT\BOOTX64.EFI') -Force
 Copy-Item -Path (Join-Path $bootStage 'boot\vmlinuz')          -Destination (Join-Path $bootRoot 'boot\vmlinuz') -Force
 Copy-Item -Path (Join-Path $bootStage 'boot\initramfs.img')    -Destination (Join-Path $bootRoot 'boot\initramfs.img') -Force
+Copy-Item -Path (Join-Path $bootStage 'boot\.undervolty-usb-boot') -Destination (Join-Path $bootRoot 'boot\.undervolty-usb-boot') -Force
 Copy-Item -Path (Join-Path $bootStage 'boot\grub\grub.cfg')    -Destination (Join-Path $bootRoot 'boot\grub\grub.cfg') -Force
 
 Write-Host "[4/4] Initializing writable persistence folders on $dataRoot..." -ForegroundColor Cyan
 $uvDir = Join-Path $dataRoot 'undervolty'
-foreach ($sub in @('state', 'profiles', 'exports', 'reports', 'logs', 'tools')) {
+foreach ($sub in @('state', 'profiles', 'exports', 'reports', 'logs', 'tools', 'firmware')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $uvDir $sub) | Out-Null
 }
 
@@ -128,8 +147,9 @@ if (-not [string]::IsNullOrWhiteSpace($ToolsDir) -and (Test-Path -Path $ToolsDir
     Write-Host "  Copied external Linux stress tools from '$ToolsDir'." -ForegroundColor Green
 }
 
-# Remove drive letter from ESP UVBOOT so Windows Explorer stays tidy (only UVDATA stays mounted!)
+# Flip Partition 1 GPT type to true UEFI EFI System Partition (ESP) & hide its drive letter from Explorer
 try { Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber -AccessPath "$($pBoot.DriveLetter):\" -ErrorAction SilentlyContinue } catch {}
+try { Set-Partition -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -ErrorAction SilentlyContinue } catch {}
 
 Write-Host ""
 Write-Host "[OK] Undervolty USB is READY!" -ForegroundColor Green
