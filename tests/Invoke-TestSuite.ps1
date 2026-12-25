@@ -5173,6 +5173,192 @@ return [PSCustomObject]@{
         $g4CapQuantZero.EffectiveMaxNegHigh -eq 0 -and $g4CapQuantZero.EffectiveMaxNegMax -eq 0 -and
         $g4CapZeroFinal.EffectiveMaxNegHigh -eq 0 -and $g4CapZeroFinal.EffectiveMaxNegMax -eq 0 -and $g4CapZeroFinal.EffectiveMaxNegMed -eq 0
     ) "v3.3.0 Guardrail #4 Get-CurveShaperPerCoreCeilingCap enforces both live probeCap and post-backoff finalCap (safeBuf>backoff=-7, safeBuf<backoff=-6, 0-yield tight=-1->0 & quantized -5->0), handles empty failedOffsets cleanly (-6/-6/-10), and clamps non-negative failures/finalCo>=0 to 0"
+
+    # 15. Live Resume-C0WarmHandoffScope respawn after --max-sec expiry, 0ms suspended CPU, proactive near-expiry recycle, and protected parent-pid handling
+    $respScope = $null
+    $nearScope = $null
+    try {
+        Disable-SmuSimulation
+        $respScope = Start-C0WarmHandoffScope -Config $cfgV330 -Cores @(0) -MaxSec 1
+        $respPid1 = if ($null -ne $respScope -and $null -ne $respScope.Process) { $respScope.Process.Id } else { -1 }
+        Suspend-C0WarmHandoffScope -Scope $respScope
+        Start-Sleep -Milliseconds 120
+        $cpuA = $respScope.Process.TotalProcessorTime.TotalMilliseconds
+        Start-Sleep -Milliseconds 350
+        $cpuB = $respScope.Process.TotalProcessorTime.TotalMilliseconds
+        $suspCpuDeltaMs = $cpuB - $cpuA
+        $waitExpSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($waitExpSw.ElapsedMilliseconds -lt 1500 -and (-not $respScope.Process.HasExited)) { Start-Sleep -Milliseconds 50 }
+        $expiredAtMax = $respScope.Process.HasExited
+        Resume-C0WarmHandoffScope -Scope $respScope -SettleMs 20
+        $respPid2 = if ($null -ne $respScope.Process) { $respScope.Process.Id } else { -1 }
+        $respAlive2 = ($null -ne $respScope.Process) -and (-not $respScope.Process.HasExited)
+        $respReady2 = ($null -ne $respScope.ReadyEvent) -and $respScope.ReadyEvent.WaitOne(0)
+        Start-Sleep -Milliseconds 80
+        $respCpuSpinMs = if ($respAlive2) { $respScope.Process.TotalProcessorTime.TotalMilliseconds } else { 0.0 }
+        Stop-C0WarmHandoffScope -Scope $respScope
+        $respStoppedClean = $respScope.Stopped -and ($null -eq $respScope.Process) -and ($null -eq $respScope.HoldEvent)
+        $respScope = $null
+
+        # Proactive near-expiry recycle (MaxSec=180, simulated StartedUtc=-175s -> recycles fresh PID before expiry)
+        $nearScope = Start-C0WarmHandoffScope -Config $cfgV330 -Cores @(0) -MaxSec 180
+        $nearPid1 = $nearScope.Process.Id
+        $nearScope.StartedUtc = [DateTime]::UtcNow.AddSeconds(-175)
+        Resume-C0WarmHandoffScope -Scope $nearScope -SettleMs 10
+        $nearPid2 = if ($null -ne $nearScope.Process) { $nearScope.Process.Id } else { -1 }
+        $nearRecycledOk = ($nearPid2 -gt 0 -and $nearPid2 -ne $nearPid1 -and (-not $nearScope.Process.HasExited) -and $nearScope.ReadyEvent.WaitOne(0))
+        Stop-C0WarmHandoffScope -Scope $nearScope
+        $nearScope = $null
+
+        # Protected alive parent PID (PID 4 System, ERROR_ACCESS_DENIED) must NOT falsely report parent_already_exited
+        $p4EvName = "Local\UndervoltyPid4Test_${PID}_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+        $p4Ev = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $p4EvName)
+        try {
+            $p4Json = ((& $cfg.Paths.SmuCtlExe hold-c0 --cores 0 --event $p4EvName --parent-pid 4 --max-sec 1 2>$null | Out-String) | ConvertFrom-Json)
+            $p4ExitCode = $LASTEXITCODE
+        }
+        finally {
+            $p4Ev.Dispose()
+        }
+
+        Assert-True (
+            $respPid1 -gt 0 -and $suspCpuDeltaMs -le 5.0 -and $expiredAtMax -and
+            $respPid2 -gt 0 -and $respPid2 -ne $respPid1 -and $respAlive2 -and $respReady2 -and $respCpuSpinMs -gt 10.0 -and $respStoppedClean -and
+            $nearRecycledOk -and
+            $p4ExitCode -eq 0 -and [string]$p4Json.exitReason -eq 'max_sec' -and [double]$p4Json.elapsedSec -ge 0.8
+        ) "v3.3.0 Guardrail #2 Live C0 warm-handoff respawn after --max-sec (suspCpu=$([Math]::Round($suspCpuDeltaMs,2))ms, pid $respPid1->$respPid2, spin=$([Math]::Round($respCpuSpinMs,1))ms), proactive near-expiry recycle, and protected parent-pid=4 alive check all succeeded"
+    }
+    finally {
+        if ($null -ne $respScope) { try { Stop-C0WarmHandoffScope -Scope $respScope } catch {} }
+        if ($null -ne $nearScope) { try { Stop-C0WarmHandoffScope -Scope $nearScope } catch {} }
+    }
+
+    # 16. Live Wait-StressProcessWithWatchdog + C0HandoffScope ordering (normal stop, early <200ms crash, mid-run crash) & Invoke-CoreMicroBenchCanary stop.requested zero-gap re-arm
+    $wfC0Scope = $null
+    $wfProc1 = $null
+    $wfProc2 = $null
+    $wfProc3 = $null
+    $wfTmpDir = Join-Path $simV330Root 'live_c0_handoff_order'
+    try {
+        Disable-SmuSimulation
+        $wfCfg = Get-UndervoltConfig -ProfileName Express -RuntimeRootOverride $wfTmpDir
+        Initialize-WorkingDirectories -Config $wfCfg
+        $wfC0Scope = Start-C0WarmHandoffScope -Config $wfCfg -Cores @(0) -MaxSec 60
+
+        # 16a: Normal duration completion -> suspended at 200ms, BeforeProcessTerminate re-arms HoldEvent BEFORE child is killed
+        $wfProc1 = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 20') -PassThru -WindowStyle Hidden
+        $swW1 = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($swW1.ElapsedMilliseconds -lt 200 -and (-not $wfProc1.HasExited)) { Start-Sleep -Milliseconds 25 }
+        if (-not $wfProc1.HasExited) { Suspend-C0WarmHandoffScope -Scope $wfC0Scope }
+        $wf1SuspOk = (-not $wfC0Scope.HoldEvent.WaitOne(0)) -and $wfC0Scope.Suspended
+        $wf1ArmedBeforeKill = $false
+        $wf1Hook = {
+            Resume-C0WarmHandoffScope -Scope $wfC0Scope -SettleMs 20
+            if ($wfC0Scope.HoldEvent.WaitOne(0) -and (-not $wfProc1.HasExited)) {
+                $script:wf1ArmedBeforeKillLocal = $true
+            }
+        }
+        $script:wf1ArmedBeforeKillLocal = $false
+        $wf1Res = Wait-StressProcessWithWatchdog -Config $wfCfg -Process $wfProc1 -DurationSec 1 -StartUtc ([DateTime]::UtcNow) `
+            -Phase 'Test' -TestName 'C0OrderNormal' -TargetCores @(0) -BeforeProcessTerminate $wf1Hook
+        $wf1ArmedBeforeKill = [bool]$script:wf1ArmedBeforeKillLocal
+        $wf1DoneOk = $wf1Res.Passed -and $wfProc1.HasExited -and $wfC0Scope.HoldEvent.WaitOne(0) -and (-not $wfC0Scope.Suspended)
+        $wfProc1.Dispose(); $wfProc1 = $null
+
+        # 16b: Early crash (<200ms) -> HoldEvent never suspended (stays armed throughout)
+        $wfProc2 = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', 'exit 7') -PassThru -WindowStyle Hidden
+        $swW2 = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($swW2.ElapsedMilliseconds -lt 200 -and (-not $wfProc2.HasExited)) { Start-Sleep -Milliseconds 25 }
+        if (-not $wfProc2.HasExited) { Suspend-C0WarmHandoffScope -Scope $wfC0Scope }
+        $wf2StayedArmed = $wfC0Scope.HoldEvent.WaitOne(0) -and (-not $wfC0Scope.Suspended)
+        $wfProc2.WaitForExit(2000) | Out-Null; $wfProc2.Dispose(); $wfProc2 = $null
+
+        # 16c: Mid-run crash (~400ms after suspend) -> finally re-arms HoldEvent cleanly
+        $wfProc3 = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Milliseconds 450; exit 9') -PassThru -WindowStyle Hidden
+        $wf3SuspOk = $false
+        try {
+            $swW3 = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($swW3.ElapsedMilliseconds -lt 200 -and (-not $wfProc3.HasExited)) { Start-Sleep -Milliseconds 25 }
+            if (-not $wfProc3.HasExited) { Suspend-C0WarmHandoffScope -Scope $wfC0Scope }
+            $wf3SuspOk = (-not $wfC0Scope.HoldEvent.WaitOne(0)) -and $wfC0Scope.Suspended
+            $wf3Res = Wait-StressProcessWithWatchdog -Config $wfCfg -Process $wfProc3 -DurationSec 10 -StartUtc ([DateTime]::UtcNow) `
+                -Phase 'Test' -TestName 'C0OrderMidCrash' -TargetCores @(0)
+        }
+        finally {
+            if ($wfC0Scope.Suspended) { Resume-C0WarmHandoffScope -Scope $wfC0Scope -SettleMs 0 }
+            Stop-ProcessTreeSafe -Process $wfProc3
+            $wfProc3.Dispose(); $wfProc3 = $null
+        }
+        $wf3RearmedOk = ($wf3Res.Status -eq 'CALC_ERROR') -and $wfC0Scope.HoldEvent.WaitOne(0) -and (-not $wfC0Scope.Suspended)
+
+        # 16d: Invoke-CoreMicroBenchCanary interrupted via stop.requested must re-arm HoldEvent BEFORE SmuCtl bench exits (zero C0 gap!)
+        $canaryStopSentinel = Join-Path $wfCfg.Paths.StateDir 'stop.requested'
+        $rsCanary = [runspacefactory]::CreateRunspace()
+        $rsCanary.Open()
+        $psCanary = [powershell]::Create()
+        $psCanary.Runspace = $rsCanary
+        [void]$psCanary.AddScript({
+            param($evName, $sentinel, $holdPidVal)
+            $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
+            try {
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($sw.ElapsedMilliseconds -lt 5000 -and $ev.WaitOne(0)) { Start-Sleep -Milliseconds 5 }
+                $benchP = Get-Process -Name 'SmuCtl' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $holdPidVal } | Select-Object -First 1
+                $gapObserved = $false
+                $benchFound = ($null -ne $benchP)
+                if ($benchFound) {
+                    Set-Content -Path $sentinel -Value 'stop' -Encoding ascii
+                    $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
+                    while ($pollSw.ElapsedMilliseconds -lt 4000) {
+                        $dead = $benchP.HasExited
+                        $armed = $ev.WaitOne(0)
+                        if ($dead -and (-not $armed)) { $gapObserved = $true; break }
+                        if ($armed) { break }
+                    }
+                }
+                return [PSCustomObject]@{ BenchFound = $benchFound; GapObserved = $gapObserved }
+            }
+            finally { $ev.Dispose() }
+        }).AddArgument($wfC0Scope.HoldEventName).AddArgument($canaryStopSentinel).AddArgument($wfC0Scope.Process.Id)
+        $arCanary = $psCanary.BeginInvoke()
+        $wf4Res = Invoke-CoreMicroBenchCanary -Config $wfCfg -Core 0 -DurationSec 6 -Phase 'Test' -C0HandoffScope $wfC0Scope
+        $wf4Probe = ($psCanary.EndInvoke($arCanary) | Select-Object -First 1)
+        $psCanary.Dispose(); $rsCanary.Dispose()
+        Remove-Item -Path $canaryStopSentinel -Force -ErrorAction SilentlyContinue
+
+        Assert-True (
+            $wf1SuspOk -and $wf1ArmedBeforeKill -and $wf1DoneOk -and
+            $wf2StayedArmed -and
+            $wf3SuspOk -and $wf3RearmedOk -and
+            $wf4Res.Status -eq 'USER_STOP' -and $wf4Probe.BenchFound -and (-not $wf4Probe.GapObserved) -and $wfC0Scope.HoldEvent.WaitOne(0)
+        ) "v3.3.0 Guardrail #2 Live C0 warm-handoff ordering verified: normal stop re-arms HoldEvent before worker kill, <200ms crash stays armed, mid-run crash re-arms in finally, and canary USER_STOP re-arms HoldEvent before bench exits (gap=$($wf4Probe.GapObserved))"
+    }
+    finally {
+        if ($null -ne $wfProc1) { try { Stop-ProcessTreeSafe -Process $wfProc1; $wfProc1.Dispose() } catch {} }
+        if ($null -ne $wfProc2) { try { Stop-ProcessTreeSafe -Process $wfProc2; $wfProc2.Dispose() } catch {} }
+        if ($null -ne $wfProc3) { try { Stop-ProcessTreeSafe -Process $wfProc3; $wfProc3.Dispose() } catch {} }
+        if ($null -ne $wfC0Scope) { try { Stop-C0WarmHandoffScope -Scope $wfC0Scope } catch {} }
+    }
+
+    # 17. Unattributed Phase 5 offset=0 CS ceiling clamp & custom fmaxClampUpperBoundMhz + SCM pending-state handling in tuning guard
+    $g4UnattrZeroCores = [ordered]@{ '0' = @{ finalRecommendedCo = -14; failedOffsets = @() }; '1' = @{ finalRecommendedCo = -14; failedOffsets = @() } }
+    $g4UnattrZeroHist = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = 0; reason = 'All-core stock reboot' } )
+    $g4CapUnattrZero = Get-CurveShaperPerCoreCeilingCap -Cores $g4UnattrZeroCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $g4UnattrZeroHist -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g3CustomDir = Join-Path $simV330Root 'guard3_custom_clamp'
+    $g3CustomCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $g3CustomDir
+    Initialize-WorkingDirectories -Config $g3CustomCfg
+    $g3CustomCfg.Safety.fmaxHandoffClampMhz = 4100
+    $g3CustomSnap = Suspend-TuningInterferenceGuard -Config $g3CustomCfg -DryRun -OriginalFmaxMhz 5550 -MockVcacheExisted $true -MockVcacheRunning $true -MockCpMinCoresAc 100 -MockCpMinCores1Ac 0
+    $g3CustomJson = Read-JsonShared -Path $g3CustomSnap.GuardPath -AsHashtable
+    $g3WrapSourceTxt = Get-Content -Path $g3Wrap -Raw
+
+    Assert-True (
+        $g4CapUnattrZero.EffectiveMaxNegHigh -eq 0 -and $g4CapUnattrZero.EffectiveMaxNegMax -eq 0 -and
+        [int]$g3CustomJson['fmaxClampUpperBoundMhz'] -eq 4200 -and
+        ($g3WrapSourceTxt -match 'fmaxClampUpperBoundMhz') -and
+        ($g3WrapSourceTxt -match 'StartPending') -and ($g3WrapSourceTxt -match 'Resume-Service')
+    ) "v3.3.0 Guardrails #3/#4: unattributed Phase 5 offset=0 crash clamps High/Max CS to 0, tuning_service_guard.json persists custom fmaxClampUpperBoundMhz=4200, and generated Invoke-BootProfileSafe.ps1 reads fmaxClampUpperBoundMhz and handles StartPending/Paused SCM states"
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue

@@ -1206,7 +1206,10 @@ function Get-CurveShaperPerCoreCeilingCap {
     if ($hadP5Failure) {
         foreach ($ce in $p5CrashEntries) {
             $ceOff = Get-Prop $ce 'offset' $null
-            if ($null -ne $ceOff -and [int]$ceOff -lt 0) {
+            if ($null -ne $ceOff -and [int]$ceOff -ge 0) {
+                $anyNonNegativeFailedOffset = $true
+            }
+            elseif ($null -ne $ceOff -and [int]$ceOff -lt 0) {
                 $p5NegFailOffsets.Add([int]$ceOff)
                 $ceCoreRawP5 = Get-Prop $ce 'core' $null
                 $hasKnownCoreP5 = ($null -ne $ceCoreRawP5) -and $finalCoByCore.ContainsKey([int]$ceCoreRawP5)

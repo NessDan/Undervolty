@@ -345,22 +345,16 @@ $testsBlock
 "@
     Set-Content -Path $cfgPath -Value $cfgContent -Encoding ascii
 
+    if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+        try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
+    }
+
     $startUtc = [DateTime]::UtcNow
     $argList = @('pause:-2', 'skip-warnings', 'priority:0', 'config', "`"$cfgPath`"")
     $proc = Start-Process -FilePath $exePath -ArgumentList $argList `
         -WorkingDirectory (Split-Path -Path $exePath -Parent) `
         -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
         -NoNewWindow -PassThru
-
-    if ($null -ne $C0HandoffScope) {
-        $swHoldYc = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($swHoldYc.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
-            Start-Sleep -Milliseconds 25
-        }
-        if (-not $proc.HasExited) {
-            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
-        }
-    }
 
     $readSharedText = {
         param([string]$p)
@@ -387,6 +381,16 @@ $testsBlock
     }
 
     try {
+        if ($null -ne $C0HandoffScope) {
+            $swHoldYc = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($swHoldYc.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
+                Start-Sleep -Milliseconds 25
+            }
+            if (-not $proc.HasExited) {
+                Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+            }
+        }
+
         if ($useControlledStop) {
             $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
                 -DurationSec $DurationSec -StartUtc $startUtc `
@@ -537,17 +541,11 @@ NumCPUs=$threadCount
         $null
     }
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
-
-    if ($null -ne $C0HandoffScope) {
-        $swHoldP95 = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($swHoldP95.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
-            Start-Sleep -Milliseconds 25
-        }
-        if (-not $proc.HasExited) {
-            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
-        }
+    if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+        try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
     }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
 
     $liveCheck = {
         if (Test-Path $resultsFile) {
@@ -569,6 +567,16 @@ NumCPUs=$threadCount
     }
 
     try {
+        if ($null -ne $C0HandoffScope) {
+            $swHoldP95 = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($swHoldP95.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
+                Start-Sleep -Milliseconds 25
+            }
+            if (-not $proc.HasExited) {
+                Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+            }
+        }
+
         $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
             -DurationSec $DurationSec -StartUtc $startUtc `
             -Phase $Phase -TestName "Prime95-$Preset" `
@@ -928,19 +936,26 @@ function Invoke-CoreMicroBenchCanary {
         $allContendedOnce = $false
         $winOpaList = [System.Collections.Generic.List[double]]::new()
 
+        $stopCanaryWithHandoff = {
+            if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+                try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 20 } catch {}
+            }
+            Stop-ProcessTreeSafe -Process $proc
+        }
+
         try {
             while (-not $proc.HasExited) {
                 if (Test-Path $stopSentinel) {
                     $stOnce = 'USER_STOP'
                     $rsnOnce = 'Graceful stop requested via stop.requested sentinel during pre-stress canary.'
-                    Stop-ProcessTreeSafe -Process $proc
+                    & $stopCanaryWithHandoff
                     break
                 }
                 $yd = Get-Session0DesktopYieldDecision
                 if ($yd.ShouldYield -or ($yd.WaitForLogonBurst -and (-not $yd.AutoLogon))) {
                     $stOnce = 'DESKTOP_YIELD'
                     $rsnOnce = $yd.Reason
-                    Stop-ProcessTreeSafe -Process $proc
+                    & $stopCanaryWithHandoff
                     break
                 }
                 if ($swOnce.Elapsed.TotalSeconds -ge $timeoutSec) {
@@ -948,7 +963,7 @@ function Invoke-CoreMicroBenchCanary {
                     $caughtOnce = $true
                     $offCoreOnce = $Core
                     $rsnOnce = "Pre-stress ${dur}s ALU/FPU canary timed out after ${timeoutSec}s on Core $Core (possible soft hang)"
-                    Stop-ProcessTreeSafe -Process $proc
+                    & $stopCanaryWithHandoff
                     break
                 }
                 Start-Sleep -Milliseconds 200
@@ -962,9 +977,12 @@ function Invoke-CoreMicroBenchCanary {
         }
         finally {
             $swOnce.Stop()
-            if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+            $needsKillCanary = (-not $proc.HasExited)
+            if ($needsKillCanary) {
+                & $stopCanaryWithHandoff
+            }
             $proc.Dispose()
-            if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+            if ((-not $needsKillCanary) -and $null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
                 try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
             }
         }
@@ -1167,6 +1185,13 @@ function Invoke-PerCoreMicroBench {
     $outText = ''
     $exitCode = -1
 
+    $stopPcBenchWithHandoff = {
+        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 20 } catch {}
+        }
+        Stop-ProcessTreeSafe -Process $proc
+    }
+
     try {
         # Wait up to 1.5s for boost steady-state while watching for early exit / stop.requested
         for ($w = 0; $w -lt 6 -and (-not $proc.HasExited); $w++) {
@@ -1176,7 +1201,7 @@ function Invoke-PerCoreMicroBench {
 
         while (-not $proc.HasExited) {
             if ((Test-Path -Path $stopSentinel) -or ($sw.Elapsed.TotalSeconds -ge $timeoutSec)) {
-                Stop-ProcessTreeSafe -Process $proc
+                & $stopPcBenchWithHandoff
                 break
             }
             try {
@@ -1208,9 +1233,10 @@ function Invoke-PerCoreMicroBench {
     }
     finally {
         $sw.Stop()
-        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $needsKillPc = (-not $proc.HasExited)
+        if ($needsKillPc) { & $stopPcBenchWithHandoff }
         $proc.Dispose()
-        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+        if ((-not $needsKillPc) -and $null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
             try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
         }
     }
@@ -1287,6 +1313,13 @@ function Invoke-AllCoreMicroBench {
     $outText = ''
     $exitCode = -1
 
+    $stopAcBenchWithHandoff = {
+        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 20 } catch {}
+        }
+        Stop-ProcessTreeSafe -Process $proc
+    }
+
     try {
         for ($w = 0; $w -lt 4 -and (-not $proc.HasExited); $w++) {
             if (Test-Path -Path $stopSentinel) { break }
@@ -1294,7 +1327,7 @@ function Invoke-AllCoreMicroBench {
         }
         while (-not $proc.HasExited) {
             if ((Test-Path -Path $stopSentinel) -or ($sw.Elapsed.TotalSeconds -ge $timeoutSec)) {
-                Stop-ProcessTreeSafe -Process $proc
+                & $stopAcBenchWithHandoff
                 break
             }
             try {
@@ -1317,9 +1350,10 @@ function Invoke-AllCoreMicroBench {
     }
     finally {
         $sw.Stop()
-        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+        $needsKillAc = (-not $proc.HasExited)
+        if ($needsKillAc) { & $stopAcBenchWithHandoff }
         $proc.Dispose()
-        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+        if ((-not $needsKillAc) -and $null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
             try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
         }
     }

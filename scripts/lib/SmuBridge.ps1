@@ -331,6 +331,7 @@ function Start-C0WarmHandoffScope {
             Stopped        = $false
             CoresArg       = $coresArg
             MaxSec         = $effMaxSec
+            StartedUtc     = [DateTime]::UtcNow
             HoldEventName  = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}"
             ExitEventName  = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}_exit"
             ReadyEventName = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}_ready"
@@ -380,6 +381,7 @@ function Start-C0WarmHandoffScope {
             Stopped        = $false
             CoresArg       = $coresArg
             MaxSec         = $effMaxSec
+            StartedUtc     = [DateTime]::UtcNow
             HoldEventName  = $holdName
             ExitEventName  = $exitName
             ReadyEventName = $readyName
@@ -443,13 +445,33 @@ function Resume-C0WarmHandoffScope {
         try { [void]$Scope.HoldEvent.Set() } catch {}
     }
 
-    # If the hold-c0 helper exited during a long (>180s) stage, respawn seamlessly while keeping the same named events
+    # If the hold-c0 helper exited during a long (>180s) stage, OR is within 10s of --max-sec expiry,
+    # recycle seamlessly while keeping the same named events so it never expires mid-SMU-write.
     $needsRespawn = ($null -eq $Scope.Process)
+    $nearExpiry = $false
     if (-not $needsRespawn) {
         try { $needsRespawn = [bool]$Scope.Process.HasExited } catch { $needsRespawn = $true }
     }
+    if (-not $needsRespawn -and $Scope.MaxSec -ge 15) {
+        $startedUtcVal = Get-Prop $Scope 'StartedUtc' $null
+        if ($startedUtcVal -is [DateTime] -and (([DateTime]::UtcNow - $startedUtcVal).TotalSeconds -ge ($Scope.MaxSec - 10))) {
+            $nearExpiry = $true
+            $needsRespawn = $true
+        }
+    }
     if ($needsRespawn -and (-not [string]::IsNullOrWhiteSpace($Scope.SmuCtlExe)) -and (Test-Path -Path $Scope.SmuCtlExe)) {
         if ($null -ne $Scope.Process) {
+            if ($nearExpiry) {
+                try {
+                    if (-not $Scope.Process.HasExited) {
+                        if ($null -ne $Scope.ExitEvent) { [void]$Scope.ExitEvent.Set() }
+                        if (-not $Scope.Process.WaitForExit(300)) {
+                            $Scope.Process.Kill($true)
+                            $Scope.Process.WaitForExit(1000) | Out-Null
+                        }
+                    }
+                } catch {}
+            }
             try { $Scope.Process.Dispose() } catch {}
             $Scope.Process = $null
         }
@@ -461,6 +483,7 @@ function Resume-C0WarmHandoffScope {
                 -ReadyEvent $Scope.ReadyEvent -MaxSec $Scope.MaxSec -ReadyTimeoutMs 800
             if ($reLaunch.Started) {
                 $Scope.Process = $reLaunch.Process
+                $Scope.StartedUtc = [DateTime]::UtcNow
             }
         } catch {}
     }

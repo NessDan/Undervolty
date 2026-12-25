@@ -2753,21 +2753,30 @@ function Suspend-TuningInterferenceGuard {
             $null
         }
 
+        $cfgSafetyG = Get-Prop $Config 'Safety' $null
+        $cfgClampMhzG = [int](Get-Prop $cfgSafetyG 'fmaxHandoffClampMhz' 3800)
+        $clampUpperG = if ($OriginalFmaxMhz -gt 0) { [Math]::Max(3900, $cfgClampMhzG + 100) } else { $null }
+
         [ordered]@{
-            schemaVersion      = 1
-            active             = $true
-            capturedUtc        = [DateTime]::UtcNow.ToString('O')
-            vcacheExisted      = [bool]$vcExisted
-            vcacheWasRunning   = [bool]$vcRunning
-            powerSchemeGuid    = $schemeGuid
-            origCpMinCoresAc   = $origCp0
-            origCpMinCores1Ac  = $origCp1
-            originalFmaxMhz    = if ($OriginalFmaxMhz -gt 0) { [int]$OriginalFmaxMhz } else { $null }
+            schemaVersion         = 1
+            active                = $true
+            capturedUtc           = [DateTime]::UtcNow.ToString('O')
+            vcacheExisted         = [bool]$vcExisted
+            vcacheWasRunning      = [bool]$vcRunning
+            powerSchemeGuid       = $schemeGuid
+            origCpMinCoresAc      = $origCp0
+            origCpMinCores1Ac     = $origCp1
+            originalFmaxMhz       = if ($OriginalFmaxMhz -gt 0) { [int]$OriginalFmaxMhz } else { $null }
+            fmaxClampUpperBoundMhz = $clampUpperG
         }
     }
 
     if ($OriginalFmaxMhz -gt 0 -and $null -eq (Get-Prop $guardData 'originalFmaxMhz' $null)) {
         $guardData['originalFmaxMhz'] = [int]$OriginalFmaxMhz
+    }
+    if ($OriginalFmaxMhz -gt 0 -and $null -eq (Get-Prop $guardData 'fmaxClampUpperBoundMhz' $null)) {
+        $cfgClampMhzG2 = [int](Get-Prop (Get-Prop $Config 'Safety' $null) 'fmaxHandoffClampMhz' 3800)
+        $guardData['fmaxClampUpperBoundMhz'] = [Math]::Max(3900, $cfgClampMhzG2 + 100)
     }
     $guardData['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
     Save-JsonAtomic -Path $guardPath -Data $guardData
@@ -2861,7 +2870,8 @@ function Restore-TuningInterferenceGuard {
     $origFmax = Get-Prop $guardData 'originalFmaxMhz' $null
     $cfgSafety = Get-Prop $Config 'Safety' $null
     $cfgClampMhz = [int](Get-Prop $cfgSafety 'fmaxHandoffClampMhz' 3800)
-    $clampedUpperBoundMhz = [Math]::Max(3900, $cfgClampMhz + 100)
+    $guardClampUpper = [int](Get-Prop $guardData 'fmaxClampUpperBoundMhz' 0)
+    $clampedUpperBoundMhz = [Math]::Max(3900, [Math]::Max($cfgClampMhz + 100, $guardClampUpper))
 
     if ($DryRun) {
         $svcRestarted = ($vcacheExisted -and $vcacheWasRunning)
@@ -2872,6 +2882,7 @@ function Restore-TuningInterferenceGuard {
         $restoredAnyPower = $false
         if ($null -ne $origCp0) {
             try {
+                $global:LASTEXITCODE = 0
                 & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCoresGuid ([int]$origCp0) 2>&1 | Out-Null
                 if ($LASTEXITCODE -eq 0) {
                     $restoredAnyPower = $true
@@ -2884,6 +2895,7 @@ function Restore-TuningInterferenceGuard {
         }
         if ($null -ne $origCp1) {
             try {
+                $global:LASTEXITCODE = 0
                 & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCores1Guid ([int]$origCp1) 2>&1 | Out-Null
                 if ($LASTEXITCODE -eq 0) {
                     $restoredAnyPower = $true
@@ -2898,19 +2910,41 @@ function Restore-TuningInterferenceGuard {
             try {
                 $activeNow = Get-ActivePowerSchemeGuid
                 if ($targetScheme -eq 'SCHEME_CURRENT' -or [string]::IsNullOrWhiteSpace($activeNow) -or ($activeNow -ieq $targetScheme)) {
+                    $global:LASTEXITCODE = 0
                     & powercfg /setactive $targetScheme 2>&1 | Out-Null
                 }
             } catch {}
             $parkingRestored = $true
         }
 
-        # 2. Restart amd3dvcacheSvc if it was running prior to tuning
+        # 2. Restart/resume amd3dvcacheSvc if it was running prior to tuning (handles StartPending/Paused/StopPending cleanly)
         if ($vcacheExisted -and $vcacheWasRunning) {
             try {
                 $svcNow = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
-                if ($null -ne $svcNow -and [string]$svcNow.Status -ne 'Running') {
-                    Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
-                    $svcRestarted = $true
+                if ($null -ne $svcNow) {
+                    $stStr = [string]$svcNow.Status
+                    if ($stStr -eq 'StartPending' -or $stStr -eq 'ContinuePending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(10))
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'PausePending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Paused, [TimeSpan]::FromSeconds(5))
+                        Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'Paused') {
+                        Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'StopPending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(5))
+                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -ne 'Running') {
+                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
                 }
             } catch {
                 $anyRestoreFailure = $true

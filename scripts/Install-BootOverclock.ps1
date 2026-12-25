@@ -617,6 +617,8 @@ if (Test-Path -Path `$tuningGuardPath) {
         `$tgCp0              = Get-SafeProp `$tgData 'origCpMinCoresAc' `$null
         `$tgCp1              = Get-SafeProp `$tgData 'origCpMinCores1Ac' `$null
         `$tgOrigFmax         = Get-SafeProp `$tgData 'originalFmaxMhz' `$null
+        `$tgClampUpperRaw    = [int](Get-SafeProp `$tgData 'fmaxClampUpperBoundMhz' 3900)
+        `$tgClampUpper       = [Math]::Max(3900, `$tgClampUpperRaw)
 
         `$tgAnyFail       = `$false
         `$tgRestoredPower = `$false
@@ -665,20 +667,41 @@ if (Test-Path -Path `$tuningGuardPath) {
                 } catch {}
             }
 
-            # 2. Restart amd3dvcacheSvc if it existed and was running pre-tuning
+            # 2. Restart/resume amd3dvcacheSvc if it existed and was running pre-tuning (handles StartPending/Paused/StopPending)
             if (`$tgVcacheExisted -and `$tgVcacheWasRunning) {
                 try {
                     `$svcNow = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
-                    if (`$null -ne `$svcNow -and [string]`$svcNow.Status -ne 'Running') {
-                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
-                        `$tgSvcStarted = `$true
+                    if (`$null -ne `$svcNow) {
+                        `$svcSt = [string]`$svcNow.Status
+                        if (`$svcSt -eq 'StartPending' -or `$svcSt -eq 'ContinuePending') {
+                            `$svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(10))
+                            `$tgSvcStarted = `$true
+                        }
+                        elseif (`$svcSt -eq 'PausePending') {
+                            `$svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Paused, [TimeSpan]::FromSeconds(5))
+                            Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                            `$tgSvcStarted = `$true
+                        }
+                        elseif (`$svcSt -eq 'Paused') {
+                            Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                            `$tgSvcStarted = `$true
+                        }
+                        elseif (`$svcSt -eq 'StopPending') {
+                            `$svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(5))
+                            Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                            `$tgSvcStarted = `$true
+                        }
+                        elseif (`$svcSt -ne 'Running') {
+                            Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                            `$tgSvcStarted = `$true
+                        }
                     }
                 } catch {
                     `$tgAnyFail = `$true
                 }
             }
 
-            # 3. Safety net: restore originalFmaxMhz if SMU FMax was left clamped (<= 3900 MHz)
+            # 3. Safety net: restore originalFmaxMhz if SMU FMax was left clamped (<= fmaxClampUpperBoundMhz)
             if (`$null -ne `$tgOrigFmax -and [int]`$tgOrigFmax -ge 4000 -and [int]`$tgOrigFmax -le 8000) {
                 try {
                     `$applyDir = Split-Path -Path `$applyScript -Parent
@@ -702,7 +725,7 @@ if (Test-Path -Path `$tuningGuardPath) {
                         if (`$LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace(`$tgInfoRaw))) {
                             `$tgInfoObj = `$tgInfoRaw | ConvertFrom-Json -ErrorAction Stop
                             `$curFm = [int](Get-SafeProp (Get-SafeProp `$tgInfoObj 'pbo' `$null) 'fmaxMhz' 0)
-                            if (`$curFm -gt 0 -and `$curFm -le 3900 -and `$curFm -lt [int]`$tgOrigFmax) {
+                            if (`$curFm -gt 0 -and `$curFm -le `$tgClampUpper -and `$curFm -lt [int]`$tgOrigFmax) {
                                 `$global:LASTEXITCODE = 0
                                 & `$tgSmuExe set-pbo --fmax "`$([int]`$tgOrigFmax)" 2>`$null | Out-Null
                                 if (`$LASTEXITCODE -eq 0) { `$tgFmaxRestored = `$true }

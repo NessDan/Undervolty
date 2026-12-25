@@ -1712,7 +1712,7 @@ Commands (no Administrator required):
 
         public object? ToSummaryOrNull()
         {
-            if (RequestedClampMhz == 0 && RestoreTargetMhz == 0)
+            if (RequestedClampMhz == 0 && RestoreTargetMhz == 0 && (string.IsNullOrEmpty(Note) || Note == "disabled"))
                 return null;
             return new
             {
@@ -3045,11 +3045,27 @@ Commands (no Administrator required):
         try
         {
             using var p = Process.GetProcessById(parentPid);
-            return p.HasExited;
+            try
+            {
+                return p.HasExited;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // Process exists in the OS table (GetProcessById succeeded) but is higher-integrity/protected
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+        catch (ArgumentException)
+        {
+            return true;
         }
         catch
         {
-            return true;
+            return false;
         }
     }
 
