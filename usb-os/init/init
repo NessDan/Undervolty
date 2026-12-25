@@ -1,0 +1,204 @@
+#!/bin/busybox sh
+# Undervolty USB — PID 1 RAM-Resident Init (Layer-0 AM5 Appliance)
+# Zero internal NVMe mounts. All OS files run strictly in RAM (initramfs/tmpfs).
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PYTHONPATH=/opt/undervolty/app
+export HOME=/root
+export TERM=linux
+
+busybox mkdir -p /proc /sys /dev /tmp /run /mnt/usb /var/run /sys/firmware/efi/efivars
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+busybox mkdir -p /dev/pts /dev/shm
+busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
+busybox mount -t tmpfs -o size=256M tmpfs /tmp
+busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+busybox mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+
+# Quiet kernel log spam on tty1 unless verbose
+busybox dmesg -n 3 2>/dev/null || true
+busybox hostname undervolty-usb
+
+CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
+SIM_MODE=0
+AUTOTEST=0
+case " $CMDLINE " in
+    *" undervolty.sim=1 "*) SIM_MODE=1 ;;
+esac
+case " $CMDLINE " in
+    *" undervolty.autotest=1 "*) AUTOTEST=1 ;;
+esac
+
+echo ""
+echo "================================================================"
+echo "  Undervolty USB — Layer-0 AMD AM5 RAM-Boot Tuning Appliance"
+echo "  Zero-NVMe Mode | Full +200 MHz PBO | Ring-0 SMU & SMCA"
+echo "================================================================"
+
+# Load essential non-NVMe kernel modules (USB storage, FAT, AM5 sensors/V-Cache/watchdog, NICs)
+KVER=$(uname -r)
+MODROOT="/lib/modules/$KVER"
+
+load_mod() {
+    modprobe "$1" 2>/tmp/uv_mod.err || {
+        if [ "$AUTOTEST" = "1" ]; then
+            echo "[init] modprobe $1: $(cat /tmp/uv_mod.err 2>/dev/null)"
+        fi
+    }
+}
+
+if [ -d "$MODROOT" ]; then
+    # Storage for USB persistence partition (NEVER nvme!)
+    for m in usb-storage uas virtio_blk virtio_scsi \
+             nls_iso8859-1 nls_utf8 exfat; do
+        load_mod "$m"
+    done
+
+    # AM5 platform telemetry, 3D V-Cache deterministic mode, hardware watchdog
+    for m in msr cpuid k10temp amd_3d_vcache sp5100_tco; do
+        load_mod "$m"
+    done
+
+    # Networking (Ethernet + common AM5 Wi-Fi + QEMU virtio_net/e1000)
+    for m in virtio_net e1000 e1000e igc r8169 iwlwifi mt7925e ath12k; do
+        load_mod "$m"
+    done
+
+    # Load our custom Ring-0 AMD AM5 SMU/Micro-Stretch/MWAITX/SMCA module!
+    if [ "$SIM_MODE" = "1" ]; then
+        echo "[init] Loading Ring-0 undervolty_smu.ko (sim_mode=1 sim_cores=8)..."
+        modprobe undervolty_smu sim_mode=1 sim_cores=8 2>/dev/null || \
+            insmod "$MODROOT/extra/undervolty_smu.ko" sim_mode=1 sim_cores=8 2>/dev/null || true
+    else
+        echo "[init] Loading Ring-0 undervolty_smu.ko (native AM5 hardware)..."
+        modprobe undervolty_smu 2>/dev/null || \
+            insmod "$MODROOT/extra/undervolty_smu.ko" 2>/dev/null || true
+    fi
+fi
+
+# Wait briefly for USB storage enumeration (up to 6s until a block device appears)
+for _w in 1 2 3 4 5 6; do
+    ls /dev/sd* /dev/vd* >/dev/null 2>&1 && break
+    sleep 1
+done
+
+# Discover and mount ONLY the writable USB persistence partition (UVDATA) — NEVER internal NVMe!
+DATA_ROOT="/tmp/undervolty-ram"
+USB_MOUNTED=0
+
+mount_usb_candidate() {
+    dev="$1"
+    # Hard safety guard: NEVER mount any nvme device!
+    case "$dev" in
+        /dev/nvme*) return 1 ;;
+    esac
+    if busybox mount -t vfat -o rw,flush,noatime,umask=000 "$dev" /mnt/usb 2>/tmp/uv_mount.err || \
+       busybox mount -t exfat -o rw,noatime "$dev" /mnt/usb 2>>/tmp/uv_mount.err; then
+        mkdir -p /mnt/usb/undervolty/state /mnt/usb/undervolty/profiles /mnt/usb/undervolty/exports /mnt/usb/undervolty/reports /mnt/usb/undervolty/logs /mnt/usb/undervolty/tools
+        DATA_ROOT="/mnt/usb/undervolty"
+        USB_MOUNTED=1
+        echo "[init] Mounted writable USB persistence partition: $dev -> /mnt/usb"
+        return 0
+    fi
+    echo "[init] mount failed for $dev: $(cat /tmp/uv_mount.err 2>/dev/null)"
+    return 1
+}
+
+# Pass 1: Exact label UVDATA (created by dual-partition .img or New-UndervoltyUsb.ps1)
+for line in $(blkid 2>/dev/null | grep -i 'LABEL="UVDATA"' | cut -d: -f1); do
+    mount_usb_candidate "$line" && break
+done
+
+# Pass 2: Any removable USB FAT32/exFAT partition (excluding nvme and ISO9660 boot medium)
+if [ "$USB_MOUNTED" = "0" ]; then
+    for blk in /sys/block/sd* /sys/block/vd*; do
+        [ -d "$blk" ] || continue
+        bname=$(basename "$blk")
+        is_rem=$(cat "$blk/removable" 2>/dev/null || echo 0)
+        devpath=$(readlink -f "$blk" 2>/dev/null || true)
+        # Allow removable USB sticks or virtual test disks labeled UVDATA
+        case "$devpath" in
+            */usb*) is_rem=1 ;;
+        esac
+        [ "$is_rem" = "1" ] || continue
+        for part in /dev/${bname}[0-9]* /dev/${bname}; do
+            [ -b "$part" ] || continue
+            ptype=$(blkid "$part" 2>/dev/null || true)
+            case "$ptype" in
+                *iso9660*) continue ;;
+                *vfat*|*exfat*) mount_usb_candidate "$part" && break 2 ;;
+            esac
+        done
+    done
+fi
+
+if [ "$USB_MOUNTED" = "0" ]; then
+    echo "[init] WARN: No writable UVDATA USB partition found; using volatile RAM ($DATA_ROOT)."
+    echo "[init] diag mods=$(awk '{print $1}' /proc/modules | tr '\n' ' ')"
+    echo "[init] diag parts=$(cat /proc/partitions | tr '\n' ';')"
+    echo "[init] diag devs=$(ls /dev/sd* /dev/vd* 2>/dev/null | tr '\n' ' ') blkid=$(blkid 2>&1 | tr '\n' ';')"
+    mkdir -p "$DATA_ROOT/state" "$DATA_ROOT/profiles" "$DATA_ROOT/exports" "$DATA_ROOT/reports" "$DATA_ROOT/logs"
+fi
+
+# Configure loopback + Ethernet DHCP networking
+ip link set lo up 2>/dev/null || busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
+for netif in /sys/class/net/*; do
+    ifname=$(basename "$netif")
+    [ "$ifname" = "lo" ] && continue
+    [ -d "$netif/wireless" ] && continue
+    ip link set "$ifname" up 2>/dev/null || true
+    busybox udhcpc -b -i "$ifname" -t 4 -T 2 -s /usr/share/undervolty/udhcpc.script >/dev/null 2>&1 &
+done
+
+# Tune AM5 platform governor/EPP/V-Cache immediately
+if [ -x /usr/local/bin/uv-hwctl ]; then
+    /usr/local/bin/uv-hwctl platform-tune --vcache-mode frequency >/dev/null 2>&1 || true
+fi
+
+# Automated QEMU end-to-end boot verification mode
+if [ "$AUTOTEST" = "1" ]; then
+    echo "[init] Running Undervolty USB automated in-VM self-test..."
+    python3 /opt/undervolty/app/boot_selftest.py --data-root "$DATA_ROOT"
+    RC=$?
+    echo "[init] boot_selftest exit code: $RC"
+    sync
+    [ "$USB_MOUNTED" = "1" ] && umount /mnt/usb 2>/dev/null || true
+    sync
+    busybox poweroff -f
+    sleep 5
+fi
+
+# Auto-connect pre-seeded Wi-Fi if wifi.conf exists on USB
+if [ -f "$DATA_ROOT/wifi.conf" ]; then
+    python3 -c "import undervolty_net; undervolty_net.auto_connect_saved_wifi('$DATA_ROOT/wifi.conf')" >/dev/null 2>&1 &
+fi
+
+# Start Mobile LAN/Wi-Fi Control Center (pinned to housekeeping core 0)
+python3 /opt/undervolty/app/undervolty_web.py \
+    --data-root "$DATA_ROOT" \
+    --port 8484 \
+    --hwctl /usr/local/bin/uv-hwctl \
+    --orchestrator /opt/undervolty/app/undervolty_orchestrator.py \
+    >"$DATA_ROOT/logs/web.log" 2>&1 &
+
+# Automatic Crash-Reboot Recovery: if state.json was RUNNING before reboot, resume automatically!
+if [ -f "$DATA_ROOT/state/state.json" ]; then
+    if grep -q '"status"[[:space:]]*:[[:space:]]*"RUNNING"' "$DATA_ROOT/state/state.json" 2>/dev/null; then
+        echo "[init] Active tuning run detected on USB — auto-resuming after 5s boot settle..."
+        (sleep 5; python3 /opt/undervolty/app/undervolty_orchestrator.py --data-root "$DATA_ROOT" --hwctl /usr/local/bin/uv-hwctl) \
+            >>"$DATA_ROOT/logs/boot_resume.log" 2>&1 &
+    fi
+fi
+
+# Launch interactive Monitor TUI on main console, with shell fallback on exit
+while true; do
+    python3 /opt/undervolty/app/undervolty_tui.py \
+        --data-root "$DATA_ROOT" \
+        --port 8484 \
+        --hwctl /usr/local/bin/uv-hwctl \
+        --orchestrator /opt/undervolty/app/undervolty_orchestrator.py
+    echo "[init] TUI exited. Dropping to root shell (type 'exit' to relaunch TUI)."
+    /bin/busybox sh
+done

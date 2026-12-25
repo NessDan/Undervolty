@@ -1,0 +1,1331 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * uv-hwctl — Undervolty USB Native AM5 Ring-0 Hardware Control,
+ * Platform Tuning (amd-pstate-epp / amd_3d_vcache / soft-clamp),
+ * Deterministic Micro-Benchmark, and Resonant Pulse/Cliff Engine.
+ */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <inttypes.h>
+#include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../kmod/undervolty_smu_uapi.h"
+
+/* --------------------------------------------------------------------------
+ * Small utilities
+ * -------------------------------------------------------------------------- */
+
+static uint64_t now_mono_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void json_print_escaped(const char *s)
+{
+	const unsigned char *p = (const unsigned char *)(s ? s : "");
+
+	putchar('"');
+	for (; *p; p++) {
+		switch (*p) {
+		case '"':  fputs("\\\"", stdout); break;
+		case '\\': fputs("\\\\", stdout); break;
+		case '\b': fputs("\\b", stdout);  break;
+		case '\f': fputs("\\f", stdout);  break;
+		case '\n': fputs("\\n", stdout);  break;
+		case '\r': fputs("\\r", stdout);  break;
+		case '\t': fputs("\\t", stdout);  break;
+		default:
+			if (*p < 0x20)
+				printf("\\u%04x", *p);
+			else
+				putchar(*p);
+			break;
+		}
+	}
+	putchar('"');
+}
+
+static bool read_sysfs_str(const char *path, char *buf, size_t len)
+{
+	int fd;
+	ssize_t n;
+
+	if (!buf || len == 0)
+		return false;
+	buf[0] = '\0';
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n <= 0) {
+		buf[0] = '\0';
+		return false;
+	}
+	buf[n] = '\0';
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+			 buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+		buf[--n] = '\0';
+	return true;
+}
+
+static bool write_sysfs_str(const char *path, const char *val)
+{
+	int fd;
+	ssize_t n;
+	size_t len = strlen(val);
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return false;
+	n = write(fd, val, len);
+	close(fd);
+	return n == (ssize_t)len;
+}
+
+static long read_sysfs_long(const char *path, long fallback)
+{
+	char buf[64];
+	char *end = NULL;
+	long v;
+
+	if (!read_sysfs_str(path, buf, sizeof(buf)))
+		return fallback;
+	v = strtol(buf, &end, 10);
+	if (end == buf)
+		return fallback;
+	return v;
+}
+
+static int open_smu_dev(void)
+{
+	int fd = open(UV_SMU_DEVICE_PATH, O_RDWR);
+
+	if (fd < 0) {
+		fprintf(stdout,
+			"{\"ok\":false,\"error\":\"DEVICE_OPEN_FAILED\",\"errno\":%d,\"message\":\"Cannot open %s (%s). Is undervolty_smu.ko loaded?\"}\n",
+			errno, UV_SMU_DEVICE_PATH, strerror(errno));
+	}
+	return fd;
+}
+
+static bool find_vcache_sysfs(char *out, size_t out_len)
+{
+	static const char *const patterns[] = {
+		"/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_3d_vcache_mode",
+		"/sys/devices/platform/AMDI0101:*/amd_3d_vcache_mode",
+		"/sys/bus/platform/devices/AMDI0101:*/amd_3d_vcache_mode",
+	};
+	size_t i;
+
+	out[0] = '\0';
+	for (i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+		glob_t g;
+
+		memset(&g, 0, sizeof(g));
+		if (glob(patterns[i], 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+			snprintf(out, out_len, "%s", g.gl_pathv[0]);
+			globfree(&g);
+			return true;
+		}
+		globfree(&g);
+	}
+	return false;
+}
+
+static bool pin_thread_to_cpu(uint32_t os_cpu)
+{
+	cpu_set_t set;
+
+	CPU_ZERO(&set);
+	CPU_SET(os_cpu, &set);
+	return sched_setaffinity(0, sizeof(set), &set) == 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Per-core Soft-Landing Frequency Clamping across SMU CO transitions
+ * -------------------------------------------------------------------------- */
+
+struct soft_clamp_saved {
+	uint32_t cpus[2];
+	long saved_max_khz[2];
+	int count;
+};
+
+static void soft_clamp_begin(const struct uv_core_desc *cd, long clamp_khz,
+			     struct soft_clamp_saved *sv)
+{
+	char path[160], val[32];
+	uint32_t list[2];
+	int n = 0, i;
+
+	memset(sv, 0, sizeof(*sv));
+	if (clamp_khz <= 0 || !cd)
+		return;
+
+	list[n++] = cd->os_cpu_primary;
+	if (cd->os_cpu_sibling != 0xFFFFFFFFU && cd->os_cpu_sibling != cd->os_cpu_primary)
+		list[n++] = cd->os_cpu_sibling;
+
+	for (i = 0; i < n; i++) {
+		long cur_max, min_f, max_f, target;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", list[i]);
+		cur_max = read_sysfs_long(path, -1);
+		if (cur_max <= 0)
+			continue;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_min_freq", list[i]);
+		min_f = read_sysfs_long(path, 400000);
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", list[i]);
+		max_f = read_sysfs_long(path, cur_max);
+
+		target = clamp_khz;
+		if (target < min_f) target = min_f;
+		if (target > max_f) target = max_f;
+
+		if (target < cur_max) {
+			sv->cpus[sv->count] = list[i];
+			sv->saved_max_khz[sv->count] = cur_max;
+			sv->count++;
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", list[i]);
+			snprintf(val, sizeof(val), "%ld", target);
+			write_sysfs_str(path, val);
+		}
+	}
+
+	if (sv->count > 0)
+		usleep(10000); /* 10 ms boost ramp-down */
+}
+
+static void soft_clamp_end(const struct soft_clamp_saved *sv)
+{
+	char path[160], val[32];
+	int i;
+
+	if (!sv || sv->count <= 0)
+		return;
+
+	usleep(15000); /* 15 ms voltage rail settle before releasing boost ceiling */
+	for (i = 0; i < sv->count; i++) {
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", sv->cpus[i]);
+		snprintf(val, sizeof(val), "%ld", sv->saved_max_khz[i]);
+		write_sysfs_str(path, val);
+	}
+}
+
+/* --------------------------------------------------------------------------
+ * Subcommands
+ * -------------------------------------------------------------------------- */
+
+static int cmd_info(int fd)
+{
+	struct uv_hw_info info;
+	struct uv_topology_req topo;
+	struct uv_cs_req cs;
+	char mb_vendor[128] = "", mb_name[128] = "", bios_ver[128] = "";
+	char scaling_drv[64] = "", gov[64] = "", epp[64] = "";
+	char isol[128] = "", nohz[128] = "", vcache_path[256] = "", vcache_mode[64] = "";
+	long pstate_max_khz = 0;
+	uint32_t i;
+	bool has_nonzero_co = false;
+	bool has_nonzero_cs = false;
+	static const char *const tier_names[UV_CS_TIERS] = { "Min", "Low", "Med", "High", "Max" };
+
+	memset(&info, 0, sizeof(info));
+	memset(&topo, 0, sizeof(topo));
+	memset(&cs, 0, sizeof(cs));
+
+	if (ioctl(fd, UV_IOC_GET_INFO, &info) < 0) {
+		printf("{\"ok\":false,\"error\":\"IOCTL_GET_INFO\",\"errno\":%d}\n", errno);
+		return 1;
+	}
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) < 0) {
+		printf("{\"ok\":false,\"error\":\"IOCTL_GET_TOPOLOGY\",\"errno\":%d}\n", errno);
+		return 1;
+	}
+	if (info.cs_supported) {
+		if (ioctl(fd, UV_IOC_GET_CS, &cs) == 0) {
+			for (i = 0; i < UV_CS_TIERS; i++) {
+				if (cs.tiers[i].low != 0 || cs.tiers[i].med != 0 || cs.tiers[i].high != 0)
+					has_nonzero_cs = true;
+			}
+		}
+	}
+
+	read_sysfs_str("/sys/class/dmi/id/board_vendor", mb_vendor, sizeof(mb_vendor));
+	read_sysfs_str("/sys/class/dmi/id/board_name", mb_name, sizeof(mb_name));
+	read_sysfs_str("/sys/class/dmi/id/bios_version", bios_ver, sizeof(bios_ver));
+	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver", scaling_drv, sizeof(scaling_drv));
+	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof(gov));
+	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", epp, sizeof(epp));
+	pstate_max_khz = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/amd_pstate_max_freq",
+					 read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 0));
+	read_sysfs_str("/sys/devices/system/cpu/isolated", isol, sizeof(isol));
+	read_sysfs_str("/sys/devices/system/cpu/nohz_full", nohz, sizeof(nohz));
+	if (find_vcache_sysfs(vcache_path, sizeof(vcache_path)))
+		read_sysfs_str(vcache_path, vcache_mode, sizeof(vcache_mode));
+
+	for (i = 0; i < topo.count; i++) {
+		if (topo.cores[i].co_valid && topo.cores[i].co_offset != 0)
+			has_nonzero_co = true;
+	}
+
+	double rec_temp = info.is_x3d ? (info.arch_gen >= 5 ? 90.0 : 87.0) : 92.0;
+
+	printf("{\"ok\":true,\"abiVersion\":%u,\"simMode\":%s,\"cpu\":{",
+	       info.abi_version, info.sim_mode ? "true" : "false");
+	printf("\"name\":"); json_print_escaped(info.cpu_name);
+	printf(",\"codeName\":"); json_print_escaped(info.codename);
+	printf(",\"cpuid\":\"0x%08X\",\"family\":\"FAMILY_%02XH\",\"model\":\"0x%02X\",\"stepping\":%u",
+	       info.cpuid_eax, info.family, info.model, info.stepping);
+	printf(",\"smuVersion\":\"%u.%u.%u\",\"smuVersionRaw\":\"0x%08X\",\"smuType\":%u",
+	       (info.smu_version >> 16) & 0xFFU, (info.smu_version >> 8) & 0xFFU,
+	       info.smu_version & 0xFFU, info.smu_version, info.smu_type);
+	printf(",\"archGeneration\":\"%s\",\"isX3d\":%s,\"isApuSmu\":%s",
+	       info.arch_gen == 5 ? "Zen5" : (info.arch_gen == 4 ? "Zen4" : "Unknown"),
+	       info.is_x3d ? "true" : "false", info.is_apu ? "true" : "false");
+	printf(",\"recommendedMaxTempC\":%.1f,\"mwaitxSupported\":%s",
+	       rec_temp, info.mwaitx_supported ? "true" : "false");
+	printf(",\"mbVendor\":"); json_print_escaped(mb_vendor);
+	printf(",\"mbName\":"); json_print_escaped(mb_name);
+	printf(",\"biosVersion\":"); json_print_escaped(bios_ver);
+	printf("},\"topology\":{\"physicalCores\":%u,\"logicalThreads\":%u,\"threadsPerCore\":%u,\"ccds\":%u},",
+	       info.physical_cores, info.logical_threads, info.threads_per_core, info.ccds);
+	printf("\"platform\":{\"scalingDriver\":"); json_print_escaped(scaling_drv);
+	printf(",\"governor\":"); json_print_escaped(gov);
+	printf(",\"epp\":"); json_print_escaped(epp);
+	printf(",\"amdPstateMaxMhz\":%.1f,\"isolatedCpus\":", pstate_max_khz / 1000.0);
+	json_print_escaped(isol);
+	printf(",\"nohzFullCpus\":"); json_print_escaped(nohz);
+	printf(",\"amd3dVcachePath\":"); json_print_escaped(vcache_path);
+	printf(",\"amd3dVcacheMode\":"); json_print_escaped(vcache_mode);
+	printf("},\"pbo\":{\"coMin\":%d,\"coMax\":%d,\"hasNonZeroCo\":%s,\"fmaxMhz\":%u,\"pboScalar\":%.2f,\"isExpoActive\":%s},",
+	       info.co_min, info.co_max, has_nonzero_co ? "true" : "false",
+	       info.fmax_mhz, info.pbo_scalar_x100 / 100.0,
+	       info.expo_active ? "true" : "false");
+	printf("\"curveShaper\":{\"supported\":%s,\"hasNonZero\":%s,\"tiers\":[",
+	       info.cs_supported ? "true" : "false", has_nonzero_cs ? "true" : "false");
+	for (i = 0; i < UV_CS_TIERS && info.cs_supported; i++) {
+		printf("%s{\"tier\":\"%s\",\"low\":%d,\"med\":%d,\"high\":%d}",
+		       i ? "," : "", tier_names[i],
+		       (int)cs.tiers[i].low, (int)cs.tiers[i].med, (int)cs.tiers[i].high);
+	}
+	printf("]},\"thermal\":{\"tctlC\":%.2f,\"ccd0C\":", info.tctl_mc / 1000.0);
+	if (info.ccd0_valid) printf("%.2f", info.ccd0_mc / 1000.0); else printf("null");
+	printf(",\"ccd1C\":");
+	if (info.ccd1_valid) printf("%.2f", info.ccd1_mc / 1000.0); else printf("null");
+	printf(",\"prochot\":%s},\"cores\":[", info.prochot ? "true" : "false");
+
+	for (i = 0; i < topo.count; i++) {
+		const struct uv_core_desc *cd = &topo.cores[i];
+		char ppath[160];
+		long highest_perf = cd->cppc_highest_perf;
+
+		if (highest_perf == 0) {
+			snprintf(ppath, sizeof(ppath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_highest_perf",
+				 cd->os_cpu_primary);
+			highest_perf = read_sysfs_long(ppath, 0);
+		}
+		printf("%s{\"logicalCore\":%u,\"physicalSlot\":%u,\"ccd\":%u,\"ccx\":%u,"
+		       "\"osThreads\":[%u",
+		       i ? "," : "", cd->logical_core, cd->physical_slot, cd->ccd, cd->ccx,
+		       cd->os_cpu_primary);
+		if (cd->os_cpu_sibling != 0xFFFFFFFFU)
+			printf(",%u", cd->os_cpu_sibling);
+		printf("],\"apicIds\":[%u", cd->apic_id_primary);
+		if (cd->os_cpu_sibling != 0xFFFFFFFFU)
+			printf(",%u", cd->apic_id_sibling);
+		printf("],\"cppcPerfRank\":%ld,\"coOffset\":", highest_perf);
+		if (cd->co_valid) printf("%d", cd->co_offset); else printf("null");
+		printf("}");
+	}
+	printf("]}\n");
+	return 0;
+}
+
+static int cmd_get_co(int fd)
+{
+	struct uv_topology_req topo;
+	uint32_t i;
+
+	memset(&topo, 0, sizeof(topo));
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) < 0) {
+		printf("{\"ok\":false,\"error\":\"IOCTL_GET_TOPOLOGY\",\"errno\":%d}\n", errno);
+		return 1;
+	}
+	printf("{\"ok\":true,\"cores\":[");
+	for (i = 0; i < topo.count; i++) {
+		printf("%s{\"logicalCore\":%u,\"ccd\":%u,\"physicalSlot\":%u,\"coOffset\":%d}",
+		       i ? "," : "", topo.cores[i].logical_core, topo.cores[i].ccd,
+		       topo.cores[i].physical_slot, topo.cores[i].co_offset);
+	}
+	printf("]}\n");
+	return 0;
+}
+
+static int apply_single_core_co(int fd, const struct uv_topology_req *topo,
+				uint32_t core_idx, int offset, bool verify,
+				long soft_clamp_khz, int *readback_out, uint32_t *status_out)
+{
+	struct uv_co_req req;
+	struct soft_clamp_saved sv;
+	int rc;
+
+	if (core_idx >= topo->count)
+		return -EINVAL;
+
+	memset(&req, 0, sizeof(req));
+	req.logical_core = core_idx;
+	req.offset = offset;
+	req.flags = UV_CO_FLAG_USE_LOGICAL | (verify ? UV_CO_FLAG_VERIFY : 0U);
+
+	/* Soft-landing frequency clamp when stepping voltage downward (negative offset) */
+	memset(&sv, 0, sizeof(sv));
+	if (offset < 0 && soft_clamp_khz > 0)
+		soft_clamp_begin(&topo->cores[core_idx], soft_clamp_khz, &sv);
+
+	rc = ioctl(fd, UV_IOC_SET_CO, &req);
+
+	if (sv.count > 0)
+		soft_clamp_end(&sv);
+
+	if (readback_out) *readback_out = req.readback;
+	if (status_out) *status_out = req.smu_status;
+	return rc;
+}
+
+static int cmd_set_co(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	int core = -1, offset = 0, all_val = 0;
+	bool has_core = false, has_offset = false, has_all = false;
+	bool verify = true;
+	long soft_clamp_khz = 3800000;
+	const char *map_str = NULL;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--core") && i + 1 < argc) { core = atoi(argv[++i]); has_core = true; }
+		else if (!strcmp(argv[i], "--offset") && i + 1 < argc) { offset = atoi(argv[++i]); has_offset = true; }
+		else if (!strcmp(argv[i], "--all") && i + 1 < argc) { all_val = atoi(argv[++i]); has_all = true; }
+		else if (!strcmp(argv[i], "--map") && i + 1 < argc) { map_str = argv[++i]; }
+		else if (!strcmp(argv[i], "--no-verify")) { verify = false; }
+		else if (!strcmp(argv[i], "--no-soft-clamp")) { soft_clamp_khz = 0; }
+		else if (!strcmp(argv[i], "--soft-clamp-khz") && i + 1 < argc) { soft_clamp_khz = atol(argv[++i]); }
+	}
+
+	memset(&topo, 0, sizeof(topo));
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) < 0) {
+		printf("{\"ok\":false,\"error\":\"IOCTL_GET_TOPOLOGY\",\"errno\":%d}\n", errno);
+		return 1;
+	}
+
+	if (has_all) {
+		struct uv_co_req req;
+
+		memset(&req, 0, sizeof(req));
+		req.offset = all_val;
+		req.flags = UV_CO_FLAG_ALL_CORES | (verify ? UV_CO_FLAG_VERIFY : 0U);
+		if (ioctl(fd, UV_IOC_SET_CO, &req) < 0) {
+			printf("{\"ok\":false,\"error\":\"SET_CO_ALL_FAILED\",\"errno\":%d,\"smuStatus\":%u}\n",
+			       errno, req.smu_status);
+			return 2;
+		}
+		printf("{\"ok\":true,\"mode\":\"all\",\"offset\":%d,\"readback\":%d,\"smuStatus\":%u}\n",
+		       all_val, req.readback, req.smu_status);
+		return 0;
+	}
+
+	if (map_str) {
+		char *dup = strdup(map_str);
+		char *saveptr = NULL, *tok;
+		bool first = true;
+
+		if (!dup) return 2;
+		printf("{\"ok\":true,\"mode\":\"map\",\"softClampKhz\":%ld,\"applied\":[", soft_clamp_khz);
+		for (tok = strtok_r(dup, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+			int c_idx = -1, c_off = 0, rb = 0;
+			uint32_t st = 0;
+
+			if (sscanf(tok, "%d:%d", &c_idx, &c_off) != 2 || c_idx < 0 || (uint32_t)c_idx >= topo.count)
+				continue;
+			if (apply_single_core_co(fd, &topo, (uint32_t)c_idx, c_off, verify,
+						 soft_clamp_khz, &rb, &st) < 0) {
+				free(dup);
+				printf("],\"error\":\"CORE_%d_FAILED\",\"smuStatus\":%u}\n", c_idx, st);
+				return 2;
+			}
+			printf("%s{\"core\":%d,\"offset\":%d,\"readback\":%d,\"smuStatus\":%u}",
+			       first ? "" : ",", c_idx, c_off, rb, st);
+			first = false;
+		}
+		free(dup);
+		printf("]}\n");
+		return 0;
+	}
+
+	if (has_core && has_offset) {
+		int rb = 0;
+		uint32_t st = 0;
+
+		if (core < 0 || (uint32_t)core >= topo.count) {
+			printf("{\"ok\":false,\"error\":\"INVALID_CORE\",\"core\":%d}\n", core);
+			return 2;
+		}
+		if (apply_single_core_co(fd, &topo, (uint32_t)core, offset, verify,
+					 soft_clamp_khz, &rb, &st) < 0) {
+			printf("{\"ok\":false,\"error\":\"SET_CO_FAILED\",\"core\":%d,\"offset\":%d,\"readback\":%d,\"smuStatus\":%u}\n",
+			       core, offset, rb, st);
+			return 2;
+		}
+		printf("{\"ok\":true,\"mode\":\"single\",\"core\":%d,\"offset\":%d,\"readback\":%d,\"softClampKhz\":%ld,\"smuStatus\":%u}\n",
+		       core, offset, rb, soft_clamp_khz, st);
+		return 0;
+	}
+
+	printf("{\"ok\":false,\"error\":\"BAD_ARGS\",\"message\":\"Specify --core/--offset, --map, or --all\"}\n");
+	return 2;
+}
+
+static int cmd_isolate_co(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	int core = -1, offset = 0, rb = 0;
+	long soft_clamp_khz = 3800000;
+	uint32_t st = 0;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--offset") && i + 1 < argc) offset = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--no-soft-clamp")) soft_clamp_khz = 0;
+		else if (!strcmp(argv[i], "--soft-clamp-khz") && i + 1 < argc) soft_clamp_khz = atol(argv[++i]);
+	}
+
+	if (ioctl(fd, UV_IOC_RESET_CO, &st) < 0) {
+		printf("{\"ok\":false,\"error\":\"RESET_CO_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+	memset(&topo, 0, sizeof(topo));
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) < 0 || core < 0 || (uint32_t)core >= topo.count) {
+		printf("{\"ok\":false,\"error\":\"INVALID_CORE\",\"core\":%d}\n", core);
+		return 2;
+	}
+	if (apply_single_core_co(fd, &topo, (uint32_t)core, offset, true, soft_clamp_khz, &rb, &st) < 0) {
+		printf("{\"ok\":false,\"error\":\"ISOLATE_CO_FAILED\",\"core\":%d,\"offset\":%d,\"smuStatus\":%u}\n",
+		       core, offset, st);
+		return 2;
+	}
+	printf("{\"ok\":true,\"isolatedCore\":%d,\"offset\":%d,\"readback\":%d,\"softClampKhz\":%ld}\n",
+	       core, offset, rb, soft_clamp_khz);
+	return 0;
+}
+
+static int cmd_reset_co(int fd)
+{
+	uint32_t st = 0;
+
+	if (ioctl(fd, UV_IOC_RESET_CO, &st) < 0) {
+		printf("{\"ok\":false,\"error\":\"RESET_CO_FAILED\",\"errno\":%d,\"smuStatus\":%u}\n", errno, st);
+		return 2;
+	}
+	printf("{\"ok\":true,\"resetAllCo\":0,\"smuStatus\":%u}\n", st);
+	return 0;
+}
+
+static int parse_cs_tier_idx(const char *name)
+{
+	if (!strcasecmp(name, "min") || !strcmp(name, "0")) return 0;
+	if (!strcasecmp(name, "low") || !strcmp(name, "1")) return 1;
+	if (!strcasecmp(name, "med") || !strcmp(name, "2")) return 2;
+	if (!strcasecmp(name, "high") || !strcmp(name, "3")) return 3;
+	if (!strcasecmp(name, "max") || !strcmp(name, "4")) return 4;
+	return -1;
+}
+
+static int cmd_get_cs(int fd)
+{
+	struct uv_cs_req cs;
+	static const char *const names[UV_CS_TIERS] = { "Min", "Low", "Med", "High", "Max" };
+	uint32_t i;
+
+	memset(&cs, 0, sizeof(cs));
+	if (ioctl(fd, UV_IOC_GET_CS, &cs) < 0) {
+		if (errno == EOPNOTSUPP) {
+			printf("{\"ok\":true,\"supported\":false,\"hasNonZero\":false,\"tiers\":[]}\n");
+			return 0;
+		}
+		printf("{\"ok\":false,\"error\":\"GET_CS_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+	bool nz = false;
+	for (i = 0; i < UV_CS_TIERS; i++)
+		if (cs.tiers[i].low || cs.tiers[i].med || cs.tiers[i].high) nz = true;
+	printf("{\"ok\":true,\"supported\":true,\"hasNonZero\":%s,\"tiers\":[", nz ? "true" : "false");
+	for (i = 0; i < UV_CS_TIERS; i++)
+		printf("%s{\"tier\":\"%s\",\"low\":%d,\"med\":%d,\"high\":%d}",
+		       i ? "," : "", names[i], (int)cs.tiers[i].low, (int)cs.tiers[i].med, (int)cs.tiers[i].high);
+	printf("]}\n");
+	return 0;
+}
+
+static int cmd_set_cs(int fd, int argc, char **argv, bool reset_all)
+{
+	struct uv_cs_req cs;
+	const char *spec = NULL;
+	static const char *const names[UV_CS_TIERS] = { "Min", "Low", "Med", "High", "Max" };
+	int i;
+
+	memset(&cs, 0, sizeof(cs));
+	cs.flags = UV_CS_FLAG_VERIFY | (reset_all ? UV_CS_FLAG_RESET_ALL : 0U);
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--spec") && i + 1 < argc)
+			spec = argv[++i];
+	}
+
+	if (!reset_all) {
+		if (!spec) {
+			printf("{\"ok\":false,\"error\":\"BAD_ARGS\",\"message\":\"Pass --spec high:0,-6,-6;max:0,-3,-3\"}\n");
+			return 2;
+		}
+		char *dup = strdup(spec);
+		char *sp = NULL, *seg;
+
+		for (seg = strtok_r(dup, ";", &sp); seg; seg = strtok_r(NULL, ";", &sp)) {
+			char tname[16];
+			int lo = 0, md = 0, hi = 0;
+			int idx;
+
+			if (sscanf(seg, "%15[^:]:%d,%d,%d", tname, &lo, &md, &hi) != 4)
+				continue;
+			idx = parse_cs_tier_idx(tname);
+			if (idx < 0 || idx >= (int)UV_CS_TIERS)
+				continue;
+			cs.tier_mask |= (1U << idx);
+			cs.tiers[idx].low = (int8_t)lo;
+			cs.tiers[idx].med = (int8_t)md;
+			cs.tiers[idx].high = (int8_t)hi;
+		}
+		free(dup);
+	}
+
+	if (ioctl(fd, UV_IOC_SET_CS, &cs) < 0) {
+		if (errno == EOPNOTSUPP) {
+			printf("{\"ok\":%s,\"supported\":false,\"error\":\"CURVE_SHAPER_UNSUPPORTED\"}\n",
+			       reset_all ? "true" : "false");
+			return reset_all ? 0 : 22;
+		}
+		printf("{\"ok\":false,\"error\":\"SET_CS_FAILED\",\"errno\":%d,\"smuStatus\":%u}\n",
+		       errno, cs.smu_status);
+		return 2;
+	}
+
+	printf("{\"ok\":true,\"supported\":true,\"smuStatus\":%u,\"readback\":[", cs.smu_status);
+	for (uint32_t t = 0; t < UV_CS_TIERS; t++)
+		printf("%s{\"tier\":\"%s\",\"low\":%d,\"med\":%d,\"high\":%d}",
+		       t ? "," : "", names[t], (int)cs.readback[t].low,
+		       (int)cs.readback[t].med, (int)cs.readback[t].high);
+	printf("]}\n");
+	return 0;
+}
+
+static int cmd_set_pbo(int fd, int argc, char **argv)
+{
+	struct uv_pbo_req pbo;
+	int i;
+
+	memset(&pbo, 0, sizeof(pbo));
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--ppt") && i + 1 < argc) { pbo.ppt_w = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_PPT; }
+		else if (!strcmp(argv[i], "--slow") && i + 1 < argc) { pbo.slow_w = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_SLOW; }
+		else if (!strcmp(argv[i], "--tdc") && i + 1 < argc) { pbo.tdc_a = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_TDC; }
+		else if (!strcmp(argv[i], "--edc") && i + 1 < argc) { pbo.edc_a = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_EDC; }
+		else if (!strcmp(argv[i], "--tctl") && i + 1 < argc) { pbo.tctl_c = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_TCTL; }
+		else if (!strcmp(argv[i], "--fmax") && i + 1 < argc) { pbo.fmax_mhz = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_FMAX; }
+		else if (!strcmp(argv[i], "--scalar") && i + 1 < argc) { pbo.scalar = (uint32_t)atoi(argv[++i]); pbo.flags |= UV_PBO_SET_SCALAR; }
+	}
+	if (ioctl(fd, UV_IOC_SET_PBO, &pbo) < 0) {
+		printf("{\"ok\":false,\"error\":\"SET_PBO_FAILED\",\"errno\":%d,\"smuStatus\":%u}\n",
+		       errno, pbo.smu_status);
+		return 2;
+	}
+	printf("{\"ok\":true,\"flags\":%u,\"smuStatus\":%u}\n", pbo.flags, pbo.smu_status);
+	return 0;
+}
+
+static int cmd_stretch(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	struct uv_stretch_req req;
+	int core = 0;
+	uint32_t win_us = 250;
+	bool with_load = true;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--window-us") && i + 1 < argc) win_us = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--no-load")) with_load = false;
+	}
+
+	memset(&topo, 0, sizeof(topo));
+	memset(&req, 0, sizeof(req));
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) == 0 && core >= 0 && (uint32_t)core < topo.count)
+		req.cpu = topo.cores[core].os_cpu_primary;
+	else
+		req.cpu = (uint32_t)(core > 0 ? core : 0);
+
+	req.window_us = win_us;
+	req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | (with_load ? UV_STRETCH_FLAG_WITH_LOAD : 0U);
+
+	if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req) < 0) {
+		printf("{\"ok\":false,\"error\":\"STRETCH_IOCTL_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+
+	double stretch_ratio = req.stretch_ppm / 1000000.0;
+	double stretch_pct = (1.0 - stretch_ratio) * 100.0;
+
+	printf("{\"ok\":true,\"core\":%d,\"cpu\":%u,\"windowUs\":%u,\"irqDisabled\":true,"
+	       "\"baseMhz\":%.2f,\"reportedMhz\":%.2f,\"effectiveMhz\":%.2f,"
+	       "\"aperfDelta\":%" PRIu64 ",\"mperfDelta\":%" PRIu64 ",\"tscDelta\":%" PRIu64 ",\"irperfDelta\":%" PRIu64 ","
+	       "\"aperfMperfRatio\":%.6f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,\"stretchLossPct\":%.4f}\n",
+	       core, req.cpu, req.window_us,
+	       req.base_khz / 1000.0, req.reported_khz / 1000.0, req.effective_khz / 1000.0,
+	       (uint64_t)req.aperf_delta, (uint64_t)req.mperf_delta,
+	       (uint64_t)req.tsc_delta, (uint64_t)req.irperf_delta,
+	       req.aperf_mperf_ppm / 1000000.0, stretch_ratio, req.stretch_ppm, stretch_pct);
+	return 0;
+}
+
+static int cmd_mwaitx_sweep(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	struct uv_mwaitx_req req;
+	int core = 0, i;
+
+	memset(&req, 0, sizeof(req));
+	req.min_us = 20;
+	req.max_us = 200;
+	req.step_us = 10;
+	req.iterations = 8;
+	req.load_iters = 160;
+	req.cstate_hint = 0x00;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--min-us") && i + 1 < argc) req.min_us = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--max-us") && i + 1 < argc) req.max_us = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--step-us") && i + 1 < argc) req.step_us = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--iterations") && i + 1 < argc) req.iterations = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--load-iters") && i + 1 < argc) req.load_iters = (uint32_t)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--hint") && i + 1 < argc) req.cstate_hint = (uint32_t)strtoul(argv[++i], NULL, 0);
+	}
+
+	memset(&topo, 0, sizeof(topo));
+	if (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) == 0 && core >= 0 && (uint32_t)core < topo.count)
+		req.cpu = topo.cores[core].os_cpu_primary;
+	else
+		req.cpu = (uint32_t)(core > 0 ? core : 0);
+
+	if (ioctl(fd, UV_IOC_MWAITX_SWEEP, &req) < 0) {
+		printf("{\"ok\":false,\"error\":\"MWAITX_IOCTL_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+
+	bool passed = (req.checksum_ok == 1U && req.smca_errors_during == 0U);
+	printf("{\"ok\":%s,\"passed\":%s,\"core\":%d,\"cpu\":%u,\"minUs\":%u,\"maxUs\":%u,\"stepUs\":%u,"
+	       "\"burstsCompleted\":%" PRIu64 ",\"usedMwaitx\":%s,\"checksumOk\":%s,"
+	       "\"smcaErrors\":%u,\"elapsedMs\":%.2f}\n",
+	       passed ? "true" : "false", passed ? "true" : "false",
+	       core, req.cpu, req.min_us, req.max_us, req.step_us,
+	       (uint64_t)req.bursts_completed, req.used_mwaitx ? "true" : "false",
+	       req.checksum_ok ? "true" : "false", req.smca_errors_during,
+	       req.elapsed_ns / 1e6);
+	return passed ? 0 : 4;
+}
+
+static int cmd_smca(int fd, int argc, char **argv)
+{
+	struct uv_smca_req req;
+	uint32_t i;
+	int a;
+
+	memset(&req, 0, sizeof(req));
+	for (a = 0; a < argc; a++) {
+		if (!strcmp(argv[a], "--clear")) req.clear_after_read = 1;
+		else if (!strcmp(argv[a], "--inject-bank") && a + 1 < argc)
+			req.inject_test_bank = (uint32_t)atoi(argv[++a]);
+	}
+
+	if (ioctl(fd, UV_IOC_POLL_SMCA, &req) < 0) {
+		printf("{\"ok\":false,\"error\":\"SMCA_IOCTL_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+
+	printf("{\"ok\":true,\"banksScanned\":%u,\"eventCount\":%u,\"uncorrectedCount\":%u,"
+	       "\"correctedCount\":%u,\"deferredCount\":%u,\"events\":[",
+	       req.total_banks_scanned, req.event_count, req.uncorrected_count,
+	       req.corrected_count, req.deferred_count);
+	for (i = 0; i < req.event_count; i++) {
+		const struct uv_smca_event *ev = &req.events[i];
+
+		printf("%s{\"cpu\":%u,\"bank\":%u,\"bankName\":", i ? "," : "", ev->cpu, ev->bank);
+		json_print_escaped(ev->bank_name);
+		printf(",\"hwid\":\"0x%03X\",\"mcatype\":\"0x%04X\",\"status\":\"0x%016" PRIX64 "\","
+		       "\"addr\":\"0x%016" PRIX64 "\",\"ipid\":\"0x%016" PRIX64 "\",\"synd\":\"0x%016" PRIX64 "\","
+		       "\"errorCode\":\"0x%04X\",\"errorCodeExt\":%u,"
+		       "\"uncorrected\":%s,\"deferred\":%s,\"cecc\":%s,\"uecc\":%s}",
+		       ev->hwid, ev->mcatype, (uint64_t)ev->status,
+		       (uint64_t)ev->addr, (uint64_t)ev->ipid, (uint64_t)ev->synd,
+		       ev->error_code, ev->error_code_ext,
+		       (ev->flags & UV_SMCA_FLAG_UC) ? "true" : "false",
+		       (ev->flags & UV_SMCA_FLAG_DEFERRED) ? "true" : "false",
+		       (ev->flags & UV_SMCA_FLAG_CECC) ? "true" : "false",
+		       (ev->flags & UV_SMCA_FLAG_UECC) ? "true" : "false");
+	}
+	printf("]}\n");
+	return 0;
+}
+
+static int cmd_telemetry(int fd)
+{
+	struct uv_thermal_sample thm;
+	struct uv_smca_req smca;
+
+	memset(&thm, 0, sizeof(thm));
+	memset(&smca, 0, sizeof(smca));
+
+	if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) < 0) {
+		printf("{\"ok\":false,\"error\":\"THERMAL_FAILED\",\"errno\":%d}\n", errno);
+		return 2;
+	}
+	ioctl(fd, UV_IOC_POLL_SMCA, &smca);
+
+	printf("{\"ok\":true,\"tctlC\":%.2f,\"ccd0C\":", thm.tctl_mc / 1000.0);
+	if (thm.ccd0_valid) printf("%.2f", thm.ccd0_mc / 1000.0); else printf("null");
+	printf(",\"ccd1C\":");
+	if (thm.ccd1_valid) printf("%.2f", thm.ccd1_mc / 1000.0); else printf("null");
+	printf(",\"prochot\":%s,\"hwVidRaw\":%u,\"smcaEvents\":%u,\"smcaUncorrected\":%u}\n",
+	       thm.prochot ? "true" : "false", thm.hw_vid_raw,
+	       smca.event_count, smca.uncorrected_count);
+	return 0;
+}
+
+static int cmd_platform_tune(int argc, char **argv)
+{
+	const char *vcache_req = NULL;
+	char vcache_path[256] = "", vcache_before[64] = "", vcache_after[64] = "";
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int tuned_cpus = 0;
+	long i;
+	int a;
+
+	for (a = 0; a < argc; a++) {
+		if (!strcmp(argv[a], "--vcache-mode") && a + 1 < argc)
+			vcache_req = argv[++a];
+	}
+
+	for (i = 0; i < ncpu; i++) {
+		char path[160], maxbuf[32];
+		long max_f;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_governor", i);
+		if (write_sysfs_str(path, "performance"))
+			tuned_cpus++;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%ld/cpufreq/energy_performance_preference", i);
+		write_sysfs_str(path, "performance");
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+		max_f = read_sysfs_long(path, 0);
+		if (max_f > 0) {
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_max_freq", i);
+			snprintf(maxbuf, sizeof(maxbuf), "%ld", max_f);
+			write_sysfs_str(path, maxbuf);
+		}
+	}
+
+	if (find_vcache_sysfs(vcache_path, sizeof(vcache_path))) {
+		read_sysfs_str(vcache_path, vcache_before, sizeof(vcache_before));
+		if (vcache_req && (!strcmp(vcache_req, "frequency") || !strcmp(vcache_req, "cache")))
+			write_sysfs_str(vcache_path, vcache_req);
+		read_sysfs_str(vcache_path, vcache_after, sizeof(vcache_after));
+	}
+
+	printf("{\"ok\":true,\"onlineCpus\":%ld,\"tunedCpus\":%d,\"vcacheFound\":%s,"
+	       "\"vcacheBefore\":", ncpu, tuned_cpus, vcache_path[0] ? "true" : "false");
+	json_print_escaped(vcache_before);
+	printf(",\"vcacheAfter\":");
+	json_print_escaped(vcache_after);
+	printf("}\n");
+	return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Native Deterministic Checksummed Micro-Benchmark & Pulse / Cliff Engine
+ * -------------------------------------------------------------------------- */
+
+static uint64_t deterministic_work_block(uint64_t seed, uint32_t iters, double *fp_sink)
+{
+	double f0 = 1.0000001192092896 + (double)(seed & 0xFFU) * 1e-6;
+	double f1 = 0.9999998807907104;
+	double f2 = 1.4142135623730951;
+	double f3 = 0.7071067811865476;
+	uint64_t x = seed ^ 0x9E3779B97F4A7C15ULL;
+	uint64_t y = seed * 0xBF58476D1CE4E5B9ULL + 1ULL;
+	uint32_t i;
+
+	for (i = 0; i < iters; i++) {
+		f0 = fma(f0, f1, f2 * 1e-7);
+		f1 = fma(f1, f3, 0.2928932188134525);
+		f2 = fma(f2, 0.9999999, f0 * 1e-8);
+		f3 = fma(f3, 1.0000001, -f1 * 1e-8);
+		x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		y = (y ^ (y >> 27)) * 0x94D049BB133111EBULL + (uint64_t)i;
+		x ^= y;
+	}
+	uint64_t fbits = 0;
+	double comb = f0 + f1 + f2 + f3;
+	memcpy(&fbits, &comb, sizeof(fbits));
+	if (fp_sink) *fp_sink = comb;
+	return x ^ (y >> 11) ^ fbits;
+}
+
+struct bench_worker_arg {
+	uint32_t os_cpu;
+	uint64_t duration_ns;
+	uint64_t ops;
+	bool checksum_ok;
+};
+
+static void *bench_worker_fn(void *arg)
+{
+	struct bench_worker_arg *w = arg;
+	uint64_t t0, ops = 0;
+	double sink = 0.0;
+	uint64_t ref_hash;
+
+	pin_thread_to_cpu(w->os_cpu);
+	ref_hash = deterministic_work_block(0x1337C0DEULL, 2048, &sink);
+	w->checksum_ok = true;
+	t0 = now_mono_ns();
+
+	while ((now_mono_ns() - t0) < w->duration_ns) {
+		uint64_t h = deterministic_work_block(0x1337C0DEULL, 2048, &sink);
+
+		if (h != ref_hash) {
+			w->checksum_ok = false;
+			break;
+		}
+		ops += 2048ULL;
+	}
+
+	w->ops = ops;
+	return NULL;
+}
+
+static int cmd_bench(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	bool all_cores = false;
+	int core = 0;
+	double dur_sec = 2.0;
+	int tpc = 1, i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--all-cores")) all_cores = true;
+		else if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--duration-sec") && i + 1 < argc) dur_sec = atof(argv[++i]);
+		else if (!strcmp(argv[i], "--threads-per-core") && i + 1 < argc) tpc = atoi(argv[++i]);
+	}
+	if (dur_sec < 0.2) dur_sec = 0.2;
+	if (dur_sec > 60.0) dur_sec = 60.0;
+	if (tpc < 1) tpc = 1;
+	if (tpc > 2) tpc = 2;
+
+	memset(&topo, 0, sizeof(topo));
+	if (fd >= 0)
+		ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);
+
+	uint32_t smca_before = 0, smca_after = 0;
+	struct uv_smca_req smca;
+	if (fd >= 0) {
+		memset(&smca, 0, sizeof(smca));
+		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0)
+			smca_before = smca.event_count;
+	}
+
+	uint32_t nthreads = 0;
+	uint32_t cpus[128];
+	if (all_cores) {
+		uint32_t n = topo.count > 0 ? topo.count : (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
+		for (uint32_t c = 0; c < n && nthreads < 128; c++) {
+			cpus[nthreads++] = topo.count ? topo.cores[c].os_cpu_primary : c;
+			if (tpc == 2 && topo.count && topo.cores[c].os_cpu_sibling != 0xFFFFFFFFU && nthreads < 128)
+				cpus[nthreads++] = topo.cores[c].os_cpu_sibling;
+		}
+	} else {
+		if (topo.count > 0 && core >= 0 && (uint32_t)core < topo.count) {
+			cpus[nthreads++] = topo.cores[core].os_cpu_primary;
+			if (tpc == 2 && topo.cores[core].os_cpu_sibling != 0xFFFFFFFFU)
+				cpus[nthreads++] = topo.cores[core].os_cpu_sibling;
+		} else {
+			cpus[nthreads++] = (uint32_t)(core > 0 ? core : 0);
+		}
+	}
+
+	pthread_t tids[128];
+	struct bench_worker_arg wargs[128];
+	uint64_t t_start = now_mono_ns();
+
+	for (uint32_t t = 0; t < nthreads; t++) {
+		wargs[t].os_cpu = cpus[t];
+		wargs[t].duration_ns = (uint64_t)(dur_sec * 1e9);
+		wargs[t].ops = 0;
+		wargs[t].checksum_ok = true;
+		pthread_create(&tids[t], NULL, bench_worker_fn, &wargs[t]);
+	}
+
+	/* Mid-run Ring-0 IRQ-disabled micro-stretch & thermal sample */
+	usleep((useconds_t)(dur_sec * 400000.0));
+	struct uv_stretch_req st_req;
+	struct uv_thermal_sample thm;
+	memset(&st_req, 0, sizeof(st_req));
+	memset(&thm, 0, sizeof(thm));
+	bool got_stretch = false;
+	if (fd >= 0) {
+		st_req.cpu = cpus[0];
+		st_req.window_us = 250;
+		st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+		got_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
+		ioctl(fd, UV_IOC_READ_THERMAL, &thm);
+	}
+
+	uint64_t total_ops = 0;
+	bool all_ok = true;
+	for (uint32_t t = 0; t < nthreads; t++) {
+		pthread_join(tids[t], NULL);
+		total_ops += wargs[t].ops;
+		if (!wargs[t].checksum_ok)
+			all_ok = false;
+	}
+	double elapsed_sec = (now_mono_ns() - t_start) / 1e9;
+	if (elapsed_sec <= 0.001) elapsed_sec = 0.001;
+
+	if (fd >= 0) {
+		memset(&smca, 0, sizeof(smca));
+		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0)
+			smca_after = smca.event_count;
+	}
+	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
+	bool passed = all_ok && (new_smca == 0U);
+
+	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
+	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
+	       "\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
+	       "\"peakTempC\":%.2f,\"checksumOk\":%s,\"smcaNewErrors\":%u}\n",
+	       passed ? "true" : "false", passed ? "true" : "false",
+	       all_cores ? "all-cores" : "single-core", all_cores ? -1 : core, nthreads,
+	       elapsed_sec, total_ops / elapsed_sec, (total_ops / elapsed_sec) / (double)nthreads,
+	       got_stretch ? (st_req.effective_khz / 1000.0) : 0.0,
+	       got_stretch ? (st_req.reported_khz / 1000.0) : 0.0,
+	       got_stretch ? (st_req.stretch_ppm / 1000000.0) : 1.0,
+	       got_stretch ? st_req.stretch_ppm : 1000000U,
+	       thm.tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
+	return passed ? 0 : 4;
+}
+
+struct cliff_worker_arg {
+	uint32_t os_cpu;
+	pthread_barrier_t *barrier;
+	int rounds;
+	bool ok;
+};
+
+static void *cliff_worker_fn(void *arg)
+{
+	struct cliff_worker_arg *w = arg;
+	double sink = 0.0;
+	uint64_t ref = deterministic_work_block(0xCAFEBABEULL + w->os_cpu, 4096, &sink);
+	int r;
+
+	pin_thread_to_cpu(w->os_cpu);
+	w->ok = true;
+	for (r = 0; r < w->rounds; r++) {
+		pthread_barrier_wait(w->barrier);
+		/* Synchronized heavy burst */
+		if (deterministic_work_block(0xCAFEBABEULL + w->os_cpu, 4096, &sink) != ref) {
+			w->ok = false;
+			break;
+		}
+		/* Synchronized instant cliff load drop -> triggers VRM overshoot/droop */
+		pthread_barrier_wait(w->barrier);
+		usleep((useconds_t)(300 + (r % 10) * 250));
+	}
+	return NULL;
+}
+
+static int cmd_pulse(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	int core = 0;
+	double dur_sec = 4.0;
+	const char *mode = "mixed";
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--duration-sec") && i + 1 < argc) dur_sec = atof(argv[++i]);
+		else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
+	}
+	if (dur_sec < 0.5) dur_sec = 0.5;
+	if (dur_sec > 300.0) dur_sec = 300.0;
+
+	memset(&topo, 0, sizeof(topo));
+	if (fd >= 0) ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);
+
+	struct uv_smca_req smca;
+	uint32_t smca_before = 0, smca_after = 0;
+	if (fd >= 0) {
+		memset(&smca, 0, sizeof(smca));
+		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0) smca_before = smca.event_count;
+	}
+
+	uint64_t t0 = now_mono_ns();
+	uint64_t dur_ns = (uint64_t)(dur_sec * 1e9);
+	bool checksum_ok = true;
+	uint64_t bursts = 0;
+	bool used_mwaitx = false;
+
+	if (!strcmp(mode, "cliff") || core < 0) {
+		uint32_t n = topo.count > 0 ? topo.count : (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
+		if (n > 64) n = 64;
+		pthread_barrier_t bar;
+		pthread_t tids[64];
+		struct cliff_worker_arg wargs[64];
+		int rounds = (int)(dur_sec * 40.0);
+		if (rounds < 10) rounds = 10;
+		if (rounds > 1000) rounds = 1000;
+
+		pthread_barrier_init(&bar, NULL, n);
+		for (uint32_t c = 0; c < n; c++) {
+			wargs[c].os_cpu = topo.count ? topo.cores[c].os_cpu_primary : c;
+			wargs[c].barrier = &bar;
+			wargs[c].rounds = rounds;
+			wargs[c].ok = true;
+			pthread_create(&tids[c], NULL, cliff_worker_fn, &wargs[c]);
+		}
+		for (uint32_t c = 0; c < n; c++) {
+			pthread_join(tids[c], NULL);
+			if (!wargs[c].ok) checksum_ok = false;
+		}
+		pthread_barrier_destroy(&bar);
+		bursts = (uint64_t)rounds * n;
+	} else {
+		uint32_t target_cpu = (topo.count > 0 && (uint32_t)core < topo.count)
+			? topo.cores[core].os_cpu_primary
+			: (uint32_t)core;
+		double sink = 0.0;
+		uint64_t ref = deterministic_work_block(0x55AA1234ULL, 1024, &sink);
+
+		pin_thread_to_cpu(target_cpu);
+		while ((now_mono_ns() - t0) < dur_ns) {
+			if (fd >= 0) {
+				struct uv_mwaitx_req mw;
+
+				memset(&mw, 0, sizeof(mw));
+				mw.cpu = target_cpu;
+				mw.min_us = 20;
+				mw.max_us = 200;
+				mw.step_us = 20;
+				mw.iterations = 4;
+				mw.load_iters = 128;
+				if (ioctl(fd, UV_IOC_MWAITX_SWEEP, &mw) == 0) {
+					bursts += mw.bursts_completed;
+					if (mw.used_mwaitx) used_mwaitx = true;
+					if (!mw.checksum_ok || mw.smca_errors_during > 0) {
+						checksum_ok = false;
+						break;
+					}
+				}
+			}
+			if (deterministic_work_block(0x55AA1234ULL, 1024, &sink) != ref) {
+				checksum_ok = false;
+				break;
+			}
+			bursts++;
+			usleep(500);
+		}
+	}
+
+	if (fd >= 0) {
+		memset(&smca, 0, sizeof(smca));
+		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0) smca_after = smca.event_count;
+	}
+	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
+	bool passed = checksum_ok && (new_smca == 0U);
+
+	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"bursts\":%" PRIu64 ","
+	       "\"usedMwaitx\":%s,\"checksumOk\":%s,\"smcaNewErrors\":%u,\"elapsedSec\":%.3f}\n",
+	       passed ? "true" : "false", passed ? "true" : "false", mode, core,
+	       bursts, used_mwaitx ? "true" : "false",
+	       checksum_ok ? "true" : "false", new_smca,
+	       (now_mono_ns() - t0) / 1e9);
+	return passed ? 0 : 4;
+}
+
+static int cmd_selftest(int fd, int argc, char **argv)
+{
+	bool safe_write = false;
+	struct uv_hw_info info;
+	struct uv_topology_req topo;
+	struct uv_stretch_req st;
+	struct uv_mwaitx_req mw;
+	struct uv_smca_req smca;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--safe-write")) safe_write = true;
+	}
+
+	memset(&info, 0, sizeof(info));
+	memset(&topo, 0, sizeof(topo));
+	memset(&st, 0, sizeof(st));
+	memset(&mw, 0, sizeof(mw));
+	memset(&smca, 0, sizeof(smca));
+
+	bool ok_info = (ioctl(fd, UV_IOC_GET_INFO, &info) == 0);
+	bool ok_topo = (ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo) == 0 && topo.count > 0);
+	st.cpu = ok_topo ? topo.cores[0].os_cpu_primary : 0;
+	st.window_us = 200;
+	st.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+	bool ok_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st) == 0);
+	mw.cpu = st.cpu;
+	mw.min_us = 20;
+	mw.max_us = 100;
+	mw.step_us = 20;
+	mw.iterations = 3;
+	mw.load_iters = 64;
+	bool ok_mwaitx = (ioctl(fd, UV_IOC_MWAITX_SWEEP, &mw) == 0 && mw.checksum_ok == 1U);
+	bool ok_smca = (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0);
+
+	bool ok_write = true;
+	if (safe_write && ok_topo) {
+		int orig = topo.cores[0].co_offset;
+		int rb = 0;
+		uint32_t smu_st = 0;
+
+		ok_write = (apply_single_core_co(fd, &topo, 0, orig, true, 0, &rb, &smu_st) == 0 && rb == orig);
+	}
+
+	bool all_ok = ok_info && ok_topo && ok_stretch && ok_mwaitx && ok_smca && ok_write;
+	printf("{\"ok\":%s,\"simMode\":%s,\"checks\":{\"info\":%s,\"topology\":%s,\"cores\":%u,"
+	       "\"stretch\":%s,\"stretchPpm\":%u,\"mwaitx\":%s,\"usedMwaitx\":%s,"
+	       "\"smca\":%s,\"smcaBanks\":%u,\"safeWrite\":%s}}\n",
+	       all_ok ? "true" : "false", info.sim_mode ? "true" : "false",
+	       ok_info ? "true" : "false", ok_topo ? "true" : "false", topo.count,
+	       ok_stretch ? "true" : "false", st.stretch_ppm,
+	       ok_mwaitx ? "true" : "false", mw.used_mwaitx ? "true" : "false",
+	       ok_smca ? "true" : "false", smca.total_banks_scanned,
+	       ok_write ? "true" : "false");
+	return all_ok ? 0 : 1;
+}
+
+static void print_usage(void)
+{
+	puts("uv-hwctl — Undervolty USB Native AM5 Ring-0 Control & Benchmark CLI\n"
+	     "Commands:\n"
+	     "  info | get-co | set-co | isolate-co | reset-co\n"
+	     "  get-cs | set-cs | reset-cs | set-pbo\n"
+	     "  stretch | mwaitx-sweep | smca | telemetry\n"
+	     "  platform-tune [--vcache-mode frequency|cache]\n"
+	     "  bench (--core L | --all-cores) [--duration-sec S] [--threads-per-core 1|2]\n"
+	     "  pulse (--core L|-1) [--duration-sec S] [--mode mixed|cliff]\n"
+	     "  selftest [--safe-write]");
+}
+
+int main(int argc, char **argv)
+{
+	int fd, rc;
+
+	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
+		print_usage();
+		return 0;
+	}
+
+	if (!strcmp(argv[1], "platform-tune"))
+		return cmd_platform_tune(argc - 2, argv + 2);
+
+	/* bench & pulse can also run without /dev/undervolty_smu in unit tests if needed */
+	if (!strcmp(argv[1], "bench")) {
+		fd = open(UV_SMU_DEVICE_PATH, O_RDWR);
+		rc = cmd_bench(fd, argc - 2, argv + 2);
+		if (fd >= 0) close(fd);
+		return rc;
+	}
+	if (!strcmp(argv[1], "pulse")) {
+		fd = open(UV_SMU_DEVICE_PATH, O_RDWR);
+		rc = cmd_pulse(fd, argc - 2, argv + 2);
+		if (fd >= 0) close(fd);
+		return rc;
+	}
+
+	fd = open_smu_dev();
+	if (fd < 0)
+		return 10;
+
+	if (!strcmp(argv[1], "info"))            rc = cmd_info(fd);
+	else if (!strcmp(argv[1], "get-co"))     rc = cmd_get_co(fd);
+	else if (!strcmp(argv[1], "set-co"))     rc = cmd_set_co(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "isolate-co")) rc = cmd_isolate_co(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "reset-co"))   rc = cmd_reset_co(fd);
+	else if (!strcmp(argv[1], "get-cs"))     rc = cmd_get_cs(fd);
+	else if (!strcmp(argv[1], "set-cs"))     rc = cmd_set_cs(fd, argc - 2, argv + 2, false);
+	else if (!strcmp(argv[1], "reset-cs"))   rc = cmd_set_cs(fd, argc - 2, argv + 2, true);
+	else if (!strcmp(argv[1], "set-pbo"))    rc = cmd_set_pbo(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "stretch"))    rc = cmd_stretch(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "mwaitx-sweep")) rc = cmd_mwaitx_sweep(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "smca"))       rc = cmd_smca(fd, argc - 2, argv + 2);
+	else if (!strcmp(argv[1], "telemetry"))  rc = cmd_telemetry(fd);
+	else if (!strcmp(argv[1], "selftest"))   rc = cmd_selftest(fd, argc - 2, argv + 2);
+	else {
+		printf("{\"ok\":false,\"error\":\"UNKNOWN_COMMAND\",\"command\":");
+		json_print_escaped(argv[1]);
+		printf("}\n");
+		rc = 2;
+	}
+
+	close(fd);
+	return rc;
+}

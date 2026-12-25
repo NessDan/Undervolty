@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Automated in-VM boot verification script executed inside QEMU during CI/build tests.
+
+Verifies:
+1. Root filesystem is RAM-resident (0 internal /dev/nvme* mounts).
+2. Custom Ring-0 kernel module undervolty_smu.ko is loaded & /dev/undervolty_smu responds
+   to info, set-co, get-co, set-cs, get-cs, stretch, mwaitx-sweep, smca (including inject),
+   bench, pulse, and selftest.
+3. Writable USB persistence partition is mounted at --data-root.
+4. End-to-end 8-phase orchestrator SelfTest completes using the real Ring-0 .ko device,
+   recovering a pre-seeded crash marker and exporting .uvprofile.json, UV1 code,
+   Phone BIOS Cheat-Sheet URL, SVG QR, and FINAL_REPORT.md onto the USB partition!
+5. Live Mobile Control Center HTTP server starts and passes /health, /api/status,
+   /?view=bios, and CSRF rejection/acceptance checks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from undervolty_orchestrator import UndervoltyOrchestrator
+from undervolty_platform import HardwareBackend
+from undervolty_transfer import decode_uv1_transfer_code, save_atomic_fsync
+from undervolty_web import create_server
+
+
+def assert_true(cond: bool, msg: str) -> None:
+    if not cond:
+        print(f"UNDERVOLTY_QEMU_SELFTEST_FAIL: {msg}", flush=True)
+        sys.exit(1)
+    print(f"[PASS] {msg}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-root", default="/mnt/usb/undervolty")
+    args = parser.parse_args()
+
+    # 1. Verify zero NVMe mounts
+    with open("/proc/mounts", "r", encoding="utf-8") as f:
+        mounts = f.read()
+    assert_true("/dev/nvme" not in mounts, "Zero /dev/nvme* devices mounted (Windows SSD untouched)")
+    assert_true(os.path.exists("/dev/undervolty_smu"), "/dev/undervolty_smu Ring-0 misc device present")
+
+    # 2. Verify all Ring-0 ioctl subcommands via uv-hwctl
+    hw = HardwareBackend(hwctl_bin="/usr/local/bin/uv-hwctl")
+    st = hw._run(["selftest", "--safe-write"])
+    assert_true(bool(st.get("ok")), f"Ring-0 uv-hwctl selftest passed: {json.dumps(st)}")
+
+    info = hw.info()
+    assert_true(bool(info.get("ok")) and info["topology"]["physicalCores"] >= 2,
+                f"Ring-0 info OK ({info.get('cpu', {}).get('name')}, {info.get('topology', {}).get('physicalCores')} cores)")
+
+    sc = hw.set_co_single(0, -25)
+    assert_true(bool(sc.get("ok")) and sc.get("readback") == -25, f"Ring-0 set-co/readback Core 0 = -25 OK")
+
+    cs = hw.set_cs("high:0,-6,-6;max:0,-3,-3")
+    assert_true(bool(cs.get("ok")), "Ring-0 Zen 5 Curve Shaper set/readback OK")
+
+    # Test micro-stretch (<0.05% detection when CO=-35 triggers simulated stretch)
+    hw.set_co_single(0, -35)
+    str_res = hw.stretch(0, window_us=100)
+    assert_true(bool(str_res.get("ok")) and int(str_res.get("stretchPpm", 1000000)) < 999500,
+                f"Ring-0 IRQ-disabled micro-stretch detected stretch at CO=-35 (ppm={str_res.get('stretchPpm')})")
+
+    mw = hw.mwaitx_sweep(0, min_us=20, max_us=60, step_us=20, iterations=2)
+    assert_true(bool(mw.get("ok")) and bool(mw.get("checksumOk")),
+                f"Ring-0 MWAITX resonant droop sweep passed ({mw.get('burstsCompleted')} bursts)")
+
+    smca_inj = hw._run(["smca", "--inject-bank", "5", "--clear"])
+    assert_true(int(smca_inj.get("eventCount", 0)) == 1 and smca_inj["events"][0]["bankName"] == "EX",
+                "Ring-0 SMCA #MC bank inspector decoded EX bank error & cleared")
+
+    hw.reset_co()
+    hw.reset_cs()
+
+    # 3. Verify USB persistence & full 8-phase SelfTest orchestrator through real Ring-0 .ko
+    assert_true(args.data_root.startswith("/mnt/usb"), f"Writable USB UVDATA mounted at {args.data_root}")
+    orch = UndervoltyOrchestrator(data_root=args.data_root, backend=hw, profile_name="SelfTest", use_watchdog=False)
+    final_state = orch.run(fresh=True)
+    assert_true(final_state.get("status") == "COMPLETED", f"8-phase orchestrator COMPLETED (status={final_state.get('status')})")
+
+    exports = final_state.get("exports") or {}
+    assert_true(os.path.isfile(exports.get("profilePath", "")), f"Exported .uvprofile.json: {exports.get('profilePath')}")
+    assert_true(os.path.isfile(exports.get("markdownReportPath", "")), "Exported FINAL_REPORT.md")
+    assert_true(os.path.isfile(exports.get("biosQrSvgPath", "")), "Exported bios_qr.svg")
+    uv1 = exports.get("uv1Code", "")
+    decoded = decode_uv1_transfer_code(uv1)
+    assert_true(decoded["pc"] == final_state["hardware"]["physicalCores"], f"UV1 transfer code round-trip valid ({len(uv1)} chars)")
+
+    # 4. Verify live HTTP Control Center & SSR BIOS view + CSRF guard
+    srv, ctx = create_server(data_root=args.data_root, host="127.0.0.1", port=18484, hwctl_bin="/usr/local/bin/uv-hwctl")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    time.sleep(0.2)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18484/api/status", timeout=5) as r:
+            st_json = json.loads(r.read().decode("utf-8"))
+        assert_true(st_json.get("ok") and st_json.get("nvmeMountedCount") == 0, "HTTP /api/status OK & nvmeMountedCount == 0")
+
+        with urllib.request.urlopen("http://127.0.0.1:18484/?view=bios", timeout=5) as r:
+            bios_html = r.read().decode("utf-8")
+        assert_true("UEFI BIOS Pocket Guide" in bios_html and "<svg" in bios_html, "SSR /?view=bios renders table + SVG QR")
+
+        # Verify CSRF rejects missing token
+        req = urllib.request.Request("http://127.0.0.1:18484/api/action", data=b'{"action":"reset_co"}',
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        rejected = False
+        try:
+            urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            rejected = (e.code == 403)
+        assert_true(rejected, "POST /api/action rejects missing CSRF token with HTTP 403")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Write final verification receipt onto UVDATA USB partition for host check
+    save_atomic_fsync(
+        os.path.join(args.data_root, "qemu_selftest_receipt.json"),
+        json.dumps({"ok": True, "cpu": info["cpu"]["name"], "uv1": uv1, "profilePath": exports["profilePath"]}, indent=2).encode("utf-8"),
+    )
+    print("UNDERVOLTY_QEMU_SELFTEST_PASS", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

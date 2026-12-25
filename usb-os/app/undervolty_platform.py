@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Undervolty USB Hardware Abstraction, Native Linux Stresser Runner (y-cruncher + mprime),
+Hardware Watchdog (/dev/watchdog / sp5100_tco), pstore Crash Log Reader,
+Housekeeping CPU Pinning, and UEFI Reboot-to-BIOS helper.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+WDIOC_SETTIMEOUT = 0xC0045706
+WDIOC_KEEPALIVE = 0x80045705
+EFI_OS_INDICATIONS_PATH = "/sys/firmware/efi/efivars/OsIndications-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFI_OS_INDICATIONS_SUP_PATH = "/sys/firmware/efi/efivars/OsIndicationsSupported-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+
+def parse_cpulist(spec: str) -> List[int]:
+    cpus: List[int] = []
+    for part in (spec or "").strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def pin_to_housekeeping_cpu() -> List[int]:
+    """Pin current process/thread to non-isolated housekeeping CPU(s) (default CPU 0)."""
+    try:
+        online = set(os.sched_getaffinity(0))
+        isolated: set[int] = set()
+        if os.path.exists("/sys/devices/system/cpu/isolated"):
+            with open("/sys/devices/system/cpu/isolated", "r", encoding="utf-8") as f:
+                isolated = set(parse_cpulist(f.read()))
+        hk = sorted(online - isolated)
+        if not hk:
+            hk = [min(online)] if online else [0]
+        os.sched_setaffinity(0, {hk[0]})
+        return hk
+    except Exception:
+        return [0]
+
+
+class HardwareWatchdog:
+    """AMD AM5 sp5100_tco / Linux /dev/watchdog supervisor.
+    Automatically hard-resets the system if a CO test hard-freezes without rebooting.
+    Writes magic 'V' before close on graceful shutdown so pausing/exiting never resets.
+    """
+
+    def __init__(self, device: str = "/dev/watchdog", timeout_sec: int = 25) -> None:
+        self.device = device
+        self.timeout_sec = max(10, min(120, int(timeout_sec)))
+        self._fd: Optional[int] = None
+        self.armed = False
+
+    def arm(self) -> bool:
+        if self.armed:
+            return True
+        if not os.path.exists(self.device):
+            return False
+        try:
+            fd = os.open(self.device, os.O_RDWR | os.O_CLOEXEC)
+            buf = struct.pack("I", self.timeout_sec)
+            try:
+                fcntl.ioctl(fd, WDIOC_SETTIMEOUT, buf)
+            except OSError:
+                pass
+            self._fd = fd
+            self.armed = True
+            self.ping()
+            return True
+        except OSError:
+            return False
+
+    def ping(self) -> None:
+        if not self.armed or self._fd is None:
+            return
+        try:
+            os.write(self._fd, b"\x00")
+        except OSError:
+            pass
+
+    def disarm(self) -> None:
+        if not self.armed or self._fd is None:
+            return
+        try:
+            # Magic close character 'V' tells Linux watchdog driver to stop cleanly
+            os.write(self._fd, b"V")
+        except OSError:
+            pass
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+        self._fd = None
+        self.armed = False
+
+
+def read_pstore_crash_logs(clear: bool = False) -> List[Dict[str, str]]:
+    """Collect any UEFI pstore / ramoops / MCE logs preserved across a hard crash reboot."""
+    logs: List[Dict[str, str]] = []
+    if not os.path.isdir("/sys/fs/pstore"):
+        return logs
+    for p in sorted(glob.glob("/sys/fs/pstore/*")):
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(4096)
+            logs.append({"file": os.path.basename(p), "snippet": text[:1000]})
+            if clear:
+                os.unlink(p)
+        except OSError:
+            continue
+    return logs
+
+
+def check_uefi_bios_reboot_supported() -> bool:
+    if not os.path.exists(EFI_OS_INDICATIONS_SUP_PATH):
+        return False
+    try:
+        with open(EFI_OS_INDICATIONS_SUP_PATH, "rb") as f:
+            raw = f.read()
+        if len(raw) >= 12:
+            _attrs, flags = struct.unpack("<IQ", raw[:12])
+            return bool(flags & 0x1)
+    except OSError:
+        pass
+    return False
+
+
+def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
+    """Set EFI OsIndications bit 0 (BOOT_TO_FW_UI) and reboot directly into UEFI BIOS."""
+    supported = check_uefi_bios_reboot_supported()
+    if dry_run:
+        return {"ok": True, "dryRun": True, "uefiFwSetupSupported": supported}
+    if supported:
+        try:
+            # Clear immutable attribute if efivarfs set it
+            if os.path.exists(EFI_OS_INDICATIONS_PATH):
+                subprocess.run(["chattr", "-i", EFI_OS_INDICATIONS_PATH], check=False, stderr=subprocess.DEVNULL)
+            # Attributes = NV | BS | RT (0x00000007), Value = EFI_OS_INDICATIONS_BOOT_TO_FW_UI (1)
+            payload = struct.pack("<IQ", 0x00000007, 0x0000000000000001)
+            with open(EFI_OS_INDICATIONS_PATH, "wb") as f:
+                f.write(payload)
+        except OSError as e:
+            return {"ok": False, "error": "EFIVAR_WRITE_FAILED", "detail": str(e)}
+
+    subprocess.run(["sync"], check=False)
+    for cmd in (["reboot", "-f"], ["busybox", "reboot", "-f"]):
+        if shutil.which(cmd[0]):
+            subprocess.Popen(cmd)
+            return {"ok": True, "uefiFwSetupRequested": supported}
+    return {"ok": False, "error": "REBOOT_CMD_NOT_FOUND"}
+
+
+def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[str]]:
+    """Locate native Linux y-cruncher and mprime binaries on rootfs or USB persistence partition."""
+    search_dirs = list(extra_dirs) + [
+        "/opt/undervolty/stressers/y-cruncher",
+        "/opt/undervolty/stressers/mprime",
+        "/opt/undervolty/stressers",
+        "/mnt/usb/undervolty/tools/y-cruncher",
+        "/mnt/usb/undervolty/tools/mprime",
+        "/mnt/usb/undervolty/tools",
+        "/usr/local/bin",
+        "/usr/bin",
+    ]
+    found: Dict[str, Optional[str]] = {"ycruncher": None, "mprime": None}
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        if not found["ycruncher"]:
+            for name in ("y-cruncher", "y-cruncher-bin"):
+                cand = os.path.join(d, name)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found["ycruncher"] = cand
+                    break
+        if not found["mprime"]:
+            for name in ("mprime", "prime95"):
+                cand = os.path.join(d, name)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found["mprime"] = cand
+                    break
+    return found
+
+
+class HardwareBackend:
+    """Real Linux Ring-0 hardware backend calling uv-hwctl -> /dev/undervolty_smu."""
+
+    def __init__(self, hwctl_bin: str = "/usr/local/bin/uv-hwctl", soft_clamp_khz: int = 3800000) -> None:
+        self.hwctl_bin = hwctl_bin if os.path.exists(hwctl_bin) else (shutil.which("uv-hwctl") or hwctl_bin)
+        self.soft_clamp_khz = soft_clamp_khz
+        self.stress_bins = find_stress_binaries()
+
+    def _run(self, args: List[str], timeout_sec: int = 90) -> Dict[str, Any]:
+        proc = subprocess.run(
+            [self.hwctl_bin] + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"ok": False, "error": "INVALID_JSON", "exitCode": proc.returncode, "raw": raw[:400]}
+        data.setdefault("exitCode", proc.returncode)
+        return data
+
+    def info(self) -> Dict[str, Any]:
+        return self._run(["info"])
+
+    def platform_tune(self, vcache_mode: Optional[str] = "frequency") -> Dict[str, Any]:
+        args = ["platform-tune"]
+        if vcache_mode:
+            args += ["--vcache-mode", vcache_mode]
+        return self._run(args)
+
+    def get_co(self) -> Dict[str, Any]:
+        return self._run(["get-co"])
+
+    def set_co_single(self, core: int, offset: int) -> Dict[str, Any]:
+        args = ["set-co", "--core", str(core), "--offset", str(offset)]
+        if self.soft_clamp_khz > 0:
+            args += ["--soft-clamp-khz", str(self.soft_clamp_khz)]
+        return self._run(args)
+
+    def set_co_map(self, co_map: Dict[int, int]) -> Dict[str, Any]:
+        spec = ",".join(f"{k}:{v}" for k, v in sorted(co_map.items()))
+        args = ["set-co", "--map", spec]
+        if self.soft_clamp_khz > 0:
+            args += ["--soft-clamp-khz", str(self.soft_clamp_khz)]
+        return self._run(args)
+
+    def isolate_co(self, core: int, offset: int) -> Dict[str, Any]:
+        args = ["isolate-co", "--core", str(core), "--offset", str(offset)]
+        if self.soft_clamp_khz > 0:
+            args += ["--soft-clamp-khz", str(self.soft_clamp_khz)]
+        return self._run(args)
+
+    def reset_co(self) -> Dict[str, Any]:
+        return self._run(["reset-co"])
+
+    def get_cs(self) -> Dict[str, Any]:
+        return self._run(["get-cs"])
+
+    def set_cs(self, spec: str) -> Dict[str, Any]:
+        return self._run(["set-cs", "--spec", spec])
+
+    def reset_cs(self) -> Dict[str, Any]:
+        return self._run(["reset-cs"])
+
+    def set_pbo(self, ppt: Optional[int] = None, tdc: Optional[int] = None,
+                edc: Optional[int] = None, tctl: Optional[int] = None,
+                fmax: Optional[int] = None, scalar: Optional[int] = None) -> Dict[str, Any]:
+        args = ["set-pbo"]
+        if ppt is not None: args += ["--ppt", str(ppt)]
+        if tdc is not None: args += ["--tdc", str(tdc)]
+        if edc is not None: args += ["--edc", str(edc)]
+        if tctl is not None: args += ["--tctl", str(tctl)]
+        if fmax is not None: args += ["--fmax", str(fmax)]
+        if scalar is not None: args += ["--scalar", str(scalar)]
+        return self._run(args)
+
+    def telemetry(self) -> Dict[str, Any]:
+        return self._run(["telemetry"])
+
+    def stretch(self, core: int, window_us: int = 250) -> Dict[str, Any]:
+        return self._run(["stretch", "--core", str(core), "--window-us", str(window_us)])
+
+    def mwaitx_sweep(self, core: int, min_us: int = 20, max_us: int = 200,
+                     step_us: int = 10, iterations: int = 8) -> Dict[str, Any]:
+        return self._run([
+            "mwaitx-sweep", "--core", str(core),
+            "--min-us", str(min_us), "--max-us", str(max_us),
+            "--step-us", str(step_us), "--iterations", str(iterations),
+        ], timeout_sec=60)
+
+    def poll_smca(self, clear: bool = False) -> Dict[str, Any]:
+        args = ["smca"]
+        if clear:
+            args.append("--clear")
+        return self._run(args)
+
+    def bench(self, core: Optional[int] = None, all_cores: bool = False,
+              duration_sec: float = 2.0, threads_per_core: int = 1) -> Dict[str, Any]:
+        args = ["bench", "--duration-sec", f"{duration_sec:.2f}", "--threads-per-core", str(threads_per_core)]
+        if all_cores:
+            args.append("--all-cores")
+        else:
+            args += ["--core", str(core or 0)]
+        return self._run(args, timeout_sec=max(45, int(duration_sec) + 30))
+
+    def pulse(self, core: int = 0, duration_sec: float = 4.0, mode: str = "mixed") -> Dict[str, Any]:
+        return self._run([
+            "pulse", "--core", str(core),
+            "--duration-sec", f"{duration_sec:.2f}",
+            "--mode", mode,
+        ], timeout_sec=max(45, int(duration_sec) + 30))
+
+    def run_workload(
+        self,
+        workload: str,
+        os_cpus: List[int],
+        core_index: int,
+        duration_sec: float,
+        max_temp_c: float = 92.0,
+        watchdog: Optional[HardwareWatchdog] = None,
+    ) -> Dict[str, Any]:
+        """Run named stress workload (y-cruncher KZN/KGR/VT3, mprime SSE/AVX2/Blend, or native C pulse/bench)."""
+        smca_pre = self.poll_smca()
+        pre_events = int(smca_pre.get("eventCount", 0))
+
+        if workload in ("mwaitx_pulse", "cstate_pulse"):
+            res = self.pulse(core=core_index, duration_sec=duration_sec, mode="mixed")
+            return self._finalize_workload(workload, res, pre_events)
+
+        if workload == "cliff_drop":
+            res = self.pulse(core=-1, duration_sec=duration_sec, mode="cliff")
+            return self._finalize_workload(workload, res, pre_events)
+
+        yc_bin = self.stress_bins.get("ycruncher")
+        mp_bin = self.stress_bins.get("mprime")
+
+        if workload.startswith("ycruncher_") and yc_bin:
+            return self._run_linux_ycruncher(yc_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+
+        if workload.startswith("mprime_") and mp_bin:
+            return self._run_linux_mprime(mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+
+        # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled
+        all_c = (core_index < 0)
+        res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec))
+        res["engine"] = "uv-hwctl-native-fallback"
+        return self._finalize_workload(workload, res, pre_events)
+
+    def _finalize_workload(self, workload: str, res: Dict[str, Any], pre_events: int) -> Dict[str, Any]:
+        smca_post = self.poll_smca()
+        post_events = int(smca_post.get("eventCount", 0))
+        new_smca = max(0, post_events - pre_events)
+        passed = bool(res.get("passed", res.get("ok", False))) and (new_smca == 0)
+        reason = "OK" if passed else ("SMCA_ERROR" if new_smca > 0 else str(res.get("error") or "CALC_ERROR"))
+        return {
+            "passed": passed,
+            "workload": workload,
+            "engine": res.get("engine", "uv-hwctl"),
+            "reason": reason,
+            "smcaNewErrors": new_smca,
+            "peakTempC": float(res.get("peakTempC") or 0.0),
+            "effectiveMhz": float(res.get("effectiveMhz") or 0.0),
+            "stretchRatio": float(res.get("stretchRatio") or 1.0),
+            "scoreOpsPerSec": float(res.get("scoreOpsPerSec") or 0.0),
+        }
+
+    def _run_linux_ycruncher(
+        self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
+        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
+    ) -> Dict[str, Any]:
+        # KZN = Kizuna (AVX-512), KGR/VT3 = Kagari/VT3 (AVX2 / IMC)
+        test_flag = "-T:KZN" if "kizuna" in workload else ("-T:VT3" if "vt3" in workload else "-T:KGR")
+        mem_mb = 512 if "vt3" in workload else 256
+        cmd = [binary, "skip-warnings", "stress", f"-TL:{int(max(5, duration_sec))}", f"-M:{mem_mb}", test_flag]
+        return self._run_external_pinned(cmd, workload, "y-cruncher", os_cpus, duration_sec + 20, max_temp_c, pre_events, watchdog)
+
+    def _run_linux_mprime(
+        self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
+        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
+    ) -> Dict[str, Any]:
+        work_dir = tempfile.mkdtemp(prefix="uv-mprime-")
+        try:
+            if "sse" in workload:
+                min_fft, max_fft, avx2, avx512 = 4096, 8192, 0, 0
+            elif "avx2" in workload:
+                min_fft, max_fft, avx2, avx512 = 36, 128, 1, 0
+            else:
+                min_fft, max_fft, avx2, avx512 = 8, 4096, 1, 0
+
+            with open(os.path.join(work_dir, "local.txt"), "w", encoding="utf-8") as f:
+                f.write(f"CpuSupportsAVX2={avx2}\nCpuSupportsAVX512F={avx512}\n")
+            with open(os.path.join(work_dir, "prime.txt"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"V24OptionsConverted=1\nStressTester=1\nUsePrimenet=0\n"
+                    f"MinTortureFFT={min_fft}\nMaxTortureFFT={max_fft}\n"
+                    f"TortureThreads={max(1, len(os_cpus))}\nTortureTime=1\n"
+                )
+            cmd = [binary, "-t", "-W" + work_dir]
+            res = self._run_external_pinned(cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c, pre_events, watchdog, stop_at_duration=True)
+            res_txt = os.path.join(work_dir, "results.txt")
+            if os.path.exists(res_txt):
+                with open(res_txt, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                if re.search(r"FATAL ERROR|ROUNDING|HARDWARE FAILURE|ILLEGAL SUMOUT", txt, re.I):
+                    res["passed"] = False
+                    res["reason"] = "CALC_ERROR"
+            return res
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _run_external_pinned(
+        self, cmd: List[str], workload: str, engine: str, os_cpus: List[int],
+        limit_sec: float, max_temp_c: float, pre_events: int,
+        watchdog: Optional[HardwareWatchdog], stop_at_duration: bool = False
+    ) -> Dict[str, Any]:
+        def _preexec() -> None:
+            if os_cpus:
+                try:
+                    os.sched_setaffinity(0, set(os_cpus))
+                except OSError:
+                    pass
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=_preexec)
+        t0 = time.monotonic()
+        peak_temp = 0.0
+        thermal_abort = False
+        over_polls = 0
+        try:
+            while proc.poll() is None:
+                if watchdog:
+                    watchdog.ping()
+                tel = self.telemetry()
+                t = float(tel.get("tctlC") or 0.0)
+                if t > peak_temp:
+                    peak_temp = t
+                if t >= max_temp_c:
+                    over_polls += 1
+                    if over_polls >= 3:
+                        thermal_abort = True
+                        proc.terminate()
+                        break
+                else:
+                    over_polls = 0
+                if (time.monotonic() - t0) >= limit_sec:
+                    proc.terminate()
+                    break
+                time.sleep(0.5)
+            out, _ = proc.communicate(timeout=5)
+        except Exception:
+            proc.kill()
+            out = ""
+
+        smca_post = self.poll_smca()
+        new_smca = max(0, int(smca_post.get("eventCount", 0)) - pre_events)
+        calc_err = bool(re.search(r"ERROR|MISMATCH|FATAL|FAILURE|CORRUPT", out or "", re.I))
+        if thermal_abort:
+            passed, reason = False, "THERMAL_LIMIT"
+        elif new_smca > 0:
+            passed, reason = False, "SMCA_ERROR"
+        elif calc_err or (not stop_at_duration and proc.returncode not in (0, -signal.SIGTERM)):
+            passed, reason = False, "CALC_ERROR"
+        else:
+            passed, reason = True, "OK"
+
+        return {
+            "passed": passed,
+            "workload": workload,
+            "engine": engine,
+            "reason": reason,
+            "smcaNewErrors": new_smca,
+            "peakTempC": round(peak_temp, 2),
+            "effectiveMhz": 0.0,
+            "stretchRatio": 1.0,
+            "scoreOpsPerSec": 0.0,
+        }
+
+
+class SimHardwareBackend:
+    """Fast deterministic AM5 Zen 5 / Zen 4 hardware simulator for unit & integration testing."""
+
+    def __init__(
+        self,
+        true_limits: Sequence[int] = (-30, -26, -34, -22, -32, -28, -24, -20),
+        stretch_knees: Optional[Sequence[int]] = None,
+        combined_penalty: Optional[Sequence[int]] = None,
+        arch_gen: str = "Zen5",
+        is_x3d: bool = True,
+        dual_ccd: bool = False,
+        hard_crash_core: int = 3,
+        hard_crash_at_or_below: int = -24,
+        smca_error_core: int = -1,
+        smca_error_at_or_below: int = -26,
+        fail_baseline_ram: bool = False,
+        thermal_trip: bool = False,
+        cs_high_limit: int = -9,
+        cs_max_limit: int = -6,
+    ) -> None:
+        self.true_limits = list(true_limits)
+        n = len(self.true_limits)
+        self.stretch_knees = list(stretch_knees) if stretch_knees else [min(0, x + 2) for x in self.true_limits]
+        self.combined_penalty = list(combined_penalty) if combined_penalty else [1 if i % 2 == 0 else 0 for i in range(n)]
+        self.arch_gen = arch_gen
+        self.is_x3d = is_x3d
+        self.ccds = 2 if (dual_ccd or n > 8) else 1
+        self.hard_crash_core = hard_crash_core
+        self.hard_crash_at_or_below = hard_crash_at_or_below
+        self.smca_error_core = smca_error_core
+        self.smca_error_at_or_below = smca_error_at_or_below
+        self.fail_baseline_ram = fail_baseline_ram
+        self.thermal_trip = thermal_trip
+        self.cs_high_limit = cs_high_limit
+        self.cs_max_limit = cs_max_limit
+        self.current_co: Dict[int, int] = {i: 0 for i in range(n)}
+        self.current_cs: Dict[str, Tuple[int, int, int]] = {t: (0, 0, 0) for t in ("Min", "Low", "Med", "High", "Max")}
+        self.hard_crash_triggered = False
+        self.stress_bins = {"ycruncher": None, "mprime": None}
+
+    def info(self) -> Dict[str, Any]:
+        n = len(self.true_limits)
+        per_ccd = (n + 1) // 2 if self.ccds > 1 else n
+        cores = []
+        for i in range(n):
+            ccd = 1 if (self.ccds > 1 and i >= per_ccd) else 0
+            slot = i if ccd == 0 else (i - per_ccd)
+            cores.append({
+                "logicalCore": i,
+                "physicalSlot": ccd * 8 + slot if self.ccds > 1 else slot,
+                "ccd": ccd,
+                "ccx": ccd,
+                "osThreads": [i * 2, i * 2 + 1],
+                "apicIds": [ccd * 16 + slot * 2, ccd * 16 + slot * 2 + 1],
+                "cppcPerfRank": 216 - slot * 4 if ccd == 1 else 196 - slot * 4,
+                "coOffset": self.current_co[i],
+            })
+        cpu_name = f"AMD Ryzen 9 {'9950X3D' if self.arch_gen == 'Zen5' else '7950X3D'} {n}-Core Processor [SIM]"
+        return {
+            "ok": True,
+            "simMode": True,
+            "cpu": {
+                "name": cpu_name,
+                "codeName": "GraniteRidge" if self.arch_gen == "Zen5" else "Raphael",
+                "cpuid": "0x00B40F40" if self.arch_gen == "Zen5" else "0x00A60F12",
+                "family": "FAMILY_1AH" if self.arch_gen == "Zen5" else "FAMILY_19H",
+                "model": "0x44" if self.arch_gen == "Zen5" else "0x61",
+                "stepping": 2,
+                "smuVersion": "98.80.0" if self.arch_gen == "Zen5" else "76.80.0",
+                "archGeneration": self.arch_gen,
+                "isX3d": self.is_x3d,
+                "isApuSmu": False,
+                "recommendedMaxTempC": 90.0 if (self.is_x3d and self.arch_gen == "Zen5") else (87.0 if self.is_x3d else 92.0),
+                "mwaitxSupported": True,
+                "mbVendor": "ASUSTeK COMPUTER INC.",
+                "mbName": "ROG CROSSHAIR X870E HERO",
+                "biosVersion": "1401",
+            },
+            "topology": {"physicalCores": n, "logicalThreads": n * 2, "threadsPerCore": 2, "ccds": self.ccds},
+            "platform": {
+                "scalingDriver": "amd-pstate-epp",
+                "governor": "performance",
+                "epp": "performance",
+                "amdPstateMaxMhz": 5950.0 if self.arch_gen == "Zen5" else 5750.0,
+                "isolatedCpus": f"1-{n * 2 - 1}",
+                "nohzFullCpus": f"1-{n * 2 - 1}",
+                "amd3dVcacheMode": "frequency",
+            },
+            "pbo": {"coMin": -50, "coMax": 50, "hasNonZeroCo": any(v != 0 for v in self.current_co.values()), "fmaxMhz": 5950 if self.arch_gen == "Zen5" else 5750, "pboScalar": 1.0, "isExpoActive": True},
+            "curveShaper": {"supported": self.arch_gen == "Zen5", "hasNonZero": False, "tiers": []},
+            "thermal": {"tctlC": 52.0, "ccd0C": 50.5, "ccd1C": 49.0 if self.ccds > 1 else None, "prochot": False},
+            "cores": cores,
+        }
+
+    def platform_tune(self, vcache_mode: Optional[str] = "frequency") -> Dict[str, Any]:
+        return {"ok": True, "vcacheAfter": vcache_mode or "frequency"}
+
+    def get_co(self) -> Dict[str, Any]:
+        return {"ok": True, "cores": [{"logicalCore": k, "coOffset": v} for k, v in self.current_co.items()]}
+
+    def set_co_single(self, core: int, offset: int) -> Dict[str, Any]:
+        self.current_co[core] = int(offset)
+        return {"ok": True, "core": core, "offset": offset, "readback": offset}
+
+    def set_co_map(self, co_map: Dict[int, int]) -> Dict[str, Any]:
+        for k, v in co_map.items():
+            self.current_co[int(k)] = int(v)
+        return {"ok": True}
+
+    def isolate_co(self, core: int, offset: int) -> Dict[str, Any]:
+        for k in self.current_co:
+            self.current_co[k] = int(offset) if k == core else 0
+        return {"ok": True, "isolatedCore": core, "offset": offset, "readback": offset}
+
+    def reset_co(self) -> Dict[str, Any]:
+        for k in self.current_co:
+            self.current_co[k] = 0
+        return {"ok": True, "resetAllCo": 0}
+
+    def get_cs(self) -> Dict[str, Any]:
+        return {"ok": True, "supported": self.arch_gen == "Zen5", "tiers": []}
+
+    def set_cs(self, spec: str) -> Dict[str, Any]:
+        if self.arch_gen != "Zen5":
+            return {"ok": False, "supported": False}
+        for seg in spec.split(";"):
+            m = re.match(r"^(min|low|med|high|max):(-?\d+),(-?\d+),(-?\d+)$", seg.strip(), re.I)
+            if m:
+                self.current_cs[m.group(1).capitalize()] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        return {"ok": True, "supported": True}
+
+    def reset_cs(self) -> Dict[str, Any]:
+        for k in self.current_cs:
+            self.current_cs[k] = (0, 0, 0)
+        return {"ok": True}
+
+    def telemetry(self) -> Dict[str, Any]:
+        avg_co = sum(self.current_co.values()) / max(1, len(self.current_co))
+        t = 96.0 if self.thermal_trip else max(38.0, 66.0 + avg_co * 0.25)
+        return {"ok": True, "tctlC": round(t, 2), "ccd0C": round(t - 1.5, 2), "ccd1C": round(t - 2.5, 2) if self.ccds > 1 else None, "prochot": False, "smcaEvents": 0}
+
+    def stretch(self, core: int, window_us: int = 250) -> Dict[str, Any]:
+        co = self.current_co.get(core, 0)
+        knee = self.stretch_knees[core]
+        if co < knee:
+            loss_ppm = (knee - co) * 4500
+            sp = max(850000, 1000000 - loss_ppm)
+        else:
+            sp = 999850
+        rep = 5950.0 if self.arch_gen == "Zen5" else 5750.0
+        return {
+            "ok": True, "core": core, "reportedMhz": rep,
+            "effectiveMhz": round(rep * sp / 1000000.0, 1),
+            "stretchRatio": round(sp / 1000000.0, 6), "stretchPpm": sp,
+            "stretchLossPct": round((1.0 - sp / 1000000.0) * 100.0, 4),
+        }
+
+    def poll_smca(self, clear: bool = False) -> Dict[str, Any]:
+        return {"ok": True, "banksScanned": len(self.true_limits) * 24, "eventCount": 0, "uncorrectedCount": 0, "correctedCount": 0, "events": []}
+
+    def bench(self, core: Optional[int] = None, all_cores: bool = False,
+              duration_sec: float = 0.5, threads_per_core: int = 1) -> Dict[str, Any]:
+        n = len(self.true_limits)
+        if all_cores:
+            avg_co = sum(self.current_co.values()) / n
+            gain = 1.0 + max(-0.08, min(0.12, -avg_co * 0.0022))
+            ops = 100000.0 * n * gain
+            t = 96.0 if self.thermal_trip else max(52.0, 79.0 + avg_co * 0.25)
+            eff = 5350.0 + (-avg_co * 7.5)
+            return {"ok": True, "passed": True, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops / n, 1), "effectiveMhz": round(eff, 1), "stretchRatio": 0.9998, "stretchPpm": 999800, "peakTempC": round(t, 1), "checksumOk": True, "smcaNewErrors": 0}
+        c = int(core or 0)
+        st = self.stretch(c)
+        co = self.current_co.get(c, 0)
+        knee = self.stretch_knees[c]
+        if co >= knee:
+            ops = 120000.0 * (1.0 + (-co) * 0.0012)
+        else:
+            ops = 120000.0 * (1.0 + (-knee) * 0.0012) * (1.0 - (knee - co) * 0.012)
+        return {"ok": True, "passed": True, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops, 1), "effectiveMhz": st["effectiveMhz"], "stretchRatio": st["stretchRatio"], "stretchPpm": st["stretchPpm"], "peakTempC": 62.0, "checksumOk": True, "smcaNewErrors": 0}
+
+    def run_workload(
+        self, workload: str, os_cpus: List[int], core_index: int,
+        duration_sec: float, max_temp_c: float = 92.0, watchdog: Optional[HardwareWatchdog] = None
+    ) -> Dict[str, Any]:
+        if self.thermal_trip:
+            return {"passed": False, "workload": workload, "engine": "sim", "reason": "THERMAL_LIMIT", "smcaNewErrors": 0, "peakTempC": max_temp_c + 5.0}
+        if workload.startswith("baseline_") and self.fail_baseline_ram:
+            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 1, "peakTempC": 68.0}
+
+        # Curve Shaper check
+        hi_cs = self.current_cs["High"][2]
+        mx_cs = self.current_cs["Max"][2]
+        if hi_cs < self.cs_high_limit or mx_cs < self.cs_max_limit:
+            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
+
+        if core_index >= 0:
+            co = self.current_co.get(core_index, 0)
+            if (core_index == self.hard_crash_core and co <= self.hard_crash_at_or_below and not self.hard_crash_triggered):
+                self.hard_crash_triggered = True
+                raise SystemError(f"SIMULATED_HARD_CRASH_REBOOT core={core_index} co={co}")
+            if core_index == self.smca_error_core and co <= self.smca_error_at_or_below:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "SMCA_ERROR", "smcaNewErrors": 1, "peakTempC": 66.0}
+            if co < self.true_limits[core_index]:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 68.0}
+            return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 64.0}
+
+        # Combined all-core check
+        for i, co in self.current_co.items():
+            eff_lim = self.true_limits[i] + self.combined_penalty[i]
+            if co < eff_lim:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": i, "smcaNewErrors": 0, "peakTempC": 76.0}
+        return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 75.0}

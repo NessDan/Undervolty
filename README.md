@@ -124,6 +124,17 @@ Unmodified results from a full **42.33-hour real hardware soak** (`AMD Ryzen 5 8
 
 ---
 
+## 💾 Undervolty USB (Layer-0 RAM-Boot Appliance — Zero Windows SSD Risk)
+
+Want **zero NTFS / WinRE crash risk** while preserving full **`+200 MHz` PBO boost** (`5,950 MHz` on `9950X3D` + async `BCLK2`)? **Undervolty USB** boots a ~45 MB RAM-resident Linux 6.14+ appliance + custom Ring-0 x86-64 kernel module (`undervolty_smu.ko`) straight from a USB stick without ever mounting your Windows NVMe drives (`modprobe.blacklist=nvme`).
+
+- **Ring-0 AM5 Engine:** Direct `RSMU`/`MP1` SMU mailbox (Zen 4/5 CO + Zen 5 Curve Shaper), interrupt-disabled `< 0.05%` `APERF`/`MPERF`/`TSC` micro-stretch detection, `20–200 µs` `MONITORX`/`MWAITX` resonant VRM-droop sweeps, AMD SMCA `#MC` bank inspection, `amd_3d_vcache` mode control, and `sp5100_tco` hardware watchdog.
+- **Seamless Export:** Live Monitor TUI + Phone LAN/Wi-Fi Control Center (`:8484`), 1-key **Reboot straight into UEFI BIOS**, Phone BIOS Cheat-Sheet QR, offline `UV1:...` codes, 8-char Cloud Transfer Codes, and 1-command Windows import (`.\scripts\Import-UndervoltyUsb.ps1`).
+
+👉 **Full build, flash, boot & usage guide:** [`docs/UNDERVOLTY_USB.md`](docs/UNDERVOLTY_USB.md)
+
+---
+
 ## ⏱️ Speed Profiles
 
 Choose how fast or how deep to validate *(estimates for **6C–8C** CPUs; per-core phases scale linearly on **12C–16C Dual-CCD** chips)*:

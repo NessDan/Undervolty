@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Undervolty USB — Live Monitor TUI / Framebuffer Console Dashboard.
+
+Displays live AM5 telemetry, per-core CO / CPPC / stretch matrix, phase progress,
+scannable Unicode half-block QR codes (LAN Phone Control + BIOS Cheat-Sheet),
+Wi-Fi setup wizard, and 1-key UEFI Reboot-to-BIOS on tty1/framebuffer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import subprocess
+import sys
+import termios
+import time
+import tty
+from typing import Any, Dict, List, Optional
+
+from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
+from undervolty_platform import (
+    HardwareBackend,
+    pin_to_housekeeping_cpu,
+    reboot_to_uefi_bios,
+)
+from undervolty_qr import encode_qr, render_ansi_halfblock
+from undervolty_transfer import (
+    export_all_usb_artifacts,
+    save_atomic_fsync,
+    upload_cloud_transfer_code,
+    utc_now_iso,
+)
+
+ANSI_CLEAR = "\x1b[2J\x1b[H"
+ANSI_BOLD = "\x1b[1m"
+ANSI_CYAN = "\x1b[36m"
+ANSI_GREEN = "\x1b[32m"
+ANSI_YELLOW = "\x1b[33m"
+ANSI_RED = "\x1b[31m"
+ANSI_DIM = "\x1b[2m"
+ANSI_RESET = "\x1b[0m"
+
+
+def _read_json(path: str) -> Optional[Dict[str, Any]]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _count_nvme_mounts() -> int:
+    cnt = 0
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("/dev/nvme"):
+                    cnt += 1
+    except OSError:
+        pass
+    return cnt
+
+
+def render_dashboard_frame(
+    data_root: str,
+    hw_info: Dict[str, Any],
+    tel: Dict[str, Any],
+    state: Optional[Dict[str, Any]],
+    port: int,
+    status_msg: str = "",
+    qr_fullscreen: bool = False,
+) -> str:
+    lan_ip = get_primary_lan_ip()
+    control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
+    exports = (state or {}).get("exports") or {}
+    bios_url = exports.get("biosQrUrl", "")
+    uv1_code = exports.get("uv1Code", "")
+    cloud_code = exports.get("cloudShareCode", "")
+
+    if qr_fullscreen:
+        lines = [ANSI_CLEAR, f"{ANSI_BOLD}{ANSI_CYAN}=== UNDERVOLTY USB — PHONE QR CODES & TRANSFER ==={ANSI_RESET}", ""]
+        if bios_url:
+            lines.append(f"{ANSI_GREEN}Phone BIOS Cheat-Sheet QR (works anywhere on cellular):{ANSI_RESET}")
+            lines.extend(render_ansi_halfblock(encode_qr(bios_url), quiet=2))
+            lines.append(f"{ANSI_DIM}{bios_url}{ANSI_RESET}\n")
+        elif control_url:
+            lines.append(f"{ANSI_CYAN}Live Phone Control Center QR (same LAN / Wi-Fi):{ANSI_RESET}")
+            lines.extend(render_ansi_halfblock(encode_qr(control_url), quiet=2))
+            lines.append(f"{ANSI_BOLD}{control_url}{ANSI_RESET}\n")
+        else:
+            lines.append(f"{ANSI_YELLOW}No LAN/Wi-Fi IP detected yet. Press [W] to connect Wi-Fi.{ANSI_RESET}\n")
+        if cloud_code:
+            lines.append(f"{ANSI_GREEN}8-Char Cloud Transfer Code: {ANSI_BOLD}{cloud_code}{ANSI_RESET}")
+        if uv1_code:
+            lines.append(f"{ANSI_DIM}Offline UV1 Code (also saved on USB UVDATA/undervolty/exports/transfer_code.txt):{ANSI_RESET}")
+            lines.append(uv1_code[:120] + ("..." if len(uv1_code) > 120 else ""))
+        lines.append(f"\n{ANSI_BOLD}Press [Q] to return to Live Dashboard.{ANSI_RESET}")
+        return "\n".join(lines)
+
+    cpu = hw_info.get("cpu") or {}
+    plat = hw_info.get("platform") or {}
+    nvme_cnt = _count_nvme_mounts()
+    nvme_badge = f"{ANSI_GREEN}ZERO NVME MOUNTS (SAFE){ANSI_RESET}" if nvme_cnt == 0 else f"{ANSI_RED}{nvme_cnt} NVME MOUNTED{ANSI_RESET}"
+
+    tctl = tel.get("tctlC")
+    ccd0 = tel.get("ccd0C")
+    ccd1 = tel.get("ccd1C")
+    smca_ev = int(tel.get("smcaEvents") or 0)
+
+    lines = [
+        ANSI_CLEAR,
+        f"{ANSI_BOLD}{ANSI_CYAN}╔══════════════════════════════════════════════════════════════════════════════╗{ANSI_RESET}",
+        f"{ANSI_BOLD}{ANSI_CYAN}║  UNDERVOLTY USB — LAYER-0 AM5 RAM-BOOT APPLIANCE   [{nvme_badge}{ANSI_CYAN}]  ║{ANSI_RESET}",
+        f"{ANSI_BOLD}{ANSI_CYAN}╚══════════════════════════════════════════════════════════════════════════════╝{ANSI_RESET}",
+        f" {ANSI_BOLD}CPU:{ANSI_RESET} {cpu.get('name', 'AMD Ryzen AM5')}  |  {cpu.get('archGeneration', 'AM5')}  |  FMax: {(hw_info.get('pbo') or {}).get('fmaxMhz', '--')} MHz",
+        f" {ANSI_BOLD}Platform:{ANSI_RESET} {plat.get('scalingDriver', 'amd-pstate')} ({plat.get('epp', 'perf')})  |  V-Cache: {plat.get('amd3dVcacheMode') or 'N/A'}  |  isolcpus: {plat.get('isolatedCpus') or 'none'}",
+        f" {ANSI_BOLD}Thermal:{ANSI_RESET} Tctl={f'{tctl:.1f}C' if tctl is not None else '--'}  CCD0={f'{ccd0:.1f}C' if ccd0 is not None else '--'}  CCD1={f'{ccd1:.1f}C' if ccd1 is not None else '--'}  |  {ANSI_BOLD}SMCA:{ANSI_RESET} {(ANSI_GREEN + '0 clean' if smca_ev == 0 else ANSI_RED + str(smca_ev) + ' EVENTS')}{ANSI_RESET}",
+        f" {ANSI_BOLD}Phone Web UI:{ANSI_RESET} {ANSI_GREEN + control_url + ANSI_RESET if control_url else ANSI_YELLOW + 'Offline (connect Ethernet or press [W] for Wi-Fi)' + ANSI_RESET}",
+        "",
+    ]
+
+    if state:
+        st_lbl = state.get("status", "IDLE")
+        prog = state.get("progress") or {}
+        pct = float(prog.get("percentComplete", 0.0))
+        filled = int(pct / 2.5)
+        bar = "█" * filled + "░" * (40 - filled)
+        crashes = sum(1 for e in state.get("crashHistory", []) if e.get("type") == "HARD_CRASH")
+        lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_lbl}  |  Profile: {state.get('profileName')}  |  Hard Crashes Recovered: {crashes}")
+        lines.append(f" [{ANSI_CYAN}{bar}{ANSI_RESET}] {pct:5.1f}%  {prog.get('activeStageLabel', '')}")
+        lines.append("")
+        lines.append(f" {ANSI_BOLD}{'Core':<6} {'CCD':<5} {'CPPC':<5} {'EffMHz':<7} {'Stretch':<8} {'Rough':<6} {'Knee':<6} {'Deep':<6} {'Final':<6} {'Crash':<5}{ANSI_RESET}")
+        lines.append(" " + "─" * 74)
+        cores = state.get("cores") or {}
+        for k in sorted(cores.keys(), key=int)[:16]:
+            c = cores[k]
+            sp = f"{c.get('lastStretchPpm', 1000000) / 10000.0:.2f}%"
+            em = f"{c.get('lastEffectiveMhz', 0.0):.0f}" if c.get("lastEffectiveMhz") else "--"
+            lines.append(
+                f" C{int(k):<5d} {c.get('ccd',0):<5d} {c.get('cppcPerfRank',0):<5d} {em:<7s} {sp:<8s} "
+                f"{str(c.get('roughLimit','—')):<6s} {str(c.get('perfKnee','—')):<6s} "
+                f"{str(c.get('deepIsolatedLimit','—')):<6s} {str(c.get('finalRecommendedCo','—')):<6s} {c.get('hardCrashes',0):<5d}"
+            )
+    else:
+        lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start Express/Standard/Overnight tune!{ANSI_RESET}")
+
+    if status_msg:
+        lines.append(f"\n {ANSI_CYAN}» {status_msg}{ANSI_RESET}")
+
+    lines.extend([
+        "",
+        f" {ANSI_BOLD}[S]{ANSI_RESET} Start Fresh   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM/EXPO Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench   {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi",
+        f" {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR Code {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0      {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> UEFI BIOS",
+    ])
+    return "\n".join(lines)
+
+
+def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str, once: bool = False) -> int:
+    pin_to_housekeeping_cpu()
+    backend = HardwareBackend(hwctl_bin=hwctl_bin) if os.path.exists(hwctl_bin) else None
+    hw_info = backend.info() if backend else {"cpu": {"name": "AMD Ryzen AM5"}, "platform": {}}
+
+    if once:
+        tel = backend.telemetry() if backend else {}
+        st = _read_json(os.path.join(data_root, "state", "state.json"))
+        print(render_dashboard_frame(data_root, hw_info, tel, st, port))
+        return 0
+
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd) if sys.stdin.isatty() else None
+    runner_proc: Optional[subprocess.Popen] = None
+    qr_mode = False
+    status_msg = "USB persistence ready at " + data_root
+
+    def _launch(extra_args: List[str]) -> None:
+        nonlocal runner_proc, status_msg
+        if runner_proc is not None and runner_proc.poll() is None:
+            status_msg = "Orchestrator already running!"
+            return
+        cmd = [sys.executable, orchestrator_script, "--data-root", data_root, "--hwctl", hwctl_bin] + extra_args
+        runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        status_msg = f"Launched orchestrator (pid {runner_proc.pid})"
+
+    try:
+        if old_tty is not None:
+            tty.setcbreak(fd)
+        while True:
+            tel = backend.telemetry() if backend else {}
+            st = _read_json(os.path.join(data_root, "state", "state.json"))
+            sys.stdout.write(render_dashboard_frame(data_root, hw_info, tel, st, port, status_msg, qr_mode))
+            sys.stdout.flush()
+
+            rlist, _, _ = select.select([sys.stdin], [], [], 2.0)
+            if not rlist:
+                continue
+            ch = sys.stdin.read(1).lower()
+            if ch == "q":
+                qr_mode = not qr_mode
+            elif ch == "s":
+                _launch(["--profile", "Standard", "--fresh"])
+            elif ch == "r":
+                _launch(["--ram-gate-only"])
+            elif ch == "b":
+                _launch(["--benchmark-ab-only"])
+            elif ch == "p":
+                if runner_proc is not None and runner_proc.poll() is None:
+                    cmd_p = os.path.join(data_root, "control", "command.json")
+                    save_atomic_fsync(cmd_p, json.dumps({"action": "pause", "utc": utc_now_iso()}).encode("utf-8"))
+                    status_msg = "Pause requested (SMU resetting safely to CO=0)..."
+                else:
+                    _launch(["--profile", (st or {}).get("profileName", "Standard")])
+            elif ch == "0":
+                if backend:
+                    backend.reset_co()
+                status_msg = "Emergency SMU Reset: All cores set to CO = 0."
+            elif ch == "u":
+                if st and st.get("status") == "COMPLETED":
+                    res = upload_cloud_transfer_code(st)
+                    if res.get("ok") and res.get("shareCode"):
+                        ex = export_all_usb_artifacts(data_root, st, share_code=res["shareCode"])
+                        st["exports"] = ex
+                        st["exports"]["cloudShareCode"] = res["shareCode"]
+                        save_atomic_fsync(os.path.join(data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
+                        status_msg = f"Cloud Transfer Code generated: {res['shareCode']}"
+                    else:
+                        status_msg = f"Cloud upload failed: {res.get('error')}"
+                else:
+                    status_msg = "Complete a run before generating a Cloud Transfer Code."
+            elif ch == "w":
+                if old_tty is not None:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+                sys.stdout.write(ANSI_CLEAR + "=== Undervolty USB Wi-Fi Setup ===\nScanning networks...\n")
+                sys.stdout.flush()
+                ssids = scan_wifi_ssids()
+                for idx, s in enumerate(ssids[:12], 1):
+                    print(f"  {idx}. {s}")
+                ssid = input("Enter SSID (or blank to cancel): ").strip()
+                if ssid:
+                    psk = input("Enter WPA2/WPA3 Password: ").strip()
+                    res = connect_wifi(ssid, psk, save_conf_path=os.path.join(data_root, "wifi.conf"))
+                    status_msg = f"Wi-Fi connected: {res.get('ip')}" if res.get("ok") else f"Wi-Fi failed: {res.get('error')}"
+                if old_tty is not None:
+                    tty.setcbreak(fd)
+            elif ch == "x":
+                if backend:
+                    backend.reset_co()
+                status_msg = "Rebooting directly into UEFI BIOS..."
+                reboot_to_uefi_bios(dry_run=False)
+                time.sleep(2.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_tty is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Undervolty USB Live Monitor TUI")
+    parser.add_argument("--data-root", default="/mnt/usb/undervolty")
+    parser.add_argument("--port", type=int, default=8484)
+    parser.add_argument("--hwctl", default="/usr/local/bin/uv-hwctl")
+    parser.add_argument("--orchestrator", default="/opt/undervolty/app/undervolty_orchestrator.py")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    return run_tui(args.data_root, args.port, args.hwctl, args.orchestrator, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Undervolty USB — Live Mobile LAN/Wi-Fi Control Center & SSR BIOS Pocket Guide.
+
+Runs pinned to housekeeping CPU (0) so phone polling introduces ZERO OS jitter
+on isolated test cores. Serves port 8484 with CSP, X-Frame-Options: DENY,
+CSRF token validation, live telemetry/matrix, 1-click profile downloads,
+UV1 offline transfer code, opt-in Cloud Transfer Code upload, and Reboot-to-UEFI-BIOS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import http.server
+import json
+import os
+import secrets
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+import urllib.parse
+from typing import Any, Dict, Optional
+
+from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
+from undervolty_platform import (
+    HardwareBackend,
+    check_uefi_bios_reboot_supported,
+    pin_to_housekeeping_cpu,
+    reboot_to_uefi_bios,
+)
+from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
+from undervolty_transfer import (
+    build_uvprofile_object,
+    export_all_usb_artifacts,
+    get_vendor_bios_guide,
+    save_atomic_fsync,
+    upload_cloud_transfer_code,
+    utc_now_iso,
+)
+
+
+class ControlCenterContext:
+    def __init__(self, data_root: str, hwctl_bin: str = "/usr/local/bin/uv-hwctl",
+                 orchestrator_script: str = "/opt/undervolty/app/undervolty_orchestrator.py",
+                 simulate: bool = False) -> None:
+        self.data_root = os.path.abspath(data_root)
+        self.hwctl_bin = hwctl_bin
+        self.orchestrator_script = orchestrator_script
+        self.simulate = simulate
+        self.csrf_token = secrets.token_hex(24)
+        self.lock = threading.Lock()
+        self.runner_proc: Optional[subprocess.Popen] = None
+        self.backend = HardwareBackend(hwctl_bin=hwctl_bin) if (not simulate and os.path.exists(hwctl_bin)) else None
+        self._hw_cache: Optional[Dict[str, Any]] = None
+
+    def read_state(self) -> Optional[Dict[str, Any]]:
+        path = os.path.join(self.data_root, "state", "state.json")
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def get_status_payload(self) -> Dict[str, Any]:
+        st = self.read_state()
+        hw = self._hw_cache
+        if hw is None and self.backend is not None:
+            try:
+                hw = self.backend.info()
+                if hw.get("ok"):
+                    self._hw_cache = hw
+            except Exception:
+                hw = None
+
+        tel: Dict[str, Any] = {}
+        if self.backend is not None:
+            try:
+                tel = self.backend.telemetry()
+            except Exception:
+                tel = {}
+
+        runner_alive = (self.runner_proc is not None and self.runner_proc.poll() is None)
+        exports = (st or {}).get("exports") or {}
+        return {
+            "ok": True,
+            "timestampUtc": utc_now_iso(),
+            "appliance": "Undervolty-USB",
+            "csrfToken": self.csrf_token,
+            "lanIp": get_primary_lan_ip() or "",
+            "interfaces": [{"iface": i, "ip": ip} for i, ip in list_ipv4_addresses()],
+            "runnerAlive": runner_alive,
+            "uefiBiosRebootSupported": check_uefi_bios_reboot_supported(),
+            "nvmeMountedCount": self._count_mounted_nvme(),
+            "telemetry": tel,
+            "hardware": (st or {}).get("hardware") or (hw or {}).get("cpu") or {},
+            "platform": ((st or {}).get("hardware") or {}).get("platform") or (hw or {}).get("platform") or {},
+            "state": st,
+            "exports": exports,
+        }
+
+    def _count_mounted_nvme(self) -> int:
+        cnt = 0
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("/dev/nvme"):
+                        cnt += 1
+        except OSError:
+            pass
+        return cnt
+
+    def handle_action(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(body.get("action", "")).lower().strip()
+        cmd_path = os.path.join(self.data_root, "control", "command.json")
+        os.makedirs(os.path.dirname(cmd_path), exist_ok=True)
+
+        with self.lock:
+            if action in ("pause", "abort"):
+                save_atomic_fsync(cmd_path, json.dumps({"action": action, "utc": utc_now_iso()}).encode("utf-8"))
+                return {"ok": True, "action": action, "message": f"Queued '{action}' command."}
+
+            if action == "reset_co":
+                if self.backend:
+                    res = self.backend.reset_co()
+                    return {"ok": bool(res.get("ok")), "action": "reset_co", "result": res}
+                return {"ok": True, "action": "reset_co", "simulated": True}
+
+            if action in ("start", "resume", "ram_gate", "bench_ab"):
+                if self.runner_proc is not None and self.runner_proc.poll() is None:
+                    return {"ok": False, "error": "ALREADY_RUNNING", "message": "A tuning run is already active."}
+                profile = str(body.get("profile") or "Standard")
+                if profile not in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
+                    profile = "Standard"
+                cmd = [sys.executable, self.orchestrator_script, "--data-root", self.data_root, "--profile", profile]
+                if self.simulate:
+                    cmd.append("--simulate")
+                else:
+                    cmd += ["--hwctl", self.hwctl_bin]
+                if action == "start" and bool(body.get("fresh", False)):
+                    cmd.append("--fresh")
+                elif action == "ram_gate":
+                    cmd.append("--ram-gate-only")
+                elif action == "bench_ab":
+                    cmd.append("--benchmark-ab-only")
+                self.runner_proc = subprocess.Popen(cmd)
+                return {"ok": True, "action": action, "pid": self.runner_proc.pid, "profile": profile}
+
+            if action == "upload_cloud":
+                st = self.read_state()
+                if not st or st.get("status") != "COMPLETED":
+                    return {"ok": False, "error": "NOT_COMPLETED", "message": "Complete a run before uploading a Cloud Transfer Code."}
+                res = upload_cloud_transfer_code(st)
+                if res.get("ok") and res.get("shareCode"):
+                    exports = export_all_usb_artifacts(self.data_root, st, share_code=res["shareCode"])
+                    st["exports"] = exports
+                    st["exports"]["cloudShareCode"] = res["shareCode"]
+                    save_atomic_fsync(os.path.join(self.data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
+                return res
+
+            if action == "reboot_bios":
+                if self.backend:
+                    self.backend.reset_co()
+                return reboot_to_uefi_bios(dry_run=bool(body.get("dryRun", self.simulate)))
+
+            return {"ok": False, "error": "UNKNOWN_ACTION", "action": action}
+
+
+def render_spa_html(ctx: ControlCenterContext) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Undervolty USB — Layer-0 AM5 Control Center</title>
+<style>
+:root{{--bg:#090d1a;--card:#131b31;--line:#243259;--txt:#e8eefc;--mut:#94a3b8;--acc:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;}}
+*{{box-sizing:border-box;}}
+body{{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15px;}}
+.wrap{{max-width:1080px;margin:0 auto;padding:14px;}}
+header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px;}}
+.brand{{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;}}
+.pill{{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;border:1px solid var(--line);white-space:nowrap;}}
+.pill.ok{{color:var(--ok);border-color:#166534;}} .pill.warn{{color:var(--warn);border-color:#854d0e;}} .pill.bad{{color:var(--bad);border-color:#991b1b;}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px;}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;}}
+.kpi-lbl{{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em;}}
+.kpi-val{{font-size:22px;font-weight:700;margin-top:4px;}}
+.bar{{height:10px;background:#0a0f1f;border-radius:999px;overflow:hidden;border:1px solid var(--line);margin:8px 0;}}
+.bar>div{{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8,#4ade80);transition:width .3s ease;}}
+.btns{{display:flex;flex-wrap:wrap;gap:8px;}}
+button,select,a.btn{{background:#1e293b;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:9px 13px;font-weight:600;font-size:14px;cursor:pointer;text-decoration:none;}}
+button.primary{{background:#0284c7;border-color:#38bdf8;color:#fff;}}
+button.danger{{background:#7f1d1d;border-color:#ef4444;color:#fff;}}
+table{{width:100%;border-collapse:collapse;font-size:13px;}}
+th,td{{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;}}
+th{{color:var(--mut);font-weight:600;}}
+.scroll{{overflow-x:auto;}}
+code.box{{display:block;background:#070a14;border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;color:#86efac;font-size:12px;}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#0284c7"/><path d="M13 3L5 14h6l-1 7 9-11h-6l0-7z" fill="#fff"/></svg>
+      <span>Undervolty USB</span>
+      <span class="pill ok" id="nvmePill">0 NVMe Mounted</span>
+    </div>
+    <div class="btns">
+      <a class="btn" href="/?view=bios">BIOS Pocket Guide</a>
+      <span class="pill" id="syncPill">Live</span>
+    </div>
+  </header>
+
+  <div class="card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
+      <div>
+        <div id="cpuTitle" style="font-weight:700;font-size:17px;">Detecting AMD AM5 Hardware...</div>
+        <div id="platLine" style="color:var(--mut);font-size:13px;margin-top:2px;">amd_pstate=active • RAM-boot Layer-0</div>
+      </div>
+      <span class="pill" id="statusPill">IDLE</span>
+    </div>
+    <div class="bar"><div id="progBar" style="width:0%"></div></div>
+    <div id="stageLabel" style="color:var(--mut);font-size:13px;">Ready to tune.</div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-lbl">Tctl / CCD0 / CCD1</div><div class="kpi-val" id="kpiTemp">--</div></div>
+    <div class="card"><div class="kpi-lbl">Progress</div><div class="kpi-val" id="kpiPct">0%</div></div>
+    <div class="card"><div class="kpi-lbl">Hard Crashes</div><div class="kpi-val" id="kpiCrash">0</div></div>
+    <div class="card"><div class="kpi-lbl">SMCA Errors</div><div class="kpi-val" id="kpiSmca">0</div></div>
+  </div>
+
+  <div class="card">
+    <div class="btns">
+      <select id="profSel">
+        <option value="Express">Express (~25m)</option>
+        <option value="Standard" selected>Standard (~2h)</option>
+        <option value="Overnight">Overnight (~8h)</option>
+        <option value="FullWeek">FullWeek</option>
+      </select>
+      <button class="primary" onclick="act('start',true)">Start Fresh</button>
+      <button onclick="act('resume')">Resume</button>
+      <button onclick="act('pause')">Pause Run</button>
+      <button onclick="act('ram_gate')">RAM/EXPO Gate</button>
+      <button onclick="act('bench_ab')">A/B Bench</button>
+      <button onclick="act('reset_co')">Reset CO=0</button>
+      <button class="danger" onclick="if(confirm('Reboot directly into UEFI BIOS?'))act('reboot_bios')">Reboot to BIOS</button>
+    </div>
+    <div id="msgLine" style="margin-top:8px;color:var(--acc);font-size:13px;"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 10px 0;">Per-Core Curve Optimizer &amp; Ring-0 Micro-Stretch Matrix</h3>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Eff MHz</th><th>Stretch</th><th>Rough</th><th>Knee</th><th>Deep</th><th>Final CO</th><th>Crashes</th></tr></thead>
+        <tbody id="coreRows"><tr><td colspan="10" style="color:var(--mut)">Waiting for telemetry...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" id="exportCard" style="display:none;">
+    <h3 style="margin:0 0 10px 0;">Exports &amp; Windows / BIOS Transfer</h3>
+    <div class="btns" style="margin-bottom:10px;">
+      <a class="btn" href="/api/export/profile.uvprofile.json" download="undervolty-usb.uvprofile.json">Download .uvprofile.json</a>
+      <button class="primary" onclick="act('upload_cloud')">Generate 8-Char Cloud Code</button>
+      <a class="btn" id="biosUrlBtn" href="/?view=bios" target="_blank">Open Phone BIOS Guide</a>
+    </div>
+    <div id="cloudBox" style="margin-bottom:8px;font-weight:700;color:var(--ok);"></div>
+    <div style="color:var(--mut);font-size:12px;margin-bottom:4px;">Offline Transfer Code (paste into Windows Undervolty):</div>
+    <code class="box" id="uv1Box"></code>
+  </div>
+</div>
+<script>
+let CSRF = {json.dumps(ctx.csrf_token)};
+async function act(action, fresh=false) {{
+  const el = document.getElementById('msgLine');
+  el.textContent = 'Sending ' + action + '...';
+  try {{
+    const r = await fetch('/api/action', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{action, fresh, profile: document.getElementById('profSel').value}})
+    }});
+    const j = await r.json();
+    el.textContent = j.ok ? ('OK: ' + (j.shareCode ? 'Cloud Code ' + j.shareCode : (j.message || action))) : ('Error: ' + (j.message || j.error));
+    poll();
+  }} catch (e) {{ el.textContent = 'Request failed: ' + e; }}
+}}
+async function poll() {{
+  try {{
+    const r = await fetch('/api/status', {{cache:'no-store'}});
+    const d = await r.json();
+    if (d.csrfToken) CSRF = d.csrfToken;
+    document.getElementById('syncPill').textContent = 'Live • ' + (d.lanIp || 'local');
+    const nv = d.nvmeMountedCount || 0;
+    const np = document.getElementById('nvmePill');
+    np.textContent = nv === 0 ? '0 NVMe Mounted (Safe)' : (nv + ' NVMe Mounted');
+    np.className = 'pill ' + (nv === 0 ? 'ok' : 'warn');
+
+    const hw = d.hardware || {{}};
+    const pl = d.platform || {{}};
+    document.getElementById('cpuTitle').textContent = hw.cpuName || hw.name || 'AMD Ryzen AM5';
+    document.getElementById('platLine').textContent =
+      (pl.scalingDriver || 'amd-pstate') + ' • EPP=' + (pl.epp || 'perf') +
+      (pl.amd3dVcacheMode ? (' • V-Cache=' + pl.amd3dVcacheMode) : '') +
+      (pl.isolatedCpus ? (' • isolcpus=' + pl.isolatedCpus) : '');
+
+    const t = d.telemetry || {{}};
+    document.getElementById('kpiTemp').textContent = (t.tctlC != null ? t.tctlC.toFixed(1)+'°C' : '--') +
+      (t.ccd0C != null ? (' / ' + t.ccd0C.toFixed(0)) : '') + (t.ccd1C != null ? (' / ' + t.ccd1C.toFixed(0)) : '');
+    document.getElementById('kpiSmca').textContent = String(t.smcaEvents || 0);
+
+    const st = d.state;
+    if (st) {{
+      document.getElementById('statusPill').textContent = st.status || 'IDLE';
+      const pct = (st.progress && st.progress.percentComplete) || 0;
+      document.getElementById('progBar').style.width = pct + '%';
+      document.getElementById('kpiPct').textContent = pct.toFixed(0) + '%';
+      document.getElementById('stageLabel').textContent = (st.progress && st.progress.activeStageLabel) || '';
+      const crashes = (st.crashHistory || []).filter(e => e.type === 'HARD_CRASH').length;
+      document.getElementById('kpiCrash').textContent = String(crashes);
+
+      const cores = st.cores || {{}};
+      const keys = Object.keys(cores).sort((a,b) => Number(a)-Number(b));
+      document.getElementById('coreRows').innerHTML = keys.map(k => {{
+        const c = cores[k];
+        const sp = c.lastStretchPpm != null ? ((c.lastStretchPpm/10000).toFixed(2)+'%') : '--';
+        return '<tr><td>Core '+k+'</td><td>CCD '+c.ccd+'</td><td>'+c.cppcPerfRank+'</td><td>'+(c.lastEffectiveMhz?c.lastEffectiveMhz.toFixed(0):'--')+'</td><td>'+sp+'</td><td>'+(c.roughLimit??'—')+'</td><td>'+(c.perfKnee??'—')+'</td><td>'+(c.deepIsolatedLimit??'—')+'</td><td><b>'+(c.finalRecommendedCo??'—')+'</b></td><td>'+(c.hardCrashes||0)+'</td></tr>';
+      }}).join('');
+
+      const ex = st.exports || {{}};
+      if (ex.uv1Code || st.status === 'COMPLETED') {{
+        document.getElementById('exportCard').style.display = 'block';
+        document.getElementById('uv1Box').textContent = ex.uv1Code || '';
+        if (ex.biosQrUrl) document.getElementById('biosUrlBtn').href = ex.biosQrUrl;
+        if (ex.cloudShareCode) document.getElementById('cloudBox').textContent = 'Cloud Transfer Code: ' + ex.cloudShareCode;
+      }}
+    }}
+  }} catch (e) {{
+    document.getElementById('syncPill').textContent = 'Reconnecting...';
+  }}
+}}
+poll();
+setInterval(poll, 2500);
+</script>
+</body></html>"""
+
+
+def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
+    st = ctx.read_state() or {}
+    hw = st.get("hardware") or {}
+    cores = st.get("cores") or {}
+    guide = get_vendor_bios_guide(hw.get("mbVendor", ""), hw.get("mbName", ""))
+    offsets = []
+    rows = []
+    for k in sorted(cores.keys(), key=int):
+        c = cores[k]
+        fin = c.get("finalRecommendedCo")
+        if fin is not None:
+            offsets.append(int(fin))
+            bios_val = f"Negative {abs(int(fin))}" if int(fin) <= 0 else f"Positive {int(fin)}"
+        else:
+            bios_val = "Pending"
+        rows.append(f"<tr><td>Core {k}</td><td>CCD {c.get('ccd',0)}</td><td><b>{html.escape(bios_val)}</b></td></tr>")
+
+    qr_svg = ""
+    bios_url = ""
+    if offsets:
+        bios_url = build_bios_cheat_url(offsets, mb_vendor=hw.get("mbVendor", ""), cpu_name=hw.get("cpuName", ""))
+        qr_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Undervolty USB — BIOS Pocket Guide</title>
+<style>
+body{{margin:0;background:#090d1a;color:#e8eefc;font-family:system-ui,-apple-system,sans-serif;padding:14px;}}
+.wrap{{max-width:640px;margin:0 auto;}} .card{{background:#131b31;border:1px solid #243259;border-radius:12px;padding:14px;margin-bottom:12px;}}
+table{{width:100%;border-collapse:collapse;}} th,td{{padding:8px;border-bottom:1px solid #243259;text-align:left;}}
+a{{color:#38bdf8;}}
+</style></head><body><div class="wrap">
+<div class="card"><a href="/">&larr; Back to Control Center</a>
+<h1 style="margin:8px 0 4px 0;font-size:20px;">UEFI BIOS Pocket Guide ({html.escape(guide['vendor'])})</h1>
+<p style="margin:4px 0;"><b>CPU:</b> {html.escape(str(hw.get('cpuName','AMD Ryzen AM5')))}</p>
+<p style="margin:4px 0;"><b>Enter BIOS:</b> {html.escape(guide['entryKey'])}</p>
+<p style="margin:4px 0;"><b>Curve Optimizer Path:</b> {html.escape(guide['coPath'])}</p></div>
+<div class="card"><table><thead><tr><th>Core</th><th>CCD</th><th>BIOS Entry</th></tr></thead>
+<tbody>{"".join(rows) if rows else "<tr><td colspan='3'>No completed tune yet.</td></tr>"}</tbody></table></div>
+{f"<div class='card' style='text-align:center;'><h3>Scan on Phone</h3>{qr_svg}<p style='word-break:break-all;font-size:12px;'>{html.escape(bios_url)}</p></div>" if qr_svg else ""}
+</div></body></html>"""
+
+
+def make_handler(ctx: ControlCenterContext):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, status: int, content_type: str, body: bytes, extra: Optional[Dict[str, str]] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/health":
+                self._send(200, "application/json; charset=utf-8", b'{"ok":true,"service":"undervolty-usb-web"}')
+                return
+
+            if parsed.path == "/api/status":
+                payload = json.dumps(ctx.get_status_payload()).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", payload)
+                return
+
+            if parsed.path == "/api/export/profile.uvprofile.json":
+                st = ctx.read_state()
+                if not st or st.get("status") != "COMPLETED":
+                    self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NO_COMPLETED_PROFILE"}')
+                    return
+                prof = build_uvprofile_object(st)
+                raw = json.dumps(prof, indent=2).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", raw,
+                           {"Content-Disposition": f'attachment; filename="{prof["id"]}.uvprofile.json"'})
+                return
+
+            if parsed.path in ("/", "/index.html"):
+                if (qs.get("view") or [""])[0].lower() == "bios":
+                    self._send(200, "text/html; charset=utf-8", render_ssr_bios_html(ctx).encode("utf-8"))
+                else:
+                    self._send(200, "text/html; charset=utf-8", render_spa_html(ctx).encode("utf-8"))
+                return
+
+            self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/api/action":
+                self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
+                return
+
+            token = self.headers.get("X-Undervolty-Csrf", "")
+            if not secrets.compare_digest(token, ctx.csrf_token):
+                self._send(403, "application/json; charset=utf-8", b'{"ok":false,"error":"CSRF_INVALID"}')
+                return
+
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > 16384:
+                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"BAD_BODY_LENGTH"}')
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"INVALID_JSON"}')
+                return
+
+            res = ctx.handle_action(body if isinstance(body, dict) else {})
+            self._send(200 if res.get("ok") else 400, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+
+    return Handler
+
+
+class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_server(data_root: str, host: str = "0.0.0.0", port: int = 8484,
+                  hwctl_bin: str = "/usr/local/bin/uv-hwctl",
+                  orchestrator_script: str = "/opt/undervolty/app/undervolty_orchestrator.py",
+                  simulate: bool = False):
+    ctx = ControlCenterContext(data_root=data_root, hwctl_bin=hwctl_bin,
+                               orchestrator_script=orchestrator_script, simulate=simulate)
+    srv = ReusableThreadingHTTPServer((host, port), make_handler(ctx))
+    return srv, ctx
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Undervolty USB Mobile LAN/Wi-Fi Control Center")
+    parser.add_argument("--data-root", default="/mnt/usb/undervolty")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8484)
+    parser.add_argument("--hwctl", default="/usr/local/bin/uv-hwctl")
+    parser.add_argument("--orchestrator", default="/opt/undervolty/app/undervolty_orchestrator.py")
+    parser.add_argument("--simulate", action="store_true")
+    args = parser.parse_args()
+
+    pin_to_housekeeping_cpu()
+    srv, _ctx = create_server(args.data_root, args.host, args.port, args.hwctl, args.orchestrator, args.simulate)
+    print(f"[undervolty-web] listening on http://{args.host}:{args.port} (data={args.data_root})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

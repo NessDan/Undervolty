@@ -2,8 +2,17 @@
 bin/
 obj/
 dist/
+usb-os/dist/
 src/**/bin/
 src/**/obj/
+*.iso
+*.img
+*.ko
+*.mod
+*.mod.c
+*.o
+Module.symvers
+modules.order
 
 # Downloaded / staged third-party binaries & drivers
 vendor/
@@ -31,3 +40,5 @@ Thumbs.db
 .cloudflare/
 .wrangler/
 node_modules/
+__pycache__/
+*.pyc

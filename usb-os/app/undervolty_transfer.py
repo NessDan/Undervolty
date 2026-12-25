@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Undervolty USB <-> Windows Undervolty Profile Exporter, Offline UV1 Transfer Codec,
+Opt-In 8-Char Cloud Transfer Code Uploader, and Offline BIOS Reports.
+
+100% schema-compatible with:
+  - scripts/lib/ProfileVault.ps1 (UV1:... raw-deflate Base64URL, .uvprofile.json v1, state.json v2)
+  - cloud/undervolty-telemetry/src/index.mjs (POST /api/v1/vault/share)
+  - cloud/undervolty-telemetry/src/biosPage.mjs (GET /b?...)
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import html
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+import zlib
+from typing import Any, Dict, List, Optional, Tuple
+
+from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
+
+DEFAULT_CLOUD_ORIGIN = "https://undervolty-api.undervolty.workers.dev"
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def sanitize_slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    s = s[:63].strip("-")
+    if not s or not re.match(r"^[a-z0-9][a-z0-9\-]{0,62}$", s):
+        return "undervolty-usb-tune"
+    return s
+
+
+def sanitize_no_paths(text: str, max_len: int = 240) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", str(text or "")).strip()
+    s = re.sub(r"[A-Za-z]:[\\/][^\s\"'<>|]+", "[path]", s)
+    s = re.sub(r"\\\\[^\s\"'<>|]+", "[path]", s)
+    s = re.sub(r"/(?:Users|home)/[^\s\"'<>|]+", "[path]", s)
+    return s[:max_len].strip()
+
+
+def normalize_curve_shaper_spec(spec: str) -> str:
+    parts: List[str] = []
+    for seg in (spec or "").strip().split(";"):
+        m = re.match(r"^(min|low|med|high|max)\s*:\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)$", seg.strip(), re.I)
+        if not m:
+            continue
+        t = m.group(1).lower()
+        lo = max(-30, min(30, int(m.group(2))))
+        md = max(-30, min(30, int(m.group(3))))
+        hi = max(-30, min(30, int(m.group(4))))
+        if lo or md or hi:
+            parts.append(f"{t}:{lo},{md},{hi}")
+    return ";".join(parts)
+
+
+def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, str]:
+    v = (mb_vendor or "").upper()
+    m = (mb_name or "").upper()
+    if "ASUS" in v or any(k in m for k in ("ROG", "TUF", "STRIX", "CROSSHAIR", "PROART", "PRIME")):
+        return {
+            "vendor": "ASUS",
+            "entryKey": "Del or F2 -> F7 (Advanced Mode)",
+            "pboPath": "Ai Tweaker -> Precision Boost Overdrive",
+            "coPath": "Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer",
+            "csPath": "Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper",
+            "saveKey": "F10",
+        }
+    if "MSI" in v or "MICRO-STAR" in v or any(k in m for k in ("TOMAHAWK", "CARBON", "MORTAR", "GODLIKE", "MAG", "MPG", "MEG")):
+        return {
+            "vendor": "MSI",
+            "entryKey": "Del -> F7 (Advanced Mode)",
+            "pboPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive",
+            "coPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Optimizer",
+            "csPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Shaper",
+            "saveKey": "F10",
+        }
+    if "GIGABYTE" in v or "AORUS" in m or "AERO" in m or "EAGLE" in m:
+        return {
+            "vendor": "Gigabyte",
+            "entryKey": "Del -> F2 (Advanced Mode)",
+            "pboPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive",
+            "coPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Optimizer",
+            "csPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Shaper",
+            "saveKey": "F10",
+        }
+    if "ASROCK" in v or any(k in m for k in ("TAICHI", "STEEL LEGEND", "PHANTOM GAMING", "RIPTIDE", "NOVA")):
+        return {
+            "vendor": "ASRock",
+            "entryKey": "F2 or Del -> F6 (Advanced Mode)",
+            "pboPath": "OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive",
+            "coPath": "OC Tweaker -> AMD Overclocking -> PBO -> Curve Optimizer",
+            "csPath": "OC Tweaker -> AMD Overclocking -> PBO -> Curve Shaper",
+            "saveKey": "F10",
+        }
+    return {
+        "vendor": "Generic AM5",
+        "entryKey": "Del or F2 -> Advanced Mode",
+        "pboPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive",
+        "coPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer",
+        "csPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Shaper",
+        "saveKey": "F10",
+    }
+
+
+def extract_final_co_list(state: Dict[str, Any]) -> List[int]:
+    hw = state.get("hardware") or {}
+    cores = state.get("cores") or {}
+    phys = int(hw.get("physicalCores") or len(cores))
+    buf = int(state.get("safetyBufferCo", 2))
+    co_max = int(hw.get("coMax", 5))
+    out: List[int] = []
+    for i in range(phys):
+        c = cores.get(str(i))
+        if not isinstance(c, dict):
+            raise ValueError(f"Missing core {i} in state")
+        val = c.get("finalRecommendedCo")
+        if val is None:
+            val = c.get("discoveredFinalCo")
+        if val is None and c.get("combinedLimit") is not None:
+            val = min(co_max, int(c["combinedLimit"]) + buf)
+        if val is None and c.get("deepIsolatedLimit") is not None:
+            val = min(co_max, int(c["deepIsolatedLimit"]) + buf)
+        if val is None:
+            raise ValueError(f"Core {i} has no verified CO offset")
+        out.append(max(-50, min(30, int(val))))
+    return out
+
+
+def encode_uv1_transfer_code(
+    state: Dict[str, Any],
+    name: str = "",
+    notes: str = "",
+) -> str:
+    """Encode state into exact Windows Undervolty UV1:<base64url(raw_deflate(json))> format."""
+    status = str(state.get("status", ""))
+    if status.startswith("ABORTED"):
+        raise ValueError(f"Cannot encode aborted state ({status})")
+
+    co_list = extract_final_co_list(state)
+    hw = state.get("hardware") or {}
+    pbo = state.get("pboEnvelope") or {}
+    cs = state.get("curveShaper") or {}
+
+    cpu_name = sanitize_no_paths(hw.get("cpuName") or "AMD Ryzen AM5", 96)
+    cpuid = sanitize_no_paths(hw.get("cpuid") or "", 24)
+    bclk = round(float(state.get("bclkMhz") or hw.get("bclkMhz") or 100.0), 3)
+    tp = sanitize_no_paths(state.get("profileName") or "Standard", 32)
+    sb = max(0, min(15, int(state.get("safetyBufferCo", 2))))
+    avg_co = round(sum(co_list) / len(co_list), 1)
+    clean_name = sanitize_no_paths(name or f"USB {tp} (Avg CO {avg_co:.1f})", 80)
+    clean_notes = sanitize_no_paths(notes or state.get("notes") or "Tuned via Undervolty USB Layer-0 Appliance", 240)
+    pm = sanitize_no_paths(pbo.get("selectedName") or "BIOS_Current", 40)
+    ppt = int(pbo["ppt"]) if pbo.get("ppt") and int(pbo["ppt"]) > 0 else None
+    fm = int(pbo["fmaxMhz"]) if pbo.get("fmaxMhz") and int(pbo["fmaxMhz"]) > 0 else (
+        int(hw["initialFmaxMhz"]) if hw.get("initialFmaxMhz") and int(hw["initialFmaxMhz"]) > 0 else None
+    )
+    cs_spec = normalize_curve_shaper_spec(cs.get("spec") or "")
+
+    payload = {
+        "v": 1,
+        "n": clean_name,
+        "cpu": cpu_name,
+        "id": cpuid,
+        "pc": len(co_list),
+        "b": bclk,
+        "tp": tp,
+        "sb": sb,
+        "pm": pm,
+        "ppt": ppt,
+        "fm": fm,
+        "nt": clean_notes,
+        "cs": cs_spec,
+        "co": co_list,
+    }
+    compact_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    # Raw DEFLATE (wbits=-15) matches .NET System.IO.Compression.DeflateStream!
+    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+    compressed = compressor.compress(compact_json) + compressor.flush()
+    b64url = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"UV1:{b64url}"
+
+
+def decode_uv1_transfer_code(code: str) -> Dict[str, Any]:
+    """Decode and validate a UV1:... offline transfer code."""
+    s = re.sub(r"\s+", "", (code or "").strip().strip('"').strip("'"))
+    if not s.upper().startswith("UV1:"):
+        raise ValueError("Missing UV1: prefix")
+    b64url = s[4:]
+    pad = "=" * ((4 - len(b64url) % 4) % 4)
+    raw = base64.urlsafe_b64decode(b64url + pad)
+    decompressed = zlib.decompress(raw, wbits=-15, bufsize=65536)
+    if len(decompressed) > 65536:
+        raise ValueError("Payload exceeds 64 KB safety limit")
+    doc = json.loads(decompressed.decode("utf-8"))
+    if doc.get("v") != 1 or not isinstance(doc.get("co"), list) or not doc["co"]:
+        raise ValueError("Invalid UV1 payload schema")
+    return doc
+
+
+def build_uvprofile_object(
+    state: Dict[str, Any],
+    name: str = "",
+    notes: str = "",
+) -> Dict[str, Any]:
+    """Build a 100% Windows Undervolty .uvprofile.json (schemaVersion 1) object."""
+    co_list = extract_final_co_list(state)
+    hw = state.get("hardware") or {}
+    pbo = state.get("pboEnvelope") or {}
+    cores = state.get("cores") or {}
+    fin_bench = state.get("finalBench") or {}
+    ac = fin_bench.get("allCoreBench") or {}
+
+    phys = len(co_list)
+    avg_co = round(sum(co_list) / phys, 1)
+    min_co = min(co_list)
+    max_co = max(co_list)
+    co_summary = ",".join(f"{i}:{co_list[i]}" for i in range(phys))
+    vec_parts = []
+    has_cppc = False
+    for i in range(phys):
+        ce = cores.get(str(i)) or {}
+        cppc = int(ce.get("cppcPerfRank") or 0)
+        if cppc > 0:
+            has_cppc = True
+        vec_parts.append(f"{int(ce.get('ccd', 0))}:{int(ce.get('physicalSlot', i))}:{cppc}")
+    silicon_vec = ",".join(vec_parts) if has_cppc else ""
+
+    tp = str(state.get("profileName") or "Standard")
+    clean_name = sanitize_no_paths(name or f"Undervolty USB: {tp} (Avg CO {avg_co:.1f})", 80)
+    clean_notes = sanitize_no_paths(notes or state.get("notes") or "Discovered cleanly in Undervolty USB RAM-boot appliance.", 500)
+    bclk = round(float(state.get("bclkMhz") or hw.get("bclkMhz") or 100.0), 3)
+    slug = sanitize_slug(clean_name)
+
+    return {
+        "schemaVersion": 1,
+        "id": slug,
+        "name": clean_name,
+        "notes": clean_notes,
+        "bclkMhz": bclk,
+        "savedUtc": utc_now_iso(),
+        "cloudSyncedUtc": None,
+        "cpuName": str(hw.get("cpuName") or "AMD Ryzen AM5"),
+        "cpuid": str(hw.get("cpuid") or ""),
+        "physicalCores": phys,
+        "ccds": int(hw.get("ccds") or (2 if phys > 8 else 1)),
+        "isX3d": bool(hw.get("isX3d", False)),
+        "siliconVector": silicon_vec,
+        "tuningProfile": tp,
+        "avgCo": avg_co,
+        "minCo": min_co,
+        "maxCo": max_co,
+        "coSummary": co_summary,
+        "pboMode": str(pbo.get("selectedName") or "BIOS_Current"),
+        "pboPpt": pbo.get("ppt"),
+        "pboTdc": pbo.get("tdc"),
+        "pboEdc": pbo.get("edc"),
+        "fmaxMhz": pbo.get("fmaxMhz") or hw.get("initialFmaxMhz"),
+        "allCoreOpsPerSec": ac.get("totalScoreOpsPerSec"),
+        "ycMultiSec": (fin_bench.get("ycruncherMulti") or {}).get("computeTimeSec"),
+        "peakTempC": ac.get("peakTempC"),
+        "lotteryTier": (state.get("siliconLottery") or {}).get("tier", ""),
+        "lotteryPercentile": (state.get("siliconLottery") or {}).get("percentile"),
+        "state": state,
+    }
+
+
+def upload_cloud_transfer_code(
+    state: Dict[str, Any],
+    profile_label: str = "",
+    notes: str = "",
+    origin: str = DEFAULT_CLOUD_ORIGIN,
+    timeout_sec: int = 12,
+) -> Dict[str, Any]:
+    """Opt-in upload to Cloudflare /api/v1/vault/share -> returns 8-char XXXX-XXXX code."""
+    prof = build_uvprofile_object(state, name=profile_label, notes=notes)
+    hw = state.get("hardware") or {}
+    pbo = state.get("pboEnvelope") or {}
+    cs = state.get("curveShaper") or {}
+    cores_map = state.get("cores") or {}
+    cores_arr = []
+    for i in range(prof["physicalCores"]):
+        ce = cores_map.get(str(i)) or {}
+        fin = int(ce.get("finalRecommendedCo", 0))
+        cores_arr.append({
+            "logicalCore": i,
+            "physicalSlot": int(ce.get("physicalSlot", i)),
+            "ccd": int(ce.get("ccd", 0)),
+            "cppcPerfRank": int(ce.get("cppcPerfRank", 0)),
+            "discoveredFinalCo": int(ce.get("discoveredFinalCo", fin)),
+            "userAdjustCo": int(ce.get("userAdjustCo", 0)),
+            "finalRecommendedCo": fin,
+        })
+
+    body = {
+        "profileSlug": prof["id"],
+        "profileLabel": prof["name"],
+        "notes": prof["notes"],
+        "cpuName": prof["cpuName"],
+        "cpuid": prof["cpuid"],
+        "physicalCores": prof["physicalCores"],
+        "ccds": prof["ccds"],
+        "isX3d": prof["isX3d"],
+        "siliconVector": prof["siliconVector"],
+        "tuningProfile": prof["tuningProfile"],
+        "avgFinalCo": prof["avgCo"],
+        "coSummary": prof["coSummary"],
+        "bclkMhz": prof["bclkMhz"],
+        "pboMode": prof["pboMode"],
+        "pboPpt": prof["pboPpt"],
+        "pboTdc": prof["pboTdc"],
+        "pboEdc": prof["pboEdc"],
+        "pboFmaxMhz": prof["fmaxMhz"],
+        "pboScalar": pbo.get("scalar", 1),
+        "mbVendor": hw.get("mbVendor") or "",
+        "mbName": hw.get("mbName") or "",
+        "effectiveMaxTempC": hw.get("effectiveMaxTempC", 90.0),
+        "safetyBufferCo": state.get("safetyBufferCo", 2),
+        "curveShaperSpec": cs.get("spec") or "",
+        "cores": cores_arr,
+    }
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        f"{origin.rstrip('/')}/api/v1/vault/share",
+        data=raw,
+        headers={"Content-Type": "application/json", "User-Agent": "Undervolty-USB/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"HTTP {e.code}", "detail": e.read().decode("utf-8", "replace")[:200]}
+    except Exception as e:
+        return {"ok": False, "error": "NETWORK_ERROR", "detail": str(e)}
+
+
+def save_atomic_fsync(path: str, content: bytes) -> None:
+    """Write atomically with file + parent-directory fsync (crash-safe on USB FAT32/exFAT)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, content)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        dfd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def export_all_usb_artifacts(
+    data_root: str,
+    state: Dict[str, Any],
+    share_code: str = "",
+) -> Dict[str, str]:
+    """Export all Windows-compatible profiles, transfer codes, QR codes, and reports to USB."""
+    prof_dir = os.path.join(data_root, "profiles")
+    exp_dir = os.path.join(data_root, "exports")
+    rep_dir = os.path.join(data_root, "reports")
+    for d in (prof_dir, exp_dir, rep_dir):
+        os.makedirs(d, exist_ok=True)
+
+    outputs: Dict[str, str] = {}
+    status = str(state.get("status", ""))
+    hw = state.get("hardware") or {}
+    pbo = state.get("pboEnvelope") or {}
+    cs = state.get("curveShaper") or {}
+    guide = get_vendor_bios_guide(hw.get("mbVendor", ""), hw.get("mbName", ""))
+
+    co_list: List[int] = []
+    uv1_code = ""
+    bios_url = ""
+    bios_svg = ""
+
+    if not status.startswith("ABORTED"):
+        try:
+            co_list = extract_final_co_list(state)
+            prof = build_uvprofile_object(state)
+            prof_path = os.path.join(prof_dir, f"{prof['id']}.uvprofile.json")
+            save_atomic_fsync(prof_path, json.dumps(prof, indent=2).encode("utf-8"))
+            outputs["profilePath"] = prof_path
+
+            uv1_code = encode_uv1_transfer_code(state, name=prof["name"])
+            uv1_path = os.path.join(exp_dir, "transfer_code.txt")
+            save_atomic_fsync(uv1_path, (uv1_code + "\n").encode("utf-8"))
+            outputs["transferCodePath"] = uv1_path
+            outputs["uv1Code"] = uv1_code
+
+            bios_url = build_bios_cheat_url(
+                core_offsets=co_list,
+                mb_vendor=hw.get("mbVendor", ""),
+                thermal_cap_c=int(round(float(hw.get("effectiveMaxTempC", 90)))),
+                pbo_ppt=pbo.get("ppt"),
+                bclk_mhz=state.get("bclkMhz", 100.0),
+                cpu_name=hw.get("cpuName", ""),
+                curve_shaper_spec=cs.get("spec", ""),
+                profile_label=prof["name"],
+                share_code=share_code,
+            )
+            url_path = os.path.join(exp_dir, "bios_qr_url.txt")
+            save_atomic_fsync(url_path, (bios_url + "\n").encode("utf-8"))
+            outputs["biosQrUrl"] = bios_url
+
+            bios_svg = render_svg(encode_qr(bios_url), quiet=2, cell_px=5)
+            svg_path = os.path.join(exp_dir, "bios_qr.svg")
+            save_atomic_fsync(svg_path, bios_svg.encode("utf-8"))
+            outputs["biosQrSvgPath"] = svg_path
+        except Exception:
+            pass
+
+    if share_code:
+        sc_path = os.path.join(exp_dir, "cloud_transfer_code.txt")
+        save_atomic_fsync(sc_path, (share_code + "\n").encode("utf-8"))
+        outputs["cloudCodePath"] = sc_path
+
+    # Markdown report + plain BIOS cheat-sheet + offline HTML dashboard
+    md_path = os.path.join(rep_dir, "FINAL_REPORT.md")
+    txt_path = os.path.join(rep_dir, "BIOS_CHEAT_SHEET.txt")
+    html_path = os.path.join(rep_dir, "dashboard.html")
+
+    ab = _compute_ab_deltas(state)
+    md_lines = [
+        "# Undervolty USB — Layer-0 AM5 Per-Core Undervolt Report",
+        "",
+        f"- **Generated (UTC):** {utc_now_iso()}",
+        f"- **Status:** `{status}` | **Profile:** `{state.get('profileName', 'Standard')}` | **Safety Buffer:** `+{state.get('safetyBufferCo', 2)}`",
+        f"- **CPU:** {hw.get('cpuName', 'AMD Ryzen AM5')} (`{hw.get('archGeneration', 'AM5')}` / `{hw.get('codeName', '')}`, {hw.get('physicalCores', 0)}C, {hw.get('ccds', 1)} CCD, CPUID `{hw.get('cpuid', '')}`)",
+        f"- **Motherboard:** {hw.get('mbVendor', '')} {hw.get('mbName', '')} (BIOS `{hw.get('biosVersion', 'N/A')}` | Guide: **{guide['vendor']}**)",
+        f"- **NVMe Protection:** RAM-resident Layer-0 Linux (`0` internal NVMe/Windows drives mounted)",
+        f"- **Hard Crashes Recovered:** {sum(1 for e in state.get('crashHistory', []) if e.get('type') == 'HARD_CRASH')}",
+        "",
+        "## 1. Per-Core Curve Optimizer Table (Enter in UEFI BIOS)",
+        "",
+        "| Core | CCD | Slot | CPPC | Rough | Stretch Knee | Deep | Combined | **Final CO** | BIOS Entry | Crashes |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+    ]
+    txt_lines = [
+        "==============================================================",
+        "  UNDERVOLTY USB — AM5 UEFI BIOS POCKET CHEAT SHEET",
+        "==============================================================",
+        f"CPU:        {hw.get('cpuName', 'AMD Ryzen AM5')}",
+        f"Board:      {guide['vendor']} ({hw.get('mbName', '')})",
+        f"BIOS Key:   {guide['entryKey']}",
+        f"PBO Path:   {guide['pboPath']}",
+        f"CO Path:    {guide['coPath']}",
+        f"Save & Exit:{guide['saveKey']}",
+        "--------------------------------------------------------------",
+    ]
+    cores_map = state.get("cores") or {}
+    for i in range(int(hw.get("physicalCores", len(cores_map)))):
+        c = cores_map.get(str(i)) or {}
+        fin = c.get("finalRecommendedCo")
+        bios_entry = "Unverified" if fin is None else (f"Negative {abs(int(fin))}" if int(fin) <= 0 else f"Positive {int(fin)}")
+        md_lines.append(
+            f"| Core {i} | CCD {c.get('ccd', 0)} | {c.get('physicalSlot', i)} | {c.get('cppcPerfRank', 0)} | "
+            f"{c.get('roughLimit', '—')} | {c.get('perfKnee', '—')} | {c.get('deepIsolatedLimit', '—')} | "
+            f"{c.get('combinedLimit', '—')} | **{fin if fin is not None else '—'}** | {bios_entry} | {c.get('hardCrashes', 0)} |"
+        )
+        txt_lines.append(f"  Core {i:2d} (CCD {c.get('ccd', 0)}): {bios_entry:<14s}  [CO = {fin}]")
+
+    if cs.get("tuned") and cs.get("spec"):
+        md_lines.extend(["", "## 2. Zen 5 Curve Shaper", "", f"- **Spec:** `{cs['spec']}`", f"- **BIOS Path:** {guide['csPath']}"])
+        txt_lines.extend(["--------------------------------------------------------------", f"Curve Shaper: {cs['spec']}", f"CS Path:      {guide['csPath']}"])
+
+    if ab:
+        md_lines.extend([
+            "",
+            "## 3. A/B Benchmark Summary (Stock CO=0 vs Tuned)",
+            "",
+            f"- **All-Core Throughput:** `{ab['baseAllCoreOps']:.0f}` -> `{ab['finalAllCoreOps']:.0f}` ops/s (**{ab['allCoreDeltaPct']:+.2f}%**)",
+            f"- **Peak Temperature:** `{ab['baseTempC']:.1f}°C` -> `{ab['finalTempC']:.1f}°C` (**{ab['tempDeltaC']:+.1f}°C**)",
+            f"- **Avg Effective Clock:** `{ab['baseEffMhz']:.0f} MHz` -> `{ab['finalEffMhz']:.0f} MHz` (**{ab['effMhzDelta']:+.0f} MHz**)",
+        ])
+        txt_lines.extend([
+            "--------------------------------------------------------------",
+            f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Temp Delta: {ab['tempDeltaC']:+.1f} C",
+        ])
+
+    if uv1_code:
+        md_lines.extend(["", "## 4. Transfer to Windows Undervolty or Phone", "", f"- **Offline Transfer Code (`UV1`):** `{uv1_code}`", f"- **Phone BIOS Cheat-Sheet URL:** {bios_url}"])
+        txt_lines.extend(["--------------------------------------------------------------", f"UV1 Code:   {uv1_code}", f"Phone BIOS: {bios_url}"])
+    if share_code:
+        md_lines.append(f"- **Cloud Transfer Code (8-char):** `{share_code}`")
+        txt_lines.append(f"Cloud Code: {share_code}")
+
+    save_atomic_fsync(md_path, ("\n".join(md_lines) + "\n").encode("utf-8"))
+    save_atomic_fsync(txt_path, ("\n".join(txt_lines) + "\n").encode("utf-8"))
+    outputs["markdownReportPath"] = md_path
+    outputs["biosTextPath"] = txt_path
+
+    # Self-contained offline HTML dashboard
+    rows_html = []
+    for i in range(int(hw.get("physicalCores", len(cores_map)))):
+        c = cores_map.get(str(i)) or {}
+        fin = c.get("finalRecommendedCo")
+        bios_entry = "Unverified" if fin is None else (f"Negative {abs(int(fin))}" if int(fin) <= 0 else f"Positive {int(fin)}")
+        rows_html.append(
+            f"<tr><td>Core {i}</td><td>CCD {c.get('ccd',0)}</td><td>{c.get('cppcPerfRank',0)}</td>"
+            f"<td><b>{fin if fin is not None else '—'}</b></td><td>{html.escape(bios_entry)}</td>"
+            f"<td>{c.get('hardCrashes',0)}</td></tr>"
+        )
+    ab_html = ""
+    if ab:
+        ab_html = (
+            f"<div class='card'><h2>A/B Benchmark Summary</h2>"
+            f"<p>All-Core Throughput: <b>{ab['allCoreDeltaPct']:+.2f}%</b> | "
+            f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> | "
+            f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b></p></div>"
+        )
+    qr_html = f"<div class='card'><h2>Phone BIOS Cheat-Sheet QR</h2>{bios_svg}<p><small>{html.escape(bios_url)}</small></p></div>" if bios_svg else ""
+    uv1_html = f"<div class='card'><h2>Windows Import Code (UV1)</h2><code>{html.escape(uv1_code)}</code></div>" if uv1_code else ""
+    doc_html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Undervolty USB Report</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;background:#0b1020;color:#e8eefc;margin:0;padding:20px;}}
+.wrap{{max-width:960px;margin:0 auto;}} .card{{background:#141b33;border:1px solid #26335c;border-radius:12px;padding:16px;margin-bottom:16px;}}
+h1,h2{{margin-top:0;color:#7dd3fc;}} table{{width:100%;border-collapse:collapse;}} th,td{{padding:8px 10px;border-bottom:1px solid #26335c;text-align:left;}}
+code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-radius:8px;color:#86efac;}}
+</style></head><body><div class="wrap">
+<div class="card"><h1>Undervolty USB — AM5 Report</h1>
+<p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}</p>
+<p><b>BIOS CO Path:</b> {html.escape(guide['coPath'])}</p></div>
+{ab_html}
+<div class="card"><h2>Per-Core Curve Optimizer</h2><table><thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Final CO</th><th>BIOS Entry</th><th>Crashes</th></tr></thead>
+<tbody>{"".join(rows_html)}</tbody></table></div>
+{qr_html}{uv1_html}
+</div></body></html>"""
+    save_atomic_fsync(html_path, doc_html.encode("utf-8"))
+    outputs["htmlReportPath"] = html_path
+    return outputs
+
+
+def _compute_ab_deltas(state: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    base = state.get("baseline") or {}
+    fin = state.get("finalBench") or {}
+    b_ac = base.get("allCoreBench") or {}
+    f_ac = fin.get("allCoreBench") or {}
+    b_ops = float(b_ac.get("totalScoreOpsPerSec") or 0.0)
+    f_ops = float(f_ac.get("totalScoreOpsPerSec") or 0.0)
+    if b_ops <= 0 or f_ops <= 0:
+        return None
+    b_temp = float(b_ac.get("peakTempC") or 0.0)
+    f_temp = float(f_ac.get("peakTempC") or 0.0)
+    b_eff = float(b_ac.get("effectiveMhz") or 0.0)
+    f_eff = float(f_ac.get("effectiveMhz") or 0.0)
+    return {
+        "baseAllCoreOps": b_ops,
+        "finalAllCoreOps": f_ops,
+        "allCoreDeltaPct": ((f_ops - b_ops) / b_ops) * 100.0,
+        "baseTempC": b_temp,
+        "finalTempC": f_temp,
+        "tempDeltaC": f_temp - b_temp,
+        "baseEffMhz": b_eff,
+        "finalEffMhz": f_eff,
+        "effMhzDelta": f_eff - b_eff,
+    }
