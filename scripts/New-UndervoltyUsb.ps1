@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     1-Click Windows UEFI Bootable USB Creator for Undervolty USB (No Rufus Required).
@@ -7,7 +7,7 @@
     Safely formats a removable USB flash drive (strictly enforcing BusType == 'USB',
     IsSystem == $false, IsBoot == $false so internal NVMe/SATA drives can NEVER be touched!)
     into a dual-partition GPT UEFI layout:
-      - Partition 1 (UVBOOT, FAT32 ESP, 256 MB): UEFI GRUB bootloader + Linux 6.14 kernel + RAM initramfs
+      - Partition 1 (UVBOOT, FAT32 ESP, 256 MB): UEFI GRUB bootloader + Linux 7.0 kernel + RAM initramfs
       - Partition 2 (UVDATA, FAT32, writable):   Crash markers, logs, reports, .uvprofile.json, optional wifi.conf
 
 .EXAMPLE
@@ -58,6 +58,9 @@ $targetDisk = Get-Disk -Number $DiskNumber -ErrorAction Stop
 if ($targetDisk.BusType -ne 'USB' -or $targetDisk.IsSystem -or $targetDisk.IsBoot) {
     throw "SAFETY BLOCK: Disk $DiskNumber ('$($targetDisk.FriendlyName)', BusType=$($targetDisk.BusType), IsSystem=$($targetDisk.IsSystem), IsBoot=$($targetDisk.IsBoot)) is NOT a safe removable USB drive. Aborting!"
 }
+if ($targetDisk.OperationalStatus -ne 'Online' -or $targetDisk.Size -le 0) {
+    throw "USB Disk $DiskNumber ('$($targetDisk.FriendlyName)') reports OperationalStatus='$($targetDisk.OperationalStatus)' and Size=0 ('No Media') — the USB flash controller dropped offline or failed. Unplug/replug the drive or use a healthy USB stick."
+}
 if ($targetDisk.Size -lt 512MB) {
     throw "USB Disk $DiskNumber is too small ($([Math]::Round($targetDisk.Size / 1MB, 1)) MB). Minimum 512 MB required."
 }
@@ -89,8 +92,30 @@ if (-not $isAdmin) {
 }
 
 Write-Host "[1/4] Clearing and initializing Disk $DiskNumber as GPT..." -ForegroundColor Cyan
-Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false
-Initialize-Disk -Number $DiskNumber -PartitionStyle GPT
+$dNow = Get-Disk -Number $DiskNumber -ErrorAction Stop
+if ($dNow.IsOffline)  { Set-Disk -Number $DiskNumber -IsOffline $false }
+if ($dNow.IsReadOnly) { Set-Disk -Number $DiskNumber -IsReadOnly $false }
+$dNow = Get-Disk -Number $DiskNumber -ErrorAction Stop
+if ($dNow.PartitionStyle -ne 'RAW') {
+    $existingParts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue)
+    if ($existingParts.Count -gt 0 -or $dNow.NumberOfPartitions -gt 0) {
+        try {
+            Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
+        } catch {
+            foreach ($ep in @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue)) {
+                Remove-Partition -DiskNumber $DiskNumber -PartitionNumber $ep.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+Update-Disk -Number $DiskNumber -ErrorAction SilentlyContinue
+$dNow = Get-Disk -Number $DiskNumber -ErrorAction Stop
+if ($dNow.PartitionStyle -eq 'RAW') {
+    Initialize-Disk -Number $DiskNumber -PartitionStyle GPT | Out-Null
+} elseif ($dNow.PartitionStyle -ne 'GPT') {
+    Set-Disk -Number $DiskNumber -PartitionStyle GPT | Out-Null
+}
+Update-Disk -Number $DiskNumber -ErrorAction SilentlyContinue
 
 Write-Host "[2/4] Creating UVBOOT (FAT32 UEFI ESP, 256 MB) & UVDATA (FAT32 Writable Persistence)..." -ForegroundColor Cyan
 # Create Partition 1 as Basic Data first so Windows reliably assigns a drive letter for file copy,
@@ -100,9 +125,13 @@ Format-Volume -Partition $pBoot -FileSystem FAT32 -NewFileSystemLabel 'UVBOOT' -
 
 # FAT32 max partition size in Windows Format-Volume is 32 GB
 $availBytes = (Get-Disk -Number $DiskNumber).LargestFreeExtent
-$dataSize = [Math]::Min($availBytes, 31GB)
-$pData = New-Partition -DiskNumber $DiskNumber -Size $dataSize -AssignDriveLetter
+if ($availBytes -le 31GB) {
+    $pData = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+} else {
+    $pData = New-Partition -DiskNumber $DiskNumber -Size 31GB -AssignDriveLetter
+}
 Format-Volume -Partition $pData -FileSystem FAT32 -NewFileSystemLabel 'UVDATA' -Confirm:$false | Out-Null
+Start-Sleep -Milliseconds 500
 
 $pBoot = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber
 $pData = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $pData.PartitionNumber
@@ -121,7 +150,7 @@ if ("$($pBoot.DriveLetter)" -notmatch '^[A-Za-z]$' -or "$($pData.DriveLetter)" -
 $bootRoot = "$($pBoot.DriveLetter):\"
 $dataRoot = "$($pData.DriveLetter):\"
 
-Write-Host "[3/4] Copying UEFI bootloader, Linux 6.14 kernel, and RAM initramfs to $bootRoot..." -ForegroundColor Cyan
+Write-Host "[3/4] Copying UEFI bootloader, Linux 7.0 kernel, and RAM initramfs to $bootRoot..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path (Join-Path $bootRoot 'EFI\BOOT'), (Join-Path $bootRoot 'boot\grub') | Out-Null
 Copy-Item -Path (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI') -Destination (Join-Path $bootRoot 'EFI\BOOT\BOOTX64.EFI') -Force
 Copy-Item -Path (Join-Path $bootStage 'boot\vmlinuz')          -Destination (Join-Path $bootRoot 'boot\vmlinuz') -Force

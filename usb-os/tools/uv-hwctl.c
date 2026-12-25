@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -419,18 +420,71 @@ static int cmd_info(int fd)
 	if (info.ccd1_valid) printf("%.2f", info.ccd1_mc / 1000.0); else printf("null");
 	printf(",\"prochot\":%s},\"cores\":[", info.prochot ? "true" : "false");
 
+	long resolved_cppc[UV_MAX_CORES];
+	long sys_cppc[UV_MAX_CORES];
+	uint32_t min_k_cppc = UINT32_MAX;
+	uint32_t max_k_cppc = 0;
+
+	if (topo.count > UV_MAX_CORES)
+		topo.count = UV_MAX_CORES;
+
+	for (i = 0; i < topo.count; i++) {
+		uint32_t v = topo.cores[i].cppc_highest_perf;
+
+		resolved_cppc[i] = (long)v;
+		sys_cppc[i] = 0;
+		if (v < min_k_cppc)
+			min_k_cppc = v;
+		if (v > max_k_cppc)
+			max_k_cppc = v;
+	}
+	if (topo.count > 0 && (max_k_cppc == 0 || (topo.count > 1 && max_k_cppc <= min_k_cppc))) {
+		long min_sys = LONG_MAX;
+		long max_sys = 0;
+		bool all_sys_valid = true;
+
+		for (i = 0; i < topo.count; i++) {
+			char spath[160];
+			long sv;
+
+			snprintf(spath, sizeof(spath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_highest_perf",
+				 topo.cores[i].os_cpu_primary);
+			sv = read_sysfs_long(spath, 0);
+			if (sv <= 0) {
+				snprintf(spath, sizeof(spath),
+					 "/sys/devices/system/cpu/cpu%u/acpi_cppc/highest_perf",
+					 topo.cores[i].os_cpu_primary);
+				sv = read_sysfs_long(spath, 0);
+			}
+			sys_cppc[i] = sv;
+			if (sv <= 0) {
+				all_sys_valid = false;
+			} else {
+				if (sv < min_sys)
+					min_sys = sv;
+				if (sv > max_sys)
+					max_sys = sv;
+			}
+		}
+		if (all_sys_valid &&
+		    ((topo.count > 1 && max_sys > min_sys) || max_sys > (long)max_k_cppc)) {
+			for (i = 0; i < topo.count; i++)
+				resolved_cppc[i] = sys_cppc[i];
+		} else {
+			for (i = 0; i < topo.count; i++) {
+				if (resolved_cppc[i] <= 0 && sys_cppc[i] > 0)
+					resolved_cppc[i] = sys_cppc[i];
+			}
+		}
+	}
+
 	for (i = 0; i < topo.count; i++) {
 		const struct uv_core_desc *cd = &topo.cores[i];
 		char ppath[160];
-		long highest_perf = cd->cppc_highest_perf;
+		long highest_perf = resolved_cppc[i];
 		long core_max_khz = 0;
 
-		if (highest_perf == 0) {
-			snprintf(ppath, sizeof(ppath),
-				 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_highest_perf",
-				 cd->os_cpu_primary);
-			highest_perf = read_sysfs_long(ppath, 0);
-		}
 		snprintf(ppath, sizeof(ppath),
 			 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_max_freq",
 			 cd->os_cpu_primary);

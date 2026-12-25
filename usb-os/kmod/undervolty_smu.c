@@ -107,6 +107,9 @@ static inline int uv_wrmsr64_safe(u32 msr, u64 val)
 #ifndef MSR_AMD_CPPC_CAP1
 #define MSR_AMD_CPPC_CAP1        0xC00102B0U
 #endif
+#ifndef MSR_AMD_CPPC_PERF_RANK
+#define MSR_AMD_CPPC_PERF_RANK   0xC00102B3U
+#endif
 #ifndef MSR_AMD_HW_PSTATE_STATUS
 #define MSR_AMD_HW_PSTATE_STATUS 0xC0010293U
 #endif
@@ -173,6 +176,7 @@ struct uv_smu_ops_cfg {
 	u32 msg_get_scalar;
 	u32 msg_set_scalar;
 	u32 msg_get_expo;
+	u32 msg_get_perf_data;
 
 	/* MP1 commands (fallback for PBO limits & primary for CO) */
 	u32 msg_set_co_mp1;
@@ -526,6 +530,7 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 		cfg->msg_get_fmax        = 0x6EU;
 		cfg->msg_set_fmax        = 0x70U;
 		cfg->msg_get_expo        = 0x35U;
+		cfg->msg_get_perf_data   = 0x5CU;
 
 		cfg->msg_set_co_mp1      = 0x35U;
 		cfg->msg_set_co_all_mp1  = 0x36U;
@@ -583,14 +588,15 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 
 struct uv_cpu_probe_out {
 	u32 apic_id;
-	u32 cppc_highest;
+	u32 cppc_b3;
+	u32 cppc_cap1_hi;
 };
 
 static void probe_cpu_id_fn(void *info)
 {
 	struct uv_cpu_probe_out *out = info;
 	u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
-	u64 cppc = 0;
+	u64 val_b3 = 0, cppc = 0;
 
 	/* Prefer x2APIC Extended Leaf 0x8000001E on AMD, then leaf 0x0B, then 0x01 */
 	cpuid(0x80000000U, &eax, &ebx, &ecx, &edx);
@@ -607,10 +613,17 @@ static void probe_cpu_id_fn(void *info)
 		}
 	}
 
-	if (uv_rdmsr64_safe(MSR_AMD_CPPC_CAP1, &cppc) == 0)
-		out->cppc_highest = (u32)(cppc & 0xFFULL);
+	/* AMD SMU per-core CPPC performance rank MSR (0xC00102B3[7:0]) */
+	if (uv_rdmsr64_safe(MSR_AMD_CPPC_PERF_RANK, &val_b3) == 0)
+		out->cppc_b3 = (u32)(val_b3 & 0xFFULL);
 	else
-		out->cppc_highest = 0;
+		out->cppc_b3 = 0;
+
+	/* AMD CPPC_CAP1 (0xC00102B0): HighestPerformance is bits [31:24] (bits [7:0] is LowestPerformance) */
+	if (uv_rdmsr64_safe(MSR_AMD_CPPC_CAP1, &cppc) == 0)
+		out->cppc_cap1_hi = (u32)((cppc >> 24) & 0xFFULL);
+	else
+		out->cppc_cap1_hi = 0;
 }
 
 static int smu_read_co_locked(struct uv_driver_ctx *ctx,
@@ -804,6 +817,9 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 		int cpu;
 		u32 probed_ccd[UV_MAX_CORES];
 		u32 probed_slot[UV_MAX_CORES];
+		u8 raw_b3[UV_MAX_CORES] = { 0 };
+		u8 raw_cap1_hi[UV_MAX_CORES] = { 0 };
+		u8 smu_perf[UV_MAX_CORES] = { 0 };
 		u32 probed_cnt = 0;
 		u32 distinct_ccd_mask = 0;
 
@@ -842,7 +858,8 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 
 			if (smp_call_function_single(cpu, probe_cpu_id_fn, &probe, 1) == 0) {
 				cd->apic_id_primary = probe.apic_id;
-				cd->cppc_highest_perf = probe.cppc_highest;
+				raw_b3[ctx->core_count] = (u8)probe.cppc_b3;
+				raw_cap1_hi[ctx->core_count] = (u8)probe.cppc_cap1_hi;
 			}
 			if (cd->os_cpu_sibling != 0xFFFFFFFFU) {
 				struct uv_cpu_probe_out s_probe = { 0 };
@@ -855,6 +872,74 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 		}
 		cpus_read_unlock();
 		free_cpumask_var(visited);
+
+		/*
+		 * Resolve per-core CPPC HighestPerformance rank across all AM5 firmware modes:
+		 * 1. MSR 0xC00102B3[7:0] (AMD SMU perf rank, matches ZenStates-Core / Windows)
+		 * 2. MSR 0xC00102B0[31:24] (CPPC_CAP1 HighestPerformance)
+		 * 3. RSMU 0x5C GetPerformanceData (args[0] = core index)
+		 * 4. Fallback to per-core max(0xC00102B3, CPPC_CAP1[31:24])
+		 */
+		if (ctx->core_count > 0U) {
+			u32 min_b3 = 0xFFU, max_b3 = 0U;
+			u32 min_cap1 = 0xFFU, max_cap1 = 0U;
+			bool resolved = false;
+
+			for (i = 0; i < ctx->core_count; i++) {
+				if (raw_b3[i] < min_b3)
+					min_b3 = raw_b3[i];
+				if (raw_b3[i] > max_b3)
+					max_b3 = raw_b3[i];
+				if (raw_cap1_hi[i] < min_cap1)
+					min_cap1 = raw_cap1_hi[i];
+				if (raw_cap1_hi[i] > max_cap1)
+					max_cap1 = raw_cap1_hi[i];
+			}
+
+			if (ctx->core_count > 1U && max_b3 > min_b3 && min_b3 > 0U) {
+				for (i = 0; i < ctx->core_count; i++)
+					ctx->cores[i].cppc_highest_perf = raw_b3[i];
+				resolved = true;
+			} else if (ctx->core_count > 1U && max_cap1 > min_cap1 && min_cap1 > 0U) {
+				for (i = 0; i < ctx->core_count; i++)
+					ctx->cores[i].cppc_highest_perf = raw_cap1_hi[i];
+				resolved = true;
+			} else if (ctx->hw_ready && ctx->cfg.msg_get_perf_data) {
+				u32 min_smu = 0xFFU, max_smu = 0U;
+				bool all_ok = true;
+
+				for (i = 0; i < ctx->core_count; i++) {
+					u32 args[6] = { 0 };
+					u32 st;
+
+					args[0] = i;
+					st = smu_send_cmd_locked(ctx, &ctx->cfg.rsmu,
+								 ctx->cfg.msg_get_perf_data, args);
+					if (st != UV_SMU_STATUS_OK) {
+						all_ok = false;
+						break;
+					}
+					smu_perf[i] = (u8)(args[0] & 0xFFU);
+					if (smu_perf[i] < min_smu)
+						min_smu = smu_perf[i];
+					if (smu_perf[i] > max_smu)
+						max_smu = smu_perf[i];
+				}
+				if (all_ok &&
+				    ((ctx->core_count > 1U && max_smu > min_smu && min_smu > 0U) ||
+				     max_smu > max_t(u32, max_b3, max_cap1))) {
+					for (i = 0; i < ctx->core_count; i++)
+						ctx->cores[i].cppc_highest_perf = smu_perf[i];
+					resolved = true;
+				}
+			}
+
+			if (!resolved) {
+				for (i = 0; i < ctx->core_count; i++)
+					ctx->cores[i].cppc_highest_perf =
+						max_t(u32, raw_b3[i], raw_cap1_hi[i]);
+			}
+		}
 
 		ctx->threads_per_core = (ctx->core_count > 0 &&
 					 ctx->cores[0].os_cpu_sibling != 0xFFFFFFFFU) ? 2U : 1U;
