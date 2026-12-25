@@ -15,6 +15,8 @@ Automated Per-Core Curve Optimizer & PBO2 discovery suite for AMD AM5 (Ryzen 700
 - `cloud/undervolty-telemetry/` — Cloudflare Workers + D1 anonymous Silicon Lottery stats & Cloud Profile Vault.
 - `tests/Invoke-TestSuite.ps1` — Isolated end-to-end PowerShell verification suite (includes `Start-WebDashboard.ps1 -SelfTest` and `tests/Invoke-WebUiAudit.mjs`).
 - `tests/Invoke-WebUiAudit.mjs` — Zero-dependency shift-left headless Edge/Chrome CDP layout, anti-flicker, and mobile regression audit.
+- `usb-os/` — Layer-0 RAM-boot Linux x86-64 AM5 tuning appliance (`kmod/undervolty_smu.c` Ring-0 SMU/stretch/MWAITX/SMCA driver, native C `tools/uv-hwctl.c` + `hold-c0`, 8-phase Python orchestrator/TUI/mobile web UI, zero NVMe mounts via `modprobe.blacklist=nvme`) + companion scripts `scripts/Build-UndervoltyUsb.ps1`, `scripts/New-UndervoltyUsb.ps1`, `scripts/Import-UndervoltyUsb.ps1` (`docs/UNDERVOLTY_USB.md`).
+- `tests/Test-UndervoltyUsb.ps1` — Cross-ecosystem Python ↔ PowerShell `UV1` transfer, ProfileVault import, BIOS QR, Disk 0 safety block, and WSL2/QEMU OVMF boot verification (`usb-os/tests/test-qemu-boot.sh`).
 
 ## Live-Run & DataRoot Safety Rules (Critical)
 
@@ -66,9 +68,15 @@ What `tests/Invoke-WebUiAudit.mjs` gates automatically:
   ```powershell
   node .\cloud\undervolty-telemetry\scripts\test-vault.mjs
   ```
+- **Undervolty USB cross-ecosystem & WSL2/QEMU OVMF suite:**
+  ```powershell
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-UndervoltyUsb.ps1
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-UndervoltyUsb.ps1 -IncludeWifiFirmware -BundleStressers -RunQemuTest
+  ```
 
 ## Gotchas & Engineering Conventions
 
 - **Keep `/api/status` fast:** Never run uncached WMI/CIM queries (`Win32_OperatingSystem`, `Win32_BaseBoard`, `Win32_PhysicalMemory`, task scheduler scans) or read full log/CSV files inside the hot `/api/status` loop. Use the boot-lifetime hardware caches (`Get-CachedOsLastBootUtc`, `Get-CachedMotherboardInfo`, `Get-CachedRamAdvisory`), file-mtime-keyed `Get-CachedBootAutoApplyStatus` (300s TTL + instant invalidation on file/API change), startup cache pre-warming, and `Read-TailLinesShared` so mobile clients polling every few seconds never stall or flicker.
 - **Release CI:** `.github/workflows/release.yml` runs on `windows-latest` for `v*` tags / manual dispatch and gates releases on the `.NET` build, Web Dashboard SelfTest + `Invoke-WebUiAudit.mjs --require-browser`, MSI/Portable packaging, and end-to-end MSI install/selftest/uninstall verification.
+- **Undervolty USB (`usb-os/`):** Keep all `usb-os/` files LF-only (`\n`, enforced by `.gitattributes`). Always build GRUB EFI images (`grub-mkstandalone` / `grub-mkrescue`) with `--disable-shim-lock` and never override `prefix` away from `(memdisk)/boot/grub`. Built ISO/IMG outputs live in gitignored `usb-os/dist/`.
 - **Keep `CLAUDE.md` as one line:** `@AGENTS.md`.
