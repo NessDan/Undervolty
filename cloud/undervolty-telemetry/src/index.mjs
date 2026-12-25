@@ -2055,7 +2055,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '3.2.1',
+          version: '3.3.0',
           endpoints: [
             'GET /',
             'GET /stats',

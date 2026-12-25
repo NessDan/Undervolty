@@ -1053,14 +1053,14 @@ namespace Undervolty.App
                 item.IsActionable = false;
                 item.BadgeText = "✓ Active";
                 item.ShortSummary = "Zen 5 Curve Shaper active (auto-applied live in Windows).";
-                item.ActionHint = "Undervolty auto-tunes High/Max bands; Low stays at 0.";
+                item.ActionHint = "Undervolty auto-tunes Med/High/Max bands; Low stays at 0.";
             }
             else
             {
                 item.Status = AdvisorUnlockItem.StatusOpportunity;
                 item.IsActionable = true;
                 item.BadgeText = "★ Zen 5 Bonus";
-                item.ShortSummary = "Auto-tuned & applied live from Windows (High/Max bands).";
+                item.ShortSummary = "Auto-tuned & applied live from Windows (Med/High/Max bands).";
                 item.ActionHint = "Runs automatically after per-core CO — no BIOS edits needed.";
             }
             return item;

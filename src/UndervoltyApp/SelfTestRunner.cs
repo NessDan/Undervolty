@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.2.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.2.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.2.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.2.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.2.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.2.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.3.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.3.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.3.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.3.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.3.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.3.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -2515,7 +2515,7 @@ namespace Undervolty.App
                     uVsocHigh.BadgeText.IndexOf("VSOC 1.27V", StringComparison.Ordinal) >= 0 &&
                     uZen5CsCopy != null &&
                     uZen5CsCopy.ShortSummary.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    uZen5CsCopy.ShortSummary.IndexOf("High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uZen5CsCopy.ShortSummary.IndexOf("Med/High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     ramBtnExpertVisible &&
                     ramBtnSimpleHidden,
                     "v34_smart_vsoc_zen5_cs_copy_and_expert_ram_imc_btn");

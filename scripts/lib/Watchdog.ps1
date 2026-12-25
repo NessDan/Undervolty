@@ -696,6 +696,16 @@ function Wait-StressProcessWithWatchdog {
     }
     $sw.Stop()
 
+    # Final post-stop calculation error check (catches late-window errors flushed between last poll and soft-landing stop)
+    if ($status -eq 'PASS' -and $null -ne $LiveErrorCheck) {
+        Start-Sleep -Milliseconds 150
+        $errMsg = & $LiveErrorCheck
+        if ($errMsg) {
+            $status = 'CALC_ERROR'
+            $reason = $errMsg
+        }
+    }
+
     # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
     if ($status -eq 'PASS') {
         $finalWhea = @(Get-WheaEventsSince -SinceUtc $StartUtc -ThreadsPerCore $ThreadsPerCore `

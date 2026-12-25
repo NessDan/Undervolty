@@ -732,13 +732,13 @@ function Get-Am5HardwareAdvisorReport {
             $csActionable = $false
             $csBadge = '✓ Active'
             $csSummary = 'Zen 5 Curve Shaper active (auto-applied live in Windows).'
-            $csHint = 'Undervolty auto-tunes High/Max bands; Low stays at 0.'
+            $csHint = 'Undervolty auto-tunes Med/High/Max bands; Low stays at 0.'
         }
         else {
             $csStatus = 'Opportunity'
             $csActionable = $true
             $csBadge = '★ Zen 5 Bonus'
-            $csSummary = 'Auto-tuned & applied live from Windows (High/Max bands).'
+            $csSummary = 'Auto-tuned & applied live from Windows (Med/High/Max bands).'
             $csHint = 'Runs automatically after per-core CO — no BIOS edits needed.'
         }
     }

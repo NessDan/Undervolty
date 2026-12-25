@@ -146,12 +146,12 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('GET /health returns version 3.2.1 with all vault and transfer endpoints', async () => {
+test('GET /health returns version 3.3.0 with all vault and transfer endpoints', async () => {
   const env = { DB: createMockD1() };
   const r = await reqJson(env, 'GET', '/health');
   assert.equal(r.status, 200);
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.version, '3.2.1');
+  assert.equal(r.json.version, '3.3.0');
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/save'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/lookup'));
   assert.ok(r.json.endpoints.includes('POST /api/v1/vault/delete'));

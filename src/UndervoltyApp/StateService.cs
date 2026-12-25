@@ -100,7 +100,7 @@ namespace Undervolty.App
         public static string GetAppVersionTag()
         {
             Version v = typeof(StateService).Assembly.GetName().Version;
-            if (v == null) return "v3.2.1";
+            if (v == null) return "v3.3.0";
             if (v.Revision > 0)
             {
                 return string.Format(CultureInfo.InvariantCulture, "v{0}.{1}.{2}.{3}", v.Major, v.Minor, v.Build, v.Revision);
@@ -5763,7 +5763,7 @@ namespace Undervolty.App
                 req.Method = "POST";
                 req.ContentType = "application/json; charset=utf-8";
                 req.Accept = "application/json";
-                req.UserAgent = "Undervolty/3.2.1";
+                req.UserAgent = "Undervolty/3.3.0";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
                 req.ContentLength = bodyBytes.Length;

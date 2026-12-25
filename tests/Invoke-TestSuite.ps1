@@ -2621,8 +2621,8 @@ try {
         "Get-VfDemandBasisCo matches exact quadratic V/F demand Phi(100)=0, Phi(102.5)=20, Phi(103.5)=28.45, Phi(105.5)=48.05"
 
     $instRaw280 = Get-Content -Path (Join-Path $repoRoot 'scripts\Build-UndervoltyInstaller.ps1') -Raw
-    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.2\.1'" -and $instRaw280 -match "'3\.2\.1\.0'") `
-        "Build-UndervoltyInstaller.ps1 defaults Version to 3.2.1 / 3.2.1.0"
+    Assert-True ($instRaw280 -match "\`$Version\s*=\s*'3\.3\.0'" -and $instRaw280 -match "'3\.3\.0\.0'") `
+        "Build-UndervoltyInstaller.ps1 defaults Version to 3.3.0 / 3.3.0.0"
 
     # 2. Cold-start (0 runs) & Build-RunHistoryEntry explicit bclkMhz, truePeakFmaxMhz, peakTempC, pboPpt
     $vfEmptyDir = Join-Path $simV280Root 'vf_empty'
@@ -4816,6 +4816,77 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
         [int]$resP4State['cores']['0']['deepIsolatedLimit'] -eq -29 -and
         $p4C6Final -ge -15 -and $p4CsInvariantOk
     ) "v3.3.0 Phase 4 PAUSED v3.2.1 9950X3D resume preserves CCD0 (-29, 0 re-runs), resumes Core 6 at -15, upgrades safetyBuffer -> +3, and enforces per-core CS invariant (C6=$p4C6Final, High=$p4CsHigh, Max=$p4CsMax)"
+
+    # 10. Late-window post-stop $LiveErrorCheck after soft-landing termination in Wait-StressProcessWithWatchdog + Med/High/Max advisor copy check
+    $lateErrDir = Join-Path $simV330Root 'late_live_err_check'
+    $lateErrCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $lateErrDir
+    Initialize-WorkingDirectories -Config $lateErrCfg
+    $lateErrLog = Join-Path $lateErrDir 'late_window_error.log'
+    $lateState = @{ softLandingRan = $false; inLoopChecks = 0; postStopChecks = 0 }
+    $lateProc = $null
+    $cleanState = @{ softLandingRan = $false; postStopChecks = 0 }
+    $cleanProc = $null
+    try {
+        Initialize-SmuSimulation -IsX3d -DualCcd -ArchGeneration Zen5 -InitialFmaxMhz 5950
+        # 10a: Late-window error written right at soft-landing stop (after last in-loop poll) must be caught as CALC_ERROR
+        $lateProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PassThru -WindowStyle Hidden
+        $lateLiveCheck = {
+            if ($lateState.softLandingRan) { $lateState.postStopChecks++ } else { $lateState.inLoopChecks++ }
+            if (Test-Path -Path $lateErrLog) {
+                $txt = Get-Content -Path $lateErrLog -Raw
+                if ($txt -match 'Hardware Error') { return "y-cruncher reported error: $($txt.Trim())" }
+            }
+            return $null
+        }
+        $lateSoftLanding = {
+            $lateState.softLandingRan = $true
+            Set-Content -Path $lateErrLog -Value 'Hardware Error: late-window mismatch flushed at stop' -Encoding utf8
+        }
+        $lateWdRes = Wait-StressProcessWithWatchdog -Config $lateErrCfg -Process $lateProc -DurationSec 2 `
+            -StartUtc ([DateTime]::UtcNow) -Phase 'Phase4_DeepIsolated' -TestName 'LateWindowErrorCheck' `
+            -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 12 `
+            -LiveErrorCheck $lateLiveCheck -BeforeProcessTerminate $lateSoftLanding
+
+        # 10b: Clean run with soft-landing + post-stop $LiveErrorCheck returning $null stays PASS
+        $cleanProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PassThru -WindowStyle Hidden
+        $cleanLiveCheck = {
+            if ($cleanState.softLandingRan) { $cleanState.postStopChecks++ }
+            return $null
+        }
+        $cleanSoftLanding = { $cleanState.softLandingRan = $true }
+        $cleanWdRes = Wait-StressProcessWithWatchdog -Config $lateErrCfg -Process $cleanProc -DurationSec 2 `
+            -StartUtc ([DateTime]::UtcNow) -Phase 'Phase4_DeepIsolated' -TestName 'LateWindowCleanCheck' `
+            -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 12 `
+            -LiveErrorCheck $cleanLiveCheck -BeforeProcessTerminate $cleanSoftLanding
+
+        $advCsOpp = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+            -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+            -CurveShaperSupported $true -CurveShaperHasNonZero $false -SkipLiveSystemQueries
+        $advCsAct = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
+            -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
+            -CurveShaperSupported $true -CurveShaperHasNonZero $true -SkipLiveSystemQueries
+
+        Assert-True (
+            $lateState.softLandingRan -and $lateState.inLoopChecks -ge 1 -and $lateState.postStopChecks -eq 1 -and
+            $lateProc.HasExited -and (-not $lateWdRes.Passed) -and $lateWdRes.Status -eq 'CALC_ERROR' -and
+            $lateWdRes.Reason -match 'late-window mismatch flushed at stop' -and
+            $cleanState.softLandingRan -and $cleanState.postStopChecks -eq 1 -and
+            $cleanProc.HasExited -and $cleanWdRes.Passed -and $cleanWdRes.Status -eq 'PASS' -and
+            ($advCsOpp.zen5CurveShaper.shortSummary -match 'Med/High/Max bands') -and
+            ($advCsAct.zen5CurveShaper.actionHint -match 'Med/High/Max bands')
+        ) "v3.3.0 Wait-StressProcessWithWatchdog post-stop LiveErrorCheck catches late-window CALC_ERROR after soft-landing stop, keeps clean runs PASS, and HardwareAdvisor reports Med/High/Max bands (late=$($lateWdRes.Status), postChecks=$($lateState.postStopChecks), clean=$($cleanWdRes.Status))"
+    }
+    finally {
+        Disable-SmuSimulation
+        if ($null -ne $lateProc) {
+            Stop-ProcessTreeSafe -Process $lateProc
+            $lateProc.Dispose()
+        }
+        if ($null -ne $cleanProc) {
+            Stop-ProcessTreeSafe -Process $cleanProc
+            $cleanProc.Dispose()
+        }
+    }
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue
