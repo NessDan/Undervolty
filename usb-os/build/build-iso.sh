@@ -288,6 +288,11 @@ if [[ "$BUNDLE_STRESSERS" == "1" ]]; then
     if curl -fsSL --max-time 90 "https://www.numberworld.org/y-cruncher/y-cruncher%20v0.8.7.9547-static.tar.xz" -o "$WORK_DIR/dl/y-cruncher.tar.xz"; then
         mkdir -p "$ROOT/opt/undervolty/stressers/y-cruncher"
         if tar -xJf "$WORK_DIR/dl/y-cruncher.tar.xz" -C "$ROOT/opt/undervolty/stressers/y-cruncher" 2>/dev/null; then
+            # Prune non-AM5 CPU arch binaries (Intel/pre-Zen2) and Custom Formulas to save ~125 MB in RAM initramfs
+            find "$ROOT/opt/undervolty/stressers/y-cruncher" -type d -name 'Custom Formulas' -exec rm -rf {} + 2>/dev/null || true
+            find "$ROOT/opt/undervolty/stressers/y-cruncher" -maxdepth 3 -path '*/Binaries/*' -type f \
+                ! -name 'Tuning.txt' ! -name 'Libraries.txt' \
+                ! -name '*ZN5*' ! -name '*ZN4*' ! -name '*ZN2*' -delete 2>/dev/null || true
             find "$ROOT/opt/undervolty/stressers/y-cruncher" -type f \( -name 'y-cruncher' -o -path '*/Binaries/*' \) -exec chmod +x {} + 2>/dev/null || true
         else
             log "WARN: Could not extract y-cruncher archive (ensure xz-utils is installed); users can place Linux y-cruncher in UVDATA/undervolty/tools/."

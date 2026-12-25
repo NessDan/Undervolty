@@ -317,6 +317,10 @@ static int cmd_info(int fd)
 	}
 	read_sysfs_str("/sys/devices/system/cpu/isolated", isol, sizeof(isol));
 	read_sysfs_str("/sys/devices/system/cpu/nohz_full", nohz, sizeof(nohz));
+	if (!strcmp(isol, "(null)") || !strcmp(isol, "none"))
+		isol[0] = '\0';
+	if (!strcmp(nohz, "(null)") || !strcmp(nohz, "none"))
+		nohz[0] = '\0';
 	if (find_vcache_sysfs(vcache_path, sizeof(vcache_path)))
 		read_sysfs_str(vcache_path, vcache_mode, sizeof(vcache_mode));
 

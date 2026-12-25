@@ -35,7 +35,13 @@ import urllib.request
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 sys.path.insert(0, APP_DIR)
 
-from undervolty_net import connect_wifi
+from undervolty_net import (
+    _is_wpa_supplicant_pid,
+    _stop_wpa_pidfile,
+    auto_connect_saved_wifi,
+    build_wpa_supplicant_conf,
+    connect_wifi,
+)
 from undervolty_orchestrator import (
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
@@ -56,6 +62,7 @@ from undervolty_platform import (
     find_stress_binaries,
     get_all_online_cpus,
     is_orchestrator_running,
+    parse_cpulist,
 )
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_ansi_halfblock, render_svg
 from undervolty_transfer import (
@@ -89,12 +96,20 @@ class TestQrAndBiosUrl(unittest.TestCase):
             self.assertIn("<rect", svg)
 
     def test_bios_url_hex_encoding(self) -> None:
-        url = build_bios_cheat_url([-30, 0, 5], mb_vendor="MSI", thermal_cap_c=90, cpu_name="AMD Ryzen 7 9800X3D")
+        url = build_bios_cheat_url(
+            [-30, 0, 5],
+            mb_vendor="MSI",
+            thermal_cap_c=90,
+            cpu_name="AMD Ryzen 7 9800X3D",
+            curve_shaper_spec="med:0,-9,-9;high:0,-12,-12;max:0,-9,-9",
+        )
         self.assertIn("v=M", url)
         # -30 + 128 = 98 = 0x62, 0 + 128 = 0x80, 5 + 128 = 0x85
         self.assertIn("h=628085", url)
         self.assertIn("t=90", url)
         self.assertIn("cpu=9800X3D", url)
+        # 38-char 3-band Curve Shaper spec must NOT be truncated at 36 chars!
+        self.assertIn("cs=med%3A0%2C-9%2C-9%3Bhigh%3A0%2C-12%2C-12%3Bmax%3A0%2C-9%2C-9", url)
 
 
 class TestOrchestratorAndExports(unittest.TestCase):
@@ -483,6 +498,63 @@ class TestOrchestratorAndExports(unittest.TestCase):
             self.assertEqual(c2_neg[:5], [-5, -10, -15, -18, -21])
             self.assertEqual(orch.state["cores"]["2"]["roughLimit"], -20)
 
+    def test_phase2_binary_refine_bankers_rounding_and_smi_glitch_resilience(self) -> None:
+        """Regression: binary refine must test -2 (when -3 fails, 0 passes) and ignore a single transient SMI stretch spike."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-p2edge-") as td:
+            probes_c0 = []
+            smi_injected = {"done": False}
+
+            class EdgeSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    if core == 0:
+                        probes_c0.append(offset)
+                    return super().isolate_co(core, offset)
+
+                def stretch(self, core: int, window_us: int = 250):
+                    res = super().stretch(core, window_us=window_us)
+                    # Inject ONE single transient SMI spike on Core 1 at CO=-5 (confirmatory 2nd read is clean!)
+                    if core == 1 and self.current_co.get(1, 0) == -5 and not smi_injected["done"]:
+                        smi_injected["done"] = True
+                        res["stretchPpm"] = 990000
+                        res["ipcMilli"] = 1800.0
+                    return res
+
+            # 2 cores on 1 CCD: Core 0 (preferred) fails at -3, Core 1 (non-preferred) probes -5, -10, -15
+            sim = EdgeSim(true_limits=[-2, -12], stretch_knees=[-2, -12], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="Standard", use_watchdog=False)
+            orch.prof["binStressSec"] = 0.05
+            orch.state = orch._init_fresh_state(sim.info())
+            orch.state["baseline"] = {"ramGatePassed": True, "allCoreBench": {}, "perCoreBench": {}}
+            orch._phase2_binary_search()
+
+            # Core 0 must refine between worst_fail=-3 and best_pass=0 to test -2 (not skip via banker's rounding!)
+            self.assertIn(-2, probes_c0, f"Binary refine skipped -2 due to banker's rounding: {probes_c0}")
+            self.assertEqual(orch.state["cores"]["0"]["roughLimit"], -2)
+            # Core 1 must NOT abort at -5 due to a single transient SMI spike, and must refine between -15 and -10 to -12!
+            self.assertTrue(smi_injected["done"])
+            self.assertEqual(orch.state["cores"]["1"]["roughLimit"], -12)
+
+    def test_phase5_combined_records_actual_failed_offset_not_backed_off_offset(self) -> None:
+        """Regression: Phase 5 failingCoreHint must record the offset that FAILED, not the +2 backed-off offset."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5hint-") as td:
+            sim = SimHardwareBackend(
+                true_limits=[-24, -24],
+                combined_penalty=[4, 0],  # Core 0 effective combined limit = -20 -> fails at -22, passes at -20
+                hard_crash_core=-1,
+            )
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase5_CombinedValidation"
+            st["cores"]["0"]["deepIsolatedLimit"] = -22
+            st["cores"]["1"]["deepIsolatedLimit"] = -22
+            orch.state = st
+            orch._phase5_combined_and_curve_shaper()
+
+            self.assertEqual(orch.state["cores"]["0"]["combinedLimit"], -20)
+            self.assertIn(-22, orch.state["cores"]["0"]["failedOffsets"])
+            self.assertNotIn(-20, orch.state["cores"]["0"]["failedOffsets"])
+
     def test_phase5b_curve_shaper_per_core_ceiling_invariant_and_med_polish(self) -> None:
         """Weak core with failedOffsets=[-12] & combinedLimit=-10 caps High/Max at 0 while Med still polishes."""
         # Case A: Weak core caps High/Max at 0, Med polishes safely
@@ -643,6 +715,43 @@ class TestOrchestratorAndExports(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res["error"], "INVALID_WIFI_INTERFACE", f"Unexpected result for iface {bad_iface!r}: {res}")
 
+        # Verify wpa_supplicant.conf uses hex SSID and uncorrupted raw PSK (quotes/backslashes preserved!)
+        ssid_q = 'My"Wi\\Fi'
+        psk_q = 'Pass"Wo\\rd123'
+        conf = build_wpa_supplicant_conf(ssid_q, psk_q)
+        self.assertIn(f"ssid={ssid_q.encode('utf-8').hex()}", conf)
+        self.assertIn(f'psk="{psk_q}"', conf)
+        self.assertNotIn('\\\\', conf.split('psk=')[1])  # must NOT double-escape backslashes
+
+        # 64-hex pre-shared key written unquoted; open network uses key_mgmt=NONE
+        hex64 = "a" * 64
+        self.assertIn(f"psk={hex64}\n", build_wpa_supplicant_conf("HomeNet", hex64))
+        self.assertIn("key_mgmt=NONE\n", build_wpa_supplicant_conf("CafeOpen", ""))
+
+        # _stop_wpa_pidfile must NOT kill a non-wpa_supplicant PID (e.g. current Python test PID)
+        with tempfile.TemporaryDirectory(prefix="uv-test-wpapid-") as td:
+            pid_file = os.path.join(td, "uv_wpa_wlan0.pid")
+            with open(pid_file, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            self.assertFalse(_is_wpa_supplicant_pid(os.getpid()))
+            with mock.patch("undervolty_net.os.kill") as kill_mock:
+                _stop_wpa_pidfile(pid_file)
+                kill_mock.assert_not_called()
+            self.assertFalse(os.path.exists(pid_file))
+
+            # auto_connect_saved_wifi must preserve literal quotes/spaces inside PSK
+            wconf = os.path.join(td, "wifi.conf")
+            with open(wconf, "w", encoding="utf-8") as f:
+                f.write(f"SSID={ssid_q}\nPSK={psk_q}\n")
+            with mock.patch("undervolty_net.connect_wifi", return_value={"ok": True}) as conn_mock:
+                auto_connect_saved_wifi(wconf)
+                conn_mock.assert_called_once_with(ssid_q, psk_q)
+
+        # parse_cpulist must ignore Linux kernel "(null)" / "none" nohz_full sysfs strings cleanly
+        self.assertEqual(parse_cpulist("(null)\n"), [])
+        self.assertEqual(parse_cpulist("none"), [])
+        self.assertEqual(parse_cpulist("1-3, 5"), [1, 2, 3, 5])
+
     def test_clear_immutable_flag_pure_python_ioctl(self) -> None:
         """Pure-Python clear_immutable_flag clears FS_IMMUTABLE_FL via FS_IOC_GETFLAGS/SETFLAGS and ignores ENOTTY/EOPNOTSUPP."""
         with tempfile.TemporaryDirectory(prefix="uv-test-immut-") as td:
@@ -720,6 +829,9 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                     self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
                     self.assertIn("default-src", r.headers.get("Content-Security-Policy", ""))
 
+                with urllib.request.urlopen(f"{base}/favicon.ico", timeout=5) as r:
+                    self.assertEqual(r.status, 204)
+
                 with urllib.request.urlopen(f"{base}/api/status", timeout=5) as r:
                     st_j = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(st_j["ok"])
@@ -732,6 +844,7 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 self.assertIn("nohz_full=", spa_html)
                 self.assertIn("pollFailures >= 2", spa_html)
                 self.assertIn("/api/export/bios_qr.svg", spa_html)
+                self.assertIn("hasExportable", spa_html)
 
                 with urllib.request.urlopen(f"{base}/api/export/bios_qr.svg", timeout=5) as r:
                     self.assertEqual(r.status, 200)
@@ -744,6 +857,7 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                     bios_html = r.read().decode("utf-8")
                 self.assertIn("UEFI BIOS Pocket Guide", bios_html)
                 self.assertIn("<svg", bios_html)
+                self.assertIn("med:0,-9,-9", bios_html)
                 self.assertIn("med%3A0%2C-9%2C-9", bios_html)
 
                 with urllib.request.urlopen(f"{base}/api/export/profile.uvprofile.json", timeout=5) as r:

@@ -507,7 +507,9 @@ class UndervoltyOrchestrator:
         is_x3d = bool(cpu.get("isX3d", False))
         rec_temp = float(cpu.get("recommendedMaxTempC") or 90.0)
         eff_temp = min(92.0, rec_temp)
-        init_fmax = int(pbo.get("fmaxMhz") or round(float(plat.get("amdPstateMaxMhz") or 0.0)))
+        pbo_fmax = int(pbo.get("fmaxMhz") or 0)
+        plat_fmax = int(round(float(plat.get("amdPstateMaxMhz") or 0.0)))
+        init_fmax = max(pbo_fmax, plat_fmax)
         true_peak = int(round(init_fmax * (self.bclk_mhz / 100.0))) if init_fmax > 0 else 0
 
         buf_info = resolve_recommended_safety_buffer(
@@ -932,14 +934,23 @@ class UndervoltyOrchestrator:
                 f"Phase 2: Binary searching Core {core_idx} (CPPC {c.get('cppcPerfRank', 0)}{pref_tag})",
             )
 
-            # Capture CO=0 baseline stretch & IPC ratio before stepping negative on this core
+            # Capture CO=0 baseline stretch & IPC ratio (median of 3x250us samples to ignore single-SMI spikes)
             self.backend.isolate_co(core_idx, 0)
-            base_st = self.backend.stretch(core_idx, window_us=250)
-            baseline_ipc = float(base_st.get("ipcMilli") or 0.0) if base_st.get("ok") else 0.0
+            base_ipcs: List[float] = []
+            base_sppms: List[int] = []
+            for _ in range(3):
+                base_st = self.backend.stretch(core_idx, window_us=250)
+                if base_st.get("ok"):
+                    iv = float(base_st.get("ipcMilli") or 0.0)
+                    if iv > 0.0:
+                        base_ipcs.append(iv)
+                    if base_st.get("stretchPpm"):
+                        base_sppms.append(int(base_st["stretchPpm"]))
+            baseline_ipc = sorted(base_ipcs)[len(base_ipcs) // 2] if base_ipcs else 0.0
             if baseline_ipc > 0.0:
                 c["baselineIpcMilli"] = round(baseline_ipc, 2)
-            if base_st.get("ok") and base_st.get("stretchPpm"):
-                c["lastStretchPpm"] = int(base_st["stretchPpm"])
+            if base_sppms:
+                c["lastStretchPpm"] = sorted(base_sppms)[len(base_sppms) // 2]
 
             # CRITICAL: CO offsets are negative, so the highest (least-negative) failed offset
             # is max(failed_set), NOT min(failed_set) — never re-probe at or below worst_fail!
@@ -1025,12 +1036,12 @@ class UndervoltyOrchestrator:
                 hi = best_pass
                 while (hi - lo) >= step:
                     self.check_control_commands()
-                    mid = ((lo + hi) // 2)
-                    # Snap to step granularity
-                    mid = int(round(mid / step) * step)
+                    raw_mid = (lo + hi) // 2
+                    # Floor-snap to step granularity (avoids Python round-half-to-even snapping onto hi)
+                    mid = (raw_mid // step) * step
                     if mid <= worst_fail:
-                        mid = worst_fail + 1
-                    if mid >= hi:
+                        mid = raw_mid
+                    if mid >= hi or mid <= worst_fail:
                         break
                     ok, _ = self._probe_isolated_core(
                         "Phase2_BinarySearch", core_idx, os_cpus, mid, stress_sec, max_t,
@@ -1074,16 +1085,34 @@ class UndervoltyOrchestrator:
             if st.get("ok"):
                 sppm = int(st.get("stretchPpm") or 1_000_000)
                 ipc_milli = float(st.get("ipcMilli") or 0.0)
-                c = self.state["cores"][str(core_idx)]
-                c["lastStretchPpm"] = sppm
-                if st.get("effectiveMhz"):
-                    c["lastEffectiveMhz"] = round(float(st["effectiveMhz"]), 1)
                 ipc_drop_pct = (
                     ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
                     if (baseline_ipc > 0.0 and ipc_milli > 0.0)
                     else 0.0
                 )
-                if sppm < self.stretch_min_ppm or (baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7):
+                tripped = sppm < self.stretch_min_ppm or (
+                    baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
+                )
+                # Confirm on a 2nd 250us window so a single transient SMI never falsely aborts Phase 2
+                if tripped:
+                    st2 = self.backend.stretch(core_idx, window_us=250)
+                    if st2.get("ok"):
+                        sppm = int(st2.get("stretchPpm") or 1_000_000)
+                        ipc_milli = float(st2.get("ipcMilli") or 0.0)
+                        ipc_drop_pct = (
+                            ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
+                            if (baseline_ipc > 0.0 and ipc_milli > 0.0)
+                            else 0.0
+                        )
+                        st = st2
+                        tripped = sppm < self.stretch_min_ppm or (
+                            baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
+                        )
+                c = self.state["cores"][str(core_idx)]
+                c["lastStretchPpm"] = sppm
+                if st.get("effectiveMhz"):
+                    c["lastEffectiveMhz"] = round(float(st["effectiveMhz"]), 1)
+                if tripped:
                     self._record_soft_fail(core_idx, offset, phase, {
                         "workload": "ring0_micro_stretch",
                         "reason": "MICRO_STRETCH",
@@ -1299,8 +1328,10 @@ class UndervoltyOrchestrator:
 
             hint = failed_res.get("failingCoreHint")
             if hint is not None and int(hint) in co_map:
-                co_map[int(hint)] = min(self.co_max, co_map[int(hint)] + 2)
-                self._record_soft_fail(int(hint), co_map[int(hint)], "Phase5_CombinedValidation", failed_res)
+                hint_idx = int(hint)
+                failed_off = co_map[hint_idx]
+                self._record_soft_fail(hint_idx, failed_off, "Phase5_CombinedValidation", failed_res)
+                co_map[hint_idx] = min(self.co_max, failed_off + 2)
             else:
                 # Step back most-aggressive cores uniformly by +2
                 min_v = min(co_map.values())
@@ -1372,7 +1403,7 @@ class UndervoltyOrchestrator:
 
             # Band 0: Medium Frequency (safe even when +200 MHz peak boost cores cap High/Max at 0)
             med_raw = 0
-            if cap_med + 3 < 0:
+            if cap_med <= -6:
                 for val in (-3, -6, -9, -12):
                     if val < cap_med:
                         break
@@ -1391,7 +1422,7 @@ class UndervoltyOrchestrator:
 
             # Band 1: High Frequency (clamped by per-core ceiling invariant, stacked on locked Med)
             hi_raw = 0
-            if cap_high + 3 < 0:
+            if cap_high <= -6:
                 for val in (-3, -6, -9, -12, -15):
                     if val < cap_high:
                         break
@@ -1411,7 +1442,7 @@ class UndervoltyOrchestrator:
 
             # Band 2: Max Frequency (clamped by per-core ceiling invariant & +200 MHz dual-CCD boost ceiling)
             mx_raw = 0
-            if cap_max + 3 < 0:
+            if cap_max <= -6:
                 for val in (-3, -6, -9, -12):
                     if val < cap_max:
                         break

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -26,7 +27,13 @@ import urllib.error
 import urllib.request
 
 from undervolty_orchestrator import UndervoltyOrchestrator
-from undervolty_platform import HardwareBackend
+from undervolty_platform import (
+    EFI_OS_INDICATIONS_PATH,
+    EFI_OS_INDICATIONS_SUP_PATH,
+    HardwareBackend,
+    check_uefi_bios_reboot_supported,
+    clear_immutable_flag,
+)
 from undervolty_transfer import decode_uv1_transfer_code, save_atomic_fsync
 from undervolty_web import create_server
 
@@ -57,6 +64,32 @@ def main() -> int:
     info = hw.info()
     assert_true(bool(info.get("ok")) and info["topology"]["physicalCores"] >= 2,
                 f"Ring-0 info OK ({info.get('cpu', {}).get('name')}, {info.get('topology', {}).get('physicalCores')} cores)")
+    assert_true(info.get("platform", {}).get("nohzFullCpus") != "(null)",
+                f"nohzFullCpus sanitized cleanly (value={info.get('platform', {}).get('nohzFullCpus')!r})")
+
+    # When booted under real UEFI OVMF (efivarfs mounted), verify pure-Python clear_immutable_flag + OsIndications write!
+    if os.path.exists(EFI_OS_INDICATIONS_SUP_PATH):
+        uefi_sup = check_uefi_bios_reboot_supported()
+        assert_true(uefi_sup, "UEFI OVMF reports OsIndicationsSupported BOOT_TO_FW_UI")
+        if os.path.exists(EFI_OS_INDICATIONS_PATH):
+            clear_immutable_flag(EFI_OS_INDICATIONS_PATH)
+        test_payload = struct.pack("<IQ", 0x00000007, 0x0000000000000001)
+        efd = os.open(EFI_OS_INDICATIONS_PATH, os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            os.write(efd, test_payload)
+        finally:
+            os.close(efd)
+        # Re-clear immutable bit on the now-existing efivarfs node (kernel marks new efivars FS_IMMUTABLE_FL!)
+        cleared = clear_immutable_flag(EFI_OS_INDICATIONS_PATH)
+        with open(EFI_OS_INDICATIONS_PATH, "rb") as rf:
+            rb = rf.read(12)
+        assert_true(rb == test_payload, f"Real Linux efivarfs OsIndications write/readback + clear_immutable_flag(cleared={cleared}) OK")
+        # Restore OsIndications to 0 so OVMF NVRAM stays clean
+        efd2 = os.open(EFI_OS_INDICATIONS_PATH, os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            os.write(efd2, struct.pack("<IQ", 0x00000007, 0))
+        finally:
+            os.close(efd2)
 
     sc = hw.set_co_single(0, -25)
     assert_true(bool(sc.get("ok")) and sc.get("readback") == -25, f"Ring-0 set-co/readback Core 0 = -25 OK")

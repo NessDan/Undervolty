@@ -80,13 +80,28 @@ def scan_wifi_ssids(iface: Optional[str] = None) -> List[str]:
         return []
 
 
+def _is_wpa_supplicant_pid(pid: int) -> bool:
+    """Return True if /proc/<pid> belongs to wpa_supplicant (prevents killing recycled PIDs)."""
+    if pid <= 1:
+        return False
+    for proc_file in (f"/proc/{pid}/comm", f"/proc/{pid}/cmdline"):
+        try:
+            with open(proc_file, "rb") as f:
+                raw = f.read(256)
+            if b"wpa_supplicant" in raw:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _stop_wpa_pidfile(pid_path: str) -> None:
     if not os.path.isfile(pid_path):
         return
     try:
         with open(pid_path, "r", encoding="utf-8") as pf:
             old_pid = int(pf.read().strip())
-        if old_pid > 1:
+        if _is_wpa_supplicant_pid(old_pid):
             os.kill(old_pid, signal.SIGTERM)
             time.sleep(0.2)
     except (OSError, ValueError):
@@ -95,6 +110,22 @@ def _stop_wpa_pidfile(pid_path: str) -> None:
         os.unlink(pid_path)
     except OSError:
         pass
+
+
+def build_wpa_supplicant_conf(ssid: str, psk: str) -> str:
+    """Build a wpa_supplicant.conf safe for arbitrary quotes/backslashes/UTF-8.
+
+    wpa_supplicant does NOT unescape C-style \\" or \\\\ inside regular double-quoted strings:
+      - Hex-encoded unquoted ssid=<hex> passes exact raw UTF-8 bytes with zero quoting ambiguity.
+      - Raw psk="<psk>" (with \\r/\\n/\\0 rejected) preserves exact passphrase characters for both
+        WPA2-PSK and WPA3-SAE; 64-hex pre-shared keys are written unquoted.
+    """
+    hex_ssid = ssid.encode("utf-8").hex()
+    if not psk:
+        return f"ctrl_interface=/var/run/wpa_supplicant\nnetwork={{\n  ssid={hex_ssid}\n  key_mgmt=NONE\n}}\n"
+    if re.fullmatch(r"[0-9A-Fa-f]{64}", psk):
+        return f"ctrl_interface=/var/run/wpa_supplicant\nnetwork={{\n  ssid={hex_ssid}\n  psk={psk}\n}}\n"
+    return f'ctrl_interface=/var/run/wpa_supplicant\nnetwork={{\n  ssid={hex_ssid}\n  psk="{psk}"\n}}\n'
 
 
 def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_path: str = "") -> Dict[str, object]:
@@ -122,12 +153,7 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
 
     conf_path = f"/tmp/uv_wpa_{target}.conf"
     pid_path = f"/var/run/uv_wpa_{target}.pid"
-    esc_ssid = ssid.replace("\\", "\\\\").replace('"', '\\"')
-    esc_psk = psk.replace("\\", "\\\\").replace('"', '\\"')
-    if psk:
-        content = f'ctrl_interface=/var/run/wpa_supplicant\nnetwork={{\n  ssid="{esc_ssid}"\n  psk="{esc_psk}"\n}}\n'
-    else:
-        content = f'ctrl_interface=/var/run/wpa_supplicant\nnetwork={{\n  ssid="{esc_ssid}"\n  key_mgmt=NONE\n}}\n'
+    content = build_wpa_supplicant_conf(ssid, psk)
     with open(conf_path, "w", encoding="utf-8") as f:
         f.write(content)
     os.chmod(conf_path, 0o600)
@@ -176,6 +202,12 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
     return {"ok": bool(ip), "iface": target, "ip": ip or ""}
 
 
+def _unwrap_matching_quotes(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+
 def auto_connect_saved_wifi(conf_path: str) -> Optional[Dict[str, object]]:
     if not conf_path or not os.path.isfile(conf_path):
         return None
@@ -184,14 +216,16 @@ def auto_connect_saved_wifi(conf_path: str) -> Optional[Dict[str, object]]:
     try:
         with open(conf_path, "r", encoding="utf-8") as f:
             for line in f:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
+                raw_line = line.rstrip("\r\n")
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in raw_line:
                     continue
-                k, v = s.split("=", 1)
-                if k.strip().upper() == "SSID":
-                    ssid = v.strip().strip('"').strip("'")
-                elif k.strip().upper() in ("PSK", "PASSWORD", "PASS"):
-                    psk = v.strip().strip('"').strip("'")
+                k, v = raw_line.split("=", 1)
+                key = k.strip().upper()
+                if key == "SSID":
+                    ssid = _unwrap_matching_quotes(v.strip())
+                elif key in ("PSK", "PASSWORD", "PASS"):
+                    psk = _unwrap_matching_quotes(v)
     except OSError:
         return None
     if not ssid:

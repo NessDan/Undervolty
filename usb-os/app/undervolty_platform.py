@@ -31,14 +31,21 @@ EFI_OS_INDICATIONS_SUP_PATH = "/sys/firmware/efi/efivars/OsIndicationsSupported-
 
 def parse_cpulist(spec: str) -> List[int]:
     cpus: List[int] = []
-    for part in (spec or "").strip().split(","):
+    text = (spec or "").strip()
+    if not text or text.lower() in ("(null)", "none", "null"):
+        return cpus
+    for part in text.split(","):
         part = part.strip()
         if not part:
             continue
         if "-" in part:
-            lo, hi = part.split("-", 1)
-            cpus.extend(range(int(lo), int(hi) + 1))
-        else:
+            lo_s, hi_s = part.split("-", 1)
+            lo_s, hi_s = lo_s.strip(), hi_s.strip()
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                if hi >= lo:
+                    cpus.extend(range(lo, hi + 1))
+        elif part.isdigit():
             cpus.append(int(part))
     return sorted(set(cpus))
 
@@ -255,13 +262,29 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
         return {"ok": True, "dryRun": True, "uefiFwSetupSupported": supported}
     if supported:
         try:
+            existing_val = 0
             # Clear FS_IMMUTABLE_FL directly via pure-Python ioctl (no external chattr binary in initramfs)
             if os.path.exists(EFI_OS_INDICATIONS_PATH):
+                try:
+                    with open(EFI_OS_INDICATIONS_PATH, "rb") as rf:
+                        raw = rf.read(12)
+                    if len(raw) >= 12:
+                        _attrs, existing_val = struct.unpack("<IQ", raw[:12])
+                except OSError:
+                    existing_val = 0
                 clear_immutable_flag(EFI_OS_INDICATIONS_PATH)
-            # Attributes = NV | BS | RT (0x00000007), Value = EFI_OS_INDICATIONS_BOOT_TO_FW_UI (1)
-            payload = struct.pack("<IQ", 0x00000007, 0x0000000000000001)
-            with open(EFI_OS_INDICATIONS_PATH, "wb") as f:
-                f.write(payload)
+            # Attributes = NV | BS | RT (0x00000007), Value = existing | EFI_OS_INDICATIONS_BOOT_TO_FW_UI (1)
+            payload = struct.pack("<IQ", 0x00000007, existing_val | 0x0000000000000001)
+            # Write in a single unbuffered syscall without O_TRUNC (matching systemd efivar_set_raw)
+            fd = os.open(
+                EFI_OS_INDICATIONS_PATH,
+                os.O_WRONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
+                0o644,
+            )
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
         except OSError as e:
             return {"ok": False, "error": "EFIVAR_WRITE_FAILED", "detail": str(e)}
 

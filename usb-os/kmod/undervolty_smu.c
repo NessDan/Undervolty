@@ -1347,6 +1347,7 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 	req->deferred_count = 0;
 
 	if (ctx->sim_active) {
+		mutex_lock(&ctx->lock);
 		req->total_banks_scanned = ctx->core_count * 24U;
 		if (req->inject_test_bank > 0)
 			ctx->sim_injected_smca_bank = req->inject_test_bank;
@@ -1370,6 +1371,7 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 			if (req->clear_after_read)
 				ctx->sim_injected_smca_bank = 0;
 		}
+		mutex_unlock(&ctx->lock);
 		return 0;
 	}
 

@@ -372,7 +372,7 @@ def build_bios_cheat_url(
             params.append(("cpu", short_cpu))
 
     if curve_shaper_spec:
-        params.append(("cs", curve_shaper_spec[:36]))
+        params.append(("cs", curve_shaper_spec[:40]))
     if profile_label:
         params.append(("n", profile_label[:48]))
     if share_code:

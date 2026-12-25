@@ -234,6 +234,7 @@ def render_spa_html(ctx: ControlCenterContext) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230284c7'/%3E%3Cpath d='M13 3L5 14h6l-1 7 9-11h-6l0-7z' fill='%23fff'/%3E%3C/svg%3E">
 <title>Undervolty USB — Layer-0 AM5 Control Center</title>
 <style>
 :root{{--bg:#090d1a;--card:#131b31;--line:#243259;--txt:#e8eefc;--mut:#94a3b8;--acc:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;}}
@@ -244,7 +245,7 @@ header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:
 .brand{{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;}}
 .pill{{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;border:1px solid var(--line);white-space:nowrap;}}
 .pill.ok{{color:var(--ok);border-color:#166534;}} .pill.warn{{color:var(--warn);border-color:#854d0e;}} .pill.bad{{color:var(--bad);border-color:#991b1b;}}
-#syncPill{{min-width:142px;text-align:center;display:inline-flex;align-items:center;justify-content:center;}}
+#syncPill{{min-width:156px;text-align:center;display:inline-flex;align-items:center;justify-content:center;}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px;}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;}}
 .kpi-lbl{{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em;}}
@@ -420,11 +421,17 @@ async function poll() {{
 
     const hw = d.hardware || {{}};
     const pl = d.platform || {{}};
+    const cleanCpuList = (v) => {{
+      const s = String(v || '').trim();
+      return (s && s.toLowerCase() !== '(null)' && s.toLowerCase() !== 'none') ? s : '';
+    }};
+    const nohzStr = cleanCpuList(pl.nohzFullCpus);
+    const isolStr = cleanCpuList(pl.isolatedCpus);
     document.getElementById('cpuTitle').textContent = hw.cpuName || hw.name || 'AMD Ryzen AM5';
     document.getElementById('platLine').textContent =
       (pl.scalingDriver || 'amd-pstate') + ' • EPP=' + (pl.epp || 'perf') +
       (pl.amd3dVcacheMode ? (' • V-Cache=' + pl.amd3dVcacheMode) : '') +
-      (pl.nohzFullCpus ? (' • nohz_full=' + pl.nohzFullCpus) : (pl.isolatedCpus ? (' • isolcpus=' + pl.isolatedCpus) : ''));
+      (nohzStr ? (' • nohz_full=' + nohzStr) : (isolStr ? (' • isolcpus=' + isolStr) : ''));
 
     const t = d.telemetry || {{}};
     document.getElementById('kpiTemp').textContent = (t.tctlC != null ? t.tctlC.toFixed(1)+'°C' : '--') +
@@ -444,18 +451,31 @@ async function poll() {{
       renderCoreRows(st.cores || {{}});
 
       const ex = st.exports || {{}};
-      if (ex.uv1Code || st.status === 'COMPLETED') {{
-        document.getElementById('exportCard').style.display = 'block';
+      const hasFinalCo = Object.values(st.cores || {{}}).some(c => c && c.finalRecommendedCo != null);
+      const hasExportable = Boolean(ex.uv1Code || ex.profilePath || (st.status === 'COMPLETED' && hasFinalCo));
+      const exportCard = document.getElementById('exportCard');
+      const qrWrap = document.getElementById('qrWrap');
+      const qrImg = document.getElementById('biosQrImg');
+      if (hasExportable) {{
+        exportCard.style.display = 'block';
         document.getElementById('uv1Box').textContent = ex.uv1Code || '';
-        if (ex.biosQrUrl) document.getElementById('biosUrlBtn').href = ex.biosQrUrl;
-        if (ex.cloudShareCode) document.getElementById('cloudBox').textContent = 'Cloud Transfer Code: ' + ex.cloudShareCode;
-        const qrKey = ex.biosQrUrl || st.completedUtc || 'ready';
-        const qrImg = document.getElementById('biosQrImg');
-        if (qrImg.dataset.qrKey !== qrKey) {{
-          qrImg.dataset.qrKey = qrKey;
-          qrImg.src = '/api/export/bios_qr.svg?v=' + encodeURIComponent(qrKey);
+        document.getElementById('biosUrlBtn').href = ex.biosQrUrl || '/?view=bios';
+        document.getElementById('cloudBox').textContent = ex.cloudShareCode ? ('Cloud Transfer Code: ' + ex.cloudShareCode) : '';
+        if (hasFinalCo || ex.biosQrUrl || ex.biosQrSvgPath) {{
+          const qrKey = ex.biosQrUrl || st.completedUtc || 'ready';
+          if (qrImg.dataset.qrKey !== qrKey) {{
+            qrImg.onload = () => {{ qrWrap.style.display = 'block'; }};
+            qrImg.onerror = () => {{ qrWrap.style.display = 'none'; }};
+            qrImg.dataset.qrKey = qrKey;
+            qrImg.src = '/api/export/bios_qr.svg?v=' + encodeURIComponent(qrKey);
+          }}
+        }} else {{
+          qrWrap.style.display = 'none';
         }}
-        document.getElementById('qrWrap').style.display = 'block';
+      }} else {{
+        exportCard.style.display = 'none';
+        qrWrap.style.display = 'none';
+        qrImg.dataset.qrKey = '';
       }}
     }}
   }} catch (e) {{
@@ -511,8 +531,15 @@ def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
         except ValueError:
             qr_svg = ""
 
+    cs_spec = str((st.get("curveShaper") or {}).get("spec") or "").strip()
+    cs_line = (
+        f"<p style='margin:4px 0;'><b>Curve Shaper:</b> <code>{html.escape(cs_spec)}</code> "
+        f"({html.escape(guide['csPath'])})</p>"
+    ) if cs_spec else ""
+
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230284c7'/%3E%3Cpath d='M13 3L5 14h6l-1 7 9-11h-6l0-7z' fill='%23fff'/%3E%3C/svg%3E">
 <title>Undervolty USB — BIOS Pocket Guide</title>
 <style>
 body{{margin:0;background:#090d1a;color:#e8eefc;font-family:system-ui,-apple-system,sans-serif;padding:14px;}}
@@ -524,7 +551,7 @@ a{{color:#38bdf8;}}
 <h1 style="margin:8px 0 4px 0;font-size:20px;">UEFI BIOS Pocket Guide ({html.escape(guide['vendor'])})</h1>
 <p style="margin:4px 0;"><b>CPU:</b> {html.escape(str(hw.get('cpuName','AMD Ryzen AM5')))}</p>
 <p style="margin:4px 0;"><b>Enter BIOS:</b> {html.escape(guide['entryKey'])}</p>
-<p style="margin:4px 0;"><b>Curve Optimizer Path:</b> {html.escape(guide['coPath'])}</p></div>
+<p style="margin:4px 0;"><b>Curve Optimizer Path:</b> {html.escape(guide['coPath'])}</p>{cs_line}</div>
 <div class="card"><table><thead><tr><th>Core</th><th>CCD</th><th>BIOS Entry</th></tr></thead>
 <tbody>{"".join(rows) if rows else "<tr><td colspan='3'>No completed tune yet.</td></tr>"}</tbody></table></div>
 {f"<div class='card' style='text-align:center;'><h3>Scan on Phone</h3>{qr_svg}<p style='word-break:break-all;font-size:12px;'>{html.escape(bios_url)}</p></div>" if qr_svg else ""}
@@ -549,11 +576,19 @@ def make_handler(ctx: ControlCenterContext):
                 for k, v in extra.items():
                     self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/favicon.ico":
+                self._send(204, "image/x-icon", b"")
+                return
 
             if parsed.path == "/health":
                 self._send(200, "application/json; charset=utf-8", b'{"ok":true,"service":"undervolty-usb-web"}')
@@ -600,13 +635,24 @@ def make_handler(ctx: ControlCenterContext):
 
             origin = (self.headers.get("Origin") or "").strip()
             if origin:
-                host = (self.headers.get("Host") or "").strip()
+                host = (self.headers.get("Host") or "").strip().lower()
                 parsed_origin = urllib.parse.urlparse(origin)
+                orig_netloc = parsed_origin.netloc.lower()
+                if parsed_origin.scheme == "http":
+                    if orig_netloc.endswith(":80"):
+                        orig_netloc = orig_netloc[:-3]
+                    if host.endswith(":80"):
+                        host = host[:-3]
+                elif parsed_origin.scheme == "https":
+                    if orig_netloc.endswith(":443"):
+                        orig_netloc = orig_netloc[:-4]
+                    if host.endswith(":443"):
+                        host = host[:-4]
                 if (
                     parsed_origin.scheme not in ("http", "https")
-                    or not parsed_origin.netloc
+                    or not orig_netloc
                     or not host
-                    or parsed_origin.netloc.lower() != host.lower()
+                    or orig_netloc != host
                 ):
                     self._send(403, "application/json; charset=utf-8", b'{"ok":false,"error":"ORIGIN_MISMATCH"}')
                     return
