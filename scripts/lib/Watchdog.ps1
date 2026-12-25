@@ -906,8 +906,11 @@ function Get-CcdPreferredCoreInfo {
     $byCcd = @($items | Group-Object -Property Ccd)
     foreach ($grp in $byCcd) {
         $ccdList = @($grp.Group)
-        $maxRank = ($ccdList | Measure-Object -Property CppcPerfRank -Maximum).Maximum
-        $hasCppc = ($null -ne $maxRank -and [int]$maxRank -gt 0)
+        $rankStats = ($ccdList | Measure-Object -Property CppcPerfRank -Minimum -Maximum)
+        $maxRank = $rankStats.Maximum
+        $minRank = $rankStats.Minimum
+        # Require strictly differentiated positive CPPC ranks (minRank < maxRank) so flat/uniform fallback ranks never tag arbitrary cores
+        $hasCppc = ($null -ne $maxRank -and $null -ne $minRank -and [int]$maxRank -gt 0 -and ([int]$maxRank -gt [int]$minRank))
         $prefQuota = if ($ccdList.Count -le 1) {
             0
         } elseif ($ccdList.Count -eq 2) {
@@ -920,10 +923,27 @@ function Get-CcdPreferredCoreInfo {
             @{ Expression = { $_.CppcPerfRank }; Descending = $true }, `
             @{ Expression = { $_.LogicalCore }; Descending = $false })
 
+        $cutoffRank = if ($hasCppc -and $prefQuota -gt 0 -and $ordered.Count -ge $prefQuota) {
+            [int]$ordered[$prefQuota - 1].CppcPerfRank
+        } else {
+            [int]::MaxValue
+        }
+
+        $curRankNum = 0
+        $prevRankVal = $null
         for ($pos = 0; $pos -lt $ordered.Count; $pos++) {
             $entry = $ordered[$pos]
-            $rankInCcd = if ($hasCppc) { $pos + 1 } else { 0 }
-            $isPref = ($hasCppc -and $rankInCcd -ge 1 -and $rankInCcd -le $prefQuota)
+            if ($hasCppc) {
+                if ($null -eq $prevRankVal -or [int]$entry.CppcPerfRank -ne $prevRankVal) {
+                    $curRankNum = $pos + 1
+                    $prevRankVal = [int]$entry.CppcPerfRank
+                }
+                $rankInCcd = $curRankNum
+            } else {
+                $rankInCcd = 0
+            }
+            # Protect all cores tied at or above the top-N cutoff rank (while excluding flat baseline cores tied at minRank)
+            $isPref = ($hasCppc -and $prefQuota -gt 0 -and [int]$entry.CppcPerfRank -ge $cutoffRank -and [int]$entry.CppcPerfRank -gt [int]$minRank)
             $result["$($entry.LogicalCore)"] = [PSCustomObject]@{
                 LogicalCore   = [int]$entry.LogicalCore
                 Ccd           = [int]$entry.Ccd
@@ -1134,12 +1154,18 @@ function Get-CurveShaperPerCoreCeilingCap {
                     ([int](Get-Prop $CombinedState 'rounds' 0) -gt 0) -or
                     ([int](Get-Prop $CombinedState 'hardCrashes' 0) -gt 0)
     $p5NegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    $p5UnattributedNegFailOffsets = [System.Collections.Generic.List[int]]::new()
     $p5AllCoreNegFailOffsets = [System.Collections.Generic.List[int]]::new()
     if ($hadP5Failure) {
         foreach ($ce in $p5CrashEntries) {
             $ceOff = Get-Prop $ce 'offset' $null
             if ($null -ne $ceOff -and [int]$ceOff -lt 0) {
                 $p5NegFailOffsets.Add([int]$ceOff)
+                $ceCoreRawP5 = Get-Prop $ce 'core' $null
+                $hasKnownCoreP5 = ($null -ne $ceCoreRawP5) -and $finalCoByCore.ContainsKey([int]$ceCoreRawP5)
+                if (-not $hasKnownCoreP5) {
+                    $p5UnattributedNegFailOffsets.Add([int]$ceOff)
+                }
                 $ceReason = [string](Get-Prop $ce 'reason' '')
                 if ($ceReason -notmatch 'Combined-Rotate-Core') {
                     $p5AllCoreNegFailOffsets.Add([int]$ceOff)
@@ -1151,6 +1177,7 @@ function Get-CurveShaperPerCoreCeilingCap {
                          ([int](Get-Prop $CombinedState 'hardCrashes' 0) -gt 0)
             $estBackoff = if ($hadP5Hard) { [Math]::Max(1, $HardCrashBackoffStep) } else { [Math]::Max(1, $SoftErrorBackoffStep) }
             foreach ($ci in $coreList) {
+                $idxInf = [int]$ci.Index
                 $cObjF = $ci.Obj
                 $dLimF = Get-Prop $cObjF 'deepIsolatedLimit' $null
                 $cLimF = Get-Prop $cObjF 'combinedLimit' (Get-Prop $cObjF 'combinedCandidate' $null)
@@ -1159,6 +1186,10 @@ function Get-CurveShaperPerCoreCeilingCap {
                     if ($inferredFail -lt 0) {
                         $p5NegFailOffsets.Add($inferredFail)
                         $p5AllCoreNegFailOffsets.Add($inferredFail)
+                        # Fold inferred per-core Phase 5 failure directly into that core's failure floor (not cross-core minFinalCo!)
+                        if ((-not $maxFailedByCore.ContainsKey($idxInf)) -or $inferredFail -gt [int]$maxFailedByCore[$idxInf]) {
+                            $maxFailedByCore[$idxInf] = $inferredFail
+                        }
                     }
                 }
             }
@@ -1167,6 +1198,11 @@ function Get-CurveShaperPerCoreCeilingCap {
 
     $phase5FailCeiling = if ($p5NegFailOffsets.Count -gt 0) {
         [int](($p5NegFailOffsets | Measure-Object -Maximum).Maximum)
+    } else {
+        $null
+    }
+    $phase5UnattributedFailCeiling = if ($p5UnattributedNegFailOffsets.Count -gt 0) {
+        [int](($p5UnattributedNegFailOffsets | Measure-Object -Maximum).Maximum)
     } else {
         $null
     }
@@ -1209,10 +1245,11 @@ function Get-CurveShaperPerCoreCeilingCap {
         }
     }
 
-    # Combine per-core invariant with Phase 5 fail ceiling & absolute effective CO floor
+    # Combine per-core invariant with UNATTRIBUTED Phase 5 fail ceiling & absolute effective CO floor
+    # (Attributed per-core Phase 5 crashes are already enforced per-core above without falsely comparing Core X's failure against Core Y's minFinalCo!)
     $absHighMaxHeadroom = if ($hasAnyCore) { [Math]::Min(0, $absEffectiveCoCapHighMax - $minFinalCo) } else { 0 }
-    $p5HighMaxHeadroom = if ($null -ne $phase5FailCeiling) {
-        [Math]::Min(0, ([int]$phase5FailCeiling + $safeBuf + 1) - $minFinalCo)
+    $p5HighMaxHeadroom = if ($null -ne $phase5UnattributedFailCeiling) {
+        [Math]::Min(0, ([int]$phase5UnattributedFailCeiling + $safeBuf + 1) - $minFinalCo)
     } else {
         [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
     }

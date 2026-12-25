@@ -435,6 +435,17 @@ function Read-JsonSafe {
     } catch { return `$null }
 }
 
+function Initialize-BootNativeFileOps {
+    if ('Undervolty.BootNativeFileOps' -as [type]) { return `$true }
+    try {
+        Add-Type -TypeDefinition 'using System; using System.ComponentModel; using System.Runtime.InteropServices; namespace Undervolty { public static class BootNativeFileOps { public const uint MOVEFILE_REPLACE_EXISTING = 0x1; public const uint MOVEFILE_WRITE_THROUGH = 0x8; [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags); public static void MoveReplaceWriteThrough(string src, string dst) { if (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { int err = Marshal.GetLastWin32Error(); throw new Win32Exception(err, "MoveFileExW(MOVEFILE_WRITE_THROUGH) failed: " + err); } } } }' -ErrorAction Stop
+        return `$true
+    }
+    catch {
+        return `$false
+    }
+}
+
 function Save-JsonFileAtomic {
     param([string]`$Path, [System.Collections.IDictionary]`$Data)
     `$dir = Split-Path -Path `$Path -Parent
@@ -458,9 +469,15 @@ function Save-JsonFileAtomic {
     finally {
         `$fs.Dispose()
     }
+    `$useWriteThrough = Initialize-BootNativeFileOps
     for (`$attempt = 1; `$attempt -le 5; `$attempt++) {
         try {
-            [System.IO.File]::Move(`$tmp, `$Path, `$true)
+            if (`$useWriteThrough) {
+                [Undervolty.BootNativeFileOps]::MoveReplaceWriteThrough(`$tmp, `$Path)
+            }
+            else {
+                [System.IO.File]::Move(`$tmp, `$Path, `$true)
+            }
             break
         }
         catch {

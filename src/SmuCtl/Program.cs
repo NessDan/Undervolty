@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Security.Principal;
@@ -32,6 +33,9 @@ internal static class Program
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentThread();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryThreadCycleTime(IntPtr ThreadHandle, out ulong CycleTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetLogicalProcessorInformationEx(
@@ -267,9 +271,9 @@ Commands (require Administrator + PawnIO driver):
   set-co --core <L> --offset <V>         Set single logical core CO offset (with readback verify)
   set-co --map "0:-20,1:-25,..."         Set multiple logical core CO offsets
   set-co --all <V>                       Set all active cores to the same CO offset
-         [--no-verify] [--clamp-fmax <MHz>] [--keep-clamped]
+         [--no-verify] [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped]
                                          Skip verify / apply volatile FMax soft-landing clamp around CO write
-  isolate-co --core <L> --offset <V> [--clamp-fmax <MHz>] [--keep-clamped]
+  isolate-co --core <L> --offset <V> [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped]
                                          Set core L to V and all other active cores to 0
   reset-co [--clamp-fmax <MHz>] [--restore-fmax <MHz>]
                                          Reset all active cores to CO = 0
@@ -1560,6 +1564,8 @@ Commands (no Administrator required):
         public uint RestoreTargetMhz { get; }
         public bool Applied { get; }
         public bool Restored { get; private set; }
+        public uint RestoreReadbackMhz { get; private set; }
+        public bool RestoreMismatch { get; private set; }
         public string Note { get; }
 
         public FmaxClampScope(Cpu cpu, Dictionary<string, string>? opts)
@@ -1637,9 +1643,22 @@ Commands (no Administrator required):
                 return;
             if ((Applied || RestoreTargetMhz > OriginalFmaxMhz) && RestoreTargetMhz >= 3000u && RestoreTargetMhz <= 8000u)
             {
-                Restored = SafeCall(() => _cpu.SetFMax(RestoreTargetMhz));
-                if (Restored)
+                bool ok = SafeCall(() => _cpu.SetFMax(RestoreTargetMhz));
+                if (ok)
                     Thread.Sleep(5);
+                uint rb = SafeCall(() => _cpu.GetFMax());
+                if ((!ok) || (rb > 0u && rb + 25u < RestoreTargetMhz))
+                {
+                    // Retry once in case SMU mailbox was momentarily busy; verify readback so +200 MHz boost is never silently lost
+                    Thread.Sleep(10);
+                    ok = SafeCall(() => _cpu.SetFMax(RestoreTargetMhz));
+                    if (ok)
+                        Thread.Sleep(5);
+                    rb = SafeCall(() => _cpu.GetFMax());
+                }
+                RestoreReadbackMhz = rb;
+                RestoreMismatch = (!ok) || (rb > 0u && rb + 25u < RestoreTargetMhz);
+                Restored = ok && !RestoreMismatch;
             }
         }
 
@@ -1652,6 +1671,8 @@ Commands (no Administrator required):
                 requestedMhz = RequestedClampMhz,
                 originalFmaxMhz = OriginalFmaxMhz,
                 restoreTargetMhz = RestoreTargetMhz,
+                restoreReadbackMhz = RestoreReadbackMhz,
+                restoreMismatch = RestoreMismatch,
                 applied = Applied,
                 restored = Restored,
                 keptClamped = _keepClamped,
@@ -2540,10 +2561,12 @@ Commands (no Administrator required):
         }
 
         int osThread = coreMap[targetCore][0];
+        int smtSiblingThread = coreMap[targetCore].Length > 1 ? coreMap[targetCore][1] : -1;
 
         IntPtr hPdhQuery = IntPtr.Zero;
         IntPtr hPerfCounter = IntPtr.Zero;
         IntPtr hFreqCounter = IntPtr.Zero;
+        IntPtr hSibUtilCounter = IntPtr.Zero;
         bool pdhReady = false;
         try
         {
@@ -2556,6 +2579,13 @@ Commands (no Administrator required):
                 if (PdhAddEnglishCounterW(hPdhQuery, perfPath, IntPtr.Zero, out hPerfCounter) == ERROR_SUCCESS && hPerfCounter != IntPtr.Zero)
                 {
                     _ = PdhAddEnglishCounterW(hPdhQuery, freqPath, IntPtr.Zero, out hFreqCounter);
+                    if (smtSiblingThread >= 0)
+                    {
+                        var (sibGroup, sibBit) = GetProcessorGroupAndIndex(smtSiblingThread);
+                        string sibInst = string.Create(CultureInfo.InvariantCulture, $"{sibGroup},{sibBit}");
+                        string sibUtilPath = $@"\Processor Information({sibInst})\% Processor Utility";
+                        _ = PdhAddEnglishCounterW(hPdhQuery, sibUtilPath, IntPtr.Zero, out hSibUtilCounter);
+                    }
                     pdhReady = true;
                 }
             }
@@ -2571,13 +2601,18 @@ Commands (no Administrator required):
         var windowMetrics = new List<object>(windowCount);
         var validAperfMhzList = new List<double>(windowCount);
         var validOpsPerAperfList = new List<double>(windowCount);
+        var allAperfMhzList = new List<double>(windowCount);
+        var allOpsPerAperfList = new List<double>(windowCount);
+        int contendedWindows = 0;
 
         Thread.BeginThreadAffinity();
         GROUP_AFFINITY? previousAffinity = null;
+        ThreadPriority previousPriority = Thread.CurrentThread.Priority;
         try
         {
             previousAffinity = PinCurrentThreadToLogicalProcessor(osThread);
-            // Short warmup so core ramps to steady peak boost
+            try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { /* best-effort */ }
+            // Short warmup so core ramps to steady peak boost and JIT is completely hot
             ulong golden = ComputeDeterministicKernel(262144, 4242);
             int warmupMs = Math.Min(400, durationSec * 200);
             var warmSw = Stopwatch.StartNew();
@@ -2590,12 +2625,14 @@ Commands (no Administrator required):
                     pdhReady = false;
             }
 
+            IntPtr curThreadHandle = GetCurrentThread();
             sw = Stopwatch.StartNew();
             double windowTargetSec = (double)durationSec / windowCount;
             int baseWinIter = fixedIter > 0 ? Math.Max(1, fixedIter / windowCount) : 0;
 
             for (int w = 0; w < windowCount && valid; w++)
             {
+                bool hasStartCycles = QueryThreadCycleTime(curThreadHandle, out ulong cycStart);
                 var winSw = Stopwatch.StartNew();
                 long winCompleted = 0;
 
@@ -2629,25 +2666,63 @@ Commands (no Administrator required):
                 }
 
                 winSw.Stop();
+                ulong cycEnd = 0;
+                bool hasEndCycles = hasStartCycles && QueryThreadCycleTime(curThreadHandle, out cycEnd) && cycEnd >= cycStart;
                 double winElapsed = winSw.Elapsed.TotalSeconds;
-                double winOpsPerSec = winElapsed > 0 ? winCompleted / winElapsed : 0.0;
+                double winOpsPerSec = winElapsed > 0.0 ? winCompleted / winElapsed : 0.0;
                 double winAperfMhz = 0.0;
                 double winOpsPerAperf = 0.0;
+                double sibUtilPct = 0.0;
+                double baseMhzUsed = 4200.0;
 
                 if (pdhReady && PdhCollectQueryData(hPdhQuery) == ERROR_SUCCESS)
                 {
+                    if (hSibUtilCounter != IntPtr.Zero && TryReadPdhDouble(hSibUtilCounter, out double sibVal) && sibVal >= 0.0)
+                    {
+                        sibUtilPct = Math.Round(sibVal, 1);
+                    }
                     if (TryReadPdhDouble(hPerfCounter, out double perfPct) && perfPct > 0.0)
                     {
-                        double baseMhz = TryReadPdhDouble(hFreqCounter, out double freqVal) && freqVal >= 500.0
+                        baseMhzUsed = TryReadPdhDouble(hFreqCounter, out double freqVal) && freqVal >= 500.0
                             ? freqVal
                             : 4200.0;
-                        winAperfMhz = Math.Round(baseMhz * (perfPct / 100.0), 1);
-                        if (winAperfMhz > 500.0 && winOpsPerSec > 0.0)
-                        {
-                            winOpsPerAperf = Math.Round((winOpsPerSec * 1000.0) / winAperfMhz, 4);
-                            validAperfMhzList.Add(winAperfMhz);
-                            validOpsPerAperfList.Add(winOpsPerAperf);
-                        }
+                        winAperfMhz = Math.Round(baseMhzUsed * (perfPct / 100.0), 1);
+                    }
+                }
+
+                // Hardware cycle-accurate thread residency via QueryThreadCycleTime (excludes preemption & ISR/DPC without 15.6ms tick quantization)
+                double threadCpuRatio = 1.0;
+                if (hasEndCycles && winElapsed > 0.0 && baseMhzUsed >= 500.0)
+                {
+                    double expectedTscCycles = winElapsed * baseMhzUsed * 1_000_000.0;
+                    if (expectedTscCycles > 0.0)
+                    {
+                        threadCpuRatio = Math.Clamp((cycEnd - cycStart) / expectedTscCycles, 0.0, 1.0);
+                    }
+                }
+
+                // Compensate mild preemption (< 15%) using cycle-accurate thread residency, and flag heavy contention (>= 15% lost or SMT sibling active)
+                bool contended = (threadCpuRatio < 0.85) || (sibUtilPct > 15.0);
+                double effectiveOpsPerSec = (threadCpuRatio >= 0.85 && threadCpuRatio < 0.995)
+                    ? (winOpsPerSec / threadCpuRatio)
+                    : winOpsPerSec;
+
+                if (winAperfMhz > 500.0 && effectiveOpsPerSec > 0.0)
+                {
+                    winOpsPerAperf = Math.Round((effectiveOpsPerSec * 1000.0) / winAperfMhz, 4);
+                }
+
+                if (contended)
+                    contendedWindows++;
+
+                if (winAperfMhz > 500.0 && winOpsPerAperf > 0.0)
+                {
+                    allAperfMhzList.Add(winAperfMhz);
+                    allOpsPerAperfList.Add(winOpsPerAperf);
+                    if (!contended)
+                    {
+                        validAperfMhzList.Add(winAperfMhz);
+                        validOpsPerAperfList.Add(winOpsPerAperf);
                     }
                 }
 
@@ -2656,6 +2731,9 @@ Commands (no Administrator required):
                     windowIdx = w,
                     completedUnits = winCompleted,
                     elapsedSec = Math.Round(winElapsed, 4),
+                    threadCpuRatio = Math.Round(threadCpuRatio, 4),
+                    siblingUtilPct = sibUtilPct,
+                    contended,
                     scoreOpsPerSec = Math.Round(winOpsPerSec, 3),
                     aperfClockMhz = winAperfMhz,
                     opsPerAperf = winOpsPerAperf
@@ -2665,6 +2743,7 @@ Commands (no Administrator required):
         }
         finally
         {
+            try { Thread.CurrentThread.Priority = previousPriority; } catch { /* ignore */ }
             if (previousAffinity.HasValue)
                 RestoreThreadAffinity(previousAffinity.Value);
             Thread.EndThreadAffinity();
@@ -2682,9 +2761,12 @@ Commands (no Administrator required):
             return (vals.Count % 2 == 1) ? vals[mid] : Math.Round((vals[mid - 1] + vals[mid]) / 2.0, 4);
         }
 
+        bool allWindowsContended = allOpsPerAperfList.Count > 0 && validOpsPerAperfList.Count == 0;
+        var aperfSummaryList = validAperfMhzList.Count > 0 ? validAperfMhzList : allAperfMhzList;
+        var opaSummaryList = validOpsPerAperfList.Count > 0 ? validOpsPerAperfList : allOpsPerAperfList;
         double opsPerSec = sw.Elapsed.TotalSeconds > 0 ? completed / sw.Elapsed.TotalSeconds : 0;
-        double medianAperfMhz = Math.Round(ComputeMedian(validAperfMhzList), 1);
-        double medianOpsPerAperf = Math.Round(ComputeMedian(validOpsPerAperfList), 4);
+        double medianAperfMhz = Math.Round(ComputeMedian(aperfSummaryList), 1);
+        double medianOpsPerAperf = Math.Round(ComputeMedian(opaSummaryList), 4);
         EmitJson(new
         {
             ok = valid,
@@ -2699,6 +2781,8 @@ Commands (no Administrator required):
             aperfClockMhz = medianAperfMhz,
             opsPerAperf = medianOpsPerAperf,
             windowCount,
+            contendedWindows,
+            allWindowsContended,
             windowMetrics,
             checksumValid = valid
         });
@@ -2820,6 +2904,7 @@ Commands (no Administrator required):
         return checksumValid ? 0 : 42;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static ulong ComputeDeterministicKernel(int length, int seed)
     {
         // Mixes SIMD FP64 FMA-like math, trigonometric transcendental ops, and 64-bit integer avalanche

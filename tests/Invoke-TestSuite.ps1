@@ -3877,11 +3877,12 @@ function Test-StopRequested { return `$false }
 function Get-Session0DesktopYieldDecision { return [PSCustomObject]@{ ShouldYield = `$false; WaitForLogonBurst = `$false; Reason = '' } }
 function Apply-ActivePboEnvelope { param(`$State) }
 function Apply-ActiveCurveShaper { param(`$State) }
+function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = `$false; ArchGeneration = 'Zen5' } }
 function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
 function Disable-TuningInterferenceGuard { param([string]`$Phase = '', [string]`$Reason = '') }
 function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
 function Format-CoMapString { param(`$Map) return ((`$Map.Keys | Sort-Object { [int]`$_ } | ForEach-Object { "`${_}:`$(`$Map[`$_])" }) -join ',') }
-function Set-SmuCoMap { param(`$Config, `$OffsetMap) return @{ ok = `$true } }
+function Set-SmuCoMap { param(`$Config, `$OffsetMap, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0, [switch]`$KeepClamped) return @{ ok = `$true } }
 function Get-EffectiveIncludeCinebench { param(`$State) return `$false }
 function Invoke-VerificationBenchmarkSuite { param(`$State, `$CbRepeats, `$MicroBenchSec, `$AllCoreBenchSec, `$EnableCinebench, `$Label) return [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 71450.0; peakTempC = 74.5 }; ycruncherMulti = [ordered]@{ computeTimeSec = 3.62; peakTempC = 76.2 } } }
 function Get-ScheduledTask { param([string]`$TaskName, `$ErrorAction) if (`$TaskName -eq 'Undervolty-Resume') { return [PSCustomObject]@{ TaskName = `$TaskName; State = 'Ready' } }; return `$null }
@@ -4599,6 +4600,222 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)
         [bool]$res9950State['curveShaper']['done'] -eq $true -and
         $res9950State['curveShaper'].ContainsKey('medFreqFinal')
     ) "v3.3.0 Backward-compatible resume of v3.2.1 PAUSED 9950X3D Standard state resumes in-place (0 re-probes on CCD0, Core 6 steps -15 -> -17, upgrades safetyBufferCo -> +3, completes Phase 5b/6/7)"
+
+    # Hardening regressions (Review Round 1):
+    # 1. Get-CcdPreferredCoreInfo rejects uniform/flat CPPC ranks, protects #2 boundary ties, and excludes flat baseline ties
+    $flatCppcCores = [ordered]@{}
+    $tie2CppcCores = [ordered]@{}
+    $singleTopCppc = [ordered]@{}
+    for ($ci = 0; $ci -lt 8; $ci++) {
+        $flatCppcCores["$ci"] = @{ logicalCore = $ci; ccd = 0; cppcPerfRank = 166 }
+        $tie2Rank = switch ($ci) { 0 { 236 } 1 { 231 } 2 { 231 } default { 226 - $ci } }
+        $tie2CppcCores["$ci"] = @{ logicalCore = $ci; ccd = 0; cppcPerfRank = $tie2Rank }
+        $singleRank = if ($ci -eq 0) { 236 } else { 200 }
+        $singleTopCppc["$ci"] = @{ logicalCore = $ci; ccd = 0; cppcPerfRank = $singleRank }
+    }
+    $flatInfo = Get-CcdPreferredCoreInfo -Cores $flatCppcCores -TopPreferredPerCcd 2
+    $tie2Info = Get-CcdPreferredCoreInfo -Cores $tie2CppcCores -TopPreferredPerCcd 2
+    $sTopInfo = Get-CcdPreferredCoreInfo -Cores $singleTopCppc -TopPreferredPerCcd 2
+    Assert-True (
+        (-not $flatInfo['0'].HasCppcData) -and (-not $flatInfo['0'].IsPreferred) -and (-not $flatInfo['1'].IsPreferred) -and
+        $tie2Info['0'].IsPreferred -and $tie2Info['1'].IsPreferred -and $tie2Info['2'].IsPreferred -and (-not $tie2Info['3'].IsPreferred) -and
+        $tie2Info['1'].CppcRankInCcd -eq 2 -and $tie2Info['2'].CppcRankInCcd -eq 2 -and
+        $sTopInfo['0'].IsPreferred -and (-not $sTopInfo['1'].IsPreferred)
+    ) "v3.3.0A Get-CcdPreferredCoreInfo rejects uniform ranks, protects #2 boundary ties (C0/C1/C2), and ignores flat baseline ties"
+
+    # 2. Get-CurveShaperPerCoreCeilingCap separates attributed per-core Phase 5 crashes from unattributed crashes (no cross-core minFinalCo distortion!)
+    $asymCores = [ordered]@{}
+    for ($ci = 0; $ci -lt 16; $ci++) {
+        $asymCores["$ci"] = if ($ci -eq 8) {
+            @{ finalRecommendedCo = -14; failedOffsets = @(-24) }
+        } else {
+            @{ finalRecommendedCo = -30; failedOffsets = @(-40) }
+        }
+    }
+    $asymAttrP5 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 8; offset = -21; reason = 'Combined-Rotate-Core8' } )
+    $capAsymAttr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymAttrP5 -IsPboBoostActive $false
+    $asymUnattrP5 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = -28; reason = 'All-core unattributed reboot' } )
+    $capAsymUnattr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymUnattrP5 -IsPboBoostActive $false
+    Assert-True (
+        $capAsymAttr.LimitingCore -eq 8 -and $capAsymAttr.EffectiveMaxNegHigh -eq -3 -and $capAsymAttr.EffectiveMaxNegMax -eq -3 -and
+        $capAsymUnattr.EffectiveMaxNegHigh -eq 0 -and $capAsymUnattr.EffectiveMaxNegMax -eq 0
+    ) "v3.3.0B Attributed Phase 5 Core 8 crash (-21 vs final -14, buf +3) yields exact -3 headroom (not crushed by Core 0 -30), while unattributed crash still caps to 0"
+
+    # 3. Invoke-Zen5CurveShaperPass skips pointless Band 1/2 probes when effectiveMaxNeg + safetyBackoff >= 0 (e.g. +200 MHz Dual-CCD Max cap -3 with backoff +3)
+    $noOpCsTest = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$script:CsBenchCalls = 0
+`$script:CsBand2Probes = 0
+function Save-State { param(`$State) }
+function Update-RunProgress { param(`$State, `$ActiveStageLabel) }
+function Export-FinalArtifacts { param(`$Config, `$State) }
+function Begin-GuardedTest { param(`$State, `$Phase, `$TestName, `$TargetCore, `$CandidateOffset, `$OffsetMap, `$StageCanonicalIdx = -1) }
+function End-GuardedTest { param(`$State) }
+function Test-StopRequested { return `$false }
+function Get-ApicToCoreMap { param(`$State) return @{} }
+function Get-EffectiveMaxTempC { param(`$State) return 90.0 }
+function Get-EffectiveSafetyBufferCo { param(`$State = `$null, `$HwInfo = `$null) return 3 }
+function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = `$true; ArchGeneration = 'Zen5' } }
+function New-FmaxSoftLandingHook { param(`$State) return `$null }
+function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
+function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
+function Format-CoMapString { param(`$Map) return '0:-20' }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) if (`$EventType -eq 'CURVE_SHAPER_PROBE' -and `$Message -match 'Band 2') { `$script:CsBand2Probes++ } }
+function Set-SmuCoMap { param(`$Config, `$OffsetMap, [int]`$ClampFmaxMhz = 0, [switch]`$KeepClamped) return @{ ok = `$true } }
+function Reset-SmuCo { param(`$Config, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0) return @{ ok = `$true } }
+function Set-SmuCurveShaper { param(`$Config, [string]`$Spec) return @{ ok = `$true } }
+function Reset-SmuCurveShaper { param(`$Config) return @{ ok = `$true } }
+function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec) `$script:CsBenchCalls++; return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
+function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, `$BeforeProcessTerminate = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.995; ScoreOpsPerSec = 4500.0 } }
+function Invoke-PulseStress { param(`$Config, [int]`$TargetCore, [int]`$DurationSec, [string]`$Mode = 'mixed', [switch]`$SyncDrop, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+$($fmtCsAst330.Extent.Text)
+$(($orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Zen5CurveShaperPass' }, $true)).Extent.Text)
+`$cMap = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) { `$cMap["`$i"] = @{ cppcPerfRank = (200 - `$i); finalRecommendedCo = -20; failedOffsets = @() } }
+`$st = @{
+    safetyBufferCo = 3
+    hardware = @{ archGeneration = 'Zen5'; physicalCores = 16; threadsPerCore = 2; ccds = 2; cpuName = 'AMD Ryzen 9 9950X3D'; isX3d = `$true; initialFmaxMhz = 5950 }
+    pboEnvelope = @{ fmaxMhz = 5950; fmaxSteppedDown = `$false }
+    combined = @{ rounds = 0; hardCrashes = 0; done = `$true }
+    cores = `$cMap
+    crashHistory = @()
+}
+Invoke-Zen5CurveShaperPass -State `$st
+return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]`$st.curveShaper['maxFreqFinal']; HighFinal = [int]`$st.curveShaper['highFreqFinal']; MedFinal = [int]`$st.curveShaper['medFreqFinal'] }
+"@
+    $noOpCsRes = & ([scriptblock]::Create($noOpCsTest)) $cfgV330
+    Assert-True (
+        $noOpCsRes.Band2Probes -eq 0 -and $noOpCsRes.MaxFinal -eq 0 -and $noOpCsRes.MedFinal -lt 0 -and $noOpCsRes.HighFinal -lt 0
+    ) "v3.3.0B Dual-CCD +200 MHz skips zero-yield Band 2 Max-Freq probe (-3 cap + 3 backoff = 0) while polishing Med & High"
+
+    # 4. Resolve-RecommendedSafetyBufferCo honors pboEnvelope.fmaxSteppedDown (5950 -> 5750 drops +1 bonus back to 0)
+    $stSteppedDown = @{
+        hardware    = @{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; ccds = 2; physicalCores = 16; isX3d = $true; archGeneration = 'Zen5'; initialFmaxMhz = 5950 }
+        pboEnvelope = @{ fmaxMhz = 5750; fmaxSteppedDown = $true }
+    }
+    $bufStepDown = Resolve-RecommendedSafetyBufferCo -BaseBufferCo 2 -State $stSteppedDown
+    Assert-True ($bufStepDown.BufferCo -eq 2 -and $bufStepDown.BonusCo -eq 0 -and $bufStepDown.FmaxMhz -eq 5750) `
+        "v3.3.0F Resolve-RecommendedSafetyBufferCo honors pboEnvelope.fmaxSteppedDown (5950 -> 5750 removes +1 bonus)"
+
+    # 5. Set-SmuCoIsolate / Set-SmuCoMap -KeepClamped & already-clamped auto-restore flow + Sync-SmuFmaxClampResult unsupported caching
+    try {
+        Initialize-SmuSimulation -IsX3d -DualCcd -ArchGeneration Zen5 -InitialFmaxMhz 5950
+        Set-SmuCoIsolate -Config $cfgV330 -Core 0 -Offset -20 -ClampFmaxMhz 3800 -KeepClamped | Out-Null
+        $clampedAfterKeep = (Test-SmuFmaxHandoffClamped) -and ((Get-SmuSimulationState).CurrentFmaxMhz -eq 3800)
+        # Subsequent Set-SmuCoMap without -KeepClamped must automatically restore true original 5950 MHz (not get stuck at 3800!)
+        Set-SmuCoMap -Config $cfgV330 -OffsetMap @{ '0' = -20 } -ClampFmaxMhz 3800 | Out-Null
+        $restoredAfterMap = (-not (Test-SmuFmaxHandoffClamped)) -and ((Get-SmuSimulationState).CurrentFmaxMhz -eq 5950)
+        # Live JSON sync marks UnsupportedCached on restoreMismatch
+        Sync-SmuFmaxClampResult -SmuResult ([PSCustomObject]@{ fmaxClamp = [PSCustomObject]@{ note = 'clamped'; restoreMismatch = $true; restored = $false; applied = $true; originalFmaxMhz = 5950; requestedMhz = 3800 } }) -ClampFmaxMhz 3800
+        $cachedUnsupported = -not (Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5950 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen5')
+        Assert-True ($clampedAfterKeep -and $restoredAfterMap -and $cachedUnsupported) `
+            "v3.3.0C Set-SmuCoIsolate -KeepClamped holds 3800 MHz, subsequent Set-SmuCoMap auto-restores 5950 MHz, and restoreMismatch caches UnsupportedCached"
+    }
+    finally {
+        Disable-SmuSimulation
+    }
+
+    # 6. SmuCtl bench --windows 3 emits QueryThreadCycleTime residency & SMT contention metadata cleanly (portable across all CPUs & CI VMs)
+    Assert-True (
+        ($null -ne $benchWinJson.contendedWindows) -and ($null -ne $benchWinJson.allWindowsContended) -and
+        ($null -ne $benchWinJson.windowMetrics[0].threadCpuRatio) -and
+        ($null -ne $benchWinJson.windowMetrics[0].contended) -and
+        [double]$benchWinJson.windowMetrics[0].threadCpuRatio -gt 0.0 -and
+        [double]$benchWinJson.windowMetrics[0].threadCpuRatio -le 1.0 -and
+        [double]$benchWinJson.opsPerAperf -gt 0.0
+    ) "v3.3.0D SmuCtl bench --windows 3 emits QueryThreadCycleTime residency & SMT contention metadata (ratio=$($benchWinJson.windowMetrics[0].threadCpuRatio), contended=$($benchWinJson.contendedWindows), opsPerAperf=$($benchWinJson.opsPerAperf))"
+
+    # 7. Restore-TuningInterferenceGuard preserves tuning_service_guard.json when restore fails (does not lose user snapshot!)
+    $failGuardDir = Join-Path $simV330Root 'guard_fail_preserve'
+    $cfgFailGuard = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $failGuardDir
+    Initialize-WorkingDirectories -Config $cfgFailGuard
+    $gFailSnap = Suspend-TuningInterferenceGuard -Config $cfgFailGuard -OriginalFmaxMhz 5950 -DryRun `
+        -MockVcacheExisted $false -MockVcacheRunning $false -MockSchemeGuid '00000000-0000-0000-0000-000000000000' `
+        -MockCpMinCoresAc 100 -MockCpMinCores1Ac 0
+    $gFailRest = Restore-TuningInterferenceGuard -Config $cfgFailGuard
+    $guardPreservedOnFail = Test-Path -Path $gFailSnap.GuardPath
+    Assert-True ($gFailRest.HadGuard -and (-not $gFailRest.Restored) -and $guardPreservedOnFail) `
+        "v3.3.0C Restore-TuningInterferenceGuard preserves tuning_service_guard.json when powercfg/SCM restore fails"
+
+    # 8. Install-BootOverclock.ps1 generated Invoke-BootProfileSafe.ps1 uses MOVEFILE_WRITE_THROUGH & ConsoleCloseGuard restores tuning_service_guard.json
+    $bootScriptSrc = Get-Content -Path (Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1') -Raw
+    Assert-True (
+        ($bootScriptSrc -match 'MOVEFILE_WRITE_THROUGH') -and ($bootScriptSrc -match 'MoveFileExW') -and
+        ($orchSrc -match 'tuning_service_guard\.json' -and $orchSrc -match 'sc\.exe')
+    ) "v3.3.0C/F Install-BootOverclock.ps1 pre-commit guard uses MoveFileExW(MOVEFILE_WRITE_THROUGH) and ConsoleCloseGuard restores tuning_service_guard.json"
+
+    # 9. Backward-compatible resume of a Phase 4 v3.2.1 PAUSED Dual-CCD 9950X3D state matching real host shape (CCD0 verified -29, Core 6 queued at -15 with failedOffsets)
+    $resumeP4Dir = Join-Path $simV330Root 'resume_v321_phase4_9950x3d'
+    $resumeP4StateDir = Join-Path $resumeP4Dir 'state'
+    New-Item -ItemType Directory -Force -Path $resumeP4StateDir | Out-Null
+    $p4Cores = [ordered]@{}
+    for ($ci = 0; $ci -lt 12; $ci++) {
+        $ccdC = if ($ci -lt 6) { 0 } else { 1 }
+        $slotC = if ($ci -lt 6) { $ci } else { $ci - 6 }
+        $doneP4 = ($ci -lt 6)
+        $apicBase = ($ccdC * 16) + ($slotC * 2)
+        $p4Cores["$ci"] = [ordered]@{
+            logicalCore = $ci; physicalSlot = (($ccdC * 8) + $slotC); ccd = $ccdC; ccx = $ccdC; apicIds = @($apicBase, ($apicBase + 1))
+            cppcPerfRank = if ($ci -eq 6 -or $ci -eq 7) { 236 } else { 200 - $ci * 4 }; initialCoOffset = 0
+            bsFailBound = -41; bsPassBound = -35; bsSeedOffset = $null; bsInitialized = $true; bsZeroVerified = $true; bsPassVerified = $true; bsFailWasHard = $false
+            bsDone = $true; roughLimit = if ($doneP4) { -40 } else { -31 }
+            perfCurveDone = $true; perfCurve = @(); perfKnee = if ($doneP4) { -40 } else { -31 }
+            deepCandidate = if ($doneP4) { -29 } elseif ($ci -eq 6) { -15 } else { -31 }
+            deepStageIdx = if ($doneP4) { 5 } else { 0 }; lastFailedStageIdx = if ($ci -eq 6) { 1 } else { -1 }
+            stageOrder = if ($ci -eq 6) { @(1, 0, 2, 3, 4) } else { @(0, 1, 2, 3, 4) }
+            completedStageNames = if ($doneP4) { @('yCruncher-Kagari-AVX2','yCruncher-Kizuna-AVX512','Prime95-SSE-Huge','Prime95-AVX2-Small','Transient-CState-Pulse') } else { @() }
+            fastScreenPassedForCo = $null; canaryPassedForCo = if ($doneP4) { -29 } else { $null }
+            deepDone = $doneP4; deepIsolatedLimit = if ($doneP4) { -29 } else { $null }
+            combinedCandidate = if ($doneP4) { -29 } else { $null }; combinedLimit = $null; discoveredFinalCo = $null; userAdjustCo = 0; finalRecommendedCo = $null
+            hardCrashes = if ($ci -eq 6) { 4 } else { 0 }; softErrors = if ($ci -eq 6) { 1 } else { 0 }; consecutiveCrashes = if ($ci -eq 6) { 2 } else { 0 }
+            failedOffsets = if ($ci -eq 6) { @(-40, -33, -31, -21, -19) } else { @() }
+        }
+    }
+    $p4LegacyState = [ordered]@{
+        schemaVersion = 2; status = 'PAUSED'; profileName = 'Standard'; safetyBufferCo = 2; userSafetyAddCo = 0; bclkMhz = 100.0
+        includeCinebench = $false; startFromCurrentCo = $false; simulated = $true
+        startedUtc = [DateTime]::UtcNow.AddHours(-2).ToString('O'); attemptStartedUtc = [DateTime]::UtcNow.AddHours(-2).ToString('O'); updatedUtc = [DateTime]::UtcNow.AddMinutes(-5).ToString('O')
+        currentPhase = 'Phase4_DeepIsolated'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 9 9950X3D 12-Core Processor [SIMULATED]'; codeName = 'GraniteRidge'; cpuid = '0x00B40F40'
+            smuVersion = '98.87.0'; smuType = 'TYPE_CPU4'; mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'
+            biosVersion = '2604'; agesaVersion = 'V9 ComboAm5PI 1.3.0.1f Patch A'; ccds = 2; isX3d = $true; archGeneration = 'Zen5'
+            recommendedMaxTempC = 90.0; effectiveMaxTempC = 90.0; apicToCoreMap = @{}; physicalCores = 12; logicalThreads = 24; threadsPerCore = 2
+            initialFmaxMhz = 5950; bclkMhz = 100.0; truePeakFmaxMhz = 5950; fusedPowerLimitW = 225; configuredPowerLimitW = 170
+            curveShaper = [ordered]@{ supported = $true; hasNonZero = $false; tiers = @() }; hasNonZeroInitialCo = $false; coMin = -40; coMax = 5
+        }
+        baseline = [ordered]@{ allCoreBench = [ordered]@{ totalScoreOpsPerSec = 70000.0; peakTempC = 72.0 }; ycruncherMulti = [ordered]@{ computeTimeSec = 5.0; peakTempC = 70.0 }; ycruncherSingle = [ordered]@{ computeTimeSec = 3.0; peakTempC = 65.0 }; perCoreBench = [ordered]@{} }
+        pboSweepRuns = @()
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 5950; fmaxSteppedDown = $false; scalar = 1 }
+        cores = $p4Cores
+        combined = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0; done = $false }
+        curveShaper = [ordered]@{ supported = $true; probeVerified = $false; done = $false; tuned = $false; skippedReason = ''; spec = ''; highFreqRaw = 0; highFreqFinal = 0; maxFreqRaw = 0; maxFreqFinal = 0; highBandDone = $false; maxBandDone = $false }
+        soak = [ordered]@{ cleanSecondsElapsed = 0.0; cycleIdx = 0; adjustments = 0; done = $false }
+        finalBench = $null; activeTest = $null; crashHistory = @(); rebootInjected = $false
+    }
+    Save-JsonAtomic -Path (Join-Path $resumeP4StateDir 'state.json') -Data $p4LegacyState
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $orch -Profile Standard -Resume -Simulate `
+        -SimIsX3d -SimDualCcd -SimArchGeneration Zen5 -SimInitialFmaxMhz 5950 `
+        -RuntimeRootOverride $resumeP4Dir *> $null
+    $resP4Exit = $LASTEXITCODE
+    $resP4State = Read-JsonShared -Path (Join-Path $resumeP4StateDir 'state.json') -AsHashtable
+    $resP4Events = @(Get-Content -Path (Join-Path $resumeP4Dir 'logs\events.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $p4C0Stages = @($resP4Events | Where-Object { $_.phase -eq 'Phase4_DeepIsolated' -and $_.eventType -eq 'GAUNTLET_STAGE' -and $_.message -match '^Core 0 ' }).Count
+    $p4C6Final = [int]$resP4State['cores']['6']['finalRecommendedCo']
+    $p4CsHigh = [int]$resP4State['curveShaper']['highFreqFinal']
+    $p4CsMax  = [int]$resP4State['curveShaper']['maxFreqFinal']
+    # Per-core Curve Shaper invariant must hold for Core 6 (maxFailed = -19, safetyBuffer = 3 => safeFloor = -15 => finalCo + CS >= -15!)
+    $p4CsInvariantOk = (($p4C6Final + $p4CsHigh) -ge -15) -and (($p4C6Final + $p4CsMax) -ge -15)
+    Assert-True (
+        $resP4Exit -eq 0 -and $p4C0Stages -eq 0 -and
+        $resP4State['status'] -eq 'COMPLETED' -and
+        [int]$resP4State['safetyBufferCo'] -eq 3 -and
+        [int]$resP4State['cores']['0']['deepIsolatedLimit'] -eq -29 -and
+        $p4C6Final -ge -15 -and $p4CsInvariantOk
+    ) "v3.3.0 Phase 4 PAUSED v3.2.1 9950X3D resume preserves CCD0 (-29, 0 re-runs), resumes Core 6 at -15, upgrades safetyBuffer -> +3, and enforces per-core CS invariant (C6=$p4C6Final, High=$p4CsHigh, Max=$p4CsMax)"
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue

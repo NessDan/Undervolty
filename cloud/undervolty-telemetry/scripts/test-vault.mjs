@@ -1145,15 +1145,23 @@ test('POST /api/v1/vault/share + POST /claim + GET /share roundtrip matches /vau
   assert.equal(getRes.headers.get('cache-control'), 'no-store');
   assert.deepEqual(getRes.json, claimRes.json);
 
-  // Sharing without profileSlug auto-derives a valid lowercase slug
-  const noSlugInput = sampleSavePayload({ profileLabel: 'My 9950X3D Daily!' });
+  // Sharing without profileSlug auto-derives a valid lowercase slug & formats Med-Freq Curve Shaper cleanly
+  const noSlugInput = sampleSavePayload({
+    profileLabel: 'My 9950X3D Daily!',
+    curveShaperSpec: 'med:0,-6,-6;high:0,-3,-3',
+  });
   delete noSlugInput.vaultHash;
   delete noSlugInput.profileSlug;
   const noSlugShare = await reqJson(env, 'POST', '/api/v1/vault/share', noSlugInput);
   assert.equal(noSlugShare.status, 200);
+  const medBiosUrl = new URL(noSlugShare.json.biosUrl);
+  assert.equal(medBiosUrl.searchParams.get('cs'), 'Med-6,H-3');
+  const medBiosHtml = await (await worker.fetch(new Request(noSlugShare.json.biosUrl), env)).text();
+  assert.ok(medBiosHtml.includes('Med-6,H-3'));
   const noSlugClaim = await reqJson(env, 'POST', '/api/v1/vault/claim', { shareCode: noSlugShare.json.shareCode });
   assert.equal(noSlugClaim.status, 200);
   assert.equal(noSlugClaim.json.profile.profileSlug, 'my-9950x3d-daily');
+  assert.equal(noSlugClaim.json.profile.curveShaperSpec, 'med:0,-6,-6;high:0,-3,-3');
 });
 
 test('Transfer code normalization (case, spaces, hyphens, UV- prefix, UV-prefixed codes) and 400/404 handling', async () => {

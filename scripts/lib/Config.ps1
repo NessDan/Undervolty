@@ -2576,7 +2576,11 @@ function Resolve-RecommendedSafetyBufferCo {
         if ($Ccds -le 1) { $Ccds = [int](Get-Prop $hw 'ccds' $Ccds) }
         if ($PhysicalCores -le 0) { $PhysicalCores = [int](Get-Prop $hw 'physicalCores' 0) }
         if ($FmaxMhz -le 0) {
-            $fmState = [int](Get-Prop $hw 'initialFmaxMhz' 0)
+            $fmState = 0
+            if ($null -ne $pbo -and [bool](Get-Prop $pbo 'fmaxSteppedDown' $false) -and [int](Get-Prop $pbo 'fmaxMhz' 0) -gt 0) {
+                $fmState = [int](Get-Prop $pbo 'fmaxMhz' 0)
+            }
+            if ($fmState -le 0) { $fmState = [int](Get-Prop $hw 'initialFmaxMhz' 0) }
             if ($fmState -le 0) { $fmState = [int](Get-Prop $pbo 'fmaxMhz' 0) }
             $FmaxMhz = $fmState
         }
@@ -2838,6 +2842,7 @@ function Restore-TuningInterferenceGuard {
     $svcRestarted = $false
     $parkingRestored = $false
     $fmaxRestored = $false
+    $anyRestoreFailure = $false
 
     $vcacheExisted = [bool](Get-Prop $guardData 'vcacheExisted' $false)
     $vcacheWasRunning = [bool](Get-Prop $guardData 'vcacheWasRunning' $false)
@@ -2846,6 +2851,9 @@ function Restore-TuningInterferenceGuard {
     $origCp0 = Get-Prop $guardData 'origCpMinCoresAc' $null
     $origCp1 = Get-Prop $guardData 'origCpMinCores1Ac' $null
     $origFmax = Get-Prop $guardData 'originalFmaxMhz' $null
+    $cfgSafety = Get-Prop $Config 'Safety' $null
+    $cfgClampMhz = [int](Get-Prop $cfgSafety 'fmaxHandoffClampMhz' 3800)
+    $clampedUpperBoundMhz = [Math]::Max(3900, $cfgClampMhz + 100)
 
     if ($DryRun) {
         $svcRestarted = ($vcacheExisted -and $vcacheWasRunning)
@@ -2857,17 +2865,34 @@ function Restore-TuningInterferenceGuard {
         if ($null -ne $origCp0) {
             try {
                 & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCoresGuid ([int]$origCp0) 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) { $restoredAnyPower = $true }
-            } catch {}
+                if ($LASTEXITCODE -eq 0) {
+                    $restoredAnyPower = $true
+                } else {
+                    if ([int]$origCp0 -lt 100) { $anyRestoreFailure = $true }
+                }
+            } catch {
+                if ([int]$origCp0 -lt 100) { $anyRestoreFailure = $true }
+            }
         }
         if ($null -ne $origCp1) {
             try {
                 & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCores1Guid ([int]$origCp1) 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) { $restoredAnyPower = $true }
-            } catch {}
+                if ($LASTEXITCODE -eq 0) {
+                    $restoredAnyPower = $true
+                } else {
+                    if ([int]$origCp1 -lt 100) { $anyRestoreFailure = $true }
+                }
+            } catch {
+                if ([int]$origCp1 -lt 100) { $anyRestoreFailure = $true }
+            }
         }
         if ($restoredAnyPower) {
-            try { & powercfg /setactive $targetScheme 2>&1 | Out-Null } catch {}
+            try {
+                $activeNow = Get-ActivePowerSchemeGuid
+                if ($targetScheme -eq 'SCHEME_CURRENT' -or [string]::IsNullOrWhiteSpace($activeNow) -or ($activeNow -ieq $targetScheme)) {
+                    & powercfg /setactive $targetScheme 2>&1 | Out-Null
+                }
+            } catch {}
             $parkingRestored = $true
         }
 
@@ -2879,10 +2904,12 @@ function Restore-TuningInterferenceGuard {
                     Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
                     $svcRestarted = $true
                 }
-            } catch {}
+            } catch {
+                $anyRestoreFailure = $true
+            }
         }
 
-        # 3. Safety net: if SMU FMax was left clamped (<= 3900 MHz) after an abrupt kill, restore originalFmaxMhz
+        # 3. Safety net: if SMU FMax was left clamped (<= clampMhz + 100 MHz) after an abrupt kill, restore originalFmaxMhz
         if ($null -ne $origFmax -and [int]$origFmax -ge 4000 -and [int]$origFmax -le 8000) {
             try {
                 $smuExe = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'SmuCtlExe' '')
@@ -2891,9 +2918,13 @@ function Restore-TuningInterferenceGuard {
                     if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRaw))) {
                         $infoObj = $infoRaw | ConvertFrom-Json -ErrorAction Stop
                         $curFmax = [int](Get-Prop (Get-Prop $infoObj 'pbo' $null) 'fmaxMhz' 0)
-                        if ($curFmax -gt 0 -and $curFmax -le 3900 -and $curFmax -lt [int]$origFmax) {
+                        if ($curFmax -gt 0 -and $curFmax -le $clampedUpperBoundMhz -and $curFmax -lt [int]$origFmax) {
                             & $smuExe set-pbo --fmax "$([int]$origFmax)" 2>$null | Out-Null
-                            if ($LASTEXITCODE -eq 0) { $fmaxRestored = $true }
+                            if ($LASTEXITCODE -eq 0) {
+                                $fmaxRestored = $true
+                            } else {
+                                $anyRestoreFailure = $true
+                            }
                         }
                     }
                 }
@@ -2901,10 +2932,13 @@ function Restore-TuningInterferenceGuard {
         }
     }
 
-    Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+    # Preserve tuning_service_guard.json on failed/unprivileged restore so an elevated retry or Restore-SystemSettings.ps1 can still recover!
+    if (-not $anyRestoreFailure) {
+        Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+    }
     return [PSCustomObject]@{
         HadGuard          = $true
-        Restored          = $true
+        Restored          = (-not $anyRestoreFailure)
         ServiceRestarted  = [bool]$svcRestarted
         ParkingRestored   = [bool]$parkingRestored
         FmaxRestored      = [bool]$fmaxRestored

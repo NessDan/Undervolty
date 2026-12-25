@@ -451,31 +451,86 @@ function Get-SmuCo {
     return $res.Json
 }
 
+function Sync-SmuFmaxClampResult {
+    param(
+        $SmuResult,
+        [int]$ClampFmaxMhz = 0,
+        [switch]$KeepClamped
+    )
+    if ($null -eq $SmuResult) { return }
+    $fc = Get-Prop $SmuResult 'fmaxClamp' $null
+    if ($null -eq $fc) { return }
+
+    $note = [string](Get-Prop $fc 'note' '')
+    $mismatch = [bool](Get-Prop $fc 'restoreMismatch' $false)
+    if ($note -eq 'smu_rejected' -or $mismatch) {
+        $script:FmaxHandoffState['UnsupportedCached'] = $true
+    }
+
+    $applied = [bool](Get-Prop $fc 'applied' $false)
+    $restored = [bool](Get-Prop $fc 'restored' $false)
+    $origFm = [int](Get-Prop $fc 'originalFmaxMhz' 0)
+    $reqFm = [int](Get-Prop $fc 'requestedMhz' $ClampFmaxMhz)
+
+    if ($KeepClamped) {
+        if ($applied -or $note -eq 'already_clamped') {
+            $script:FmaxHandoffState['IsClamped'] = $true
+            if ($reqFm -gt 0) { $script:FmaxHandoffState['ClampMhz'] = $reqFm }
+            if ([int]$script:FmaxHandoffState['OriginalFmaxMhz'] -le 0 -and $origFm -gt $reqFm) {
+                $script:FmaxHandoffState['OriginalFmaxMhz'] = $origFm
+            }
+        }
+    }
+    elseif ($restored) {
+        $script:FmaxHandoffState['IsClamped'] = $false
+    }
+}
+
 function Set-SmuCoIsolate {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][int]$Core,
         [Parameter(Mandatory)][int]$Offset,
         [int]$ClampFmaxMhz = 0,
+        [int]$RestoreFmaxMhz = 0,
         [switch]$KeepClamped
     )
+    $effectiveRestore = if ($KeepClamped) {
+        0
+    } elseif ($RestoreFmaxMhz -gt 0) {
+        $RestoreFmaxMhz
+    } elseif ([bool]$script:FmaxHandoffState['IsClamped'] -and [int]$script:FmaxHandoffState['OriginalFmaxMhz'] -gt 0) {
+        [int]$script:FmaxHandoffState['OriginalFmaxMhz']
+    } else {
+        0
+    }
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
-        $allowClamp = ($ClampFmaxMhz -gt 0) -and (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
-        $wasAbove = ($s.CurrentFmaxMhz -gt $ClampFmaxMhz)
-        if ($allowClamp -and $wasAbove) {
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
             $prevFm = [int]$s.CurrentFmaxMhz
             $s.FmaxClampCount++
             $s.FmaxClampEvents.Add("isolate-co:clamp:$ClampFmaxMhz")
             if ($KeepClamped) {
                 $s.CurrentFmaxMhz = $ClampFmaxMhz
                 $script:FmaxHandoffState['IsClamped'] = $true
-                $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                if ([int]$script:FmaxHandoffState['OriginalFmaxMhz'] -le 0) {
+                    $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                }
                 $script:FmaxHandoffState['ClampMhz'] = $ClampFmaxMhz
             } else {
+                $restoreTarget = if ($effectiveRestore -gt 0) { $effectiveRestore } else { $prevFm }
+                $s.CurrentFmaxMhz = $restoreTarget
                 $s.FmaxRestoreCount++
-                $s.FmaxClampEvents.Add("isolate-co:restore:$prevFm")
+                $s.FmaxClampEvents.Add("isolate-co:restore:$restoreTarget")
+                $script:FmaxHandoffState['IsClamped'] = $false
             }
+        }
+        elseif ($allowClamp -and (-not $KeepClamped) -and $effectiveRestore -gt 0 -and $s.CurrentFmaxMhz -lt $effectiveRestore) {
+            $s.CurrentFmaxMhz = $effectiveRestore
+            $s.FmaxRestoreCount++
+            $s.FmaxClampEvents.Add("isolate-co:restore:$effectiveRestore")
+            $script:FmaxHandoffState['IsClamped'] = $false
         }
         for ($i = 0; $i -lt $s.CoreCount; $i++) {
             $s.CurrentOffsets["$i"] = if ($i -eq $Core) { $Offset } else { 0 }
@@ -484,15 +539,22 @@ function Set-SmuCoIsolate {
     }
     $argsList = [System.Collections.Generic.List[string]]::new()
     foreach ($tok in @('isolate-co', '--core', "$Core", '--offset', "$Offset")) { $argsList.Add($tok) }
-    if ($ClampFmaxMhz -gt 0 -and (-not [bool]$script:FmaxHandoffState['UnsupportedCached'])) {
-        $argsList.Add('--clamp-fmax')
-        $argsList.Add("$ClampFmaxMhz")
-        if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+    if (-not [bool]$script:FmaxHandoffState['UnsupportedCached']) {
+        if ($ClampFmaxMhz -gt 0) {
+            $argsList.Add('--clamp-fmax')
+            $argsList.Add("$ClampFmaxMhz")
+            if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+        }
+        if ($effectiveRestore -gt 0) {
+            $argsList.Add('--restore-fmax')
+            $argsList.Add("$effectiveRestore")
+        }
     }
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl isolate-co (core $Core, offset $Offset) failed: $($res.Raw)"
     }
+    Sync-SmuFmaxClampResult -SmuResult $res.Json -ClampFmaxMhz $ClampFmaxMhz -KeepClamped:$KeepClamped
     return $res.Json
 }
 
@@ -501,25 +563,45 @@ function Set-SmuCoMap {
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][System.Collections.IDictionary]$OffsetMap,
         [int]$ClampFmaxMhz = 0,
+        [int]$RestoreFmaxMhz = 0,
         [switch]$KeepClamped
     )
+    $effectiveRestore = if ($KeepClamped) {
+        0
+    } elseif ($RestoreFmaxMhz -gt 0) {
+        $RestoreFmaxMhz
+    } elseif ([bool]$script:FmaxHandoffState['IsClamped'] -and [int]$script:FmaxHandoffState['OriginalFmaxMhz'] -gt 0) {
+        [int]$script:FmaxHandoffState['OriginalFmaxMhz']
+    } else {
+        0
+    }
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
-        $allowClamp = ($ClampFmaxMhz -gt 0) -and (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
-        $wasAbove = ($s.CurrentFmaxMhz -gt $ClampFmaxMhz)
-        if ($allowClamp -and $wasAbove) {
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
             $prevFm = [int]$s.CurrentFmaxMhz
             $s.FmaxClampCount++
             $s.FmaxClampEvents.Add("set-co:clamp:$ClampFmaxMhz")
             if ($KeepClamped) {
                 $s.CurrentFmaxMhz = $ClampFmaxMhz
                 $script:FmaxHandoffState['IsClamped'] = $true
-                $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                if ([int]$script:FmaxHandoffState['OriginalFmaxMhz'] -le 0) {
+                    $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                }
                 $script:FmaxHandoffState['ClampMhz'] = $ClampFmaxMhz
             } else {
+                $restoreTarget = if ($effectiveRestore -gt 0) { $effectiveRestore } else { $prevFm }
+                $s.CurrentFmaxMhz = $restoreTarget
                 $s.FmaxRestoreCount++
-                $s.FmaxClampEvents.Add("set-co:restore:$prevFm")
+                $s.FmaxClampEvents.Add("set-co:restore:$restoreTarget")
+                $script:FmaxHandoffState['IsClamped'] = $false
             }
+        }
+        elseif ($allowClamp -and (-not $KeepClamped) -and $effectiveRestore -gt 0 -and $s.CurrentFmaxMhz -lt $effectiveRestore) {
+            $s.CurrentFmaxMhz = $effectiveRestore
+            $s.FmaxRestoreCount++
+            $s.FmaxClampEvents.Add("set-co:restore:$effectiveRestore")
+            $script:FmaxHandoffState['IsClamped'] = $false
         }
         foreach ($k in $OffsetMap.Keys) {
             $s.CurrentOffsets["$k"] = [int]$OffsetMap[$k]
@@ -529,15 +611,22 @@ function Set-SmuCoMap {
     $pairs = ($OffsetMap.Keys | Sort-Object { [int]$_ } | ForEach-Object { "${_}:$($OffsetMap[$_])" }) -join ','
     $argsList = [System.Collections.Generic.List[string]]::new()
     foreach ($tok in @('set-co', '--map', $pairs)) { $argsList.Add($tok) }
-    if ($ClampFmaxMhz -gt 0 -and (-not [bool]$script:FmaxHandoffState['UnsupportedCached'])) {
-        $argsList.Add('--clamp-fmax')
-        $argsList.Add("$ClampFmaxMhz")
-        if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+    if (-not [bool]$script:FmaxHandoffState['UnsupportedCached']) {
+        if ($ClampFmaxMhz -gt 0) {
+            $argsList.Add('--clamp-fmax')
+            $argsList.Add("$ClampFmaxMhz")
+            if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+        }
+        if ($effectiveRestore -gt 0) {
+            $argsList.Add('--restore-fmax')
+            $argsList.Add("$effectiveRestore")
+        }
     }
     $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl set-co ($pairs) failed: $($res.Raw)"
     }
+    Sync-SmuFmaxClampResult -SmuResult $res.Json -ClampFmaxMhz $ClampFmaxMhz -KeepClamped:$KeepClamped
     return $res.Json
 }
 
@@ -594,6 +683,7 @@ function Reset-SmuCo {
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl reset-co failed: $($res.Raw)"
     }
+    Sync-SmuFmaxClampResult -SmuResult $res.Json -ClampFmaxMhz $ClampFmaxMhz
     if ($effectiveRestore -gt 0) {
         $script:FmaxHandoffState['IsClamped'] = $false
     }
@@ -662,9 +752,6 @@ function Exit-SmuFmaxHandoffClamp {
     if ($orig -le 0 -and $FallbackOriginalFmaxMhz -gt 0) {
         $orig = $FallbackOriginalFmaxMhz
     }
-    if ((-not $wasClamped) -and $FallbackOriginalFmaxMhz -le 0) {
-        return $false
-    }
     if (-not $wasClamped) {
         return $false
     }
@@ -680,6 +767,18 @@ function Exit-SmuFmaxHandoffClamp {
                 $script:SimState.FmaxClampEvents.Add("handoff:restore:$orig")
             }
             else {
+                # Verify live SMU readback did not silently cap +200 MHz boost back down to fused stock ceiling
+                foreach ($ap in @(Get-Prop $r 'applied' @())) {
+                    if ([string](Get-Prop $ap 'parameter' '') -eq 'fmax_mhz') {
+                        $stTxt = [string](Get-Prop $ap 'status' '')
+                        if ($stTxt -match 'readback=(\d+)') {
+                            $rbMhz = [int]$Matches[1]
+                            if ($rbMhz -gt 0 -and ($rbMhz + 25) -lt $orig) {
+                                $script:FmaxHandoffState['UnsupportedCached'] = $true
+                            }
+                        }
+                    }
+                }
                 Start-Sleep -Milliseconds 10
             }
             return $true

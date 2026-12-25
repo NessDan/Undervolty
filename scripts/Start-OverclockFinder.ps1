@@ -144,8 +144,10 @@ function Enable-ConsoleCloseGuard {
             Add-Type -TypeDefinition @"
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 namespace Undervolty {
     public static class ConsoleCloseGuard {
         private delegate bool ConsoleCtrlDelegate(uint ctrlType);
@@ -156,10 +158,12 @@ namespace Undervolty {
         private static volatile bool _armed;
         private static string _stateDir = "";
         private static string _smuCtlExe = "";
+        private static int _clampFmaxMhz = 3800;
 
-        public static void Arm(string stateDir, string smuCtlExe) {
+        public static void Arm(string stateDir, string smuCtlExe, int clampFmaxMhz) {
             _stateDir = stateDir ?? "";
             _smuCtlExe = smuCtlExe ?? "";
+            _clampFmaxMhz = clampFmaxMhz > 0 ? clampFmaxMhz : 3800;
             if (_pinnedHandler == null) {
                 _pinnedHandler = new ConsoleCtrlDelegate(OnConsoleCtrl);
                 SetConsoleCtrlHandler(_pinnedHandler, true);
@@ -169,6 +173,46 @@ namespace Undervolty {
 
         public static void Disarm() {
             _armed = false;
+        }
+
+        private static int RunHidden(string exe, string args, int timeoutMs) {
+            try {
+                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (Process p = Process.Start(psi)) {
+                    if (p == null) return -1;
+                    if (!p.WaitForExit(timeoutMs)) return -2;
+                    return p.ExitCode;
+                }
+            } catch {
+                return -1;
+            }
+        }
+
+        private static int ParseGuardInt(string json, string key) {
+            try {
+                Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(\\d+)");
+                if (m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)) {
+                    return v;
+                }
+            } catch {}
+            return -1;
+        }
+
+        private static string ParseGuardString(string json, string key) {
+            try {
+                Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+                if (m.Success) return m.Groups[1].Value;
+            } catch {}
+            return "";
+        }
+
+        private static bool ParseGuardBool(string json, string key) {
+            try {
+                return Regex.IsMatch(json, "\"" + key + "\"\\s*:\\s*true\\b", RegexOptions.IgnoreCase);
+            } catch {}
+            return false;
         }
 
         private static bool OnConsoleCtrl(uint ctrlType) {
@@ -189,6 +233,31 @@ namespace Undervolty {
                 }
             } catch {}
 
+            // Read tuning_service_guard.json snapshot so FMax, Windows core parking, and amd3dvcacheSvc are cleanly restored on console close
+            string guardPath = !string.IsNullOrEmpty(_stateDir) ? Path.Combine(_stateDir, "tuning_service_guard.json") : "";
+            string guardJson = "";
+            int origFmax = -1;
+            bool vcacheRestartNeeded = false;
+            string schemeGuid = "";
+            int origCp0 = -1;
+            int origCp1 = -1;
+            try {
+                if (!string.IsNullOrEmpty(guardPath) && File.Exists(guardPath)) {
+                    guardJson = File.ReadAllText(guardPath);
+                    origFmax = ParseGuardInt(guardJson, "originalFmaxMhz");
+                    vcacheRestartNeeded = ParseGuardBool(guardJson, "vcacheExisted") && ParseGuardBool(guardJson, "vcacheWasRunning");
+                    schemeGuid = ParseGuardString(guardJson, "powerSchemeGuid");
+                    origCp0 = ParseGuardInt(guardJson, "origCpMinCoresAc");
+                    origCp1 = ParseGuardInt(guardJson, "origCpMinCores1Ac");
+                }
+            } catch {}
+
+            // Best-effort volatile FMax soft-landing clamp before terminating active stress workers
+            bool hasSmu = !string.IsNullOrEmpty(_smuCtlExe) && File.Exists(_smuCtlExe);
+            if (hasSmu && origFmax > _clampFmaxMhz && origFmax <= 8000) {
+                RunHidden(_smuCtlExe, "set-pbo --fmax " + _clampFmaxMhz.ToString(CultureInfo.InvariantCulture), 600);
+            }
+
             try {
                 string[] workers = new string[] { "y-cruncher", "prime95", "Cinebench" };
                 for (int i = 0; i < workers.Length; i++) {
@@ -202,25 +271,40 @@ namespace Undervolty {
                 }
             } catch {}
 
-            try {
-                if (!string.IsNullOrEmpty(_smuCtlExe) && File.Exists(_smuCtlExe)) {
-                    ProcessStartInfo psi = new ProcessStartInfo(_smuCtlExe, "reset-co");
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    using (Process p = Process.Start(psi)) {
-                        if (p != null) p.WaitForExit(1500);
-                    }
-                }
-            } catch {}
+            if (hasSmu) {
+                string resetArgs = (origFmax >= 4000 && origFmax <= 8000)
+                    ? ("reset-co --restore-fmax " + origFmax.ToString(CultureInfo.InvariantCulture))
+                    : "reset-co";
+                RunHidden(_smuCtlExe, resetArgs, 1400);
+            }
 
-            try {
-                ProcessStartInfo spsi = new ProcessStartInfo("schtasks.exe", "/Change /TN \"Undervolty-Resume\" /Disable");
-                spsi.UseShellExecute = false;
-                spsi.CreateNoWindow = true;
-                using (Process sp = Process.Start(spsi)) {
-                    if (sp != null) sp.WaitForExit(1200);
+            // Restore Windows core parking & amd3dvcacheSvc if a tuning guard snapshot was active
+            if (!string.IsNullOrEmpty(guardJson)) {
+                bool guardOk = true;
+                string targetScheme = !string.IsNullOrEmpty(schemeGuid) ? schemeGuid : "SCHEME_CURRENT";
+                bool restoredPower = false;
+                if (origCp0 >= 0 && origCp0 <= 100) {
+                    int rc0 = RunHidden("powercfg.exe", "/setacvalueindex " + targetScheme + " SUB_PROCESSOR 0cc5b647-c1df-4637-891a-dec35c318583 " + origCp0.ToString(CultureInfo.InvariantCulture), 700);
+                    if (rc0 == 0) restoredPower = true; else if (origCp0 < 100) guardOk = false;
                 }
-            } catch {}
+                if (origCp1 >= 0 && origCp1 <= 100) {
+                    int rc1 = RunHidden("powercfg.exe", "/setacvalueindex " + targetScheme + " SUB_PROCESSOR 0cc5b647-c1df-4637-891a-dec35c318584 " + origCp1.ToString(CultureInfo.InvariantCulture), 700);
+                    if (rc1 == 0) restoredPower = true; else if (origCp1 < 100) guardOk = false;
+                }
+                if (restoredPower) {
+                    RunHidden("powercfg.exe", "/setactive " + targetScheme, 700);
+                }
+                if (vcacheRestartNeeded) {
+                    int rcSvc = RunHidden("sc.exe", "start amd3dvcacheSvc", 900);
+                    // sc start returns 0 (started) or 1056 (already running)
+                    if (rcSvc != 0 && rcSvc != 1056) guardOk = false;
+                }
+                if (guardOk) {
+                    try { File.Delete(guardPath); } catch {}
+                }
+            }
+
+            RunHidden("schtasks.exe", "/Change /TN \"Undervolty-Resume\" /Disable", 1000);
 
             return false;
         }
@@ -228,7 +312,8 @@ namespace Undervolty {
 }
 "@ -ErrorAction Stop
         }
-        [Undervolty.ConsoleCloseGuard]::Arm($cfg.Paths.StateDir, $cfg.Paths.SmuCtlExe)
+        $guardClampMhz = [int](Get-Prop $cfg.Safety 'fmaxHandoffClampMhz' 3800)
+        [Undervolty.ConsoleCloseGuard]::Arm($cfg.Paths.StateDir, $cfg.Paths.SmuCtlExe, $guardClampMhz)
     } catch {}
 }
 
@@ -3913,7 +3998,8 @@ function Invoke-FastSensitivityBattery {
             return $rCanary
         }
         $canaryOps = [double](Get-Prop $rCanary 'OpsPerAperf' 0.0)
-        if ($Offset -eq 0 -and $canaryOps -gt 0.0) {
+        $canaryContended = [bool](Get-Prop $rCanary 'AllWindowsContended' $false)
+        if ($Offset -eq 0 -and $canaryOps -gt 0.0 -and (-not $canaryContended)) {
             $csCore['baselineOpsPerAperf'] = [Math]::Round($canaryOps, 4)
         }
     }
@@ -5465,7 +5551,12 @@ function Invoke-Zen5CurveShaperPass {
     $safetyBufferCs = [int](Get-Prop $State 'safetyBufferCo' (Get-EffectiveSafetyBufferCo -State $State))
     $ccdsCs = [int](Get-Prop $State.hardware 'ccds' $(if ($physCores -gt 8) { 2 } else { 1 }))
     $cpuNameCs = [string](Get-Prop $State.hardware 'cpuName' '')
-    $initFmaxCs = [int](Get-Prop $State.hardware 'initialFmaxMhz' 0)
+    $pboCs = Get-Prop $State 'pboEnvelope' $null
+    $initFmaxCs = if ($null -ne $pboCs -and [bool](Get-Prop $pboCs 'fmaxSteppedDown' $false) -and [int](Get-Prop $pboCs 'fmaxMhz' 0) -gt 0) {
+        [int](Get-Prop $pboCs 'fmaxMhz' 0)
+    } else {
+        [int](Get-Prop $State.hardware 'initialFmaxMhz' 0)
+    }
     $isX3dCs = [bool](Get-Prop $State.hardware 'isX3d' $false)
     $supportsBoostCs = -not ($isX3dCs -and $archGen -ine 'Zen5')
     $isPboBoostActiveCs = if (Get-Command Test-Am5PboFmaxBoostActive -ErrorAction SilentlyContinue) {
@@ -5517,7 +5608,7 @@ function Invoke-Zen5CurveShaperPass {
     # Safely polishes mid-frequency all-core / gaming efficiency without pushing single-core +200 MHz peak boost walls!
     if (-not [bool](Get-Prop $csSt 'medBandDone' $false)) {
         $lastPassedMed = [int](Get-Prop $csSt 'medFreqRaw' 0)
-        if ($effectiveMaxNegMed -lt 0) {
+        if (($effectiveMaxNegMed -le ($lastPassedMed - $stepSize)) -and (($effectiveMaxNegMed + $safetyBackoff) -lt 0)) {
             try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
             Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
             $baseAcMed = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec
@@ -5637,7 +5728,7 @@ function Invoke-Zen5CurveShaperPass {
     if (-not [bool](Get-Prop $csSt 'highBandDone' $false)) {
         $finalMedLocked = [int](Get-Prop $csSt 'medFreqFinal' 0)
         $lastPassedHigh = [int](Get-Prop $csSt 'highFreqRaw' 0)
-        if ($effectiveMaxNegHigh -lt 0) {
+        if (($effectiveMaxNegHigh -le ($lastPassedHigh - $stepSize)) -and (($effectiveMaxNegHigh + $safetyBackoff) -lt 0)) {
             try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
             Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
             if ($finalMedLocked -lt 0) {
@@ -5765,7 +5856,7 @@ function Invoke-Zen5CurveShaperPass {
         $finalHighLocked = [int](Get-Prop $csSt 'highFreqFinal' 0)
         $lastPassedMax = [int](Get-Prop $csSt 'maxFreqRaw' 0)
 
-        if ($effectiveMaxNegMax -lt 0) {
+        if (($effectiveMaxNegMax -le ($lastPassedMax - $stepSize)) -and (($effectiveMaxNegMax + $safetyBackoff) -lt 0)) {
             $topCppcCore = 0
             $bestRank = -1
             $bottleneckCore = 0
@@ -6142,8 +6233,9 @@ function Invoke-Phase7FinalReport {
     }
 
     Apply-ActivePboEnvelope -State $State
+    $fCfg7 = Get-FmaxHandoffConfig -State $State
     $finalMap = Get-CombinedOffsetMap -State $State -UseFinal
-    Set-SmuCoMap -Config $cfg -OffsetMap $finalMap | Out-Null
+    Set-SmuCoMap -Config $cfg -OffsetMap $finalMap -ClampFmaxMhz $fCfg7.ClampMhz | Out-Null
     Apply-ActiveCurveShaper -State $State
 
     $State['finalBench'] = Invoke-VerificationBenchmarkSuite -State $State `

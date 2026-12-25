@@ -834,6 +834,7 @@ function Invoke-CoreMicroBenchCanary {
         $exitCode = -1
         $aperfMhzOnce = 0.0
         $opaOnce = 0.0
+        $allContendedOnce = $false
         $winOpaList = [System.Collections.Generic.List[double]]::new()
 
         try {
@@ -907,8 +908,10 @@ function Invoke-CoreMicroBenchCanary {
                 else {
                     $aperfMhzOnce = [double](Get-Prop $j 'aperfClockMhz' 0.0)
                     $opaOnce = [double](Get-Prop $j 'opsPerAperf' 0.0)
+                    $allContendedOnce = [bool](Get-Prop $j 'allWindowsContended' $false)
                     foreach ($wm in @(Get-Prop $j 'windowMetrics' @())) {
                         if ($null -eq $wm) { continue }
+                        if ([bool](Get-Prop $wm 'contended' $false)) { continue }
                         $wOpa = [double](Get-Prop $wm 'opsPerAperf' 0.0)
                         if ($wOpa -gt 0.0) { $winOpaList.Add($wOpa) }
                     }
@@ -917,15 +920,16 @@ function Invoke-CoreMicroBenchCanary {
         }
 
         return [PSCustomObject]@{
-            Status            = $stOnce
-            CanaryCaught      = $caughtOnce
-            Reason            = $rsnOnce
-            ElapsedSec        = [Math]::Round($swOnce.Elapsed.TotalSeconds, 2)
-            OffendingCore     = $offCoreOnce
-            WheaEvents        = $wheaOnce
-            AperfClockMhz     = $aperfMhzOnce
-            OpsPerAperf       = $opaOnce
-            WindowOpsPerAperf = [double[]]$winOpaList.ToArray()
+            Status              = $stOnce
+            CanaryCaught        = $caughtOnce
+            Reason              = $rsnOnce
+            ElapsedSec          = [Math]::Round($swOnce.Elapsed.TotalSeconds, 2)
+            OffendingCore       = $offCoreOnce
+            WheaEvents          = $wheaOnce
+            AperfClockMhz       = $aperfMhzOnce
+            OpsPerAperf         = $opaOnce
+            WindowOpsPerAperf   = [double[]]$winOpaList.ToArray()
+            AllWindowsContended = [bool]$allContendedOnce
         }
     }
 
@@ -939,9 +943,10 @@ function Invoke-CoreMicroBenchCanary {
     $aperfMhzOut = [double]$run1.AperfClockMhz
     $opaOut = [double]$run1.OpsPerAperf
     $winOpaOut = [double[]]$run1.WindowOpsPerAperf
+    $allContendedOut = [bool]$run1.AllWindowsContended
     $stretchEval = $null
 
-    if ($status -eq 'PASS' -and $BaselineOpsPerAperf -gt 0.0) {
+    if ($status -eq 'PASS' -and $BaselineOpsPerAperf -gt 0.0 -and (-not $allContendedOut)) {
         $stretchEval = Test-OpsPerAperfStretch -BaselineOpsPerAperf $BaselineOpsPerAperf `
             -WindowOpsPerAperf $winOpaOut -MedianOpsPerAperf $opaOut -DropThresholdPct $OpsPerAperfDropPct
         if ($stretchEval.Stretched) {
@@ -955,13 +960,14 @@ function Invoke-CoreMicroBenchCanary {
                 $offendingCore = $run2.OffendingCore
                 $wheaHit = $run2.WheaEvents
             }
-            else {
+            elseif (-not [bool]$run2.AllWindowsContended) {
                 $eval2 = Test-OpsPerAperfStretch -BaselineOpsPerAperf $BaselineOpsPerAperf `
                     -WindowOpsPerAperf $run2.WindowOpsPerAperf -MedianOpsPerAperf $run2.OpsPerAperf -DropThresholdPct $OpsPerAperfDropPct
                 $stretchEval = $eval2
                 $aperfMhzOut = [double]$run2.AperfClockMhz
                 $opaOut = [double]$run2.OpsPerAperf
                 $winOpaOut = [double[]]$run2.WindowOpsPerAperf
+                $allContendedOut = [bool]$run2.AllWindowsContended
                 if ($eval2.Stretched) {
                     $status = 'CLOCK_STRETCH'
                     $canaryCaught = $true
@@ -969,27 +975,31 @@ function Invoke-CoreMicroBenchCanary {
                     $reason = "$($eval2.Reason) (confirmed across 2 consecutive multi-window probes)"
                 }
             }
+            else {
+                $allContendedOut = $true
+            }
         }
     }
 
     return [PSCustomObject]@{
-        Status            = $status
-        Passed            = ($status -eq 'PASS')
-        CanaryCaught      = $canaryCaught
-        Reason            = $reason
-        ElapsedSec        = [Math]::Round($totalElapsed, 2)
-        OffendingCore     = $offendingCore
-        WheaEvents        = $wheaHit
-        PeakTempC         = 0.0
-        AvgTempC          = 0.0
-        AvgReportedMhz    = 0.0
-        AvgEffectiveMhz   = [Math]::Round($aperfMhzOut, 1)
-        MinStretchRatio   = 1.0
-        AvgVcoreV         = 0.0
-        AperfClockMhz     = [Math]::Round($aperfMhzOut, 1)
-        OpsPerAperf       = [Math]::Round($opaOut, 4)
-        WindowOpsPerAperf = $winOpaOut
-        StretchEval       = $stretchEval
+        Status              = $status
+        Passed              = ($status -eq 'PASS')
+        CanaryCaught        = $canaryCaught
+        Reason              = $reason
+        ElapsedSec          = [Math]::Round($totalElapsed, 2)
+        OffendingCore       = $offendingCore
+        WheaEvents          = $wheaHit
+        PeakTempC           = 0.0
+        AvgTempC            = 0.0
+        AvgReportedMhz      = 0.0
+        AvgEffectiveMhz     = [Math]::Round($aperfMhzOut, 1)
+        MinStretchRatio     = 1.0
+        AvgVcoreV           = 0.0
+        AperfClockMhz       = [Math]::Round($aperfMhzOut, 1)
+        OpsPerAperf         = [Math]::Round($opaOut, 4)
+        WindowOpsPerAperf   = $winOpaOut
+        AllWindowsContended = [bool]$allContendedOut
+        StretchEval         = $stretchEval
     }
 }
 
