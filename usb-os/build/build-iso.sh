@@ -46,7 +46,7 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
     fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential bc bison flex libelf-dev libssl-dev xz-utils \
+        build-essential bc bison flex libelf-dev libssl-dev dwarves xz-utils libgmp10 \
         xorriso grub-efi-amd64-bin grub-pc-bin grub-common mtools dosfstools \
         parted cpio zstd busybox-static kmod iproute2 iw wpasupplicant ca-certificates curl \
         $EXTRA_PKGS
@@ -300,6 +300,17 @@ if [[ "$BUNDLE_STRESSERS" == "1" ]]; then
     else
         log "WARN: Could not download y-cruncher; users can also place Linux y-cruncher/mprime in UVDATA/undervolty/tools/."
     fi
+fi
+
+# Harvest shared library dependencies for any dynamically linked bundled stressers (e.g., mprime -> libgmp/libstdc++)
+if [[ -d "$ROOT/opt/undervolty/stressers" ]]; then
+    find "$ROOT/opt/undervolty/stressers" -type f -executable | while read -r sbin; do
+        (ldd "$sbin" 2>/dev/null || true) | awk '/=> \//{print $3} /^[[:space:]]*\//{print $1}' | sort -u | while read -r lib; do
+            [[ -f "$lib" ]] || continue
+            mkdir -p "$ROOT$(dirname "$lib")"
+            cp -nL "$lib" "$ROOT$lib" 2>/dev/null || true
+        done
+    done
 fi
 
 # Pack zstd-compressed RAM initramfs

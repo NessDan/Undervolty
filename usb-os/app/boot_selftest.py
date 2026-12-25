@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ from undervolty_platform import (
     HardwareBackend,
     check_uefi_bios_reboot_supported,
     clear_immutable_flag,
+    find_stress_binaries,
 )
 from undervolty_transfer import decode_uv1_transfer_code, save_atomic_fsync
 from undervolty_web import create_server
@@ -57,7 +59,9 @@ def main() -> int:
     assert_true(os.path.exists("/dev/undervolty_smu"), "/dev/undervolty_smu Ring-0 misc device present")
 
     # 2. Verify all Ring-0 ioctl subcommands via uv-hwctl
-    hw = HardwareBackend(hwctl_bin="/usr/local/bin/uv-hwctl")
+    # Keep allow_external_stressers=False for the fast 8-phase QEMU TCG SelfTest (1 GB non-AVX2 qemu64 VM),
+    # while explicitly verifying dynamic-linker loading of any bundled mprime/y-cruncher below!
+    hw = HardwareBackend(hwctl_bin="/usr/local/bin/uv-hwctl", allow_external_stressers=False)
     st = hw._run(["selftest", "--safe-write"])
     assert_true(bool(st.get("ok")), f"Ring-0 uv-hwctl selftest passed: {json.dumps(st)}")
 
@@ -123,6 +127,20 @@ def main() -> int:
         )
     )
     assert_true(hid_found, "USB HID keyboard driver (usbhid) present/loaded in RAM initramfs")
+
+    # Verify bundled stressers (when built with --bundle-stressers) resolve all shared libs inside the RAM rootfs!
+    bundled_bins = find_stress_binaries()
+    if os.path.isfile("/opt/undervolty/stressers/mprime/mprime"):
+        mp_chk = subprocess.run(
+            ["/opt/undervolty/stressers/mprime/mprime", "-v"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        mp_out = ((mp_chk.stdout or "") + " " + (mp_chk.stderr or "")).strip()
+        assert_true(mp_chk.returncode == 0 and "Prime95" in mp_out,
+                    f"Bundled mprime dynamic libs verified in RAM initramfs ({mp_out[:120]})")
+    if os.path.isdir("/opt/undervolty/stressers/y-cruncher") and os.listdir("/opt/undervolty/stressers/y-cruncher"):
+        assert_true(bool(bundled_bins.get("ycruncher_kizuna")) and bool(bundled_bins.get("ycruncher_kagari")),
+                    f"Bundled AM5 y-cruncher binaries discovered ({bundled_bins.get('ycruncher_kizuna')}, {bundled_bins.get('ycruncher_kagari')})")
 
     # Verify uv-hwctl negative-path JSON correctness (set-co --map failure & invalid set-cs spec)
     bad_map = hw._run(["set-co", "--map", "0:-10,999:-10"])

@@ -5,7 +5,7 @@
 ## Why Boot From Undervolty USB?
 
 - **100% Zero Windows SSD Risk (`modprobe.blacklist=nvme`):** The entire OS runs in RAM (`initramfs`/`tmpfs`), explicitly blacklists the Linux `nvme` driver, and **never mounts any internal Windows NVMe/SATA drive**. Hard crashes during undervolt discovery can never corrupt NTFS or trigger Windows `WinRE` Automatic Repair loops.
-- **Full `+200 MHz` PBO Boost (`5,950 MHz` on `9950X3D`, plus async `BCLK2`):** Uses mainline Linux 6.14+ `amd_pstate=active` (`amd-pstate-epp` with `performance` EPP & CPPC preferred-core rankings), deterministic `amd_3d_vcache` mode control, per-core `3.8 GHz` soft-landing frequency clamping during negative SMU CO transitions, and `irqaffinity=0` / `nohz_full=1-63` / `rcu_nocbs=1-63` tickless isolation so OS/TUI/HTTP threads, IRQs, and RCU callbacks stay on housekeeping CPU `0` while all-core `mprime` / `y-cruncher` load-balance across 100% of cores and single-core boosts hit peak clocks without OS jitter.
+- **Full `+200 MHz` PBO Boost (`5,950 MHz` on `9950X3D`, plus async `BCLK2`):** Uses mainline Linux 6.14+ / 7.0+ HWE `amd_pstate=active` (`amd-pstate-epp` with `performance` EPP & CPPC preferred-core rankings), deterministic `amd_3d_vcache` mode control, per-core `3.8 GHz` soft-landing frequency clamping during negative SMU CO transitions, and `irqaffinity=0` / `nohz_full=1-63` / `rcu_nocbs=1-63` tickless isolation so OS/TUI/HTTP threads, IRQs, and RCU callbacks stay on housekeeping CPU `0` while all-core `mprime` / `y-cruncher` load-balance across 100% of cores and single-core boosts hit peak clocks without OS jitter.
 - **9950X3D-Hardened Tuning Methodology (Full Parity with Windows Undervolty):**
   - **CPPC-Aware Decelerating Phase 2 + Inline Micro-Stretch Gate:** Identifies the top-2 CPPC preferred cores per CCD and steps gently (`-3` down to `-12`, then `-2`) while stepping non-preferred cores (`-5` down to `-15`, `-3` down to `-27`, then `-2`), sampling Ring-0 `stretchPpm` (`< 0.05%`) and `IRPERF/APERF` (`ipcMilli` drop `>= 0.7%` vs `CO=0` baseline) inline to stop before voltage cliffs.
   - **Zen 5 Curve Shaper Medium-Frequency Polish + Per-Core Ceiling Invariant:** Polishes **Band 0: Medium Frequency** (`med:0,val,val`) before clamping global **High** / **Max** bands strictly against every core's `failedOffsets + safetyBuffer` floor (and absolute `-36` Dual-CCD / `-42` Single-CCD limits), keeping `Max` at `0` whenever a `+200 MHz` Dual-CCD preferred core hit its boost ceiling.
@@ -33,7 +33,7 @@
 From the repository root in PowerShell 7:
 
 ```powershell
-# First time (installs Linux 6.14 kernel/headers, ISO tools, and QEMU inside WSL2 Ubuntu):
+# First time (installs Linux 6.14+/7.0+ HWE kernel/headers, ISO tools, and QEMU inside WSL2 Ubuntu):
 .\scripts\Build-UndervoltyUsb.ps1 -InstallDeps
 
 # Optional: include targeted AM5 Wi-Fi 6E/7 firmware blobs (MT7925/Intel/Qualcomm/Realtek),

@@ -29,7 +29,6 @@
 #include <linux/sched.h>
 #include <linux/topology.h>
 #include <linux/capability.h>
-#include <linux/version.h>
 #include <linux/workqueue.h>
 #include <linux/cpu.h>
 
@@ -40,9 +39,42 @@
 #include <asm/apic.h>
 #include <asm/irqflags.h>
 #include <asm/mwait.h>
+#if defined(__has_include)
+#if __has_include(<asm/amd/node.h>)
+#include <asm/amd/node.h>
+#elif __has_include(<asm/amd_node.h>)
+#include <asm/amd_node.h>
+#elif __has_include(<asm/amd_nb.h>)
 #include <asm/amd_nb.h>
+#endif
+#else
+#include <asm/amd_nb.h>
+#endif
 
 #include "undervolty_smu_uapi.h"
+
+/*
+ * Kernel-version-portable 64-bit safe MSR helpers:
+ * Linux 6.16+/7.0 renamed rdmsrl_safe/wrmsrl_safe to rdmsrq_safe/wrmsrq_safe,
+ * while rdmsr_safe()/wrmsr_safe() keep an identical signature across 5.x, 6.x, and 7.0+.
+ */
+static inline int uv_rdmsr64_safe(u32 msr, u64 *val)
+{
+	u32 lo = 0, hi = 0;
+	int err = rdmsr_safe(msr, &lo, &hi);
+
+	if (err) {
+		*val = 0;
+		return err;
+	}
+	*val = ((u64)hi << 32) | lo;
+	return 0;
+}
+
+static inline int uv_wrmsr64_safe(u32 msr, u64 val)
+{
+	return wrmsr_safe(msr, (u32)val, (u32)(val >> 32));
+}
 
 /* PCI SMN registers on AMD Root Complex (00:00.0) */
 #define AMD_PCI_VENDOR_ID        0x1022
@@ -575,7 +607,7 @@ static void probe_cpu_id_fn(void *info)
 		}
 	}
 
-	if (rdmsrl_safe(MSR_AMD_CPPC_CAP1, &cppc) == 0)
+	if (uv_rdmsr64_safe(MSR_AMD_CPPC_CAP1, &cppc) == 0)
 		out->cppc_highest = (u32)(cppc & 0xFFULL);
 	else
 		out->cppc_highest = 0;
@@ -994,7 +1026,7 @@ static u32 read_amd_pll_khz_local(void)
 
 	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD)
 		return 0;
-	if (rdmsrl_safe(MSR_AMD_HW_PSTATE_STATUS, &pstat) != 0)
+	if (uv_rdmsr64_safe(MSR_AMD_HW_PSTATE_STATUS, &pstat) != 0)
 		return 0;
 
 	val = (u32)pstat;
@@ -1043,9 +1075,9 @@ static void sample_stretch_on_cpu(void *info)
 	pll_khz0 = read_amd_pll_khz_local();
 	ns0 = ktime_get_raw_ns();
 	t0 = rdtsc_ordered();
-	err_a0 = rdmsrl_safe(MSR_IA32_APERF, &a0);
-	err_m0 = rdmsrl_safe(MSR_IA32_MPERF, &m0);
-	rdmsrl_safe(MSR_AMD64_IRPERF, &i0);
+	err_a0 = uv_rdmsr64_safe(MSR_IA32_APERF, &a0);
+	err_m0 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m0);
+	uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i0);
 
 	if (with_load) {
 		u64 target_ticks = div_u64((u64)base_khz * win_us, 1000U);
@@ -1056,9 +1088,9 @@ static void sample_stretch_on_cpu(void *info)
 		udelay(win_us);
 	}
 
-	err_a1 = rdmsrl_safe(MSR_IA32_APERF, &a1);
-	err_m1 = rdmsrl_safe(MSR_IA32_MPERF, &m1);
-	rdmsrl_safe(MSR_AMD64_IRPERF, &i1);
+	err_a1 = uv_rdmsr64_safe(MSR_IA32_APERF, &a1);
+	err_m1 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m1);
+	uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i1);
 	t1 = rdtsc_ordered();
 	ns1 = ktime_get_raw_ns();
 	pll_khz1 = read_amd_pll_khz_local();
@@ -1147,8 +1179,8 @@ static inline void uv_do_monitorx_mwaitx(void *addr, u32 hint, u32 tsc_timeout)
 	 *   MONITORX: RAX=addr, RCX=0 (extensions), RDX=0 (hints)
 	 *   MWAITX:   RAX=hint, RBX=tsc_timeout (P0/TSC cycles), RCX=0x2 (bit 1: timer enable; bits[31:2] MUST be 0 or #GP!)
 	 */
-	__monitorx(addr, 0UL, 0UL);
-	__mwaitx((unsigned long)hint, (unsigned long)tsc_timeout, 0x2UL);
+	__monitorx(addr, 0U, 0U);
+	__mwaitx(hint, tsc_timeout, 0x2U);
 }
 
 struct uv_mwaitx_work {
@@ -1263,7 +1295,7 @@ static void scan_smca_on_cpu(void *info)
 	if (!boot_cpu_has(X86_FEATURE_MCA))
 		return;
 
-	if (rdmsrl_safe(MSR_IA32_MCG_CAP, &mcg_cap) != 0)
+	if (uv_rdmsr64_safe(MSR_IA32_MCG_CAP, &mcg_cap) != 0)
 		return;
 
 	num_banks = min_t(u32, (u32)(mcg_cap & 0xFFULL), UV_MAX_MCA_BANKS);
@@ -1283,11 +1315,11 @@ static void scan_smca_on_cpu(void *info)
 		u64 ipid = 0;
 
 		if (has_smca) {
-			if (rdmsrl_safe(UV_MSR_SMCA_BASE + b * 0x10U + 5U, &ipid) != 0 || ipid == 0ULL)
+			if (uv_rdmsr64_safe(UV_MSR_SMCA_BASE + b * 0x10U + 5U, &ipid) != 0 || ipid == 0ULL)
 				continue;
 		}
 
-		if (rdmsrl_safe(msr_status, &status) != 0)
+		if (uv_rdmsr64_safe(msr_status, &status) != 0)
 			continue;
 
 		s->banks_scanned++;
@@ -1318,20 +1350,20 @@ static void scan_smca_on_cpu(void *info)
 				ev->flags |= UV_SMCA_FLAG_PCC;
 
 			if (has_smca) {
-				rdmsrl_safe(UV_MSR_SMCA_BASE + b * 0x10U + 2U, &ev->addr);
-				rdmsrl_safe(UV_MSR_SMCA_BASE + b * 0x10U + 5U, &ev->ipid);
-				rdmsrl_safe(UV_MSR_SMCA_BASE + b * 0x10U + 6U, &ev->synd);
+				uv_rdmsr64_safe(UV_MSR_SMCA_BASE + b * 0x10U + 2U, &ev->addr);
+				uv_rdmsr64_safe(UV_MSR_SMCA_BASE + b * 0x10U + 5U, &ev->ipid);
+				uv_rdmsr64_safe(UV_MSR_SMCA_BASE + b * 0x10U + 6U, &ev->synd);
 				ev->hwid = (u32)((ev->ipid >> 32) & 0xFFFULL);
 				ev->mcatype = (u32)((ev->ipid >> 48) & 0xFFFFULL);
 				decode_smca_bank_name(ev->hwid, ev->mcatype, ev->bank_name);
 			} else {
-				rdmsrl_safe(UV_MSR_MCA_BASE + b * 4U + 2U, &ev->addr);
+				uv_rdmsr64_safe(UV_MSR_MCA_BASE + b * 4U + 2U, &ev->addr);
 				snprintf(ev->bank_name, sizeof(ev->bank_name), "MCA%u", b);
 			}
 		}
 
 		if (s->clear)
-			wrmsrl_safe(msr_status, 0ULL);
+			uv_wrmsr64_safe(msr_status, 0ULL);
 	}
 }
 
@@ -1884,8 +1916,14 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		work.req = &req;
 		work.use_mwaitx = (!ctx->sim_active && ctx->mwaitx_supported);
 
-		/* work_on_cpu_safe() holds cpus_read_lock() internally and returns -ENODEV if offline */
-		wrc = work_on_cpu_safe((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
+		/* Run in process context on exact target CPU under cpus_read_lock() (portable across Linux 6.x & 7.0+) */
+		cpus_read_lock();
+		if (!cpu_online((int)target_cpu)) {
+			cpus_read_unlock();
+			return -ENODEV;
+		}
+		wrc = work_on_cpu((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
+		cpus_read_unlock();
 		if (wrc < 0)
 			return (int)wrc;
 

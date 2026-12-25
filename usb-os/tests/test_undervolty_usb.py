@@ -61,6 +61,7 @@ from undervolty_platform import (
     clear_immutable_flag,
     find_stress_binaries,
     get_all_online_cpus,
+    get_cpu_isa_flags,
     is_orchestrator_running,
     parse_cpulist,
 )
@@ -912,6 +913,66 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_cpu_isa_flags_and_ycruncher_isa_gating(self) -> None:
+        """Verify CPU ISA parsing and safe fallback: avx512f -> Kizuna, avx2-only -> Kagari, SSE2-only -> native bench."""
+        f_zen5 = get_cpu_isa_flags("processor\t: 0\nflags\t\t: fpu sse2 avx avx2 avx512f avx512vl\n")
+        self.assertIn("avx512f", f_zen5)
+        self.assertIn("avx2", f_zen5)
+        f_qemu = get_cpu_isa_flags("processor\t: 0\nflags\t\t: fpu vme de pse tsc msr sse sse2\n")
+        self.assertNotIn("avx2", f_qemu)
+        self.assertNotIn("avx512f", f_qemu)
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-isa-") as td:
+            bdir = os.path.join(td, "y-cruncher v0.8.7-static", "Binaries")
+            os.makedirs(bdir, exist_ok=True)
+            for name in ("24-ZN5 ~ Komari", "22-ZN4 ~ Kizuna", "19-ZN2 ~ Kagari"):
+                p = os.path.join(bdir, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+            found = find_stress_binaries(extra_dirs=[td])
+            self.assertTrue(found["ycruncher_komari"] and found["ycruncher_komari"].endswith("24-ZN5 ~ Komari"))
+            self.assertTrue(found["ycruncher_kizuna"] and found["ycruncher_kizuna"].endswith("22-ZN4 ~ Kizuna"))
+            self.assertTrue(found["ycruncher_kagari"] and found["ycruncher_kagari"].endswith("19-ZN2 ~ Kagari"))
+
+            chosen_log: list[str] = []
+
+            class IsaStubBackend(HardwareBackend):
+                def __init__(self, flags: set[str], allow_ext: bool = True):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.allow_external_stressers = allow_ext
+                    self.cpu_flags = flags
+                    self.stress_bins = found
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0}
+
+                def bench(self, core=None, all_cores=False, duration_sec=2.0, threads_per_core=1):
+                    chosen_log.append("native_bench")
+                    return {"ok": True, "passed": True, "scoreOpsPerSec": 1000.0}
+
+                def _run_linux_ycruncher(self, binary, *args, **kwargs):
+                    chosen_log.append(os.path.basename(binary))
+                    return {"passed": True, "workload": "yc", "engine": "y-cruncher", "reason": "OK", "smcaNewErrors": 0}
+
+            # 1. AVX-512 (Zen 4/5): selects Kizuna for kizuna workload
+            IsaStubBackend({"avx2", "avx512f"}).run_workload("ycruncher_kizuna", [0], 0, 1.0)
+            self.assertEqual(chosen_log[-1], "22-ZN4 ~ Kizuna")
+
+            # 2. AVX2-only (no AVX-512): gracefully falls back to Kagari instead of SIGILL on Kizuna
+            IsaStubBackend({"avx2"}).run_workload("ycruncher_kizuna", [0], 0, 1.0)
+            self.assertEqual(chosen_log[-1], "19-ZN2 ~ Kagari")
+
+            # 3. SSE2-only (QEMU TCG qemu64): skips AVX2/AVX-512 y-cruncher -> native fallback
+            res_qemu = IsaStubBackend({"sse2"}).run_workload("ycruncher_kizuna", [0], 0, 1.0)
+            self.assertEqual(chosen_log[-1], "native_bench")
+            self.assertEqual(res_qemu["engine"], "uv-hwctl-native-fallback")
+
+            # 4. allow_external_stressers=False always uses native fallback
+            IsaStubBackend({"avx2", "avx512f"}, allow_ext=False).run_workload("ycruncher_kizuna", [0], 0, 1.0)
+            self.assertEqual(chosen_log[-1], "native_bench")
 
 
 if __name__ == "__main__":

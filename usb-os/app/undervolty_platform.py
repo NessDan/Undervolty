@@ -296,8 +296,25 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
     return {"ok": False, "error": "REBOOT_CMD_NOT_FOUND"}
 
 
+def get_cpu_isa_flags(cpuinfo_text: Optional[str] = None) -> set[str]:
+    """Return lowercase x86 ISA flags (e.g. 'avx2', 'avx512f') parsed from /proc/cpuinfo."""
+    text = cpuinfo_text
+    if text is None:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(65536)
+        except OSError:
+            return set()
+    flags: set[str] = set()
+    for line in text.splitlines():
+        if line.lower().startswith("flags") and ":" in line:
+            flags.update(tok.strip().lower() for tok in line.split(":", 1)[1].split() if tok.strip())
+            break
+    return flags
+
+
 def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[str]]:
-    """Locate native Linux y-cruncher (launcher + Kizuna/Kagari profile binaries) and mprime."""
+    """Locate native Linux y-cruncher (launcher + Komari/Kizuna/Kagari profile binaries) and mprime."""
     base_dirs = list(extra_dirs) + [
         "/opt/undervolty/stressers/y-cruncher",
         "/opt/undervolty/stressers/mprime",
@@ -328,6 +345,7 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
 
     found: Dict[str, Optional[str]] = {
         "ycruncher": None,
+        "ycruncher_komari": None,
         "ycruncher_kizuna": None,
         "ycruncher_kagari": None,
         "mprime": None,
@@ -338,6 +356,12 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
                 cand = os.path.join(d, name)
                 if os.path.isfile(cand) and os.access(cand, os.X_OK):
                     found["ycruncher"] = cand
+                    break
+        if not found["ycruncher_komari"]:
+            for rel in ("Binaries/24-ZN5 ~ Komari", "24-ZN5 ~ Komari"):
+                cand = os.path.join(d, rel)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found["ycruncher_komari"] = cand
                     break
         if not found["ycruncher_kizuna"]:
             for rel in ("Binaries/22-ZN4 ~ Kizuna", "22-ZN4 ~ Kizuna"):
@@ -415,9 +439,16 @@ def build_ycruncher_stress_cfg(
 class HardwareBackend:
     """Real Linux Ring-0 hardware backend calling uv-hwctl -> /dev/undervolty_smu."""
 
-    def __init__(self, hwctl_bin: str = "/usr/local/bin/uv-hwctl", soft_clamp_khz: int = 3800000) -> None:
+    def __init__(
+        self,
+        hwctl_bin: str = "/usr/local/bin/uv-hwctl",
+        soft_clamp_khz: int = 3800000,
+        allow_external_stressers: bool = True,
+    ) -> None:
         self.hwctl_bin = hwctl_bin if os.path.exists(hwctl_bin) else (shutil.which("uv-hwctl") or hwctl_bin)
         self.soft_clamp_khz = soft_clamp_khz
+        self.allow_external_stressers = bool(allow_external_stressers)
+        self.cpu_flags: Optional[set[str]] = get_cpu_isa_flags()
         self.stress_bins = find_stress_binaries()
 
     def _run(self, args: List[str], timeout_sec: int = 90) -> Dict[str, Any]:
@@ -548,21 +579,35 @@ class HardwareBackend:
             res = self.pulse(core=-1, duration_sec=duration_sec, mode="cliff")
             return self._finalize_workload(workload, res, pre_events)
 
-        yc_bin = self.stress_bins.get("ycruncher")
-        yc_kzn = self.stress_bins.get("ycruncher_kizuna")
-        yc_kgr = self.stress_bins.get("ycruncher_kagari")
-        mp_bin = self.stress_bins.get("mprime")
+        if getattr(self, "allow_external_stressers", True):
+            yc_bin = self.stress_bins.get("ycruncher")
+            yc_kmr = self.stress_bins.get("ycruncher_komari")
+            yc_kzn = self.stress_bins.get("ycruncher_kizuna")
+            yc_kgr = self.stress_bins.get("ycruncher_kagari")
+            mp_bin = self.stress_bins.get("mprime")
+            cpu_flags = getattr(self, "cpu_flags", None)
 
-        if "ycruncher" in workload and (yc_bin or yc_kzn or yc_kgr):
-            chosen_yc = (
-                (yc_kzn or yc_bin or yc_kgr)
-                if "kizuna" in workload
-                else (yc_kgr or yc_bin or yc_kzn)
-            )
-            return self._run_linux_ycruncher(chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)  # type: ignore[arg-type]
+            if "ycruncher" in workload and (yc_bin or yc_kmr or yc_kzn or yc_kgr):
+                chosen_yc: Optional[str] = None
+                if cpu_flags is None:
+                    chosen_yc = (
+                        (yc_kzn or yc_kmr or yc_bin or yc_kgr)
+                        if "kizuna" in workload
+                        else (yc_kgr or yc_bin or yc_kzn or yc_kmr)
+                    )
+                elif "avx512f" in cpu_flags:
+                    chosen_yc = (
+                        (yc_kzn or yc_kmr or yc_bin or yc_kgr)
+                        if "kizuna" in workload
+                        else (yc_kgr or yc_bin or yc_kzn or yc_kmr)
+                    )
+                elif "avx2" in cpu_flags:
+                    chosen_yc = yc_kgr
+                if chosen_yc:
+                    return self._run_linux_ycruncher(chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
 
-        if "mprime" in workload and mp_bin:
-            return self._run_linux_mprime(mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+            if "mprime" in workload and mp_bin:
+                return self._run_linux_mprime(mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
 
         # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled
         all_c = (core_index < 0)
