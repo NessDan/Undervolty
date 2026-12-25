@@ -4821,36 +4821,75 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
     $lateErrDir = Join-Path $simV330Root 'late_live_err_check'
     $lateErrCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $lateErrDir
     Initialize-WorkingDirectories -Config $lateErrCfg
-    $lateErrLog = Join-Path $lateErrDir 'late_window_error.log'
-    $lateState = @{ softLandingRan = $false; inLoopChecks = 0; postStopChecks = 0 }
+    $lateStdoutLog = Join-Path $lateErrDir 'late_window_stdout.log'
+    $lateStderrLog = Join-Path $lateErrDir 'late_window_stderr.log'
+    $lateReadyFile = Join-Path $lateErrDir 'child_ready.flag'
+    $lateTriggerFile = Join-Path $lateErrDir 'after_first_poll.flag'
+    $lateState = @{ softLandingRan = $false; softLandingUtc = $null; postCheckDelayMs = -1.0; procExitedAtPostCheck = $false; inLoopChecks = 0; postStopChecks = 0 }
     $lateProc = $null
-    $cleanState = @{ softLandingRan = $false; postStopChecks = 0 }
+    $cleanState = @{ softLandingRan = $false; procExitedAtPostCheck = $false; postStopChecks = 0 }
     $cleanProc = $null
+    $natState = @{ postExitChecks = 0 }
+    $natProc = $null
+    $readSharedLog = {
+        param([string]$p)
+        if (-not (Test-Path -Path $p)) { return '' }
+        try {
+            $fs = [System.IO.FileStream]::new($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try { $sr = [System.IO.StreamReader]::new($fs); return $sr.ReadToEnd() } finally { $fs.Dispose() }
+        } catch { return '' }
+    }
     try {
         Initialize-SmuSimulation -IsX3d -DualCcd -ArchGeneration Zen5 -InitialFmaxMhz 5950
-        # 10a: Late-window error written right at soft-landing stop (after last in-loop poll) must be caught as CALC_ERROR
-        $lateProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PassThru -WindowStyle Hidden
+        # 10a: Real child process writes late-window error to redirected stdout AFTER first in-loop poll and stays alive until soft-landing Kill($true)
+        $lateChildCode = @"
+Set-Content -Path '$($lateReadyFile -replace "'","''")' -Value 'ready' -Encoding ascii
+while (-not (Test-Path -Path '$($lateTriggerFile -replace "'","''")')) { Start-Sleep -Milliseconds 30 }
+[Console]::Out.WriteLine('Hardware Error: late-window mismatch flushed to stdout')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 30
+"@
+        $lateChildEnc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($lateChildCode))
+        $lateProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-EncodedCommand', $lateChildEnc) `
+            -RedirectStandardOutput $lateStdoutLog -RedirectStandardError $lateStderrLog -NoNewWindow -PassThru
+        $readyDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ((-not (Test-Path -Path $lateReadyFile)) -and (-not $lateProc.HasExited) -and ([DateTime]::UtcNow -lt $readyDeadline)) {
+            Start-Sleep -Milliseconds 40
+        }
         $lateLiveCheck = {
-            if ($lateState.softLandingRan) { $lateState.postStopChecks++ } else { $lateState.inLoopChecks++ }
-            if (Test-Path -Path $lateErrLog) {
-                $txt = Get-Content -Path $lateErrLog -Raw
-                if ($txt -match 'Hardware Error') { return "y-cruncher reported error: $($txt.Trim())" }
+            if ($lateState.softLandingRan) {
+                $lateState.postStopChecks++
+                $lateState.procExitedAtPostCheck = [bool]$lateProc.HasExited
+                if ($null -ne $lateState.softLandingUtc) {
+                    $lateState.postCheckDelayMs = ([DateTime]::UtcNow - $lateState.softLandingUtc).TotalMilliseconds
+                }
+            } else {
+                $lateState.inLoopChecks++
+                if (-not (Test-Path -Path $lateTriggerFile)) {
+                    Set-Content -Path $lateTriggerFile -Value 'go' -Encoding ascii
+                }
             }
+            $txt = (& $readSharedLog $lateStdoutLog) + "`n" + (& $readSharedLog $lateStderrLog)
+            if ($txt -match 'Hardware Error') { return "y-cruncher reported error: $($txt.Trim())" }
             return $null
         }
         $lateSoftLanding = {
             $lateState.softLandingRan = $true
-            Set-Content -Path $lateErrLog -Value 'Hardware Error: late-window mismatch flushed at stop' -Encoding utf8
+            $lateState.softLandingUtc = [DateTime]::UtcNow
         }
         $lateWdRes = Wait-StressProcessWithWatchdog -Config $lateErrCfg -Process $lateProc -DurationSec 2 `
             -StartUtc ([DateTime]::UtcNow) -Phase 'Phase4_DeepIsolated' -TestName 'LateWindowErrorCheck' `
             -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 12 `
             -LiveErrorCheck $lateLiveCheck -BeforeProcessTerminate $lateSoftLanding
 
-        # 10b: Clean run with soft-landing + post-stop $LiveErrorCheck returning $null stays PASS
+        # 10b: Clean run with soft-landing + whitespace-only post-stop $LiveErrorCheck stays PASS and runs after exit
         $cleanProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PassThru -WindowStyle Hidden
         $cleanLiveCheck = {
-            if ($cleanState.softLandingRan) { $cleanState.postStopChecks++ }
+            if ($cleanState.softLandingRan) {
+                $cleanState.postStopChecks++
+                $cleanState.procExitedAtPostCheck = [bool]$cleanProc.HasExited
+                return '   '
+            }
             return $null
         }
         $cleanSoftLanding = { $cleanState.softLandingRan = $true }
@@ -4858,6 +4897,17 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
             -StartUtc ([DateTime]::UtcNow) -Phase 'Phase4_DeepIsolated' -TestName 'LateWindowCleanCheck' `
             -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 12 `
             -LiveErrorCheck $cleanLiveCheck -BeforeProcessTerminate $cleanSoftLanding
+
+        # 10c: Natural exit (-ExpectNaturalExit) runs post-exit $LiveErrorCheck exactly once (no duplicate post-loop check)
+        $natProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Milliseconds 150; exit 0') -PassThru -WindowStyle Hidden
+        $natLiveCheck = {
+            if ($natProc.HasExited) { $natState.postExitChecks++ }
+            return $null
+        }
+        $natWdRes = Wait-StressProcessWithWatchdog -Config $lateErrCfg -Process $natProc -DurationSec 5 `
+            -StartUtc ([DateTime]::UtcNow) -Phase 'Phase4_DeepIsolated' -TestName 'NaturalExitSinglePostCheck' `
+            -TargetCores @(0) -ThreadsPerCore 2 -PhysicalCores 12 `
+            -ExpectNaturalExit -LiveErrorCheck $natLiveCheck
 
         $advCsOpp = Get-Am5HardwareAdvisorReport -CpuName 'AMD Ryzen 9 9950X3D 16-Core Processor' -ArchGeneration 'Zen5' -IsX3d $true -Ccds 2 `
             -MbVendor 'ASUSTeK COMPUTER INC.' -MbName 'ROG STRIX X870E-E GAMING WIFI' -BclkMhz 100.0 `
@@ -4867,14 +4917,16 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
             -CurveShaperSupported $true -CurveShaperHasNonZero $true -SkipLiveSystemQueries
 
         Assert-True (
-            $lateState.softLandingRan -and $lateState.inLoopChecks -ge 1 -and $lateState.postStopChecks -eq 1 -and
+            $lateState.softLandingRan -and $lateState.inLoopChecks -eq 1 -and $lateState.postStopChecks -eq 1 -and
+            $lateState.procExitedAtPostCheck -and $lateState.postCheckDelayMs -ge 120.0 -and
             $lateProc.HasExited -and (-not $lateWdRes.Passed) -and $lateWdRes.Status -eq 'CALC_ERROR' -and
-            $lateWdRes.Reason -match 'late-window mismatch flushed at stop' -and
-            $cleanState.softLandingRan -and $cleanState.postStopChecks -eq 1 -and
+            $lateWdRes.Reason -match 'late-window mismatch flushed to stdout' -and
+            $cleanState.softLandingRan -and $cleanState.postStopChecks -eq 1 -and $cleanState.procExitedAtPostCheck -and
             $cleanProc.HasExited -and $cleanWdRes.Passed -and $cleanWdRes.Status -eq 'PASS' -and
+            $natProc.HasExited -and $natWdRes.Passed -and $natWdRes.Status -eq 'PASS' -and $natState.postExitChecks -eq 1 -and
             ($advCsOpp.zen5CurveShaper.shortSummary -match 'Med/High/Max bands') -and
             ($advCsAct.zen5CurveShaper.actionHint -match 'Med/High/Max bands')
-        ) "v3.3.0 Wait-StressProcessWithWatchdog post-stop LiveErrorCheck catches late-window CALC_ERROR after soft-landing stop, keeps clean runs PASS, and HardwareAdvisor reports Med/High/Max bands (late=$($lateWdRes.Status), postChecks=$($lateState.postStopChecks), clean=$($cleanWdRes.Status))"
+        ) "v3.3.0 Wait-StressProcessWithWatchdog post-stop LiveErrorCheck catches real redirected-stdout late-window CALC_ERROR after soft-landing stop (delay=$([Math]::Round($lateState.postCheckDelayMs,0))ms, exited=$($lateState.procExitedAtPostCheck)), ignores whitespace/keeps clean PASS, avoids duplicate natural-exit checks (natChecks=$($natState.postExitChecks)), and HardwareAdvisor reports Med/High/Max bands"
     }
     finally {
         Disable-SmuSimulation
@@ -4885,6 +4937,10 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
         if ($null -ne $cleanProc) {
             Stop-ProcessTreeSafe -Process $cleanProc
             $cleanProc.Dispose()
+        }
+        if ($null -ne $natProc) {
+            Stop-ProcessTreeSafe -Process $natProc
+            $natProc.Dispose()
         }
     }
 }

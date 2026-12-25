@@ -65,7 +65,7 @@ On first launch, Undervolty automatically checks your live AM5 hardware (`DDR5 E
 | **True Per-Core Discovery** | ❌ Limited by weakest core | ⚠️ Often optimistic | ✅ Manual | ✅ **Automated binary + 1-unit refinement** |
 | **Silent Clock-Stretching Detection** | ❌ Blind to FPS loss | ❌ None | ❌ None | ✅ **Live effective-clock & throughput knee** |
 | **Multi-Vector Stress Gauntlet** | ❌ Usually 1 workload | ⚠️ Light load | ⚠️ Manual edits | ✅ **AVX-512 + AVX2 + Peak-FMax SSE + `100%→0%` Cliff-Drop** |
-| **Zen 5 Curve Shaper (Ryzen 9000)** | ❌ Manual BIOS | ⚠️ Manual only | ❌ None | ✅ **Auto-tuned & Windows boot-applied (`High`/`Max` bands)** |
+| **Zen 5 Curve Shaper (Ryzen 9000)** | ❌ Manual BIOS | ⚠️ Manual only | ❌ None | ✅ **Auto-tuned & Windows boot-applied (`Med`/`High`/`Max` bands)** |
 | **Unattended Crash-Reboot Recovery** | ❌ Manual BIOS reset | ❌ Stops on crash | ❌ Manual logs | ✅ **Auto-resumes behind Windows lock screen** |
 | **3D V-Cache Thermal Protection** | ❌ Manual | ⚠️ Static | ❌ Manual | ✅ **Auto `87°C` (7000X3D) / `90°C` (9000X3D)** |
 | **Dual-CCD WHEA Core Attribution** | ❌ Guesswork | ❌ None | ⚠️ Thread guesses | ✅ **Hardware x2APIC → exact physical core** |

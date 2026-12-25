@@ -2481,6 +2481,12 @@ namespace Undervolty.App
                 AdvisorUnlockItem uVsocMid = HardwareAdvisor.BuildReport(snapVsocMid, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
                 AdvisorUnlockItem uVsocHigh = HardwareAdvisor.BuildReport(snapVsocHigh, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
                 AdvisorUnlockItem uZen5CsCopy = rep9950.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+                AppSnapshot snap9950CsActive = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.215, 2, 64, 6000, false, true, true,
+                    "Motherboard (Auto)", null, 90.0);
+                AdvisorUnlockItem uZen5CsActive = HardwareAdvisor.BuildReport(snap9950CsActive, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
 
                 bool ramBtnExpertVisible = false;
                 bool ramBtnSimpleHidden = false;
@@ -2516,6 +2522,9 @@ namespace Undervolty.App
                     uZen5CsCopy != null &&
                     uZen5CsCopy.ShortSummary.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     uZen5CsCopy.ShortSummary.IndexOf("Med/High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uZen5CsActive != null &&
+                    string.Equals(uZen5CsActive.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    uZen5CsActive.ActionHint.IndexOf("Med/High/Max bands", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     ramBtnExpertVisible &&
                     ramBtnSimpleHidden,
                     "v34_smart_vsoc_zen5_cs_copy_and_expert_ram_imc_btn");

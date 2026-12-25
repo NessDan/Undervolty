@@ -500,6 +500,8 @@ function Wait-StressProcessWithWatchdog {
     $reason = ''
     $wheaHit = @()
     $offendingCore = if ($TargetCores.Count -eq 1) { $TargetCores[0] } else { -1 }
+    $exitedInLoop = $false
+    $postExitLiveCheckDone = $false
     $beforeTermInvoked = $false
     $stopWithSoftLanding = {
         if (-not $beforeTermInvoked -and $null -ne $BeforeProcessTerminate) {
@@ -528,12 +530,14 @@ function Wait-StressProcessWithWatchdog {
         }
 
         if ($Process.HasExited) {
+            $exitedInLoop = $true
             Start-Sleep -Milliseconds 250
             if ($LiveErrorCheck) {
+                $postExitLiveCheckDone = $true
                 $errMsg = & $LiveErrorCheck
-                if ($errMsg) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
                     $status = 'CALC_ERROR'
-                    $reason = $errMsg
+                    $reason = ([string]$errMsg).Trim()
                     break
                 }
             }
@@ -561,9 +565,9 @@ function Wait-StressProcessWithWatchdog {
         # 1. Check live calculation error callback (Prime95 results.txt / y-cruncher log)
         if ($LiveErrorCheck) {
             $errMsg = & $LiveErrorCheck
-            if ($errMsg) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
                 $status = 'CALC_ERROR'
-                $reason = $errMsg
+                $reason = ([string]$errMsg).Trim()
                 & $stopWithSoftLanding
                 break
             }
@@ -691,19 +695,31 @@ function Wait-StressProcessWithWatchdog {
     }
 
     # Ensure process is stopped when duration completes (invoking soft-landing FMax clamp beforehand if provided)
+    $stoppedPostLoop = $false
     if (-not $Process.HasExited) {
+        $stoppedPostLoop = $true
         & $stopWithSoftLanding
     }
     $sw.Stop()
 
     # Final post-stop calculation error check (catches late-window errors flushed between last poll and soft-landing stop)
-    if ($status -eq 'PASS' -and $null -ne $LiveErrorCheck) {
+    if ($status -eq 'PASS' -and $null -ne $LiveErrorCheck -and (-not $postExitLiveCheckDone)) {
         Start-Sleep -Milliseconds 150
         $errMsg = & $LiveErrorCheck
-        if ($errMsg) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
             $status = 'CALC_ERROR'
-            $reason = $errMsg
+            $reason = ([string]$errMsg).Trim()
         }
+    }
+
+    # Catch a silent non-zero exit if the process died on its own between the last loop check and post-loop stop
+    if ($status -eq 'PASS' -and (-not $stoppedPostLoop) -and (-not $exitedInLoop) -and $Process.HasExited) {
+        try {
+            if ($Process.ExitCode -ne 0) {
+                $status = 'CALC_ERROR'
+                $reason = "Stress process exited unexpectedly at $([Math]::Round($sw.Elapsed.TotalSeconds,1))s with code $($Process.ExitCode)."
+            }
+        } catch {}
     }
 
     # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
