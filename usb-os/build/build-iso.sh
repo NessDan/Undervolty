@@ -11,6 +11,7 @@ BUNDLE_STRESSERS=0
 INCLUDE_WIFI_FW=0
 STRESSERS_DIR=""
 INSTALL_DEPS=0
+INSTALL_QEMU=0
 BUILD_IMG=1
 KVER=""
 
@@ -23,9 +24,10 @@ while [[ $# -gt 0 ]]; do
         --bundle-stressers)     BUNDLE_STRESSERS=1; shift ;;
         --include-wifi-firmware) INCLUDE_WIFI_FW=1; shift ;;
         --install-deps)         INSTALL_DEPS=1; shift ;;
+        --install-qemu)         INSTALL_QEMU=1; shift ;;
         --iso-only)             BUILD_IMG=0; shift ;;
         -h|--help)
-            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--stressers-dir DIR] [--bundle-stressers] [--include-wifi-firmware] [--install-deps] [--iso-only]"
+            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--stressers-dir DIR] [--bundle-stressers] [--include-wifi-firmware] [--install-deps] [--install-qemu] [--iso-only]"
             exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -37,16 +39,30 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
     log "Installing build dependencies via apt-get..."
     EXTRA_PKGS=""
     if [[ "$INCLUDE_WIFI_FW" == "1" ]]; then
-        EXTRA_PKGS="linux-firmware"
+        EXTRA_PKGS="$EXTRA_PKGS linux-firmware"
+    fi
+    if [[ "$INSTALL_QEMU" == "1" ]]; then
+        EXTRA_PKGS="$EXTRA_PKGS qemu-system-x86 ovmf"
     fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential bc bison flex libelf-dev libssl-dev \
-        linux-image-6.14.0-37-generic linux-modules-6.14.0-37-generic \
-        linux-modules-extra-6.14.0-37-generic linux-headers-6.14.0-37-generic \
+        build-essential bc bison flex libelf-dev libssl-dev xz-utils \
         xorriso grub-efi-amd64-bin grub-pc-bin grub-common mtools dosfstools \
         parted cpio zstd busybox-static kmod iproute2 iw wpasupplicant ca-certificates curl \
         $EXTRA_PKGS
+    if apt-cache show linux-generic-hwe-24.04 >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-generic-hwe-24.04
+    else
+        KERNEL_PKGS="linux-image-generic linux-headers-generic"
+        if apt-cache show linux-modules-extra-generic >/dev/null 2>&1; then
+            KERNEL_PKGS="$KERNEL_PKGS linux-modules-extra-generic"
+        fi
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $KERNEL_PKGS
+    fi
+elif [[ "$INSTALL_QEMU" == "1" ]]; then
+    log "Installing QEMU + OVMF dependencies via apt-get..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 ovmf
 fi
 
 # Auto-detect newest installed x86-64 kernel with matching headers & /boot/vmlinuz-*
@@ -61,7 +77,7 @@ if [[ -z "$KVER" ]]; then
 fi
 if [[ -z "$KVER" || ! -f "/boot/vmlinuz-$KVER" || ! -d "/lib/modules/$KVER/build" ]]; then
     echo "ERROR: No target Linux kernel + headers found in /boot and /lib/modules." >&2
-    echo "Run with --install-deps (or install linux-image-6.14.0-37-generic + headers + modules-extra)." >&2
+    echo "Run with --install-deps (or install linux-generic-hwe-24.04 / linux-image-generic + linux-headers-generic)." >&2
     exit 1
 fi
 
@@ -258,14 +274,26 @@ fi
 
 # Optional native Linux y-cruncher & mprime bundler
 if [[ "$BUNDLE_STRESSERS" == "1" ]]; then
-    log "Attempting optional download of native Linux mprime..."
     mkdir -p "$WORK_DIR/dl"
+    log "Attempting optional download of native Linux mprime..."
     if curl -fsSL --max-time 60 "https://www.mersenne.org/download/software/v30/30.19/p95v3019b20.linux64.tar.gz" -o "$WORK_DIR/dl/mprime.tar.gz"; then
         mkdir -p "$ROOT/opt/undervolty/stressers/mprime"
         tar -xzf "$WORK_DIR/dl/mprime.tar.gz" -C "$ROOT/opt/undervolty/stressers/mprime" mprime 2>/dev/null || true
         chmod +x "$ROOT/opt/undervolty/stressers/mprime/mprime" 2>/dev/null || true
     else
         log "WARN: Could not download mprime; users can also place Linux y-cruncher/mprime in UVDATA/undervolty/tools/."
+    fi
+
+    log "Attempting optional download of native Linux static y-cruncher..."
+    if curl -fsSL --max-time 90 "https://www.numberworld.org/y-cruncher/y-cruncher%20v0.8.7.9547-static.tar.xz" -o "$WORK_DIR/dl/y-cruncher.tar.xz"; then
+        mkdir -p "$ROOT/opt/undervolty/stressers/y-cruncher"
+        if tar -xJf "$WORK_DIR/dl/y-cruncher.tar.xz" -C "$ROOT/opt/undervolty/stressers/y-cruncher" 2>/dev/null; then
+            find "$ROOT/opt/undervolty/stressers/y-cruncher" -type f \( -name 'y-cruncher' -o -path '*/Binaries/*' \) -exec chmod +x {} + 2>/dev/null || true
+        else
+            log "WARN: Could not extract y-cruncher archive (ensure xz-utils is installed); users can place Linux y-cruncher in UVDATA/undervolty/tools/."
+        fi
+    else
+        log "WARN: Could not download y-cruncher; users can also place Linux y-cruncher/mprime in UVDATA/undervolty/tools/."
     fi
 fi
 
@@ -287,11 +315,11 @@ set default=0
 search --no-floppy --file --set=root /boot/.undervolty-usb-boot
 
 menuentry "Undervolty USB — AM5 Layer-0 Tuning Appliance (Full +200 MHz PBO, RAM-Boot)" {
-    linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme isolcpus=managed_irq,domain,1-63 nohz_full=1-63 rcu_nocbs=1-63 quiet loglevel=3
+    linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-63 rcu_nocbs=1-63 quiet loglevel=3
     initrd /boot/initramfs.img
 }
 
-menuentry "Undervolty USB — Safe Verbose Mode (No Isolcpus, Full Console Logs)" {
+menuentry "Undervolty USB — Safe Verbose Mode (No Tickless Isolation, Full Console Logs)" {
     linux /boot/vmlinuz amd_pstate=active modprobe.blacklist=nvme loglevel=6
     initrd /boot/initramfs.img
 }

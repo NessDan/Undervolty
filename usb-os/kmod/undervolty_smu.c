@@ -779,6 +779,7 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 			return;
 		cpumask_clear(visited);
 
+		cpus_read_lock();
 		for_each_online_cpu(cpu) {
 			const struct cpumask *sibs;
 			struct uv_core_desc *cd;
@@ -820,6 +821,7 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 			}
 			ctx->core_count++;
 		}
+		cpus_read_unlock();
 		free_cpumask_var(visited);
 
 		ctx->threads_per_core = (ctx->core_count > 0 &&
@@ -1375,6 +1377,7 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 	if (!scan)
 		return -ENOMEM;
 
+	cpus_read_lock();
 	for_each_online_cpu(cpu) {
 		u32 j;
 
@@ -1398,6 +1401,7 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 				req->corrected_count++;
 		}
 	}
+	cpus_read_unlock();
 
 	kfree(scan);
 	return 0;
@@ -1823,20 +1827,9 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
 
-		cpus_read_lock();
-		target_cpu = req.cpu;
-		if (ctx->sim_active && target_cpu >= num_online_cpus())
-			target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
-		if (!cpu_online((int)target_cpu)) {
-			cpus_read_unlock();
-			return -EINVAL;
-		}
-
 		work.req = &req;
 		work.sim = ctx->sim_active;
 		work.sim_core_co = 0;
-		/* Pre-fetch cpufreq in process context (NEVER inside IPI handler) as fallback only */
-		work.fallback_rep_khz = cpufreq_quick_get((int)target_cpu);
 		if (ctx->sim_active) {
 			u32 idx = req.cpu < ctx->core_count ? req.cpu : 0U;
 
@@ -1844,6 +1837,18 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			work.sim_core_co = ctx->sim_co[idx];
 			mutex_unlock(&ctx->lock);
 		}
+
+		cpus_read_lock();
+		target_cpu = req.cpu;
+		if (ctx->sim_active && target_cpu >= num_online_cpus())
+			target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
+		if (target_cpu >= nr_cpu_ids || !cpu_online((int)target_cpu)) {
+			cpus_read_unlock();
+			return -EINVAL;
+		}
+
+		/* Pre-fetch cpufreq in process context (NEVER inside IPI handler) as fallback only */
+		work.fallback_rep_khz = cpufreq_quick_get((int)target_cpu);
 
 		err = smp_call_function_single((int)target_cpu, sample_stretch_on_cpu, &work, 1);
 		cpus_read_unlock();
@@ -1865,15 +1870,19 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 
 		target_cpu = req.cpu;
-		if (ctx->sim_active && target_cpu >= num_online_cpus())
-			target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
-		if (!cpu_online((int)target_cpu))
+		if (ctx->sim_active) {
+			u32 online = max_t(u32, 1U, num_online_cpus());
+
+			if (target_cpu >= online)
+				target_cpu = target_cpu % online;
+		}
+		if (target_cpu >= nr_cpu_ids)
 			return -EINVAL;
 
 		work.req = &req;
 		work.use_mwaitx = (!ctx->sim_active && ctx->mwaitx_supported);
 
-		/* Run in process context on exact target CPU so MWAITX never starves IRQs/RCU */
+		/* work_on_cpu_safe() holds cpus_read_lock() internally and returns -ENODEV if offline */
 		wrc = work_on_cpu_safe((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
 		if (wrc < 0)
 			return (int)wrc;

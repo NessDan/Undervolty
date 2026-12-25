@@ -55,7 +55,10 @@ $wslOut  = ConvertTo-WslPath -WinPath $outFull
 
 $buildFlags = [System.Collections.Generic.List[string]]::new()
 $buildFlags.Add("--out-dir '$wslOut'")
-if ($InstallDeps)         { $buildFlags.Add('--install-deps') }
+if ($InstallDeps) {
+    $buildFlags.Add('--install-deps')
+    if ($RunQemuTest) { $buildFlags.Add('--install-qemu') }
+}
 if ($IncludeWifiFirmware) { $buildFlags.Add('--include-wifi-firmware') }
 if ($BundleStressers)     { $buildFlags.Add('--bundle-stressers') }
 if ($IsoOnly)             { $buildFlags.Add('--iso-only') }

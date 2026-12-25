@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python ISO/IEC 18004 QR Code encoder (Versions 1-10, Byte mode)
+"""Pure-Python ISO/IEC 18004 QR Code encoder (Versions 1-12, Byte mode)
 with ANSI Unicode half-block console rendering and SVG output, plus
 Undervolty /b?... Phone BIOS Cheat-Sheet URL generator.
 """

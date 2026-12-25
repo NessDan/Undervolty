@@ -126,6 +126,46 @@ class ControlCenterContext:
             pass
         return cnt
 
+    def get_bios_qr_svg(self) -> Optional[bytes]:
+        svg_path = os.path.join(self.data_root, "exports", "bios_qr.svg")
+        if os.path.isfile(svg_path):
+            try:
+                with open(svg_path, "rb") as f:
+                    raw = f.read()
+                if b"<svg" in raw:
+                    return raw
+            except OSError:
+                pass
+        st = self.read_state()
+        if not st or str(st.get("status", "")).startswith("ABORTED"):
+            return None
+        hw = st.get("hardware") or {}
+        cores = st.get("cores") or {}
+        offsets = []
+        for k in sorted(cores.keys(), key=int):
+            fin = (cores[k] or {}).get("finalRecommendedCo")
+            if fin is not None:
+                offsets.append(int(fin))
+        if not offsets:
+            return None
+        pbo = st.get("pboEnvelope") or {}
+        cs = st.get("curveShaper") or {}
+        ex = st.get("exports") or {}
+        bios_url = ex.get("biosQrUrl") or build_bios_cheat_url(
+            offsets,
+            mb_vendor=hw.get("mbVendor", ""),
+            thermal_cap_c=int(round(float(hw.get("effectiveMaxTempC", 90)))),
+            pbo_ppt=pbo.get("ppt"),
+            bclk_mhz=st.get("bclkMhz", 100.0),
+            cpu_name=hw.get("cpuName", ""),
+            curve_shaper_spec=cs.get("spec", ""),
+            share_code=ex.get("cloudShareCode", ""),
+        )
+        try:
+            return render_svg(encode_qr(bios_url), quiet=2, cell_px=5).encode("utf-8")
+        except ValueError:
+            return None
+
     def handle_action(self, body: Dict[str, Any]) -> Dict[str, Any]:
         action = str(body.get("action", "")).lower().strip()
         cmd_path = os.path.join(self.data_root, "control", "command.json")
@@ -204,6 +244,7 @@ header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:
 .brand{{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;}}
 .pill{{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;border:1px solid var(--line);white-space:nowrap;}}
 .pill.ok{{color:var(--ok);border-color:#166534;}} .pill.warn{{color:var(--warn);border-color:#854d0e;}} .pill.bad{{color:var(--bad);border-color:#991b1b;}}
+#syncPill{{min-width:142px;text-align:center;display:inline-flex;align-items:center;justify-content:center;}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px;}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;}}
 .kpi-lbl{{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.04em;}}
@@ -291,12 +332,17 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
       <a class="btn" id="biosUrlBtn" href="/?view=bios" target="_blank">Open Phone BIOS Guide</a>
     </div>
     <div id="cloudBox" style="margin-bottom:8px;font-weight:700;color:var(--ok);"></div>
+    <div id="qrWrap" style="margin:10px 0;text-align:center;display:none;">
+      <img id="biosQrImg" alt="Phone BIOS Cheat-Sheet QR" style="max-width:220px;width:100%;height:auto;border-radius:8px;background:#fff;padding:6px;">
+      <div style="color:var(--mut);font-size:12px;margin-top:4px;">Scan on phone to open BIOS Cheat-Sheet before rebooting to UEFI</div>
+    </div>
     <div style="color:var(--mut);font-size:12px;margin-bottom:4px;">Offline Transfer Code (paste into Windows Undervolty):</div>
     <code class="box" id="uv1Box"></code>
   </div>
 </div>
 <script>
 let CSRF = {json.dumps(ctx.csrf_token)};
+let pollFailures = 0;
 async function act(action, fresh=false) {{
   const el = document.getElementById('msgLine');
   el.textContent = 'Sending ' + action + '...';
@@ -311,12 +357,62 @@ async function act(action, fresh=false) {{
     poll();
   }} catch (e) {{ el.textContent = 'Request failed: ' + e; }}
 }}
+function renderCoreRows(cores) {{
+  const tbody = document.getElementById('coreRows');
+  const keys = Object.keys(cores || {{}}).sort((a,b) => Number(a)-Number(b));
+  const frag = document.createDocumentFragment();
+  if (!keys.length) {{
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 10;
+    td.style.color = 'var(--mut)';
+    td.textContent = 'Waiting for telemetry...';
+    tr.appendChild(td);
+    frag.appendChild(tr);
+    tbody.replaceChildren(frag);
+    return;
+  }}
+  for (const k of keys) {{
+    const c = cores[k] || {{}};
+    const tr = document.createElement('tr');
+    const sp = c.lastStretchPpm != null ? ((c.lastStretchPpm/10000).toFixed(2)+'%') : '--';
+    const cells = [
+      'Core ' + k,
+      'CCD ' + (c.ccd ?? 0),
+      String(c.cppcPerfRank ?? 0),
+      c.lastEffectiveMhz ? Number(c.lastEffectiveMhz).toFixed(0) : '--',
+      sp,
+      c.roughLimit != null ? String(c.roughLimit) : '—',
+      c.perfKnee != null ? String(c.perfKnee) : '—',
+      c.deepIsolatedLimit != null ? String(c.deepIsolatedLimit) : '—',
+      c.finalRecommendedCo != null ? String(c.finalRecommendedCo) : '—',
+      String(c.hardCrashes || 0),
+    ];
+    cells.forEach((val, idx) => {{
+      const td = document.createElement('td');
+      if (idx === 8) {{
+        const b = document.createElement('b');
+        b.textContent = val;
+        td.appendChild(b);
+      }} else {{
+        td.textContent = val;
+      }}
+      tr.appendChild(td);
+    }});
+    frag.appendChild(tr);
+  }}
+  tbody.replaceChildren(frag);
+}}
 async function poll() {{
   try {{
     const r = await fetch('/api/status', {{cache:'no-store'}});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
+    pollFailures = 0;
     if (d.csrfToken) CSRF = d.csrfToken;
-    document.getElementById('syncPill').textContent = 'Live • ' + (d.lanIp || 'local');
+    const syncEl = document.getElementById('syncPill');
+    syncEl.textContent = 'Live • ' + (d.lanIp || 'local');
+    syncEl.className = 'pill ok';
     const nv = d.nvmeMountedCount || 0;
     const np = document.getElementById('nvmePill');
     np.textContent = nv === 0 ? '0 NVMe Mounted (Safe)' : (nv + ' NVMe Mounted');
@@ -328,7 +424,7 @@ async function poll() {{
     document.getElementById('platLine').textContent =
       (pl.scalingDriver || 'amd-pstate') + ' • EPP=' + (pl.epp || 'perf') +
       (pl.amd3dVcacheMode ? (' • V-Cache=' + pl.amd3dVcacheMode) : '') +
-      (pl.isolatedCpus ? (' • isolcpus=' + pl.isolatedCpus) : '');
+      (pl.nohzFullCpus ? (' • nohz_full=' + pl.nohzFullCpus) : (pl.isolatedCpus ? (' • isolcpus=' + pl.isolatedCpus) : ''));
 
     const t = d.telemetry || {{}};
     document.getElementById('kpiTemp').textContent = (t.tctlC != null ? t.tctlC.toFixed(1)+'°C' : '--') +
@@ -345,13 +441,7 @@ async function poll() {{
       const crashes = (st.crashHistory || []).filter(e => e.type === 'HARD_CRASH').length;
       document.getElementById('kpiCrash').textContent = String(crashes);
 
-      const cores = st.cores || {{}};
-      const keys = Object.keys(cores).sort((a,b) => Number(a)-Number(b));
-      document.getElementById('coreRows').innerHTML = keys.map(k => {{
-        const c = cores[k];
-        const sp = c.lastStretchPpm != null ? ((c.lastStretchPpm/10000).toFixed(2)+'%') : '--';
-        return '<tr><td>Core '+k+'</td><td>CCD '+c.ccd+'</td><td>'+c.cppcPerfRank+'</td><td>'+(c.lastEffectiveMhz?c.lastEffectiveMhz.toFixed(0):'--')+'</td><td>'+sp+'</td><td>'+(c.roughLimit??'—')+'</td><td>'+(c.perfKnee??'—')+'</td><td>'+(c.deepIsolatedLimit??'—')+'</td><td><b>'+(c.finalRecommendedCo??'—')+'</b></td><td>'+(c.hardCrashes||0)+'</td></tr>';
-      }}).join('');
+      renderCoreRows(st.cores || {{}});
 
       const ex = st.exports || {{}};
       if (ex.uv1Code || st.status === 'COMPLETED') {{
@@ -359,10 +449,22 @@ async function poll() {{
         document.getElementById('uv1Box').textContent = ex.uv1Code || '';
         if (ex.biosQrUrl) document.getElementById('biosUrlBtn').href = ex.biosQrUrl;
         if (ex.cloudShareCode) document.getElementById('cloudBox').textContent = 'Cloud Transfer Code: ' + ex.cloudShareCode;
+        const qrKey = ex.biosQrUrl || st.completedUtc || 'ready';
+        const qrImg = document.getElementById('biosQrImg');
+        if (qrImg.dataset.qrKey !== qrKey) {{
+          qrImg.dataset.qrKey = qrKey;
+          qrImg.src = '/api/export/bios_qr.svg?v=' + encodeURIComponent(qrKey);
+        }}
+        document.getElementById('qrWrap').style.display = 'block';
       }}
     }}
   }} catch (e) {{
-    document.getElementById('syncPill').textContent = 'Reconnecting...';
+    pollFailures += 1;
+    if (pollFailures >= 2) {{
+      const syncEl = document.getElementById('syncPill');
+      syncEl.textContent = 'Reconnecting...';
+      syncEl.className = 'pill warn';
+    }}
   }}
 }}
 poll();
@@ -473,6 +575,14 @@ def make_handler(ctx: ControlCenterContext):
                            {"Content-Disposition": f'attachment; filename="{prof["id"]}.uvprofile.json"'})
                 return
 
+            if parsed.path == "/api/export/bios_qr.svg":
+                svg_bytes = ctx.get_bios_qr_svg()
+                if not svg_bytes:
+                    self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NO_BIOS_QR"}')
+                    return
+                self._send(200, "image/svg+xml; charset=utf-8", svg_bytes)
+                return
+
             if parsed.path in ("/", "/index.html"):
                 if (qs.get("view") or [""])[0].lower() == "bios":
                     self._send(200, "text/html; charset=utf-8", render_ssr_bios_html(ctx).encode("utf-8"))
@@ -487,6 +597,19 @@ def make_handler(ctx: ControlCenterContext):
             if parsed.path != "/api/action":
                 self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
                 return
+
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                host = (self.headers.get("Host") or "").strip()
+                parsed_origin = urllib.parse.urlparse(origin)
+                if (
+                    parsed_origin.scheme not in ("http", "https")
+                    or not parsed_origin.netloc
+                    or not host
+                    or parsed_origin.netloc.lower() != host.lower()
+                ):
+                    self._send(403, "application/json; charset=utf-8", b'{"ok":false,"error":"ORIGIN_MISMATCH"}')
+                    return
 
             token = self.headers.get("X-Undervolty-Csrf", "")
             if not secrets.compare_digest(token, ctx.csrf_token):

@@ -15,6 +15,17 @@ INITRD="$DIST_DIR/usb-boot-files/boot/initramfs.img"
 [[ -f "$ISO_PATH" ]] || { echo "Missing ISO: $ISO_PATH" >&2; exit 1; }
 [[ -f "$VMLINUZ" && -f "$INITRD" ]] || { echo "Missing kernel/initrd in $DIST_DIR/usb-boot-files" >&2; exit 1; }
 
+# 0. Verify built grub.cfg uses tickless nohz_full + irqaffinity=0 (NEVER isolcpus=...,domain!)
+STAGE_GRUB="$DIST_DIR/usb-boot-files/boot/grub/grub.cfg"
+[[ -f "$STAGE_GRUB" ]] || { echo "Missing staged grub.cfg: $STAGE_GRUB" >&2; exit 1; }
+grep -q "nohz_full=1-63" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing nohz_full=1-63!" >&2; exit 1; }
+grep -q "irqaffinity=0" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing irqaffinity=0!" >&2; exit 1; }
+if grep -Eq "isolcpus=.*,domain" "$STAGE_GRUB"; then
+    echo "[qemu-test] FAIL: grub.cfg still contains isolcpus=...,domain!" >&2
+    exit 1
+fi
+echo "[qemu-test] PASS: Staged grub.cfg verified (nohz_full=1-63 + irqaffinity=0, zero isolcpus domain trap)"
+
 rm -rf "$WORK"
 mkdir -p "$WORK/extracted"
 
@@ -99,11 +110,18 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     cp "$IMG_PATH" "$UEFI_IMG"
     [[ -f "$OVMF_VARS" ]] && cp "$OVMF_VARS" "$UEFI_VARS"
 
-    # Extract Partition 1 offset/size (1 MiB..BOOT_MB) via parted, update grub.cfg to default=2 timeout=1
+    # Extract Partition 1 offset/size (1 MiB..BOOT_MB) via parted, verify grub.cfg scheduler args inside IMG,
+    # then update grub.cfg to default=2 timeout=1 for unattended UEFI boot autotest
     P1_OFF=$(( 1024 * 1024 ))
-    mtype -i "${UEFI_IMG}@@${P1_OFF}" ::/boot/grub/grub.cfg \
-        | sed 's/^set default=0/set default=2/; s/^set timeout=4/set timeout=1/' \
-        > "$WORK/uefi_grub.cfg"
+    mtype -i "${UEFI_IMG}@@${P1_OFF}" ::/boot/grub/grub.cfg > "$WORK/img_grub.cfg"
+    grep -q "nohz_full=1-63" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing nohz_full=1-63!" >&2; exit 1; }
+    grep -q "irqaffinity=0" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing irqaffinity=0!" >&2; exit 1; }
+    if grep -Eq "isolcpus=.*,domain" "$WORK/img_grub.cfg"; then
+        echo "[qemu-test] FAIL: IMG grub.cfg still contains isolcpus=...,domain!" >&2
+        exit 1
+    fi
+    echo "[qemu-test] PASS: Dual-partition IMG UVBOOT grub.cfg verified (nohz_full=1-63 + irqaffinity=0, no isolcpus domain)"
+    sed 's/^set default=0/set default=2/; s/^set timeout=4/set timeout=1/' "$WORK/img_grub.cfg" > "$WORK/uefi_grub.cfg"
     mcopy -o -i "${UEFI_IMG}@@${P1_OFF}" "$WORK/uefi_grub.cfg" ::/boot/grub/grub.cfg
 
     UEFI_BIOS_ARGS=(-bios "$OVMF_CODE")

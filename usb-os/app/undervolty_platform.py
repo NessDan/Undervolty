@@ -6,6 +6,7 @@ Housekeeping CPU Pinning, and UEFI Reboot-to-BIOS helper.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import glob
 import json
@@ -21,6 +22,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 WDIOC_SETTIMEOUT = 0xC0045706
 WDIOC_KEEPALIVE = 0x80045705
+FS_IOC_GETFLAGS = 0x80086601
+FS_IOC_SETFLAGS = 0x40086602
+FS_IMMUTABLE_FL = 0x00000010
 EFI_OS_INDICATIONS_PATH = "/sys/firmware/efi/efivars/OsIndications-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 EFI_OS_INDICATIONS_SUP_PATH = "/sys/firmware/efi/efivars/OsIndicationsSupported-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 
@@ -53,18 +57,23 @@ def get_all_online_cpus() -> List[int]:
 
 
 def pin_to_housekeeping_cpu() -> List[int]:
-    """Pin current process/thread to non-isolated housekeeping CPU(s) (default CPU 0)."""
+    """Pin current process/thread to housekeeping CPU 0 (excluding nohz_full / isolated CPUs)."""
     try:
         online = set(get_all_online_cpus())
-        isolated: set[int] = set()
-        if os.path.exists("/sys/devices/system/cpu/isolated"):
-            with open("/sys/devices/system/cpu/isolated", "r", encoding="utf-8") as f:
-                isolated = set(parse_cpulist(f.read()))
-        hk = sorted(online - isolated)
+        excluded: set[int] = set()
+        for sysfs_path in (
+            "/sys/devices/system/cpu/isolated",
+            "/sys/devices/system/cpu/nohz_full",
+        ):
+            if os.path.exists(sysfs_path):
+                with open(sysfs_path, "r", encoding="utf-8") as f:
+                    excluded.update(parse_cpulist(f.read()))
+        hk = sorted(online - excluded)
         if not hk:
             hk = [min(online)] if online else [0]
-        os.sched_setaffinity(0, {hk[0]})
-        return hk
+        target = hk[0]
+        os.sched_setaffinity(0, {target})
+        return [target]
     except Exception:
         return [0]
 
@@ -212,6 +221,33 @@ def check_uefi_bios_reboot_supported() -> bool:
     return False
 
 
+def clear_immutable_flag(path: str) -> bool:
+    """Clear Linux FS_IMMUTABLE_FL on an existing file (e.g. efivarfs) via pure-Python ioctl.
+
+    Returns True if the immutable bit was set and cleared, False if file does not exist,
+    the bit was not set, or the filesystem does not support FS_IOC_GETFLAGS/SETFLAGS.
+    """
+    if not path or not os.path.exists(path):
+        return False
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        buf = bytearray(8)
+        fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+        flags = struct.unpack_from("<I", buf, 0)[0]
+        if flags & FS_IMMUTABLE_FL:
+            struct.pack_into("<I", buf, 0, flags & ~FS_IMMUTABLE_FL)
+            fcntl.ioctl(fd, FS_IOC_SETFLAGS, buf, True)
+            return True
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            return False
+        raise
+    finally:
+        os.close(fd)
+
+
 def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
     """Set EFI OsIndications bit 0 (BOOT_TO_FW_UI) and reboot directly into UEFI BIOS."""
     supported = check_uefi_bios_reboot_supported()
@@ -219,9 +255,9 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
         return {"ok": True, "dryRun": True, "uefiFwSetupSupported": supported}
     if supported:
         try:
-            # Clear immutable attribute if efivarfs set it
+            # Clear FS_IMMUTABLE_FL directly via pure-Python ioctl (no external chattr binary in initramfs)
             if os.path.exists(EFI_OS_INDICATIONS_PATH):
-                subprocess.run(["chattr", "-i", EFI_OS_INDICATIONS_PATH], check=False, stderr=subprocess.DEVNULL)
+                clear_immutable_flag(EFI_OS_INDICATIONS_PATH)
             # Attributes = NV | BS | RT (0x00000007), Value = EFI_OS_INDICATIONS_BOOT_TO_FW_UI (1)
             payload = struct.pack("<IQ", 0x00000007, 0x0000000000000001)
             with open(EFI_OS_INDICATIONS_PATH, "wb") as f:
@@ -682,8 +718,11 @@ class SimHardwareBackend:
         smca_error_at_or_below: int = -26,
         fail_baseline_ram: bool = False,
         thermal_trip: bool = False,
+        cs_med_limit: int = -12,
         cs_high_limit: int = -9,
         cs_max_limit: int = -6,
+        fmax_mhz: Optional[int] = None,
+        cpu_name: Optional[str] = None,
     ) -> None:
         self.true_limits = list(true_limits)
         n = len(self.true_limits)
@@ -698,8 +737,11 @@ class SimHardwareBackend:
         self.smca_error_at_or_below = smca_error_at_or_below
         self.fail_baseline_ram = fail_baseline_ram
         self.thermal_trip = thermal_trip
+        self.cs_med_limit = cs_med_limit
         self.cs_high_limit = cs_high_limit
         self.cs_max_limit = cs_max_limit
+        self.fmax_mhz = fmax_mhz
+        self.cpu_name = cpu_name
         self.current_co: Dict[int, int] = {i: 0 for i in range(n)}
         self.current_cs: Dict[str, Tuple[int, int, int]] = {t: (0, 0, 0) for t in ("Min", "Low", "Med", "High", "Max")}
         self.hard_crash_triggered = False
@@ -722,7 +764,8 @@ class SimHardwareBackend:
                 "cppcPerfRank": 216 - slot * 4 if ccd == 1 else 196 - slot * 4,
                 "coOffset": self.current_co[i],
             })
-        cpu_name = f"AMD Ryzen 9 {'9950X3D' if self.arch_gen == 'Zen5' else '7950X3D'} {n}-Core Processor [SIM]"
+        cpu_name = self.cpu_name or f"AMD Ryzen 9 {'9950X3D' if self.arch_gen == 'Zen5' else '7950X3D'} {n}-Core Processor [SIM]"
+        fmax = int(self.fmax_mhz) if self.fmax_mhz is not None else (5950 if self.arch_gen == "Zen5" else 5750)
         return {
             "ok": True,
             "simMode": True,
@@ -748,12 +791,12 @@ class SimHardwareBackend:
                 "scalingDriver": "amd-pstate-epp",
                 "governor": "performance",
                 "epp": "performance",
-                "amdPstateMaxMhz": 5950.0 if self.arch_gen == "Zen5" else 5750.0,
-                "isolatedCpus": f"1-{n * 2 - 1}",
+                "amdPstateMaxMhz": float(fmax),
+                "isolatedCpus": "",
                 "nohzFullCpus": f"1-{n * 2 - 1}",
                 "amd3dVcacheMode": "frequency",
             },
-            "pbo": {"coMin": -50, "coMax": 50, "hasNonZeroCo": any(v != 0 for v in self.current_co.values()), "fmaxMhz": 5950 if self.arch_gen == "Zen5" else 5750, "pboScalar": 1.0, "isExpoActive": True},
+            "pbo": {"coMin": -50, "coMax": 50, "hasNonZeroCo": any(v != 0 for v in self.current_co.values()), "fmaxMhz": fmax, "pboScalar": 1.0, "isExpoActive": True},
             "curveShaper": {"supported": self.arch_gen == "Zen5", "hasNonZero": False, "tiers": []},
             "thermal": {"tctlC": 52.0, "ccd0C": 50.5, "ccd1C": 49.0 if self.ccds > 1 else None, "prochot": False},
             "cores": cores,
@@ -814,12 +857,14 @@ class SimHardwareBackend:
             sp = max(850000, 1000000 - loss_ppm)
         else:
             sp = 999850
-        rep = 5950.0 if self.arch_gen == "Zen5" else 5750.0
+        rep = float(self.fmax_mhz) if self.fmax_mhz is not None else (5950.0 if self.arch_gen == "Zen5" else 5750.0)
+        ipc_milli = round(2000.0 * (sp / 1000000.0), 2)
         return {
             "ok": True, "core": core, "reportedMhz": rep,
             "effectiveMhz": round(rep * sp / 1000000.0, 1),
             "stretchRatio": round(sp / 1000000.0, 6), "stretchPpm": sp,
             "stretchLossPct": round((1.0 - sp / 1000000.0) * 100.0, 4),
+            "ipcMilli": ipc_milli,
         }
 
     def poll_smca(self, clear: bool = False) -> Dict[str, Any]:
@@ -855,9 +900,10 @@ class SimHardwareBackend:
             return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 1, "peakTempC": 68.0}
 
         # Curve Shaper check
+        med_cs = self.current_cs["Med"][2]
         hi_cs = self.current_cs["High"][2]
         mx_cs = self.current_cs["Max"][2]
-        if hi_cs < self.cs_high_limit or mx_cs < self.cs_max_limit:
+        if med_cs < self.cs_med_limit or hi_cs < self.cs_high_limit or mx_cs < self.cs_max_limit:
             return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
 
         if core_index >= 0:

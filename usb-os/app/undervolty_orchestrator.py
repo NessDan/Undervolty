@@ -12,9 +12,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from undervolty_platform import (
     HardwareBackend,
@@ -103,6 +104,260 @@ PHASE_ORDER = [
     "Phase6_LongSoak",
     "Phase7_FinalBenchmarkAndReport",
 ]
+
+AM5_STOCK_FUSED_FMAX_MHZ: Dict[str, int] = {
+    "9950X3D": 5750,
+    "9950X": 5750,
+    "9900X": 5650,
+    "9900X3D": 5550,
+    "9800X3D": 5250,
+    "9700X": 5550,
+    "9600X": 5450,
+    "9600": 5250,
+    "9500F": 5050,
+    "7950X": 5750,
+    "7900X": 5650,
+    "7900": 5500,
+    "7700X": 5550,
+    "7700": 5350,
+    "7600X": 5450,
+    "7600": 5150,
+    "7500F": 5050,
+    "8700G": 5150,
+    "8700F": 5050,
+    "8600G": 5050,
+    "8500G": 5050,
+    "8300G": 4950,
+    "8400F": 4750,
+}
+
+
+def get_am5_stock_fused_ceiling_mhz(cpu_name: str) -> int:
+    """Return stock fused FMax ceiling (MHz) for known AM5 Ryzen SKUs, or 0 if unknown."""
+    if not cpu_name:
+        return 0
+    m = re.search(r"\b([5789]\d{3}(?:X3D|X|F|G|GT)?)\b", cpu_name, re.I)
+    if not m:
+        return 0
+    return AM5_STOCK_FUSED_FMAX_MHZ.get(m.group(1).upper(), 0)
+
+
+def resolve_recommended_safety_buffer(
+    base_buffer: int,
+    profile_name: str,
+    cpu_name: str = "",
+    ccds: int = 1,
+    physical_cores: int = 0,
+    fmax_mhz: int = 0,
+    is_x3d: bool = False,
+    arch_gen: str = "",
+) -> Dict[str, Any]:
+    """Compute recommended CO safety buffer (+1 CO for Dual-CCD non-7000X3D with +200 MHz PBO)."""
+    is_zen5 = (arch_gen.lower() == "zen5") or bool(re.search(r"\b9\d{3}", cpu_name or "", re.I))
+    is_7000_x3d = (is_x3d or bool(re.search(r"X3D", cpu_name or "", re.I))) and (
+        (not is_zen5) or bool(re.search(r"\b7\d{3}X3D", cpu_name or "", re.I))
+    )
+    supports_boost_override = not is_7000_x3d
+    is_dual_ccd = (
+        int(ccds) >= 2
+        or int(physical_cores) > 8
+        or bool(re.search(r"\b(7900|7950|9900|9950)", cpu_name or "", re.I))
+    )
+    stock_ceiling = get_am5_stock_fused_ceiling_mhz(cpu_name)
+    boost_delta = (
+        int(fmax_mhz) - stock_ceiling
+        if (supports_boost_override and stock_ceiling > 0 and int(fmax_mhz) > 0)
+        else 0
+    )
+    is_pbo200 = bool(supports_boost_override and stock_ceiling > 0 and boost_delta >= 150)
+
+    bonus = 1 if (profile_name != "SelfTest" and is_dual_ccd and is_pbo200) else 0
+    effective_buf = max(0, int(base_buffer)) + bonus
+    if bonus > 0:
+        reason = (
+            f"Dual-CCD +{boost_delta} MHz PBO boost ({int(fmax_mhz)} MHz vs stock {stock_ceiling} MHz) "
+            f"-> +{bonus} extra CO safety margin ({int(base_buffer)} -> {effective_buf})"
+        )
+    else:
+        reason = f"Standard {profile_name} profile safety margin (+{effective_buf})"
+
+    return {
+        "bufferCo": effective_buf,
+        "baseBufferCo": int(base_buffer),
+        "bonusCo": bonus,
+        "isDualCcd": is_dual_ccd,
+        "isPbo200Boost": is_pbo200,
+        "boostDeltaMhz": boost_delta,
+        "stockFmaxCeilingMhz": stock_ceiling,
+        "fmaxMhz": int(fmax_mhz),
+        "reason": reason,
+    }
+
+
+def get_ccd_preferred_cores(
+    cores: Dict[str, Dict[str, Any]],
+    top_per_ccd: int = 2,
+) -> Dict[int, Dict[str, Any]]:
+    """Identify the top-N CPPC preferred cores per CCD (sorted by cppcPerfRank desc, core idx asc)."""
+    by_ccd: Dict[int, List[Tuple[int, int]]] = {}
+    for cid, c in cores.items():
+        idx = int(c.get("logicalCore", cid))
+        ccd = int(c.get("ccd", 0))
+        rank = int(c.get("cppcPerfRank", 0))
+        by_ccd.setdefault(ccd, []).append((idx, rank))
+
+    result: Dict[int, Dict[str, Any]] = {}
+    for ccd, entries in by_ccd.items():
+        ranks = [r for _idx, r in entries]
+        max_rank = max(ranks) if ranks else 0
+        min_rank = min(ranks) if ranks else 0
+        has_cppc = max_rank > 0 and max_rank > min_rank
+
+        if len(entries) <= 1:
+            quota = 0
+        elif len(entries) == 2:
+            quota = min(1, max(0, top_per_ccd))
+        else:
+            quota = min(len(entries), max(0, top_per_ccd))
+
+        ordered = sorted(entries, key=lambda x: (-x[1], x[0]))
+        cutoff_rank = ordered[quota - 1][1] if (has_cppc and quota > 0 and len(ordered) >= quota) else (1 << 30)
+
+        cur_rank_num = 0
+        prev_rank_val: Optional[int] = None
+        for pos, (idx, rank) in enumerate(ordered):
+            if has_cppc:
+                if prev_rank_val is None or rank != prev_rank_val:
+                    cur_rank_num = pos + 1
+                    prev_rank_val = rank
+                rank_in_ccd = cur_rank_num
+            else:
+                rank_in_ccd = 0
+            is_pref = bool(has_cppc and quota > 0 and rank >= cutoff_rank and rank > min_rank)
+            result[idx] = {
+                "logicalCore": idx,
+                "ccd": ccd,
+                "cppcPerfRank": rank,
+                "cppcRankInCcd": rank_in_ccd,
+                "isPreferred": is_pref,
+                "hasCppcData": has_cppc,
+            }
+    return result
+
+
+def get_phase2_next_negative_probe(
+    current_pass: int,
+    is_preferred: bool,
+    co_min: int,
+    profile_name: str = "Standard",
+    bin_step: int = 2,
+) -> Optional[int]:
+    """Return the next negative CO probe using CPPC-aware decelerating steps for real profiles.
+
+    Real profiles (Express, Standard, Overnight, FullWeek):
+      - Top-2 preferred cores per CCD: -3 down to -12 (-3, -6, -9, -12), then -2 beyond (-14, -16, ...).
+      - Non-preferred cores: -5 down to -15 (-5, -10, -15), -3 down to -27 (-18..-27), then -2 (-29, -31, ...).
+    SelfTest:
+      - Fast cadence (-10 preferred / -15 non-preferred, then step by max(bin_step * 2, 10)).
+    """
+    if current_pass <= co_min:
+        return None
+    if profile_name == "SelfTest":
+        if current_pass >= 0:
+            nxt = -10 if is_preferred else -15
+        else:
+            nxt = current_pass - max(int(bin_step) * 2, 10)
+        nxt = max(co_min, nxt)
+        return nxt if nxt < current_pass else None
+
+    if is_preferred:
+        delta = 3 if current_pass > -12 else 2
+    else:
+        if current_pass > -15:
+            delta = 5
+        elif current_pass > -27:
+            delta = 3
+        else:
+            delta = 2
+    nxt = max(co_min, current_pass - delta)
+    return nxt if nxt < current_pass else None
+
+
+def compute_curve_shaper_caps(
+    cores: Dict[str, Dict[str, Any]],
+    co_map: Dict[int, int],
+    safety_buffer: int,
+    ccds: int,
+    is_pbo200_dual_ccd: bool = False,
+    preferred_cores: Optional[Set[int]] = None,
+) -> Dict[str, Any]:
+    """Compute Phase 5b Curve Shaper ceilings enforcing the per-core failedOffsets invariant."""
+    if not co_map:
+        return {
+            "headroomCapMed": 0,
+            "headroomCapHigh": 0,
+            "headroomCapMax": 0,
+            "headroomCapHighMax": 0,
+            "limitingCore": None,
+            "maxBoostCeilingCapped": False,
+        }
+
+    safe_buf = max(0, int(safety_buffer))
+    abs_floor_high_max = -36 if int(ccds) >= 2 else -42
+    abs_floor_med = -40 if int(ccds) >= 2 else -42
+    min_co = min(co_map.values())
+    any_non_neg = any(v >= 0 for v in co_map.values())
+
+    per_core_cap = -15
+    limiting_core: Optional[int] = None
+    for idx in sorted(co_map.keys()):
+        c = cores.get(str(idx)) or {}
+        failed_raw = [int(x) for x in c.get("failedOffsets", [])]
+        if not failed_raw:
+            continue
+        if any(x >= 0 for x in failed_raw):
+            core_headroom = 0
+        else:
+            max_failed = max(failed_raw)
+            safe_floor = max_failed + safe_buf
+            core_headroom = min(0, safe_floor - int(co_map[idx]))
+        if limiting_core is None or core_headroom > per_core_cap:
+            per_core_cap = core_headroom
+            limiting_core = idx
+
+    abs_headroom_high_max = min(0, abs_floor_high_max - min_co)
+    if any_non_neg:
+        headroom_cap_high_max = 0
+    else:
+        base_cap = per_core_cap if limiting_core is not None else -15
+        headroom_cap_high_max = min(0, max(base_cap, abs_headroom_high_max))
+
+    headroom_cap_med = 0 if any_non_neg else min(0, max(-12, abs_floor_med - min_co))
+    headroom_cap_high = min(0, max(-15, headroom_cap_high_max))
+    headroom_cap_max = min(0, max(-12, headroom_cap_high_max))
+
+    # Keep Max-Freq CS at 0 when a +200 MHz dual-CCD preferred core hit its boost ceiling
+    max_boost_capped = False
+    pref_set = preferred_cores if preferred_cores is not None else set()
+    if is_pbo200_dual_ccd and pref_set:
+        pref_hit_ceiling = any(
+            bool((cores.get(str(i)) or {}).get("failedOffsets"))
+            or int((cores.get(str(i)) or {}).get("hardCrashes", 0)) > 0
+            or int((cores.get(str(i)) or {}).get("softErrors", 0)) > 0
+            for i in pref_set
+        )
+        if pref_hit_ceiling and headroom_cap_max < 0:
+            headroom_cap_max = 0
+            max_boost_capped = True
+
+    return {
+        "headroomCapMed": headroom_cap_med,
+        "headroomCapHigh": headroom_cap_high,
+        "headroomCapMax": headroom_cap_max,
+        "headroomCapHighMax": headroom_cap_high_max,
+        "limitingCore": limiting_core,
+        "maxBoostCeilingCapped": max_boost_capped,
+    }
 
 
 class PauseRequested(Exception):
@@ -246,10 +501,25 @@ class UndervoltyOrchestrator:
         cores_in = hw_info.get("cores") or []
 
         phys_cores = int(topo.get("physicalCores") or len(cores_in))
+        ccds = int(topo.get("ccds") or (2 if phys_cores > 8 else 1))
+        cpu_name = str(cpu.get("name", "AMD Ryzen AM5"))
+        arch_gen = str(cpu.get("archGeneration", "Zen5"))
+        is_x3d = bool(cpu.get("isX3d", False))
         rec_temp = float(cpu.get("recommendedMaxTempC") or 90.0)
         eff_temp = min(92.0, rec_temp)
-        init_fmax = int(pbo.get("fmaxMhz") or 0)
+        init_fmax = int(pbo.get("fmaxMhz") or round(float(plat.get("amdPstateMaxMhz") or 0.0)))
         true_peak = int(round(init_fmax * (self.bclk_mhz / 100.0))) if init_fmax > 0 else 0
+
+        buf_info = resolve_recommended_safety_buffer(
+            base_buffer=int(self.prof["safetyBufferCo"]),
+            profile_name=self.profile_name,
+            cpu_name=cpu_name,
+            ccds=ccds,
+            physical_cores=phys_cores,
+            fmax_mhz=init_fmax,
+            is_x3d=is_x3d,
+            arch_gen=arch_gen,
+        )
 
         cores_dict: Dict[str, Any] = {}
         for c in cores_in:
@@ -272,6 +542,7 @@ class UndervoltyOrchestrator:
                 "hardCrashes": 0,
                 "softErrors": 0,
                 "smcaErrors": 0,
+                "baselineIpcMilli": None,
                 "lastStretchPpm": 1000000,
                 "lastEffectiveMhz": 0.0,
                 "perfCurve": [],
@@ -289,7 +560,8 @@ class UndervoltyOrchestrator:
             "simulated": bool(hw_info.get("simMode", False)),
             "currentPhase": "Phase0_Baseline",
             "profileName": self.profile_name,
-            "safetyBufferCo": int(self.prof["safetyBufferCo"]),
+            "safetyBufferCo": int(buf_info["bufferCo"]),
+            "safetyBufferReason": str(buf_info["reason"]),
             "userSafetyAddCo": 0,
             "bclkMhz": self.bclk_mhz,
             "notes": "",
@@ -300,7 +572,7 @@ class UndervoltyOrchestrator:
             "abortCategory": "",
             "abortReason": "",
             "hardware": {
-                "cpuName": cpu.get("name", "AMD Ryzen AM5"),
+                "cpuName": cpu_name,
                 "codeName": cpu.get("codeName", "AM5"),
                 "cpuid": cpu.get("cpuid", ""),
                 "smuVersion": cpu.get("smuVersion", ""),
@@ -311,9 +583,9 @@ class UndervoltyOrchestrator:
                 "physicalCores": phys_cores,
                 "logicalThreads": int(topo.get("logicalThreads") or phys_cores * 2),
                 "threadsPerCore": int(topo.get("threadsPerCore") or 2),
-                "ccds": int(topo.get("ccds") or (2 if phys_cores > 8 else 1)),
-                "isX3d": bool(cpu.get("isX3d", False)),
-                "archGeneration": cpu.get("archGeneration", "Zen5"),
+                "ccds": ccds,
+                "isX3d": is_x3d,
+                "archGeneration": arch_gen,
                 "bclkMhz": self.bclk_mhz,
                 "initialFmaxMhz": init_fmax,
                 "truePeakFmaxMhz": true_peak,
@@ -344,6 +616,10 @@ class UndervoltyOrchestrator:
                 "tuned": False,
                 "skippedReason": "",
                 "spec": "",
+                "medFreqRaw": 0,
+                "medFreqFinal": 0,
+                "headroomCapHighMax": 0,
+                "limitingCore": None,
                 "highFreqRaw": 0,
                 "highFreqFinal": 0,
                 "maxFreqRaw": 0,
@@ -638,6 +914,7 @@ class UndervoltyOrchestrator:
         step = int(self.prof["binStep"])
         stress_sec = float(self.prof["binStressSec"])
         max_t = self._effective_max_temp()
+        pref_map = get_ccd_preferred_cores(cores, top_per_ccd=2)
         core_ids = sorted(cores.keys(), key=lambda k: (-int(cores[k].get("cppcPerfRank", 0)), int(k)))
 
         for pos, cid in enumerate(core_ids):
@@ -646,39 +923,85 @@ class UndervoltyOrchestrator:
                 continue
             core_idx = int(cid)
             os_cpus = list(c.get("osThreads") or [core_idx])
+            is_pref = bool(pref_map.get(core_idx, {}).get("isPreferred", False))
             pct = 18.0 + (22.0 * pos / max(1, len(core_ids)))
-            self._set_progress("Phase2_BinarySearch", pct, f"Phase 2: Binary searching Core {core_idx} (CPPC {c.get('cppcPerfRank', 0)})")
+            pref_tag = " [CPPC Preferred]" if is_pref else ""
+            self._set_progress(
+                "Phase2_BinarySearch",
+                pct,
+                f"Phase 2: Binary searching Core {core_idx} (CPPC {c.get('cppcPerfRank', 0)}{pref_tag})",
+            )
 
-            # CPPC-aware initial probe: top preferred cores start at -10; others at -15.
+            # Capture CO=0 baseline stretch & IPC ratio before stepping negative on this core
+            self.backend.isolate_co(core_idx, 0)
+            base_st = self.backend.stretch(core_idx, window_us=250)
+            baseline_ipc = float(base_st.get("ipcMilli") or 0.0) if base_st.get("ok") else 0.0
+            if baseline_ipc > 0.0:
+                c["baselineIpcMilli"] = round(baseline_ipc, 2)
+            if base_st.get("ok") and base_st.get("stretchPpm"):
+                c["lastStretchPpm"] = int(base_st["stretchPpm"])
+
             # CRITICAL: CO offsets are negative, so the highest (least-negative) failed offset
             # is max(failed_set), NOT min(failed_set) — never re-probe at or below worst_fail!
             failed_set = set(int(x) for x in c.get("failedOffsets", []))
             worst_fail: Optional[int] = max(failed_set) if failed_set else None
-
-            probe = -10 if int(c.get("cppcPerfRank", 0)) >= 200 else -15
-            if worst_fail is not None:
-                probe = min(self.co_max, max(self.co_min, worst_fail + 4))
-
             best_pass: Optional[int] = None
 
-            while probe >= self.co_min:
-                self.check_control_commands()
-                if worst_fail is not None and probe <= worst_fail:
-                    break
-                ok, reason = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, probe, stress_sec, max_t)
-                if ok:
-                    best_pass = probe
-                    if probe == self.co_min:
+            if self.profile_name == "SelfTest":
+                probe = -10 if (is_pref or int(c.get("cppcPerfRank", 0)) >= 200) else -15
+                if worst_fail is not None:
+                    probe = min(self.co_max, max(self.co_min, worst_fail + 4))
+                while probe < 0 and probe >= self.co_min:
+                    self.check_control_commands()
+                    if worst_fail is not None and probe <= worst_fail:
                         break
-                    probe = max(self.co_min, probe - max(step * 2, 10))
-                else:
-                    worst_fail = probe if worst_fail is None else max(worst_fail, probe)
-                    if reason == "THERMAL_LIMIT":
-                        best_pass = 0
+                    ok, reason = self._probe_isolated_core(
+                        "Phase2_BinarySearch", core_idx, os_cpus, probe, stress_sec, max_t,
+                        baseline_ipc=baseline_ipc,
+                    )
+                    if ok:
+                        best_pass = probe
+                        if probe == self.co_min:
+                            break
+                        probe = max(self.co_min, probe - max(step * 2, 10))
+                    else:
+                        worst_fail = probe if worst_fail is None else max(worst_fail, probe)
+                        if reason == "THERMAL_LIMIT":
+                            best_pass = 0
+                            break
                         break
-                    break
+            else:
+                # CPPC-aware decelerating negative schedule (-3/-2 for top-2 preferred per CCD,
+                # -5/-3/-2 for non-preferred) with inline Ring-0 micro-stretch early-stop gate.
+                current_anchor = 0
+                while True:
+                    self.check_control_commands()
+                    next_probe = get_phase2_next_negative_probe(
+                        current_anchor,
+                        is_preferred=is_pref,
+                        co_min=self.co_min,
+                        profile_name=self.profile_name,
+                        bin_step=step,
+                    )
+                    if next_probe is None:
+                        break
+                    if worst_fail is not None and next_probe <= worst_fail:
+                        break
+                    ok, reason = self._probe_isolated_core(
+                        "Phase2_BinarySearch", core_idx, os_cpus, next_probe, stress_sec, max_t,
+                        baseline_ipc=baseline_ipc,
+                    )
+                    if ok:
+                        best_pass = next_probe
+                        current_anchor = next_probe
+                    else:
+                        worst_fail = next_probe if worst_fail is None else max(worst_fail, next_probe)
+                        if reason == "THERMAL_LIMIT":
+                            best_pass = 0
+                            break
+                        break
 
-            # Verify CO=0 if initial negative probe failed
+            # Verify CO=0 if initial negative probe failed (or no negative step could run)
             if best_pass is None:
                 ok0, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, 0, stress_sec, max_t)
                 if ok0:
@@ -709,7 +1032,10 @@ class UndervoltyOrchestrator:
                         mid = worst_fail + 1
                     if mid >= hi:
                         break
-                    ok, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, mid, stress_sec, max_t)
+                    ok, _ = self._probe_isolated_core(
+                        "Phase2_BinarySearch", core_idx, os_cpus, mid, stress_sec, max_t,
+                        baseline_ipc=baseline_ipc,
+                    )
                     if ok:
                         best_pass = mid
                         hi = mid
@@ -726,7 +1052,8 @@ class UndervoltyOrchestrator:
 
     def _probe_isolated_core(
         self, phase: str, core_idx: int, os_cpus: List[int],
-        offset: int, stress_sec: float, max_temp_c: float
+        offset: int, stress_sec: float, max_temp_c: float,
+        baseline_ipc: float = 0.0,
     ) -> Tuple[bool, str]:
         self.write_precommit(phase, core_idx, offset, "isolated_probe")
         self.backend.isolate_co(core_idx, offset)
@@ -737,11 +1064,38 @@ class UndervoltyOrchestrator:
             self.clear_precommit()
             return False, r_heavy["reason"]
         r_pulse = self.backend.run_workload("mwaitx_pulse", os_cpus, core_idx, max(0.3, stress_sec * 0.5), max_temp_c, self.watchdog)
-        self.clear_precommit()
         if not r_pulse["passed"]:
             self._record_soft_fail(core_idx, offset, phase, r_pulse)
             self.backend.reset_co()
+            self.clear_precommit()
             return False, r_pulse["reason"]
+        if offset < 0:
+            st = self.backend.stretch(core_idx, window_us=250)
+            if st.get("ok"):
+                sppm = int(st.get("stretchPpm") or 1_000_000)
+                ipc_milli = float(st.get("ipcMilli") or 0.0)
+                c = self.state["cores"][str(core_idx)]
+                c["lastStretchPpm"] = sppm
+                if st.get("effectiveMhz"):
+                    c["lastEffectiveMhz"] = round(float(st["effectiveMhz"]), 1)
+                ipc_drop_pct = (
+                    ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
+                    if (baseline_ipc > 0.0 and ipc_milli > 0.0)
+                    else 0.0
+                )
+                if sppm < self.stretch_min_ppm or (baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7):
+                    self._record_soft_fail(core_idx, offset, phase, {
+                        "workload": "ring0_micro_stretch",
+                        "reason": "MICRO_STRETCH",
+                        "smcaNewErrors": 0,
+                        "stretchPpm": sppm,
+                        "ipcMilli": ipc_milli,
+                        "ipcDropPct": round(ipc_drop_pct, 3),
+                    })
+                    self.backend.reset_co()
+                    self.clear_precommit()
+                    return False, "MICRO_STRETCH"
+        self.clear_precommit()
         return True, "OK"
 
     def _record_soft_fail(self, core_idx: int, offset: int, phase: str, res: Dict[str, Any]) -> None:
@@ -969,52 +1323,125 @@ class UndervoltyOrchestrator:
             c["combinedLimit"] = co_map[int(cid)]
         self.save_state()
 
-        # Zen 5 Automated Curve Shaper Polish (High & Max Freq bands, Med/High temp; Low temp kept at 0)
+        # Zen 5 Automated Curve Shaper Polish:
+        # Band 0 (Med Freq) + Band 1 (High Freq) + Band 2 (Max Freq), Low Temp always 0.
+        # Enforces per-core failedOffsets ceiling invariant so global High/Max CS never pushes
+        # any weak/preferred core past its safe voltage floor.
         cs = self.state["curveShaper"]
         if cs.get("supported") and not cs.get("done"):
-            self._set_progress("Phase5_CombinedValidation", 83.0, "Phase 5b: Zen 5 Curve Shaper (High/Max Freq Polish)")
+            self._set_progress("Phase5_CombinedValidation", 83.0, "Phase 5b: Zen 5 Curve Shaper (Med/High/Max Freq Polish)")
+            self.backend.reset_cs()
             self.backend.set_co_map(co_map)
             cs_sec = float(self.prof["csProbeSec"])
+
+            hw = self.state.get("hardware") or {}
+            pbo_env = self.state.get("pboEnvelope") or {}
+            ccds = int(hw.get("ccds") or (2 if len(cores) > 8 else 1))
+            fmax_mhz = int(pbo_env.get("fmaxMhz") or hw.get("initialFmaxMhz") or 0)
+            buf_meta = resolve_recommended_safety_buffer(
+                base_buffer=int(self.prof["safetyBufferCo"]),
+                profile_name="Standard",  # check hardware +200 MHz dual-CCD status regardless of SelfTest
+                cpu_name=str(hw.get("cpuName", "")),
+                ccds=ccds,
+                physical_cores=len(cores),
+                fmax_mhz=fmax_mhz,
+                is_x3d=bool(hw.get("isX3d", False)),
+                arch_gen=str(hw.get("archGeneration", "Zen5")),
+            )
+            is_pbo200_dual_ccd = bool(buf_meta["isDualCcd"] and buf_meta["isPbo200Boost"])
+            pref_map = get_ccd_preferred_cores(cores, top_per_ccd=2)
+            pref_set = {idx for idx, info in pref_map.items() if info.get("isPreferred")}
+
+            caps = compute_curve_shaper_caps(
+                cores=cores,
+                co_map=co_map,
+                safety_buffer=int(self.state.get("safetyBufferCo", self.prof["safetyBufferCo"])),
+                ccds=ccds,
+                is_pbo200_dual_ccd=is_pbo200_dual_ccd,
+                preferred_cores=pref_set,
+            )
+            cap_med = int(caps["headroomCapMed"])
+            cap_high = int(caps["headroomCapHigh"])
+            cap_max = int(caps["headroomCapMax"])
+
             # Pick highest-CPPC boost core (CCD1 on Dual-CCD X3D!) + Core 0 for Max-freq transient probe
             ranked_ids = sorted(cores.keys(), key=lambda k: (-int(cores[k].get("cppcPerfRank", 0)), int(k)))
             max_probe_cores = [int(ranked_ids[0])]
             if 0 not in max_probe_cores:
                 max_probe_cores.append(0)
 
-            hi_raw, mx_raw = 0, 0
-            for val in (-3, -6, -9, -12, -15):
-                self.check_control_commands()
-                spec = f"high:0,{val},{val}"
-                self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_high", {"curveShaperTier": "high"})
-                self.backend.set_cs(spec)
-                r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
-                self.clear_precommit()
-                if r["passed"]:
-                    hi_raw = val
-                else:
-                    break
-            hi_final = min(0, hi_raw + 3) if hi_raw < 0 else 0
-
-            for val in (-3, -6, -9, -12):
-                self.check_control_commands()
-                spec = f"high:0,{hi_final},{hi_final};max:0,{val},{val}"
-                self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_max", {"curveShaperTier": "max"})
-                self.backend.set_cs(spec)
-                all_max_ok = True
-                for pcore in max_probe_cores:
-                    os_cpus_p = list(cores[str(pcore)].get("osThreads") or [pcore])
-                    r = self.backend.run_workload("mwaitx_pulse", os_cpus_p, pcore, max(0.3, cs_sec / len(max_probe_cores)), max_t, self.watchdog)
-                    if not r["passed"]:
-                        all_max_ok = False
+            # Band 0: Medium Frequency (safe even when +200 MHz peak boost cores cap High/Max at 0)
+            med_raw = 0
+            if cap_med + 3 < 0:
+                for val in (-3, -6, -9, -12):
+                    if val < cap_med:
                         break
-                self.clear_precommit()
-                if all_max_ok:
-                    mx_raw = val
-                else:
-                    break
+                    self.check_control_commands()
+                    spec = f"med:0,{val},{val}"
+                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_med", {"curveShaperTier": "med"})
+                    self.backend.set_cs(spec)
+                    r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
+                    self.clear_precommit()
+                    if r["passed"]:
+                        med_raw = val
+                    else:
+                        break
+            med_final = min(0, med_raw + 3) if med_raw < 0 else 0
+            self.backend.reset_cs()
+
+            # Band 1: High Frequency (clamped by per-core ceiling invariant, stacked on locked Med)
+            hi_raw = 0
+            if cap_high + 3 < 0:
+                for val in (-3, -6, -9, -12, -15):
+                    if val < cap_high:
+                        break
+                    self.check_control_commands()
+                    parts = ([f"med:0,{med_final},{med_final}"] if med_final < 0 else []) + [f"high:0,{val},{val}"]
+                    spec = ";".join(parts)
+                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_high", {"curveShaperTier": "high"})
+                    self.backend.set_cs(spec)
+                    r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
+                    self.clear_precommit()
+                    if r["passed"]:
+                        hi_raw = val
+                    else:
+                        break
+            hi_final = min(0, hi_raw + 3) if hi_raw < 0 else 0
+            self.backend.reset_cs()
+
+            # Band 2: Max Frequency (clamped by per-core ceiling invariant & +200 MHz dual-CCD boost ceiling)
+            mx_raw = 0
+            if cap_max + 3 < 0:
+                for val in (-3, -6, -9, -12):
+                    if val < cap_max:
+                        break
+                    self.check_control_commands()
+                    parts = []
+                    if med_final < 0:
+                        parts.append(f"med:0,{med_final},{med_final}")
+                    if hi_final < 0:
+                        parts.append(f"high:0,{hi_final},{hi_final}")
+                    parts.append(f"max:0,{val},{val}")
+                    spec = ";".join(parts)
+                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_max", {"curveShaperTier": "max"})
+                    self.backend.set_cs(spec)
+                    all_max_ok = True
+                    for pcore in max_probe_cores:
+                        os_cpus_p = list(cores[str(pcore)].get("osThreads") or [pcore])
+                        r = self.backend.run_workload("mwaitx_pulse", os_cpus_p, pcore, max(0.3, cs_sec / len(max_probe_cores)), max_t, self.watchdog)
+                        if not r["passed"]:
+                            all_max_ok = False
+                            break
+                    self.clear_precommit()
+                    if all_max_ok:
+                        mx_raw = val
+                    else:
+                        break
             mx_final = min(0, mx_raw + 3) if mx_raw < 0 else 0
 
             spec_parts = []
+            if med_final < 0:
+                spec_parts.append(f"med:0,{med_final},{med_final}")
             if hi_final < 0:
                 spec_parts.append(f"high:0,{hi_final},{hi_final}")
             if mx_final < 0:
@@ -1025,15 +1452,18 @@ class UndervoltyOrchestrator:
                 "done": True,
                 "tuned": bool(final_spec),
                 "spec": final_spec,
+                "medFreqRaw": med_raw,
+                "medFreqFinal": med_final,
+                "headroomCapHighMax": int(caps["headroomCapHighMax"]),
+                "limitingCore": caps["limitingCore"],
                 "highFreqRaw": hi_raw,
                 "highFreqFinal": hi_final,
                 "maxFreqRaw": mx_raw,
                 "maxFreqFinal": mx_final,
             })
+            self.backend.reset_cs()
             if final_spec:
                 self.backend.set_cs(final_spec)
-            else:
-                self.backend.reset_cs()
             self.save_state()
 
         self._set_progress("Phase6_LongSoak", 86.0, "Phase 6: Thermal Cycling + MWAITX Pulse Stability Soak")

@@ -2,41 +2,57 @@
 """Comprehensive automated unit & integration tests for Undervolty USB Python suite.
 
 Tests:
-1. Pure-Python QR encoder (V1-V10), ANSI half-block, SVG, and /b?... Phone BIOS URL.
+1. Pure-Python QR encoder (V1-V12), ANSI half-block, SVG, and /b?... Phone BIOS URL.
 2. Offline UV1:... codec round-trip + negative edge cases (aborted state, corrupt payload).
 3. Full 8-phase Dual-CCD Zen 5 9950X3D orchestrator with simulated hard crash -> USB
    pre-commit crash recovery -> auto-resume -> completion + all USB exports.
-4. Ring-0 <0.05% clock-stretch knee capping & AMD SMCA #MC error backoff.
-5. Pre-flight RAM/EXPO baseline failure abort & thermal cap abort (refuses UV1/profile export).
-6. Zen 4 Curve Shaper graceful skip vs Zen 5 Curve Shaper tuning.
-7. A/B Stock vs Tuned benchmark mode.
-8. Live Mobile HTTP Control Center (/health, /api/status, /?view=bios, .uvprofile.json download,
-   security headers, CSRF rejection/acceptance).
-9. Monitor TUI dashboard & fullscreen QR rendering.
+4. Ring-0 <0.05% clock-stretch knee capping, inline Phase 2 micro-stretch/IPC gate, & SMCA backoff.
+5. CPPC-aware decelerating Phase 2, Phase 5b Curve Shaper per-core ceiling invariant + Med polish,
+   and Dual-CCD +200 MHz automatic +1 CO safety buffer.
+6. Pre-flight RAM/EXPO baseline failure abort & thermal cap abort (refuses UV1/profile export).
+7. Zen 4 Curve Shaper graceful skip vs Zen 5 Curve Shaper tuning.
+8. A/B Stock vs Tuned benchmark mode, pure-Python clear_immutable_flag(), & Wi-Fi validation.
+9. Live Mobile HTTP Control Center (/health, /api/status, /?view=bios, /api/export/bios_qr.svg,
+   .uvprofile.json download, security headers, CSRF & Origin mismatch 403 guard).
+10. Monitor TUI dashboard & fullscreen QR rendering.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 sys.path.insert(0, APP_DIR)
 
-from undervolty_orchestrator import UndervoltyOrchestrator
+from undervolty_net import connect_wifi
+from undervolty_orchestrator import (
+    UndervoltyOrchestrator,
+    compute_curve_shaper_caps,
+    get_ccd_preferred_cores,
+    get_phase2_next_negative_probe,
+    resolve_recommended_safety_buffer,
+)
 from undervolty_platform import (
+    FS_IMMUTABLE_FL,
+    FS_IOC_GETFLAGS,
+    FS_IOC_SETFLAGS,
     HardwareBackend,
     OrchestratorLock,
     SimHardwareBackend,
     YCRUNCHER_ERROR_RE,
     build_ycruncher_stress_cfg,
+    clear_immutable_flag,
     find_stress_binaries,
     get_all_online_cpus,
     is_orchestrator_running,
@@ -124,10 +140,16 @@ class TestOrchestratorAndExports(unittest.TestCase):
             # Verify SMCA error caught on Core 7
             self.assertGreaterEqual(state["cores"]["7"]["smcaErrors"], 1)
 
-            # Verify Zen 5 Curve Shaper tuned High & Max with +3 safety backoff
-            self.assertTrue(state["curveShaper"]["tuned"])
-            self.assertIn("high:0,-6,-6", state["curveShaper"]["spec"])
-            self.assertIn("max:0,-3,-3", state["curveShaper"]["spec"])
+            # Verify Zen 5 Curve Shaper enforces per-core ceiling invariant on High & Max (both 0)
+            # while safely polishing Medium Frequency (Band 0, capped by -40 Dual-CCD Med floor: -30 + -9 -> -6)!
+            cs = state["curveShaper"]
+            self.assertTrue(cs["tuned"])
+            self.assertEqual(cs["medFreqRaw"], -9)
+            self.assertEqual(cs["medFreqFinal"], -6)
+            self.assertEqual(cs["highFreqFinal"], 0)
+            self.assertEqual(cs["maxFreqFinal"], 0)
+            self.assertIsNotNone(cs["limitingCore"])
+            self.assertIn("med:0,-6,-6", cs["spec"])
 
             # Verify exports: .uvprofile.json, UV1, BIOS QR URL, SVG, Markdown, HTML
             ex = state["exports"]
@@ -372,6 +394,305 @@ class TestOrchestratorAndExports(unittest.TestCase):
         self.assertEqual(len(mat), len(mat[0]))
         self.assertGreaterEqual(len(mat), 53)
 
+    def test_phase2_cppc_decelerating_steps_and_inline_stretch_early_stop(self) -> None:
+        """Verify CPPC top-2 preferred per CCD, decelerating step schedules, and inline stretch/IPC early-stop."""
+        # 1. Schedule helper checks
+        pref_seq = []
+        cur = 0
+        for _ in range(7):
+            nxt = get_phase2_next_negative_probe(cur, is_preferred=True, co_min=-40, profile_name="Standard")
+            self.assertIsNotNone(nxt)
+            pref_seq.append(nxt)
+            cur = nxt  # type: ignore[assignment]
+        self.assertEqual(pref_seq, [-3, -6, -9, -12, -14, -16, -18])
+
+        non_pref_seq = []
+        cur = 0
+        for _ in range(9):
+            nxt = get_phase2_next_negative_probe(cur, is_preferred=False, co_min=-40, profile_name="Standard")
+            self.assertIsNotNone(nxt)
+            non_pref_seq.append(nxt)
+            cur = nxt  # type: ignore[assignment]
+        self.assertEqual(non_pref_seq, [-5, -10, -15, -18, -21, -24, -27, -29, -31])
+
+        # 2. Top-2 preferred per CCD identification on 16-core Dual-CCD 9950X3D
+        sim16 = SimHardwareBackend(true_limits=[-24] * 16, dual_ccd=True, hard_crash_core=-1)
+        with tempfile.TemporaryDirectory(prefix="uv-test-cppc16-") as td:
+            orch16 = UndervoltyOrchestrator(data_root=td, backend=sim16, profile_name="Standard", use_watchdog=False)
+            st16 = orch16._init_fresh_state(sim16.info())
+            pref_info = get_ccd_preferred_cores(st16["cores"], top_per_ccd=2)
+            pref_ids = sorted(k for k, v in pref_info.items() if v["isPreferred"])
+            self.assertEqual(pref_ids, [0, 1, 8, 9])
+
+            # Flat/uniform CPPC ranks must NOT arbitrarily tag preferred cores
+            flat_cores = {str(i): {"logicalCore": i, "ccd": 0, "cppcPerfRank": 180} for i in range(4)}
+            flat_info = get_ccd_preferred_cores(flat_cores, top_per_ccd=2)
+            self.assertEqual([k for k, v in flat_info.items() if v["isPreferred"]], [])
+
+        # 3. Live Phase 2 with Standard profile: verify preferred vs non-preferred probe steps
+        #    AND inline stretchPpm + ipcMilli >= 0.7% early stop BEFORE hard crash cliff!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p2decel-") as td:
+            probes_by_core = {0: [], 1: [], 2: [], 3: []}
+
+            class StretchAndIpcSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    probes_by_core[core].append(offset)
+                    return super().isolate_co(core, offset)
+
+                def stretch(self, core: int, window_us: int = 250):
+                    res = super().stretch(core, window_us=window_us)
+                    # Core 1: keep stretchPpm clean (999900) but drop ipcMilli by 1.0% at CO <= -9!
+                    if core == 1:
+                        co = self.current_co.get(1, 0)
+                        res["stretchPpm"] = 999900
+                        res["stretchRatio"] = 0.9999
+                        res["ipcMilli"] = 1980.0 if co <= -9 else 2000.0
+                    return res
+
+            # 4 cores on 1 CCD: Cores 0,1 are top-2 preferred; Cores 2,3 are non-preferred.
+            # Core 0 stretches at -12 (knee=-10) -> must stop BEFORE hard_crash at -14!
+            # Core 1 hits ipcMilli -1.0% drop at -9 -> must stop BEFORE -12!
+            # Core 2 (non-preferred) steps -5, -10, -15, -18, -21 and hits stretch knee -20 at -21!
+            sim = StretchAndIpcSim(
+                true_limits=[-24, -24, -30, -30],
+                stretch_knees=[-10, -24, -20, -28],
+                hard_crash_core=0,
+                hard_crash_at_or_below=-14,
+            )
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="Standard", use_watchdog=False)
+            orch.prof["binStressSec"] = 0.1
+            orch.state = orch._init_fresh_state(sim.info())
+            orch.state["baseline"] = {"ramGatePassed": True, "allCoreBench": {}, "perCoreBench": {}}
+            orch._phase2_binary_search()
+
+            # Core 0 (preferred): CO=0 baseline, then -3, -6, -9, -12 (MICRO_STRETCH) -> NEVER hit -14 hard crash!
+            c0_neg = [x for x in probes_by_core[0] if x < 0]
+            self.assertEqual(c0_neg[:4], [-3, -6, -9, -12])
+            self.assertFalse(any(x <= -14 for x in c0_neg), f"Walked off cliff into -14: {c0_neg}")
+            self.assertEqual(orch.state["cores"]["0"]["hardCrashes"], 0)
+            self.assertEqual(orch.state["cores"]["0"]["roughLimit"], -10)
+
+            # Core 1 (preferred): CO=0 baseline ipcMilli=2000, -3, -6, -9 (ipcMilli=1980 => -1.0% drop -> MICRO_STRETCH!)
+            c1_neg = [x for x in probes_by_core[1] if x < 0]
+            self.assertEqual(c1_neg[:3], [-3, -6, -9])
+            self.assertFalse(any(x <= -12 for x in c1_neg), f"Did not early-stop on IPC drop: {c1_neg}")
+            self.assertGreaterEqual(orch.state["cores"]["1"]["roughLimit"], -8)
+
+            # Core 2 (non-preferred): -5, -10, -15, -18, -21 (MICRO_STRETCH since knee=-20)
+            c2_neg = [x for x in probes_by_core[2] if x < 0]
+            self.assertEqual(c2_neg[:5], [-5, -10, -15, -18, -21])
+            self.assertEqual(orch.state["cores"]["2"]["roughLimit"], -20)
+
+    def test_phase5b_curve_shaper_per_core_ceiling_invariant_and_med_polish(self) -> None:
+        """Weak core with failedOffsets=[-12] & combinedLimit=-10 caps High/Max at 0 while Med still polishes."""
+        # Case A: Weak core caps High/Max at 0, Med polishes safely
+        with tempfile.TemporaryDirectory(prefix="uv-test-cs-cap-") as td:
+            sim = SimHardwareBackend(
+                true_limits=[-30, -30, -30, -30],
+                hard_crash_core=-1,
+                cs_med_limit=-12,
+                cs_high_limit=-12,
+                cs_max_limit=-9,
+            )
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase5_CombinedValidation"
+            # Core 0 is weak preferred core: failed at -12, combinedLimit = -10, safetyBuffer = 2 -> safe_floor = -10 -> headroom = 0!
+            st["cores"]["0"]["deepIsolatedLimit"] = -10
+            st["cores"]["0"]["combinedLimit"] = -10
+            st["cores"]["0"]["failedOffsets"] = [-12]
+            for i in (1, 2, 3):
+                st["cores"][str(i)]["deepIsolatedLimit"] = -24
+                st["cores"][str(i)]["combinedLimit"] = -24
+                st["cores"][str(i)]["failedOffsets"] = [-30]
+            orch.state = st
+            orch._phase5_combined_and_curve_shaper()
+
+            cs = orch.state["curveShaper"]
+            self.assertTrue(cs["done"])
+            self.assertTrue(cs["tuned"])
+            self.assertEqual(cs["headroomCapHighMax"], 0)
+            self.assertEqual(cs["limitingCore"], 0)
+            self.assertEqual(cs["medFreqRaw"], -12)
+            self.assertEqual(cs["medFreqFinal"], -9)
+            self.assertEqual(cs["highFreqRaw"], 0)
+            self.assertEqual(cs["highFreqFinal"], 0)
+            self.assertEqual(cs["maxFreqRaw"], 0)
+            self.assertEqual(cs["maxFreqFinal"], 0)
+            self.assertEqual(cs["spec"], "med:0,-9,-9")
+
+        # Case B: Ample headroom on single-CCD allows Med + High + Max to all polish cleanly
+        with tempfile.TemporaryDirectory(prefix="uv-test-cs-open-") as td:
+            sim_open = SimHardwareBackend(
+                true_limits=[-30, -30, -30, -30],
+                hard_crash_core=-1,
+                cs_med_limit=-9,
+                cs_high_limit=-9,
+                cs_max_limit=-6,
+            )
+            orch_open = UndervoltyOrchestrator(data_root=td, backend=sim_open, profile_name="SelfTest", use_watchdog=False)
+            st_open = orch_open._init_fresh_state(sim_open.info())
+            st_open["baseline"] = {"ramGatePassed": True}
+            st_open["currentPhase"] = "Phase5_CombinedValidation"
+            for i in range(4):
+                st_open["cores"][str(i)]["deepIsolatedLimit"] = -15
+                st_open["cores"][str(i)]["combinedLimit"] = -15
+                st_open["cores"][str(i)]["failedOffsets"] = []
+            orch_open.state = st_open
+            orch_open._phase5_combined_and_curve_shaper()
+
+            cs_open = orch_open.state["curveShaper"]
+            self.assertEqual(cs_open["medFreqFinal"], -6)
+            self.assertEqual(cs_open["highFreqFinal"], -6)
+            self.assertEqual(cs_open["maxFreqFinal"], -3)
+            self.assertEqual(cs_open["spec"], "med:0,-6,-6;high:0,-6,-6;max:0,-3,-3")
+
+        # Case C: Dual-CCD -36 absolute ceiling cap & +200 MHz dual-CCD preferred core Max cap
+        cores_dual = {
+            str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 200 - i, "failedOffsets": []}
+            for i in range(16)
+        }
+        caps_abs = compute_curve_shaper_caps(
+            cores=cores_dual,
+            co_map={i: -33 for i in range(16)},
+            safety_buffer=3,
+            ccds=2,
+            is_pbo200_dual_ccd=True,
+            preferred_cores={0, 1, 8, 9},
+        )
+        self.assertEqual(caps_abs["headroomCapHighMax"], -3)  # -33 + (-3) = -36 dual-CCD floor
+
+        cores_dual["8"]["failedOffsets"] = [-38]  # preferred core hit a failure (headroom -20 vs -35 -> -15, but +200 MHz dual-CCD caps Max=0!)
+        caps_boost = compute_curve_shaper_caps(
+            cores=cores_dual,
+            co_map={i: -20 for i in range(16)},
+            safety_buffer=3,
+            ccds=2,
+            is_pbo200_dual_ccd=True,
+            preferred_cores={0, 1, 8, 9},
+        )
+        self.assertLess(caps_boost["headroomCapHigh"], 0)
+        self.assertEqual(caps_boost["headroomCapMax"], 0)
+        self.assertTrue(caps_boost["maxBoostCeilingCapped"])
+
+    def test_dual_ccd_pbo200_safety_buffer_bump(self) -> None:
+        """Dual-CCD non-7000X3D with +200 MHz PBO adds +1 CO safety buffer on non-SelfTest profiles."""
+        # 9950X3D @ 5950 MHz (+200 over 5750) -> Standard: 2 -> 3, Overnight: 1 -> 2, SelfTest: stays 2
+        r_std = resolve_recommended_safety_buffer(2, "Standard", "AMD Ryzen 9 9950X3D 16-Core", 2, 16, 5950, True, "Zen5")
+        self.assertEqual(r_std["bufferCo"], 3)
+        self.assertEqual(r_std["bonusCo"], 1)
+        self.assertIn("Dual-CCD", r_std["reason"])
+
+        r_ov = resolve_recommended_safety_buffer(1, "Overnight", "AMD Ryzen 9 9950X3D 16-Core", 2, 16, 5950, True, "Zen5")
+        self.assertEqual(r_ov["bufferCo"], 2)
+        self.assertEqual(r_ov["bonusCo"], 1)
+
+        r_st = resolve_recommended_safety_buffer(2, "SelfTest", "AMD Ryzen 9 9950X3D 16-Core", 2, 16, 5950, True, "Zen5")
+        self.assertEqual(r_st["bufferCo"], 2)
+        self.assertEqual(r_st["bonusCo"], 0)
+
+        # Stock 9950X3D @ 5750 MHz -> no bump
+        r_stock = resolve_recommended_safety_buffer(2, "Standard", "AMD Ryzen 9 9950X3D 16-Core", 2, 16, 5750, True, "Zen5")
+        self.assertEqual(r_stock["bufferCo"], 2)
+
+        # 7950X3D (Zen 4 X3D, no +200 override) -> no bump
+        r_7950x3d = resolve_recommended_safety_buffer(2, "Standard", "AMD Ryzen 9 7950X3D 16-Core", 2, 16, 5950, True, "Zen4")
+        self.assertEqual(r_7950x3d["bufferCo"], 2)
+
+        # Single-CCD 9800X3D @ 5450 MHz (+200) -> no bump (not dual-CCD)
+        r_9800 = resolve_recommended_safety_buffer(2, "Standard", "AMD Ryzen 7 9800X3D 8-Core", 1, 8, 5450, True, "Zen5")
+        self.assertEqual(r_9800["bufferCo"], 2)
+
+        # Other Dual-CCD +200 MHz SKUs: 9900X3D (5750), 7950X (5950), 7900X (5850) -> +1 bump
+        for name, fm, arch, x3d in (
+            ("AMD Ryzen 9 9900X3D 12-Core", 5750, "Zen5", True),
+            ("AMD Ryzen 9 7950X 16-Core", 5950, "Zen4", False),
+            ("AMD Ryzen 9 7900X 12-Core", 5850, "Zen4", False),
+        ):
+            rr = resolve_recommended_safety_buffer(2, "Express", name, 2, 12, fm, x3d, arch)
+            self.assertEqual(rr["bufferCo"], 3, f"Expected +1 bump for {name} @ {fm}")
+
+        # Verify state.json records safetyBufferCo=3 and safetyBufferReason on init
+        with tempfile.TemporaryDirectory(prefix="uv-test-buf-") as td:
+            sim = SimHardwareBackend(true_limits=[-24] * 16, dual_ccd=True, arch_gen="Zen5", is_x3d=True, fmax_mhz=5950, hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="Standard", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            self.assertEqual(st["safetyBufferCo"], 3)
+            self.assertIn("Dual-CCD", st["safetyBufferReason"])
+            self.assertIn("5950", st["safetyBufferReason"])
+
+    def test_wifi_credentials_and_interface_validation(self) -> None:
+        """connect_wifi() rejects control chars (CR/LF/NUL), empty SSIDs, and unsafe interface names."""
+        for bad_ssid, bad_psk in (
+            ("", "secret123"),
+            ("   ", "secret123"),
+            ("MyWiFi\nkey_mgmt=NONE", "secret123"),
+            ("MyWiFi\r\n", "secret123"),
+            ("MyWiFi\x00", "secret123"),
+            ("MyWiFi", "pass\npriority=99"),
+            ("MyWiFi", "pass\rword"),
+            ("MyWiFi", "pass\x00word"),
+        ):
+            res = connect_wifi(bad_ssid, bad_psk, iface="wlan0")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "INVALID_WIFI_CREDENTIALS", f"Unexpected result for {bad_ssid!r}/{bad_psk!r}: {res}")
+
+        for bad_iface in ("wlan0;rm -rf /", "../eth0", "wlan 0", "eth0$(id)", ""):
+            res = connect_wifi("ValidNet", "ValidPass123", iface=bad_iface)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "INVALID_WIFI_INTERFACE", f"Unexpected result for iface {bad_iface!r}: {res}")
+
+    def test_clear_immutable_flag_pure_python_ioctl(self) -> None:
+        """Pure-Python clear_immutable_flag clears FS_IMMUTABLE_FL via FS_IOC_GETFLAGS/SETFLAGS and ignores ENOTTY/EOPNOTSUPP."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-immut-") as td:
+            missing = os.path.join(td, "does_not_exist")
+            self.assertFalse(clear_immutable_flag(missing))
+
+            f_path = os.path.join(td, "efivar_mock")
+            with open(f_path, "wb") as f:
+                f.write(b"data")
+
+            # 1. Immutable bit set -> GETFLAGS returns 0x80010, SETFLAGS receives 0x80000
+            seen_calls = []
+
+            def fake_ioctl_immut(fd, req, buf, mutate=False):
+                if req == FS_IOC_GETFLAGS:
+                    struct.pack_into("<I", buf, 0, 0x00080000 | FS_IMMUTABLE_FL)
+                    seen_calls.append(("GET", 0x00080000 | FS_IMMUTABLE_FL))
+                    return 0
+                if req == FS_IOC_SETFLAGS:
+                    val = struct.unpack_from("<I", buf, 0)[0]
+                    seen_calls.append(("SET", val))
+                    return 0
+                raise AssertionError(f"Unexpected ioctl req {req:#x}")
+
+            with mock.patch("undervolty_platform.fcntl.ioctl", side_effect=fake_ioctl_immut):
+                self.assertTrue(clear_immutable_flag(f_path))
+            self.assertEqual(seen_calls, [("GET", 0x00080010), ("SET", 0x00080000)])
+
+            # 2. Immutable bit already clear -> does not call SETFLAGS, returns False
+            seen_calls.clear()
+
+            def fake_ioctl_clear(fd, req, buf, mutate=False):
+                if req == FS_IOC_GETFLAGS:
+                    struct.pack_into("<I", buf, 0, 0x00080000)
+                    seen_calls.append(("GET", 0x00080000))
+                    return 0
+                raise AssertionError("SETFLAGS must not be called when immutable bit is already clear")
+
+            with mock.patch("undervolty_platform.fcntl.ioctl", side_effect=fake_ioctl_clear):
+                self.assertFalse(clear_immutable_flag(f_path))
+            self.assertEqual(seen_calls, [("GET", 0x00080000)])
+
+            # 3. ENOTTY / EOPNOTSUPP on non-efivarfs -> gracefully ignored (returns False)
+            for err_no in (errno.ENOTTY, errno.EOPNOTSUPP):
+                with mock.patch("undervolty_platform.fcntl.ioctl", side_effect=OSError(err_no, "unsupported")):
+                    self.assertFalse(clear_immutable_flag(f_path))
+
+            # 4. Smoke test against real temp filesystem (returns False cleanly without error)
+            self.assertFalse(clear_immutable_flag(f_path))
+
 
 class TestWebControlCenterAndTui(unittest.TestCase):
     def test_web_endpoints_headers_and_csrf(self) -> None:
@@ -405,11 +726,25 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 self.assertEqual(st_j["state"]["status"], "COMPLETED")
                 csrf = st_j["csrfToken"]
 
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                    spa_html = r.read().decode("utf-8")
+                self.assertNotIn("innerHTML", spa_html)
+                self.assertIn("nohz_full=", spa_html)
+                self.assertIn("pollFailures >= 2", spa_html)
+                self.assertIn("/api/export/bios_qr.svg", spa_html)
+
+                with urllib.request.urlopen(f"{base}/api/export/bios_qr.svg", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("image/svg+xml", r.headers.get("Content-Type", ""))
+                    qr_svg = r.read().decode("utf-8")
+                self.assertIn("<svg", qr_svg)
+                self.assertIn("<rect", qr_svg)
+
                 with urllib.request.urlopen(f"{base}/?view=bios", timeout=5) as r:
                     bios_html = r.read().decode("utf-8")
                 self.assertIn("UEFI BIOS Pocket Guide", bios_html)
                 self.assertIn("<svg", bios_html)
-                self.assertIn("high%3A0%2C-6%2C-6", bios_html)
+                self.assertIn("med%3A0%2C-9%2C-9", bios_html)
 
                 with urllib.request.urlopen(f"{base}/api/export/profile.uvprofile.json", timeout=5) as r:
                     prof = json.loads(r.read().decode("utf-8"))
@@ -427,11 +762,33 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                     urllib.request.urlopen(req_bad, timeout=5)
                 self.assertEqual(cm.exception.code, 403)
 
-                # Accept POST with valid CSRF
+                # Reject POST with valid CSRF but mismatched Origin (HTTP 403 ORIGIN_MISMATCH)
+                for bad_origin in ("http://evil.example:8484", "null"):
+                    req_orig = urllib.request.Request(
+                        f"{base}/api/action",
+                        data=b'{"action":"reset_co"}',
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Undervolty-Csrf": csrf,
+                            "Origin": bad_origin,
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as cm_o:
+                        urllib.request.urlopen(req_orig, timeout=5)
+                    self.assertEqual(cm_o.exception.code, 403)
+                    err_body = json.loads(cm_o.exception.read().decode("utf-8"))
+                    self.assertEqual(err_body.get("error"), "ORIGIN_MISMATCH")
+
+                # Accept POST with matching Origin and valid CSRF
                 req_ok = urllib.request.Request(
                     f"{base}/api/action",
                     data=b'{"action":"reboot_bios","dryRun":true}',
-                    headers={"Content-Type": "application/json", "X-Undervolty-Csrf": csrf},
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Undervolty-Csrf": csrf,
+                        "Origin": base,
+                    },
                     method="POST",
                 )
                 with urllib.request.urlopen(req_ok, timeout=5) as r:

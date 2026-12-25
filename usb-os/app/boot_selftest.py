@@ -64,11 +64,13 @@ def main() -> int:
     cs = hw.set_cs("high:0,-6,-6;max:0,-3,-3")
     assert_true(bool(cs.get("ok")), "Ring-0 Zen 5 Curve Shaper set/readback OK")
 
-    # Test micro-stretch (<0.05% detection when CO=-35 triggers simulated stretch)
+    # Test micro-stretch (<0.05% detection when CO=-35 triggers simulated stretch) + ipcMilli output
     hw.set_co_single(0, -35)
     str_res = hw.stretch(0, window_us=100)
     assert_true(bool(str_res.get("ok")) and int(str_res.get("stretchPpm", 1000000)) < 999500,
                 f"Ring-0 IRQ-disabled micro-stretch detected stretch at CO=-35 (ppm={str_res.get('stretchPpm')})")
+    assert_true(float(str_res.get("ipcMilli") or 0.0) > 0.0,
+                f"Ring-0 stretch reported IRPERF/APERF ipcMilli={str_res.get('ipcMilli')}")
 
     mw = hw.mwaitx_sweep(0, min_us=20, max_us=60, step_us=20, iterations=2)
     assert_true(bool(mw.get("ok")) and bool(mw.get("checksumOk")),
@@ -126,6 +128,10 @@ def main() -> int:
             bios_html = r.read().decode("utf-8")
         assert_true("UEFI BIOS Pocket Guide" in bios_html and "<svg" in bios_html, "SSR /?view=bios renders table + SVG QR")
 
+        with urllib.request.urlopen("http://127.0.0.1:18484/api/export/bios_qr.svg", timeout=5) as r:
+            qr_svg = r.read().decode("utf-8")
+        assert_true("<svg" in qr_svg and "<rect" in qr_svg, "GET /api/export/bios_qr.svg serves scannable SVG QR")
+
         # Verify CSRF rejects missing token
         req = urllib.request.Request("http://127.0.0.1:18484/api/action", data=b'{"action":"reset_co"}',
                                      headers={"Content-Type": "application/json"}, method="POST")
@@ -135,6 +141,24 @@ def main() -> int:
         except urllib.error.HTTPError as e:
             rejected = (e.code == 403)
         assert_true(rejected, "POST /api/action rejects missing CSRF token with HTTP 403")
+
+        # Verify Origin mismatch rejects even with valid CSRF token
+        req_orig = urllib.request.Request(
+            "http://127.0.0.1:18484/api/action",
+            data=b'{"action":"reset_co"}',
+            headers={
+                "Content-Type": "application/json",
+                "X-Undervolty-Csrf": st_json["csrfToken"],
+                "Origin": "http://evil.example:18484",
+            },
+            method="POST",
+        )
+        orig_rejected = False
+        try:
+            urllib.request.urlopen(req_orig, timeout=5)
+        except urllib.error.HTTPError as e:
+            orig_rejected = (e.code == 403)
+        assert_true(orig_rejected, "POST /api/action rejects mismatched Origin header with HTTP 403")
     finally:
         srv.shutdown()
         srv.server_close()

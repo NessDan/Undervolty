@@ -180,9 +180,9 @@ if [ "$AUTOTEST" = "1" ]; then
     sleep 5
 fi
 
-# Auto-connect pre-seeded Wi-Fi if wifi.conf exists on USB
+# Auto-connect pre-seeded Wi-Fi if wifi.conf exists on USB (argv-safe, zero shell interpolation)
 if [ -f "$DATA_ROOT/wifi.conf" ]; then
-    python3 -c "import undervolty_net; undervolty_net.auto_connect_saved_wifi('$DATA_ROOT/wifi.conf')" >/dev/null 2>&1 &
+    python3 -c "import sys, undervolty_net; undervolty_net.auto_connect_saved_wifi(sys.argv[1])" "$DATA_ROOT/wifi.conf" >/dev/null 2>&1 &
 fi
 
 # Start Mobile LAN/Wi-Fi Control Center (pinned to housekeeping core 0)
@@ -192,6 +192,16 @@ python3 /opt/undervolty/app/undervolty_web.py \
     --hwctl /usr/local/bin/uv-hwctl \
     --orchestrator /opt/undervolty/app/undervolty_orchestrator.py \
     >"$DATA_ROOT/logs/web.log" 2>&1 &
+
+# Crash-reboot recovery banner if an uncommitted pre-commit marker survived a hard reboot
+if [ -f "$DATA_ROOT/state/precommit_marker.json" ]; then
+    echo "================================================================"
+    echo "[init] CRASH RECOVERY: Uncommitted USB pre-commit marker detected!"
+    echo "[init]   Marker: $DATA_ROOT/state/precommit_marker.json"
+    echo "[init]   Undervolty will blame the exact core/offset, back off"
+    echo "[init]   adaptively, and resume tuning automatically."
+    echo "================================================================"
+fi
 
 # Automatic Crash-Reboot Recovery: if state.json was RUNNING before reboot, resume automatically!
 if [ -f "$DATA_ROOT/state/state.json" ]; then

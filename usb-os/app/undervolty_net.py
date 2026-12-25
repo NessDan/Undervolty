@@ -8,9 +8,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from typing import Dict, List, Optional, Tuple
+
+WIFI_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CTRL_CRED_CHARS = ("\r", "\n", "\x00")
 
 
 def get_interface_ipv4(iface: str) -> Optional[str]:
@@ -59,7 +63,7 @@ def scan_wifi_ssids(iface: Optional[str] = None) -> List[str]:
     if not shutil.which("iw"):
         return []
     target = iface or (find_wifi_interfaces()[0] if find_wifi_interfaces() else None)
-    if not target:
+    if not target or not WIFI_IFACE_RE.match(target):
         return []
     subprocess.run(["ip", "link", "set", target, "up"], check=False, stderr=subprocess.DEVNULL)
     try:
@@ -76,14 +80,48 @@ def scan_wifi_ssids(iface: Optional[str] = None) -> List[str]:
         return []
 
 
+def _stop_wpa_pidfile(pid_path: str) -> None:
+    if not os.path.isfile(pid_path):
+        return
+    try:
+        with open(pid_path, "r", encoding="utf-8") as pf:
+            old_pid = int(pf.read().strip())
+        if old_pid > 1:
+            os.kill(old_pid, signal.SIGTERM)
+            time.sleep(0.2)
+    except (OSError, ValueError):
+        pass
+    try:
+        os.unlink(pid_path)
+    except OSError:
+        pass
+
+
 def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_path: str = "") -> Dict[str, object]:
-    target = iface or (find_wifi_interfaces()[0] if find_wifi_interfaces() else None)
-    if not target:
-        return {"ok": False, "error": "NO_WIFI_ADAPTER"}
+    if not isinstance(ssid, str) or not isinstance(psk, str):
+        return {"ok": False, "error": "INVALID_WIFI_CREDENTIALS"}
+    if any(ch in ssid for ch in _CTRL_CRED_CHARS) or any(ch in psk for ch in _CTRL_CRED_CHARS):
+        return {"ok": False, "error": "INVALID_WIFI_CREDENTIALS"}
+    if not ssid.strip():
+        return {"ok": False, "error": "INVALID_WIFI_CREDENTIALS"}
+
+    if iface is not None:
+        if not isinstance(iface, str) or not WIFI_IFACE_RE.match(iface):
+            return {"ok": False, "error": "INVALID_WIFI_INTERFACE"}
+        target: Optional[str] = iface
+    else:
+        found_ifaces = find_wifi_interfaces()
+        target = found_ifaces[0] if found_ifaces else None
+        if not target:
+            return {"ok": False, "error": "NO_WIFI_ADAPTER"}
+        if not WIFI_IFACE_RE.match(target):
+            return {"ok": False, "error": "INVALID_WIFI_INTERFACE"}
+
     if not shutil.which("wpa_supplicant"):
         return {"ok": False, "error": "WPA_SUPPLICANT_MISSING"}
 
-    conf_path = "/tmp/uv_wpa.conf"
+    conf_path = f"/tmp/uv_wpa_{target}.conf"
+    pid_path = f"/var/run/uv_wpa_{target}.pid"
     esc_ssid = ssid.replace("\\", "\\\\").replace('"', '\\"')
     esc_psk = psk.replace("\\", "\\\\").replace('"', '\\"')
     if psk:
@@ -94,9 +132,14 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
         f.write(content)
     os.chmod(conf_path, 0o600)
 
-    subprocess.run(["pkill", "-f", f"wpa_supplicant.*{target}"], check=False, stderr=subprocess.DEVNULL)
+    os.makedirs("/var/run", exist_ok=True)
+    _stop_wpa_pidfile(pid_path)
     subprocess.run(["ip", "link", "set", target, "up"], check=False, stderr=subprocess.DEVNULL)
-    subprocess.run(["wpa_supplicant", "-B", "-i", target, "-c", conf_path], check=False, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["wpa_supplicant", "-B", "-i", target, "-c", conf_path, "-P", pid_path],
+        check=False,
+        stderr=subprocess.DEVNULL,
+    )
 
     # Wait up to 8s for WPA2/WPA3 association before requesting DHCP lease
     carrier_path = f"/sys/class/net/{target}/carrier"

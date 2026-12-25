@@ -808,16 +808,19 @@ static int cmd_stretch(int fd, int argc, char **argv)
 
 	double stretch_ratio = req.stretch_ppm / 1000000.0;
 	double stretch_pct = (1.0 - stretch_ratio) * 100.0;
+	double ipc_milli = (req.aperf_delta > 0 && req.irperf_delta > 0)
+		? ((double)req.irperf_delta * 1000.0 / (double)req.aperf_delta)
+		: 0.0;
 
 	printf("{\"ok\":true,\"core\":%d,\"cpu\":%u,\"windowUs\":%u,\"irqDisabled\":true,"
 	       "\"baseMhz\":%.2f,\"reportedMhz\":%.2f,\"effectiveMhz\":%.2f,"
 	       "\"aperfDelta\":%" PRIu64 ",\"mperfDelta\":%" PRIu64 ",\"tscDelta\":%" PRIu64 ",\"irperfDelta\":%" PRIu64 ","
-	       "\"aperfMperfRatio\":%.6f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,\"stretchLossPct\":%.4f}\n",
+	       "\"aperfMperfRatio\":%.6f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,\"stretchLossPct\":%.4f,\"ipcMilli\":%.2f}\n",
 	       core, req.cpu, req.window_us,
 	       req.base_khz / 1000.0, req.reported_khz / 1000.0, req.effective_khz / 1000.0,
 	       (uint64_t)req.aperf_delta, (uint64_t)req.mperf_delta,
 	       (uint64_t)req.tsc_delta, (uint64_t)req.irperf_delta,
-	       req.aperf_mperf_ppm / 1000000.0, stretch_ratio, req.stretch_ppm, stretch_pct);
+	       req.aperf_mperf_ppm / 1000000.0, stretch_ratio, req.stretch_ppm, stretch_pct, ipc_milli);
 	return 0;
 }
 

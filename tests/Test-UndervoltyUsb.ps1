@@ -78,7 +78,7 @@ try {
     Assert-Check ($decoded.Version -eq 1) "PowerShell decoded UV1 schema version = 1"
     Assert-Check ($decoded.PhysicalCores -eq 8) "PowerShell decoded exact core count (8 cores)"
     Assert-Check ($decoded.CoOffsets.Count -eq 8) "PowerShell decoded all 8 per-core CO offsets"
-    Assert-Check ($decoded.CurveShaperSpec -match 'high:') "PowerShell preserved Zen 5 Curve Shaper spec ($($decoded.CurveShaperSpec))"
+    Assert-Check ($decoded.CurveShaperSpec -match '(?:med|high):0,-\d+,-\d+') "PowerShell preserved Zen 5 Curve Shaper spec ($($decoded.CurveShaperSpec))"
 
     # 3. Cross-ecosystem Import-UndervoltyUsb.ps1 -> isolated Windows Undervolty vault + Activate + Apply script
     Write-Host "[3/5] Testing Import-UndervoltyUsb.ps1 into isolated Windows runtime root..." -ForegroundColor Cyan
