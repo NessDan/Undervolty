@@ -261,13 +261,20 @@ function Invoke-YCruncherStress {
         [string]$CoMapStr = '',
         [bool]$IsCombined = $false,
         [switch]$UseFmaxSoftLanding,
-        [scriptblock]$BeforeProcessTerminate = $null
+        [scriptblock]$BeforeProcessTerminate = $null,
+        $C0HandoffScope = $null
     )
     if (Test-SmuSimulationActive) {
+        if ($null -ne $C0HandoffScope) {
+            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+        }
         $bias = if ($BinaryProfile -eq 'Kagari') { 0 } else { 1 }
         $simOut = Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
             -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
+        if ($null -ne $C0HandoffScope) {
+            Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+        }
         if ($null -ne $BeforeProcessTerminate) {
             try { & $BeforeProcessTerminate } catch {}
         }
@@ -304,7 +311,22 @@ function Invoke-YCruncherStress {
     $testsBlock = ($effectiveTests | ForEach-Object { "            `"$_`"" }) -join "`n"
     $coresBlock = ($logicalThreads -join ' ')
 
-    $cfgSecondsTotal = if ($UseFmaxSoftLanding -and $null -ne $BeforeProcessTerminate) { $DurationSec + 3 } else { $DurationSec }
+    $effectiveBeforeTerminate = if ($null -ne $C0HandoffScope -or $null -ne $BeforeProcessTerminate) {
+        $scopeRefYc = $C0HandoffScope
+        $userHookYc = $BeforeProcessTerminate
+        {
+            if ($null -ne $scopeRefYc) {
+                try { Resume-C0WarmHandoffScope -Scope $scopeRefYc -SettleMs 20 } catch {}
+            }
+            if ($null -ne $userHookYc) {
+                try { & $userHookYc } catch {}
+            }
+        }.GetNewClosure()
+    } else {
+        $null
+    }
+    $useControlledStop = ($null -ne $effectiveBeforeTerminate) -and ($UseFmaxSoftLanding -or $null -ne $C0HandoffScope)
+    $cfgSecondsTotal = if ($useControlledStop) { $DurationSec + 5 } else { $DurationSec }
     $cfgContent = @"
 {
     Action : "StressTest"
@@ -329,6 +351,16 @@ $testsBlock
         -WorkingDirectory (Split-Path -Path $exePath -Parent) `
         -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
         -NoNewWindow -PassThru
+
+    if ($null -ne $C0HandoffScope) {
+        $swHoldYc = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($swHoldYc.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
+            Start-Sleep -Milliseconds 25
+        }
+        if (-not $proc.HasExited) {
+            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+        }
+    }
 
     $readSharedText = {
         param([string]$p)
@@ -355,14 +387,14 @@ $testsBlock
     }
 
     try {
-        if ($UseFmaxSoftLanding -and $null -ne $BeforeProcessTerminate) {
+        if ($useControlledStop) {
             $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
                 -DurationSec $DurationSec -StartUtc $startUtc `
                 -Phase $Phase -TestName "yCruncher-$BinaryProfile($($effectiveTests -join '+'))" `
                 -TargetCores $TargetCores -CoMapStr $CoMapStr `
                 -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
                 -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
-                -LiveErrorCheck $liveCheck -BeforeProcessTerminate $BeforeProcessTerminate
+                -LiveErrorCheck $liveCheck -BeforeProcessTerminate $effectiveBeforeTerminate
         }
         else {
             $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
@@ -371,10 +403,14 @@ $testsBlock
                 -TargetCores $TargetCores -CoMapStr $CoMapStr `
                 -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
                 -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
-                -LiveErrorCheck $liveCheck -ExpectNaturalExit -BeforeProcessTerminate $BeforeProcessTerminate
+                -LiveErrorCheck $liveCheck -ExpectNaturalExit -BeforeProcessTerminate $effectiveBeforeTerminate
         }
     }
     finally {
+        if ($null -ne $C0HandoffScope -and $C0HandoffScope.Suspended) {
+            $settleYc = if (-not $proc.HasExited) { 20 } else { 0 }
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs $settleYc } catch {}
+        }
         Stop-ProcessTreeSafe -Process $proc
         $proc.Dispose()
     }
@@ -397,13 +433,20 @@ function Invoke-Prime95Stress {
         [string]$Phase = '',
         [string]$CoMapStr = '',
         [bool]$IsCombined = $false,
-        [scriptblock]$BeforeProcessTerminate = $null
+        [scriptblock]$BeforeProcessTerminate = $null,
+        $C0HandoffScope = $null
     )
     if (Test-SmuSimulationActive) {
+        if ($null -ne $C0HandoffScope) {
+            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+        }
         $bias = if ($Preset -like 'SSE*') { 0 } else { 1 }
         $simOutP95 = Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
             -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
+        if ($null -ne $C0HandoffScope) {
+            Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+        }
         if ($null -ne $BeforeProcessTerminate) {
             try { & $BeforeProcessTerminate } catch {}
         }
@@ -479,7 +522,32 @@ NumCPUs=$threadCount
         $psi.ArgumentList.Add($a)
     }
 
+    $effectiveBeforeTerminateP95 = if ($null -ne $C0HandoffScope -or $null -ne $BeforeProcessTerminate) {
+        $scopeRefP95 = $C0HandoffScope
+        $userHookP95 = $BeforeProcessTerminate
+        {
+            if ($null -ne $scopeRefP95) {
+                try { Resume-C0WarmHandoffScope -Scope $scopeRefP95 -SettleMs 20 } catch {}
+            }
+            if ($null -ne $userHookP95) {
+                try { & $userHookP95 } catch {}
+            }
+        }.GetNewClosure()
+    } else {
+        $null
+    }
+
     $proc = [System.Diagnostics.Process]::Start($psi)
+
+    if ($null -ne $C0HandoffScope) {
+        $swHoldP95 = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($swHoldP95.ElapsedMilliseconds -lt 200 -and (-not $proc.HasExited)) {
+            Start-Sleep -Milliseconds 25
+        }
+        if (-not $proc.HasExited) {
+            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+        }
+    }
 
     $liveCheck = {
         if (Test-Path $resultsFile) {
@@ -507,9 +575,13 @@ NumCPUs=$threadCount
             -TargetCores $TargetCores -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
             -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
-            -LiveErrorCheck $liveCheck -BeforeProcessTerminate $BeforeProcessTerminate
+            -LiveErrorCheck $liveCheck -BeforeProcessTerminate $effectiveBeforeTerminateP95
     }
     finally {
+        if ($null -ne $C0HandoffScope -and $C0HandoffScope.Suspended) {
+            $settleP95 = if (-not $proc.HasExited) { 20 } else { 0 }
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs $settleP95 } catch {}
+        }
         Stop-ProcessTreeSafe -Process $proc
         # Ensure prime95.exe child is definitely killed cleanly
         Get-Process -Name 'prime95' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $workExe } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -612,13 +684,18 @@ function Invoke-CoreMicroBenchCanary {
         [string]$CoMapStr = '',
         [double]$BaselineOpsPerAperf = 0.0,
         [int]$Windows = 3,
-        [double]$OpsPerAperfDropPct = 3.0
+        [double]$OpsPerAperfDropPct = 3.0,
+        $C0HandoffScope = $null
     )
     $dur = [Math]::Max(1, $DurationSec)
     $winCount = [Math]::Max(1, [Math]::Min(5, $Windows))
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
 
     if (Test-SmuSimulationActive) {
+        if ($null -ne $C0HandoffScope) {
+            Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+        }
+        try {
         $s = Get-SmuSimulationState
         $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
         $maxDieTemp = Get-MaxDieTempC -TelemetryLatest $tel.latest
@@ -759,6 +836,12 @@ function Invoke-CoreMicroBenchCanary {
             WindowOpsPerAperf = $simWins
             StretchEval       = $simStretchEval
         }
+        }
+        finally {
+            if ($null -ne $C0HandoffScope) {
+                Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+            }
+        }
     }
 
     if (Test-Path $stopSentinel) {
@@ -809,6 +892,10 @@ function Invoke-CoreMicroBenchCanary {
     $tpc = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
     $invokeCanaryOnce = {
         $startUtcOnce = [DateTime]::UtcNow
+        $holdEvCanary = if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped) -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $C0HandoffScope 'HoldEventName' '')))) {
+            Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+            [string]$C0HandoffScope.HoldEventName
+        } else { '' }
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $Config.Paths.SmuCtlExe
         $psi.UseShellExecute = $false
@@ -817,6 +904,10 @@ function Invoke-CoreMicroBenchCanary {
         $psi.RedirectStandardError = $true
         foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$dur", '--windows', "$winCount")) {
             $psi.ArgumentList.Add($a)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($holdEvCanary)) {
+            $psi.ArgumentList.Add('--hold-event')
+            $psi.ArgumentList.Add($holdEvCanary)
         }
 
         $proc = [System.Diagnostics.Process]::Start($psi)
@@ -873,6 +964,9 @@ function Invoke-CoreMicroBenchCanary {
             $swOnce.Stop()
             if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
             $proc.Dispose()
+            if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+                try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
+            }
         }
 
         if ($stOnce -eq 'PASS') {
@@ -1007,30 +1101,42 @@ function Invoke-PerCoreMicroBench {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][int]$Core,
-        [int]$DurationSec = 6
+        [int]$DurationSec = 6,
+        $C0HandoffScope = $null
     )
     if (Test-SmuSimulationActive) {
-        $s = Get-SmuSimulationState
-        $co = [int]$s.CurrentOffsets["$Core"]
-        $knee = $s.ClockStretchKnees[$Core]
-        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
-        $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
-        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
-        # Simulate throughput rising gently with negative CO until knee, then dropping due to clock stretching!
-        $gain = [Math]::Min(-$co, -$knee) * 18.0
-        $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 95.0 } else { 0.0 }
-        $score = [Math]::Round(4300.0 + $gain - $stretchPenalty + ($Core * 12.0), 2)
-        return [PSCustomObject]@{
-            Ok             = $true
-            Core           = $Core
-            CoOffset       = $co
-            ScoreOpsPerSec = $score
-            ReportedMhz    = $cTel.reportedClockMhz
-            EffectiveMhz   = $cTel.activeClockMhz
-            StretchRatio   = $cTel.stretchRatio
-            TctlC          = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+        if ($null -ne $C0HandoffScope) { Suspend-C0WarmHandoffScope -Scope $C0HandoffScope }
+        try {
+            $s = Get-SmuSimulationState
+            $co = [int]$s.CurrentOffsets["$Core"]
+            $knee = $s.ClockStretchKnees[$Core]
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+            $cTel = $tel.latest.cores | Where-Object { [int]$_.logicalCore -eq $Core } | Select-Object -First 1
+            $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
+            # Simulate throughput rising gently with negative CO until knee, then dropping due to clock stretching!
+            $gain = [Math]::Min(-$co, -$knee) * 18.0
+            $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 95.0 } else { 0.0 }
+            $score = [Math]::Round(4300.0 + $gain - $stretchPenalty + ($Core * 12.0), 2)
+            return [PSCustomObject]@{
+                Ok             = $true
+                Core           = $Core
+                CoOffset       = $co
+                ScoreOpsPerSec = $score
+                ReportedMhz    = $cTel.reportedClockMhz
+                EffectiveMhz   = $cTel.activeClockMhz
+                StretchRatio   = $cTel.stretchRatio
+                TctlC          = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+            }
+        }
+        finally {
+            if ($null -ne $C0HandoffScope) { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 }
         }
     }
+
+    $holdEvPc = if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped) -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $C0HandoffScope 'HoldEventName' '')))) {
+        Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+        [string]$C0HandoffScope.HoldEventName
+    } else { '' }
 
     # Start bench asynchronously so we can sample live SMU telemetry mid-load for true clock-stretch ratio!
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -1041,6 +1147,10 @@ function Invoke-PerCoreMicroBench {
     $psi.RedirectStandardError = $true
     foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$DurationSec")) {
         $psi.ArgumentList.Add($a)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($holdEvPc)) {
+        $psi.ArgumentList.Add('--hold-event')
+        $psi.ArgumentList.Add($holdEvPc)
     }
 
     $proc = [System.Diagnostics.Process]::Start($psi)
@@ -1100,6 +1210,9 @@ function Invoke-PerCoreMicroBench {
         $sw.Stop()
         if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
         $proc.Dispose()
+        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
+        }
     }
 
     $j = $null
@@ -1120,22 +1233,34 @@ function Invoke-PerCoreMicroBench {
 function Invoke-AllCoreMicroBench {
     param(
         [Parameter(Mandatory)]$Config,
-        [int]$DurationSec = 8
+        [int]$DurationSec = 8,
+        $C0HandoffScope = $null
     )
     if (Test-SmuSimulationActive) {
-        $res = Invoke-SmuAllCoreBench -Config $Config -DurationSec $DurationSec
-        $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
-        $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
-        return [PSCustomObject]@{
-            Ok                  = [bool](Get-Prop $res 'ok' $false)
-            CoreCount           = [int](Get-Prop $res 'coreCount' 0)
-            ElapsedSec          = [double](Get-Prop $res 'elapsedSec' $DurationSec)
-            TotalScoreOpsPerSec = [double](Get-Prop $res 'totalScoreOpsPerSec' 0.0)
-            PerCoreOpsPerSec    = @(Get-Prop $res 'perCoreOpsPerSec' @())
-            ChecksumValid       = [bool](Get-Prop $res 'checksumValid' $false)
-            PeakTempC           = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+        if ($null -ne $C0HandoffScope) { Suspend-C0WarmHandoffScope -Scope $C0HandoffScope }
+        try {
+            $res = Invoke-SmuAllCoreBench -Config $Config -DurationSec $DurationSec
+            $tel = Get-SmuTelemetry -Config $Config -IntervalMs 50
+            $maxDieT = Get-MaxDieTempC -TelemetryLatest $tel.latest
+            return [PSCustomObject]@{
+                Ok                  = [bool](Get-Prop $res 'ok' $false)
+                CoreCount           = [int](Get-Prop $res 'coreCount' 0)
+                ElapsedSec          = [double](Get-Prop $res 'elapsedSec' $DurationSec)
+                TotalScoreOpsPerSec = [double](Get-Prop $res 'totalScoreOpsPerSec' 0.0)
+                PerCoreOpsPerSec    = @(Get-Prop $res 'perCoreOpsPerSec' @())
+                ChecksumValid       = [bool](Get-Prop $res 'checksumValid' $false)
+                PeakTempC           = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+            }
+        }
+        finally {
+            if ($null -ne $C0HandoffScope) { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 }
         }
     }
+
+    $holdEvAc = if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped) -and (-not [string]::IsNullOrWhiteSpace([string](Get-Prop $C0HandoffScope 'HoldEventName' '')))) {
+        Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
+        [string]$C0HandoffScope.HoldEventName
+    } else { '' }
 
     # Run SmuCtl bench --all-cores asynchronously so we sample live SMU peak die temp mid-load
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -1146,6 +1271,10 @@ function Invoke-AllCoreMicroBench {
     $psi.RedirectStandardError = $true
     foreach ($a in @('bench', '--all-cores', '--duration-sec', "$DurationSec")) {
         $psi.ArgumentList.Add($a)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($holdEvAc)) {
+        $psi.ArgumentList.Add('--hold-event')
+        $psi.ArgumentList.Add($holdEvAc)
     }
 
     $proc = [System.Diagnostics.Process]::Start($psi)
@@ -1190,6 +1319,9 @@ function Invoke-AllCoreMicroBench {
         $sw.Stop()
         if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
         $proc.Dispose()
+        if ($null -ne $C0HandoffScope -and (-not $C0HandoffScope.Stopped)) {
+            try { Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0 } catch {}
+        }
     }
 
     $j = $null

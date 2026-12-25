@@ -185,7 +185,7 @@ Assert-True ($cfg.Safety.coMin -eq -40) "Safe enthusiast coMin == -40"
 Assert-True ($cfg.Safety.binarySearchInitialProbe -eq -6) "CPPC-aware conservative binarySearchInitialProbe == -6"
 Assert-True ($cfg.Safety.binarySearchMaxStep -eq 6) "Decelerating binarySearchMaxStep == 6"
 Assert-True ($cfg.Safety.binarySearchPreferredMaxStep -eq 3 -and [double]$cfg.Safety.binarySearchSiblingSeedRatio -eq 0.5 -and [int]$cfg.Safety.binarySearchSiblingSeedMaxNeg -eq -16) "Config exposes CPPC preferred step (3) & conservative sibling seed cap (0.5 / -16)"
-Assert-True ([int]$cfg.Safety.fmaxHandoffClampMhz -eq 3800 -and [double]$cfg.Safety.opsPerAperfDropPct -eq 3.0 -and [int]$cfg.Safety.opsPerAperfWindows -eq 3) "Config exposes FMax handoff clamp (3800 MHz) & ops_per_APERF windowing (3.0% / 3 windows)"
+Assert-True ([int]$cfg.Safety.fmaxHandoffClampMhz -eq 3800 -and [bool]$cfg.Safety.c0WarmHandoffEnabled -and (-not [bool]$cfg.Safety.allowFmaxClampWithPboBoost) -and [double]$cfg.Safety.opsPerAperfDropPct -eq 3.0 -and [int]$cfg.Safety.opsPerAperfWindows -eq 3) "Config exposes FMax handoff clamp (3800 MHz), C0 warm handoff (true), PBO boost clamp protection (allowFmaxClampWithPboBoost=false), & ops_per_APERF windowing (3.0% / 3 windows)"
 Assert-True ((Get-AffinityMaskForCores -Cores @(0) -ThreadsPerCore 2 -UseSmt $true) -eq 3) "Core 0 SMT affinity == 0x3"
 Assert-True ((Get-AffinityMaskForCores -Cores @(1) -ThreadsPerCore 2 -UseSmt $true) -eq 12) "Core 1 SMT affinity == 0xC"
 Assert-True ((Get-AffinityMaskForCores -Cores @(5) -ThreadsPerCore 2 -UseSmt $true) -eq 3072) "Core 5 SMT affinity == 0xC00"
@@ -4017,6 +4017,10 @@ function Get-EffectiveSafetyBufferCo { param(`$State = `$null, `$HwInfo = `$null
 function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = `$false; ArchGeneration = 'Zen5' } }
 function New-FmaxSoftLandingHook { param(`$State) return `$null }
 function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
+function Start-C0WarmHandoffScope { param(`$Config, [int[]]`$Cores = @(), [switch]`$AllCores, [int]`$MaxSec = 180) return `$null }
+function Suspend-C0WarmHandoffScope { param(`$Scope) }
+function Resume-C0WarmHandoffScope { param(`$Scope, [int]`$SettleMs = 20) }
+function Stop-C0WarmHandoffScope { param(`$Scope) }
 function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
 function Format-CoMapString { param(`$Map) return ((`$Map.Keys | Sort-Object { [int]`$_ } | ForEach-Object { "`${_}:`$(`$Map[`$_])" }) -join ',') }
 function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) `$script:CsEvents.Add([PSCustomObject]@{ EventType = `$EventType; Message = `$Message }) }
@@ -4024,10 +4028,10 @@ function Set-SmuCoMap { param(`$Config, `$OffsetMap, [int]`$ClampFmaxMhz = 0, [s
 function Reset-SmuCo { param(`$Config, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0) return @{ ok = `$true } }
 function Set-SmuCurveShaper { param(`$Config, [string]`$Spec) return @{ ok = `$true } }
 function Reset-SmuCurveShaper { param(`$Config) return @{ ok = `$true } }
-function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
-function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
-function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, `$BeforeProcessTerminate = `$null) `$stNow = if (`$CoMapStr -match 'max:0,-9') { 'CALC_ERROR' } else { 'PASS' }; return [PSCustomObject]@{ Passed = (`$stNow -eq 'PASS'); Status = `$stNow; Reason = 'sim' } }
-function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.992; ScoreOpsPerSec = 4500.0 } }
+function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
+function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, `$BeforeProcessTerminate = `$null, `$C0HandoffScope = `$null) `$stNow = if (`$CoMapStr -match 'max:0,-9') { 'CALC_ERROR' } else { 'PASS' }; return [PSCustomObject]@{ Passed = (`$stNow -eq 'PASS'); Status = `$stNow; Reason = 'sim' } }
+function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.992; ScoreOpsPerSec = 4500.0 } }
 function Invoke-PulseStress {
     param(`$Config, [int]`$TargetCore, [int]`$DurationSec, [string]`$Mode = 'mixed', [switch]`$SyncDrop, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined)
     if (`$TargetCore -eq -1 -and `$Mode -eq 'cliff' -and `$SyncDrop -and `$DurationSec -eq 6) {
@@ -4078,10 +4082,10 @@ else {
     $hadHighProbe9950 = @($csCap9950.Events | Where-Object { $_.EventType -eq 'CURVE_SHAPER_PROBE' -and $_.Message -match 'Band 1' }).Count
     $hadMaxProbe9950 = @($csCap9950.Events | Where-Object { $_.EventType -eq 'CURVE_SHAPER_PROBE' -and $_.Message -match 'Band 2' }).Count
     Assert-True (
-        $hadCapEv9950 -and [int]$csCap9950.Cs['phase5FailCeiling'] -eq -31 -and [int]$csCap9950.Cs['headroomCapHigh'] -eq -1 -and [int]$csCap9950.Cs['headroomCapMax'] -eq -1 -and
+        $hadCapEv9950 -and [int]$csCap9950.Cs['phase5FailCeiling'] -eq -31 -and [int]$csCap9950.Cs['headroomCapHigh'] -eq 0 -and [int]$csCap9950.Cs['headroomCapMax'] -eq 0 -and
         $hadHighProbe9950 -eq 0 -and $hadMaxProbe9950 -eq 0 -and [int]$csCap9950.Cs['highFreqFinal'] -eq 0 -and [int]$csCap9950.Cs['maxFreqFinal'] -eq 0 -and
         [int]$csCap9950.Cs['medFreqFinal'] -eq -9 -and $csCap9950.Cs['spec'] -eq 'med:0,-9,-9'
-    ) "v3.3.0 Zen 5 Curve Shaper enforces per-core ceiling invariant on BOTH High & Max (0/0 when Core 8 failed at -31) while safely polishing Med-Freq (-9; spec='$($csCap9950.Cs['spec'])')"
+    ) "v3.3.0 Zen 5 Curve Shaper enforces per-core ceiling invariant on BOTH High & Max (0-yield normalized to 0/0 when Core 8 failed at -31) while safely polishing Med-Freq (-9; spec='$($csCap9950.Cs['spec'])')"
 
     $csCliffCatch = & ([scriptblock]::Create($csCapScript)) $cfgExpress 'cliff_catch'
     Assert-True (
@@ -4110,6 +4114,8 @@ function End-GuardedTest { param(`$State) }
 function Test-StopRequested { return `$false }
 function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = `$false; ArchGeneration = 'Zen5' } }
 function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
+function Start-C0WarmHandoffScope { param(`$Config, [int[]]`$Cores = @(), [switch]`$AllCores, [int]`$MaxSec = 180) return `$null }
+function Stop-C0WarmHandoffScope { param(`$Scope) }
 function Set-SmuCoIsolate { param(`$Config, `$Core, `$Offset, [int]`$ClampFmaxMhz = 0, [switch]`$KeepClamped) return @{ ok = `$true } }
 function Reset-SmuCo { param(`$Config, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0) return @{ ok = `$true } }
 function Stop-RunForBaselineInstability { param(`$State, `$Phase, `$Reason) throw "ABORT:`$Reason" }
@@ -4120,7 +4126,7 @@ function Write-RunEvent {
     }
 }
 function Invoke-FastSensitivityBattery {
-    param(`$State, [int]`$Core, [int]`$Offset)
+    param(`$State, [int]`$Core, [int]`$Offset, `$C0HandoffScope = `$null)
     if (-not `$script:ProbesByCore.ContainsKey("`$Core")) { `$script:ProbesByCore["`$Core"] = [System.Collections.Generic.List[int]]::new() }
     `$script:ProbesByCore["`$Core"].Add(`$Offset)
     # Core 3 is weaker on CCD 0 (true limit -22, still <= -20); other CCD 0 cores pass down to -40; CCD 1 cores pass to -28
@@ -4336,11 +4342,15 @@ try {
 
     $cleanBoostCores = [ordered]@{}
     for ($ci = 0; $ci -lt 16; $ci++) { $cleanBoostCores["$ci"] = @{ finalRecommendedCo = -20; failedOffsets = @() } }
-    $capBoost = Get-CurveShaperPerCoreCeilingCap -Cores $cleanBoostCores -SafetyBufferCo 3 -Ccds 2 -IsPboBoostActive $true
+    $capBoost = Get-CurveShaperPerCoreCeilingCap -Cores $cleanBoostCores -SafetyBufferCo 3 -Ccds 2 -IsPboBoostActive $true -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+    $cleanBoost1Ccd = [ordered]@{}
+    for ($ci = 0; $ci -lt 8; $ci++) { $cleanBoost1Ccd["$ci"] = @{ finalRecommendedCo = -20; failedOffsets = @() } }
+    $capBoost1Ccd = Get-CurveShaperPerCoreCeilingCap -Cores $cleanBoost1Ccd -SafetyBufferCo 2 -Ccds 1 -IsPboBoostActive $true -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
     Assert-True (
-        $capBoost.MaxBoostWallCapped -and $capBoost.EffectiveMaxNegMax -eq -3 -and
-        $capBoost.EffectiveMaxNegHigh -eq -15 -and $capBoost.EffectiveMaxNegMed -eq -15
-    ) "v3.3.0B +200 MHz Dual-CCD boost-wall guard caps Max-Freq Curve Shaper conservatively to -3 while keeping Med/High headroom"
+        $capBoost.MaxBoostWallCapped -and $capBoost.EffectiveMaxNegMax -eq 0 -and
+        $capBoost.EffectiveMaxNegHigh -eq -15 -and $capBoost.EffectiveMaxNegMed -eq -15 -and
+        $capBoost1Ccd.MaxBoostWallCapped -and $capBoost1Ccd.EffectiveMaxNegMax -eq -6
+    ) "v3.3.0B +200 MHz boost-wall guard normalizes Dual-CCD 0-yield Max cap (-3 + 3 backoff) directly to 0 while keeping Single-CCD at -6 and Med/High headroom intact"
 
     # CurveShaper-Med crash recovery & Phase 6 High/Max -> Med backoff
     $orchAst330 = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$null, [ref]$null)
@@ -4444,27 +4454,52 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)
         $guardExistsBeforeRestore -and $gRest.HadGuard -and $gRest.ServiceRestarted -and $gRest.ParkingRestored -and $guardRemovedAfterRestore
     ) "v3.3.0C Tuning interference guard parses powercfg /qh CPMINCORES1=0%, preserves original snapshot across crash-reboot, and restores cleanly"
 
-    # Volatile FMax handoff clamp: applies on Zen 5 9950X3D (5950 -> 3800 -> 5950), skips locked Zen 4 7800X3D
+    # Volatile FMax handoff clamp + Guardrail #2 protection:
+    # Dual-CCD X3D (9950X3D @ 5950 MHz +200 MHz PBO) skips global SetFMax (FmaxClampCount == 0, 5950 untouched) and uses C0HandoffScope;
+    # stock-FMax symmetric Zen 5 (9700X @ 5550 MHz) clamps & restores FMax (5550 -> 3800 -> 5550);
+    # +200 MHz symmetric Zen 5 (9700X @ 5750 MHz) skips global SetFMax when allowFmaxClampWithPboBoost=false; locked Zen 4 7800X3D skips.
     try {
         Initialize-SmuSimulation -IsX3d -DualCcd -ArchGeneration Zen5 -InitialFmaxMhz 5950
-        Set-SmuCoIsolate -Config $cfgV330 -Core 0 -Offset -20 -ClampFmaxMhz 3800 | Out-Null
-        $enteredClamp = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5950 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen5'
-        $fmaxWhileClamped = (Get-SmuSimulationState).CurrentFmaxMhz
-        $exitedClamp = Exit-SmuFmaxHandoffClamp -Config $cfgV330 -FallbackOriginalFmaxMhz 5950
-        $fmaxAfterExit = (Get-SmuSimulationState).CurrentFmaxMhz
-        $sim9950ClampCnt = (Get-SmuSimulationState).FmaxClampCount
-        $sim9950RestCnt = (Get-SmuSimulationState).FmaxRestoreCount
+        $c0Sim9950 = Start-C0WarmHandoffScope -Config $cfgV330 -Cores @(8)
+        Set-SmuCoIsolate -Config $cfgV330 -Core 8 -Offset -15 -ClampFmaxMhz 3800 | Out-Null
+        $entered9950 = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5950 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen5' -Ccds 2 -IsPboBoostActive $true
+        $ycSim9950 = Invoke-YCruncherStress -Config $cfgV330 -TargetCores @(8) -DurationSec 4 -BinaryProfile Kagari -Tests @('VT3') -Phase 'Phase4_DeepIsolated' -C0HandoffScope $c0Sim9950
+        Stop-C0WarmHandoffScope -Scope $c0Sim9950
+        $sim9950S = Get-SmuSimulationState
+        $sim9950FmaxNow = $sim9950S.CurrentFmaxMhz
+        $sim9950ClampCnt = $sim9950S.FmaxClampCount
+        $sim9950C0Enter = $sim9950S.C0HandoffEnterCount
+        $sim9950C0Susp  = $sim9950S.C0HandoffSuspendCount
+        $sim9950C0Res   = $sim9950S.C0HandoffResumeCount
+        $sim9950C0Act   = $sim9950S.C0HandoffActive
 
+        # Stock-FMax symmetric Zen 5 9700X (8C @ 5550 MHz): clamps & restores cleanly
+        Initialize-SmuSimulation -TrueCrashLimits @(-30,-28,-32,-26,-30,-28,-26,-24) -ArchGeneration Zen5 -InitialFmaxMhz 5550
+        Set-SmuCoIsolate -Config $cfgV330 -Core 0 -Offset -20 -ClampFmaxMhz 3800 | Out-Null
+        $entered9700 = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5550 -ClampMhz 3800 -IsX3d $false -ArchGeneration 'Zen5' -Ccds 1 -IsPboBoostActive $false
+        $fmax9700WhileClamped = (Get-SmuSimulationState).CurrentFmaxMhz
+        $exited9700 = Exit-SmuFmaxHandoffClamp -Config $cfgV330 -FallbackOriginalFmaxMhz 5550
+        $fmax9700AfterExit = (Get-SmuSimulationState).CurrentFmaxMhz
+        $sim9700ClampCnt = (Get-SmuSimulationState).FmaxClampCount
+        $sim9700RestCnt = (Get-SmuSimulationState).FmaxRestoreCount
+
+        # +200 MHz PBO symmetric Zen 5 9700X (5750 MHz) skips global SetFMax when allowFmaxClampWithPboBoost=false
+        $entered9700Boost = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5750 -ClampMhz 3800 -IsX3d $false -ArchGeneration 'Zen5' -Ccds 1 -IsPboBoostActive $true
+
+        # Locked Zen 4 7000X3D skips global SetFMax
         Initialize-SmuSimulation -IsX3d -ArchGeneration Zen4 -InitialFmaxMhz 5050
         Set-SmuCoIsolate -Config $cfgV330 -Core 0 -Offset -20 -ClampFmaxMhz 3800 | Out-Null
-        $entered7000 = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5050 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen4'
+        $entered7000 = Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5050 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen4' -Ccds 1
         $sim7000ClampCnt = (Get-SmuSimulationState).FmaxClampCount
 
         Assert-True (
-            $enteredClamp -and $fmaxWhileClamped -eq 3800 -and $exitedClamp -and $fmaxAfterExit -eq 5950 -and
-            $sim9950ClampCnt -ge 2 -and $sim9950RestCnt -ge 2 -and
+            (-not $entered9950) -and $sim9950ClampCnt -eq 0 -and $sim9950FmaxNow -eq 5950 -and $ycSim9950.Passed -and
+            $sim9950C0Enter -eq 1 -and $sim9950C0Susp -eq 1 -and $sim9950C0Res -eq 1 -and (-not $sim9950C0Act) -and
+            $entered9700 -and $fmax9700WhileClamped -eq 3800 -and $exited9700 -and $fmax9700AfterExit -eq 5550 -and
+            $sim9700ClampCnt -ge 2 -and $sim9700RestCnt -ge 2 -and
+            (-not $entered9700Boost) -and
             (-not $entered7000) -and $sim7000ClampCnt -eq 0
-        ) "v3.3.0C Volatile FMax handoff clamp clamps & restores Zen 5 9950X3D (5950->3800->5950) and safely skips locked Zen 4 7000X3D"
+        ) "v3.3.0C Guardrail #2: Dual-CCD 9950X3D (5950 MHz) skips global SetFMax (clamps=0, 5950 untouched) and cycles C0HandoffScope (enter=1/susp=1/res=1/active=false), while stock Zen 5 9700X (5550 MHz) clamps & restores (5550->3800->5550), +200 MHz PBO skips, and Zen 4 7000X3D skips"
     }
     finally {
         Disable-SmuSimulation
@@ -4633,13 +4668,13 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)
         }
     }
     $asymAttrP5 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 8; offset = -21; reason = 'Combined-Rotate-Core8' } )
-    $capAsymAttr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymAttrP5 -IsPboBoostActive $false
+    $capAsymAttr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymAttrP5 -IsPboBoostActive $false -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
     $asymUnattrP5 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = -28; reason = 'All-core unattributed reboot' } )
-    $capAsymUnattr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymUnattrP5 -IsPboBoostActive $false
+    $capAsymUnattr = Get-CurveShaperPerCoreCeilingCap -Cores $asymCores -SafetyBufferCo 3 -Ccds 2 -CrashHistory $asymUnattrP5 -IsPboBoostActive $false -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
     Assert-True (
-        $capAsymAttr.LimitingCore -eq 8 -and $capAsymAttr.EffectiveMaxNegHigh -eq -3 -and $capAsymAttr.EffectiveMaxNegMax -eq -3 -and
+        $capAsymAttr.LimitingCore -eq 8 -and $capAsymAttr.EffectiveMaxNegHigh -eq -6 -and $capAsymAttr.EffectiveMaxNegMax -eq -6 -and
         $capAsymUnattr.EffectiveMaxNegHigh -eq 0 -and $capAsymUnattr.EffectiveMaxNegMax -eq 0
-    ) "v3.3.0B Attributed Phase 5 Core 8 crash (-21 vs final -14, buf +3) yields exact -3 headroom (not crushed by Core 0 -30), while unattributed crash still caps to 0"
+    ) "v3.3.0B Guardrail #4: Attributed Phase 5 Core 8 crash (-21 vs final -14, buf +3, csBackoff +3) yields exact -6 raw probe cap (-20 live >= -20, -17 post-backoff >= -17; not crushed by Core 0 -30), while unattributed crash caps to 0"
 
     # 3. Invoke-Zen5CurveShaperPass skips pointless Band 1/2 probes when effectiveMaxNeg + safetyBackoff >= 0 (e.g. +200 MHz Dual-CCD Max cap -3 with backoff +3)
     $noOpCsTest = @"
@@ -4659,6 +4694,10 @@ function Get-EffectiveSafetyBufferCo { param(`$State = `$null, `$HwInfo = `$null
 function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = `$true; ArchGeneration = 'Zen5' } }
 function New-FmaxSoftLandingHook { param(`$State) return `$null }
 function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
+function Start-C0WarmHandoffScope { param(`$Config, [int[]]`$Cores = @(), [switch]`$AllCores, [int]`$MaxSec = 180) return `$null }
+function Suspend-C0WarmHandoffScope { param(`$Scope) }
+function Resume-C0WarmHandoffScope { param(`$Scope, [int]`$SettleMs = 20) }
+function Stop-C0WarmHandoffScope { param(`$Scope) }
 function Get-CombinedOffsetMap { param(`$State, [switch]`$UseFinal) `$m = @{}; foreach (`$k in `$State.cores.Keys) { `$m[`$k] = [int]`$State.cores[`$k]['finalRecommendedCo'] }; return `$m }
 function Format-CoMapString { param(`$Map) return '0:-20' }
 function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) if (`$EventType -eq 'CURVE_SHAPER_PROBE' -and `$Message -match 'Band 2') { `$script:CsBand2Probes++ } }
@@ -4666,10 +4705,10 @@ function Set-SmuCoMap { param(`$Config, `$OffsetMap, [int]`$ClampFmaxMhz = 0, [s
 function Reset-SmuCo { param(`$Config, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0) return @{ ok = `$true } }
 function Set-SmuCurveShaper { param(`$Config, [string]`$Spec) return @{ ok = `$true } }
 function Reset-SmuCurveShaper { param(`$Config) return @{ ok = `$true } }
-function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
-function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec) `$script:CsBenchCalls++; return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
-function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, `$BeforeProcessTerminate = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
-function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.995; ScoreOpsPerSec = 4500.0 } }
+function Invoke-YCruncherStress { param(`$Config, `$TargetCores, `$DurationSec, `$BinaryProfile, `$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-AllCoreMicroBench { param(`$Config, `$DurationSec, `$C0HandoffScope = `$null) `$script:CsBenchCalls++; return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 70000.0 } }
+function Invoke-Prime95Stress { param(`$Config, `$TargetCores, `$DurationSec, `$Preset, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, `$BeforeProcessTerminate = `$null, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
+function Invoke-PerCoreMicroBench { param(`$Config, `$Core, `$DurationSec, `$C0HandoffScope = `$null) return [PSCustomObject]@{ Ok = `$true; StretchRatio = 0.995; ScoreOpsPerSec = 4500.0 } }
 function Invoke-PulseStress { param(`$Config, [int]`$TargetCore, [int]`$DurationSec, [string]`$Mode = 'mixed', [switch]`$SyncDrop, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined) return [PSCustomObject]@{ Passed = `$true; Status = 'PASS'; Reason = '' } }
 $($fmtCsAst330.Extent.Text)
 $(($orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Zen5CurveShaperPass' }, $true)).Extent.Text)
@@ -4700,19 +4739,19 @@ return [PSCustomObject]@{ Band2Probes = `$script:CsBand2Probes; MaxFinal = [int]
     Assert-True ($bufStepDown.BufferCo -eq 2 -and $bufStepDown.BonusCo -eq 0 -and $bufStepDown.FmaxMhz -eq 5750) `
         "v3.3.0F Resolve-RecommendedSafetyBufferCo honors pboEnvelope.fmaxSteppedDown (5950 -> 5750 removes +1 bonus)"
 
-    # 5. Set-SmuCoIsolate / Set-SmuCoMap -KeepClamped & already-clamped auto-restore flow + Sync-SmuFmaxClampResult unsupported caching
+    # 5. Set-SmuCoIsolate / Set-SmuCoMap -KeepClamped & already-clamped auto-restore flow + Sync-SmuFmaxClampResult unsupported caching (symmetric Zen 5 9700X @ 5550 MHz)
     try {
-        Initialize-SmuSimulation -IsX3d -DualCcd -ArchGeneration Zen5 -InitialFmaxMhz 5950
+        Initialize-SmuSimulation -TrueCrashLimits @(-30,-28,-32,-26,-30,-28,-26,-24) -ArchGeneration Zen5 -InitialFmaxMhz 5550
         Set-SmuCoIsolate -Config $cfgV330 -Core 0 -Offset -20 -ClampFmaxMhz 3800 -KeepClamped | Out-Null
         $clampedAfterKeep = (Test-SmuFmaxHandoffClamped) -and ((Get-SmuSimulationState).CurrentFmaxMhz -eq 3800)
-        # Subsequent Set-SmuCoMap without -KeepClamped must automatically restore true original 5950 MHz (not get stuck at 3800!)
+        # Subsequent Set-SmuCoMap without -KeepClamped must automatically restore true original 5550 MHz (not get stuck at 3800!)
         Set-SmuCoMap -Config $cfgV330 -OffsetMap @{ '0' = -20 } -ClampFmaxMhz 3800 | Out-Null
-        $restoredAfterMap = (-not (Test-SmuFmaxHandoffClamped)) -and ((Get-SmuSimulationState).CurrentFmaxMhz -eq 5950)
+        $restoredAfterMap = (-not (Test-SmuFmaxHandoffClamped)) -and ((Get-SmuSimulationState).CurrentFmaxMhz -eq 5550)
         # Live JSON sync marks UnsupportedCached on restoreMismatch
-        Sync-SmuFmaxClampResult -SmuResult ([PSCustomObject]@{ fmaxClamp = [PSCustomObject]@{ note = 'clamped'; restoreMismatch = $true; restored = $false; applied = $true; originalFmaxMhz = 5950; requestedMhz = 3800 } }) -ClampFmaxMhz 3800
-        $cachedUnsupported = -not (Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5950 -ClampMhz 3800 -IsX3d $true -ArchGeneration 'Zen5')
+        Sync-SmuFmaxClampResult -SmuResult ([PSCustomObject]@{ fmaxClamp = [PSCustomObject]@{ note = 'clamped'; restoreMismatch = $true; restored = $false; applied = $true; originalFmaxMhz = 5550; requestedMhz = 3800 } }) -ClampFmaxMhz 3800
+        $cachedUnsupported = -not (Enter-SmuFmaxHandoffClamp -Config $cfgV330 -OriginalFmaxMhz 5550 -ClampMhz 3800 -IsX3d $false -ArchGeneration 'Zen5')
         Assert-True ($clampedAfterKeep -and $restoredAfterMap -and $cachedUnsupported) `
-            "v3.3.0C Set-SmuCoIsolate -KeepClamped holds 3800 MHz, subsequent Set-SmuCoMap auto-restores 5950 MHz, and restoreMismatch caches UnsupportedCached"
+            "v3.3.0C Set-SmuCoIsolate -KeepClamped holds 3800 MHz on symmetric 9700X, subsequent Set-SmuCoMap auto-restores 5550 MHz, and restoreMismatch caches UnsupportedCached"
     }
     finally {
         Disable-SmuSimulation
@@ -4943,6 +4982,197 @@ Start-Sleep -Seconds 30
             $natProc.Dispose()
         }
     }
+
+    # 11. Guardrail #2 Live SmuCtl.exe hold-c0 + bench --hold-event named-event C0 warm handoff & <200ms stop / parent-exit auto-termination
+    $liveC0Scope = $null
+    $liveParentProc = $null
+    $orphanHoldProc = $null
+    try {
+        Disable-SmuSimulation
+        $liveC0Scope = Start-C0WarmHandoffScope -Config $cfgV330 -Cores @(0) -MaxSec 30
+        $c0ReadyOk = ($null -ne $liveC0Scope) -and (-not $liveC0Scope.Simulated) -and ($null -ne $liveC0Scope.Process) -and
+                     (-not $liveC0Scope.Process.HasExited) -and $liveC0Scope.ReadyEvent.WaitOne(0) -and $liveC0Scope.HoldEvent.WaitOne(0)
+
+        # Single-core bench --hold-event suspends hold-c0 after 25ms warmup and re-arms holdEvent in finally before unpinning
+        $c0BenchRaw = & $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 1 --windows 3 --hold-event $liveC0Scope.HoldEventName 2>$null | Out-String
+        $c0BenchExit = $LASTEXITCODE
+        $c0BenchJson = $c0BenchRaw | ConvertFrom-Json
+        $holdRearmedAfterSingle = ($null -ne $liveC0Scope.HoldEvent) -and $liveC0Scope.HoldEvent.WaitOne(0) -and (-not $liveC0Scope.Process.HasExited)
+
+        # All-core bench --hold-event also resets & re-arms holdEvent cleanly
+        $c0AllRaw = & $cfg.Paths.SmuCtlExe bench --all-cores --duration-sec 1 --hold-event $liveC0Scope.HoldEventName 2>$null | Out-String
+        $c0AllExit = $LASTEXITCODE
+        $c0AllJson = $c0AllRaw | ConvertFrom-Json
+        $holdRearmedAfterAll = ($null -ne $liveC0Scope.HoldEvent) -and $liveC0Scope.HoldEvent.WaitOne(0) -and (-not $liveC0Scope.Process.HasExited)
+
+        # Suspend -> verify holdEvent reset -> Stop -> verify < 200ms clean exit
+        Suspend-C0WarmHandoffScope -Scope $liveC0Scope
+        $holdResetWhileSusp = -not $liveC0Scope.HoldEvent.WaitOne(0)
+        $c0ProcRef = $liveC0Scope.Process
+        $stopSw = [System.Diagnostics.Stopwatch]::StartNew()
+        Stop-C0WarmHandoffScope -Scope $liveC0Scope
+        $stopSw.Stop()
+        $liveC0Scope = $null
+        $stopFastMs = $stopSw.Elapsed.TotalMilliseconds
+
+        # Parent-exit orphan prevention: child pwsh launches hold-c0 with --parent-pid $PID and immediately exits; hold-c0 must auto-exit < 200ms!
+        $orphanPidFile = Join-Path $simV330Root 'hold_c0_orphan.pid'
+        $orphanEvBase = "Local\UndervoltyC0OrphanTest_${PID}_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+        $orphanLauncherCode = @"
+`$hEv = [System.Threading.EventWaitHandle]::new(`$true, [System.Threading.EventResetMode]::ManualReset, '$orphanEvBase')
+`$rEv = [System.Threading.EventWaitHandle]::new(`$false, [System.Threading.EventResetMode]::ManualReset, '${orphanEvBase}_ready')
+`$psi = [System.Diagnostics.ProcessStartInfo]::new()
+`$psi.FileName = '$($cfg.Paths.SmuCtlExe -replace "'","''")'
+`$psi.UseShellExecute = `$false
+`$psi.CreateNoWindow = `$true
+foreach (`$a in @('hold-c0','--cores','0','--event','$orphanEvBase','--ready-event','${orphanEvBase}_ready','--parent-pid',"`$PID",'--max-sec','30')) { `$psi.ArgumentList.Add(`$a) }
+`$hp = [System.Diagnostics.Process]::Start(`$psi)
+[void]`$rEv.WaitOne(1500)
+Set-Content -Path '$($orphanPidFile -replace "'","''")' -Value "`$(`$hp.Id)" -Encoding ascii
+`$hEv.Dispose(); `$rEv.Dispose()
+exit 0
+"@
+        $orphanEnc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($orphanLauncherCode))
+        $liveParentProc = Start-Process -FilePath (Resolve-PwshExecutable) -ArgumentList @('-NoProfile', '-EncodedCommand', $orphanEnc) -PassThru -WindowStyle Hidden
+        $liveParentProc.WaitForExit(10000) | Out-Null
+        $parentExitSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $holdChildPid = if (Test-Path -Path $orphanPidFile) { [int]((Get-Content -Path $orphanPidFile -Raw).Trim()) } else { 0 }
+        $orphanExitedFast = $false
+        if ($holdChildPid -gt 0) {
+            try {
+                $orphanHoldProc = [System.Diagnostics.Process]::GetProcessById($holdChildPid)
+                $orphanExitedFast = $orphanHoldProc.WaitForExit(200)
+            }
+            catch [System.ArgumentException] {
+                $orphanExitedFast = $true
+            }
+        }
+        $parentExitSw.Stop()
+
+        Assert-True (
+            $c0ReadyOk -and
+            $c0BenchExit -eq 0 -and [bool]$c0BenchJson.ok -and [bool]$c0BenchJson.holdEventHandedOff -and [double]$c0BenchJson.opsPerAperf -gt 0.0 -and $holdRearmedAfterSingle -and
+            $c0AllExit -eq 0 -and [bool]$c0AllJson.ok -and [bool]$c0AllJson.holdEventHandedOff -and $holdRearmedAfterAll -and
+            $holdResetWhileSusp -and $stopFastMs -lt 200.0 -and
+            $holdChildPid -gt 0 -and $orphanExitedFast
+        ) "v3.3.0 Guardrail #2 Live SmuCtl hold-c0 + bench --hold-event ready/reset/re-arm succeeded (single & all-core), Stop exited in $([Math]::Round($stopFastMs,1))ms (<200ms), and parent-exit auto-terminated hold-c0 in $([Math]::Round($parentExitSw.Elapsed.TotalMilliseconds,1))ms (<200ms)"
+    }
+    finally {
+        if ($null -ne $liveC0Scope) { try { Stop-C0WarmHandoffScope -Scope $liveC0Scope } catch {} }
+        if ($null -ne $orphanHoldProc) { try { if (-not $orphanHoldProc.HasExited) { $orphanHoldProc.Kill($true) }; $orphanHoldProc.Dispose() } catch {} }
+        if ($null -ne $liveParentProc) { try { if (-not $liveParentProc.HasExited) { $liveParentProc.Kill($true) }; $liveParentProc.Dispose() } catch {} }
+    }
+
+    # 12. Guardrail #2 Get-FmaxHandoffConfig decision matrix (Dual-CCD X3D & +200 MHz PBO skip; stock symmetric Zen 5 clamps)
+    $fmaxCfgAst = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-FmaxHandoffConfig' }, $true)
+    $fmaxMatrixScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+$($fmaxCfgAst.Extent.Text)
+return [PSCustomObject]@{
+    R9950Boost  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; isX3d = `$true;  archGeneration = 'Zen5'; ccds = 2; physicalCores = 16; initialFmaxMhz = 5950 }; pboEnvelope = @{ fmaxMhz = 5950; fmaxSteppedDown = `$false } }
+    R9950Stock  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; isX3d = `$true;  archGeneration = 'Zen5'; ccds = 2; physicalCores = 16; initialFmaxMhz = 5750 }; pboEnvelope = @{ fmaxMhz = 5750; fmaxSteppedDown = `$false } }
+    R9700Stock  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 7 9700X 8-Core Processor';    isX3d = `$false; archGeneration = 'Zen5'; ccds = 1; physicalCores = 8;  initialFmaxMhz = 5550 }; pboEnvelope = @{ fmaxMhz = 5550; fmaxSteppedDown = `$false } }
+    R9700Boost  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 7 9700X 8-Core Processor';    isX3d = `$false; archGeneration = 'Zen5'; ccds = 1; physicalCores = 8;  initialFmaxMhz = 5750 }; pboEnvelope = @{ fmaxMhz = 5750; fmaxSteppedDown = `$false } }
+    R9800Stock  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 7 9800X3D 8-Core Processor';  isX3d = `$true;  archGeneration = 'Zen5'; ccds = 1; physicalCores = 8;  initialFmaxMhz = 5250 }; pboEnvelope = @{ fmaxMhz = 5250; fmaxSteppedDown = `$false } }
+    R9800Boost  = Get-FmaxHandoffConfig -State @{ hardware = @{ cpuName = 'AMD Ryzen 7 9800X3D 8-Core Processor';  isX3d = `$true;  archGeneration = 'Zen5'; ccds = 1; physicalCores = 8;  initialFmaxMhz = 5450 }; pboEnvelope = @{ fmaxMhz = 5450; fmaxSteppedDown = `$false } }
+}
+"@
+    $fmMat = & ([scriptblock]::Create($fmaxMatrixScript)) $cfgV330
+    Assert-True (
+        (-not $fmMat.R9950Boost.Enabled) -and $fmMat.R9950Boost.Reason -eq 'dual_ccd_x3d_asymmetric_ceiling' -and
+        (-not $fmMat.R9950Stock.Enabled) -and $fmMat.R9950Stock.Reason -eq 'dual_ccd_x3d_asymmetric_ceiling' -and
+        $fmMat.R9700Stock.Enabled -and $fmMat.R9700Stock.ClampMhz -eq 3800 -and $fmMat.R9700Stock.OriginalFmaxMhz -eq 5550 -and
+        (-not $fmMat.R9700Boost.Enabled) -and $fmMat.R9700Boost.Reason -eq 'pbo_boost_override_protected' -and
+        $fmMat.R9800Stock.Enabled -and $fmMat.R9800Stock.ClampMhz -eq 3800 -and
+        (-not $fmMat.R9800Boost.Enabled) -and $fmMat.R9800Boost.Reason -eq 'pbo_boost_override_protected'
+    ) "v3.3.0 Guardrail #2 Get-FmaxHandoffConfig skips Dual-CCD X3D (9950X3D @ 5950 & 5750) and +200 MHz PBO boost (9700X @ 5750, 9800X3D @ 5450), while enabling stock symmetric Zen 5 (9700X @ 5550, 9800X3D @ 5250)"
+
+    # 13. Guardrail #3 Stale tuning_service_guard.json power-cut self-heal in generated Invoke-BootProfileSafe.ps1 & Invoke-SelfHealStaleTuningGuardIfIdle
+    $g3BootDir = Join-Path $simV330Root 'guard3_boot_heal'
+    New-Item -ItemType Directory -Force -Path $g3BootDir | Out-Null
+    $g3BootAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts\Install-BootOverclock.ps1'), [ref]$null, [ref]$null)
+    $g3WrFn = $g3BootAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-SafeBootWrapper' }, $true)
+    $g3Apply = Join-Path $g3BootDir 'Dummy-Apply.ps1'
+    $g3Wrap  = Join-Path $g3BootDir 'Invoke-BootProfileSafe.ps1'
+    $g3Guard = Join-Path $g3BootDir 'boot_apply_guard.json'
+    $g3Log   = Join-Path $g3BootDir 'boot_apply.log'
+    $g3StatePath = Join-Path $g3BootDir 'state.json'
+    $g3TuningGuard = Join-Path $g3BootDir 'tuning_service_guard.json'
+    Set-Content -Path $g3Apply -Value 'exit 0' -Encoding utf8NoBOM
+    & ([scriptblock]::Create($g3WrFn.Extent.Text + "`nWrite-SafeBootWrapper -TargetWrapperPath `$args[0] -TargetApplyScript `$args[1] -TargetGuardPath `$args[2] -TargetLogPath `$args[3] -WindowMinutes 1")) $g3Wrap $g3Apply $g3Guard $g3Log
+    $g3WrapTxt = (Get-Content -Path $g3Wrap -Raw) -replace '\$guardSec\s*=\s*60', '$guardSec = 0'
+    Set-Content -Path $g3Wrap -Value $g3WrapTxt -Encoding utf8NoBOM
+
+    # 13a: state.json = RUNNING (<24h) -> Invoke-BootProfileSafe.ps1 exits early and leaves tuning_service_guard.json intact
+    Save-JsonAtomic -Path $g3StatePath -Data ([ordered]@{ status = 'RUNNING'; updatedUtc = [DateTime]::UtcNow.ToString('O') })
+    Save-JsonAtomic -Path $g3TuningGuard -Data ([ordered]@{ active = $true; vcacheExisted = $true; vcacheWasRunning = $true; powerSchemeGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'; origCpMinCoresAc = 100; origCpMinCores1Ac = 0; originalFmaxMhz = $null })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $g3Wrap -SkipSystemTaskCheck -SkipEventLogForensics -DryRunGuardRestore *> $null
+    $g3RunningKept = Test-Path -Path $g3TuningGuard
+
+    # 13b: state.json = PAUSED -> Invoke-BootProfileSafe.ps1 self-heals guard, logs recovery, and deletes tuning_service_guard.json
+    Save-JsonAtomic -Path $g3StatePath -Data ([ordered]@{ status = 'PAUSED'; updatedUtc = [DateTime]::UtcNow.ToString('O') })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $g3Wrap -SkipSystemTaskCheck -SkipEventLogForensics -DryRunGuardRestore *> $null
+    $g3PausedDeleted = -not (Test-Path -Path $g3TuningGuard)
+    $g3LogTxt1 = if (Test-Path -Path $g3Log) { Get-Content -Path $g3Log -Raw } else { '' }
+    $g3LoggedHealed = ($g3LogTxt1 -match 'Self-healed stale tuning_service_guard\.json' -and $g3LogTxt1 -match 'parkingRestored=True' -and $g3LogTxt1 -match 'amd3dvcacheSvcStarted=True')
+
+    # 13c: Failed restore (non-existent scheme GUID without DryRun) preserves tuning_service_guard.json intact
+    Save-JsonAtomic -Path $g3TuningGuard -Data ([ordered]@{ active = $true; vcacheExisted = $false; vcacheWasRunning = $false; powerSchemeGuid = '00000000-0000-0000-0000-000000000000'; origCpMinCoresAc = 100; origCpMinCores1Ac = 0; originalFmaxMhz = $null })
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $g3Wrap -SkipSystemTaskCheck -SkipEventLogForensics *> $null
+    $g3FailPreserved = Test-Path -Path $g3TuningGuard
+    $g3LogTxt2 = if (Test-Path -Path $g3Log) { Get-Content -Path $g3Log -Raw } else { '' }
+    $g3LoggedFail = ($g3LogTxt2 -match 'restore partially failed.*keeping guard file intact')
+
+    # 13d: Invoke-SelfHealStaleTuningGuardIfIdle respects RUNNING state and heals PAUSED/missing state
+    $g3IdleDir = Join-Path $simV330Root 'guard3_idle_heal'
+    $g3IdleCfg = Get-UndervoltConfig -ProfileName Standard -RuntimeRootOverride $g3IdleDir
+    Initialize-WorkingDirectories -Config $g3IdleCfg
+    $g3IdleSnap = Suspend-TuningInterferenceGuard -Config $g3IdleCfg -DryRun -MockVcacheExisted $true -MockVcacheRunning $true -MockCpMinCoresAc 100 -MockCpMinCores1Ac 0
+    Save-JsonAtomic -Path $g3IdleCfg.Paths.StateFile -Data ([ordered]@{ status = 'RUNNING'; updatedUtc = [DateTime]::UtcNow.ToString('O') })
+    $healWhileRun = Invoke-SelfHealStaleTuningGuardIfIdle -Config $g3IdleCfg -DryRun
+    $stillPresentWhileRun = Test-Path -Path $g3IdleSnap.GuardPath
+    Save-JsonAtomic -Path $g3IdleCfg.Paths.StateFile -Data ([ordered]@{ status = 'PAUSED'; updatedUtc = [DateTime]::UtcNow.ToString('O') })
+    $healWhilePaused = Invoke-SelfHealStaleTuningGuardIfIdle -Config $g3IdleCfg -DryRun
+    $removedWhilePaused = -not (Test-Path -Path $g3IdleSnap.GuardPath)
+
+    Assert-True (
+        $g3RunningKept -and $g3PausedDeleted -and $g3LoggedHealed -and $g3FailPreserved -and $g3LoggedFail -and
+        ($null -eq $healWhileRun) -and $stillPresentWhileRun -and
+        ($null -ne $healWhilePaused) -and $healWhilePaused.HadGuard -and $healWhilePaused.Restored -and $removedWhilePaused
+    ) "v3.3.0 Guardrail #3 Invoke-BootProfileSafe.ps1 & Invoke-SelfHealStaleTuningGuardIfIdle skip RUNNING runs, self-heal & delete stale guard when PAUSED, and preserve guard intact on partial failure"
+
+    # 14. Guardrail #4 Get-CurveShaperPerCoreCeilingCap dual pre-backoff/post-backoff invariants & strict negative failedOffsets filtering
+    $g4TightRawCores = [ordered]@{ '0' = @{ finalRecommendedCo = -17; failedOffsets = @(-19) }; '1' = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $g4CapTight = Get-CurveShaperPerCoreCeilingCap -Cores $g4TightRawCores -SafetyBufferCo 3 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4HighBufCores = [ordered]@{ '0' = @{ finalRecommendedCo = -14; failedOffsets = @(-24) }; '1' = @{ finalRecommendedCo = -28; failedOffsets = @() } }
+    $g4CapHighBuf = Get-CurveShaperPerCoreCeilingCap -Cores $g4HighBufCores -SafetyBufferCo 5 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4LowBufCores = [ordered]@{ '0' = @{ finalRecommendedCo = -14; failedOffsets = @(-21) }; '1' = @{ finalRecommendedCo = -28; failedOffsets = @() } }
+    $g4CapLowBuf = Get-CurveShaperPerCoreCeilingCap -Cores $g4LowBufCores -SafetyBufferCo 2 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4CleanEmptyCores = [ordered]@{ '0' = @{ finalRecommendedCo = -30; failedOffsets = @() }; '1' = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $g4CapCleanEmpty = Get-CurveShaperPerCoreCeilingCap -Cores $g4CleanEmptyCores -SafetyBufferCo 3 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4NonNegFailCores = [ordered]@{ '0' = @{ finalRecommendedCo = -10; failedOffsets = @(0, -25) }; '1' = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $g4CapNonNegFail = Get-CurveShaperPerCoreCeilingCap -Cores $g4NonNegFailCores -SafetyBufferCo 3 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4QuantZeroCores = [ordered]@{ '0' = @{ finalRecommendedCo = -14; failedOffsets = @(-20) }; '1' = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $g4CapQuantZero = Get-CurveShaperPerCoreCeilingCap -Cores $g4QuantZeroCores -SafetyBufferCo 3 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    $g4ZeroFinalCores = [ordered]@{ '0' = @{ finalRecommendedCo = 0; failedOffsets = @(-5) }; '1' = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $g4CapZeroFinal = Get-CurveShaperPerCoreCeilingCap -Cores $g4ZeroFinalCores -SafetyBufferCo 3 -Ccds 2 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    Assert-True (
+        $g4CapTight.EffectiveMaxNegHigh -eq 0 -and $g4CapTight.EffectiveMaxNegMax -eq 0 -and $g4CapTight.EffectiveMaxNegMed -eq -10 -and
+        $g4CapHighBuf.EffectiveMaxNegHigh -eq -7 -and $g4CapHighBuf.EffectiveMaxNegMax -eq -7 -and
+        $g4CapLowBuf.EffectiveMaxNegHigh -eq -6 -and $g4CapLowBuf.EffectiveMaxNegMax -eq -6 -and
+        ($null -eq $g4CapCleanEmpty.LimitingCore) -and $g4CapCleanEmpty.EffectiveMaxNegHigh -eq -6 -and $g4CapCleanEmpty.EffectiveMaxNegMax -eq -6 -and $g4CapCleanEmpty.EffectiveMaxNegMed -eq -10 -and
+        $g4CapNonNegFail.EffectiveMaxNegHigh -eq 0 -and $g4CapNonNegFail.EffectiveMaxNegMax -eq 0 -and
+        $g4CapQuantZero.EffectiveMaxNegHigh -eq 0 -and $g4CapQuantZero.EffectiveMaxNegMax -eq 0 -and
+        $g4CapZeroFinal.EffectiveMaxNegHigh -eq 0 -and $g4CapZeroFinal.EffectiveMaxNegMax -eq 0 -and $g4CapZeroFinal.EffectiveMaxNegMed -eq 0
+    ) "v3.3.0 Guardrail #4 Get-CurveShaperPerCoreCeilingCap enforces both live probeCap and post-backoff finalCap (safeBuf>backoff=-7, safeBuf<backoff=-6, 0-yield tight=-1->0 & quantized -5->0), handles empty failedOffsets cleanly (-6/-6/-10), and clamps non-negative failures/finalCo>=0 to 0"
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue

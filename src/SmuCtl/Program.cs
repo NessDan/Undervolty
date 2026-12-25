@@ -84,6 +84,23 @@ internal static class Program
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    private const uint PROCESS_SYNCHRONIZE = 0x00100000;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    private sealed class NativeNonOwningWaitHandle : WaitHandle
+    {
+        public NativeNonOwningWaitHandle(IntPtr nativeHandle)
+        {
+            SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(nativeHandle, ownsHandle: false);
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
     {
@@ -181,7 +198,7 @@ internal static class Program
         var opts = ParseOptions(args.Skip(1).ToArray());
 
         // Commands that do NOT need PawnIO / Administrator privileges
-        if (cmd is "pulse" or "bench" or "run-pinned")
+        if (cmd is "pulse" or "bench" or "run-pinned" or "hold-c0")
         {
             try
             {
@@ -190,6 +207,7 @@ internal static class Program
                     "pulse" => RunPulse(opts),
                     "bench" => RunMicroBench(opts),
                     "run-pinned" => RunPinnedChild(args.Skip(1).ToArray()),
+                    "hold-c0" => RunHoldC0(opts),
                     _ => UnknownCommand(cmd)
                 };
             }
@@ -271,11 +289,11 @@ Commands (require Administrator + PawnIO driver):
   set-co --core <L> --offset <V>         Set single logical core CO offset (with readback verify)
   set-co --map "0:-20,1:-25,..."         Set multiple logical core CO offsets
   set-co --all <V>                       Set all active cores to the same CO offset
-         [--no-verify] [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped]
+         [--no-verify] [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped] [--force-fmax-clamp]
                                          Skip verify / apply volatile FMax soft-landing clamp around CO write
-  isolate-co --core <L> --offset <V> [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped]
+  isolate-co --core <L> --offset <V> [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--keep-clamped] [--force-fmax-clamp]
                                          Set core L to V and all other active cores to 0
-  reset-co [--clamp-fmax <MHz>] [--restore-fmax <MHz>]
+  reset-co [--clamp-fmax <MHz>] [--restore-fmax <MHz>] [--force-fmax-clamp]
                                          Reset all active cores to CO = 0
   set-pbo [--ppt <W>] [--slow <W>] [--stapm <W>] [--tdc <A>] [--edc <A>]
           [--tctl <C>] [--fmax <MHz>] [--scalar <1-10>]
@@ -287,9 +305,13 @@ Commands (no Administrator required):
         [--mode <mixed|cliff>] [--sync-drop]
                                          Low-load / C-state transient & rapid load-drop cliff stresser with checksums
   bench --core <L> [--duration-sec <S>] [--iterations <N>] [--windows <1-5>] [--threads-per-core <1|2>]
+        [--hold-event <name>]
                                          Deterministic per-core micro-benchmark with PDH ops_per_APERF clock-stretch checks
-  bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>]
+  bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>] [--hold-event <name>]
                                          Simultaneous multi-core deterministic benchmark across all physical cores
+  hold-c0 --cores <0|0,1,...|all> --event <name> [--exit-event <name>] [--ready-event <name>]
+          [--parent-pid <pid>] [--max-sec <1..180>] [--threads-per-core <1|2>]
+                                         Pinned user-mode C0 warm-handoff bridge preventing C6 VRM cliffs across transitions
   run-pinned --mask <decOrHex> --exe <path> [--cwd <dir>] [-- <child args...>]
                                          Launch child process inheriting exact CPU affinity from instruction 0
 """);
@@ -1545,13 +1567,39 @@ Commands (no Administrator required):
         return ApplyAndVerifyCoTargets(cpu, cores, targets, verify, opts);
     }
 
-    private static bool IsFmaxClampAllowedOnCpu(Cpu cpu)
+    private static bool IsFmaxClampAllowedOnCpu(Cpu cpu, List<CoreDescriptor>? cores, Dictionary<string, string>? opts, out string skipNote)
     {
         string cpuName = cpu.info.cpuName?.Trim() ?? string.Empty;
         bool isX3d = cpuName.Contains("X3D", StringComparison.OrdinalIgnoreCase);
         bool isZen5OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH;
-        // Zen 4 7000X3D (7800X3D/7900X3D/7950X3D) locks FMax SMU mailbox; Zen 5 9000X3D & non-X3D allow volatile FMax clamp
-        return !(isX3d && !isZen5OrNewer);
+
+        // Zen 4 7000X3D (7800X3D/7900X3D/7950X3D) locks FMax SMU mailbox unconditionally
+        if (isX3d && !isZen5OrNewer)
+        {
+            skipNote = "skipped_locked_7000x3d";
+            return false;
+        }
+
+        bool forceClamp = opts != null && opts.TryGetValue("force-fmax-clamp", out string? fc) &&
+            !string.Equals(fc, "false", StringComparison.OrdinalIgnoreCase);
+
+        int activeCcds = (cores != null && cores.Count > 0)
+            ? cores.Select(c => c.Ccd).Distinct().Count()
+            : (int)Math.Max(1u, cpu.info.topology.ccds);
+        int activeCoreCount = (cores != null && cores.Count > 0)
+            ? cores.Count
+            : (int)Math.Max(1u, cpu.info.topology.cores);
+
+        // Dual-CCD X3D (9900X3D/9950X3D) has asymmetric CCD0/CCD1 boost ceilings; global SetFMax can flatten
+        // CCD ceilings or clobber BIOS +200 MHz PBO override unless explicitly forced via --force-fmax-clamp.
+        if (isX3d && (activeCcds >= 2 || activeCoreCount > 8) && !forceClamp)
+        {
+            skipNote = "skipped_dual_ccd_x3d";
+            return false;
+        }
+
+        skipNote = string.Empty;
+        return true;
     }
 
     private sealed class FmaxClampScope : IDisposable
@@ -1568,7 +1616,7 @@ Commands (no Administrator required):
         public bool RestoreMismatch { get; private set; }
         public string Note { get; }
 
-        public FmaxClampScope(Cpu cpu, Dictionary<string, string>? opts)
+        public FmaxClampScope(Cpu cpu, Dictionary<string, string>? opts, List<CoreDescriptor>? cores = null)
         {
             _cpu = cpu;
             _keepClamped = opts != null && opts.TryGetValue("keep-clamped", out string? kc) &&
@@ -1597,9 +1645,9 @@ Commands (no Administrator required):
                 return;
             }
 
-            if (!IsFmaxClampAllowedOnCpu(cpu))
+            if (!IsFmaxClampAllowedOnCpu(cpu, cores, opts, out string skipNote))
             {
-                Note = "skipped_locked_7000x3d";
+                Note = skipNote;
                 return;
             }
 
@@ -1684,7 +1732,7 @@ Commands (no Administrator required):
     private static int RunResetCo(Cpu cpu, Dictionary<string, string> opts)
     {
         var cores = GetActiveCores(cpu);
-        using var clampScope = new FmaxClampScope(cpu, opts);
+        using var clampScope = new FmaxClampScope(cpu, opts, cores);
 
         // Try fast all-core zero first, then verify per-core
         bool allOk = cpu.SetPsmMarginAllCores(0);
@@ -1717,7 +1765,7 @@ Commands (no Administrator required):
     {
         var results = new List<object>();
         bool allOk = true;
-        FmaxClampScope? ownedClamp = existingClampScope == null ? new FmaxClampScope(cpu, opts) : null;
+        FmaxClampScope? ownedClamp = existingClampScope == null ? new FmaxClampScope(cpu, opts, cores) : null;
         FmaxClampScope activeClamp = existingClampScope ?? ownedClamp!;
 
         try
@@ -2595,6 +2643,9 @@ Commands (no Administrator required):
             pdhReady = false;
         }
 
+        using EventWaitHandle? holdEvent = TryOpenOptionalEvent(opts, "hold-event");
+        bool holdSuspended = false;
+
         Stopwatch sw;
         bool valid = true;
         long completed = 0;
@@ -2612,8 +2663,17 @@ Commands (no Administrator required):
         {
             previousAffinity = PinCurrentThreadToLogicalProcessor(osThread);
             try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { /* best-effort */ }
-            // Short warmup so core ramps to steady peak boost and JIT is completely hot
+            // Initial ~25ms handoff warmup while hold-c0 may still be active, then suspend hold-c0 so warmup & measurement run at 0% interference
             ulong golden = ComputeDeterministicKernel(262144, 4242);
+            if (holdEvent != null)
+            {
+                var handoffSw = Stopwatch.StartNew();
+                while (handoffSw.ElapsedMilliseconds < 25)
+                    _ = ComputeDeterministicKernel(262144, 4242);
+                try { holdEvent.Reset(); holdSuspended = true; } catch { /* best-effort */ }
+            }
+
+            // Clean post-handoff warmup so core ramps to steady peak boost and JIT is completely hot with hold-c0 sleeping at 0% CPU
             int warmupMs = Math.Min(400, durationSec * 200);
             var warmSw = Stopwatch.StartNew();
             while (warmSw.ElapsedMilliseconds < warmupMs)
@@ -2743,6 +2803,14 @@ Commands (no Administrator required):
         }
         finally
         {
+            if (holdEvent != null && holdSuspended)
+            {
+                try { holdEvent.Set(); } catch { /* ignore */ }
+                // Brief 5ms overlap spin so hold-c0 wakes and owns C0 before bench unpins/exits
+                var wakeSw = Stopwatch.StartNew();
+                while (wakeSw.ElapsedMilliseconds < 5)
+                    _ = ComputeDeterministicKernel(16384, 4242);
+            }
             try { Thread.CurrentThread.Priority = previousPriority; } catch { /* ignore */ }
             if (previousAffinity.HasValue)
                 RestoreThreadAffinity(previousAffinity.Value);
@@ -2784,6 +2852,7 @@ Commands (no Administrator required):
             contendedWindows,
             allWindowsContended,
             windowMetrics,
+            holdEventHandedOff = holdSuspended,
             checksumValid = valid
         });
         return valid ? 0 : 42;
@@ -2794,6 +2863,9 @@ Commands (no Administrator required):
         int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 1, 120) : 5;
         int coreCount = coreMap.Count;
         int warmupMs = Math.Min(350, durationSec * 150);
+        using EventWaitHandle? holdEvent = TryOpenOptionalEvent(opts, "hold-event");
+        int holdSuspendedFlag = 0;
+        int holdReArmedFlag = 0;
 
         // Compute deterministic golden checksum once on the coordinator thread
         ulong golden = ComputeDeterministicKernel(262144, 4242);
@@ -2807,6 +2879,7 @@ Commands (no Administrator required):
             workerValid[i] = true;
         }
 
+        using var handoffReady = new CountdownEvent(coreCount);
         using var readyEvent = new CountdownEvent(coreCount);
         using var startGate = new ManualResetEventSlim(false);
         var sw = new Stopwatch();
@@ -2818,6 +2891,7 @@ Commands (no Administrator required):
             int threadId = osThreads[i];
             threads[i] = new Thread(() =>
             {
+                bool handoffSignaled = false;
                 bool signaled = false;
                 Thread.BeginThreadAffinity();
                 GROUP_AFFINITY? previousAffinity = null;
@@ -2825,7 +2899,17 @@ Commands (no Administrator required):
                 {
                     previousAffinity = PinCurrentThreadToLogicalProcessor(threadId);
 
-                    // Brief warmup to bring all cores up to sustained all-core boost
+                    // Initial ~25ms handoff warmup so all cores own C0 before hold-c0 is suspended
+                    if (holdEvent != null)
+                    {
+                        var hSw = Stopwatch.StartNew();
+                        while (hSw.ElapsedMilliseconds < 25)
+                            _ = ComputeDeterministicKernel(262144, 4242);
+                    }
+                    handoffReady.Signal();
+                    handoffSignaled = true;
+
+                    // Brief warmup to bring all cores up to sustained all-core boost with hold-c0 asleep at 0% CPU
                     var warmSw = Stopwatch.StartNew();
                     while (warmSw.ElapsedMilliseconds < warmupMs)
                         _ = ComputeDeterministicKernel(262144, 4242);
@@ -2855,9 +2939,21 @@ Commands (no Administrator required):
                 }
                 finally
                 {
+                    if (holdEvent != null && Volatile.Read(ref holdSuspendedFlag) == 1)
+                    {
+                        if (Interlocked.Exchange(ref holdReArmedFlag, 1) == 0)
+                        {
+                            try { holdEvent.Set(); } catch { /* ignore */ }
+                        }
+                        var wakeSw = Stopwatch.StartNew();
+                        while (wakeSw.ElapsedMilliseconds < 5)
+                            _ = ComputeDeterministicKernel(16384, 4242);
+                    }
                     if (previousAffinity.HasValue)
                         RestoreThreadAffinity(previousAffinity.Value);
                     Thread.EndThreadAffinity();
+                    if (!handoffSignaled)
+                        handoffReady.Signal();
                     if (!signaled)
                         readyEvent.Signal();
                 }
@@ -2869,12 +2965,33 @@ Commands (no Administrator required):
             threads[i].Start();
         }
 
-        readyEvent.Wait();
-        sw.Start();
-        startGate.Set();
+        try
+        {
+            handoffReady.Wait();
+            if (holdEvent != null)
+            {
+                try
+                {
+                    holdEvent.Reset();
+                    Volatile.Write(ref holdSuspendedFlag, 1);
+                }
+                catch { /* best-effort */ }
+            }
 
-        for (int i = 0; i < coreCount; i++)
-            threads[i].Join();
+            readyEvent.Wait();
+            sw.Start();
+            startGate.Set();
+
+            for (int i = 0; i < coreCount; i++)
+                threads[i].Join();
+        }
+        finally
+        {
+            if (holdEvent != null && Volatile.Read(ref holdSuspendedFlag) == 1 && Interlocked.Exchange(ref holdReArmedFlag, 1) == 0)
+            {
+                try { holdEvent.Set(); } catch { /* ignore */ }
+            }
+        }
 
         sw.Stop();
 
@@ -2899,9 +3016,390 @@ Commands (no Administrator required):
             elapsedSec = Math.Round(elapsedSec, 4),
             totalScoreOpsPerSec,
             perCoreOpsPerSec,
+            holdEventHandedOff = (Volatile.Read(ref holdSuspendedFlag) == 1),
             checksumValid
         });
         return checksumValid ? 0 : 42;
+    }
+
+    private static EventWaitHandle? TryOpenOptionalEvent(Dictionary<string, string> opts, string optName)
+    {
+        if (!opts.TryGetValue(optName, out string? evName) || string.IsNullOrWhiteSpace(evName))
+            return null;
+        try
+        {
+            return EventWaitHandle.OpenExisting(evName.Trim());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsParentProcessDead(IntPtr hParent, int parentPid)
+    {
+        if (parentPid <= 0)
+            return false;
+        if (hParent != IntPtr.Zero)
+            return WaitForSingleObject(hParent, 0) == WAIT_OBJECT_0;
+        try
+        {
+            using var p = Process.GetProcessById(parentPid);
+            return p.HasExited;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Non-elevated pinned user-mode C0 warm-handoff spin bridge.
+    /// Keeps target physical core(s) awake in C0 with a light register-only ALU loop while --event is signaled
+    /// (preventing C6 sleep and VRM voltage cliffs across SMU CO writes and stress-worker transitions),
+    /// and sleeps at 0.000% CPU via WaitHandle.WaitAny while --event is reset.
+    /// </summary>
+    private static int RunHoldC0(Dictionary<string, string> opts)
+    {
+        if (!TryParseThreadsPerCoreOverride(opts, out int? threadsPerCoreOverride))
+            return 3;
+
+        if (!opts.TryGetValue("cores", out string? coresSpec) || string.IsNullOrWhiteSpace(coresSpec))
+        {
+            EmitError("INVALID_ARG", "hold-c0 requires --cores <0|0,1,...|all>.");
+            return 3;
+        }
+        if (!opts.TryGetValue("event", out string? eventName) || string.IsNullOrWhiteSpace(eventName))
+        {
+            EmitError("INVALID_ARG", "hold-c0 requires --event <name>.");
+            return 3;
+        }
+
+        var (coreMap, detectedTpc) = GetOsPhysicalCoreMap(threadsPerCoreOverride);
+        var targetCores = new List<int>();
+        string trimmedCores = coresSpec.Trim();
+        if (string.Equals(trimmedCores, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            for (int c = 0; c < coreMap.Count; c++)
+                targetCores.Add(c);
+        }
+        else
+        {
+            var seen = new HashSet<int>();
+            foreach (string tok in trimmedCores.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!int.TryParse(tok.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int cIdx))
+                {
+                    EmitError("INVALID_ARG", $"Invalid core index '{tok}' in --cores '{coresSpec}'.");
+                    return 3;
+                }
+                if (cIdx < 0 || cIdx >= coreMap.Count)
+                {
+                    EmitError("INVALID_CORE", $"Core index {cIdx} out of range [0..{coreMap.Count - 1}].");
+                    return 4;
+                }
+                if (seen.Add(cIdx))
+                    targetCores.Add(cIdx);
+            }
+            targetCores.Sort();
+        }
+
+        if (targetCores.Count == 0)
+        {
+            EmitError("INVALID_ARG", "hold-c0 resolved zero target cores.");
+            return 3;
+        }
+
+        int maxSec = 120;
+        if (opts.TryGetValue("max-sec", out string? maxStr) &&
+            int.TryParse(maxStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMax))
+        {
+            maxSec = Math.Clamp(parsedMax, 1, 180);
+        }
+
+        int parentPid = 0;
+        if (opts.TryGetValue("parent-pid", out string? ppStr) && !string.IsNullOrWhiteSpace(ppStr))
+        {
+            if (!int.TryParse(ppStr.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parentPid) || parentPid <= 0)
+            {
+                EmitError("INVALID_ARG", $"Invalid --parent-pid value '{ppStr}'.");
+                return 3;
+            }
+        }
+
+        EventWaitHandle holdEvent;
+        try
+        {
+            holdEvent = EventWaitHandle.OpenExisting(eventName.Trim());
+        }
+        catch (Exception ex)
+        {
+            EmitError("EVENT_OPEN_FAILED", $"Could not open --event '{eventName}': {ex.Message}");
+            return 5;
+        }
+
+        EventWaitHandle? exitEvent = null;
+        EventWaitHandle? readyEvent = null;
+        IntPtr hParent = IntPtr.Zero;
+        NativeNonOwningWaitHandle? parentWaitHandle = null;
+
+        try
+        {
+            if (opts.TryGetValue("exit-event", out string? exitEvName) && !string.IsNullOrWhiteSpace(exitEvName))
+            {
+                try
+                {
+                    exitEvent = EventWaitHandle.OpenExisting(exitEvName.Trim());
+                }
+                catch (Exception ex)
+                {
+                    EmitError("EVENT_OPEN_FAILED", $"Could not open --exit-event '{exitEvName}': {ex.Message}");
+                    return 5;
+                }
+            }
+
+            if (opts.TryGetValue("ready-event", out string? readyEvName) && !string.IsNullOrWhiteSpace(readyEvName))
+            {
+                try
+                {
+                    readyEvent = EventWaitHandle.OpenExisting(readyEvName.Trim());
+                }
+                catch (Exception ex)
+                {
+                    EmitError("EVENT_OPEN_FAILED", $"Could not open --ready-event '{readyEvName}': {ex.Message}");
+                    return 5;
+                }
+            }
+
+            if (parentPid > 0)
+            {
+                hParent = OpenProcess(PROCESS_SYNCHRONIZE, false, parentPid);
+                if (hParent == IntPtr.Zero)
+                {
+                    int winErr = Marshal.GetLastWin32Error();
+                    if (winErr == 87 || IsParentProcessDead(IntPtr.Zero, parentPid))
+                    {
+                        EmitJson(new
+                        {
+                            ok = true,
+                            command = "hold-c0",
+                            cores = targetCores,
+                            threadsPerCore = detectedTpc,
+                            exitReason = "parent_already_exited",
+                            elapsedSec = 0.0
+                        });
+                        return 0;
+                    }
+                }
+                else
+                {
+                    if (WaitForSingleObject(hParent, 0) == WAIT_OBJECT_0)
+                    {
+                        EmitJson(new
+                        {
+                            ok = true,
+                            command = "hold-c0",
+                            cores = targetCores,
+                            threadsPerCore = detectedTpc,
+                            exitReason = "parent_already_exited",
+                            elapsedSec = 0.0
+                        });
+                        return 0;
+                    }
+                    parentWaitHandle = new NativeNonOwningWaitHandle(hParent);
+                }
+            }
+
+            var waitList = new List<WaitHandle>(3);
+            int exitHandleIdx = -1;
+            int parentHandleIdx = -1;
+            if (exitEvent != null)
+            {
+                exitHandleIdx = waitList.Count;
+                waitList.Add(exitEvent);
+            }
+            if (parentWaitHandle != null)
+            {
+                parentHandleIdx = waitList.Count;
+                waitList.Add(parentWaitHandle);
+            }
+            waitList.Add(holdEvent);
+            WaitHandle[] waitHandles = waitList.ToArray();
+
+            int workerCount = targetCores.Count;
+            var osThreads = new int[workerCount];
+            var sinks = new ulong[workerCount];
+            for (int i = 0; i < workerCount; i++)
+                osThreads[i] = coreMap[targetCores[i]][0];
+
+            using var pinnedReady = new CountdownEvent(workerCount);
+            var totalSw = Stopwatch.StartNew();
+            long checkIntervalTicks = Math.Max(1L, Stopwatch.Frequency / 500L); // ~2ms
+            int stopAll = 0;
+            string exitReason = "exit_event";
+            object reasonLock = new();
+
+            void SignalStop(string reason)
+            {
+                if (Interlocked.Exchange(ref stopAll, 1) == 0)
+                {
+                    lock (reasonLock)
+                    {
+                        exitReason = reason;
+                    }
+                }
+            }
+
+            var threads = new Thread[workerCount];
+            for (int i = 0; i < workerCount; i++)
+            {
+                int idx = i;
+                int osTid = osThreads[i];
+                threads[i] = new Thread(() =>
+                {
+                    bool signaledPinned = false;
+                    Thread.BeginThreadAffinity();
+                    GROUP_AFFINITY? prevAff = null;
+                    ThreadPriority prevPrio = Thread.CurrentThread.Priority;
+                    ulong acc = 0x9E3779B97F4A7C15UL ^ unchecked((ulong)(uint)(idx + 1));
+                    ulong sink = 0;
+                    try
+                    {
+                        prevAff = PinCurrentThreadToLogicalProcessor(osTid);
+                        try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { /* best-effort */ }
+                        pinnedReady.Signal();
+                        signaledPinned = true;
+
+                        while (Volatile.Read(ref stopAll) == 0)
+                        {
+                            if (exitEvent != null && exitEvent.WaitOne(0))
+                            {
+                                SignalStop("exit_event");
+                                break;
+                            }
+                            if (IsParentProcessDead(hParent, parentPid))
+                            {
+                                SignalStop("parent_exited");
+                                break;
+                            }
+                            if (totalSw.Elapsed.TotalSeconds >= maxSec)
+                            {
+                                SignalStop("max_sec");
+                                break;
+                            }
+
+                            if (holdEvent.WaitOne(0))
+                            {
+                                long nextCheck = Stopwatch.GetTimestamp() + checkIntervalTicks;
+                                while (Volatile.Read(ref stopAll) == 0)
+                                {
+                                    // Pure register-only integer ALU C0 keep-awake loop (no FP/AVX current spike)
+                                    for (int k = 0; k < 4096; k++)
+                                    {
+                                        acc ^= acc << 13;
+                                        acc ^= acc >> 7;
+                                        acc ^= acc << 17;
+                                        acc = unchecked(acc + 0x9E3779B97F4A7C15UL);
+                                    }
+                                    sink ^= acc;
+
+                                    if (Stopwatch.GetTimestamp() >= nextCheck)
+                                    {
+                                        if (exitEvent != null && exitEvent.WaitOne(0))
+                                        {
+                                            SignalStop("exit_event");
+                                            break;
+                                        }
+                                        if (IsParentProcessDead(hParent, parentPid))
+                                        {
+                                            SignalStop("parent_exited");
+                                            break;
+                                        }
+                                        if (totalSw.Elapsed.TotalSeconds >= maxSec)
+                                        {
+                                            SignalStop("max_sec");
+                                            break;
+                                        }
+                                        if (!holdEvent.WaitOne(0))
+                                            break;
+                                        nextCheck = Stopwatch.GetTimestamp() + checkIntervalTicks;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // Suspended: block at 0.000% CPU in 50ms slices, waking instantly on exit/parent-death/resume
+                                int signaled = WaitHandle.WaitAny(waitHandles, 50);
+                                if (signaled == exitHandleIdx && exitHandleIdx >= 0)
+                                {
+                                    SignalStop("exit_event");
+                                    break;
+                                }
+                                if (signaled == parentHandleIdx && parentHandleIdx >= 0)
+                                {
+                                    SignalStop("parent_exited");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        SignalStop("worker_error");
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref sinks[idx], sink);
+                        try { Thread.CurrentThread.Priority = prevPrio; } catch { /* ignore */ }
+                        if (prevAff.HasValue)
+                            RestoreThreadAffinity(prevAff.Value);
+                        Thread.EndThreadAffinity();
+                        if (!signaledPinned)
+                            pinnedReady.Signal();
+                    }
+                })
+                {
+                    IsBackground = false,
+                    Name = $"SmuCtl-HoldC0-{idx}"
+                };
+                threads[i].Start();
+            }
+
+            pinnedReady.Wait();
+            try { readyEvent?.Set(); } catch { /* ignore */ }
+
+            for (int i = 0; i < workerCount; i++)
+                threads[i].Join();
+
+            totalSw.Stop();
+            ulong combinedSink = 0;
+            for (int i = 0; i < workerCount; i++)
+                combinedSink ^= Volatile.Read(ref sinks[i]);
+
+            EmitJson(new
+            {
+                ok = true,
+                command = "hold-c0",
+                cores = targetCores,
+                osThreads,
+                threadsPerCore = detectedTpc,
+                exitReason,
+                elapsedSec = Math.Round(totalSw.Elapsed.TotalSeconds, 4),
+                sinkNonZero = (combinedSink != 0UL)
+            });
+            return 0;
+        }
+        finally
+        {
+            try { parentWaitHandle?.Dispose(); } catch { /* ignore */ }
+            if (hParent != IntPtr.Zero)
+            {
+                try { CloseHandle(hParent); } catch { /* ignore */ }
+            }
+            try { readyEvent?.Dispose(); } catch { /* ignore */ }
+            try { exitEvent?.Dispose(); } catch { /* ignore */ }
+            try { holdEvent.Dispose(); } catch { /* ignore */ }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

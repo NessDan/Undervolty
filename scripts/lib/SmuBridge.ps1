@@ -11,6 +11,8 @@ $script:FmaxHandoffState = @{
     UnsupportedCached = $false
 }
 
+$script:ActiveC0HandoffScopes = [System.Collections.Generic.List[object]]::new()
+
 function Reset-SmuFmaxHandoffCache {
     $script:FmaxHandoffState = @{
         IsClamped         = $false
@@ -49,6 +51,7 @@ function Initialize-SmuSimulation {
         [switch]$CurveShaperLocked,
         [int]$InitialFmaxMhz = 0
     )
+    Stop-AllC0WarmHandoffScopes
     Reset-SmuFmaxHandoffCache
 
     if ($DualCcd -and (-not $PSBoundParameters.ContainsKey('TrueCrashLimits'))) {
@@ -138,7 +141,10 @@ function Initialize-SmuSimulation {
         else { "AMD Ryzen 9 7900X ${coreCount}-Core Processor [SIMULATED]" }
     }
     else {
-        if ($ArchGeneration -eq 'Zen5') { "AMD Ryzen 5 9600X ${coreCount}-Core Processor [SIMULATED]" }
+        if ($ArchGeneration -eq 'Zen5') {
+            if ($coreCount -eq 8) { "AMD Ryzen 7 9700X ${coreCount}-Core Processor [SIMULATED]" }
+            else { "AMD Ryzen 5 9600X ${coreCount}-Core Processor [SIMULATED]" }
+        }
         else { "AMD Ryzen 5 8400F ${coreCount}-Core Processor [SIMULATED]" }
     }
 
@@ -193,6 +199,10 @@ function Initialize-SmuSimulation {
         FmaxClampCount             = 0
         FmaxRestoreCount           = 0
         FmaxClampEvents            = [System.Collections.Generic.List[string]]::new()
+        C0HandoffEnterCount        = 0
+        C0HandoffSuspendCount      = 0
+        C0HandoffResumeCount       = 0
+        C0HandoffActive            = $false
         CurrentPptW                = 88
         CurrentTdcA                = 75
         CurrentEdcA                = 150
@@ -235,8 +245,279 @@ function Convert-SimCurveShaperToSnapshot {
 }
 
 function Disable-SmuSimulation {
+    Stop-AllC0WarmHandoffScopes
     $script:SimState = $null
     Reset-SmuFmaxHandoffCache
+}
+
+function Start-HoldC0WorkerProcess {
+    param(
+        [Parameter(Mandatory)][string]$SmuCtlExe,
+        [Parameter(Mandatory)][string]$CoresArg,
+        [Parameter(Mandatory)][string]$HoldEventName,
+        [Parameter(Mandatory)][string]$ExitEventName,
+        [Parameter(Mandatory)][string]$ReadyEventName,
+        [Parameter(Mandatory)][System.Threading.EventWaitHandle]$ReadyEvent,
+        [int]$MaxSec = 180,
+        [int]$ReadyTimeoutMs = 800
+    )
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $SmuCtlExe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    foreach ($tok in @(
+        'hold-c0',
+        '--cores', $CoresArg,
+        '--event', $HoldEventName,
+        '--exit-event', $ExitEventName,
+        '--ready-event', $ReadyEventName,
+        '--parent-pid', "$PID",
+        '--max-sec', "$MaxSec"
+    )) {
+        $psi.ArgumentList.Add($tok)
+    }
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {
+        return [PSCustomObject]@{ Started = $false; Ready = $false; Process = $null }
+    }
+
+    $ready = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $ReadyTimeoutMs) {
+        if ($ReadyEvent.WaitOne(20)) {
+            $ready = $true
+            break
+        }
+        if ($proc.HasExited) {
+            break
+        }
+    }
+    $sw.Stop()
+
+    if ($proc.HasExited) {
+        try { $proc.Dispose() } catch {}
+        return [PSCustomObject]@{ Started = $false; Ready = $false; Process = $null }
+    }
+    return [PSCustomObject]@{ Started = $true; Ready = $ready; Process = $proc }
+}
+
+function Start-C0WarmHandoffScope {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int[]]$Cores = @(),
+        [switch]$AllCores,
+        [int]$MaxSec = 180
+    )
+    $cfgSafety = Get-Prop $Config 'Safety' $null
+    $enabled = [bool](Get-Prop $cfgSafety 'c0WarmHandoffEnabled' $true)
+    if (-not $enabled) { return $null }
+
+    $coresArg = if ($AllCores -or $Cores.Count -eq 0) {
+        'all'
+    } else {
+        (@($Cores | ForEach-Object { [int]$_ } | Select-Object -Unique | Sort-Object) -join ',')
+    }
+    $effMaxSec = [Math]::Max(1, [Math]::Min(180, $MaxSec))
+    $guid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+
+    if (Test-SmuSimulationActive) {
+        $script:SimState.C0HandoffEnterCount++
+        $script:SimState.C0HandoffActive = $true
+        $simScope = [PSCustomObject]@{
+            Simulated      = $true
+            Active         = $true
+            Suspended      = $false
+            Stopped        = $false
+            CoresArg       = $coresArg
+            MaxSec         = $effMaxSec
+            HoldEventName  = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}"
+            ExitEventName  = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}_exit"
+            ReadyEventName = "Local\UndervoltyC0Hold_SIM_${PID}_${guid}_ready"
+            HoldEvent      = $null
+            ExitEvent      = $null
+            ReadyEvent     = $null
+            Process        = $null
+            SmuCtlExe      = ''
+        }
+        $script:ActiveC0HandoffScopes.Add($simScope)
+        return $simScope
+    }
+
+    $smuExe = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'SmuCtlExe' '')
+    if ([string]::IsNullOrWhiteSpace($smuExe) -or (-not (Test-Path -Path $smuExe))) {
+        return $null
+    }
+
+    $baseName = "Local\UndervoltyC0Hold_${PID}_${guid}"
+    $holdName = $baseName
+    $exitName = "${baseName}_exit"
+    $readyName = "${baseName}_ready"
+
+    $holdEv = $null
+    $exitEv = $null
+    $readyEv = $null
+    try {
+        $holdEv = [System.Threading.EventWaitHandle]::new($true, [System.Threading.EventResetMode]::ManualReset, $holdName)
+        $exitEv = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $exitName)
+        $readyEv = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $readyName)
+
+        $launch = Start-HoldC0WorkerProcess -SmuCtlExe $smuExe -CoresArg $coresArg `
+            -HoldEventName $holdName -ExitEventName $exitName -ReadyEventName $readyName `
+            -ReadyEvent $readyEv -MaxSec $effMaxSec -ReadyTimeoutMs 800
+
+        if (-not $launch.Started -or $null -eq $launch.Process) {
+            try { $holdEv.Dispose() } catch {}
+            try { $exitEv.Dispose() } catch {}
+            try { $readyEv.Dispose() } catch {}
+            return $null
+        }
+
+        $scope = [PSCustomObject]@{
+            Simulated      = $false
+            Active         = $true
+            Suspended      = $false
+            Stopped        = $false
+            CoresArg       = $coresArg
+            MaxSec         = $effMaxSec
+            HoldEventName  = $holdName
+            ExitEventName  = $exitName
+            ReadyEventName = $readyName
+            HoldEvent      = $holdEv
+            ExitEvent      = $exitEv
+            ReadyEvent     = $readyEv
+            Process        = $launch.Process
+            SmuCtlExe      = $smuExe
+        }
+        $script:ActiveC0HandoffScopes.Add($scope)
+        return $scope
+    }
+    catch {
+        if ($null -ne $exitEv) { try { [void]$exitEv.Set() } catch {} }
+        if ($null -ne $holdEv) { try { $holdEv.Dispose() } catch {} }
+        if ($null -ne $exitEv) { try { $exitEv.Dispose() } catch {} }
+        if ($null -ne $readyEv) { try { $readyEv.Dispose() } catch {} }
+        return $null
+    }
+}
+
+function Suspend-C0WarmHandoffScope {
+    param($Scope)
+    if ($null -eq $Scope -or $Scope.Stopped -or $Scope.Suspended) { return }
+    $Scope.Suspended = $true
+    $Scope.Active = $false
+    if ($Scope.Simulated) {
+        if (Test-SmuSimulationActive) {
+            $script:SimState.C0HandoffSuspendCount++
+            $script:SimState.C0HandoffActive = $false
+        }
+        return
+    }
+    if ($null -ne $Scope.HoldEvent) {
+        try { [void]$Scope.HoldEvent.Reset() } catch {}
+    }
+}
+
+function Resume-C0WarmHandoffScope {
+    param(
+        $Scope,
+        [int]$SettleMs = 20
+    )
+    if ($null -eq $Scope -or $Scope.Stopped) { return }
+    $wasSuspended = [bool]$Scope.Suspended
+    $Scope.Suspended = $false
+    $Scope.Active = $true
+
+    if ($Scope.Simulated) {
+        if ($wasSuspended -and (Test-SmuSimulationActive)) {
+            $script:SimState.C0HandoffResumeCount++
+            $script:SimState.C0HandoffActive = $true
+        }
+        elseif (Test-SmuSimulationActive) {
+            $script:SimState.C0HandoffActive = $true
+        }
+        return
+    }
+
+    if ($null -ne $Scope.HoldEvent) {
+        try { [void]$Scope.HoldEvent.Set() } catch {}
+    }
+
+    # If the hold-c0 helper exited during a long (>180s) stage, respawn seamlessly while keeping the same named events
+    $needsRespawn = ($null -eq $Scope.Process)
+    if (-not $needsRespawn) {
+        try { $needsRespawn = [bool]$Scope.Process.HasExited } catch { $needsRespawn = $true }
+    }
+    if ($needsRespawn -and (-not [string]::IsNullOrWhiteSpace($Scope.SmuCtlExe)) -and (Test-Path -Path $Scope.SmuCtlExe)) {
+        if ($null -ne $Scope.Process) {
+            try { $Scope.Process.Dispose() } catch {}
+            $Scope.Process = $null
+        }
+        try { if ($null -ne $Scope.ExitEvent) { [void]$Scope.ExitEvent.Reset() } } catch {}
+        try { if ($null -ne $Scope.ReadyEvent) { [void]$Scope.ReadyEvent.Reset() } } catch {}
+        try {
+            $reLaunch = Start-HoldC0WorkerProcess -SmuCtlExe $Scope.SmuCtlExe -CoresArg $Scope.CoresArg `
+                -HoldEventName $Scope.HoldEventName -ExitEventName $Scope.ExitEventName -ReadyEventName $Scope.ReadyEventName `
+                -ReadyEvent $Scope.ReadyEvent -MaxSec $Scope.MaxSec -ReadyTimeoutMs 800
+            if ($reLaunch.Started) {
+                $Scope.Process = $reLaunch.Process
+            }
+        } catch {}
+    }
+
+    if ($SettleMs -gt 0) {
+        Start-Sleep -Milliseconds $SettleMs
+    }
+}
+
+function Stop-C0WarmHandoffScope {
+    param($Scope)
+    if ($null -eq $Scope) { return }
+    [void]$script:ActiveC0HandoffScopes.Remove($Scope)
+    if ($Scope.Stopped) { return }
+    $Scope.Stopped = $true
+    $Scope.Active = $false
+    $Scope.Suspended = $false
+
+    if ($Scope.Simulated) {
+        if (Test-SmuSimulationActive) {
+            $script:SimState.C0HandoffActive = $false
+        }
+        return
+    }
+
+    if ($null -ne $Scope.ExitEvent) {
+        try { [void]$Scope.ExitEvent.Set() } catch {}
+    }
+    if ($null -ne $Scope.HoldEvent) {
+        try { [void]$Scope.HoldEvent.Reset() } catch {}
+    }
+
+    if ($null -ne $Scope.Process) {
+        try {
+            if (-not $Scope.Process.HasExited) {
+                if (-not $Scope.Process.WaitForExit(300)) {
+                    $Scope.Process.Kill($true)
+                    $Scope.Process.WaitForExit(1000) | Out-Null
+                }
+            }
+        } catch {}
+        try { $Scope.Process.Dispose() } catch {}
+        $Scope.Process = $null
+    }
+
+    if ($null -ne $Scope.ReadyEvent) { try { $Scope.ReadyEvent.Dispose() } catch {}; $Scope.ReadyEvent = $null }
+    if ($null -ne $Scope.ExitEvent)  { try { $Scope.ExitEvent.Dispose() } catch {};  $Scope.ExitEvent = $null }
+    if ($null -ne $Scope.HoldEvent)  { try { $Scope.HoldEvent.Dispose() } catch {};  $Scope.HoldEvent = $null }
+}
+
+function Stop-AllC0WarmHandoffScopes {
+    if ($null -eq $script:ActiveC0HandoffScopes -or $script:ActiveC0HandoffScopes.Count -eq 0) { return }
+    $snapshot = @($script:ActiveC0HandoffScopes.ToArray())
+    foreach ($sc in $snapshot) {
+        try { Stop-C0WarmHandoffScope -Scope $sc } catch {}
+    }
+    $script:ActiveC0HandoffScopes.Clear()
 }
 
 function Test-SmuSimulationActive {
@@ -463,7 +744,7 @@ function Sync-SmuFmaxClampResult {
 
     $note = [string](Get-Prop $fc 'note' '')
     $mismatch = [bool](Get-Prop $fc 'restoreMismatch' $false)
-    if ($note -eq 'smu_rejected' -or $mismatch) {
+    if ($note -in @('smu_rejected', 'skipped_dual_ccd_x3d', 'skipped_locked_7000x3d') -or $mismatch) {
         $script:FmaxHandoffState['UnsupportedCached'] = $true
     }
 
@@ -493,7 +774,8 @@ function Set-SmuCoIsolate {
         [Parameter(Mandatory)][int]$Offset,
         [int]$ClampFmaxMhz = 0,
         [int]$RestoreFmaxMhz = 0,
-        [switch]$KeepClamped
+        [switch]$KeepClamped,
+        [switch]$ForceFmaxClamp
     )
     $effectiveRestore = if ($KeepClamped) {
         0
@@ -506,7 +788,8 @@ function Set-SmuCoIsolate {
     }
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
-        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        $isDualCcdX3d = ($s.IsX3d -and ($s.Ccds -ge 2 -or $s.CoreCount -gt 8))
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5')) -and ((-not $isDualCcdX3d) -or $ForceFmaxClamp)
         if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
             $prevFm = [int]$s.CurrentFmaxMhz
             $s.FmaxClampCount++
@@ -544,6 +827,7 @@ function Set-SmuCoIsolate {
             $argsList.Add('--clamp-fmax')
             $argsList.Add("$ClampFmaxMhz")
             if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+            if ($ForceFmaxClamp) { $argsList.Add('--force-fmax-clamp') }
         }
         if ($effectiveRestore -gt 0) {
             $argsList.Add('--restore-fmax')
@@ -564,7 +848,8 @@ function Set-SmuCoMap {
         [Parameter(Mandatory)][System.Collections.IDictionary]$OffsetMap,
         [int]$ClampFmaxMhz = 0,
         [int]$RestoreFmaxMhz = 0,
-        [switch]$KeepClamped
+        [switch]$KeepClamped,
+        [switch]$ForceFmaxClamp
     )
     $effectiveRestore = if ($KeepClamped) {
         0
@@ -577,7 +862,8 @@ function Set-SmuCoMap {
     }
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
-        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        $isDualCcdX3d = ($s.IsX3d -and ($s.Ccds -ge 2 -or $s.CoreCount -gt 8))
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5')) -and ((-not $isDualCcdX3d) -or $ForceFmaxClamp)
         if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
             $prevFm = [int]$s.CurrentFmaxMhz
             $s.FmaxClampCount++
@@ -616,6 +902,7 @@ function Set-SmuCoMap {
             $argsList.Add('--clamp-fmax')
             $argsList.Add("$ClampFmaxMhz")
             if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+            if ($ForceFmaxClamp) { $argsList.Add('--force-fmax-clamp') }
         }
         if ($effectiveRestore -gt 0) {
             $argsList.Add('--restore-fmax')
@@ -634,7 +921,8 @@ function Reset-SmuCo {
     param(
         [Parameter(Mandatory)]$Config,
         [int]$ClampFmaxMhz = 0,
-        [int]$RestoreFmaxMhz = 0
+        [int]$RestoreFmaxMhz = 0,
+        [switch]$ForceFmaxClamp
     )
     $effectiveRestore = if ($RestoreFmaxMhz -gt 0) {
         $RestoreFmaxMhz
@@ -645,7 +933,8 @@ function Reset-SmuCo {
     }
     if (Test-SmuSimulationActive) {
         $s = $script:SimState
-        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        $isDualCcdX3d = ($s.IsX3d -and ($s.Ccds -ge 2 -or $s.CoreCount -gt 8))
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5')) -and ((-not $isDualCcdX3d) -or $ForceFmaxClamp)
         if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
             $prevFm = [int]$s.CurrentFmaxMhz
             $s.FmaxClampCount++
@@ -673,6 +962,7 @@ function Reset-SmuCo {
         if ($ClampFmaxMhz -gt 0) {
             $argsList.Add('--clamp-fmax')
             $argsList.Add("$ClampFmaxMhz")
+            if ($ForceFmaxClamp) { $argsList.Add('--force-fmax-clamp') }
         }
         if ($effectiveRestore -gt 0) {
             $argsList.Add('--restore-fmax')
@@ -696,13 +986,33 @@ function Enter-SmuFmaxHandoffClamp {
         [int]$OriginalFmaxMhz = 0,
         [int]$ClampMhz = 3800,
         [bool]$IsX3d = $false,
-        [string]$ArchGeneration = 'Zen5'
+        [string]$ArchGeneration = 'Zen5',
+        [int]$Ccds = 1,
+        [bool]$IsPboBoostActive = $false,
+        [Nullable[bool]]$AllowFmaxClampWithPboBoost = $null,
+        [switch]$ForceFmaxClamp
     )
     if ($ClampMhz -le 0 -or $OriginalFmaxMhz -le $ClampMhz -or $OriginalFmaxMhz -gt 8000) {
         return $false
     }
-    # Zen 4 7000X3D locks SetFMax in SMU; Zen 5 9000X3D and non-X3D allow volatile FMax clamp
+    # Zen 4 7000X3D locks SetFMax in SMU unconditionally
     if ($IsX3d -and ($ArchGeneration -ine 'Zen5')) {
+        return $false
+    }
+    # Asymmetric Dual-CCD X3D (9900X3D/9950X3D) skips global SetFMax by default (uses C0 warm handoff instead)
+    if ((-not $ForceFmaxClamp) -and $IsX3d -and $Ccds -ge 2) {
+        return $false
+    }
+    if ((-not $ForceFmaxClamp) -and (Test-SmuSimulationActive) -and $script:SimState.IsX3d -and ($script:SimState.Ccds -ge 2 -or $script:SimState.CoreCount -gt 8)) {
+        return $false
+    }
+    # Protect BIOS +FMax PBO boost override (+200 MHz etc.) from global SetFMax restore clobber unless explicitly opted in
+    $allowBoostClamp = if ($null -ne $AllowFmaxClampWithPboBoost) {
+        [bool]$AllowFmaxClampWithPboBoost
+    } else {
+        [bool](Get-Prop (Get-Prop $Config 'Safety' $null) 'allowFmaxClampWithPboBoost' $false)
+    }
+    if ((-not $ForceFmaxClamp) -and $IsPboBoostActive -and (-not $allowBoostClamp)) {
         return $false
     }
     if ([bool]$script:FmaxHandoffState['UnsupportedCached']) {

@@ -343,7 +343,8 @@ param(
     [string]`$MockForensicsJsonPath = '',
     [string]`$MockLiveCpuJsonPath = '',
     [string]`$BootTimeUtcOverride = '',
-    [switch]`$SkipEventLogForensics
+    [switch]`$SkipEventLogForensics,
+    [switch]`$DryRunGuardRestore
 )
 
 Set-StrictMode -Version Latest
@@ -357,6 +358,7 @@ Set-StrictMode -Version Latest
 `$alertPath   = Join-Path `$stateDir 'post_crash_alert.json'
 `$statePath   = Join-Path `$stateDir 'state.json'
 `$hbPath      = Join-Path `$stateDir 'active_run.json'
+`$tuningGuardPath = Join-Path `$stateDir 'tuning_service_guard.json'
 `$guardSec    = $($WindowMinutes * 60)
 
 function Get-SafeProp {
@@ -596,6 +598,130 @@ if (-not `$SkipSystemTaskCheck) {
             exit 0
         }
     } catch {}
+}
+
+# 0d. Power-Cut Self-Heal Guard:
+#     Now that we have confirmed no tuning run is actively RUNNING, if a stale state\tuning_service_guard.json
+#     was left behind by a power cut or cancelled run, restore Windows core parking (CPMINCORES / CPMINCORES1),
+#     restart amd3dvcacheSvc (if it was running pre-tune), and restore clamped FMax before deleting the guard file.
+if (Test-Path -Path `$tuningGuardPath) {
+    `$tgData = Read-JsonSafe -Path `$tuningGuardPath -AsHashtable
+    if (`$null -eq `$tgData) {
+        Remove-Item -Path `$tuningGuardPath -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        `$tgVcacheExisted    = [bool](Get-SafeProp `$tgData 'vcacheExisted' `$false)
+        `$tgVcacheWasRunning = [bool](Get-SafeProp `$tgData 'vcacheWasRunning' `$false)
+        `$tgScheme           = [string](Get-SafeProp `$tgData 'powerSchemeGuid' '')
+        if ([string]::IsNullOrWhiteSpace(`$tgScheme)) { `$tgScheme = 'SCHEME_CURRENT' }
+        `$tgCp0              = Get-SafeProp `$tgData 'origCpMinCoresAc' `$null
+        `$tgCp1              = Get-SafeProp `$tgData 'origCpMinCores1Ac' `$null
+        `$tgOrigFmax         = Get-SafeProp `$tgData 'originalFmaxMhz' `$null
+
+        `$tgAnyFail       = `$false
+        `$tgRestoredPower = `$false
+        `$tgSvcStarted    = `$false
+        `$tgFmaxRestored  = `$false
+        `$tgCp0Guid       = '0cc5b647-c1df-4637-891a-dec35c318583'
+        `$tgCp1Guid       = '0cc5b647-c1df-4637-891a-dec35c318584'
+
+        if (`$DryRunGuardRestore) {
+            `$tgRestoredPower = (`$null -ne `$tgCp0) -or (`$null -ne `$tgCp1)
+            `$tgSvcStarted    = (`$tgVcacheExisted -and `$tgVcacheWasRunning)
+            `$tgFmaxRestored  = (`$null -ne `$tgOrigFmax -and [int]`$tgOrigFmax -ge 4000 -and [int]`$tgOrigFmax -le 8000)
+        }
+        else {
+            # 1. Restore Windows Core Parking AC indexes
+            if (`$null -ne `$tgCp0) {
+                try {
+                    `$global:LASTEXITCODE = 0
+                    & powercfg /setacvalueindex `$tgScheme SUB_PROCESSOR `$tgCp0Guid ([int]`$tgCp0) 2>&1 | Out-Null
+                    if (`$LASTEXITCODE -eq 0) { `$tgRestoredPower = `$true }
+                    elseif ([int]`$tgCp0 -lt 100) { `$tgAnyFail = `$true }
+                } catch {
+                    if ([int]`$tgCp0 -lt 100) { `$tgAnyFail = `$true }
+                }
+            }
+            if (`$null -ne `$tgCp1) {
+                try {
+                    `$global:LASTEXITCODE = 0
+                    & powercfg /setacvalueindex `$tgScheme SUB_PROCESSOR `$tgCp1Guid ([int]`$tgCp1) 2>&1 | Out-Null
+                    if (`$LASTEXITCODE -eq 0) { `$tgRestoredPower = `$true }
+                    elseif ([int]`$tgCp1 -lt 100) { `$tgAnyFail = `$true }
+                } catch {
+                    if ([int]`$tgCp1 -lt 100) { `$tgAnyFail = `$true }
+                }
+            }
+            if (`$tgRestoredPower) {
+                try {
+                    `$activeSchemeNow = ''
+                    `$asOut = (& powercfg /getactivescheme 2>&1 | Out-String)
+                    if (`$asOut -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+                        `$activeSchemeNow = `$Matches[1]
+                    }
+                    if (`$tgScheme -eq 'SCHEME_CURRENT' -or [string]::IsNullOrWhiteSpace(`$activeSchemeNow) -or (`$activeSchemeNow -ieq `$tgScheme)) {
+                        & powercfg /setactive `$tgScheme 2>&1 | Out-Null
+                    }
+                } catch {}
+            }
+
+            # 2. Restart amd3dvcacheSvc if it existed and was running pre-tuning
+            if (`$tgVcacheExisted -and `$tgVcacheWasRunning) {
+                try {
+                    `$svcNow = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+                    if (`$null -ne `$svcNow -and [string]`$svcNow.Status -ne 'Running') {
+                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        `$tgSvcStarted = `$true
+                    }
+                } catch {
+                    `$tgAnyFail = `$true
+                }
+            }
+
+            # 3. Safety net: restore originalFmaxMhz if SMU FMax was left clamped (<= 3900 MHz)
+            if (`$null -ne `$tgOrigFmax -and [int]`$tgOrigFmax -ge 4000 -and [int]`$tgOrigFmax -le 8000) {
+                try {
+                    `$applyDir = Split-Path -Path `$applyScript -Parent
+                    `$smuCands = @(
+                        (Join-Path `$applyDir 'SmuCtl\SmuCtl.exe'),
+                        (Join-Path (Split-Path -Path `$applyDir -Parent) 'bin\SmuCtl\SmuCtl.exe')
+                    )
+                    if (-not [string]::IsNullOrWhiteSpace(`$env:ProgramData)) {
+                        `$smuCands += (Join-Path `$env:ProgramData 'Undervolty\SmuCtl\SmuCtl.exe')
+                    }
+                    `$tgSmuExe = ''
+                    foreach (`$sc in `$smuCands) {
+                        if (-not [string]::IsNullOrWhiteSpace(`$sc) -and (Test-Path -Path `$sc)) {
+                            `$tgSmuExe = `$sc
+                            break
+                        }
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace(`$tgSmuExe)) {
+                        `$global:LASTEXITCODE = 0
+                        `$tgInfoRaw = (& `$tgSmuExe info 2>`$null | Out-String).Trim()
+                        if (`$LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace(`$tgInfoRaw))) {
+                            `$tgInfoObj = `$tgInfoRaw | ConvertFrom-Json -ErrorAction Stop
+                            `$curFm = [int](Get-SafeProp (Get-SafeProp `$tgInfoObj 'pbo' `$null) 'fmaxMhz' 0)
+                            if (`$curFm -gt 0 -and `$curFm -le 3900 -and `$curFm -lt [int]`$tgOrigFmax) {
+                                `$global:LASTEXITCODE = 0
+                                & `$tgSmuExe set-pbo --fmax "`$([int]`$tgOrigFmax)" 2>`$null | Out-Null
+                                if (`$LASTEXITCODE -eq 0) { `$tgFmaxRestored = `$true }
+                                else { `$tgAnyFail = `$true }
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+
+        if (-not `$tgAnyFail) {
+            Remove-Item -Path `$tuningGuardPath -Force -ErrorAction SilentlyContinue
+            Write-BootLog -Level 'INFO' -Message "Self-healed stale tuning_service_guard.json (parkingRestored=`$tgRestoredPower, amd3dvcacheSvcStarted=`$tgSvcStarted, fmaxRestored=`$tgFmaxRestored)."
+        }
+        else {
+            Write-BootLog -Level 'WARN' -Message "Stale tuning_service_guard.json restore partially failed (parkingRestored=`$tgRestoredPower, amd3dvcacheSvcStarted=`$tgSvcStarted, fmaxRestored=`$tgFmaxRestored); keeping guard file intact for next retry."
+        }
+    }
 }
 
 `$metaObj = Read-JsonSafe -Path `$metaPath

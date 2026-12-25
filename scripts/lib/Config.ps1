@@ -258,6 +258,14 @@ function Get-UndervoltConfig {
     }
 
     $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
+    if ($null -ne $raw.safety) {
+        if ($null -eq $raw.safety.PSObject.Properties['c0WarmHandoffEnabled']) {
+            $raw.safety | Add-Member -NotePropertyName 'c0WarmHandoffEnabled' -NotePropertyValue $true -Force
+        }
+        if ($null -eq $raw.safety.PSObject.Properties['allowFmaxClampWithPboBoost']) {
+            $raw.safety | Add-Member -NotePropertyName 'allowFmaxClampWithPboBoost' -NotePropertyValue $false -Force
+        }
+    }
     $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
     $telemetryCfg = Get-Prop $raw 'telemetry' $null
     if ($null -eq $telemetryCfg) {
@@ -2945,4 +2953,52 @@ function Restore-TuningInterferenceGuard {
         OrigCpMinCoresAc  = $origCp0
         OrigCpMinCores1Ac = $origCp1
     }
+}
+
+function Invoke-SelfHealStaleTuningGuardIfIdle {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [switch]$DryRun
+    )
+    $stateDir = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateDir' '')
+    if ([string]::IsNullOrWhiteSpace($stateDir)) { return $null }
+    $guardPath = Join-Path $stateDir 'tuning_service_guard.json'
+    if (-not (Test-Path -Path $guardPath)) { return $null }
+
+    # 1. Never restore while state.json is actively RUNNING
+    $stateFile = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateFile' (Join-Path $stateDir 'state.json'))
+    if (Test-Path -Path $stateFile) {
+        $stObj = Read-JsonShared -Path $stateFile
+        if ($null -ne $stObj -and ([string](Get-Prop $stObj 'status' '')) -eq 'RUNNING') {
+            return $null
+        }
+    }
+
+    # 2. Never restore while another live PowerShell tuning PID owns active_run.json
+    $hbPath = Join-Path $stateDir 'active_run.json'
+    if (Test-Path -Path $hbPath) {
+        $hbObj = Read-JsonShared -Path $hbPath
+        if ($null -ne $hbObj) {
+            $hbPid = [int](Get-Prop $hbObj 'pid' 0)
+            if ($hbPid -gt 0 -and $hbPid -ne $PID) {
+                $hbProc = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+                if ($null -ne $hbProc -and $hbProc.ProcessName -imatch '^pwsh|^powershell') {
+                    $hbDt = ConvertFrom-UtcTimestamp -Value (Get-Prop $hbObj 'updatedUtc' $null)
+                    $pidReused = $false
+                    if ($hbDt -gt [DateTime]::MinValue) {
+                        try {
+                            if ($hbProc.StartTime.ToUniversalTime() -gt $hbDt.AddSeconds(5)) {
+                                $pidReused = $true
+                            }
+                        } catch {}
+                    }
+                    if (-not $pidReused) {
+                        return $null
+                    }
+                }
+            }
+        }
+    }
+
+    return (Restore-TuningInterferenceGuard -Config $Config -DryRun:$DryRun)
 }

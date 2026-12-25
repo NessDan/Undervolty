@@ -1111,9 +1111,13 @@ function Get-CurveShaperPerCoreCeilingCap {
         $CombinedState = $null,
         [int]$HardCrashBackoffStep = 2,
         [int]$SoftErrorBackoffStep = 1,
-        [bool]$IsPboBoostActive = $false
+        [bool]$IsPboBoostActive = $false,
+        [int]$CurveShaperSafetyBackoff = 3,
+        [int]$CurveShaperStepSize = 3
     )
     $safeBuf = [Math]::Max(0, $SafetyBufferCo)
+    $csBackoff = [Math]::Max(0, $CurveShaperSafetyBackoff)
+    $csStep = [Math]::Max(1, $CurveShaperStepSize)
     $absEffectiveCoCapHighMax = if ($Ccds -gt 1) { -36 } else { -38 }
     $absEffectiveCoCapMed = if ($Ccds -gt 1) { -40 } else { -42 }
 
@@ -1136,8 +1140,9 @@ function Get-CurveShaperPerCoreCeilingCap {
     $maxFinalCo = -999
     $hasAnyCore = ($coreList.Count -gt 0)
     $finalCoByCore = @{}
-    $maxFailedByCore = @{}
+    $maxNegativeFailedByCore = @{}
     $anyNonNegativeFinalCo = $false
+    $anyNonNegativeFailedOffset = $false
 
     foreach ($ci in $coreList) {
         $idx = [int]$ci.Index
@@ -1148,13 +1153,26 @@ function Get-CurveShaperPerCoreCeilingCap {
         if ($fco -gt $maxFinalCo) { $maxFinalCo = $fco }
         if ($fco -ge 0) { $anyNonNegativeFinalCo = $true }
 
-        $mf = Get-CoreMaxFailedOffset -CoreObj $cObj
-        if ($null -ne $mf) {
-            $maxFailedByCore[$idx] = [int]$mf
+        # Filter per-core failedOffsets strictly to negative failures (< 0), guarding empty lists cleanly,
+        # while tracking any non-negative failedOffset (>= 0) so High/Max are clamped to 0.
+        $rawFailedList = @(Get-Prop $cObj 'failedOffsets' @())
+        $maxNegFail = $null
+        foreach ($fItem in $rawFailedList) {
+            if ($null -eq $fItem) { continue }
+            $fv = [int]$fItem
+            if ($fv -ge 0) {
+                $anyNonNegativeFailedOffset = $true
+            }
+            elseif ($null -eq $maxNegFail -or $fv -gt $maxNegFail) {
+                $maxNegFail = $fv
+            }
+        }
+        if ($null -ne $maxNegFail) {
+            $maxNegativeFailedByCore[$idx] = [int]$maxNegFail
         }
     }
 
-    # Fold non-CurveShaper crashHistory entries into per-core maxFailed AND Phase 5 ceilings
+    # Fold non-CurveShaper crashHistory entries into per-core maxNegativeFailed AND Phase 5 ceilings
     $p5CrashEntries = @(@($CrashHistory) | Where-Object {
         $null -ne $_ -and
         ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
@@ -1169,8 +1187,11 @@ function Get-CurveShaperPerCoreCeilingCap {
             $ceCore = [int]$ceCoreRaw
             $ceOff = [int]$ceOffRaw
             if ($finalCoByCore.ContainsKey($ceCore)) {
-                if ((-not $maxFailedByCore.ContainsKey($ceCore)) -or $ceOff -gt [int]$maxFailedByCore[$ceCore]) {
-                    $maxFailedByCore[$ceCore] = $ceOff
+                if ($ceOff -ge 0) {
+                    $anyNonNegativeFailedOffset = $true
+                }
+                elseif ((-not $maxNegativeFailedByCore.ContainsKey($ceCore)) -or $ceOff -gt [int]$maxNegativeFailedByCore[$ceCore]) {
+                    $maxNegativeFailedByCore[$ceCore] = $ceOff
                 }
             }
         }
@@ -1213,8 +1234,8 @@ function Get-CurveShaperPerCoreCeilingCap {
                         $p5NegFailOffsets.Add($inferredFail)
                         $p5AllCoreNegFailOffsets.Add($inferredFail)
                         # Fold inferred per-core Phase 5 failure directly into that core's failure floor (not cross-core minFinalCo!)
-                        if ((-not $maxFailedByCore.ContainsKey($idxInf)) -or $inferredFail -gt [int]$maxFailedByCore[$idxInf]) {
-                            $maxFailedByCore[$idxInf] = $inferredFail
+                        if ((-not $maxNegativeFailedByCore.ContainsKey($idxInf)) -or $inferredFail -gt [int]$maxNegativeFailedByCore[$idxInf]) {
+                            $maxNegativeFailedByCore[$idxInf] = $inferredFail
                         }
                     }
                 }
@@ -1238,12 +1259,15 @@ function Get-CurveShaperPerCoreCeilingCap {
         $null
     }
 
-    # Per-core ceiling invariant across ALL cores:
-    # For every core i with known failure floor maxFailed[i]:
-    #   finalCo[i] + CS must stay STRICTLY SAFER than maxFailed[i] + safetyBuffer
-    #   => finalCo[i] + CS >= maxFailed[i] + safetyBuffer + 1
-    #   => CS >= (maxFailed[i] + safetyBuffer + 1) - finalCo[i]  (and CS <= 0)
-    $perCoreHighMaxCap = [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
+    # Dual per-core ceiling invariant across ALL cores with negative failure history maxNegativeFailed[i]:
+    #   1. Live probe safety (never touch/cross known crash offset during raw probing):
+    #        finalCo[i] + cand >= maxNegativeFailed[i] + 1
+    #        => probeCap = (maxNegativeFailed[i] + 1) - finalCo[i]
+    #   2. Locked post-backoff safety (preserve full SafetyBufferCo + 1 after +CurveShaperSafetyBackoff):
+    #        finalCo[i] + (cand + csBackoff) >= maxNegativeFailed[i] + safeBuf + 1
+    #        => finalCap = (maxNegativeFailed[i] + safeBuf + 1 - csBackoff) - finalCo[i]
+    #   coreAllowed = Min(0, Max(probeCap, finalCap))
+    $perCoreHighMaxCap = [int]::MinValue
     $limitingCore = $null
     $limitingMaxFailed = $null
     $limitingFinalCo = $null
@@ -1251,17 +1275,13 @@ function Get-CurveShaperPerCoreCeilingCap {
 
     foreach ($ci in $coreList) {
         $idx = [int]$ci.Index
-        if (-not $maxFailedByCore.ContainsKey($idx)) { continue }
-        $mfVal = [int]$maxFailedByCore[$idx]
+        if (-not $maxNegativeFailedByCore.ContainsKey($idx)) { continue }
+        $mfVal = [int]$maxNegativeFailedByCore[$idx]
         $fcoVal = [int]$finalCoByCore[$idx]
-        if ($mfVal -ge 0) {
-            $coreAllowed = 0
-            $coreSafeFloor = $mfVal + $safeBuf + 1
-        }
-        else {
-            $coreSafeFloor = $mfVal + $safeBuf + 1
-            $coreAllowed = [Math]::Min(0, $coreSafeFloor - $fcoVal)
-        }
+        $probeCap = ($mfVal + 1) - $fcoVal
+        $finalCap = ($mfVal + $safeBuf + 1 - $csBackoff) - $fcoVal
+        $coreAllowed = [Math]::Min(0, [Math]::Max($probeCap, $finalCap))
+        $coreSafeFloor = $mfVal + $safeBuf + 1
         if ($null -eq $limitingCore -or $coreAllowed -gt $perCoreHighMaxCap) {
             $perCoreHighMaxCap = $coreAllowed
             $limitingCore = $idx
@@ -1270,18 +1290,23 @@ function Get-CurveShaperPerCoreCeilingCap {
             $limitingSafeFloor = $coreSafeFloor
         }
     }
+    if ($null -eq $limitingCore) {
+        $perCoreHighMaxCap = [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
+    }
 
     # Combine per-core invariant with UNATTRIBUTED Phase 5 fail ceiling & absolute effective CO floor
     # (Attributed per-core Phase 5 crashes are already enforced per-core above without falsely comparing Core X's failure against Core Y's minFinalCo!)
     $absHighMaxHeadroom = if ($hasAnyCore) { [Math]::Min(0, $absEffectiveCoCapHighMax - $minFinalCo) } else { 0 }
     $p5HighMaxHeadroom = if ($null -ne $phase5UnattributedFailCeiling) {
-        [Math]::Min(0, ([int]$phase5UnattributedFailCeiling + $safeBuf + 1) - $minFinalCo)
+        $p5ProbeCap = ([int]$phase5UnattributedFailCeiling + 1) - $minFinalCo
+        $p5FinalCap = ([int]$phase5UnattributedFailCeiling + $safeBuf + 1 - $csBackoff) - $minFinalCo
+        [Math]::Min(0, [Math]::Max($p5ProbeCap, $p5FinalCap))
     } else {
         [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
     }
 
     $tightHighMaxCap = [Math]::Min(0, [Math]::Max($absHighMaxHeadroom, [Math]::Max($perCoreHighMaxCap, $p5HighMaxHeadroom)))
-    if ($anyNonNegativeFinalCo) {
+    if ($anyNonNegativeFinalCo -or $anyNonNegativeFailedOffset) {
         $tightHighMaxCap = 0
     }
 
@@ -1298,6 +1323,18 @@ function Get-CurveShaperPerCoreCeilingCap {
         }
     }
 
+    # Normalize 0-yield caps directly to 0: if the deepest step-quantized probe cannot yield < 0 after +csBackoff
+    # (which subsumes ($cap + $csBackoff) >= 0, $cap > -$csStep, and e.g. -5 with step=3, backoff=3 where only -3 is probed), clamp to 0.
+    $normalizeZeroYield = {
+        param([int]$CapVal)
+        if ($CapVal -ge 0) { return 0 }
+        $deepestStep = -([int][Math]::Floor([Math]::Abs($CapVal) / $csStep) * $csStep)
+        if (($deepestStep -ge 0) -or (($deepestStep + $csBackoff) -ge 0)) { return 0 }
+        return $CapVal
+    }
+    $effectiveMaxNegHigh = & $normalizeZeroYield $effectiveMaxNegHigh
+    $effectiveMaxNegMax = & $normalizeZeroYield $effectiveMaxNegMax
+
     # Medium Frequency (Med / High Temp, Low Temp = 0) polish ceiling:
     # Mid-frequency operates well below single-core +200 MHz peak boost walls and high-frequency all-core peaks,
     # so it stays available even when High/Max are capped to 0 by the per-core ceiling invariant.
@@ -1307,7 +1344,8 @@ function Get-CurveShaperPerCoreCeilingCap {
         0
     } else {
         $absMedHeadroom = [Math]::Min(0, $absEffectiveCoCapMed - $minFinalCo)
-        [Math]::Min(0, [Math]::Max($ConfigMaxNegMed, $absMedHeadroom))
+        $medCap = [Math]::Min(0, [Math]::Max($ConfigMaxNegMed, $absMedHeadroom))
+        & $normalizeZeroYield $medCap
     }
 
     return [PSCustomObject]@{

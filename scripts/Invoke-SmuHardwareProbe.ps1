@@ -36,6 +36,14 @@ if ($isRealHost) {
     [void](Ensure-PawnIoDriverRunning -VendorRoot $cfg.Paths.VendorDir -Quiet:$Quiet)
 }
 
+# Self-heal any stale tuning_service_guard.json (core parking / amd3dvcacheSvc / FMax) left by a power cut when no run is actively RUNNING
+try {
+    $healedGuard = Invoke-SelfHealStaleTuningGuardIfIdle -Config $cfg
+    if ($null -ne $healedGuard -and $healedGuard.HadGuard -and (-not $Quiet)) {
+        Write-Host "[OK] Self-healed stale tuning interference guard (restored=$($healedGuard.Restored), svc=$($healedGuard.ServiceRestarted), parking=$($healedGuard.ParkingRestored))" -ForegroundColor Cyan
+    }
+} catch {}
+
 $smuExe = $cfg.Paths.SmuCtlExe
 if (-not (Test-Path -Path $smuExe)) {
     throw "SmuCtl.exe was not found at '$smuExe'."
