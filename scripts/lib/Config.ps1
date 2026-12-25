@@ -258,6 +258,14 @@ function Get-UndervoltConfig {
     }
 
     $effectiveSafetyBufferCo = [int](Get-Prop $prof 'safetyBufferCo' ([int](Get-Prop $raw.safety 'safetyBufferCo' 1)))
+    if ($null -ne $raw.safety) {
+        if ($null -eq $raw.safety.PSObject.Properties['c0WarmHandoffEnabled']) {
+            $raw.safety | Add-Member -NotePropertyName 'c0WarmHandoffEnabled' -NotePropertyValue $true -Force
+        }
+        if ($null -eq $raw.safety.PSObject.Properties['allowFmaxClampWithPboBoost']) {
+            $raw.safety | Add-Member -NotePropertyName 'allowFmaxClampWithPboBoost' -NotePropertyValue $false -Force
+        }
+    }
     $includeCinebench = [bool](Get-Prop $prof 'includeCinebench' $false)
     $telemetryCfg = Get-Prop $raw 'telemetry' $null
     if ($null -eq $telemetryCfg) {
@@ -276,6 +284,7 @@ function Get-UndervoltConfig {
         $curveShaperCfg = [PSCustomObject]@{
             enabled             = $true
             stepSize            = 3
+            maxNegativeMedFreq  = -15
             maxNegativeHighFreq = -15
             maxNegativeMaxFreq  = -12
             safetyBackoff       = 3
@@ -358,6 +367,38 @@ function ConvertFrom-UtcTimestamp {
     return $Default
 }
 
+function Initialize-NativeFileOps {
+    if ('Undervolty.NativeFileOps' -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace Undervolty {
+    public static class NativeFileOps {
+        public const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        public const uint MOVEFILE_WRITE_THROUGH    = 0x00000008;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        public static void MoveReplaceWriteThrough(string sourcePath, string destPath) {
+            if (!MoveFileExW(sourcePath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH) failed with Win32 error " + err);
+            }
+        }
+    }
+}
+"@ -ErrorAction Stop
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Save-JsonAtomic {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -381,15 +422,22 @@ function Save-JsonAtomic {
     try {
         $bytes = $utf8NoBom.GetBytes($json)
         $fs.Write($bytes, 0, $bytes.Length)
-        $fs.Flush($true) # Flush OS buffers to disk so sudden hard crash never leaves truncated JSON
+        $fs.Flush($true) # Flush OS file data buffers to disk before atomic rename
     }
     finally {
         $fs.Dispose()
     }
-    # Retry atomic NTFS overwrite to survive transient reader handles (e.g., Web UI 2.5s poll)
+    $useWriteThrough = Initialize-NativeFileOps
+    # Retry atomic write-through NTFS overwrite (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    # so directory metadata is durable on disk before SMU mutations while surviving transient reader handles
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
-            [System.IO.File]::Move($tmp, $Path, $true)
+            if ($useWriteThrough) {
+                [Undervolty.NativeFileOps]::MoveReplaceWriteThrough($tmp, $Path)
+            }
+            else {
+                [System.IO.File]::Move($tmp, $Path, $true)
+            }
             break
         }
         catch {
@@ -2478,4 +2526,513 @@ function Save-LiveSmuCacheSnapshot {
     $cachePath = Join-Path $stateDir 'live_smu_cache.json'
     Save-JsonAtomic -Path $cachePath -Data $payload
     return $cachePath
+}
+
+function Get-Am5StockFusedCeilingMhzInternal {
+    param([string]$CpuName = '')
+    if (Get-Command Get-Am5StockFusedFmaxCeilingMhz -ErrorAction SilentlyContinue) {
+        return [int](Get-Am5StockFusedFmaxCeilingMhz -CpuName $CpuName)
+    }
+    if ([string]::IsNullOrWhiteSpace($CpuName)) { return 0 }
+    if ($CpuName -imatch '\b([5789]\d{3}(?:X3D|X|F|G|GT)?)\b') {
+        $tag = $Matches[1].ToUpperInvariant()
+        switch ($tag) {
+            '9950X3D' { return 5750 }
+            '9950X'   { return 5750 }
+            '9900X'   { return 5650 }
+            '9900X3D' { return 5550 }
+            '9700X'   { return 5550 }
+            '7700X'   { return 5550 }
+            '9600X'   { return 5450 }
+            '7600X'   { return 5450 }
+            '9800X3D' { return 5250 }
+            '9600'    { return 5250 }
+            '9500F'   { return 5050 }
+            '7500F'   { return 5050 }
+            '8700F'   { return 5050 }
+            '8600G'   { return 5050 }
+            '8500G'   { return 5050 }
+            '7950X'   { return 5850 }
+            '7900X'   { return 5700 }
+            '7900'    { return 5500 }
+            '7700'    { return 5350 }
+            '7600'    { return 5150 }
+            '8700G'   { return 5150 }
+            '8300G'   { return 4950 }
+            '8400F'   { return 4750 }
+        }
+    }
+    return 0
+}
+
+function Resolve-RecommendedSafetyBufferCo {
+    param(
+        [Parameter(Mandatory)][int]$BaseBufferCo,
+        [string]$CpuName = '',
+        [int]$Ccds = 1,
+        [int]$PhysicalCores = 0,
+        [int]$FmaxMhz = 0,
+        [bool]$IsX3d = $false,
+        [string]$ArchGeneration = '',
+        $State = $null,
+        $HwInfo = $null
+    )
+    if ($null -ne $State) {
+        $hw = Get-Prop $State 'hardware' $null
+        $pbo = Get-Prop $State 'pboEnvelope' $null
+        if ([string]::IsNullOrWhiteSpace($CpuName)) { $CpuName = [string](Get-Prop $hw 'cpuName' '') }
+        if ($Ccds -le 1) { $Ccds = [int](Get-Prop $hw 'ccds' $Ccds) }
+        if ($PhysicalCores -le 0) { $PhysicalCores = [int](Get-Prop $hw 'physicalCores' 0) }
+        if ($FmaxMhz -le 0) {
+            $fmState = 0
+            if ($null -ne $pbo -and [bool](Get-Prop $pbo 'fmaxSteppedDown' $false) -and [int](Get-Prop $pbo 'fmaxMhz' 0) -gt 0) {
+                $fmState = [int](Get-Prop $pbo 'fmaxMhz' 0)
+            }
+            if ($fmState -le 0) { $fmState = [int](Get-Prop $hw 'initialFmaxMhz' 0) }
+            if ($fmState -le 0) { $fmState = [int](Get-Prop $pbo 'fmaxMhz' 0) }
+            $FmaxMhz = $fmState
+        }
+        if (-not $PSBoundParameters.ContainsKey('IsX3d') -and $null -ne (Get-Prop $hw 'isX3d' $null)) {
+            $IsX3d = [bool](Get-Prop $hw 'isX3d' $false)
+        }
+        if ([string]::IsNullOrWhiteSpace($ArchGeneration)) { $ArchGeneration = [string](Get-Prop $hw 'archGeneration' '') }
+    }
+    elseif ($null -ne $HwInfo) {
+        $cpu = Get-Prop $HwInfo 'cpu' $null
+        $topo = Get-Prop $HwInfo 'topology' $null
+        $pbo = Get-Prop $HwInfo 'pbo' $null
+        if ([string]::IsNullOrWhiteSpace($CpuName)) { $CpuName = [string](Get-Prop $cpu 'name' '') }
+        if ($Ccds -le 1) { $Ccds = [int](Get-Prop $topo 'ccds' $Ccds) }
+        if ($PhysicalCores -le 0) { $PhysicalCores = [int](Get-Prop $topo 'physicalCores' 0) }
+        if ($FmaxMhz -le 0) { $FmaxMhz = [int](Get-Prop $pbo 'fmaxMhz' 0) }
+        if (-not $PSBoundParameters.ContainsKey('IsX3d') -and $null -ne (Get-Prop $cpu 'isX3d' $null)) {
+            $IsX3d = [bool](Get-Prop $cpu 'isX3d' $false)
+        }
+        if ([string]::IsNullOrWhiteSpace($ArchGeneration)) { $ArchGeneration = [string](Get-Prop $cpu 'archGeneration' '') }
+    }
+
+    $isZen5 = ($ArchGeneration -ieq 'Zen5') -or ($CpuName -imatch '\b9\d{3}')
+    $is7000X3d = ($IsX3d -or ($CpuName -imatch 'X3D')) -and ((-not $isZen5) -or ($CpuName -imatch '\b7\d{3}X3D'))
+    $supportsBoostOverride = -not $is7000X3d
+    $isDualCcd = ($Ccds -ge 2) -or ($PhysicalCores -gt 8) -or ($CpuName -imatch '\b(7900|7950|9900|9950)')
+
+    $stockCeiling = Get-Am5StockFusedCeilingMhzInternal -CpuName $CpuName
+    $boostDeltaMhz = if ($supportsBoostOverride -and $stockCeiling -gt 0 -and $FmaxMhz -gt 0) { $FmaxMhz - $stockCeiling } else { 0 }
+    # +200 MHz PBO Boost Override (captures +150..+200 MHz high-boost tiers cleanly without bumping stock/mild +50 MHz)
+    $isPbo200Boost = ($supportsBoostOverride -and $stockCeiling -gt 0 -and $boostDeltaMhz -ge 150)
+
+    $bonus = if ($isDualCcd -and $isPbo200Boost) { 1 } else { 0 }
+    $effectiveBuf = [Math]::Max(0, $BaseBufferCo) + $bonus
+    $reason = if ($bonus -gt 0) {
+        "Dual-CCD +${boostDeltaMhz} MHz PBO boost (${FmaxMhz} MHz vs stock ${stockCeiling} MHz) -> +${bonus} extra CO safety margin (${BaseBufferCo} -> ${effectiveBuf})"
+    } else {
+        "Standard profile safety margin (+${effectiveBuf})"
+    }
+
+    return [PSCustomObject]@{
+        BufferCo            = [int]$effectiveBuf
+        BaseBufferCo        = [int]$BaseBufferCo
+        BonusCo             = [int]$bonus
+        IsDualCcd           = [bool]$isDualCcd
+        IsPbo200Boost       = [bool]$isPbo200Boost
+        BoostDeltaMhz       = [int]$boostDeltaMhz
+        StockFmaxCeilingMhz = [int]$stockCeiling
+        FmaxMhz             = [int]$FmaxMhz
+        Reason              = $reason
+    }
+}
+
+function Get-ActivePowerSchemeGuid {
+    param([AllowNull()][string]$MockOutput = $null)
+    $out = if ($null -ne $MockOutput) {
+        $MockOutput
+    } else {
+        try { (& powercfg /getactivescheme 2>&1 | Out-String) } catch { '' }
+    }
+    if ($out -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    return ''
+}
+
+function Get-PowerCfgAcSettingIndex {
+    param(
+        [string]$SchemeGuid = 'SCHEME_CURRENT',
+        [string]$Subgroup = 'SUB_PROCESSOR',
+        [Parameter(Mandatory)][string]$Setting,
+        [AllowNull()][string]$MockOutput = $null
+    )
+    $out = if ($null -ne $MockOutput) {
+        $MockOutput
+    } else {
+        try { (& powercfg /qh $SchemeGuid $Subgroup $Setting 2>&1 | Out-String) } catch { '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($out)) { return $null }
+
+    $hexVal = $null
+    if ($out -match 'Current AC Power Setting Index\s*[:：]\s*0x([0-9a-fA-F]+)') {
+        $hexVal = $Matches[1]
+    }
+    else {
+        # Locale-independent fallback: Current AC & DC indices are 4-space indented (Min/Max/Increment are 6-space indented)
+        $acDcMatches = [regex]::Matches($out, '(?m)^    \S[^\r\n]*[:：]\s*0x([0-9a-fA-F]{8})\s*$')
+        if ($acDcMatches.Count -ge 1) {
+            $hexVal = $acDcMatches[0].Groups[1].Value
+        }
+    }
+    if ($null -eq $hexVal) { return $null }
+    try {
+        return [int][Convert]::ToUInt32($hexVal, 16)
+    } catch {
+        return $null
+    }
+}
+
+$script:CoreParkingMinCoresGuid  = '0cc5b647-c1df-4637-891a-dec35c318583' # CPMINCORES (Class 0)
+$script:CoreParkingMinCores1Guid = '0cc5b647-c1df-4637-891a-dec35c318584' # CPMINCORES1 (Class 1 / CCD1 on Dual-CCD X3D)
+
+function Suspend-TuningInterferenceGuard {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$OriginalFmaxMhz = 0,
+        [switch]$DryRun,
+        [Nullable[bool]]$MockVcacheExisted = $null,
+        [Nullable[bool]]$MockVcacheRunning = $null,
+        [string]$MockSchemeGuid = '',
+        [Nullable[int]]$MockCpMinCoresAc = $null,
+        [Nullable[int]]$MockCpMinCores1Ac = $null
+    )
+    $stateDir = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateDir' '')
+    if ([string]::IsNullOrWhiteSpace($stateDir)) {
+        return [PSCustomObject]@{ Active = $false; PausedVcacheService = $false; UnparkedCoreClasses = 0; GuardPath = '' }
+    }
+    $guardPath = Join-Path $stateDir 'tuning_service_guard.json'
+    $existing = Read-JsonShared -Path $guardPath -AsHashtable
+
+    # Preserve original pre-tuning snapshot across crash-reboots; only capture on first entry!
+    $guardData = if ($null -ne $existing -and [bool](Get-Prop $existing 'active' $false)) {
+        $existing
+    } else {
+        $vcExisted = $false
+        $vcRunning = $false
+        if ($null -ne $MockVcacheExisted -or $null -ne $MockVcacheRunning) {
+            $vcExisted = if ($null -ne $MockVcacheExisted) { [bool]$MockVcacheExisted } else { [bool]$MockVcacheRunning }
+            $vcRunning = if ($null -ne $MockVcacheRunning) { [bool]$MockVcacheRunning } else { $false }
+        }
+        elseif (-not $DryRun) {
+            try {
+                $svc = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+                if ($null -ne $svc) {
+                    $vcExisted = $true
+                    $vcRunning = ([string]$svc.Status -eq 'Running')
+                }
+            } catch {}
+        }
+
+        $schemeGuid = if (-not [string]::IsNullOrWhiteSpace($MockSchemeGuid)) {
+            $MockSchemeGuid.Trim()
+        } elseif (-not $DryRun) {
+            Get-ActivePowerSchemeGuid
+        } else {
+            ''
+        }
+        $targetScheme = if (-not [string]::IsNullOrWhiteSpace($schemeGuid)) { $schemeGuid } else { 'SCHEME_CURRENT' }
+
+        $origCp0 = if ($null -ne $MockCpMinCoresAc) {
+            [int]$MockCpMinCoresAc
+        } elseif (-not $DryRun) {
+            Get-PowerCfgAcSettingIndex -SchemeGuid $targetScheme -Subgroup 'SUB_PROCESSOR' -Setting $script:CoreParkingMinCoresGuid
+        } else {
+            $null
+        }
+        $origCp1 = if ($null -ne $MockCpMinCores1Ac) {
+            [int]$MockCpMinCores1Ac
+        } elseif (-not $DryRun) {
+            Get-PowerCfgAcSettingIndex -SchemeGuid $targetScheme -Subgroup 'SUB_PROCESSOR' -Setting $script:CoreParkingMinCores1Guid
+        } else {
+            $null
+        }
+
+        $cfgSafetyG = Get-Prop $Config 'Safety' $null
+        $cfgClampMhzG = [int](Get-Prop $cfgSafetyG 'fmaxHandoffClampMhz' 3800)
+        $clampUpperG = if ($OriginalFmaxMhz -gt 0) { [Math]::Max(3900, $cfgClampMhzG + 100) } else { $null }
+
+        [ordered]@{
+            schemaVersion         = 1
+            active                = $true
+            capturedUtc           = [DateTime]::UtcNow.ToString('O')
+            vcacheExisted         = [bool]$vcExisted
+            vcacheWasRunning      = [bool]$vcRunning
+            powerSchemeGuid       = $schemeGuid
+            origCpMinCoresAc      = $origCp0
+            origCpMinCores1Ac     = $origCp1
+            originalFmaxMhz       = if ($OriginalFmaxMhz -gt 0) { [int]$OriginalFmaxMhz } else { $null }
+            fmaxClampUpperBoundMhz = $clampUpperG
+        }
+    }
+
+    if ($OriginalFmaxMhz -gt 0 -and $null -eq (Get-Prop $guardData 'originalFmaxMhz' $null)) {
+        $guardData['originalFmaxMhz'] = [int]$OriginalFmaxMhz
+    }
+    if ($OriginalFmaxMhz -gt 0 -and $null -eq (Get-Prop $guardData 'fmaxClampUpperBoundMhz' $null)) {
+        $cfgClampMhzG2 = [int](Get-Prop (Get-Prop $Config 'Safety' $null) 'fmaxHandoffClampMhz' 3800)
+        $guardData['fmaxClampUpperBoundMhz'] = [Math]::Max(3900, $cfgClampMhzG2 + 100)
+    }
+    $guardData['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
+    Save-JsonAtomic -Path $guardPath -Data $guardData
+
+    $pausedSvc = $false
+    $unparkedCount = 0
+    if ($DryRun) {
+        $pausedSvc = [bool](Get-Prop $guardData 'vcacheWasRunning' $false)
+        if ($null -ne (Get-Prop $guardData 'origCpMinCoresAc' $null) -and [int]$guardData['origCpMinCoresAc'] -lt 100) { $unparkedCount++ }
+        if ($null -ne (Get-Prop $guardData 'origCpMinCores1Ac' $null) -and [int]$guardData['origCpMinCores1Ac'] -lt 100) { $unparkedCount++ }
+    }
+    else {
+        # 1. Temporarily stop amd3dvcacheSvc without changing StartType (so an abandoned reboot auto-recovers!)
+        if ([bool](Get-Prop $guardData 'vcacheExisted' $false)) {
+            try {
+                $svcNow = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+                if ($null -ne $svcNow -and [string]$svcNow.Status -eq 'Running') {
+                    Stop-Service -Name 'amd3dvcacheSvc' -Force -ErrorAction Stop
+                    $pausedSvc = $true
+                }
+            } catch {}
+        }
+
+        # 2. Prevent Windows Core Parking from parking CCD0/CCD1 (Class 0 & Class 1) mid-probe
+        $targetScheme = [string](Get-Prop $guardData 'powerSchemeGuid' '')
+        if ([string]::IsNullOrWhiteSpace($targetScheme)) { $targetScheme = 'SCHEME_CURRENT' }
+        $changedPower = $false
+        foreach ($pair in @(
+            @{ Prop = 'origCpMinCoresAc';  Guid = $script:CoreParkingMinCoresGuid },
+            @{ Prop = 'origCpMinCores1Ac'; Guid = $script:CoreParkingMinCores1Guid }
+        )) {
+            $origVal = Get-Prop $guardData $pair.Prop $null
+            if ($null -ne $origVal -and [int]$origVal -lt 100) {
+                try {
+                    & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $pair.Guid 100 2>&1 | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        $unparkedCount++
+                        $changedPower = $true
+                    }
+                } catch {}
+            }
+        }
+        if ($changedPower) {
+            try { & powercfg /setactive $targetScheme 2>&1 | Out-Null } catch {}
+        }
+    }
+
+    return [PSCustomObject]@{
+        Active              = $true
+        PausedVcacheService = [bool]$pausedSvc
+        UnparkedCoreClasses = [int]$unparkedCount
+        OrigCpMinCoresAc    = Get-Prop $guardData 'origCpMinCoresAc' $null
+        OrigCpMinCores1Ac   = Get-Prop $guardData 'origCpMinCores1Ac' $null
+        VcacheWasRunning    = [bool](Get-Prop $guardData 'vcacheWasRunning' $false)
+        PowerSchemeGuid     = [string](Get-Prop $guardData 'powerSchemeGuid' '')
+        GuardPath           = $guardPath
+    }
+}
+
+function Restore-TuningInterferenceGuard {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [switch]$DryRun
+    )
+    $stateDir = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateDir' '')
+    if ([string]::IsNullOrWhiteSpace($stateDir)) {
+        return [PSCustomObject]@{ HadGuard = $false; Restored = $false; ServiceRestarted = $false; ParkingRestored = $false; FmaxRestored = $false }
+    }
+    $guardPath = Join-Path $stateDir 'tuning_service_guard.json'
+    if (-not (Test-Path -Path $guardPath)) {
+        return [PSCustomObject]@{ HadGuard = $false; Restored = $false; ServiceRestarted = $false; ParkingRestored = $false; FmaxRestored = $false }
+    }
+
+    $guardData = Read-JsonShared -Path $guardPath -AsHashtable
+    if ($null -eq $guardData) {
+        Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+        return [PSCustomObject]@{ HadGuard = $true; Restored = $false; ServiceRestarted = $false; ParkingRestored = $false; FmaxRestored = $false }
+    }
+
+    $svcRestarted = $false
+    $parkingRestored = $false
+    $fmaxRestored = $false
+    $anyRestoreFailure = $false
+
+    $vcacheExisted = [bool](Get-Prop $guardData 'vcacheExisted' $false)
+    $vcacheWasRunning = [bool](Get-Prop $guardData 'vcacheWasRunning' $false)
+    $targetScheme = [string](Get-Prop $guardData 'powerSchemeGuid' '')
+    if ([string]::IsNullOrWhiteSpace($targetScheme)) { $targetScheme = 'SCHEME_CURRENT' }
+    $origCp0 = Get-Prop $guardData 'origCpMinCoresAc' $null
+    $origCp1 = Get-Prop $guardData 'origCpMinCores1Ac' $null
+    $origFmax = Get-Prop $guardData 'originalFmaxMhz' $null
+    $cfgSafety = Get-Prop $Config 'Safety' $null
+    $cfgClampMhz = [int](Get-Prop $cfgSafety 'fmaxHandoffClampMhz' 3800)
+    $guardClampUpper = [int](Get-Prop $guardData 'fmaxClampUpperBoundMhz' 0)
+    $clampedUpperBoundMhz = [Math]::Max(3900, [Math]::Max($cfgClampMhz + 100, $guardClampUpper))
+
+    if ($DryRun) {
+        $svcRestarted = ($vcacheExisted -and $vcacheWasRunning)
+        $parkingRestored = ($null -ne $origCp0) -or ($null -ne $origCp1)
+    }
+    else {
+        # 1. Restore Windows Core Parking (Class 0 & Class 1) to exact pre-tuning AC values
+        $restoredAnyPower = $false
+        if ($null -ne $origCp0) {
+            try {
+                $global:LASTEXITCODE = 0
+                & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCoresGuid ([int]$origCp0) 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $restoredAnyPower = $true
+                } else {
+                    if ([int]$origCp0 -lt 100) { $anyRestoreFailure = $true }
+                }
+            } catch {
+                if ([int]$origCp0 -lt 100) { $anyRestoreFailure = $true }
+            }
+        }
+        if ($null -ne $origCp1) {
+            try {
+                $global:LASTEXITCODE = 0
+                & powercfg /setacvalueindex $targetScheme SUB_PROCESSOR $script:CoreParkingMinCores1Guid ([int]$origCp1) 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $restoredAnyPower = $true
+                } else {
+                    if ([int]$origCp1 -lt 100) { $anyRestoreFailure = $true }
+                }
+            } catch {
+                if ([int]$origCp1 -lt 100) { $anyRestoreFailure = $true }
+            }
+        }
+        if ($restoredAnyPower) {
+            try {
+                $activeNow = Get-ActivePowerSchemeGuid
+                if ($targetScheme -eq 'SCHEME_CURRENT' -or [string]::IsNullOrWhiteSpace($activeNow) -or ($activeNow -ieq $targetScheme)) {
+                    $global:LASTEXITCODE = 0
+                    & powercfg /setactive $targetScheme 2>&1 | Out-Null
+                }
+            } catch {}
+            $parkingRestored = $true
+        }
+
+        # 2. Restart/resume amd3dvcacheSvc if it was running prior to tuning (handles StartPending/Paused/StopPending cleanly)
+        if ($vcacheExisted -and $vcacheWasRunning) {
+            try {
+                $svcNow = Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue
+                if ($null -ne $svcNow) {
+                    $stStr = [string]$svcNow.Status
+                    if ($stStr -eq 'StartPending' -or $stStr -eq 'ContinuePending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(10))
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'PausePending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Paused, [TimeSpan]::FromSeconds(5))
+                        Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'Paused') {
+                        Resume-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -eq 'StopPending') {
+                        $svcNow.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(5))
+                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                    elseif ($stStr -ne 'Running') {
+                        Start-Service -Name 'amd3dvcacheSvc' -ErrorAction Stop
+                        $svcRestarted = $true
+                    }
+                }
+            } catch {
+                $anyRestoreFailure = $true
+            }
+        }
+
+        # 3. Safety net: if SMU FMax was left clamped (<= clampMhz + 100 MHz) after an abrupt kill, restore originalFmaxMhz
+        if ($null -ne $origFmax -and [int]$origFmax -ge 4000 -and [int]$origFmax -le 8000) {
+            try {
+                $smuExe = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'SmuCtlExe' '')
+                if (-not [string]::IsNullOrWhiteSpace($smuExe) -and (Test-Path -Path $smuExe)) {
+                    $infoRaw = (& $smuExe info 2>$null | Out-String).Trim()
+                    if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace($infoRaw))) {
+                        $infoObj = $infoRaw | ConvertFrom-Json -ErrorAction Stop
+                        $curFmax = [int](Get-Prop (Get-Prop $infoObj 'pbo' $null) 'fmaxMhz' 0)
+                        if ($curFmax -gt 0 -and $curFmax -le $clampedUpperBoundMhz -and $curFmax -lt [int]$origFmax) {
+                            & $smuExe set-pbo --fmax "$([int]$origFmax)" 2>$null | Out-Null
+                            if ($LASTEXITCODE -eq 0) {
+                                $fmaxRestored = $true
+                            } else {
+                                $anyRestoreFailure = $true
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    # Preserve tuning_service_guard.json on failed/unprivileged restore so an elevated retry or Restore-SystemSettings.ps1 can still recover!
+    if (-not $anyRestoreFailure) {
+        Remove-Item -Path $guardPath -Force -ErrorAction SilentlyContinue
+    }
+    return [PSCustomObject]@{
+        HadGuard          = $true
+        Restored          = (-not $anyRestoreFailure)
+        ServiceRestarted  = [bool]$svcRestarted
+        ParkingRestored   = [bool]$parkingRestored
+        FmaxRestored      = [bool]$fmaxRestored
+        OrigCpMinCoresAc  = $origCp0
+        OrigCpMinCores1Ac = $origCp1
+    }
+}
+
+function Invoke-SelfHealStaleTuningGuardIfIdle {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [switch]$DryRun
+    )
+    $stateDir = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateDir' '')
+    if ([string]::IsNullOrWhiteSpace($stateDir)) { return $null }
+    $guardPath = Join-Path $stateDir 'tuning_service_guard.json'
+    if (-not (Test-Path -Path $guardPath)) { return $null }
+
+    # 1. Never restore while state.json is actively RUNNING
+    $stateFile = [string](Get-Prop (Get-Prop $Config 'Paths' $null) 'StateFile' (Join-Path $stateDir 'state.json'))
+    if (Test-Path -Path $stateFile) {
+        $stObj = Read-JsonShared -Path $stateFile
+        if ($null -ne $stObj -and ([string](Get-Prop $stObj 'status' '')) -eq 'RUNNING') {
+            return $null
+        }
+    }
+
+    # 2. Never restore while another live PowerShell tuning PID owns active_run.json
+    $hbPath = Join-Path $stateDir 'active_run.json'
+    if (Test-Path -Path $hbPath) {
+        $hbObj = Read-JsonShared -Path $hbPath
+        if ($null -ne $hbObj) {
+            $hbPid = [int](Get-Prop $hbObj 'pid' 0)
+            if ($hbPid -gt 0 -and $hbPid -ne $PID) {
+                $hbProc = Get-Process -Id $hbPid -ErrorAction SilentlyContinue
+                if ($null -ne $hbProc -and $hbProc.ProcessName -imatch '^pwsh|^powershell') {
+                    $hbDt = ConvertFrom-UtcTimestamp -Value (Get-Prop $hbObj 'updatedUtc' $null)
+                    $pidReused = $false
+                    if ($hbDt -gt [DateTime]::MinValue) {
+                        try {
+                            if ($hbProc.StartTime.ToUniversalTime() -gt $hbDt.AddSeconds(5)) {
+                                $pidReused = $true
+                            }
+                        } catch {}
+                    }
+                    if (-not $pidReused) {
+                        return $null
+                    }
+                }
+            }
+        }
+    }
+
+    return (Restore-TuningInterferenceGuard -Config $Config -DryRun:$DryRun)
 }

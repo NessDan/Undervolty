@@ -668,6 +668,14 @@ if (Get-Command Get-Am5HardwareAdvisorReport -ErrorAction SilentlyContinue) {
             $csDocStatus = if ($z5Cs.status -eq 'Active') { 'PASS' } else { 'INFO' }
             Add-DoctorCheck -Name 'AM5 Zen 5 Curve Shaper' -Status $csDocStatus -Detail $z5Cs.shortSummary -Fix $z5Cs.actionHint
         }
+
+        # 5. Optional BIOS Core / DF Watchdog Timer guidance for unattended hard-hang recovery
+        $wdGuide = Get-Prop $advisorReport 'watchdogTimerGuidance' $null
+        if ($null -ne $wdGuide) {
+            Add-DoctorCheck -Name 'BIOS Core/DF Watchdog' -Status 'INFO' `
+                -Detail ([string](Get-Prop $wdGuide 'summary' 'Enable AMD CBS Core/DF Watchdog Timers so hard hangs auto-reboot unattended.')) `
+                -Fix ("Optional BIOS tip ($($advisorReport.vendor)): $(Get-Prop $wdGuide 'biosPath' '') -> $(Get-Prop $wdGuide 'recommendedSetting' '')")
+        }
     }
     catch {
         Add-DoctorCheck -Name 'AM5 Hardware Advisor' -Status 'INFO' `

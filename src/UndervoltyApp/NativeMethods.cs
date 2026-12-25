@@ -14,6 +14,8 @@ namespace Undervolty.App
         internal const int SW_SHOW = 5;
         internal const uint GR_GDIOBJECTS = 0;
         internal const int ATTACH_PARENT_PROCESS = -1;
+        internal const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        internal const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -55,6 +57,19 @@ namespace Undervolty.App
 
         [DllImport("kernel32.dll")]
         internal static extern ulong GetTickCount64();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        internal static void MoveReplaceWriteThrough(string sourcePath, string destPath)
+        {
+            if (!MoveFileExW(sourcePath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new System.ComponentModel.Win32Exception(err, "MoveFileExW(MOVEFILE_WRITE_THROUGH) failed.");
+            }
+        }
 
         internal static void TrimWorkingSet()
         {

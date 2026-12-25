@@ -855,6 +855,8 @@ namespace Undervolty.App
         public int TotalStepCount { get; set; }
         public string ReadinessBadgeText { get; set; }
         public string BiosPocketQrPayload { get; set; }
+        public string WatchdogBiosPath { get; set; }
+        public string WatchdogTimerTip { get; set; }
 
         public HardwareAdvisorReport()
         {
@@ -874,6 +876,8 @@ namespace Undervolty.App
             Unlocks = new List<AdvisorUnlockItem>();
             ReadinessBadgeText = "Pre-Flight Guide";
             BiosPocketQrPayload = string.Empty;
+            WatchdogBiosPath = string.Empty;
+            WatchdogTimerTip = string.Empty;
         }
 
         public AdvisorUnlockItem FindUnlock(string id)

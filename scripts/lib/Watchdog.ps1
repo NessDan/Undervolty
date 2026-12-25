@@ -464,7 +464,8 @@ function Wait-StressProcessWithWatchdog {
         [System.Collections.IDictionary]$ApicToCoreMap = $null,
         [Nullable[double]]$EffectiveMaxTempC = $null,
         [scriptblock]$LiveErrorCheck = $null,
-        [switch]$ExpectNaturalExit
+        [switch]$ExpectNaturalExit,
+        [scriptblock]$BeforeProcessTerminate = $null
     )
     $pollSec = [Math]::Max(2, [int]$Config.Safety.watchdogPollIntervalSec)
     $maxTempC = if ($null -ne $EffectiveMaxTempC -and $EffectiveMaxTempC -gt 0) {
@@ -499,12 +500,22 @@ function Wait-StressProcessWithWatchdog {
     $reason = ''
     $wheaHit = @()
     $offendingCore = if ($TargetCores.Count -eq 1) { $TargetCores[0] } else { -1 }
+    $exitedInLoop = $false
+    $postExitLiveCheckDone = $false
+    $beforeTermInvoked = $false
+    $stopWithSoftLanding = {
+        if (-not $beforeTermInvoked -and $null -ne $BeforeProcessTerminate) {
+            $beforeTermInvoked = $true
+            try { & $BeforeProcessTerminate } catch {}
+        }
+        Stop-ProcessTreeSafe -Process $Process
+    }
 
     while ($true) {
         if (Test-Path $stopSentinel) {
             $status = 'USER_STOP'
             $reason = 'Graceful stop requested via stop.requested sentinel.'
-            Stop-ProcessTreeSafe -Process $Process
+            & $stopWithSoftLanding
             break
         }
 
@@ -513,18 +524,20 @@ function Wait-StressProcessWithWatchdog {
             if ($yieldCheck.ShouldYield -or ($yieldCheck.WaitForLogonBurst -and (-not $yieldCheck.AutoLogon))) {
                 $status = 'DESKTOP_YIELD'
                 $reason = $yieldCheck.Reason
-                Stop-ProcessTreeSafe -Process $Process
+                & $stopWithSoftLanding
                 break
             }
         }
 
         if ($Process.HasExited) {
+            $exitedInLoop = $true
             Start-Sleep -Milliseconds 250
             if ($LiveErrorCheck) {
+                $postExitLiveCheckDone = $true
                 $errMsg = & $LiveErrorCheck
-                if ($errMsg) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
                     $status = 'CALC_ERROR'
-                    $reason = $errMsg
+                    $reason = ([string]$errMsg).Trim()
                     break
                 }
             }
@@ -552,10 +565,10 @@ function Wait-StressProcessWithWatchdog {
         # 1. Check live calculation error callback (Prime95 results.txt / y-cruncher log)
         if ($LiveErrorCheck) {
             $errMsg = & $LiveErrorCheck
-            if ($errMsg) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
                 $status = 'CALC_ERROR'
-                $reason = $errMsg
-                Stop-ProcessTreeSafe -Process $Process
+                $reason = ([string]$errMsg).Trim()
+                & $stopWithSoftLanding
                 break
             }
         }
@@ -568,7 +581,7 @@ function Wait-StressProcessWithWatchdog {
             $wheaHit = $whea
             if ($whea[0].LogicalCore -ge 0) { $offendingCore = $whea[0].LogicalCore }
             $reason = "WHEA Event ID $($whea[0].EventId) (APIC=$($whea[0].ApicId), Core=$offendingCore): $($whea[0].Message)"
-            Stop-ProcessTreeSafe -Process $Process
+            & $stopWithSoftLanding
             break
         }
 
@@ -595,7 +608,7 @@ function Wait-StressProcessWithWatchdog {
                             if ($null -ne $ccd0Raw) { $sensorDetail += ", CCD0=$([Math]::Round([double]$ccd0Raw,1))C" }
                             if ($null -ne $ccd1Raw) { $sensorDetail += ", CCD1=$([Math]::Round([double]$ccd1Raw,1))C" }
                             $reason = "Die temperature reached $([Math]::Round($t,1))C ($sensorDetail >= abort cap ${abortTempC}C; Tctl limit ${maxTempC}C) for $hotPolls consecutive polls."
-                            Stop-ProcessTreeSafe -Process $Process
+                            & $stopWithSoftLanding
                             break
                         }
                     }
@@ -660,7 +673,7 @@ function Wait-StressProcessWithWatchdog {
             if (Test-Path $stopSentinel) {
                 $status = 'USER_STOP'
                 $reason = 'Graceful stop requested via stop.requested sentinel.'
-                Stop-ProcessTreeSafe -Process $Process
+                & $stopWithSoftLanding
                 $earlyBreak = $true
                 break
             }
@@ -669,7 +682,7 @@ function Wait-StressProcessWithWatchdog {
                 if ($yieldSlice.ShouldYield -or ($yieldSlice.WaitForLogonBurst -and (-not $yieldSlice.AutoLogon))) {
                     $status = 'DESKTOP_YIELD'
                     $reason = $yieldSlice.Reason
-                    Stop-ProcessTreeSafe -Process $Process
+                    & $stopWithSoftLanding
                     $earlyBreak = $true
                     break
                 }
@@ -681,11 +694,33 @@ function Wait-StressProcessWithWatchdog {
         if ($earlyBreak) { break }
     }
 
-    # Ensure process is stopped when duration completes
+    # Ensure process is stopped when duration completes (invoking soft-landing FMax clamp beforehand if provided)
+    $stoppedPostLoop = $false
     if (-not $Process.HasExited) {
-        Stop-ProcessTreeSafe -Process $Process
+        $stoppedPostLoop = $true
+        & $stopWithSoftLanding
     }
     $sw.Stop()
+
+    # Final post-stop calculation error check (catches late-window errors flushed between last poll and soft-landing stop)
+    if ($status -eq 'PASS' -and $null -ne $LiveErrorCheck -and (-not $postExitLiveCheckDone)) {
+        Start-Sleep -Milliseconds 150
+        $errMsg = & $LiveErrorCheck
+        if (-not [string]::IsNullOrWhiteSpace([string]$errMsg)) {
+            $status = 'CALC_ERROR'
+            $reason = ([string]$errMsg).Trim()
+        }
+    }
+
+    # Catch a silent non-zero exit if the process died on its own between the last loop check and post-loop stop
+    if ($status -eq 'PASS' -and (-not $stoppedPostLoop) -and (-not $exitedInLoop) -and $Process.HasExited) {
+        try {
+            if ($Process.ExitCode -ne 0) {
+                $status = 'CALC_ERROR'
+                $reason = "Stress process exited unexpectedly at $([Math]::Round($sw.Elapsed.TotalSeconds,1))s with code $($Process.ExitCode)."
+            }
+        } catch {}
+    }
 
     # Final post-stop WHEA check (catches errors raised during final burst/de-ramp)
     if ($status -eq 'PASS') {
@@ -860,6 +895,95 @@ function Get-NextSafeOffsetAboveFailedFloor {
     }
 }
 
+function Get-CcdPreferredCoreInfo {
+    param(
+        [Parameter(Mandatory)]$Cores,
+        [int]$TopPreferredPerCcd = 2
+    )
+    $result = @{}
+    if ($null -eq $Cores) { return $result }
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    if ($Cores -is [System.Collections.IDictionary]) {
+        foreach ($ck in $Cores.Keys) {
+            $cObj = $Cores[$ck]
+            if ($null -eq $cObj) { continue }
+            $lIdx = [int](Get-Prop $cObj 'logicalCore' ([int]$ck))
+            $items.Add([PSCustomObject]@{
+                LogicalCore  = $lIdx
+                Ccd          = [int](Get-Prop $cObj 'ccd' 0)
+                CppcPerfRank = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+            })
+        }
+    }
+    else {
+        foreach ($cObj in @($Cores)) {
+            if ($null -eq $cObj) { continue }
+            $items.Add([PSCustomObject]@{
+                LogicalCore  = [int](Get-Prop $cObj 'logicalCore' 0)
+                Ccd          = [int](Get-Prop $cObj 'ccd' 0)
+                CppcPerfRank = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+            })
+        }
+    }
+
+    if ($items.Count -eq 0) { return $result }
+
+    $byCcd = @($items | Group-Object -Property Ccd)
+    foreach ($grp in $byCcd) {
+        $ccdList = @($grp.Group)
+        $rankStats = ($ccdList | Measure-Object -Property CppcPerfRank -Minimum -Maximum)
+        $maxRank = $rankStats.Maximum
+        $minRank = $rankStats.Minimum
+        # Require strictly differentiated positive CPPC ranks (minRank < maxRank) so flat/uniform fallback ranks never tag arbitrary cores
+        $hasCppc = ($null -ne $maxRank -and $null -ne $minRank -and [int]$maxRank -gt 0 -and ([int]$maxRank -gt [int]$minRank))
+        $prefQuota = if ($ccdList.Count -le 1) {
+            0
+        } elseif ($ccdList.Count -eq 2) {
+            [Math]::Min(1, [Math]::Max(0, $TopPreferredPerCcd))
+        } else {
+            [Math]::Min($ccdList.Count, [Math]::Max(0, $TopPreferredPerCcd))
+        }
+
+        $ordered = @($ccdList | Sort-Object `
+            @{ Expression = { $_.CppcPerfRank }; Descending = $true }, `
+            @{ Expression = { $_.LogicalCore }; Descending = $false })
+
+        $cutoffRank = if ($hasCppc -and $prefQuota -gt 0 -and $ordered.Count -ge $prefQuota) {
+            [int]$ordered[$prefQuota - 1].CppcPerfRank
+        } else {
+            [int]::MaxValue
+        }
+
+        $curRankNum = 0
+        $prevRankVal = $null
+        for ($pos = 0; $pos -lt $ordered.Count; $pos++) {
+            $entry = $ordered[$pos]
+            if ($hasCppc) {
+                if ($null -eq $prevRankVal -or [int]$entry.CppcPerfRank -ne $prevRankVal) {
+                    $curRankNum = $pos + 1
+                    $prevRankVal = [int]$entry.CppcPerfRank
+                }
+                $rankInCcd = $curRankNum
+            } else {
+                $rankInCcd = 0
+            }
+            # Protect all cores tied at or above the top-N cutoff rank (while excluding flat baseline cores tied at minRank)
+            $isPref = ($hasCppc -and $prefQuota -gt 0 -and [int]$entry.CppcPerfRank -ge $cutoffRank -and [int]$entry.CppcPerfRank -gt [int]$minRank)
+            $result["$($entry.LogicalCore)"] = [PSCustomObject]@{
+                LogicalCore   = [int]$entry.LogicalCore
+                Ccd           = [int]$entry.Ccd
+                CppcPerfRank  = [int]$entry.CppcPerfRank
+                CppcRankInCcd = [int]$rankInCcd
+                IsPreferred   = [bool]$isPref
+                HasCppcData   = [bool]$hasCppc
+            }
+        }
+    }
+
+    return $result
+}
+
 function Select-Phase2NextProbe {
     param(
         [Parameter(Mandatory)][int]$FailBound,
@@ -873,17 +997,39 @@ function Select-Phase2NextProbe {
         [double]$BclkMhz = 100.0,
         [int]$CoMin = -40,
         [int]$CoMax = 5,
-        [int]$InitialProbe = -10,
-        [int]$MaxStep = 10,
-        [int]$Granularity = 2
+        [int]$InitialProbe = -6,
+        [int]$MaxStep = 6,
+        [int]$Granularity = 2,
+        [bool]$IsPreferredCore = $false,
+        [int]$CppcRankInCcd = 0,
+        [int]$PreferredMaxStep = 3
     )
     $gran = [Math]::Max(1, $Granularity)
     $effMaxStep = [Math]::Max(2, $MaxStep)
-    $taperStep = [Math]::Max($gran, [int][Math]::Ceiling($effMaxStep / 2.0))
+    $isPref = $IsPreferredCore -or ($CppcRankInCcd -ge 1 -and $CppcRankInCcd -le 2)
     $safeBclk = if ($BclkMhz -ge 95.0 -and $BclkMhz -le 135.0) { $BclkMhz } else { 100.0 }
     $eclkShiftCo = if ($safeBclk -gt 100.25) { [int][Math]::Round(($safeBclk - 100.0) * 8.5) } else { 0 }
     $effectiveVfPass = $PassBound - $eclkShiftCo
-    $effStepCap = if ($effectiveVfPass -le -20) { $taperStep } else { $effMaxStep }
+
+    # CPPC-aware decelerating step schedule (replaces fixed -10 jumps):
+    # - Top-2 CPPC preferred cores per CCD: -3 (shallow > -12) -> -2 (deep <= -12)
+    # - Non-preferred cores: -6 (shallow > -12) -> -4 (mid -12..-24) -> -2 (deep <= -24)
+    $effStepCap = if ($isPref) {
+        if ($effectiveVfPass -gt -12) {
+            [Math]::Min($effMaxStep, [Math]::Max(2, $PreferredMaxStep))
+        } else {
+            2
+        }
+    } else {
+        if ($effectiveVfPass -gt -12) {
+            [Math]::Min($effMaxStep, 6)
+        } elseif ($effectiveVfPass -gt -24) {
+            [Math]::Min($effMaxStep, 4)
+        } else {
+            [Math]::Min($effMaxStep, 2)
+        }
+    }
+    $effStepCap = [Math]::Max(1, $effStepCap)
 
     $isZeroAnchor = $false
     $markInitialized = $false
@@ -910,7 +1056,9 @@ function Select-Phase2NextProbe {
         $markInitialized = $true
     }
     elseif ($FailBound -lt $CoMin) {
-        $baseStepDown = if ($PassBound -eq 0 -and $InitialProbe -lt 0) {
+        $baseStepDown = if ($isPref) {
+            $effStepCap
+        } elseif ($PassBound -eq 0 -and $InitialProbe -lt 0) {
             [Math]::Min($effMaxStep, [Math]::Max(2, [Math]::Abs($InitialProbe)))
         } else {
             $effMaxStep
@@ -947,6 +1095,382 @@ function Select-Phase2NextProbe {
         MarkInitialized = [bool]$markInitialized
         EffectiveVfPass = [int]$effectiveVfPass
         EffectiveStep   = [int]$effStepCap
+        IsPreferredCore = [bool]$isPref
+    }
+}
+
+function Get-CurveShaperPerCoreCeilingCap {
+    param(
+        [Parameter(Mandatory)]$Cores,
+        [Parameter(Mandatory)][int]$SafetyBufferCo,
+        [int]$ConfigMaxNegMed = -15,
+        [int]$ConfigMaxNegHigh = -15,
+        [int]$ConfigMaxNegMax = -12,
+        [int]$Ccds = 1,
+        [AllowNull()][AllowEmptyCollection()][object[]]$CrashHistory = @(),
+        $CombinedState = $null,
+        [int]$HardCrashBackoffStep = 2,
+        [int]$SoftErrorBackoffStep = 1,
+        [bool]$IsPboBoostActive = $false,
+        [int]$CurveShaperSafetyBackoff = 3,
+        [int]$CurveShaperStepSize = 3
+    )
+    $safeBuf = [Math]::Max(0, $SafetyBufferCo)
+    $csBackoff = [Math]::Max(0, $CurveShaperSafetyBackoff)
+    $csStep = [Math]::Max(1, $CurveShaperStepSize)
+    $absEffectiveCoCapHighMax = if ($Ccds -gt 1) { -36 } else { -38 }
+    $absEffectiveCoCapMed = if ($Ccds -gt 1) { -40 } else { -42 }
+
+    $coreList = [System.Collections.Generic.List[object]]::new()
+    if ($Cores -is [System.Collections.IDictionary]) {
+        foreach ($ck in ($Cores.Keys | Sort-Object { [int]$_ })) {
+            $coObj = $Cores[$ck]
+            if ($null -eq $coObj) { continue }
+            $coreList.Add([PSCustomObject]@{ Index = [int]$ck; Obj = $coObj })
+        }
+    }
+    else {
+        foreach ($coObj in @($Cores)) {
+            if ($null -eq $coObj) { continue }
+            $coreList.Add([PSCustomObject]@{ Index = [int](Get-Prop $coObj 'logicalCore' 0); Obj = $coObj })
+        }
+    }
+
+    $minFinalCo = 0
+    $maxFinalCo = -999
+    $hasAnyCore = ($coreList.Count -gt 0)
+    $finalCoByCore = @{}
+    $maxNegativeFailedByCore = @{}
+    $anyNonNegativeFinalCo = $false
+    $anyNonNegativeFailedOffset = $false
+
+    foreach ($ci in $coreList) {
+        $idx = [int]$ci.Index
+        $cObj = $ci.Obj
+        $fco = [int](Get-Prop $cObj 'finalRecommendedCo' (Get-Prop $cObj 'combinedLimit' (Get-Prop $cObj 'combinedCandidate' 0)))
+        $finalCoByCore[$idx] = $fco
+        if ($fco -lt $minFinalCo) { $minFinalCo = $fco }
+        if ($fco -gt $maxFinalCo) { $maxFinalCo = $fco }
+        if ($fco -ge 0) { $anyNonNegativeFinalCo = $true }
+
+        # Filter per-core failedOffsets strictly to negative failures (< 0), guarding empty lists cleanly,
+        # while tracking any non-negative failedOffset (>= 0) so High/Max are clamped to 0.
+        $rawFailedList = @(Get-Prop $cObj 'failedOffsets' @())
+        $maxNegFail = $null
+        foreach ($fItem in $rawFailedList) {
+            if ($null -eq $fItem) { continue }
+            $fv = [int]$fItem
+            if ($fv -ge 0) {
+                $anyNonNegativeFailedOffset = $true
+            }
+            elseif ($null -eq $maxNegFail -or $fv -gt $maxNegFail) {
+                $maxNegFail = $fv
+            }
+        }
+        if ($null -ne $maxNegFail) {
+            $maxNegativeFailedByCore[$idx] = [int]$maxNegFail
+        }
+    }
+
+    # Fold non-CurveShaper crashHistory entries into per-core maxNegativeFailed AND Phase 5 ceilings
+    $p5CrashEntries = @(@($CrashHistory) | Where-Object {
+        $null -ne $_ -and
+        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
+        ([string](Get-Prop $_ 'reason' '')) -notmatch '^CurveShaper'
+    })
+    foreach ($ce in @($CrashHistory)) {
+        if ($null -eq $ce) { continue }
+        if (([string](Get-Prop $ce 'reason' '')) -match '^CurveShaper') { continue }
+        $ceCoreRaw = Get-Prop $ce 'core' $null
+        $ceOffRaw = Get-Prop $ce 'offset' $null
+        if ($null -ne $ceCoreRaw -and $null -ne $ceOffRaw) {
+            $ceCore = [int]$ceCoreRaw
+            $ceOff = [int]$ceOffRaw
+            if ($finalCoByCore.ContainsKey($ceCore)) {
+                if ($ceOff -ge 0) {
+                    $anyNonNegativeFailedOffset = $true
+                }
+                elseif ((-not $maxNegativeFailedByCore.ContainsKey($ceCore)) -or $ceOff -gt [int]$maxNegativeFailedByCore[$ceCore]) {
+                    $maxNegativeFailedByCore[$ceCore] = $ceOff
+                }
+            }
+        }
+    }
+
+    $hadP5Failure = ($p5CrashEntries.Count -gt 0) -or
+                    ([int](Get-Prop $CombinedState 'rounds' 0) -gt 0) -or
+                    ([int](Get-Prop $CombinedState 'hardCrashes' 0) -gt 0)
+    $p5NegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    $p5UnattributedNegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    $p5AllCoreNegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    if ($hadP5Failure) {
+        foreach ($ce in $p5CrashEntries) {
+            $ceOff = Get-Prop $ce 'offset' $null
+            if ($null -ne $ceOff -and [int]$ceOff -ge 0) {
+                $anyNonNegativeFailedOffset = $true
+            }
+            elseif ($null -ne $ceOff -and [int]$ceOff -lt 0) {
+                $p5NegFailOffsets.Add([int]$ceOff)
+                $ceCoreRawP5 = Get-Prop $ce 'core' $null
+                $hasKnownCoreP5 = ($null -ne $ceCoreRawP5) -and $finalCoByCore.ContainsKey([int]$ceCoreRawP5)
+                if (-not $hasKnownCoreP5) {
+                    $p5UnattributedNegFailOffsets.Add([int]$ceOff)
+                }
+                $ceReason = [string](Get-Prop $ce 'reason' '')
+                if ($ceReason -notmatch 'Combined-Rotate-Core') {
+                    $p5AllCoreNegFailOffsets.Add([int]$ceOff)
+                }
+            }
+        }
+        if ($p5NegFailOffsets.Count -eq 0) {
+            $hadP5Hard = (@($p5CrashEntries | Where-Object { ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' }).Count -gt 0) -or
+                         ([int](Get-Prop $CombinedState 'hardCrashes' 0) -gt 0)
+            $estBackoff = if ($hadP5Hard) { [Math]::Max(1, $HardCrashBackoffStep) } else { [Math]::Max(1, $SoftErrorBackoffStep) }
+            foreach ($ci in $coreList) {
+                $idxInf = [int]$ci.Index
+                $cObjF = $ci.Obj
+                $dLimF = Get-Prop $cObjF 'deepIsolatedLimit' $null
+                $cLimF = Get-Prop $cObjF 'combinedLimit' (Get-Prop $cObjF 'combinedCandidate' $null)
+                if ($null -ne $dLimF -and $null -ne $cLimF -and [int]$cLimF -gt [int]$dLimF) {
+                    $inferredFail = [Math]::Max([int]$dLimF, [int]$cLimF - $estBackoff)
+                    if ($inferredFail -lt 0) {
+                        $p5NegFailOffsets.Add($inferredFail)
+                        $p5AllCoreNegFailOffsets.Add($inferredFail)
+                        # Fold inferred per-core Phase 5 failure directly into that core's failure floor (not cross-core minFinalCo!)
+                        if ((-not $maxNegativeFailedByCore.ContainsKey($idxInf)) -or $inferredFail -gt [int]$maxNegativeFailedByCore[$idxInf]) {
+                            $maxNegativeFailedByCore[$idxInf] = $inferredFail
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    $phase5FailCeiling = if ($p5NegFailOffsets.Count -gt 0) {
+        [int](($p5NegFailOffsets | Measure-Object -Maximum).Maximum)
+    } else {
+        $null
+    }
+    $phase5UnattributedFailCeiling = if ($p5UnattributedNegFailOffsets.Count -gt 0) {
+        [int](($p5UnattributedNegFailOffsets | Measure-Object -Maximum).Maximum)
+    } else {
+        $null
+    }
+    $phase5AllCoreFailCeiling = if ($p5AllCoreNegFailOffsets.Count -gt 0) {
+        [int](($p5AllCoreNegFailOffsets | Measure-Object -Maximum).Maximum)
+    } else {
+        $null
+    }
+
+    # Dual per-core ceiling invariant across ALL cores with negative failure history maxNegativeFailed[i]:
+    #   1. Live probe safety (never touch/cross known crash offset during raw probing):
+    #        finalCo[i] + cand >= maxNegativeFailed[i] + 1
+    #        => probeCap = (maxNegativeFailed[i] + 1) - finalCo[i]
+    #   2. Locked post-backoff safety (preserve full SafetyBufferCo + 1 after +CurveShaperSafetyBackoff):
+    #        finalCo[i] + (cand + csBackoff) >= maxNegativeFailed[i] + safeBuf + 1
+    #        => finalCap = (maxNegativeFailed[i] + safeBuf + 1 - csBackoff) - finalCo[i]
+    #   coreAllowed = Min(0, Max(probeCap, finalCap))
+    $perCoreHighMaxCap = [int]::MinValue
+    $limitingCore = $null
+    $limitingMaxFailed = $null
+    $limitingFinalCo = $null
+    $limitingSafeFloor = $null
+
+    foreach ($ci in $coreList) {
+        $idx = [int]$ci.Index
+        if (-not $maxNegativeFailedByCore.ContainsKey($idx)) { continue }
+        $mfVal = [int]$maxNegativeFailedByCore[$idx]
+        $fcoVal = [int]$finalCoByCore[$idx]
+        $probeCap = ($mfVal + 1) - $fcoVal
+        $finalCap = ($mfVal + $safeBuf + 1 - $csBackoff) - $fcoVal
+        $coreAllowed = [Math]::Min(0, [Math]::Max($probeCap, $finalCap))
+        $coreSafeFloor = $mfVal + $safeBuf + 1
+        if ($null -eq $limitingCore -or $coreAllowed -gt $perCoreHighMaxCap) {
+            $perCoreHighMaxCap = $coreAllowed
+            $limitingCore = $idx
+            $limitingMaxFailed = $mfVal
+            $limitingFinalCo = $fcoVal
+            $limitingSafeFloor = $coreSafeFloor
+        }
+    }
+    if ($null -eq $limitingCore) {
+        $perCoreHighMaxCap = [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
+    }
+
+    # Combine per-core invariant with UNATTRIBUTED Phase 5 fail ceiling & absolute effective CO floor
+    # (Attributed per-core Phase 5 crashes are already enforced per-core above without falsely comparing Core X's failure against Core Y's minFinalCo!)
+    $absHighMaxHeadroom = if ($hasAnyCore) { [Math]::Min(0, $absEffectiveCoCapHighMax - $minFinalCo) } else { 0 }
+    $p5HighMaxHeadroom = if ($null -ne $phase5UnattributedFailCeiling) {
+        $p5ProbeCap = ([int]$phase5UnattributedFailCeiling + 1) - $minFinalCo
+        $p5FinalCap = ([int]$phase5UnattributedFailCeiling + $safeBuf + 1 - $csBackoff) - $minFinalCo
+        [Math]::Min(0, [Math]::Max($p5ProbeCap, $p5FinalCap))
+    } else {
+        [Math]::Min($ConfigMaxNegHigh, $ConfigMaxNegMax)
+    }
+
+    $tightHighMaxCap = [Math]::Min(0, [Math]::Max($absHighMaxHeadroom, [Math]::Max($perCoreHighMaxCap, $p5HighMaxHeadroom)))
+    if ($anyNonNegativeFinalCo -or $anyNonNegativeFailedOffset) {
+        $tightHighMaxCap = 0
+    }
+
+    $effectiveMaxNegHigh = [Math]::Min(0, [Math]::Max($ConfigMaxNegHigh, $tightHighMaxCap))
+    $effectiveMaxNegMax = [Math]::Min(0, [Math]::Max($ConfigMaxNegMax, $tightHighMaxCap))
+
+    # Protect +200 MHz PBO Max-Freq boost walls from being over-driven by global Max-Freq Curve Shaper
+    $maxBoostWallCapped = $false
+    if ($IsPboBoostActive) {
+        $boostMaxCap = if ($Ccds -gt 1) { -3 } else { -6 }
+        if ($effectiveMaxNegMax -lt $boostMaxCap) {
+            $effectiveMaxNegMax = $boostMaxCap
+            $maxBoostWallCapped = $true
+        }
+    }
+
+    # Normalize 0-yield caps directly to 0: if the deepest step-quantized probe cannot yield < 0 after +csBackoff
+    # (which subsumes ($cap + $csBackoff) >= 0, $cap > -$csStep, and e.g. -5 with step=3, backoff=3 where only -3 is probed), clamp to 0.
+    $normalizeZeroYield = {
+        param([int]$CapVal)
+        if ($CapVal -ge 0) { return 0 }
+        $deepestStep = -([int][Math]::Floor([Math]::Abs($CapVal) / $csStep) * $csStep)
+        if (($deepestStep -ge 0) -or (($deepestStep + $csBackoff) -ge 0)) { return 0 }
+        return $CapVal
+    }
+    $effectiveMaxNegHigh = & $normalizeZeroYield $effectiveMaxNegHigh
+    $effectiveMaxNegMax = & $normalizeZeroYield $effectiveMaxNegMax
+
+    # Medium Frequency (Med / High Temp, Low Temp = 0) polish ceiling:
+    # Mid-frequency operates well below single-core +200 MHz peak boost walls and high-frequency all-core peaks,
+    # so it stays available even when High/Max are capped to 0 by the per-core ceiling invariant.
+    # Bounded by absEffectiveCoCapMed (-40 Dual-CCD / -42 Single-CCD) and validated live by Band 0 stress + sync cliff;
+    # disabled when any core requires non-negative CO (>= 0, e.g. aggressive eCLK).
+    $effectiveMaxNegMed = if ($anyNonNegativeFinalCo -or (-not $hasAnyCore)) {
+        0
+    } else {
+        $absMedHeadroom = [Math]::Min(0, $absEffectiveCoCapMed - $minFinalCo)
+        $medCap = [Math]::Min(0, [Math]::Max($ConfigMaxNegMed, $absMedHeadroom))
+        & $normalizeZeroYield $medCap
+    }
+
+    return [PSCustomObject]@{
+        MinFinalCo               = [int]$minFinalCo
+        AbsEffectiveCoCapHighMax = [int]$absEffectiveCoCapHighMax
+        AbsEffectiveCoCapMed     = [int]$absEffectiveCoCapMed
+        Phase5FailCeiling        = $phase5FailCeiling
+        Phase5AllCoreFailCeiling = $phase5AllCoreFailCeiling
+        LimitingCore             = $limitingCore
+        LimitingMaxFailed        = $limitingMaxFailed
+        LimitingFinalCo          = $limitingFinalCo
+        LimitingSafeFloor        = $limitingSafeFloor
+        PerCoreHighMaxCap        = [int]$perCoreHighMaxCap
+        MaxBoostWallCapped       = [bool]$maxBoostWallCapped
+        EffectiveMaxNegMed       = [int]$effectiveMaxNegMed
+        EffectiveMaxNegHigh      = [int]$effectiveMaxNegHigh
+        EffectiveMaxNegMax       = [int]$effectiveMaxNegMax
+    }
+}
+
+function Test-OpsPerAperfStretch {
+    param(
+        [double]$BaselineOpsPerAperf = 0.0,
+        [AllowNull()][AllowEmptyCollection()][double[]]$WindowOpsPerAperf = @(),
+        [double]$MedianOpsPerAperf = 0.0,
+        [double]$DropThresholdPct = 3.0,
+        [int]$MinValidWindows = 2
+    )
+    if ($BaselineOpsPerAperf -le 0.0 -or [double]::IsNaN($BaselineOpsPerAperf) -or [double]::IsInfinity($BaselineOpsPerAperf)) {
+        return [PSCustomObject]@{
+            Evaluated           = $false
+            Stretched           = $false
+            BaselineOpsPerAperf = 0.0
+            MedianOpsPerAperf   = [Math]::Round([Math]::Max(0.0, $MedianOpsPerAperf), 4)
+            DropPct             = 0.0
+            ValidWindows        = 0
+            StretchedWindows    = 0
+            Reason              = 'No CO=0 baseline ops_per_APERF available'
+        }
+    }
+
+    $thresh = [Math]::Max(0.5, $DropThresholdPct)
+    $valid = [System.Collections.Generic.List[double]]::new()
+    foreach ($w in @($WindowOpsPerAperf)) {
+        if ($null -eq $w) { continue }
+        $dv = [double]$w
+        if ((-not [double]::IsNaN($dv)) -and (-not [double]::IsInfinity($dv)) -and $dv -gt 0.0) {
+            $valid.Add($dv)
+        }
+    }
+
+    if ($valid.Count -ge $MinValidWindows) {
+        $sorted = @($valid | Sort-Object)
+        $midIdx = [int][Math]::Floor($sorted.Count / 2)
+        $med = if (($sorted.Count % 2) -eq 1) {
+            [double]$sorted[$midIdx]
+        } else {
+            ([double]$sorted[$midIdx - 1] + [double]$sorted[$midIdx]) / 2.0
+        }
+        $dropPct = (($BaselineOpsPerAperf - $med) / $BaselineOpsPerAperf) * 100.0
+        $stretchedWins = 0
+        foreach ($v in $sorted) {
+            $wDrop = (($BaselineOpsPerAperf - $v) / $BaselineOpsPerAperf) * 100.0
+            if ($wDrop -ge $thresh) { $stretchedWins++ }
+        }
+        $neededWins = [int][Math]::Ceiling($sorted.Count / 2.0)
+        $isStretched = ($dropPct -ge $thresh) -and ($stretchedWins -ge $neededWins)
+        $reason = if ($isStretched) {
+            [string]::Format(
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                'Inline ops_per_APERF micro-stretch: median {0:F2} vs CO=0 baseline {1:F2} (-{2:F2}% >= {3:F1}% across {4}/{5} windows)',
+                $med, $BaselineOpsPerAperf, $dropPct, $thresh, $stretchedWins, $sorted.Count
+            )
+        } else {
+            ''
+        }
+        return [PSCustomObject]@{
+            Evaluated           = $true
+            Stretched           = [bool]$isStretched
+            BaselineOpsPerAperf = [Math]::Round($BaselineOpsPerAperf, 4)
+            MedianOpsPerAperf   = [Math]::Round($med, 4)
+            DropPct             = [Math]::Round($dropPct, 3)
+            ValidWindows        = $sorted.Count
+            StretchedWindows    = $stretchedWins
+            Reason              = $reason
+        }
+    }
+
+    if ($MedianOpsPerAperf -gt 0.0 -and (-not [double]::IsNaN($MedianOpsPerAperf)) -and (-not [double]::IsInfinity($MedianOpsPerAperf))) {
+        $singleThresh = $thresh * 1.35
+        $dropPct = (($BaselineOpsPerAperf - $MedianOpsPerAperf) / $BaselineOpsPerAperf) * 100.0
+        $isStretched = ($dropPct -ge $singleThresh)
+        $reason = if ($isStretched) {
+            [string]::Format(
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                'Inline ops_per_APERF micro-stretch (single-window): {0:F2} vs CO=0 baseline {1:F2} (-{2:F2}% >= {3:F1}%)',
+                $MedianOpsPerAperf, $BaselineOpsPerAperf, $dropPct, $singleThresh
+            )
+        } else {
+            ''
+        }
+        return [PSCustomObject]@{
+            Evaluated           = $true
+            Stretched           = [bool]$isStretched
+            BaselineOpsPerAperf = [Math]::Round($BaselineOpsPerAperf, 4)
+            MedianOpsPerAperf   = [Math]::Round($MedianOpsPerAperf, 4)
+            DropPct             = [Math]::Round($dropPct, 3)
+            ValidWindows        = 1
+            StretchedWindows    = if ($isStretched) { 1 } else { 0 }
+            Reason              = $reason
+        }
+    }
+
+    return [PSCustomObject]@{
+        Evaluated           = $false
+        Stretched           = $false
+        BaselineOpsPerAperf = [Math]::Round($BaselineOpsPerAperf, 4)
+        MedianOpsPerAperf   = 0.0
+        DropPct             = 0.0
+        ValidWindows        = 0
+        StretchedWindows    = 0
+        Reason              = 'No valid PDH APERF window samples captured'
     }
 }
 

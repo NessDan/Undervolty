@@ -55,6 +55,7 @@ param(
     [switch]$SimInjectPhase4CeilingFail,
     [int]$SimInjectRampSoftFailPct = 0,
     [double]$SimBclkMhz = 100.0,
+    [int]$SimInitialFmaxMhz = 0,
     [string]$StatePathOverride = '',
     [string]$RuntimeRootOverride = ''
 )
@@ -71,6 +72,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 . (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
 . (Join-Path $PSScriptRoot 'lib\SiliconIntelligence.ps1')
+. (Join-Path $PSScriptRoot 'lib\HardwareAdvisor.ps1')
 
 $cfg = if ($ConfigPath) {
     Get-UndervoltConfig -ConfigPath $ConfigPath -ProfileName $Profile -RuntimeRootOverride $RuntimeRootOverride
@@ -86,11 +88,13 @@ if ($StatePathOverride) {
 if ($ResumeOnly) {
     $peekPath = $cfg.Paths.StateFile
     if (-not (Test-Path $peekPath)) {
+        if (-not $Simulate) { try { Invoke-SelfHealStaleTuningGuardIfIdle -Config $cfg | Out-Null } catch {} }
         exit 0
     }
     try {
         $peekState = Read-JsonShared -Path $peekPath -AsHashtable
         if ($null -eq $peekState -or [string](Get-Prop $peekState 'status' '') -ne 'RUNNING') {
+            if (-not $Simulate) { try { Invoke-SelfHealStaleTuningGuardIfIdle -Config $cfg | Out-Null } catch {} }
             exit 0
         }
         $closedMarker = Join-Path (Split-Path -Parent $peekPath) 'console_closed_by_user.json'
@@ -103,6 +107,7 @@ if ($ResumeOnly) {
             }
             $peekState['updatedUtc'] = [DateTime]::UtcNow.ToString('O')
             try { Save-JsonAtomic -Path $peekPath -Data $peekState } catch {}
+            if (-not $Simulate) { try { Restore-TuningInterferenceGuard -Config $cfg | Out-Null } catch {} }
             try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
             exit 0
         }
@@ -139,8 +144,10 @@ function Enable-ConsoleCloseGuard {
             Add-Type -TypeDefinition @"
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 namespace Undervolty {
     public static class ConsoleCloseGuard {
         private delegate bool ConsoleCtrlDelegate(uint ctrlType);
@@ -151,10 +158,12 @@ namespace Undervolty {
         private static volatile bool _armed;
         private static string _stateDir = "";
         private static string _smuCtlExe = "";
+        private static int _clampFmaxMhz = 3800;
 
-        public static void Arm(string stateDir, string smuCtlExe) {
+        public static void Arm(string stateDir, string smuCtlExe, int clampFmaxMhz) {
             _stateDir = stateDir ?? "";
             _smuCtlExe = smuCtlExe ?? "";
+            _clampFmaxMhz = clampFmaxMhz > 0 ? clampFmaxMhz : 3800;
             if (_pinnedHandler == null) {
                 _pinnedHandler = new ConsoleCtrlDelegate(OnConsoleCtrl);
                 SetConsoleCtrlHandler(_pinnedHandler, true);
@@ -164,6 +173,46 @@ namespace Undervolty {
 
         public static void Disarm() {
             _armed = false;
+        }
+
+        private static int RunHidden(string exe, string args, int timeoutMs) {
+            try {
+                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (Process p = Process.Start(psi)) {
+                    if (p == null) return -1;
+                    if (!p.WaitForExit(timeoutMs)) return -2;
+                    return p.ExitCode;
+                }
+            } catch {
+                return -1;
+            }
+        }
+
+        private static int ParseGuardInt(string json, string key) {
+            try {
+                Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(\\d+)");
+                if (m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)) {
+                    return v;
+                }
+            } catch {}
+            return -1;
+        }
+
+        private static string ParseGuardString(string json, string key) {
+            try {
+                Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+                if (m.Success) return m.Groups[1].Value;
+            } catch {}
+            return "";
+        }
+
+        private static bool ParseGuardBool(string json, string key) {
+            try {
+                return Regex.IsMatch(json, "\"" + key + "\"\\s*:\\s*true\\b", RegexOptions.IgnoreCase);
+            } catch {}
+            return false;
         }
 
         private static bool OnConsoleCtrl(uint ctrlType) {
@@ -184,6 +233,31 @@ namespace Undervolty {
                 }
             } catch {}
 
+            // Read tuning_service_guard.json snapshot so FMax, Windows core parking, and amd3dvcacheSvc are cleanly restored on console close
+            string guardPath = !string.IsNullOrEmpty(_stateDir) ? Path.Combine(_stateDir, "tuning_service_guard.json") : "";
+            string guardJson = "";
+            int origFmax = -1;
+            bool vcacheRestartNeeded = false;
+            string schemeGuid = "";
+            int origCp0 = -1;
+            int origCp1 = -1;
+            try {
+                if (!string.IsNullOrEmpty(guardPath) && File.Exists(guardPath)) {
+                    guardJson = File.ReadAllText(guardPath);
+                    origFmax = ParseGuardInt(guardJson, "originalFmaxMhz");
+                    vcacheRestartNeeded = ParseGuardBool(guardJson, "vcacheExisted") && ParseGuardBool(guardJson, "vcacheWasRunning");
+                    schemeGuid = ParseGuardString(guardJson, "powerSchemeGuid");
+                    origCp0 = ParseGuardInt(guardJson, "origCpMinCoresAc");
+                    origCp1 = ParseGuardInt(guardJson, "origCpMinCores1Ac");
+                }
+            } catch {}
+
+            // Best-effort volatile FMax soft-landing clamp before terminating active stress workers
+            bool hasSmu = !string.IsNullOrEmpty(_smuCtlExe) && File.Exists(_smuCtlExe);
+            if (hasSmu && origFmax > _clampFmaxMhz && origFmax <= 8000) {
+                RunHidden(_smuCtlExe, "set-pbo --fmax " + _clampFmaxMhz.ToString(CultureInfo.InvariantCulture), 600);
+            }
+
             try {
                 string[] workers = new string[] { "y-cruncher", "prime95", "Cinebench" };
                 for (int i = 0; i < workers.Length; i++) {
@@ -197,25 +271,40 @@ namespace Undervolty {
                 }
             } catch {}
 
-            try {
-                if (!string.IsNullOrEmpty(_smuCtlExe) && File.Exists(_smuCtlExe)) {
-                    ProcessStartInfo psi = new ProcessStartInfo(_smuCtlExe, "reset-co");
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    using (Process p = Process.Start(psi)) {
-                        if (p != null) p.WaitForExit(1500);
-                    }
-                }
-            } catch {}
+            if (hasSmu) {
+                string resetArgs = (origFmax >= 4000 && origFmax <= 8000)
+                    ? ("reset-co --restore-fmax " + origFmax.ToString(CultureInfo.InvariantCulture))
+                    : "reset-co";
+                RunHidden(_smuCtlExe, resetArgs, 1400);
+            }
 
-            try {
-                ProcessStartInfo spsi = new ProcessStartInfo("schtasks.exe", "/Change /TN \"Undervolty-Resume\" /Disable");
-                spsi.UseShellExecute = false;
-                spsi.CreateNoWindow = true;
-                using (Process sp = Process.Start(spsi)) {
-                    if (sp != null) sp.WaitForExit(1200);
+            // Restore Windows core parking & amd3dvcacheSvc if a tuning guard snapshot was active
+            if (!string.IsNullOrEmpty(guardJson)) {
+                bool guardOk = true;
+                string targetScheme = !string.IsNullOrEmpty(schemeGuid) ? schemeGuid : "SCHEME_CURRENT";
+                bool restoredPower = false;
+                if (origCp0 >= 0 && origCp0 <= 100) {
+                    int rc0 = RunHidden("powercfg.exe", "/setacvalueindex " + targetScheme + " SUB_PROCESSOR 0cc5b647-c1df-4637-891a-dec35c318583 " + origCp0.ToString(CultureInfo.InvariantCulture), 700);
+                    if (rc0 == 0) restoredPower = true; else if (origCp0 < 100) guardOk = false;
                 }
-            } catch {}
+                if (origCp1 >= 0 && origCp1 <= 100) {
+                    int rc1 = RunHidden("powercfg.exe", "/setacvalueindex " + targetScheme + " SUB_PROCESSOR 0cc5b647-c1df-4637-891a-dec35c318584 " + origCp1.ToString(CultureInfo.InvariantCulture), 700);
+                    if (rc1 == 0) restoredPower = true; else if (origCp1 < 100) guardOk = false;
+                }
+                if (restoredPower) {
+                    RunHidden("powercfg.exe", "/setactive " + targetScheme, 700);
+                }
+                if (vcacheRestartNeeded) {
+                    int rcSvc = RunHidden("sc.exe", "start amd3dvcacheSvc", 900);
+                    // sc start returns 0 (started) or 1056 (already running)
+                    if (rcSvc != 0 && rcSvc != 1056) guardOk = false;
+                }
+                if (guardOk) {
+                    try { File.Delete(guardPath); } catch {}
+                }
+            }
+
+            RunHidden("schtasks.exe", "/Change /TN \"Undervolty-Resume\" /Disable", 1000);
 
             return false;
         }
@@ -223,7 +312,8 @@ namespace Undervolty {
 }
 "@ -ErrorAction Stop
         }
-        [Undervolty.ConsoleCloseGuard]::Arm($cfg.Paths.StateDir, $cfg.Paths.SmuCtlExe)
+        $guardClampMhz = [int](Get-Prop $cfg.Safety 'fmaxHandoffClampMhz' 3800)
+        [Undervolty.ConsoleCloseGuard]::Arm($cfg.Paths.StateDir, $cfg.Paths.SmuCtlExe, $guardClampMhz)
     } catch {}
 }
 
@@ -263,6 +353,7 @@ if ($Simulate) {
             $parsedOffs = @($SimInitialOffsets -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { [int]$_.Trim() })
             if ($parsedOffs.Count -gt 0) { $simInit['InitialOffsets'] = $parsedOffs }
         }
+        if ($SimInitialFmaxMhz -gt 0) { $simInit['InitialFmaxMhz'] = $SimInitialFmaxMhz }
         Initialize-SmuSimulation @simInit
     }
 }
@@ -316,8 +407,143 @@ else {
 
 # --- Helpers ---
 
+function Get-EffectiveSafetyBufferInfo {
+    param(
+        [hashtable]$State = $null,
+        $HwInfo = $null
+    )
+    $baseBuf = [int](Get-Prop $cfg.Profile 'safetyBufferCo' ([int](Get-Prop $cfg.Safety 'safetyBufferCo' 1)))
+    if ($null -ne $State -or $null -ne $HwInfo) {
+        return (Resolve-RecommendedSafetyBufferCo -BaseBufferCo $baseBuf -State $State -HwInfo $HwInfo)
+    }
+    return [PSCustomObject]@{
+        BufferCo            = $baseBuf
+        BaseBufferCo        = $baseBuf
+        BonusCo             = 0
+        IsDualCcd           = $false
+        IsPbo200Boost       = $false
+        BoostDeltaMhz       = 0
+        StockFmaxCeilingMhz = 0
+        FmaxMhz             = 0
+        Reason              = "Standard profile safety margin (+$baseBuf)"
+    }
+}
+
 function Get-EffectiveSafetyBufferCo {
-    return [int](Get-Prop $cfg.Profile 'safetyBufferCo' ([int](Get-Prop $cfg.Safety 'safetyBufferCo' 1)))
+    param(
+        [hashtable]$State = $null,
+        $HwInfo = $null
+    )
+    $info = Get-EffectiveSafetyBufferInfo -State $State -HwInfo $HwInfo
+    return [int]$info.BufferCo
+}
+
+function Get-FmaxHandoffConfig {
+    param([hashtable]$State = $null)
+    $clampMhz = [int](Get-Prop $cfg.Safety 'fmaxHandoffClampMhz' 3800)
+    if ($clampMhz -le 0 -or $null -eq $State) {
+        return [PSCustomObject]@{ Enabled = $false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = $false; ArchGeneration = ''; Ccds = 1; IsPboBoostActive = $false; Reason = 'disabled' }
+    }
+    $hw = Get-Prop $State 'hardware' $null
+    $pbo = Get-Prop $State 'pboEnvelope' $null
+    $isX3d = [bool](Get-Prop $hw 'isX3d' $false)
+    $archGen = [string](Get-Prop $hw 'archGeneration' 'Zen4')
+    $physCores = [int](Get-Prop $hw 'physicalCores' 0)
+    $ccds = [int](Get-Prop $hw 'ccds' $(if ($physCores -gt 8) { 2 } else { 1 }))
+    $cpuName = [string](Get-Prop $hw 'cpuName' '')
+
+    if ($isX3d -and ($archGen -ine 'Zen5')) {
+        return [PSCustomObject]@{ Enabled = $false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = $isX3d; ArchGeneration = $archGen; Ccds = $ccds; IsPboBoostActive = $false; Reason = 'locked_7000x3d' }
+    }
+
+    $origFmax = [int](Get-Prop $hw 'initialFmaxMhz' 0)
+    if ($null -ne $pbo -and [bool](Get-Prop $pbo 'fmaxSteppedDown' $false) -and [int](Get-Prop $pbo 'fmaxMhz' 0) -gt 0) {
+        $origFmax = [int]$pbo['fmaxMhz']
+    }
+
+    $supportsBoost = -not ($isX3d -and $archGen -ine 'Zen5')
+    $isPboBoostActive = if ($origFmax -gt 0 -and (Get-Command Test-Am5PboFmaxBoostActive -ErrorAction SilentlyContinue)) {
+        Test-Am5PboFmaxBoostActive -CpuName $cpuName -SupportsBoostOverride $supportsBoost -FmaxMhz $origFmax
+    } else {
+        $false
+    }
+    $allowBoostClamp = [bool](Get-Prop $cfg.Safety 'allowFmaxClampWithPboBoost' $false)
+
+    # Guardrail #2: Never issue global SetFMax on asymmetric Dual-CCD X3D (9900X3D/9950X3D) or when BIOS +FMax PBO boost is active
+    # (unless explicitly opted in via safety.allowFmaxClampWithPboBoost=true on symmetric non-Dual-CCD-X3D CPUs).
+    # Use pinned user-mode C0 warm handoff instead so +200 MHz PBO boost and asymmetric CCD0/CCD1 ceilings are never clobbered.
+    if ($isX3d -and ($ccds -ge 2 -or $physCores -gt 8)) {
+        return [PSCustomObject]@{ Enabled = $false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = $isX3d; ArchGeneration = $archGen; Ccds = $ccds; IsPboBoostActive = $isPboBoostActive; Reason = 'dual_ccd_x3d_asymmetric_ceiling' }
+    }
+    if ($isPboBoostActive -and (-not $allowBoostClamp)) {
+        return [PSCustomObject]@{ Enabled = $false; ClampMhz = 0; OriginalFmaxMhz = 0; IsX3d = $isX3d; ArchGeneration = $archGen; Ccds = $ccds; IsPboBoostActive = $isPboBoostActive; Reason = 'pbo_boost_override_protected' }
+    }
+
+    $enabled = ($origFmax -gt $clampMhz -and $origFmax -le 8000)
+    return [PSCustomObject]@{
+        Enabled          = [bool]$enabled
+        ClampMhz         = if ($enabled) { $clampMhz } else { 0 }
+        OriginalFmaxMhz  = if ($enabled) { $origFmax } else { 0 }
+        IsX3d            = [bool]$isX3d
+        ArchGeneration   = $archGen
+        Ccds             = [int]$ccds
+        IsPboBoostActive = [bool]$isPboBoostActive
+        Reason           = if ($enabled) { 'enabled' } else { 'fmax_below_clamp' }
+    }
+}
+
+function New-FmaxSoftLandingHook {
+    param([Parameter(Mandatory)][hashtable]$State)
+    $fCfg = Get-FmaxHandoffConfig -State $State
+    if (-not $fCfg.Enabled) { return $null }
+    $cfgRef = $cfg
+    $origFm = [int]$fCfg.OriginalFmaxMhz
+    $clampFm = [int]$fCfg.ClampMhz
+    $isX3dVal = [bool]$fCfg.IsX3d
+    $archVal = [string]$fCfg.ArchGeneration
+    $ccdsVal = [int]$fCfg.Ccds
+    $isBoostVal = [bool]$fCfg.IsPboBoostActive
+    return {
+        [void](Enter-SmuFmaxHandoffClamp -Config $cfgRef -OriginalFmaxMhz $origFm -ClampMhz $clampFm `
+            -IsX3d $isX3dVal -ArchGeneration $archVal -Ccds $ccdsVal -IsPboBoostActive $isBoostVal)
+    }.GetNewClosure()
+}
+
+function Release-FmaxHandoffClampSafe {
+    param([hashtable]$State = $null)
+    $origFm = 0
+    if ($null -ne $State) {
+        $fCfg = Get-FmaxHandoffConfig -State $State
+        $origFm = [int]$fCfg.OriginalFmaxMhz
+    }
+    try { [void](Exit-SmuFmaxHandoffClamp -Config $cfg -FallbackOriginalFmaxMhz $origFm) } catch {}
+}
+
+function Enable-TuningInterferenceGuard {
+    param([Parameter(Mandatory)][hashtable]$State)
+    if ($Simulate) { return }
+    # Only record originalFmaxMhz in guard snapshot when FMax clamping is allowed on this CPU (never clobber Dual-CCD X3D / +200 MHz PBO on Ctrl+C)
+    $fCfgGuard = Get-FmaxHandoffConfig -State $State
+    $origFmax = if ($fCfgGuard.Enabled) { [int]$fCfgGuard.OriginalFmaxMhz } else { 0 }
+    try {
+        $gRes = Suspend-TuningInterferenceGuard -Config $cfg -OriginalFmaxMhz $origFmax
+        if ($null -ne $gRes -and ($gRes.PausedVcacheService -or $gRes.UnparkedCoreClasses -gt 0)) {
+            Write-RunEvent -Config $cfg -Phase ([string](Get-Prop $State 'currentPhase' '')) -EventType 'TUNING_INTERFERENCE_GUARD_ON' -Level 'INFO' `
+                -Message "Active tuning interference guard armed: amd3dvcacheSvc paused=$($gRes.PausedVcacheService), core-parking unparked classes=$($gRes.UnparkedCoreClasses) (AC CPMINCORES=$($gRes.OrigCpMinCoresAc), CPMINCORES1=$($gRes.OrigCpMinCores1Ac) -> 100%)."
+        }
+    } catch {}
+}
+
+function Disable-TuningInterferenceGuard {
+    param([string]$Phase = '', [string]$Reason = '')
+    if ($Simulate) { return }
+    try {
+        $rRes = Restore-TuningInterferenceGuard -Config $cfg
+        if ($null -ne $rRes -and $rRes.HadGuard) {
+            Write-RunEvent -Config $cfg -Phase $Phase -EventType 'TUNING_INTERFERENCE_GUARD_OFF' -Level 'INFO' `
+                -Message "Restored tuning interference guard ($Reason): amd3dvcacheSvc restarted=$($rRes.ServiceRestarted), core-parking restored=$($rRes.ParkingRestored), FMax safety-net restored=$($rRes.FmaxRestored)."
+        }
+    } catch {}
 }
 
 function Get-EffectiveIncludeCinebench {
@@ -564,8 +790,12 @@ function Invoke-Session0DesktopYieldPause {
         [string]$Phase = '',
         [string]$Reason = 'Interactive user desktop detected during Session 0 crash-resume.'
     )
-    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $fcYield = Get-FmaxHandoffConfig -State $State
+    try { Reset-SmuCo -Config $cfg -ClampFmaxMhz $fcYield.ClampMhz -RestoreFmaxMhz $fcYield.OriginalFmaxMhz | Out-Null } catch {}
+    Release-FmaxHandoffClampSafe -State $State
+    try { Stop-AllC0WarmHandoffScopes } catch {}
     Reset-ActiveCurveShaperSafe -State $State
+    Disable-TuningInterferenceGuard -Phase $Phase -Reason 'Session 0 desktop yield pause'
     $State['activeTest'] = $null
     $State['status'] = 'PAUSED'
     $State['pauseReason'] = 'USER_LOGGED_IN'
@@ -595,8 +825,12 @@ function Invoke-GracefulUserStop {
         [Parameter(Mandatory)][hashtable]$State,
         [string]$Phase = ''
     )
-    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $fcStop = Get-FmaxHandoffConfig -State $State
+    try { Reset-SmuCo -Config $cfg -ClampFmaxMhz $fcStop.ClampMhz -RestoreFmaxMhz $fcStop.OriginalFmaxMhz | Out-Null } catch {}
+    Release-FmaxHandoffClampSafe -State $State
+    try { Stop-AllC0WarmHandoffScopes } catch {}
     Reset-ActiveCurveShaperSafe -State $State
+    Disable-TuningInterferenceGuard -Phase $Phase -Reason 'user stop/pause'
     $State['activeTest'] = $null
     $State['status'] = 'PAUSED'
     Update-RunProgress -State $State -ActiveStageLabel 'Paused by user request'
@@ -948,6 +1182,9 @@ function Clamp-LoadedStateSafetyBounds {
                 if (-not ($cs -is [System.Collections.IDictionary] -and $cs.Contains('canaryPassedForCo'))) {
                     $cs['canaryPassedForCo'] = $null
                 }
+                if (-not ($cs -is [System.Collections.IDictionary] -and $cs.Contains('baselineOpsPerAperf'))) {
+                    $cs['baselineOpsPerAperf'] = $null
+                }
 
                 # Enforce monotonic failedOffsets floor on resume so previously failed COs are never re-tested
                 $maxFail = Get-CoreMaxFailedOffset -CoreObj $cs
@@ -1086,7 +1323,7 @@ function Convert-StateForProfileUpgrade {
     $State['upgradedFromProfile'] = $prevProf
 
     $State['profileName'] = $NewProfile
-    $State['safetyBufferCo'] = Get-EffectiveSafetyBufferCo
+    $State['safetyBufferCo'] = Get-EffectiveSafetyBufferCo -State $State
     $State['userSafetyAddCo'] = 0
     $State['attemptStartedUtc'] = [DateTime]::UtcNow.ToString('O')
     $State['includeCinebench'] = ($IncludeCinebench -or [bool](Get-Prop $cfg.Profile 'includeCinebench' $false))
@@ -1115,22 +1352,31 @@ function Convert-StateForProfileUpgrade {
         multiCrashReliefApplied = $false
     }
     $State['curveShaper'] = [ordered]@{
-        supported        = [bool](Get-Prop (Get-Prop $hw 'curveShaper' $null) 'supported' ([string](Get-Prop $hw 'archGeneration' '') -eq 'Zen5'))
-        probeVerified    = $false
-        done             = $false
-        tuned            = $false
-        skippedReason    = ''
-        spec             = ''
-        highFreqRaw      = 0
-        highFreqFinal    = 0
-        maxFreqRaw       = 0
-        maxFreqFinal     = 0
-        highBandDone     = $false
-        maxBandDone      = $false
-        highBandFailedAt = $null
-        maxBandFailedAt  = $null
-        activeBand       = ''
-        activeCandidate  = 0
+        supported               = [bool](Get-Prop (Get-Prop $hw 'curveShaper' $null) 'supported' ([string](Get-Prop $hw 'archGeneration' '') -eq 'Zen5'))
+        probeVerified           = $false
+        done                    = $false
+        tuned                   = $false
+        skippedReason           = ''
+        spec                    = ''
+        medFreqRaw              = 0
+        medFreqFinal            = 0
+        highFreqRaw             = 0
+        highFreqFinal           = 0
+        maxFreqRaw              = 0
+        maxFreqFinal            = 0
+        medBandDone             = $false
+        highBandDone            = $false
+        maxBandDone             = $false
+        medBandFailedAt         = $null
+        highBandFailedAt        = $null
+        maxBandFailedAt         = $null
+        headroomCapMed          = 0
+        headroomCapHigh         = 0
+        headroomCapMax          = 0
+        perCoreCeilingCore      = $null
+        perCoreCeilingMaxFailed = $null
+        activeBand              = ''
+        activeCandidate         = 0
     }
     $State['soak'] = [ordered]@{
         cleanSecondsElapsed = 0.0
@@ -1522,7 +1768,12 @@ function New-InitialState {
         $effectiveCfgCoMax = [Math]::Max($effectiveCfgCoMax, 15)
     }
     $coMax = [Math]::Min($effectiveCfgCoMax, [int](Get-Prop $HwInfo.pbo 'coMax' 50))
-    $bufCo = Get-EffectiveSafetyBufferCo
+    $bufInfo = Get-EffectiveSafetyBufferInfo -HwInfo $HwInfo
+    $bufCo = [int]$bufInfo.BufferCo
+    if ($bufInfo.BonusCo -gt 0) {
+        Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'DUAL_CCD_BOOST_SAFETY_BUFFER' -Level 'INFO' `
+            -Message "Adaptive safety buffer active for $($cfg.ProfileName): $($bufInfo.Reason)."
+    }
     $includeCb = ($IncludeCinebench -or [bool](Get-Prop $cfg.Profile 'includeCinebench' $false))
     if ($liveBclk -gt 100.5 -or $liveBclk -lt 99.5) {
         Write-RunEvent -Config $cfg -Phase 'Phase0_Baseline' -EventType 'ECLK_BCLK_DETECTED' -Level 'INFO' `
@@ -1628,6 +1879,7 @@ function New-InitialState {
             bsPassVerified        = $false
             bsFailWasHard         = $false
             bsDone                = $false
+            baselineOpsPerAperf   = $null
             roughLimit            = $null
             # Phase 3 clock stretching map
             perfCurveDone         = $false
@@ -1771,22 +2023,31 @@ function New-InitialState {
             multiCrashReliefApplied = $false
         }
         curveShaper        = [ordered]@{
-            supported        = [bool]$curveShaperObj['supported']
-            probeVerified    = $false
-            done             = $false
-            tuned            = $false
-            skippedReason    = ''
-            spec             = ''
-            highFreqRaw      = 0
-            highFreqFinal    = 0
-            maxFreqRaw       = 0
-            maxFreqFinal     = 0
-            highBandDone     = $false
-            maxBandDone      = $false
-            highBandFailedAt = $null
-            maxBandFailedAt  = $null
-            activeBand       = ''
-            activeCandidate  = 0
+            supported               = [bool]$curveShaperObj['supported']
+            probeVerified           = $false
+            done                    = $false
+            tuned                   = $false
+            skippedReason           = ''
+            spec                    = ''
+            medFreqRaw              = 0
+            medFreqFinal            = 0
+            highFreqRaw             = 0
+            highFreqFinal           = 0
+            maxFreqRaw              = 0
+            maxFreqFinal            = 0
+            medBandDone             = $false
+            highBandDone            = $false
+            maxBandDone             = $false
+            medBandFailedAt         = $null
+            highBandFailedAt        = $null
+            maxBandFailedAt         = $null
+            headroomCapMed          = 0
+            headroomCapHigh         = 0
+            headroomCapMax          = 0
+            perCoreCeilingCore      = $null
+            perCoreCeilingMaxFailed = $null
+            activeBand              = ''
+            activeCandidate         = 0
         }
         soak               = [ordered]@{
             cleanSecondsElapsed = 0.0
@@ -1825,10 +2086,12 @@ function Apply-ActivePboEnvelope {
 
 function Format-CurveShaperSpec {
     param(
+        [int]$MedFreqMargin = 0,
         [int]$HighFreqMargin = 0,
         [int]$MaxFreqMargin = 0
     )
     $parts = [System.Collections.Generic.List[string]]::new()
+    if ($MedFreqMargin -ne 0)  { $parts.Add("med:0,$MedFreqMargin,$MedFreqMargin") }
     if ($HighFreqMargin -ne 0) { $parts.Add("high:0,$HighFreqMargin,$HighFreqMargin") }
     if ($MaxFreqMargin -ne 0)  { $parts.Add("max:0,$MaxFreqMargin,$MaxFreqMargin") }
     return ($parts -join ';')
@@ -1963,8 +2226,12 @@ function Stop-RunForBaselineInstability {
         [Parameter(Mandatory)][string]$Phase,
         [Parameter(Mandatory)][string]$Reason
     )
-    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $fcAbort = Get-FmaxHandoffConfig -State $State
+    try { Reset-SmuCo -Config $cfg -ClampFmaxMhz $fcAbort.ClampMhz -RestoreFmaxMhz $fcAbort.OriginalFmaxMhz | Out-Null } catch {}
+    Release-FmaxHandoffClampSafe -State $State
+    try { Stop-AllC0WarmHandoffScopes } catch {}
     Reset-ActiveCurveShaperSafe -State $State
+    Disable-TuningInterferenceGuard -Phase $Phase -Reason 'baseline/ceiling abort'
     Remove-StaleApplyScript -Reason "run aborted ($Phase)"
 
     $hw = Get-Prop $State 'hardware' $null
@@ -2083,8 +2350,12 @@ function Stop-RunForThermalLimit {
         [Parameter(Mandatory)][string]$Phase,
         [Parameter(Mandatory)][string]$Reason
     )
-    try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+    $fcTherm = Get-FmaxHandoffConfig -State $State
+    try { Reset-SmuCo -Config $cfg -ClampFmaxMhz $fcTherm.ClampMhz -RestoreFmaxMhz $fcTherm.OriginalFmaxMhz | Out-Null } catch {}
+    Release-FmaxHandoffClampSafe -State $State
+    try { Stop-AllC0WarmHandoffScopes } catch {}
     Reset-ActiveCurveShaperSafe -State $State
+    Disable-TuningInterferenceGuard -Phase $Phase -Reason 'thermal limit abort'
     Remove-StaleApplyScript -Reason "run aborted ($Phase thermal limit)"
     $State['activeTest'] = $null
     $State['status'] = 'ABORTED_THERMAL_LIMIT'
@@ -2279,13 +2550,14 @@ function Record-FailureAndBackoff {
         if ($null -eq $csSt -or (-not ($csSt -is [System.Collections.IDictionary]))) {
             $csSt = [ordered]@{
                 supported = $true; probeVerified = $true; done = $false; tuned = $false; skippedReason = ''; spec = ''
-                highFreqRaw = 0; highFreqFinal = 0; maxFreqRaw = 0; maxFreqFinal = 0
-                highBandDone = $false; maxBandDone = $false; highBandFailedAt = $null; maxBandFailedAt = $null
+                medFreqRaw = 0; medFreqFinal = 0; highFreqRaw = 0; highFreqFinal = 0; maxFreqRaw = 0; maxFreqFinal = 0
+                medBandDone = $false; highBandDone = $false; maxBandDone = $false
+                medBandFailedAt = $null; highBandFailedAt = $null; maxBandFailedAt = $null
                 activeBand = ''; activeCandidate = 0
             }
             $State['curveShaper'] = $csSt
         }
-        $band = if ($TestName -match '^CurveShaper-High') { 'High' } elseif ($TestName -match '^CurveShaper-Max') { 'Max' } elseif ($TestName -match '^CurveShaper-Probe') { 'Probe' } else { [string](Get-Prop $csSt 'activeBand' '') }
+        $band = if ($TestName -match '^CurveShaper-Med') { 'Med' } elseif ($TestName -match '^CurveShaper-High') { 'High' } elseif ($TestName -match '^CurveShaper-Max') { 'Max' } elseif ($TestName -match '^CurveShaper-Probe') { 'Probe' } else { [string](Get-Prop $csSt 'activeBand' '') }
         $failedCand = if ($null -ne $CandidateOffset) { [int]$CandidateOffset } else { [int](Get-Prop $csSt 'activeCandidate' 0) }
 
         $csCrashEntry = [ordered]@{
@@ -2301,7 +2573,20 @@ function Record-FailureAndBackoff {
         $csHist.Add($csCrashEntry)
         $State['crashHistory'] = $csHist.ToArray()
 
-        if ($band -eq 'High') {
+        if ($band -eq 'Med') {
+            $safeRaw = [Math]::Min(0, [int](Get-Prop $csSt 'medFreqRaw' 0))
+            if ($failedCand -le $safeRaw) {
+                $safeRaw = [Math]::Min(0, $failedCand + $csStep)
+            }
+            $lockedFinal = if ($safeRaw -lt 0) { [Math]::Min(0, $safeRaw + $csBackoff) } else { 0 }
+            $csSt['medFreqRaw'] = $safeRaw
+            $csSt['medFreqFinal'] = $lockedFinal
+            $csSt['medBandFailedAt'] = $failedCand
+            $csSt['medBandDone'] = $true
+            Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CURVE_SHAPER_BAND_CRASH_LOCK' -Level 'WARN' `
+                -Message "Zen 5 Curve Shaper Med-freq band failed/crashed at $failedCand ($Reason); locked Med band safely to $lockedFinal (per-core CO untouched)." -Data $csCrashEntry
+        }
+        elseif ($band -eq 'High') {
             $safeRaw = [Math]::Min(0, [int](Get-Prop $csSt 'highFreqRaw' 0))
             if ($failedCand -le $safeRaw) {
                 $safeRaw = [Math]::Min(0, $failedCand + $csStep)
@@ -2329,16 +2614,20 @@ function Record-FailureAndBackoff {
         }
         else {
             $csSt['supported'] = $false
+            $csSt['medFreqRaw'] = 0;  $csSt['medFreqFinal'] = 0
             $csSt['highFreqRaw'] = 0; $csSt['highFreqFinal'] = 0
             $csSt['maxFreqRaw'] = 0;  $csSt['maxFreqFinal'] = 0
-            $csSt['highBandDone'] = $true; $csSt['maxBandDone'] = $true
+            $csSt['medBandDone'] = $true; $csSt['highBandDone'] = $true; $csSt['maxBandDone'] = $true
             $csSt['done'] = $true
             $csSt['skippedReason'] = "Crash during Curve Shaper probe ($Reason)"
             Write-RunEvent -Config $cfg -Phase $Phase -EventType 'CURVE_SHAPER_SKIPPED' -Level 'WARN' `
                 -Message "Zen 5 Curve Shaper probe crashed ($Reason); skipping Curve Shaper cleanly (per-core CO untouched)." -Data $csCrashEntry
         }
 
-        $specNow = Format-CurveShaperSpec -HighFreqMargin ([int](Get-Prop $csSt 'highFreqFinal' 0)) -MaxFreqMargin ([int](Get-Prop $csSt 'maxFreqFinal' 0))
+        $specNow = Format-CurveShaperSpec `
+            -MedFreqMargin ([int](Get-Prop $csSt 'medFreqFinal' 0)) `
+            -HighFreqMargin ([int](Get-Prop $csSt 'highFreqFinal' 0)) `
+            -MaxFreqMargin ([int](Get-Prop $csSt 'maxFreqFinal' 0))
         $csSt['spec'] = $specNow
         $csSt['tuned'] = (-not [string]::IsNullOrWhiteSpace($specNow))
         $csSt['activeBand'] = ''
@@ -2348,19 +2637,29 @@ function Record-FailureAndBackoff {
         return
     }
 
-    # Phase 6 Curve-Shaper-first backoff: if Zen 5 Curve Shaper is active, back it off toward 0 first before touching per-core CO!
+    # Phase 6 Curve-Shaper-first backoff: if Zen 5 Curve Shaper is active, back it off toward 0 first (High/Max first, then Med) before touching per-core CO!
     if ($Phase -eq 'Phase6_LongSoak') {
         $csStP6 = Get-Prop $State 'curveShaper' $null
         if ($null -ne $csStP6 -and [bool](Get-Prop $csStP6 'tuned' $false)) {
+            $curMed  = [int](Get-Prop $csStP6 'medFreqFinal' 0)
             $curHigh = [int](Get-Prop $csStP6 'highFreqFinal' 0)
             $curMax  = [int](Get-Prop $csStP6 'maxFreqFinal' 0)
-            if ($curHigh -lt 0 -or $curMax -lt 0) {
+            if ($curMed -lt 0 -or $curHigh -lt 0 -or $curMax -lt 0) {
                 $csStepP6 = [Math]::Max(1, [int](Get-Prop (Get-Prop $cfg 'CurveShaper' $null) 'stepSize' 3))
-                $newHigh = if ($curHigh -lt 0) { [Math]::Min(0, $curHigh + $csStepP6) } else { 0 }
-                $newMax  = if ($curMax -lt 0)  { [Math]::Min(0, $curMax + $csStepP6) }  else { 0 }
+                $newMed  = $curMed
+                $newHigh = $curHigh
+                $newMax  = $curMax
+                if ($curHigh -lt 0 -or $curMax -lt 0) {
+                    $newHigh = if ($curHigh -lt 0) { [Math]::Min(0, $curHigh + $csStepP6) } else { 0 }
+                    $newMax  = if ($curMax -lt 0)  { [Math]::Min(0, $curMax + $csStepP6) }  else { 0 }
+                }
+                else {
+                    $newMed  = if ($curMed -lt 0)  { [Math]::Min(0, $curMed + $csStepP6) }  else { 0 }
+                }
+                $csStP6['medFreqFinal']  = $newMed
                 $csStP6['highFreqFinal'] = $newHigh
                 $csStP6['maxFreqFinal']  = $newMax
-                $newSpec = Format-CurveShaperSpec -HighFreqMargin $newHigh -MaxFreqMargin $newMax
+                $newSpec = Format-CurveShaperSpec -MedFreqMargin $newMed -HighFreqMargin $newHigh -MaxFreqMargin $newMax
                 $csStP6['spec'] = $newSpec
                 $csStP6['tuned'] = (-not [string]::IsNullOrWhiteSpace($newSpec))
 
@@ -2370,7 +2669,7 @@ function Record-FailureAndBackoff {
                     type         = $ErrorType
                     core         = $null
                     offset       = $null
-                    reason       = "CurveShaper backoff ($curHigh->$newHigh / $curMax->$newMax): $Reason"
+                    reason       = "CurveShaper backoff (Med:$curMed->$newMed / High:$curHigh->$newHigh / Max:$curMax->$newMax): $Reason"
                 }
                 $p6Hist = [System.Collections.Generic.List[object]]::new()
                 foreach ($h in @(Get-Prop $State 'crashHistory' @())) { $p6Hist.Add($h) }
@@ -2385,7 +2684,7 @@ function Record-FailureAndBackoff {
                 }
 
                 Write-RunEvent -Config $cfg -Phase $Phase -EventType 'SOAK_CURVE_SHAPER_BACKOFF' -Level 'WARN' `
-                    -Message "Phase 6 soak failure while Zen 5 Curve Shaper active -> backed off Curve Shaper toward 0 first (High: $curHigh->$newHigh, Max: $curMax->$newMax; spec='$newSpec') before modifying per-core CO." -Data $p6CsEntry
+                    -Message "Phase 6 soak failure while Zen 5 Curve Shaper active -> backed off Curve Shaper toward 0 first (Med: $curMed->$newMed, High: $curHigh->$newHigh, Max: $curMax->$newMax; spec='$newSpec') before modifying per-core CO." -Data $p6CsEntry
                 Save-State -State $State
                 try { Export-FinalArtifacts -Config $cfg -State $State | Out-Null } catch {}
                 return
@@ -3041,6 +3340,7 @@ function Resolve-InterruptedTest {
 
         if ($isCleanUserRestart) {
             if ($ResumeOnly) {
+                Disable-TuningInterferenceGuard -Phase $act.phase -Reason 'clean Windows restart pause'
                 End-GuardedTest -State $State
                 $State['status'] = 'PAUSED'
                 Update-RunProgress -State $State -ActiveStageLabel 'Paused after clean Windows restart'
@@ -3699,91 +3999,142 @@ function Invoke-FastSensitivityBattery {
     param(
         [Parameter(Mandatory)][hashtable]$State,
         [Parameter(Mandatory)][int]$Core,
-        [Parameter(Mandatory)][int]$Offset
+        [Parameter(Mandatory)][int]$Offset,
+        $C0HandoffScope = $null
     )
     $tpc = [int]$State.hardware.threadsPerCore
     $pc = [int]$State.hardware.physicalCores
     $apicMap = Get-ApicToCoreMap -State $State
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $coStr = "isolated:${Core}:${Offset}"
+    $fCfg = Get-FmaxHandoffConfig -State $State
+    $softLandHook = New-FmaxSoftLandingHook -State $State
+    $csCore = $State.cores["$Core"]
 
-    # 1. Fast 2s user-mode ALU/FPU canary (0-reboot catch + gentle C6 wake before heavy stress)
+    # 1. Fast user-mode ALU/FPU canary + inline multi-window ops_per_APERF micro-stretch probe (0-reboot catch)
     $canarySec = [Math]::Max(0, [int](Get-Prop $cfg.Safety 'preStressCanarySec' 2))
+    $opsDropPct = [double](Get-Prop $cfg.Safety 'opsPerAperfDropPct' 3.0)
+    $opsWindows = [int](Get-Prop $cfg.Safety 'opsPerAperfWindows' 3)
+    $baseOpsPerAperf = if ($Offset -lt 0) { [double](Get-Prop $csCore 'baselineOpsPerAperf' 0.0) } else { 0.0 }
     if ($canarySec -gt 0) {
+        Release-FmaxHandoffClampSafe -State $State
         $rCanary = Invoke-CoreMicroBenchCanary -Config $cfg -Core $Core -DurationSec $canarySec `
             -ThreadsPerCore $tpc -PhysicalCores $pc `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr `
+            -BaselineOpsPerAperf $baseOpsPerAperf -Windows $opsWindows -OpsPerAperfDropPct $opsDropPct `
+            -C0HandoffScope $C0HandoffScope
         if (-not $rCanary.Passed) {
-            if ([bool](Get-Prop $rCanary 'CanaryCaught' $false)) {
+            if ($rCanary.Status -eq 'CLOCK_STRETCH') {
+                Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'OPS_PER_APERF_STRETCH' -Level 'WARN' `
+                    -Message "Core $Core CO=${Offset}: inline Phase 2 ops_per_APERF micro-stretch detected ($($rCanary.Reason))."
+            }
+            elseif ([bool](Get-Prop $rCanary 'CanaryCaught' $false)) {
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CANARY_CAUGHT' -Level 'WARN' `
                     -Message "Core $Core CO=${Offset}: 0-reboot pre-stress canary caught instability before heavy load ($($rCanary.Reason))."
             }
             return $rCanary
         }
+        $canaryOps = [double](Get-Prop $rCanary 'OpsPerAperf' 0.0)
+        $canaryContended = [bool](Get-Prop $rCanary 'AllWindowsContended' $false)
+        if ($Offset -eq 0 -and $canaryOps -gt 0.0 -and (-not $canaryContended)) {
+            $csCore['baselineOpsPerAperf'] = [Math]::Round($canaryOps, 4)
+        }
     }
 
-    # 2. y-cruncher Kagari (AVX2 — higher boost clocks than AVX-512 on Zen 4/5)
+    # 2. y-cruncher Kagari (AVX2 — higher boost clocks than AVX-512 on Zen 4/5) with C0 warm-handoff & soft-landing teardown
     $bsKizSec = [int]$cfg.Profile.binarySearchYcruncherSec
     $bsKagRaw = Get-Prop $cfg.Profile 'binarySearchYcruncherKagariSec' $null
     $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
     if ($bsKagSec -gt 0) {
+        Release-FmaxHandoffClampSafe -State $State
         $bsKagTests = if ($bsKagSec -lt 16) { @('VT3') } elseif ($bsKagSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'N63') }
         $rKag = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
             -DurationSec $bsKagSec `
             -BinaryProfile Kagari -Tests $bsKagTests -MemoryMB 384 `
             -ThreadsPerCore $tpc -PhysicalCores $pc `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr `
+            -UseFmaxSoftLanding:($fCfg.Enabled) -BeforeProcessTerminate $softLandHook `
+            -C0HandoffScope $C0HandoffScope
         if (-not $rKag.Passed) { return $rKag }
     }
 
-    # 3. y-cruncher Kizuna (AVX-512 — VT3 first so short Express probes never starve VT3!)
+    # 3. y-cruncher Kizuna (AVX-512 — VT3 first so short Express probes never starve VT3!) with C0 warm-handoff & soft-landing teardown
     if ($bsKizSec -gt 0) {
+        Release-FmaxHandoffClampSafe -State $State
         $bsKizTests = if ($bsKizSec -lt 16) { @('VT3') } elseif ($bsKizSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
         $r1 = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
             -DurationSec $bsKizSec `
             -BinaryProfile Kizuna -Tests $bsKizTests -MemoryMB 384 `
             -ThreadsPerCore $tpc -PhysicalCores $pc `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr `
+            -UseFmaxSoftLanding:($fCfg.Enabled) -BeforeProcessTerminate $softLandHook `
+            -C0HandoffScope $C0HandoffScope
         if (-not $r1.Passed) { return $r1 }
     }
 
-    # 4. Prime95 SSE_Huge (Peak single-core boost)
+    # 4. Prime95 SSE_Huge (Peak single-core boost) with C0 warm-handoff & soft-landing teardown
+    Release-FmaxHandoffClampSafe -State $State
     $r2 = Invoke-Prime95Stress -Config $cfg -TargetCores @($Core) `
         -DurationSec ([int]$cfg.Profile.binarySearchPrime95Sec) `
         -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $pc `
         -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-        -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        -Phase 'Phase2_BinarySearch' -CoMapStr $coStr `
+        -BeforeProcessTerminate $softLandHook `
+        -C0HandoffScope $C0HandoffScope
     if (-not $r2.Passed) { return $r2 }
 
-    # 5. Low-load C-state / transient pulse
-    $r3 = Invoke-PulseStress -Config $cfg -TargetCore $Core `
-        -DurationSec ([int]$cfg.Profile.binarySearchPulseSec) `
-        -ThreadsPerCore $tpc -PhysicalCores $pc `
-        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-        -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
-    return $r3
+    # 5. Intentional full-boost C-state wake cliff check (--mode cliff) + low-load mixed pulse (UNCLAMPED & C0 hold SUSPENDED!)
+    Release-FmaxHandoffClampSafe -State $State
+    $pulseTotalSec = [Math]::Max(4, [int]$cfg.Profile.binarySearchPulseSec)
+    $cliffWakeSec = [Math]::Max(4, [int][Math]::Ceiling($pulseTotalSec * 0.5))
+    $mixedPulseSec = [Math]::Max(3, $pulseTotalSec - $cliffWakeSec)
+
+    Suspend-C0WarmHandoffScope -Scope $C0HandoffScope
+    try {
+        $rCliff = Invoke-PulseStress -Config $cfg -TargetCore $Core `
+            -DurationSec $cliffWakeSec -Mode 'cliff' `
+            -ThreadsPerCore $tpc -PhysicalCores $pc `
+            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        if (-not $rCliff.Passed) { return $rCliff }
+
+        $r3 = Invoke-PulseStress -Config $cfg -TargetCore $Core `
+            -DurationSec $mixedPulseSec -Mode 'mixed' `
+            -ThreadsPerCore $tpc -PhysicalCores $pc `
+            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+            -Phase 'Phase2_BinarySearch' -CoMapStr $coStr
+        return $r3
+    }
+    finally {
+        Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 20
+    }
 }
 
 function Invoke-Phase2BinarySearch {
     param([Parameter(Mandatory)][hashtable]$State)
     Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'PHASE_START' `
-        -Message "Phase 2: Isolated per-core binary search (CO=0 sanity anchor + multi-vector AVX2/AVX-512/SSE/Pulse)."
+        -Message "Phase 2: Isolated per-core binary search (CO=0 sanity anchor + CPPC-aware steps + ops_per_APERF + AVX2/AVX-512/SSE/Cliff-Wake)."
 
     Apply-ActivePboEnvelope -State $State
     $physCores = [int]$State.hardware.physicalCores
     $gran = [Math]::Max(1, [int]$cfg.Profile.binarySearchStepGranularity)
     $coMin = [int]$State.hardware.coMin
     $coMax = [int]$State.hardware.coMax
-    $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -10)
-    $maxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchMaxStep' 10))
+    $initProbe = [int](Get-Prop $cfg.Safety 'binarySearchInitialProbe' -6)
+    $maxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchMaxStep' 6))
+    $prefMaxStep = [Math]::Max(2, [int](Get-Prop $cfg.Safety 'binarySearchPreferredMaxStep' 3))
+    $sibSeedRatio = [double](Get-Prop $cfg.Safety 'binarySearchSiblingSeedRatio' 0.5)
+    $sibSeedMaxNeg = [int](Get-Prop $cfg.Safety 'binarySearchSiblingSeedMaxNeg' -16)
     $isStartFromCurrent = [bool](Get-Prop $State 'startFromCurrentCo' $false)
     $bclkRaw = [double](Get-Prop $State.hardware 'bclkMhz' (Get-Prop $State 'bclkMhz' 100.0))
     $bclkVal = if ($bclkRaw -ge 95.0 -and $bclkRaw -le 135.0) { $bclkRaw } else { 100.0 }
     $vfSeedEnabledP2 = [bool](Get-Prop (Get-Prop $State 'siliconVfSeed' $null) 'enabled' $false)
     $vfStepDown = [Math]::Max($gran, 3)
+    $cppcPrefMap = Get-CcdPreferredCoreInfo -Cores $State.cores -TopPreferredPerCcd 2
+    $fCfg2 = Get-FmaxHandoffConfig -State $State
 
     if ($Simulate -and $SimInjectPhase2ZeroFail) {
         $simS = Get-SmuSimulationState
@@ -3797,7 +4148,7 @@ function Invoke-Phase2BinarySearch {
         $cs = $State.cores["$k"]
         if ([bool](Get-Prop $cs 'bsDone' $false)) { continue }
 
-        # Backfill v2.6.0 fields for legacy states cleanly
+        # Backfill v2.6.0/v3.3.0 fields for legacy states cleanly
         if ($null -eq (Get-Prop $cs 'bsZeroVerified' $null)) {
             $cs['bsZeroVerified'] = ([bool](Get-Prop $cs 'bsInitialized' $false) -and ([int](Get-Prop $cs 'bsPassBound' $coMax) -le 0))
         }
@@ -3807,6 +4158,13 @@ function Invoke-Phase2BinarySearch {
         if ($null -eq (Get-Prop $cs 'bsFailWasHard' $null)) {
             $cs['bsFailWasHard'] = $false
         }
+        if (-not ($cs -is [System.Collections.IDictionary] -and $cs.Contains('baselineOpsPerAperf'))) {
+            $cs['baselineOpsPerAperf'] = $null
+        }
+
+        $prefInfo = if ($cppcPrefMap.ContainsKey("$k")) { $cppcPrefMap["$k"] } else { $null }
+        $isPrefCore = if ($null -ne $prefInfo) { [bool]$prefInfo.IsPreferred } else { $false }
+        $cppcRankInCcd = if ($null -ne $prefInfo) { [int]$prefInfo.CppcRankInCcd } else { 0 }
 
         $vfPredFinalRaw = Get-Prop $cs 'vfPredFinal' $null
         $vfPredDeepRaw  = Get-Prop $cs 'vfPredDeep' $null
@@ -3819,34 +4177,43 @@ function Invoke-Phase2BinarySearch {
         $vfUnc       = if ($hasVfCore -and $null -ne $vfUncRaw) { [Math]::Max(1, [int]$vfUncRaw) } else { 3 }
         $vfPhase2StopFloor = if ($hasVfCore) { [Math]::Max($coMin, [Math]::Min($vfPredRough, $vfPredDeep - 4)) } else { $coMin }
 
-        # Faster Express scaling on >= 12-core Dual-CCD CPUs: once >= 2 cores on the same CCD finish at <= (coMin + 2)
-        # with 0 hard crashes, seed remaining unstarted cores on that CCD at Round(ccdFloor * 0.75) after CO=0 anchor verification!
+        # Guarded Express sibling seeding on >= 12-core Dual-CCD CPUs:
+        # 1. NEVER seed top-2 CPPC preferred cores per CCD (higher boost bins need gentle -3/-2 stepping).
+        # 2. Require 0 hard crashes across ALL completed siblings on that CCD and NO weak outlier (roughLimit > -20).
+        # 3. Cap conservative non-preferred seed at Round(ccdFloor * ratio) bounded by binarySearchSiblingSeedMaxNeg (-16).
         $expressCcdSeed = $null
-        if ($cfg.ProfileName -eq 'Express' -and @($State.cores.Keys).Count -ge 12 -and (-not $hasVfCore) -and (-not $isStartFromCurrent) -and
+        if ($cfg.ProfileName -eq 'Express' -and (-not $isPrefCore) -and @($State.cores.Keys).Count -ge 12 -and (-not $hasVfCore) -and (-not $isStartFromCurrent) -and
             (-not [bool](Get-Prop $cs 'bsInitialized' $false)) -and ([int](Get-Prop $cs 'hardCrashes' 0) -eq 0) -and
             (@(Get-Prop $cs 'failedOffsets' @()).Count -eq 0) -and ($bclkVal -le 100.5)) {
             $curCcdP2 = [int](Get-Prop $cs 'ccd' 0)
-            $qualCcdCores = @(0..($physCores - 1) |
+            $allDoneCcdSibs = @(0..($physCores - 1) |
                 Where-Object { $_ -ne $k -and $State.cores.Contains("$_") } |
                 ForEach-Object { $State.cores["$_"] } |
                 Where-Object {
                     [bool](Get-Prop $_ 'bsDone' $false) -and
                     ([int](Get-Prop $_ 'ccd' -1) -eq $curCcdP2) -and
-                    ($null -ne (Get-Prop $_ 'roughLimit' $null)) -and
-                    ([int]$_.roughLimit -le ($coMin + 2)) -and
-                    ([int](Get-Prop $_ 'hardCrashes' 0) -eq 0)
+                    ($null -ne (Get-Prop $_ 'roughLimit' $null))
                 })
-            if ($qualCcdCores.Count -ge 2) {
+            $ccdAnyHardCrash = (@($allDoneCcdSibs | Where-Object { [int](Get-Prop $_ 'hardCrashes' 0) -gt 0 }).Count -gt 0)
+            $weakestCcdRough = if ($allDoneCcdSibs.Count -gt 0) {
+                [int](($allDoneCcdSibs | ForEach-Object { [int]$_.roughLimit } | Measure-Object -Maximum).Maximum)
+            } else { 0 }
+            $qualCcdCores = @($allDoneCcdSibs | Where-Object {
+                ([int]$_.roughLimit -le ($coMin + 2)) -and ([int](Get-Prop $_ 'hardCrashes' 0) -eq 0)
+            })
+            if ((-not $ccdAnyHardCrash) -and $allDoneCcdSibs.Count -ge 2 -and $weakestCcdRough -le -20 -and $qualCcdCores.Count -ge 2) {
                 $ccdFloor = [int](($qualCcdCores | ForEach-Object { [int]$_.roughLimit } | Measure-Object -Maximum).Maximum)
-                $candSeed = [Math]::Max($coMin, [Math]::Min(-1, [int][Math]::Round($ccdFloor * 0.75)))
+                $rawCandSeed = [int][Math]::Round($ccdFloor * $sibSeedRatio)
+                $candSeed = [Math]::Max($coMin, [Math]::Max($sibSeedMaxNeg, [Math]::Min(-1, $rawCandSeed)))
                 if ($candSeed -lt $initProbe) {
                     $expressCcdSeed = $candSeed
                 }
             }
         }
 
+        $prefTag = if ($isPrefCore) { ", CPPC-Pref=#$cppcRankInCcd (step<=-$prefMaxStep)" } else { '' }
         Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'CORE_START' `
-            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep$(if ($hasVfCore) { ", vfSeed: final=$vfPredFinal, deep=$vfPredDeep, rough=$vfPredRough, floor=$vfPhase2StopFloor" } elseif ($null -ne $expressCcdSeed) { ", expressCcdSeed=$expressCcdSeed" } else { '' }))..."
+            -Message "Binary searching Core $k (bounds: fail=$($cs.bsFailBound), pass=$($cs.bsPassBound), verified=$($cs.bsPassVerified), coMin=$coMin, coMax=$coMax, maxStep=$maxStep$prefTag$(if ($hasVfCore) { ", vfSeed: final=$vfPredFinal, deep=$vfPredDeep, rough=$vfPredRough, floor=$vfPhase2StopFloor" } elseif ($null -ne $expressCcdSeed) { ", expressCcdSeed=$expressCcdSeed" } else { '' }))..."
 
         while ($true) {
             # 1. Enforce monotonic failedOffsets floor before selecting next probe
@@ -3873,7 +4240,8 @@ function Invoke-Phase2BinarySearch {
             $passVerified = [bool](Get-Prop $cs 'bsPassVerified' $false)
 
             # 2. Termination check: ONLY finish once bsPassBound is genuinely verified!
-            if ($passVerified -and (($passB - $failB) -le $gran -or $passB -le $coMin)) {
+            # When failB < coMin (sentinel: zero failures seen yet), keep descending until coMin is actually reached.
+            if ($passVerified -and ($passB -le $coMin -or ($failB -ge $coMin -and ($passB - $failB) -le $gran))) {
                 break
             }
             if ($hasVfCore -and $passVerified -and $passB -le $vfPhase2StopFloor) {
@@ -3886,7 +4254,7 @@ function Invoke-Phase2BinarySearch {
             $isNegSeeded = $isStartFromCurrent -and ($null -ne $seedOff) -and ([int]$seedOff -le 0)
             $failWasHard = [bool](Get-Prop $cs 'bsFailWasHard' $false)
 
-            # 3. Probe selection (Silicon V/F smart feel-it-out seeding when history exists, else standard V/F-aware taper)
+            # 3. Probe selection (Silicon V/F smart feel-it-out seeding when history exists, else CPPC-aware decelerating taper)
             $probe = 0
             $isZeroAnchor = $false
             $isVfPosAnchor = $false
@@ -3941,7 +4309,7 @@ function Invoke-Phase2BinarySearch {
                 $cs['bsInitialized'] = $true
                 $usedVfSelector = $true
                 Write-RunEvent -Config $cfg -Phase 'Phase2_BinarySearch' -EventType 'EXPRESS_CCD_SEED' -Level 'INFO' `
-                    -Message "Core $k (CCD $(Get-Prop $cs 'ccd' 0)): >= 2 sibling cores verified deep at <= $($coMin + 2) with 0 crashes -> seeding initial negative probe at CO=$probe after CO=0 anchor."
+                    -Message "Core $k (CCD $(Get-Prop $cs 'ccd' 0), non-preferred): >= 2 clean sibling cores verified deep at <= $($coMin + 2) with 0 CCD crashes -> conservative negative seed at CO=$probe (cap=$sibSeedMaxNeg) after CO=0 anchor."
             }
 
             if (-not $usedVfSelector) {
@@ -3951,7 +4319,8 @@ function Invoke-Phase2BinarySearch {
                     -IsNegSeeded $isNegSeeded -SeedOffset $seedOff `
                     -FailWasHard $failWasHard -BclkMhz $bclkVal `
                     -CoMin $coMin -CoMax $coMax -InitialProbe $initProbe `
-                    -MaxStep $maxStep -Granularity $gran
+                    -MaxStep $maxStep -Granularity $gran `
+                    -IsPreferredCore $isPrefCore -CppcRankInCcd $cppcRankInCcd -PreferredMaxStep $prefMaxStep
                 $probe = [int]$sel.Probe
                 $isZeroAnchor = [bool]$sel.IsZeroAnchor
                 if ($sel.MarkInitialized) { $cs['bsInitialized'] = $true }
@@ -3987,10 +4356,17 @@ function Invoke-Phase2BinarySearch {
 
             Begin-GuardedTest -State $State -Phase 'Phase2_BinarySearch' -TestName "BS-Core$k-CO$probe" `
                 -TargetCore $k -CandidateOffset $probe
-            Set-SmuCoIsolate -Config $cfg -Core $k -Offset $probe | Out-Null
+            $c0Scope2 = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+            try {
+                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $probe -ClampFmaxMhz $fCfg2.ClampMhz | Out-Null
 
-            $res = Invoke-FastSensitivityBattery -State $State -Core $k -Offset $probe
-            Reset-SmuCo -Config $cfg | Out-Null
+                $res = Invoke-FastSensitivityBattery -State $State -Core $k -Offset $probe -C0HandoffScope $c0Scope2
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg2.ClampMhz -RestoreFmaxMhz $fCfg2.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope2
+            }
             End-GuardedTest -State $State
             if ($res.Status -eq 'DESKTOP_YIELD') {
                 Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase2_BinarySearch' -Reason $res.Reason
@@ -4049,6 +4425,7 @@ function Invoke-Phase3ClockStretchMap {
     $benchSec = [int]$cfg.Profile.perfCurveBenchSec
     $minRatio = [double]$cfg.Safety.clockStretchMinRatio
     $dropPct = [double]$cfg.Safety.clockStretchPerfDropPct
+    $fCfg3 = Get-FmaxHandoffConfig -State $State
 
     for ($k = 0; $k -lt $physCores; $k++) {
         $cs = $State.cores["$k"]
@@ -4087,18 +4464,25 @@ function Invoke-Phase3ClockStretchMap {
             Update-RunProgress -State $State -ActiveStageLabel "Phase 3: Core $k Stretch Map (CO=$co)"
             Begin-GuardedTest -State $State -Phase 'Phase3_ClockStretchMap' -TestName "StretchMap-Core$k-CO$co" `
                 -TargetCore $k -CandidateOffset $co
-            Set-SmuCoIsolate -Config $cfg -Core $k -Offset $co | Out-Null
+            $c0Scope3 = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+            try {
+                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $co -ClampFmaxMhz $fCfg3.ClampMhz | Out-Null
 
-            $mb = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec
-            # If APERF/MPERF shows NO clock stretching (ratio >= 0.980) yet single-core score dipped >$dropPct
-            # (common on flat-FMax X3D cores when Windows/browser steals ~60ms during a 4s probe), immediately confirm once!
-            if ($mb.Ok -and $mb.StretchRatio -ge 0.980 -and $runningPeak -gt 0 -and ((($runningPeak - $mb.ScoreOpsPerSec) / $runningPeak * 100.0) -gt $dropPct)) {
-                $mbConfirm = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec
-                if ($mbConfirm.Ok -and $mbConfirm.ScoreOpsPerSec -gt $mb.ScoreOpsPerSec) {
-                    $mb = $mbConfirm
+                $mb = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec -C0HandoffScope $c0Scope3
+                # If APERF/MPERF shows NO clock stretching (ratio >= 0.980) yet single-core score dipped >$dropPct
+                # (common on flat-FMax X3D cores when Windows/browser steals ~60ms during a 4s probe), immediately confirm once!
+                if ($mb.Ok -and $mb.StretchRatio -ge 0.980 -and $runningPeak -gt 0 -and ((($runningPeak - $mb.ScoreOpsPerSec) / $runningPeak * 100.0) -gt $dropPct)) {
+                    $mbConfirm = Invoke-PerCoreMicroBench -Config $cfg -Core $k -DurationSec $benchSec -C0HandoffScope $c0Scope3
+                    if ($mbConfirm.Ok -and $mbConfirm.ScoreOpsPerSec -gt $mb.ScoreOpsPerSec) {
+                        $mb = $mbConfirm
+                    }
                 }
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg3.ClampMhz -RestoreFmaxMhz $fCfg3.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
             }
-            Reset-SmuCo -Config $cfg | Out-Null
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope3
+            }
             End-GuardedTest -State $State
 
             if (-not $mb.Ok) {
@@ -4195,6 +4579,8 @@ function Invoke-Phase4DeepIsolated {
     $useFastFailScreen = ($maxStageSec -gt 300)
     $vfSeedEnabledP4 = [bool](Get-Prop (Get-Prop $State 'siliconVfSeed' $null) 'enabled' $false)
     $coMinP4 = [int](Get-Prop $State.hardware 'coMin' ([int]$cfg.Safety.coMin))
+    $fCfg4 = Get-FmaxHandoffConfig -State $State
+    $softLandHook4 = New-FmaxSoftLandingHook -State $State
 
     for ($k = 0; $k -lt $physCores; $k++) {
         $cs = $State.cores["$k"]
@@ -4298,12 +4684,20 @@ function Invoke-Phase4DeepIsolated {
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 4: Core $k CO=$cand Pre-Stress Canary (${canarySecP4}s)"
                 Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-Canary" `
                     -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx -1
-                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
-                $cRes = Invoke-CoreMicroBenchCanary -Config $cfg -Core $k -DurationSec $canarySecP4 `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                Reset-SmuCo -Config $cfg | Out-Null
+                $c0Scope4c = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+                try {
+                    Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand -ClampFmaxMhz $fCfg4.ClampMhz | Out-Null
+                    $cRes = Invoke-CoreMicroBenchCanary -Config $cfg -Core $k -DurationSec $canarySecP4 `
+                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr `
+                        -C0HandoffScope $c0Scope4c
+                    Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg4.ClampMhz -RestoreFmaxMhz $fCfg4.OriginalFmaxMhz | Out-Null
+                    Release-FmaxHandoffClampSafe -State $State
+                }
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0Scope4c
+                }
                 End-GuardedTest -State $State
                 if ($cRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $cRes.Reason }
                 if ($cRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
@@ -4362,30 +4756,48 @@ function Invoke-Phase4DeepIsolated {
 
                     Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-FastScreen-$($fpSt.Name)" `
                         -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx $fpIdx
-                    Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
-                    $fpRes = switch ($fpSt.Kind) {
-                        'YC' {
-                            $fpTests = if ($fpSt.Bin -eq 'Kagari') { @('VT3', 'BBP', 'N63') } else { @('VT3', 'BKT') }
-                            Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
-                                -BinaryProfile $fpSt.Bin -Tests $fpTests -MemoryMB 512 `
-                                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                    $c0Scope4f = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+                    try {
+                        Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand -ClampFmaxMhz $fCfg4.ClampMhz | Out-Null
+                        $fpRes = switch ($fpSt.Kind) {
+                            'YC' {
+                                $fpTests = if ($fpSt.Bin -eq 'Kagari') { @('VT3', 'BBP', 'N63') } else { @('VT3', 'BKT') }
+                                Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
+                                    -BinaryProfile $fpSt.Bin -Tests $fpTests -MemoryMB 512 `
+                                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr `
+                                    -UseFmaxSoftLanding:($fCfg4.Enabled) -BeforeProcessTerminate $softLandHook4 `
+                                    -C0HandoffScope $c0Scope4f
+                            }
+                            'P95' {
+                                Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
+                                    -Preset $fpSt.Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                    -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr `
+                                    -BeforeProcessTerminate $softLandHook4 `
+                                    -C0HandoffScope $c0Scope4f
+                            }
+                            'Pulse' {
+                                Release-FmaxHandoffClampSafe -State $State
+                                Suspend-C0WarmHandoffScope -Scope $c0Scope4f
+                                try {
+                                    Invoke-PulseStress -Config $cfg -TargetCore $k -DurationSec $fpSec `
+                                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                        -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                                }
+                                finally {
+                                    Resume-C0WarmHandoffScope -Scope $c0Scope4f -SettleMs 20
+                                }
+                            }
                         }
-                        'P95' {
-                            Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
-                                -Preset $fpSt.Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                        }
-                        'Pulse' {
-                            Invoke-PulseStress -Config $cfg -TargetCore $k -DurationSec $fpSec `
-                                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                        }
+                        Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg4.ClampMhz -RestoreFmaxMhz $fCfg4.OriginalFmaxMhz | Out-Null
+                        Release-FmaxHandoffClampSafe -State $State
                     }
-                    Reset-SmuCo -Config $cfg | Out-Null
+                    finally {
+                        Stop-C0WarmHandoffScope -Scope $c0Scope4f
+                    }
                     End-GuardedTest -State $State
                     if ($fpRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $fpRes.Reason }
                     if ($fpRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase4_DeepIsolated' }
@@ -4421,31 +4833,49 @@ function Invoke-Phase4DeepIsolated {
 
             Begin-GuardedTest -State $State -Phase 'Phase4_DeepIsolated' -TestName "Deep-Core$k-CO$cand-$($st.Name)" `
                 -TargetCore $k -CandidateOffset $cand -StageCanonicalIdx $canonicalIdx
-            Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand | Out-Null
+            $c0Scope4 = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+            try {
+                Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand -ClampFmaxMhz $fCfg4.ClampMhz | Out-Null
 
-            $res = switch ($st.Kind) {
-                'YC'    {
-                    Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $st.Sec `
-                        -BinaryProfile $st.Bin -Tests $st.Tests -MemoryMB 512 `
-                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                        -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                $res = switch ($st.Kind) {
+                    'YC'    {
+                        Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $st.Sec `
+                            -BinaryProfile $st.Bin -Tests $st.Tests -MemoryMB 512 `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr `
+                            -UseFmaxSoftLanding:($fCfg4.Enabled) -BeforeProcessTerminate $softLandHook4 `
+                            -C0HandoffScope $c0Scope4
+                    }
+                    'P95'   {
+                        Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec $st.Sec `
+                            -Preset $st.Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr `
+                            -BeforeProcessTerminate $softLandHook4 `
+                            -C0HandoffScope $c0Scope4
+                    }
+                    'Pulse' {
+                        Release-FmaxHandoffClampSafe -State $State
+                        Suspend-C0WarmHandoffScope -Scope $c0Scope4
+                        try {
+                            Invoke-PulseStress -Config $cfg -TargetCore $k -DurationSec $st.Sec `
+                                -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
+                        }
+                        finally {
+                            Resume-C0WarmHandoffScope -Scope $c0Scope4 -SettleMs 20
+                        }
+                    }
                 }
-                'P95'   {
-                    Invoke-Prime95Stress -Config $cfg -TargetCores @($k) -DurationSec $st.Sec `
-                        -Preset $st.Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                        -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                }
-                'Pulse' {
-                    Invoke-PulseStress -Config $cfg -TargetCore $k -DurationSec $st.Sec `
-                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                        -Phase 'Phase4_DeepIsolated' -CoMapStr $coStr
-                }
+
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg4.ClampMhz -RestoreFmaxMhz $fCfg4.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
             }
-
-            Reset-SmuCo -Config $cfg | Out-Null
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope4
+            }
             End-GuardedTest -State $State
             if ($res.Status -eq 'DESKTOP_YIELD') {
                 Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase4_DeepIsolated' -Reason $res.Reason
@@ -4504,6 +4934,8 @@ function Invoke-Phase5CombinedValidation {
     $apicMap = Get-ApicToCoreMap -State $State
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $allCores = @(0..($physCores - 1))
+    $fCfg5 = Get-FmaxHandoffConfig -State $State
+    $softLandHook5 = New-FmaxSoftLandingHook -State $State
 
     # Ensure combinedCandidate initialized and strictly above monotonic failedOffsets floor
     $coMaxP5 = [int]$State.hardware.coMax
@@ -4679,57 +5111,74 @@ function Invoke-Phase5CombinedValidation {
 
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $rungTestName `
                     -CandidateOffset ([int]$rung.MinCo) -OffsetMap $rungMap -StageCanonicalIdx -1
-                Set-SmuCoMap -Config $cfg -OffsetMap $rungMap | Out-Null
+                $c0Scope5r = Start-C0WarmHandoffScope -Config $cfg -AllCores
+                try {
+                    Set-SmuCoMap -Config $cfg -OffsetMap $rungMap -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
 
-                $rampRes = $null
-                if ($Simulate -and $SimInjectRampSoftFailPct -gt 0 -and $pct -ge $SimInjectRampSoftFailPct) {
-                    $rampRes = [PSCustomObject]@{
-                        Passed        = $false
-                        Status        = 'CALC_ERROR'
-                        Reason        = "[SIM] Injected soft Combined Canary failure at ${pct}% ramp rung ($rungStr)"
-                        OffendingCore = -1
-                    }
-                }
-                else {
-                    $rampRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec 6 `
-                        -BinaryProfile Kizuna -Tests @('VT3') -MemoryMB 1024 `
-                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                        -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true
-
-                    if ($rampRes.Passed) {
-                        $rampMb = Invoke-AllCoreMicroBench -Config $cfg -DurationSec 3
-                        if (-not [bool](Get-Prop $rampMb 'Ok' $false)) {
-                            $rampRes = [PSCustomObject]@{
-                                Passed        = $false
-                                Status        = 'CALC_ERROR'
-                                Reason        = "All-Core MicroBench checksum failed at ${pct}% ramp rung"
-                                OffendingCore = -1
-                            }
+                    $rampRes = $null
+                    if ($Simulate -and $SimInjectRampSoftFailPct -gt 0 -and $pct -ge $SimInjectRampSoftFailPct) {
+                        $rampRes = [PSCustomObject]@{
+                            Passed        = $false
+                            Status        = 'CALC_ERROR'
+                            Reason        = "[SIM] Injected soft Combined Canary failure at ${pct}% ramp rung ($rungStr)"
+                            OffendingCore = -1
                         }
-                        elseif ($baseRampAcScore -gt 0.0 -and [double]$rampMb.TotalScoreOpsPerSec -gt 0.0) {
-                            $rampDropNow = (($baseRampAcScore - [double]$rampMb.TotalScoreOpsPerSec) / $baseRampAcScore) * 100.0
-                            if ($rampDropNow -gt $rampMaxDropPct) {
+                    }
+                    else {
+                        $rampRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec 6 `
+                            -BinaryProfile Kizuna -Tests @('VT3') -MemoryMB 1024 `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true `
+                            -UseFmaxSoftLanding:($fCfg5.Enabled) -BeforeProcessTerminate $softLandHook5 `
+                            -C0HandoffScope $c0Scope5r
+
+                        if ($rampRes.Passed) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            $rampMb = Invoke-AllCoreMicroBench -Config $cfg -DurationSec 3 -C0HandoffScope $c0Scope5r
+                            if (-not [bool](Get-Prop $rampMb 'Ok' $false)) {
                                 $rampRes = [PSCustomObject]@{
                                     Passed        = $false
-                                    Status        = 'CLOCK_STRETCH'
-                                    Reason        = ("All-Core MicroBench throughput sagged {0:F2}% (> {1:F1}% ramp stretch gate) at ${pct}% rung" -f $rampDropNow, $rampMaxDropPct)
+                                    Status        = 'CALC_ERROR'
+                                    Reason        = "All-Core MicroBench checksum failed at ${pct}% ramp rung"
                                     OffendingCore = -1
                                 }
                             }
+                            elseif ($baseRampAcScore -gt 0.0 -and [double]$rampMb.TotalScoreOpsPerSec -gt 0.0) {
+                                $rampDropNow = (($baseRampAcScore - [double]$rampMb.TotalScoreOpsPerSec) / $baseRampAcScore) * 100.0
+                                if ($rampDropNow -gt $rampMaxDropPct) {
+                                    $rampRes = [PSCustomObject]@{
+                                        Passed        = $false
+                                        Status        = 'CLOCK_STRETCH'
+                                        Reason        = ("All-Core MicroBench throughput sagged {0:F2}% (> {1:F1}% ramp stretch gate) at ${pct}% rung" -f $rampDropNow, $rampMaxDropPct)
+                                        OffendingCore = -1
+                                    }
+                                }
+                            }
+                        }
+
+                        if ($rampRes.Passed) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            Suspend-C0WarmHandoffScope -Scope $c0Scope5r
+                            try {
+                                $rampRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec 5 `
+                                    -Mode 'cliff' -SyncDrop `
+                                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                    -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true
+                            }
+                            finally {
+                                Resume-C0WarmHandoffScope -Scope $c0Scope5r -SettleMs 20
+                            }
                         }
                     }
 
-                    if ($rampRes.Passed) {
-                        $rampRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec 5 `
-                            -Mode 'cliff' -SyncDrop `
-                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                            -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true
-                    }
+                    Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                    Release-FmaxHandoffClampSafe -State $State
                 }
-
-                Reset-SmuCo -Config $cfg | Out-Null
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0Scope5r
+                }
                 End-GuardedTest -State $State
 
                 if ($rampRes.Status -eq 'DESKTOP_YIELD') {
@@ -4876,14 +5325,23 @@ function Invoke-Phase5CombinedValidation {
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_STAGE' `
                 -Message "Stage ${stagePosLbl}: All-Core y-cruncher Kizuna$killerTagP5 [$coStr] (${combYcSec}s)..."
             Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 0
-            Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-            $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores `
-                -DurationSec $combYcSec `
-                -BinaryProfile Kizuna -Tests $combYcTests -MemoryMB 1536 `
-                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
-            Reset-SmuCo -Config $cfg | Out-Null
+            $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
+                $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores `
+                    -DurationSec $combYcSec `
+                    -BinaryProfile Kizuna -Tests $combYcTests -MemoryMB 1536 `
+                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
+                    -UseFmaxSoftLanding:($fCfg5.Enabled) -BeforeProcessTerminate $softLandHook5 `
+                    -C0HandoffScope $c0Scope5
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope5
+            }
             End-GuardedTest -State $State
         }
         elseif ($stage -eq 1) {
@@ -4892,13 +5350,22 @@ function Invoke-Phase5CombinedValidation {
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_STAGE' `
                 -Message "Stage ${stagePosLbl}: All-Core Prime95 Blend$killerTagP5 [$coStr] ($($cfg.Profile.combinedAllCorePrime95Sec)s)..."
             Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 1
-            Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-            $res = Invoke-Prime95Stress -Config $cfg -TargetCores $allCores `
-                -DurationSec ([int]$cfg.Profile.combinedAllCorePrime95Sec) `
-                -Preset Blend_AllCore -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
-            Reset-SmuCo -Config $cfg | Out-Null
+            $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
+                $res = Invoke-Prime95Stress -Config $cfg -TargetCores $allCores `
+                    -DurationSec ([int]$cfg.Profile.combinedAllCorePrime95Sec) `
+                    -Preset Blend_AllCore -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
+                    -BeforeProcessTerminate $softLandHook5 `
+                    -C0HandoffScope $c0Scope5
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope5
+            }
             End-GuardedTest -State $State
         }
         elseif ($stage -eq 2) {
@@ -4950,14 +5417,23 @@ function Invoke-Phase5CombinedValidation {
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_PARTIAL' `
                     -Message "Stage ${stagePosLbl}: Partial-load ($($sub.Count) cores: $($sub -join ',')) y-cruncher Kagari$killerTagP5 [$coStr]..."
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 2
-                Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-                $res = Invoke-YCruncherStress -Config $cfg -TargetCores $sub `
-                    -DurationSec $partSec `
-                    -BinaryProfile Kagari -Tests $partTests -MemoryMB 768 `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
-                Reset-SmuCo -Config $cfg | Out-Null
+                $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -Cores $sub
+                try {
+                    Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
+                    $res = Invoke-YCruncherStress -Config $cfg -TargetCores $sub `
+                        -DurationSec $partSec `
+                        -BinaryProfile Kagari -Tests $partTests -MemoryMB 768 `
+                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
+                        -UseFmaxSoftLanding:($fCfg5.Enabled) -BeforeProcessTerminate $softLandHook5 `
+                        -C0HandoffScope $c0Scope5
+                    Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                    Release-FmaxHandoffClampSafe -State $State
+                }
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0Scope5
+                }
                 End-GuardedTest -State $State
                 if (-not $res.Passed) {
                     $failedPartialSubset = @($sub)
@@ -4979,13 +5455,22 @@ function Invoke-Phase5CombinedValidation {
                     -Message "Stage ${stagePosLbl}: Combined rotation on Core $k ($($stepIdx + 1)/$physCores, all COs active: $coStr)..."
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName `
                     -TargetCore $k -CandidateOffset $map["$k"] -OffsetMap $map -StageCanonicalIdx 3
-                Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-                $res = Invoke-Prime95Stress -Config $cfg -TargetCores @($k) `
-                    -DurationSec ([int]$cfg.Profile.combinedPerCoreCycleSec) `
-                    -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
-                Reset-SmuCo -Config $cfg | Out-Null
+                $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -Cores @($k)
+                try {
+                    Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
+                    $res = Invoke-Prime95Stress -Config $cfg -TargetCores @($k) `
+                        -DurationSec ([int]$cfg.Profile.combinedPerCoreCycleSec) `
+                        -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
+                        -BeforeProcessTerminate $softLandHook5 `
+                        -C0HandoffScope $c0Scope5
+                    Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                    Release-FmaxHandoffClampSafe -State $State
+                }
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0Scope5
+                }
                 End-GuardedTest -State $State
                 if (-not $res.Passed) {
                     if ($res.OffendingCore -lt 0) { $res.OffendingCore = $k }
@@ -5002,18 +5487,33 @@ function Invoke-Phase5CombinedValidation {
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_CLIFF_DROP' `
                 -Message "Stage ${stagePosLbl}: All-Core Synchronized Load-Drop Cliff$killerTagP5 [$coStr] (${cliffSec}s)..."
             Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 4
-            Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-            $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $cliffSec `
-                -Mode 'cliff' -SyncDrop `
-                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
-            Reset-SmuCo -Config $cfg | Out-Null
+            $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+                Suspend-C0WarmHandoffScope -Scope $c0Scope5
+                try {
+                    $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $cliffSec `
+                        -Mode 'cliff' -SyncDrop `
+                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true
+                }
+                finally {
+                    Resume-C0WarmHandoffScope -Scope $c0Scope5 -SettleMs 20
+                }
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg5.ClampMhz -RestoreFmaxMhz $fCfg5.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope5
+            }
             End-GuardedTest -State $State
         }
         else {
-            # All 5 combined stages passed! Lock combinedLimit and apply per-profile safetyBufferCo
-            $buf = Get-EffectiveSafetyBufferCo
+            # All 5 combined stages passed! Lock combinedLimit and apply per-profile (and Dual-CCD +200 MHz aware) safetyBufferCo
+            $bufInfo5 = Get-EffectiveSafetyBufferInfo -State $State
+            $buf = [int]$bufInfo5.BufferCo
             $State['safetyBufferCo'] = $buf
             $State['userSafetyAddCo'] = 0
             $coMax = [int]$State.hardware.coMax
@@ -5030,8 +5530,9 @@ function Invoke-Phase5CombinedValidation {
             $State.combined['done'] = $true
             Update-RunProgress -State $State -ActiveStageLabel 'Phase 5 Passed — Locking Limits'
             Save-State -State $State
+            $bufNote5 = if ($bufInfo5.BonusCo -gt 0) { " ($($cfg.ProfileName); $($bufInfo5.Reason))" } else { " ($($cfg.ProfileName))" }
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'PHASE_DONE' -Level 'SUCCESS' `
-                -Message "Phase 5 PASSED! Combined verified limits locked; applying +$buf safety buffer ($($cfg.ProfileName)) for Phase 6 soak."
+                -Message "Phase 5 PASSED! Combined verified limits locked; applying +$buf safety buffer$bufNote5 for Phase 6 soak."
             Export-FinalArtifacts -Config $cfg -State $State | Out-Null
             break
         }
@@ -5087,25 +5588,44 @@ function Invoke-Zen5CurveShaperPass {
     $csSt = Get-Prop $State 'curveShaper' $null
     if ($null -eq $csSt -or (-not ($csSt -is [System.Collections.IDictionary]))) {
         $csSt = [ordered]@{
-            supported        = ($archGen -eq 'Zen5')
-            probeVerified    = $false
-            done             = $false
-            tuned            = $false
-            skippedReason    = ''
-            spec             = ''
-            highFreqRaw      = 0
-            highFreqFinal    = 0
-            maxFreqRaw       = 0
-            maxFreqFinal     = 0
-            highBandDone     = $false
-            maxBandDone      = $false
-            highBandFailedAt = $null
-            maxBandFailedAt  = $null
-            activeBand       = ''
-            activeCandidate  = 0
+            supported               = ($archGen -eq 'Zen5')
+            probeVerified           = $false
+            done                    = $false
+            tuned                   = $false
+            skippedReason           = ''
+            spec                    = ''
+            medFreqRaw              = 0
+            medFreqFinal            = 0
+            highFreqRaw             = 0
+            highFreqFinal           = 0
+            maxFreqRaw              = 0
+            maxFreqFinal            = 0
+            medBandDone             = $false
+            highBandDone            = $false
+            maxBandDone             = $false
+            medBandFailedAt         = $null
+            highBandFailedAt        = $null
+            maxBandFailedAt         = $null
+            headroomCapMed          = 0
+            headroomCapHigh         = 0
+            headroomCapMax          = 0
+            perCoreCeilingCore      = $null
+            perCoreCeilingMaxFailed = $null
+            activeBand              = ''
+            activeCandidate         = 0
         }
         $State['curveShaper'] = $csSt
     }
+    # Backfill v3.3.0 Med-Freq & per-core ceiling keys cleanly on resumed pre-v3.3.0 states
+    if (-not $csSt.Contains('medFreqRaw'))              { $csSt['medFreqRaw'] = 0 }
+    if (-not $csSt.Contains('medFreqFinal'))            { $csSt['medFreqFinal'] = 0 }
+    if (-not $csSt.Contains('medBandDone'))             { $csSt['medBandDone'] = $false }
+    if (-not $csSt.Contains('medBandFailedAt'))         { $csSt['medBandFailedAt'] = $null }
+    if (-not $csSt.Contains('headroomCapMed'))          { $csSt['headroomCapMed'] = 0 }
+    if (-not $csSt.Contains('headroomCapHigh'))         { $csSt['headroomCapHigh'] = 0 }
+    if (-not $csSt.Contains('headroomCapMax'))          { $csSt['headroomCapMax'] = 0 }
+    if (-not $csSt.Contains('perCoreCeilingCore'))      { $csSt['perCoreCeilingCore'] = $null }
+    if (-not $csSt.Contains('perCoreCeilingMaxFailed')) { $csSt['perCoreCeilingMaxFailed'] = $null }
 
     # Skip in 0ms on non-Zen5 or when disabled in config.json
     if ($archGen -ne 'Zen5') {
@@ -5152,6 +5672,7 @@ function Invoke-Zen5CurveShaperPass {
     }
 
     $stepSize = [Math]::Max(1, [int](Get-Prop $csCfg 'stepSize' 3))
+    $maxNegMed = [Math]::Min(0, [int](Get-Prop $csCfg 'maxNegativeMedFreq' -15))
     $maxNegHigh = [Math]::Min(0, [int](Get-Prop $csCfg 'maxNegativeHighFreq' -15))
     $maxNegMax = [Math]::Min(0, [int](Get-Prop $csCfg 'maxNegativeMaxFreq' -12))
     $safetyBackoff = [Math]::Max(0, [int](Get-Prop $csCfg 'safetyBackoff' 3))
@@ -5166,179 +5687,353 @@ function Invoke-Zen5CurveShaperPass {
     $apicMap = Get-ApicToCoreMap -State $State
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $allCores = @(0..($physCores - 1))
+    $fCfgCs = Get-FmaxHandoffConfig -State $State
+    $softLandHookCs = New-FmaxSoftLandingHook -State $State
     $finalCoMap = Get-CombinedOffsetMap -State $State -UseFinal
     $finalCoStr = Format-CoMapString -Map $finalCoMap
 
-    # Compute $minFinalCo and $phase5FailCeiling so High-Freq Curve Shaper never stacks effective CO past
-    # an observed Phase 5 multi-core failure ceiling (+safetyBuffer) or past -36 (Dual-CCD) / -38 (Single-CCD)!
-    $minFinalCo = 0
-    if ($finalCoMap.Count -gt 0) {
-        $minFinalCo = [int](($finalCoMap.Values | ForEach-Object { [int]$_ } | Measure-Object -Minimum).Minimum)
-    }
-    $safetyBufferCs = [int](Get-Prop $State 'safetyBufferCo' (Get-EffectiveSafetyBufferCo))
+    # Enforce strict per-core Curve Shaper ceiling invariant across ALL cores:
+    # For every core i, finalCo[i] + CS must stay strictly safer than maxFailedNegative[i] + safetyBuffer!
+    # Also protects +200 MHz PBO Max-Freq boost walls and computes safe Med-Freq polish ceiling.
+    $safetyBufferCs = [int](Get-Prop $State 'safetyBufferCo' (Get-EffectiveSafetyBufferCo -State $State))
     $ccdsCs = [int](Get-Prop $State.hardware 'ccds' $(if ($physCores -gt 8) { 2 } else { 1 }))
-    $absEffectiveCoCap = if ($ccdsCs -gt 1) { -36 } else { -38 }
-
-    $p5CrashEntries = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
-        $null -ne $_ -and
-        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
-        ([string](Get-Prop $_ 'reason' '')) -notmatch '^CurveShaper'
-    })
-    $hadP5Failure = ($p5CrashEntries.Count -gt 0) -or
-                    ([int](Get-Prop (Get-Prop $State 'combined' $null) 'rounds' 0) -gt 0) -or
-                    ([int](Get-Prop (Get-Prop $State 'combined' $null) 'hardCrashes' 0) -gt 0)
-    $p5NegFailOffsets = [System.Collections.Generic.List[int]]::new()
-    if ($hadP5Failure) {
-        foreach ($ce in $p5CrashEntries) {
-            $ceOff = Get-Prop $ce 'offset' $null
-            if ($null -ne $ceOff -and [int]$ceOff -lt 0) {
-                $p5NegFailOffsets.Add([int]$ceOff)
-            }
-        }
-        if ($p5NegFailOffsets.Count -eq 0) {
-            $hadP5Hard = (@($p5CrashEntries | Where-Object { ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' }).Count -gt 0) -or
-                         ([int](Get-Prop (Get-Prop $State 'combined' $null) 'hardCrashes' 0) -gt 0)
-            $estBackoff = if ($hadP5Hard) { [Math]::Max(1, [int]$cfg.Safety.hardCrashBackoffStep) } else { [Math]::Max(1, [int]$cfg.Safety.softErrorBackoffStep) }
-            for ($ciP5F = 0; $ciP5F -lt $physCores; $ciP5F++) {
-                $cObjF = $State.cores["$ciP5F"]
-                $dLimF = Get-Prop $cObjF 'deepIsolatedLimit' $null
-                $cLimF = Get-Prop $cObjF 'combinedLimit' (Get-Prop $cObjF 'combinedCandidate' $null)
-                if ($null -ne $dLimF -and $null -ne $cLimF -and [int]$cLimF -gt [int]$dLimF) {
-                    $inferredFail = [Math]::Max([int]$dLimF, [int]$cLimF - $estBackoff)
-                    if ($inferredFail -lt 0) {
-                        $p5NegFailOffsets.Add($inferredFail)
-                    }
-                }
-            }
-        }
-    }
-    $phase5FailCeiling = if ($p5NegFailOffsets.Count -gt 0) {
-        [int](($p5NegFailOffsets | Measure-Object -Maximum).Maximum)
+    $cpuNameCs = [string](Get-Prop $State.hardware 'cpuName' '')
+    $pboCs = Get-Prop $State 'pboEnvelope' $null
+    $initFmaxCs = if ($null -ne $pboCs -and [bool](Get-Prop $pboCs 'fmaxSteppedDown' $false) -and [int](Get-Prop $pboCs 'fmaxMhz' 0) -gt 0) {
+        [int](Get-Prop $pboCs 'fmaxMhz' 0)
     } else {
-        $null
+        [int](Get-Prop $State.hardware 'initialFmaxMhz' 0)
     }
+    $isX3dCs = [bool](Get-Prop $State.hardware 'isX3d' $false)
+    $supportsBoostCs = -not ($isX3dCs -and $archGen -ine 'Zen5')
+    $isPboBoostActiveCs = if (Get-Command Test-Am5PboFmaxBoostActive -ErrorAction SilentlyContinue) {
+        Test-Am5PboFmaxBoostActive -CpuName $cpuNameCs -SupportsBoostOverride $supportsBoostCs -FmaxMhz $initFmaxCs
+    } else { $false }
 
-    $effectiveHighCoFloor = if ($null -ne $phase5FailCeiling) {
-        [Math]::Max($absEffectiveCoCap, [int]$phase5FailCeiling + $safetyBufferCs)
-    } else {
-        $absEffectiveCoCap
-    }
-    $effectiveMaxNegHigh = [Math]::Min(0, [Math]::Max($maxNegHigh, $effectiveHighCoFloor - $minFinalCo))
-    $csSt['phase5FailCeiling'] = $phase5FailCeiling
+    $csCap = Get-CurveShaperPerCoreCeilingCap -Cores $State.cores `
+        -SafetyBufferCo $safetyBufferCs `
+        -ConfigMaxNegMed $maxNegMed `
+        -ConfigMaxNegHigh $maxNegHigh `
+        -ConfigMaxNegMax $maxNegMax `
+        -Ccds $ccdsCs `
+        -CrashHistory @(Get-Prop $State 'crashHistory' @()) `
+        -CombinedState (Get-Prop $State 'combined' $null) `
+        -HardCrashBackoffStep ([int]$cfg.Safety.hardCrashBackoffStep) `
+        -SoftErrorBackoffStep ([int]$cfg.Safety.softErrorBackoffStep) `
+        -IsPboBoostActive $isPboBoostActiveCs `
+        -CurveShaperSafetyBackoff $safetyBackoff `
+        -CurveShaperStepSize $stepSize
+
+    $effectiveMaxNegMed = [int]$csCap.EffectiveMaxNegMed
+    $effectiveMaxNegHigh = [int]$csCap.EffectiveMaxNegHigh
+    $effectiveMaxNegMax = [int]$csCap.EffectiveMaxNegMax
+    $csSt['phase5FailCeiling'] = $csCap.Phase5FailCeiling
+    $csSt['headroomCapMed'] = $effectiveMaxNegMed
     $csSt['headroomCapHigh'] = $effectiveMaxNegHigh
+    $csSt['headroomCapMax'] = $effectiveMaxNegMax
+    $csSt['perCoreCeilingCore'] = $csCap.LimitingCore
+    $csSt['perCoreCeilingMaxFailed'] = $csCap.LimitingMaxFailed
 
     Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_START' -Level 'INFO' `
-        -Message "Starting automated Zen 5 Curve Shaper polish on top of verified CO [$finalCoStr] (step=-$stepSize, High limit=$effectiveMaxNegHigh [cfg=$maxNegHigh], Max limit=$maxNegMax, backoff=+$safetyBackoff, probe=${probeSec}s)..."
+        -Message "Starting automated Zen 5 Curve Shaper polish on top of verified CO [$finalCoStr] (step=-$stepSize, Med limit=$effectiveMaxNegMed [cfg=$maxNegMed], High limit=$effectiveMaxNegHigh [cfg=$maxNegHigh], Max limit=$effectiveMaxNegMax [cfg=$maxNegMax], backoff=+$safetyBackoff, probe=${probeSec}s)..."
 
-    if ($effectiveMaxNegHigh -gt $maxNegHigh) {
-        $ceilReason = if ($null -ne $phase5FailCeiling) {
-            "phase5FailCeiling=$phase5FailCeiling + safetyBuffer=+$safetyBufferCs => floor=$effectiveHighCoFloor (absCap=$absEffectiveCoCap)"
-        } else {
-            "absEffectiveCoCap=$absEffectiveCoCap (${ccdsCs}-CCD)"
+    if ($effectiveMaxNegMed -gt $maxNegMed -or $effectiveMaxNegHigh -gt $maxNegHigh -or $effectiveMaxNegMax -gt $maxNegMax) {
+        $capReasons = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $csCap.LimitingCore) {
+            $capReasons.Add("per-core ceiling Core $($csCap.LimitingCore) (finalCo=$($csCap.LimitingFinalCo), maxFailed=$($csCap.LimitingMaxFailed), safeFloor=$($csCap.LimitingSafeFloor) => cap=$($csCap.PerCoreHighMaxCap))")
         }
+        if ($null -ne $csCap.Phase5FailCeiling) {
+            $capReasons.Add("phase5FailCeiling=$($csCap.Phase5FailCeiling) + safetyBuffer=+$safetyBufferCs")
+        }
+        if ($csCap.MaxBoostWallCapped) {
+            $capReasons.Add("PBO +FMax boost-wall Max cap ($effectiveMaxNegMax)")
+        }
+        $capReasons.Add("absCap High/Max=$($csCap.AbsEffectiveCoCapHighMax), Med=$($csCap.AbsEffectiveCoCapMed) (${ccdsCs}-CCD, minFinalCo=$($csCap.MinFinalCo))")
         Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_HEADROOM_CAP' -Level 'INFO' `
-            -Message "Capped Zen 5 Curve Shaper High-Freq probe depth from $maxNegHigh -> $effectiveMaxNegHigh on minFinalCo=$minFinalCo ($ceilReason) so effective High-Freq CO never exceeds $effectiveHighCoFloor."
+            -Message "Per-core Curve Shaper ceiling caps applied -> Med=$effectiveMaxNegMed, High=$effectiveMaxNegHigh, Max=$effectiveMaxNegMax ($($capReasons -join '; '))."
     }
 
-    # Band 1: High Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $effectiveMaxNegHigh)
-    if (-not [bool](Get-Prop $csSt 'highBandDone' $false)) {
-        try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-        Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap | Out-Null
-        $baseAc = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec
-        Reset-SmuCo -Config $cfg | Out-Null
-        $baseAcScore = [double](Get-Prop $baseAc 'TotalScoreOpsPerSec' 0.0)
-
-        $lastPassedHigh = [int](Get-Prop $csSt 'highFreqRaw' 0)
-        $highIdleCliffSec = 6
-        for ($cand = ($lastPassedHigh - $stepSize); $cand -ge $effectiveMaxNegHigh; $cand -= $stepSize) {
-            if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-            $specCand = Format-CurveShaperSpec -HighFreqMargin $cand -MaxFreqMargin 0
-            $csSt['activeBand'] = 'High'
-            $csSt['activeCandidate'] = $cand
-            Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper High-Freq ($specCand)"
-            Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
-                -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${highIdleCliffSec}s Sync Idle Cliff-Drop)..."
-
-            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-High-M$cand" `
-                -CandidateOffset $cand -OffsetMap $finalCoMap
-            Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap | Out-Null
-            $setRes = Set-SmuCurveShaper -Config $cfg -Spec $specCand
-            if (-not [bool](Get-Prop $setRes 'ok' $false)) {
+    # Band 0: Medium Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $effectiveMaxNegMed)
+    # Safely polishes mid-frequency all-core / gaming efficiency without pushing single-core +200 MHz peak boost walls!
+    if (-not [bool](Get-Prop $csSt 'medBandDone' $false)) {
+        $lastPassedMed = [int](Get-Prop $csSt 'medFreqRaw' 0)
+        if (($effectiveMaxNegMed -le ($lastPassedMed - $stepSize)) -and (($effectiveMaxNegMed + $safetyBackoff) -lt 0)) {
+            $c0CsMedBase = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
                 try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-                Reset-SmuCo -Config $cfg | Out-Null
-                End-GuardedTest -State $State
-                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
-                    -Message "Curve Shaper High-Freq write rejected at $cand; locking band at raw=$lastPassedHigh."
-                break
+                Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
+                $baseAcMed = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec -C0HandoffScope $c0CsMedBase
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
             }
-
-            $ycRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $probeSec `
-                -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 1536 `
-                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true
-
-            $acRes = $null
-            if ($ycRes.Passed) {
-                $acRes = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0CsMedBase
             }
+            $baseAcMedScore = [double](Get-Prop $baseAcMed 'TotalScoreOpsPerSec' 0.0)
 
-            $perfDropOk = $true
-            $dropDetail = ''
-            if ($ycRes.Passed -and $null -ne $acRes) {
-                if (-not [bool](Get-Prop $acRes 'Ok' $false)) {
-                    $perfDropOk = $false
-                    $dropDetail = 'AllCoreMicroBench checksum failed'
-                }
-                elseif ($baseAcScore -gt 0.0 -and [double]$acRes.TotalScoreOpsPerSec -gt 0.0) {
-                    $dropPctNow = (($baseAcScore - [double]$acRes.TotalScoreOpsPerSec) / $baseAcScore) * 100.0
-                    if ($dropPctNow -gt $maxDropPct) {
-                        $perfDropOk = $false
-                        $dropDetail = ("AllCoreMicroBench dropped {0:F2}% (> {1:F1}% stretch cap)" -f $dropPctNow, $maxDropPct)
+            $medIdleCliffSec = 6
+            for ($cand = ($lastPassedMed - $stepSize); $cand -ge $effectiveMaxNegMed; $cand -= $stepSize) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                $specCand = Format-CurveShaperSpec -MedFreqMargin $cand -HighFreqMargin 0 -MaxFreqMargin 0
+                $csSt['activeBand'] = 'Med'
+                $csSt['activeCandidate'] = $cand
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper Med-Freq ($specCand)"
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
+                    -Message "Zen 5 Curve Shaper Band 0 (Med Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${medIdleCliffSec}s Sync Idle Cliff-Drop)..."
+
+                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-Med-M$cand" `
+                    -CandidateOffset $cand -OffsetMap $finalCoMap
+                $c0CsMed = Start-C0WarmHandoffScope -Config $cfg -AllCores
+                $setOkMed = $true
+                $ycRes = $null
+                $acRes = $null
+                $perfDropOk = $true
+                $dropDetail = ''
+                $medCliffRes = $null
+                try {
+                    Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
+                    $setRes = Set-SmuCurveShaper -Config $cfg -Spec $specCand
+                    if (-not [bool](Get-Prop $setRes 'ok' $false)) {
+                        $setOkMed = $false
+                        try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                        Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                        Release-FmaxHandoffClampSafe -State $State
+                    }
+                    else {
+                        $ycRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $probeSec `
+                            -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 1536 `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true `
+                            -UseFmaxSoftLanding:($fCfgCs.Enabled) -BeforeProcessTerminate $softLandHookCs `
+                            -C0HandoffScope $c0CsMed
+
+                        if ($ycRes.Passed) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            $acRes = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec -C0HandoffScope $c0CsMed
+                        }
+
+                        if ($ycRes.Passed -and $null -ne $acRes) {
+                            if (-not [bool](Get-Prop $acRes 'Ok' $false)) {
+                                $perfDropOk = $false
+                                $dropDetail = 'AllCoreMicroBench checksum failed'
+                            }
+                            elseif ($baseAcMedScore -gt 0.0 -and [double]$acRes.TotalScoreOpsPerSec -gt 0.0) {
+                                $dropPctNow = (($baseAcMedScore - [double]$acRes.TotalScoreOpsPerSec) / $baseAcMedScore) * 100.0
+                                if ($dropPctNow -gt $maxDropPct) {
+                                    $perfDropOk = $false
+                                    $dropDetail = ("AllCoreMicroBench dropped {0:F2}% (> {1:F1}% stretch cap)" -f $dropPctNow, $maxDropPct)
+                                }
+                            }
+                        }
+
+                        if ($ycRes.Passed -and $perfDropOk) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            Suspend-C0WarmHandoffScope -Scope $c0CsMed
+                            try {
+                                $medCliffRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $medIdleCliffSec `
+                                    -Mode 'cliff' -SyncDrop `
+                                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                    -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true
+                            }
+                            finally {
+                                Resume-C0WarmHandoffScope -Scope $c0CsMed -SettleMs 20
+                            }
+                        }
+
+                        try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                        Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                        Release-FmaxHandoffClampSafe -State $State
                     }
                 }
-            }
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0CsMed
+                }
+                End-GuardedTest -State $State
+                if (-not $setOkMed) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
+                        -Message "Curve Shaper Med-Freq write rejected at $cand; locking band at raw=$lastPassedMed."
+                    break
+                }
 
-            $highCliffRes = $null
-            if ($ycRes.Passed -and $perfDropOk) {
-                $highCliffRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $highIdleCliffSec `
-                    -Mode 'cliff' -SyncDrop `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true
-            }
+                $activeMedFail = if (-not $ycRes.Passed) { $ycRes } elseif ($null -ne $medCliffRes -and (-not $medCliffRes.Passed)) { $medCliffRes } else { $null }
+                if ($null -ne $activeMedFail) {
+                    if ($activeMedFail.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeMedFail.Reason }
+                    if ($activeMedFail.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                    if ($activeMedFail.Status -eq 'THERMAL_LIMIT') {
+                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeMedFail.Reason)
+                        $cand += $stepSize
+                        continue
+                    }
+                }
+                elseif (Test-StopRequested) {
+                    Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
+                }
 
-            try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-            Reset-SmuCo -Config $cfg | Out-Null
-            End-GuardedTest -State $State
-
-            $activeHighFail = if (-not $ycRes.Passed) { $ycRes } elseif ($null -ne $highCliffRes -and (-not $highCliffRes.Passed)) { $highCliffRes } else { $null }
-            if ($null -ne $activeHighFail) {
-                if ($activeHighFail.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason }
-                if ($activeHighFail.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-                if ($activeHighFail.Status -eq 'THERMAL_LIMIT') {
-                    [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason)
-                    $cand += $stepSize
-                    continue
+                if ($ycRes.Passed -and $perfDropOk -and ($null -ne $medCliffRes -and $medCliffRes.Passed)) {
+                    $lastPassedMed = $cand
+                    $csSt['medFreqRaw'] = $lastPassedMed
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
+                        -Message "Zen 5 Curve Shaper Med-Freq PASSED $specCand (allCore=$($acRes.TotalScoreOpsPerSec) ops/s vs base $baseAcMedScore, syncCliff=${medIdleCliffSec}s PASS)."
+                }
+                else {
+                    $failMsg = if (-not $ycRes.Passed) { "$($ycRes.Status): $($ycRes.Reason)" } elseif (-not $perfDropOk) { $dropDetail } else { "SyncIdleCliffDrop $($medCliffRes.Status): $($medCliffRes.Reason)" }
+                    $csSt['medBandFailedAt'] = $cand
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
+                        -Message "Zen 5 Curve Shaper Med-Freq reached limit at $cand ($failMsg); locking Med band from raw=$lastPassedMed."
+                    break
                 }
             }
-            elseif (Test-StopRequested) {
-                Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
-            }
+        }
 
-            if ($ycRes.Passed -and $perfDropOk -and ($null -ne $highCliffRes -and $highCliffRes.Passed)) {
-                $lastPassedHigh = $cand
-                $csSt['highFreqRaw'] = $lastPassedHigh
-                Save-State -State $State
-                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
-                    -Message "Zen 5 Curve Shaper High-Freq PASSED $specCand (allCore=$($acRes.TotalScoreOpsPerSec) ops/s vs base $baseAcScore, syncCliff=${highIdleCliffSec}s PASS)."
+        $finalMed = if ($lastPassedMed -lt 0) { [Math]::Min(0, $lastPassedMed + $safetyBackoff) } else { 0 }
+        $csSt['medFreqRaw'] = $lastPassedMed
+        $csSt['medFreqFinal'] = $finalMed
+        $csSt['medBandDone'] = $true
+        $csSt['activeBand'] = ''
+        $csSt['activeCandidate'] = 0
+        Save-State -State $State
+    }
+
+    # Band 1: High Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $effectiveMaxNegHigh, stacked on locked Med)
+    if (-not [bool](Get-Prop $csSt 'highBandDone' $false)) {
+        $finalMedLocked = [int](Get-Prop $csSt 'medFreqFinal' 0)
+        $lastPassedHigh = [int](Get-Prop $csSt 'highFreqRaw' 0)
+        if (($effectiveMaxNegHigh -le ($lastPassedHigh - $stepSize)) -and (($effectiveMaxNegHigh + $safetyBackoff) -lt 0)) {
+            $c0CsHighBase = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
+                if ($finalMedLocked -lt 0) {
+                    $baseMedSpec = Format-CurveShaperSpec -MedFreqMargin $finalMedLocked
+                    try { Set-SmuCurveShaper -Config $cfg -Spec $baseMedSpec | Out-Null } catch {}
+                }
+                $baseAc = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec -C0HandoffScope $c0CsHighBase
+                try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
             }
-            else {
-                $failMsg = if (-not $ycRes.Passed) { "$($ycRes.Status): $($ycRes.Reason)" } elseif (-not $perfDropOk) { $dropDetail } else { "SyncIdleCliffDrop $($highCliffRes.Status): $($highCliffRes.Reason)" }
-                $csSt['highBandFailedAt'] = $cand
-                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
-                    -Message "Zen 5 Curve Shaper High-Freq reached limit at $cand ($failMsg); locking High band from raw=$lastPassedHigh."
-                break
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0CsHighBase
+            }
+            $baseAcScore = [double](Get-Prop $baseAc 'TotalScoreOpsPerSec' 0.0)
+
+            $highIdleCliffSec = 6
+            for ($cand = ($lastPassedHigh - $stepSize); $cand -ge $effectiveMaxNegHigh; $cand -= $stepSize) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                $specCand = Format-CurveShaperSpec -MedFreqMargin $finalMedLocked -HighFreqMargin $cand -MaxFreqMargin 0
+                $csSt['activeBand'] = 'High'
+                $csSt['activeCandidate'] = $cand
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper High-Freq ($specCand)"
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
+                    -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${highIdleCliffSec}s Sync Idle Cliff-Drop)..."
+
+                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-High-M$cand" `
+                    -CandidateOffset $cand -OffsetMap $finalCoMap
+                $c0CsHigh = Start-C0WarmHandoffScope -Config $cfg -AllCores
+                $setOkHigh = $true
+                $ycRes = $null
+                $acRes = $null
+                $perfDropOk = $true
+                $dropDetail = ''
+                $highCliffRes = $null
+                try {
+                    Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
+                    $setRes = Set-SmuCurveShaper -Config $cfg -Spec $specCand
+                    if (-not [bool](Get-Prop $setRes 'ok' $false)) {
+                        $setOkHigh = $false
+                        try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                        Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                        Release-FmaxHandoffClampSafe -State $State
+                    }
+                    else {
+                        $ycRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $probeSec `
+                            -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 1536 `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true `
+                            -UseFmaxSoftLanding:($fCfgCs.Enabled) -BeforeProcessTerminate $softLandHookCs `
+                            -C0HandoffScope $c0CsHigh
+
+                        if ($ycRes.Passed) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            $acRes = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $allCoreBenchSec -C0HandoffScope $c0CsHigh
+                        }
+
+                        if ($ycRes.Passed -and $null -ne $acRes) {
+                            if (-not [bool](Get-Prop $acRes 'Ok' $false)) {
+                                $perfDropOk = $false
+                                $dropDetail = 'AllCoreMicroBench checksum failed'
+                            }
+                            elseif ($baseAcScore -gt 0.0 -and [double]$acRes.TotalScoreOpsPerSec -gt 0.0) {
+                                $dropPctNow = (($baseAcScore - [double]$acRes.TotalScoreOpsPerSec) / $baseAcScore) * 100.0
+                                if ($dropPctNow -gt $maxDropPct) {
+                                    $perfDropOk = $false
+                                    $dropDetail = ("AllCoreMicroBench dropped {0:F2}% (> {1:F1}% stretch cap)" -f $dropPctNow, $maxDropPct)
+                                }
+                            }
+                        }
+
+                        if ($ycRes.Passed -and $perfDropOk) {
+                            Release-FmaxHandoffClampSafe -State $State
+                            Suspend-C0WarmHandoffScope -Scope $c0CsHigh
+                            try {
+                                $highCliffRes = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $highIdleCliffSec `
+                                    -Mode 'cliff' -SyncDrop `
+                                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                    -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true
+                            }
+                            finally {
+                                Resume-C0WarmHandoffScope -Scope $c0CsHigh -SettleMs 20
+                            }
+                        }
+
+                        try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                        Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                        Release-FmaxHandoffClampSafe -State $State
+                    }
+                }
+                finally {
+                    Stop-C0WarmHandoffScope -Scope $c0CsHigh
+                }
+                End-GuardedTest -State $State
+                if (-not $setOkHigh) {
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
+                        -Message "Curve Shaper High-Freq write rejected at $cand; locking band at raw=$lastPassedHigh."
+                    break
+                }
+
+                $activeHighFail = if (-not $ycRes.Passed) { $ycRes } elseif ($null -ne $highCliffRes -and (-not $highCliffRes.Passed)) { $highCliffRes } else { $null }
+                if ($null -ne $activeHighFail) {
+                    if ($activeHighFail.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason }
+                    if ($activeHighFail.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                    if ($activeHighFail.Status -eq 'THERMAL_LIMIT') {
+                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeHighFail.Reason)
+                        $cand += $stepSize
+                        continue
+                    }
+                }
+                elseif (Test-StopRequested) {
+                    Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
+                }
+
+                if ($ycRes.Passed -and $perfDropOk -and ($null -ne $highCliffRes -and $highCliffRes.Passed)) {
+                    $lastPassedHigh = $cand
+                    $csSt['highFreqRaw'] = $lastPassedHigh
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
+                        -Message "Zen 5 Curve Shaper High-Freq PASSED $specCand (allCore=$($acRes.TotalScoreOpsPerSec) ops/s vs base $baseAcScore, syncCliff=${highIdleCliffSec}s PASS)."
+                }
+                else {
+                    $failMsg = if (-not $ycRes.Passed) { "$($ycRes.Status): $($ycRes.Reason)" } elseif (-not $perfDropOk) { $dropDetail } else { "SyncIdleCliffDrop $($highCliffRes.Status): $($highCliffRes.Reason)" }
+                    $csSt['highBandFailedAt'] = $cand
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
+                        -Message "Zen 5 Curve Shaper High-Freq reached limit at $cand ($failMsg); locking High band from raw=$lastPassedHigh."
+                    break
+                }
             }
         }
 
@@ -5351,124 +6046,150 @@ function Invoke-Zen5CurveShaperPass {
         Save-State -State $State
     }
 
-    # Band 2: Max Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $maxNegMax)
-    # Validating top CPPC core & bottleneck core with Prime95 AVX2_Small + Pulse Cliff + PerCoreMicroBench stretch >= 0.965
+    # Band 2: Max Frequency (LowTemp=0, MedTemp=HighTemp stepping by -$stepSize down to $effectiveMaxNegMax)
+    # Strictly bounded by per-core ceiling invariant AND +200 MHz boost-wall cap!
     if (-not [bool](Get-Prop $csSt 'maxBandDone' $false)) {
+        $finalMedLocked2 = [int](Get-Prop $csSt 'medFreqFinal' 0)
         $finalHighLocked = [int](Get-Prop $csSt 'highFreqFinal' 0)
-
-        $topCppcCore = 0
-        $bestRank = -1
-        $bottleneckCore = 0
-        $worstCo = -999
-        for ($ci = 0; $ci -lt $physCores; $ci++) {
-            $cObj = $State.cores["$ci"]
-            $rk = [int](Get-Prop $cObj 'cppcPerfRank' 0)
-            if ($rk -gt $bestRank) { $bestRank = $rk; $topCppcCore = $ci }
-            $fco = [int](Get-Prop $cObj 'finalRecommendedCo' 0)
-            if ($fco -gt $worstCo) { $worstCo = $fco; $bottleneckCore = $ci }
-        }
-        $band2Cores = [System.Collections.Generic.List[int]]::new()
-        $band2Cores.Add($topCppcCore)
-        if (-not $band2Cores.Contains($bottleneckCore)) { $band2Cores.Add($bottleneckCore) }
-
-        $p95Sec = [Math]::Max(5, [int][Math]::Ceiling($probeSec * 0.6))
-        $cliffSec = [Math]::Max(5, [int][Math]::Ceiling($probeSec * 0.4))
         $lastPassedMax = [int](Get-Prop $csSt 'maxFreqRaw' 0)
 
-        for ($cand = ($lastPassedMax - $stepSize); $cand -ge $maxNegMax; $cand -= $stepSize) {
-            if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-            $specCand = Format-CurveShaperSpec -HighFreqMargin $finalHighLocked -MaxFreqMargin $cand
-            $csSt['activeBand'] = 'Max'
-            $csSt['activeCandidate'] = $cand
-            Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper Max-Freq ($specCand)"
-            Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
-                -Message "Zen 5 Curve Shaper Band 2 (Max Freq): probing $specCand on core(s) [$($band2Cores -join ',')] (Prime95 AVX2_Small ${p95Sec}s + Cliff ${cliffSec}s + Stretch Check)..."
+        if (($effectiveMaxNegMax -le ($lastPassedMax - $stepSize)) -and (($effectiveMaxNegMax + $safetyBackoff) -lt 0)) {
+            $topCppcCore = 0
+            $bestRank = -1
+            $bottleneckCore = 0
+            $worstCo = -999
+            for ($ci = 0; $ci -lt $physCores; $ci++) {
+                $cObj = $State.cores["$ci"]
+                $rk = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+                if ($rk -gt $bestRank) { $bestRank = $rk; $topCppcCore = $ci }
+                $fco = [int](Get-Prop $cObj 'finalRecommendedCo' 0)
+                if ($fco -gt $worstCo) { $worstCo = $fco; $bottleneckCore = $ci }
+            }
+            $band2Cores = [System.Collections.Generic.List[int]]::new()
+            $band2Cores.Add($topCppcCore)
+            if (-not $band2Cores.Contains($bottleneckCore)) { $band2Cores.Add($bottleneckCore) }
 
-            $bandPassed = $true
-            $failMsg = ''
-            $thermalRetry = $false
+            $p95Sec = [Math]::Max(5, [int][Math]::Ceiling($probeSec * 0.6))
+            $cliffSec = [Math]::Max(5, [int][Math]::Ceiling($probeSec * 0.4))
 
-            foreach ($tc in $band2Cores) {
-                Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-Max-M$cand-Core$tc" `
-                    -TargetCore $tc -CandidateOffset $cand -OffsetMap $finalCoMap
-                Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap | Out-Null
-                $setRes = Set-SmuCurveShaper -Config $cfg -Spec $specCand
-                if (-not [bool](Get-Prop $setRes 'ok' $false)) {
-                    try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-                    Reset-SmuCo -Config $cfg | Out-Null
+            for ($cand = ($lastPassedMax - $stepSize); $cand -ge $effectiveMaxNegMax; $cand -= $stepSize) {
+                if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                $specCand = Format-CurveShaperSpec -MedFreqMargin $finalMedLocked2 -HighFreqMargin $finalHighLocked -MaxFreqMargin $cand
+                $csSt['activeBand'] = 'Max'
+                $csSt['activeCandidate'] = $cand
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper Max-Freq ($specCand)"
+                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
+                    -Message "Zen 5 Curve Shaper Band 2 (Max Freq): probing $specCand on core(s) [$($band2Cores -join ',')] (Prime95 AVX2_Small ${p95Sec}s + Cliff ${cliffSec}s + Stretch Check)..."
+
+                $bandPassed = $true
+                $failMsg = ''
+                $thermalRetry = $false
+
+                foreach ($tc in $band2Cores) {
+                    Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-Max-M$cand-Core$tc" `
+                        -TargetCore $tc -CandidateOffset $cand -OffsetMap $finalCoMap
+                    $c0CsMax = Start-C0WarmHandoffScope -Config $cfg -Cores @($tc)
+                    $setOkMax = $true
+                    $p95Res = $null
+                    $cliffRes = $null
+                    $mbRes = $null
+                    try {
+                        Set-SmuCoMap -Config $cfg -OffsetMap $finalCoMap -ClampFmaxMhz $fCfgCs.ClampMhz | Out-Null
+                        $setRes = Set-SmuCurveShaper -Config $cfg -Spec $specCand
+                        if (-not [bool](Get-Prop $setRes 'ok' $false)) {
+                            $setOkMax = $false
+                            try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                            Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                            Release-FmaxHandoffClampSafe -State $State
+                        }
+                        else {
+                            $p95Res = Invoke-Prime95Stress -Config $cfg -TargetCores @($tc) -DurationSec $p95Sec `
+                                -Preset AVX2_Small -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $false `
+                                -BeforeProcessTerminate $softLandHookCs `
+                                -C0HandoffScope $c0CsMax
+
+                            if ($p95Res.Passed) {
+                                Release-FmaxHandoffClampSafe -State $State
+                                Suspend-C0WarmHandoffScope -Scope $c0CsMax
+                                try {
+                                    $cliffRes = Invoke-PulseStress -Config $cfg -TargetCore $tc -DurationSec $cliffSec `
+                                        -Mode 'cliff' -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                                        -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $false
+                                }
+                                finally {
+                                    Resume-C0WarmHandoffScope -Scope $c0CsMax -SettleMs 20
+                                }
+                            }
+                            if ($p95Res.Passed -and $null -ne $cliffRes -and $cliffRes.Passed) {
+                                Release-FmaxHandoffClampSafe -State $State
+                                $mbRes = Invoke-PerCoreMicroBench -Config $cfg -Core $tc -DurationSec $perCoreBenchSec -C0HandoffScope $c0CsMax
+                            }
+
+                            try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
+                            Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgCs.ClampMhz -RestoreFmaxMhz $fCfgCs.OriginalFmaxMhz | Out-Null
+                            Release-FmaxHandoffClampSafe -State $State
+                        }
+                    }
+                    finally {
+                        Stop-C0WarmHandoffScope -Scope $c0CsMax
+                    }
                     End-GuardedTest -State $State
-                    $bandPassed = $false
-                    $failMsg = "SMU write rejected for $specCand"
+                    if (-not $setOkMax) {
+                        $bandPassed = $false
+                        $failMsg = "SMU write rejected for $specCand"
+                        break
+                    }
+
+                    $activeRes = if (-not $p95Res.Passed) { $p95Res } elseif ($null -ne $cliffRes -and (-not $cliffRes.Passed)) { $cliffRes } else { $null }
+                    if ($null -ne $activeRes) {
+                        if ($activeRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeRes.Reason }
+                        if ($activeRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+                        if ($activeRes.Status -eq 'THERMAL_LIMIT') {
+                            [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeRes.Reason)
+                            $thermalRetry = $true
+                            break
+                        }
+                        $bandPassed = $false
+                        $failMsg = "Core $tc $($activeRes.Status): $($activeRes.Reason)"
+                        break
+                    }
+
+                    if ($null -ne $mbRes) {
+                        if (-not [bool](Get-Prop $mbRes 'Ok' $false)) {
+                            $bandPassed = $false
+                            $failMsg = "Core $tc PerCoreMicroBench checksum failed"
+                            break
+                        }
+                        $srVal = [double](Get-Prop $mbRes 'StretchRatio' 1.0)
+                        if ($srVal -gt 0.0 -and $srVal -lt $minStretch) {
+                            $bandPassed = $false
+                            $failMsg = "Core $tc clock stretching detected (ratio=$srVal < $minStretch)"
+                            break
+                        }
+                    }
+                }
+
+                if ($thermalRetry) {
+                    $cand += $stepSize
+                    continue
+                }
+
+                if ($bandPassed) {
+                    $lastPassedMax = $cand
+                    $csSt['maxFreqRaw'] = $lastPassedMax
+                    Save-State -State $State
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
+                        -Message "Zen 5 Curve Shaper Max-Freq PASSED $specCand on core(s) [$($band2Cores -join ',')]."
+                }
+                else {
+                    $csSt['maxBandFailedAt'] = $cand
+                    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
+                        -Message "Zen 5 Curve Shaper Max-Freq reached limit at $cand ($failMsg); locking Max band from raw=$lastPassedMax."
                     break
                 }
-
-                $p95Res = Invoke-Prime95Stress -Config $cfg -TargetCores @($tc) -DurationSec $p95Sec `
-                    -Preset AVX2_Small -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $false
-
-                $cliffRes = $null
-                $mbRes = $null
-                if ($p95Res.Passed) {
-                    $cliffRes = Invoke-PulseStress -Config $cfg -TargetCore $tc -DurationSec $cliffSec `
-                        -Mode 'cliff' -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                        -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $false
-                }
-                if ($p95Res.Passed -and $null -ne $cliffRes -and $cliffRes.Passed) {
-                    $mbRes = Invoke-PerCoreMicroBench -Config $cfg -Core $tc -DurationSec $perCoreBenchSec
-                }
-
-                try { Reset-SmuCurveShaper -Config $cfg | Out-Null } catch {}
-                Reset-SmuCo -Config $cfg | Out-Null
-                End-GuardedTest -State $State
-
-                $activeRes = if (-not $p95Res.Passed) { $p95Res } elseif ($null -ne $cliffRes -and (-not $cliffRes.Passed)) { $cliffRes } else { $null }
-                if ($null -ne $activeRes) {
-                    if ($activeRes.Status -eq 'DESKTOP_YIELD') { Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeRes.Reason }
-                    if ($activeRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
-                    if ($activeRes.Status -eq 'THERMAL_LIMIT') {
-                        [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $activeRes.Reason)
-                        $thermalRetry = $true
-                        break
-                    }
-                    $bandPassed = $false
-                    $failMsg = "Core $tc $($activeRes.Status): $($activeRes.Reason)"
-                    break
-                }
-
-                if ($null -ne $mbRes) {
-                    if (-not [bool](Get-Prop $mbRes 'Ok' $false)) {
-                        $bandPassed = $false
-                        $failMsg = "Core $tc PerCoreMicroBench checksum failed"
-                        break
-                    }
-                    $srVal = [double](Get-Prop $mbRes 'StretchRatio' 1.0)
-                    if ($srVal -gt 0.0 -and $srVal -lt $minStretch) {
-                        $bandPassed = $false
-                        $failMsg = "Core $tc clock stretching detected (ratio=$srVal < $minStretch)"
-                        break
-                    }
-                }
-            }
-
-            if ($thermalRetry) {
-                $cand += $stepSize
-                continue
-            }
-
-            if ($bandPassed) {
-                $lastPassedMax = $cand
-                $csSt['maxFreqRaw'] = $lastPassedMax
-                Save-State -State $State
-                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE_PASS' -Level 'SUCCESS' `
-                    -Message "Zen 5 Curve Shaper Max-Freq PASSED $specCand on core(s) [$($band2Cores -join ',')]."
-            }
-            else {
-                $csSt['maxBandFailedAt'] = $cand
-                Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_BAND_LIMIT' -Level 'WARN' `
-                    -Message "Zen 5 Curve Shaper Max-Freq reached limit at $cand ($failMsg); locking Max band from raw=$lastPassedMax."
-                break
             }
         }
 
@@ -5480,9 +6201,10 @@ function Invoke-Zen5CurveShaperPass {
         $csSt['activeCandidate'] = 0
     }
 
+    $finalMedOut = [int](Get-Prop $csSt 'medFreqFinal' 0)
     $finalHighOut = [int](Get-Prop $csSt 'highFreqFinal' 0)
     $finalMaxOut = [int](Get-Prop $csSt 'maxFreqFinal' 0)
-    $finalSpec = Format-CurveShaperSpec -HighFreqMargin $finalHighOut -MaxFreqMargin $finalMaxOut
+    $finalSpec = Format-CurveShaperSpec -MedFreqMargin $finalMedOut -HighFreqMargin $finalHighOut -MaxFreqMargin $finalMaxOut
     $csSt['spec'] = $finalSpec
     $csSt['tuned'] = (-not [string]::IsNullOrWhiteSpace($finalSpec))
     $csSt['done'] = $true
@@ -5490,7 +6212,7 @@ function Invoke-Zen5CurveShaperPass {
     $csSt['activeCandidate'] = 0
     Save-State -State $State
     Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_DONE' -Level 'SUCCESS' `
-        -Message "Zen 5 Curve Shaper polish COMPLETE: High=$finalHighOut (raw $($csSt['highFreqRaw'])), Max=$finalMaxOut (raw $($csSt['maxFreqRaw'])), spec='$finalSpec'."
+        -Message "Zen 5 Curve Shaper polish COMPLETE: Med=$finalMedOut (raw $($csSt['medFreqRaw'])), High=$finalHighOut (raw $($csSt['highFreqRaw'])), Max=$finalMaxOut (raw $($csSt['maxFreqRaw'])), spec='$finalSpec'."
     Export-FinalArtifacts -Config $cfg -State $State | Out-Null
 }
 
@@ -5506,6 +6228,8 @@ function Invoke-Phase6LongSoak {
     $apicMap = Get-ApicToCoreMap -State $State
     $effMaxTemp = Get-EffectiveMaxTempC -State $State
     $allCores = @(0..($physCores - 1))
+    $fCfg6 = Get-FmaxHandoffConfig -State $State
+    $softLandHook6 = New-FmaxSoftLandingHook -State $State
 
     # Safety cap for simulation speed (still runs full soak cycle logic!)
     $simLoops = 0
@@ -5548,29 +6272,45 @@ function Invoke-Phase6LongSoak {
                 Write-RunEvent -Config $cfg -Phase 'Phase6_LongSoak' -EventType 'SOAK_PULSE' `
                     -Message "Soak Cycle $cyc (A: All-Core Synchronized Cliff Drop, ${blockNominalSec}s) [$coStr]..."
                 Begin-GuardedTest -State $State -Phase 'Phase6_LongSoak' -TestName "Soak-CliffDrop-Cyc$cyc" -OffsetMap $map
-                Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-                Apply-ActiveCurveShaper -State $State
-                $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $blockNominalSec `
-                    -Mode 'cliff' -SyncDrop `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
             }
             else {
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 6: Soak Cycle $cyc (C-State Pulse)"
                 Write-RunEvent -Config $cfg -Phase 'Phase6_LongSoak' -EventType 'SOAK_PULSE' `
                     -Message "Soak Cycle $cyc (A: C-State/Idle Pulse, ${blockNominalSec}s) [$coStr]..."
                 Begin-GuardedTest -State $State -Phase 'Phase6_LongSoak' -TestName "Soak-Pulse-Cyc$cyc" -OffsetMap $map
-                Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-                Apply-ActiveCurveShaper -State $State
-                $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $blockNominalSec `
-                    -Mode 'mixed' `
-                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                    -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
             }
-            Reset-ActiveCurveShaperSafe -State $State
-            Reset-SmuCo -Config $cfg | Out-Null
+            $c0Scope6 = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg6.ClampMhz | Out-Null
+                Apply-ActiveCurveShaper -State $State
+                Release-FmaxHandoffClampSafe -State $State
+                Suspend-C0WarmHandoffScope -Scope $c0Scope6
+                try {
+                    if ($useCliffBlock) {
+                        $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $blockNominalSec `
+                            -Mode 'cliff' -SyncDrop `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
+                    }
+                    else {
+                        $res = Invoke-PulseStress -Config $cfg -TargetCore -1 -DurationSec $blockNominalSec `
+                            -Mode 'mixed' `
+                            -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                            -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                            -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
+                    }
+                }
+                finally {
+                    Resume-C0WarmHandoffScope -Scope $c0Scope6 -SettleMs 20
+                }
+                Reset-ActiveCurveShaperSafe -State $State
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg6.ClampMhz -RestoreFmaxMhz $fCfg6.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope6
+            }
             End-GuardedTest -State $State
         }
         elseif ($blockType -eq 1) {
@@ -5581,14 +6321,23 @@ function Invoke-Phase6LongSoak {
                 -Message "Soak Cycle $cyc (B: Rotating Core $rotCore Prime95 SSE, ${blockNominalSec}s) [$coStr]..."
             Begin-GuardedTest -State $State -Phase 'Phase6_LongSoak' -TestName "Soak-Rotate-Core$rotCore-Cyc$cyc" `
                 -TargetCore $rotCore -CandidateOffset $map["$rotCore"] -OffsetMap $map
-            Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-            Apply-ActiveCurveShaper -State $State
-            $res = Invoke-Prime95Stress -Config $cfg -TargetCores @($rotCore) -DurationSec $blockNominalSec `
-                -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
-            Reset-ActiveCurveShaperSafe -State $State
-            Reset-SmuCo -Config $cfg | Out-Null
+            $c0Scope6 = Start-C0WarmHandoffScope -Config $cfg -Cores @($rotCore)
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg6.ClampMhz | Out-Null
+                Apply-ActiveCurveShaper -State $State
+                $res = Invoke-Prime95Stress -Config $cfg -TargetCores @($rotCore) -DurationSec $blockNominalSec `
+                    -Preset SSE_Huge -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true `
+                    -BeforeProcessTerminate $softLandHook6 `
+                    -C0HandoffScope $c0Scope6
+                Reset-ActiveCurveShaperSafe -State $State
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg6.ClampMhz -RestoreFmaxMhz $fCfg6.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope6
+            }
             End-GuardedTest -State $State
             if (-not $res.Passed -and $res.OffendingCore -lt 0) { $res.OffendingCore = $rotCore }
         }
@@ -5600,48 +6349,61 @@ function Invoke-Phase6LongSoak {
             Write-RunEvent -Config $cfg -Phase 'Phase6_LongSoak' -EventType 'SOAK_THERMAL_CYCLE' `
                 -Message "Soak Cycle $cyc (C: Thermal Cycle ${hotSec}s hot + ${idleSec}s cool-down) [$coStr]..."
             Begin-GuardedTest -State $State -Phase 'Phase6_LongSoak' -TestName "Soak-ThermalCycle-Cyc$cyc" -OffsetMap $map
-            Set-SmuCoMap -Config $cfg -OffsetMap $map | Out-Null
-            Apply-ActiveCurveShaper -State $State
-            $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $hotSec `
-                -BinaryProfile Kizuna -Tests @('VT3', 'N63', 'BKT') -MemoryMB 1536 `
-                -ThreadsPerCore $tpc -PhysicalCores $physCores `
-                -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
-                -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true
-            if ($res.Passed -and (-not $Simulate)) {
-                # True cold idle with full undervolt still active — watch WHEA & stop.requested in 2s slices!
-                $idleStart = [DateTime]::UtcNow
-                $slept = 0
-                while ($slept -lt $idleSec) {
-                    if (Test-StopRequested) {
-                        $res.Passed = $false
-                        $res.Status = 'USER_STOP'
-                        $res.Reason = 'Graceful stop requested during Phase 6 idle cool-down.'
-                        break
+            $c0Scope6 = Start-C0WarmHandoffScope -Config $cfg -AllCores
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg6.ClampMhz | Out-Null
+                Apply-ActiveCurveShaper -State $State
+                $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $hotSec `
+                    -BinaryProfile Kizuna -Tests @('VT3', 'N63', 'BKT') -MemoryMB 1536 `
+                    -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                    -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                    -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true `
+                    -UseFmaxSoftLanding:($fCfg6.Enabled) -BeforeProcessTerminate $softLandHook6 `
+                    -C0HandoffScope $c0Scope6
+                if ($res.Passed -and (-not $Simulate)) {
+                    # Explicitly stop C0 warm handoff & release soft-landing clamp so cold idle tests genuine deep-C6 transitions
+                    Stop-C0WarmHandoffScope -Scope $c0Scope6
+                    $c0Scope6 = $null
+                    Release-FmaxHandoffClampSafe -State $State
+                    # True cold idle with full undervolt still active — watch WHEA & stop.requested in 2s slices!
+                    $idleStart = [DateTime]::UtcNow
+                    $slept = 0
+                    while ($slept -lt $idleSec) {
+                        if (Test-StopRequested) {
+                            $res.Passed = $false
+                            $res.Status = 'USER_STOP'
+                            $res.Reason = 'Graceful stop requested during Phase 6 idle cool-down.'
+                            break
+                        }
+                        $idleYield = Get-Session0DesktopYieldDecision
+                        if ($idleYield.ShouldYield) {
+                            $res.Passed = $false
+                            $res.Status = 'DESKTOP_YIELD'
+                            $res.Reason = $idleYield.Reason
+                            break
+                        }
+                        $chunk = [Math]::Min(1, $idleSec - $slept)
+                        Start-Sleep -Seconds $chunk
+                        $slept += $chunk
                     }
-                    $idleYield = Get-Session0DesktopYieldDecision
-                    if ($idleYield.ShouldYield) {
-                        $res.Passed = $false
-                        $res.Status = 'DESKTOP_YIELD'
-                        $res.Reason = $idleYield.Reason
-                        break
+                    if ($res.Passed) {
+                        $idleWhea = @(Get-WheaEventsSince -SinceUtc $idleStart -ThreadsPerCore $tpc `
+                            -PhysicalCores $physCores -ApicToCoreMap $apicMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
+                        if ($idleWhea.Count -gt 0) {
+                            $res.Passed = $false
+                            $res.Status = 'WHEA_ERROR'
+                            $res.OffendingCore = $idleWhea[0].LogicalCore
+                            $res.Reason = "Idle cool-down WHEA Event ID $($idleWhea[0].EventId) on Core $($idleWhea[0].LogicalCore)"
+                        }
                     }
-                    $chunk = [Math]::Min(1, $idleSec - $slept)
-                    Start-Sleep -Seconds $chunk
-                    $slept += $chunk
                 }
-                if ($res.Passed) {
-                    $idleWhea = @(Get-WheaEventsSince -SinceUtc $idleStart -ThreadsPerCore $tpc `
-                        -PhysicalCores $physCores -ApicToCoreMap $apicMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
-                    if ($idleWhea.Count -gt 0) {
-                        $res.Passed = $false
-                        $res.Status = 'WHEA_ERROR'
-                        $res.OffendingCore = $idleWhea[0].LogicalCore
-                        $res.Reason = "Idle cool-down WHEA Event ID $($idleWhea[0].EventId) on Core $($idleWhea[0].LogicalCore)"
-                    }
-                }
+                Reset-ActiveCurveShaperSafe -State $State
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfg6.ClampMhz -RestoreFmaxMhz $fCfg6.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
             }
-            Reset-ActiveCurveShaperSafe -State $State
-            Reset-SmuCo -Config $cfg | Out-Null
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Scope6
+            }
             End-GuardedTest -State $State
         }
 
@@ -5689,6 +6451,9 @@ function Invoke-Phase6LongSoak {
 
 function Invoke-Phase7FinalReport {
     param([Parameter(Mandatory)][hashtable]$State)
+    # Restore amd3dvcacheSvc, Windows core parking, and volatile FMax clamp before running final user-facing benchmarks!
+    Release-FmaxHandoffClampSafe -State $State
+    Disable-TuningInterferenceGuard -Phase 'Phase7_FinalBenchmarkAndReport' -Reason 'entering Phase 7 final benchmarks'
     Update-RunProgress -State $State -ActiveStageLabel 'Phase 7: Final Benchmarks & Report'
     Save-State -State $State
     Write-RunEvent -Config $cfg -Phase 'Phase7_FinalBenchmarkAndReport' -EventType 'PHASE_START' `
@@ -5712,8 +6477,9 @@ function Invoke-Phase7FinalReport {
     }
 
     Apply-ActivePboEnvelope -State $State
+    $fCfg7 = Get-FmaxHandoffConfig -State $State
     $finalMap = Get-CombinedOffsetMap -State $State -UseFinal
-    Set-SmuCoMap -Config $cfg -OffsetMap $finalMap | Out-Null
+    Set-SmuCoMap -Config $cfg -OffsetMap $finalMap -ClampFmaxMhz $fCfg7.ClampMhz | Out-Null
     Apply-ActiveCurveShaper -State $State
 
     $State['finalBench'] = Invoke-VerificationBenchmarkSuite -State $State `
@@ -5889,7 +6655,7 @@ function Invoke-InteractiveAbBenchmarkRun {
     }
 
     $coMaxAb = [int](Get-Prop $hw 'coMax' ([int]$cfg.Safety.coMax))
-    $bufAb = [int](Get-Prop $abState 'safetyBufferCo' (Get-EffectiveSafetyBufferCo))
+    $bufAb = [int](Get-Prop $abState 'safetyBufferCo' (Get-EffectiveSafetyBufferCo -State $abState))
     $userSafetyAddAb = [int](Get-Prop $abState 'userSafetyAddCo' 0)
 
     $fullEffectiveMap = @{}
@@ -6264,11 +7030,17 @@ try {
     Ensure-BackgroundWebDashboard -Port 8484
 
     if ($VerifyRamImcOnly) {
+        if (-not $Simulate) {
+            try { [void](Invoke-SelfHealStaleTuningGuardIfIdle -Config $cfg) } catch {}
+        }
         $ramExit = Invoke-StandaloneRamImcVerification -DurationMinutes $RamVerifyMinutes
         exit $ramExit
     }
 
     if ($BenchmarkAbOnly) {
+        if (-not $Simulate) {
+            try { [void](Invoke-SelfHealStaleTuningGuardIfIdle -Config $cfg) } catch {}
+        }
         Invoke-InteractiveAbBenchmarkRun
         exit 0
     }
@@ -6417,7 +7189,7 @@ try {
                 }
                 else {
                     # Ensure v2 state fields exist & clamp safety bounds when resuming an older state.json
-                    if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo }
+                    if (-not $tmpState.ContainsKey('safetyBufferCo')) { $tmpState['safetyBufferCo'] = Get-EffectiveSafetyBufferCo -State $tmpState }
                     if (-not $tmpState.ContainsKey('userSafetyAddCo')) { $tmpState['userSafetyAddCo'] = 0 }
                     if (-not $tmpState.ContainsKey('attemptStartedUtc')) { $tmpState['attemptStartedUtc'] = [string](Get-Prop $tmpState 'startedUtc' ([DateTime]::UtcNow.ToString('O'))) }
                     if (-not $tmpState.ContainsKey('includeCinebench')) { $tmpState['includeCinebench'] = Get-EffectiveIncludeCinebench }
@@ -6598,6 +7370,11 @@ try {
         }
     }
 
+    # Arm active tuning interference guard (pause amd3dvcacheSvc + unpark CCD0/CCD1 core parking) during Phases 0-6
+    if ($state.currentPhase -ne 'Phase7_FinalBenchmarkAndReport') {
+        Enable-TuningInterferenceGuard -State $state
+    }
+
     # Run phase state machine until COMPLETED
     while ($state.status -ne 'COMPLETED') {
         if (Test-StopRequested) { Invoke-GracefulUserStop -State $state -Phase $state.currentPhase }
@@ -6625,10 +7402,14 @@ catch {
         -Message "Unhandled exception in Start-OverclockFinder.ps1: $fatalMsg"
     if (-not $Simulate) {
         if ((-not $BenchmarkAbOnly -and (-not $VerifyRamImcOnly)) -or $script:TouchedSmuInAbRun) {
-            try { Reset-SmuCo -Config $cfg | Out-Null } catch {}
+            $fcFatal = Get-FmaxHandoffConfig -State $state
+            try { Reset-SmuCo -Config $cfg -ClampFmaxMhz $fcFatal.ClampMhz -RestoreFmaxMhz $fcFatal.OriginalFmaxMhz | Out-Null } catch {}
+            Release-FmaxHandoffClampSafe -State $state
+            try { Stop-AllC0WarmHandoffScopes } catch {}
             Reset-ActiveCurveShaperSafe -State $state
         }
         if (-not $BenchmarkAbOnly -and (-not $VerifyRamImcOnly)) {
+            Disable-TuningInterferenceGuard -Reason 'fatal error cleanup'
             try { Disable-ScheduledTask -TaskName 'Undervolty-Resume' -ErrorAction SilentlyContinue | Out-Null } catch {}
             try { if ($null -ne $state) { Resume-BootProfileTaskAfterRun -State $state } } catch {}
         }
@@ -6644,6 +7425,14 @@ catch {
     throw
 }
 finally {
+    Release-FmaxHandoffClampSafe -State $state
+    try { Stop-AllC0WarmHandoffScopes } catch {}
+    if ((-not $Simulate) -and (-not $BenchmarkAbOnly) -and (-not $VerifyRamImcOnly)) {
+        $finalSt = if ($null -ne $state) { [string](Get-Prop $state 'status' '') } else { '' }
+        if ($finalSt -ne 'RUNNING') {
+            Disable-TuningInterferenceGuard -Reason 'orchestrator exit'
+        }
+    }
     Set-Session0DesktopGuard -Enabled $false
     Disable-ConsoleCloseGuard
     Disable-UnattendedSleepGuard

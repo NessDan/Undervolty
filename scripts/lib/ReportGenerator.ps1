@@ -249,8 +249,10 @@ function Export-FinalArtifacts {
     $csState = Get-Prop $State 'curveShaper' $null
     $csTuned = [bool](Get-Prop $csState 'tuned' $false)
     $csSpec = ([string](Get-Prop $csState 'spec' '')).Trim()
+    $csMedFinal = [int](Get-Prop $csState 'medFreqFinal' 0)
     $csHighFinal = [int](Get-Prop $csState 'highFreqFinal' 0)
     $csMaxFinal = [int](Get-Prop $csState 'maxFreqFinal' 0)
+    $csMedRaw = [int](Get-Prop $csState 'medFreqRaw' 0)
     $csHighRaw = [int](Get-Prop $csState 'highFreqRaw' 0)
     $csMaxRaw = [int](Get-Prop $csState 'maxFreqRaw' 0)
     $base = Get-Prop $State 'baseline' $null
@@ -546,6 +548,9 @@ function Export-FinalArtifacts {
         [void]$md.AppendLine("")
         [void]$md.AppendLine("### Zen 5 Curve Shaper (Automated Frequency-Band Polish)")
         [void]$md.AppendLine("")
+        if ($csMedFinal -ne 0 -or $csMedRaw -ne 0) {
+            [void]$md.AppendLine("- **Medium Frequency Band (Med / High Temp):** ``$(Format-SignedCo $csMedFinal)`` (raw verified ``$(Format-SignedCo $csMedRaw)``, Low Temp held at ``0``)")
+        }
         [void]$md.AppendLine("- **High Frequency Band (Med / High Temp):** ``$(Format-SignedCo $csHighFinal)`` (raw verified ``$(Format-SignedCo $csHighRaw)``, Low Temp held at ``0``)")
         [void]$md.AppendLine("- **Max Frequency Band (Med / High Temp):** ``$(Format-SignedCo $csMaxFinal)`` (raw verified ``$(Format-SignedCo $csMaxRaw)``, Low Temp held at ``0``)")
         [void]$md.AppendLine("- **SmuCtl Spec:** ``$csSpec``")
@@ -629,7 +634,13 @@ function Export-FinalArtifacts {
         }
     }
     if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) {
-        [void]$md.AppendLine("8. *(Zen 5 Curve Shaper)* Open **Curve Shaper** in the same PBO menu and apply: High Frequency = ``Low: 0, Med: $(Format-SignedCo $csHighFinal), High: $(Format-SignedCo $csHighFinal)``; Max Frequency = ``Low: 0, Med: $(Format-SignedCo $csMaxFinal), High: $(Format-SignedCo $csMaxFinal)`` (CLI spec ``$csSpec``).")
+        $csBiosBands = [System.Collections.Generic.List[string]]::new()
+        if ($csMedFinal -ne 0) {
+            $csBiosBands.Add("Medium Frequency = ``Low: 0, Med: $(Format-SignedCo $csMedFinal), High: $(Format-SignedCo $csMedFinal)``")
+        }
+        $csBiosBands.Add("High Frequency = ``Low: 0, Med: $(Format-SignedCo $csHighFinal), High: $(Format-SignedCo $csHighFinal)``")
+        $csBiosBands.Add("Max Frequency = ``Low: 0, Med: $(Format-SignedCo $csMaxFinal), High: $(Format-SignedCo $csMaxFinal)``")
+        [void]$md.AppendLine("8. *(Zen 5 Curve Shaper)* Open **Curve Shaper** in the same PBO menu and apply: $($csBiosBands -join '; ') (CLI spec ``$csSpec``).")
         [void]$md.AppendLine("9. Press **$($biosGuide.SaveKey)** to Save & Reset, then run ``scripts/Restore-SystemSettings.ps1`` to clean up temporary tuning settings.")
     }
     else {
@@ -1103,8 +1114,10 @@ startValues = $ccValues
             [ordered]@{
                 tuned         = $true
                 spec          = $csSpec
+                medFreqFinal  = $csMedFinal
                 highFreqFinal = $csHighFinal
                 maxFreqFinal  = $csMaxFinal
+                medFreqRaw    = $csMedRaw
                 highFreqRaw   = $csHighRaw
                 maxFreqRaw    = $csMaxRaw
             }
@@ -1764,11 +1777,16 @@ if (csData && csData.tuned && csData.spec) {
   if (csBadge) csBadge.textContent = csData.spec;
   const csKpisEl = document.getElementById('csKpis');
   if (csKpisEl) {
-    csKpisEl.innerHTML = [
+    const csCards = [];
+    if ((csData.medFreqFinal ?? 0) !== 0 || (csData.medFreqRaw ?? 0) !== 0) {
+      csCards.push({ label: 'Medium Frequency (Med / High Temp)', val: fmtCo(csData.medFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.medFreqRaw ?? 0)} • Low Temp: 0` });
+    }
+    csCards.push(
       { label: 'High Frequency (Med / High Temp)', val: fmtCo(csData.highFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.highFreqRaw ?? 0)} • Low Temp: 0` },
       { label: 'Max Frequency (Med / High Temp)', val: fmtCo(csData.maxFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.maxFreqRaw ?? 0)} • Low Temp: 0` },
       { label: 'CLI Apply Spec', val: csData.spec, sub: 'Auto-applied via Apply-FinalOverclock.ps1' }
-    ].map(k => `<div class="card" style="background:#0f172a;"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val" style="font-size:20px;">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join('');
+    );
+    csKpisEl.innerHTML = csCards.map(k => `<div class="card" style="background:#0f172a;"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val" style="font-size:20px;">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join('');
   }
 }
 

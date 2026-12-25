@@ -910,12 +910,12 @@ namespace Undervolty.App
                 }
                 check(
                     asmVer != null &&
-                    string.Equals(asmVer.ToString(), "3.2.1.0", StringComparison.Ordinal) &&
-                    string.Equals(verTagNow, "v3.2.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.2.1", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.2.1 • DEV", StringComparison.Ordinal) &&
-                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.2.1 • PORTABLE", StringComparison.Ordinal) &&
-                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.2.1", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(asmVer.ToString(), "3.3.0.0", StringComparison.Ordinal) &&
+                    string.Equals(verTagNow, "v3.3.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(instSnap), "v3.3.0", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(devSnap), "v3.3.0 • DEV", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetAppHeaderBadgeText(portSnap), "v3.3.0 • PORTABLE", StringComparison.Ordinal) &&
+                    StateService.BuildMainWindowTitle(instSnap).IndexOf("v3.3.0", StringComparison.Ordinal) >= 0 &&
                     StateService.BuildMainWindowTitle(devSnap).IndexOf("Dev Workspace", StringComparison.Ordinal) >= 0 &&
                     titleHasVer,
                     "v281_version_badge_and_channel_detection");
@@ -2481,6 +2481,12 @@ namespace Undervolty.App
                 AdvisorUnlockItem uVsocMid = HardwareAdvisor.BuildReport(snapVsocMid, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
                 AdvisorUnlockItem uVsocHigh = HardwareAdvisor.BuildReport(snapVsocHigh, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdDdr5Uclk);
                 AdvisorUnlockItem uZen5CsCopy = rep9950.FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
+                AppSnapshot snap9950CsActive = BuildAdvisorTestSnapshot(
+                    "AMD Ryzen 9 9950X3D 16-Core Processor", "Zen5", true, 2, 16,
+                    "ASUSTeK COMPUTER INC.", "ROG STRIX X870E-E GAMING WIFI",
+                    100.0, "1:1", 3000.0, 3000.0, 2000.0, 1.215, 2, 64, 6000, false, true, true,
+                    "Motherboard (Auto)", null, 90.0);
+                AdvisorUnlockItem uZen5CsActive = HardwareAdvisor.BuildReport(snap9950CsActive, v3ExpertPrefs, false).FindUnlock(HardwareAdvisor.UnlockIdZen5CurveShaper);
 
                 bool ramBtnExpertVisible = false;
                 bool ramBtnSimpleHidden = false;
@@ -2515,7 +2521,10 @@ namespace Undervolty.App
                     uVsocHigh.BadgeText.IndexOf("VSOC 1.27V", StringComparison.Ordinal) >= 0 &&
                     uZen5CsCopy != null &&
                     uZen5CsCopy.ShortSummary.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    uZen5CsCopy.ShortSummary.IndexOf("High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uZen5CsCopy.ShortSummary.IndexOf("Med/High/Max", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    uZen5CsActive != null &&
+                    string.Equals(uZen5CsActive.Status, AdvisorUnlockItem.StatusActive, StringComparison.Ordinal) &&
+                    uZen5CsActive.ActionHint.IndexOf("Med/High/Max bands", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     ramBtnExpertVisible &&
                     ramBtnSimpleHidden,
                     "v34_smart_vsoc_zen5_cs_copy_and_expert_ram_imc_btn");
@@ -3917,6 +3926,37 @@ namespace Undervolty.App
                     qrSetup9950 != null && qrSetup9950.GetLength(0) >= 21 &&
                     qrSetup7800 != null && qrSetup7800.GetLength(0) >= 21,
                     "v321_anywhere_bios_setup_qr_url_and_matrix");
+
+                // 47. v3.3.0 MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write, Med-Freq Curve Shaper formatting, & BIOS Watchdog guidance
+                string wtPath = Path.Combine(tempRoot, "v330_wt_atomic.json");
+                StateService.WriteTextAtomic(wtPath, "{\"step\":1}");
+                string wtFirst = StateService.ReadTextShared(wtPath);
+                StateService.WriteTextAtomic(wtPath, "{\"step\":2,\"durable\":true}");
+                string wtSecond = StateService.ReadTextShared(wtPath);
+
+                string medSpec = "med:0,-6,-6;high:0,-3,-3;max:0,-3,-3";
+                string medCompact = StateService.FormatCompactCurveShaperQueryParam(medSpec);
+                string medSummary = StateService.FormatCurveShaperDisplaySummary(medSpec);
+                Dictionary<string, object> medDict = StateService.BuildCurveShaperStateDict(medSpec);
+                string medOnlyCompact = StateService.FormatCompactCurveShaperQueryParam("med:0,-9,-9");
+
+                check(
+                    string.Equals(wtFirst, "{\"step\":1}", StringComparison.Ordinal) &&
+                    string.Equals(wtSecond, "{\"step\":2,\"durable\":true}", StringComparison.Ordinal) &&
+                    string.Equals(medCompact, "Med-6,H-3,M-3", StringComparison.Ordinal) &&
+                    string.Equals(medOnlyCompact, "Med-9", StringComparison.Ordinal) &&
+                    medSummary.IndexOf("Med Freq -6", StringComparison.Ordinal) >= 0 &&
+                    medSummary.IndexOf("High Freq -3", StringComparison.Ordinal) >= 0 &&
+                    medSummary.IndexOf("Max Freq -3", StringComparison.Ordinal) >= 0 &&
+                    medDict != null &&
+                    medDict.ContainsKey("medFreqFinal") &&
+                    Convert.ToInt32(medDict["medFreqFinal"], CultureInfo.InvariantCulture) == -6 &&
+                    !string.IsNullOrEmpty(repCppcActive.WatchdogBiosPath) &&
+                    repCppcActive.WatchdogBiosPath.IndexOf("Core Watchdog Timer", StringComparison.Ordinal) >= 0 &&
+                    !string.IsNullOrEmpty(repCppcActive.WatchdogTimerTip) &&
+                    rep9950.Unlocks.Count == 5 &&
+                    rep9950.OnboardingSteps.Count == 4,
+                    "v330_write_through_atomic_med_curve_shaper_and_watchdog_guidance");
             }
             catch (Exception ex)
             {

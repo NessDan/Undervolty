@@ -1633,8 +1633,10 @@ function compactCurveShaperParam(rawSpec) {
   const s = sanitizeStr(rawSpec, 120);
   if (!s) return '';
   const parts = [];
+  const medM = /med\s*:\s*[^,;]*,\s*(-?\d+)/i.exec(s);
   const highM = /high\s*:\s*[^,;]*,\s*(-?\d+)/i.exec(s);
   const maxM = /max\s*:\s*[^,;]*,\s*(-?\d+)/i.exec(s);
+  if (medM && Number(medM[1]) !== 0) parts.push(`Med${Number(medM[1]) > 0 ? '+' + Number(medM[1]) : Number(medM[1])}`);
   if (highM && Number(highM[1]) !== 0) parts.push(`H${Number(highM[1]) > 0 ? '+' + Number(highM[1]) : Number(highM[1])}`);
   if (maxM && Number(maxM[1]) !== 0) parts.push(`M${Number(maxM[1]) > 0 ? '+' + Number(maxM[1]) : Number(maxM[1])}`);
   if (parts.length > 0) return parts.join(',');
@@ -2053,7 +2055,7 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'undervolty-telemetry',
-          version: '3.2.1',
+          version: '3.3.0',
           endpoints: [
             'GET /',
             'GET /stats',
