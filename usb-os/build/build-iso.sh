@@ -351,18 +351,27 @@ menuentry "Reboot into UEFI Firmware Setup (BIOS)" {
 EOF
 
 # Tiny stub embedded in BOOTX64.EFI so UVBOOT:/boot/grub/grub.cfg is loaded dynamically and editable!
+# IMPORTANT: Do NOT override 'prefix' here — keep prefix=(memdisk)/boot/grub so GRUB always resolves
+# any embedded x86_64-efi/*.mod directly from BOOTX64.EFI even when UVBOOT only holds grub.cfg.
 cat > "$WORK_DIR/efi_stub.cfg" <<'EOF'
 search --no-floppy --file --set=root /boot/.undervolty-usb-boot
 if [ -f ($root)/boot/grub/grub.cfg ]; then
-    set prefix=($root)/boot/grub
     configfile ($root)/boot/grub/grub.cfg
 fi
 EOF
 
+# Common cross-platform modules for Hybrid BIOS+UEFI ISO (grub-mkrescue also installs efi_gop/efifwsetup
+# under /boot/grub/x86_64-efi/), plus UEFI-only modules preloaded directly into standalone BOOTX64.EFI.
+# --disable-shim-lock prevents GRUB 2.12 from rejecting unsigned kernels with "shim_lock protocol not found."
+GRUB_COMMON_MODS="part_gpt part_msdos fat exfat iso9660 normal linux boot gzio xzio bufio search search_fs_file search_label configfile echo test all_video gfxterm serial terminal reboot halt sleep"
+GRUB_EFI_MODS="$GRUB_COMMON_MODS efi_gop efifwsetup"
+
 # 5. Build Hybrid UEFI + Legacy BIOS Bootable ISO
 ISO_PATH="$OUT_DIR/undervolty-usb-x86_64.iso"
 log "Building Hybrid UEFI+BIOS bootable ISO: $ISO_PATH..."
-grub-mkrescue -o "$ISO_PATH" "$WORK_DIR/iso" \
+grub-mkrescue --disable-shim-lock \
+    --modules="$GRUB_COMMON_MODS" \
+    -o "$ISO_PATH" "$WORK_DIR/iso" \
     -- -volid "UNDERVOLTY_USB" >/dev/null 2>&1
 
 # Also export standalone EFI boot files + kernel/initrd manifest for Windows 1-click USB creator
@@ -370,8 +379,9 @@ STAGE_USB="$OUT_DIR/usb-boot-files"
 rm -rf "$STAGE_USB"
 mkdir -p "$STAGE_USB/EFI/BOOT" "$STAGE_USB/boot/grub"
 grub-mkstandalone -O x86_64-efi \
+    --disable-shim-lock \
     -o "$STAGE_USB/EFI/BOOT/BOOTX64.EFI" \
-    --modules="part_gpt part_msdos fat exfat iso9660 normal linux search search_fs_file search_label configfile echo test all_video gfxterm serial terminal efifwsetup" \
+    --modules="$GRUB_EFI_MODS" \
     "boot/grub/grub.cfg=$WORK_DIR/efi_stub.cfg"
 cp -a "$WORK_DIR/iso/boot/vmlinuz" "$STAGE_USB/boot/vmlinuz"
 cp -a "$WORK_DIR/iso/boot/initramfs.img" "$STAGE_USB/boot/initramfs.img"

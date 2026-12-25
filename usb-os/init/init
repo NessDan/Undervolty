@@ -72,6 +72,22 @@ if [ -d "$MODROOT" ]; then
         modprobe undervolty_smu 2>/dev/null || \
             insmod "$MODROOT/extra/undervolty_smu.ko" 2>/dev/null || true
     fi
+
+    if [ ! -e /dev/undervolty_smu ] && [ -r /sys/kernel/security/lockdown ]; then
+        LOCKDOWN_RAW=$(cat /sys/kernel/security/lockdown 2>/dev/null || true)
+        case "$LOCKDOWN_RAW" in
+            *"[integrity]"*|*"[confidentiality]"*)
+                echo "================================================================"
+                echo "[init] ERROR: Linux Kernel Lockdown ACTIVE ($LOCKDOWN_RAW)"
+                echo "[init]   UEFI Secure Boot blocked unsigned undervolty_smu.ko!"
+                echo "[init]   Fix (no keys deleted):"
+                echo "[init]     ASUS AM5 : BIOS (Del/F2) -> F7 -> Boot -> Secure Boot -> OS Type = Other OS -> F10"
+                echo "[init]     MSI/GB/ASRock: BIOS -> Security/Boot -> Secure Boot = Disabled -> F10"
+                echo "[init]   Switch back to Windows UEFI / Secure Boot when done."
+                echo "================================================================"
+                ;;
+        esac
+    fi
 fi
 
 # Wait briefly for USB storage enumeration (up to 6s until a block device appears)

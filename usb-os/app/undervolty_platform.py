@@ -12,6 +12,7 @@ import glob
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import struct
@@ -313,6 +314,21 @@ def get_cpu_isa_flags(cpuinfo_text: Optional[str] = None) -> set[str]:
     return flags
 
 
+def get_kernel_lockdown_mode(raw_text: Optional[str] = None) -> str:
+    """Return active Linux kernel lockdown mode ('none', 'integrity', or 'confidentiality')."""
+    text = raw_text
+    if text is None:
+        try:
+            with open("/sys/kernel/security/lockdown", "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(256)
+        except OSError:
+            return "none"
+    m = re.search(r"\[([a-zA-Z0-9_-]+)\]", text or "")
+    if not m:
+        return "none"
+    return m.group(1).strip().lower()
+
+
 def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[str]]:
     """Locate native Linux y-cruncher (launcher + Komari/Kizuna/Kagari profile binaries) and mprime."""
     base_dirs = list(extra_dirs) + [
@@ -436,6 +452,125 @@ def build_ycruncher_stress_cfg(
     )
 
 
+class C0WarmHandoffScope:
+    """Pinned user-mode C0 warm-handoff bridge backed by `uv-hwctl hold-c0`.
+
+    Holds target OS CPUs actively in C0 across SMU CO mutations and stress-process
+    handoffs to prevent accidental C6 load-to-idle VRM cliffs, while pausing cleanly
+    via SIGUSR1/SIGUSR2 around intentional MWAITX/cliff-drop and micro-stretch checks.
+    """
+
+    def __init__(
+        self,
+        hwctl_bin: Optional[str],
+        os_cpus: Sequence[int],
+        max_sec: int = 180,
+        enabled: bool = True,
+        event_log: Optional[List[Tuple[str, Any]]] = None,
+    ) -> None:
+        self.hwctl_bin = hwctl_bin
+        self.os_cpus = [int(c) for c in os_cpus]
+        self.max_sec = max(1, min(180, int(max_sec)))
+        self.enabled = bool(enabled)
+        self.event_log = event_log
+        self._proc: Optional[subprocess.Popen] = None
+        self.active = False
+        self.paused = False
+
+    def start(self) -> bool:
+        if self.event_log is not None:
+            self.event_log.append(("start", list(self.os_cpus)))
+        if not self.enabled or not self.hwctl_bin or not os.path.isfile(self.hwctl_bin):
+            return False
+        cpu_spec = ",".join(str(c) for c in self.os_cpus) if self.os_cpus else "all"
+        try:
+            proc = subprocess.Popen(
+                [self.hwctl_bin, "hold-c0", "--cpus", cpu_spec, "--max-sec", str(self.max_sec)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            self._proc = proc
+            if proc.stdout is not None:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    rlist, _, _ = select.select([proc.stdout], [], [], max(0.05, deadline - time.monotonic()))
+                    if rlist:
+                        line = proc.stdout.readline()
+                        if line.strip() == "READY":
+                            self.active = True
+                            return True
+                        if not line:
+                            break
+            if proc.poll() is None:
+                self.active = True
+                return True
+        except OSError:
+            pass
+        self.stop()
+        return False
+
+    def pause(self, settle_ms: int = 10) -> None:
+        if self.event_log is not None:
+            self.event_log.append(("pause", list(self.os_cpus)))
+        self.paused = True
+        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR1"):
+            try:
+                self._proc.send_signal(signal.SIGUSR1)
+                if settle_ms > 0:
+                    time.sleep(settle_ms / 1000.0)
+            except OSError:
+                pass
+
+    def resume(self, settle_ms: int = 15) -> None:
+        if self.event_log is not None:
+            self.event_log.append(("resume", list(self.os_cpus)))
+        self.paused = False
+        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR2"):
+            try:
+                self._proc.send_signal(signal.SIGUSR2)
+                if settle_ms > 0:
+                    time.sleep(settle_ms / 1000.0)
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        if self.event_log is not None:
+            self.event_log.append(("stop", list(self.os_cpus)))
+        proc = self._proc
+        self._proc = None
+        self.active = False
+        self.paused = False
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        except OSError:
+            pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+    def __enter__(self) -> "C0WarmHandoffScope":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
 class HardwareBackend:
     """Real Linux Ring-0 hardware backend calling uv-hwctl -> /dev/undervolty_smu."""
 
@@ -557,6 +692,9 @@ class HardwareBackend:
             "--duration-sec", f"{duration_sec:.2f}",
             "--mode", mode,
         ], timeout_sec=max(45, int(duration_sec) + 30))
+
+    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 180) -> C0WarmHandoffScope:
+        return C0WarmHandoffScope(self.hwctl_bin, os_cpus=os_cpus, max_sec=max_sec, enabled=True)
 
     def run_workload(
         self,
@@ -814,6 +952,10 @@ class SimHardwareBackend:
         self.current_cs: Dict[str, Tuple[int, int, int]] = {t: (0, 0, 0) for t in ("Min", "Low", "Med", "High", "Max")}
         self.hard_crash_triggered = False
         self.stress_bins = {"ycruncher": None, "mprime": None}
+        self.c0_handoff_events: List[Tuple[str, Any]] = []
+
+    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 180) -> C0WarmHandoffScope:
+        return C0WarmHandoffScope(None, os_cpus=os_cpus, max_sec=max_sec, enabled=False, event_log=self.c0_handoff_events)
 
     def info(self) -> Dict[str, Any]:
         n = len(self.true_limits)

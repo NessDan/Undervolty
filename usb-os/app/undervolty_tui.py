@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
 from undervolty_platform import (
     HardwareBackend,
+    get_kernel_lockdown_mode,
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
     reboot_to_uefi_bios,
@@ -76,6 +77,8 @@ def render_dashboard_frame(
     status_msg: str = "",
     qr_fullscreen: bool = False,
     selected_profile: str = "Standard",
+    kernel_lockdown: Optional[str] = None,
+    smu_present: Optional[bool] = None,
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -119,17 +122,29 @@ def render_dashboard_frame(
 
     nohz_raw = str(plat.get("nohzFullCpus") or "").strip()
     nohz_disp = nohz_raw if (nohz_raw and nohz_raw.lower() not in ("(null)", "none", "null")) else "none"
+    lockdown_mode = kernel_lockdown if kernel_lockdown is not None else get_kernel_lockdown_mode()
+    has_smu = smu_present if smu_present is not None else (os.path.exists("/dev/undervolty_smu") or bool(hw_info.get("simMode")))
+
     lines = [
         ANSI_CLEAR,
         f"{ANSI_BOLD}{ANSI_CYAN}╔══════════════════════════════════════════════════════════════════════════════╗{ANSI_RESET}",
         f"{ANSI_BOLD}{ANSI_CYAN}║  UNDERVOLTY USB — LAYER-0 AM5 RAM-BOOT APPLIANCE   [{nvme_badge}{ANSI_CYAN}]  ║{ANSI_RESET}",
         f"{ANSI_BOLD}{ANSI_CYAN}╚══════════════════════════════════════════════════════════════════════════════╝{ANSI_RESET}",
+    ]
+    if lockdown_mode in ("integrity", "confidentiality") and not has_smu:
+        lines.extend([
+            f" {ANSI_BOLD}{ANSI_RED}⚠ SECURE BOOT KERNEL LOCKDOWN ACTIVE ({lockdown_mode}) — /dev/undervolty_smu BLOCKED!{ANSI_RESET}",
+            f" {ANSI_YELLOW}  ASUS AM5: Press [X] -> BIOS (F7) -> Boot -> Secure Boot -> OS Type = Other OS -> F10{ANSI_RESET}",
+            f" {ANSI_YELLOW}  MSI/Gigabyte/ASRock: Set Secure Boot = Disabled -> F10 (re-enable after tuning).{ANSI_RESET}",
+            "",
+        ])
+    lines.extend([
         f" {ANSI_BOLD}CPU:{ANSI_RESET} {cpu.get('name', 'AMD Ryzen AM5')}  |  {cpu.get('archGeneration', 'AM5')}  |  FMax: {(hw_info.get('pbo') or {}).get('fmaxMhz', '--')} MHz",
         f" {ANSI_BOLD}Platform:{ANSI_RESET} {plat.get('scalingDriver', 'amd-pstate')} ({plat.get('epp', 'perf')})  |  V-Cache: {plat.get('amd3dVcacheMode') or 'N/A'}  |  nohz_full: {nohz_disp}",
         f" {ANSI_BOLD}Thermal:{ANSI_RESET} Tctl={f'{tctl:.1f}C' if tctl is not None else '--'}  CCD0={f'{ccd0:.1f}C' if ccd0 is not None else '--'}  CCD1={f'{ccd1:.1f}C' if ccd1 is not None else '--'}  |  {ANSI_BOLD}SMCA:{ANSI_RESET} {(ANSI_GREEN + '0 clean' if smca_ev == 0 else ANSI_RED + str(smca_ev) + ' EVENTS')}{ANSI_RESET}",
         f" {ANSI_BOLD}Phone Web UI:{ANSI_RESET} {ANSI_GREEN + control_url + ANSI_RESET if control_url else ANSI_YELLOW + 'Offline (connect Ethernet or press [W] for Wi-Fi)' + ANSI_RESET}",
         "",
-    ]
+    ])
 
     if state:
         st_lbl = state.get("status", "IDLE")

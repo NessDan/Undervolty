@@ -28,6 +28,7 @@ from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
 from undervolty_platform import (
     HardwareBackend,
     check_uefi_bios_reboot_supported,
+    get_kernel_lockdown_mode,
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
     reboot_to_uefi_bios,
@@ -108,6 +109,8 @@ class ControlCenterContext:
             "runnerAlive": runner_alive,
             "uefiBiosRebootSupported": check_uefi_bios_reboot_supported(),
             "nvmeMountedCount": self._count_mounted_nvme(),
+            "kernelLockdown": get_kernel_lockdown_mode(),
+            "smuDevicePresent": bool(os.path.exists("/dev/undervolty_smu") or self.simulate),
             "telemetry": tel,
             "hardware": (st or {}).get("hardware") or (hw or {}).get("cpu") or {},
             "platform": ((st or {}).get("hardware") or {}).get("platform") or (hw or {}).get("platform") or {},
@@ -277,6 +280,15 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     </div>
   </header>
 
+  <div class="card" id="lockdownBanner" style="display:none;border-color:#ef4444;background:#2a1215;">
+    <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Secure Boot Kernel Lockdown Active (<span id="lockdownMode">integrity</span>) — Ring-0 SMU Blocked</div>
+    <div style="font-size:13px;color:#fecaca;line-height:1.45;">
+      UEFI Secure Boot blocked unsigned <code>undervolty_smu.ko</code>. Tap <b>Reboot to BIOS</b> below, set
+      <b>ASUS AM5:</b> <code>Boot &rarr; Secure Boot &rarr; OS Type = Other OS</code> (no keys deleted) or
+      <b>MSI/Gigabyte/ASRock:</b> <code>Secure Boot = Disabled</code>, press <code>F10</code>, and boot the USB again.
+    </div>
+  </div>
+
   <div class="card">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
       <div>
@@ -418,6 +430,15 @@ async function poll() {{
     const np = document.getElementById('nvmePill');
     np.textContent = nv === 0 ? '0 NVMe Mounted (Safe)' : (nv + ' NVMe Mounted');
     np.className = 'pill ' + (nv === 0 ? 'ok' : 'warn');
+
+    const ld = String(d.kernelLockdown || 'none').toLowerCase();
+    const ldEl = document.getElementById('lockdownBanner');
+    if ((ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent) {{
+      document.getElementById('lockdownMode').textContent = ld;
+      ldEl.style.display = 'block';
+    }} else {{
+      ldEl.style.display = 'none';
+    }}
 
     const hw = d.hardware || {{}};
     const pl = d.platform || {{}};

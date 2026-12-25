@@ -50,6 +50,7 @@ from undervolty_orchestrator import (
     resolve_recommended_safety_buffer,
 )
 from undervolty_platform import (
+    C0WarmHandoffScope,
     FS_IMMUTABLE_FL,
     FS_IOC_GETFLAGS,
     FS_IOC_SETFLAGS,
@@ -62,6 +63,7 @@ from undervolty_platform import (
     find_stress_binaries,
     get_all_online_cpus,
     get_cpu_isa_flags,
+    get_kernel_lockdown_mode,
     is_orchestrator_running,
     parse_cpulist,
 )
@@ -621,7 +623,7 @@ class TestOrchestratorAndExports(unittest.TestCase):
             self.assertEqual(cs_open["maxFreqFinal"], -3)
             self.assertEqual(cs_open["spec"], "med:0,-6,-6;high:0,-6,-6;max:0,-3,-3")
 
-        # Case C: Dual-CCD -36 absolute ceiling cap & +200 MHz dual-CCD preferred core Max cap
+        # Case C: Dual-CCD -36 absolute ceiling cap (0-yield normalized) & +200 MHz dual-CCD preferred core Max cap
         cores_dual = {
             str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 200 - i, "failedOffsets": []}
             for i in range(16)
@@ -634,7 +636,11 @@ class TestOrchestratorAndExports(unittest.TestCase):
             is_pbo200_dual_ccd=True,
             preferred_cores={0, 1, 8, 9},
         )
-        self.assertEqual(caps_abs["headroomCapHighMax"], -3)  # -33 + (-3) = -36 dual-CCD floor
+        # Raw floor: -33 + (-3) = -36; 0-yield normalization (step=3, backoff=3) normalizes -3 -> 0!
+        self.assertEqual(caps_abs["rawHeadroomCapHighMax"], -3)
+        self.assertEqual(caps_abs["headroomCapHighMax"], 0)
+        self.assertEqual(caps_abs["headroomCapHigh"], 0)
+        self.assertEqual(caps_abs["headroomCapMax"], 0)
 
         cores_dual["8"]["failedOffsets"] = [-38]  # preferred core hit a failure (headroom -20 vs -35 -> -15, but +200 MHz dual-CCD caps Max=0!)
         caps_boost = compute_curve_shaper_caps(
@@ -648,6 +654,144 @@ class TestOrchestratorAndExports(unittest.TestCase):
         self.assertLess(caps_boost["headroomCapHigh"], 0)
         self.assertEqual(caps_boost["headroomCapMax"], 0)
         self.assertTrue(caps_boost["maxBoostCeilingCapped"])
+
+        # Case D: Dual probe_cap vs final_cap invariant, crashHistory (attributed + unattributed Phase 5 + 0-offset),
+        #         single-CCD +200 MHz Max cap (-6), and 0-yield quantization normalization (-5 with step=3, backoff=3 -> 0)
+        cores_d = {str(i): {"logicalCore": i, "ccd": 0, "cppcPerfRank": 200 - i, "failedOffsets": []} for i in range(4)}
+        # Attributed failure at -25 with co=-20, safe_buf=3, cs_backoff=3 -> probe_cap=(-25+1)-(-20)=-4, final_cap=(-25+3+1-3)-(-20)=-4
+        # Raw cap = -4, deepest_step = -3, -3 + 3 = 0 => 0-yield normalized to 0!
+        caps_zero_yield = compute_curve_shaper_caps(
+            cores=cores_d,
+            co_map={i: -20 for i in range(4)},
+            safety_buffer=3,
+            ccds=1,
+            crash_history=[{"phase": "Phase4_DeepIsolated", "core": 1, "offset": -25, "reason": "CALC_ERROR"}],
+        )
+        self.assertEqual(caps_zero_yield["rawHeadroomCapHighMax"], -4)
+        self.assertEqual(caps_zero_yield["headroomCapHigh"], 0)
+        self.assertEqual(caps_zero_yield["headroomCapMax"], 0)
+        self.assertEqual(caps_zero_yield["limitingCore"], 1)
+
+        # Unattributed Phase 5 failure at -28 with co=-20 -> probe_cap = (-28+1)-(-20) = -7, final_cap = (-28+2+1-3)-(-20) = -8 -> raw=-7 -> High=-7
+        caps_p5_unattr = compute_curve_shaper_caps(
+            cores=cores_d,
+            co_map={i: -20 for i in range(4)},
+            safety_buffer=2,
+            ccds=1,
+            is_pbo_boost_active=True,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": None, "offset": -28, "reason": "CALC_ERROR"}],
+        )
+        self.assertEqual(caps_p5_unattr["rawHeadroomCapHighMax"], -7)
+        self.assertEqual(caps_p5_unattr["headroomCapHigh"], -7)
+        # Single-CCD +200 MHz PBO caps Max at -6 (non-zero yield since -6 + 3 = -3 < 0)
+        self.assertEqual(caps_p5_unattr["headroomCapMax"], -6)
+        self.assertTrue(caps_p5_unattr["maxBoostCeilingCapped"])
+
+        # Unattributed Phase 5 0-offset crash must clamp High & Max strictly to 0!
+        caps_zero_off = compute_curve_shaper_caps(
+            cores=cores_d,
+            co_map={i: -20 for i in range(4)},
+            safety_buffer=2,
+            ccds=1,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": None, "offset": 0, "reason": "HARD_CRASH"}],
+        )
+        self.assertEqual(caps_zero_off["headroomCapHigh"], 0)
+        self.assertEqual(caps_zero_off["headroomCapMax"], 0)
+
+    def test_phase6_soak_resets_curve_shaper_before_penalizing_co_and_c0_handoff(self) -> None:
+        """Phase 6 soak failure AND hard-crash recovery reset active Curve Shaper to 0 first before touching per-core CO;
+        Phase 2 and Phase 4 wrap probes in C0 warm-handoff scopes pausing around mwaitx_pulse."""
+        # 1. Live Phase 6 soft failure: fails once while CS is active -> resets CS to 0, keeps CO untouched, then passes!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6cs-soft-") as td:
+            class Phase6CsFailOnceSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None):
+                    # Fail Phase 6 soak block ONLY while Curve Shaper Med band is still negative!
+                    if workload == "ycruncher_kagari" and core_index == -1 and self.current_cs["Med"][2] < 0:
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 72.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog)
+
+            sim = Phase6CsFailOnceSim(true_limits=[-24, -24], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase6_LongSoak"
+            st["cores"]["0"]["combinedLimit"] = -20
+            st["cores"]["1"]["combinedLimit"] = -22
+            st["curveShaper"].update({
+                "supported": True, "done": True, "tuned": True,
+                "medFreqFinal": -6, "highFreqFinal": 0, "maxFreqFinal": 0,
+                "spec": "med:0,-6,-6",
+            })
+            orch.state = st
+            orch._phase6_soak()
+
+            # CS must have been reset to 0 while per-core CO stayed at combinedLimit + safetyBuffer (-18, -20)!
+            self.assertFalse(orch.state["curveShaper"]["tuned"])
+            self.assertEqual(orch.state["curveShaper"]["spec"], "")
+            self.assertEqual(orch.state["curveShaper"]["medFreqFinal"], 0)
+            self.assertEqual(orch.state["cores"]["0"]["finalRecommendedCo"], -18)
+            self.assertEqual(orch.state["cores"]["1"]["finalRecommendedCo"], -20)
+            self.assertTrue(orch.state["soak"]["done"])
+
+        # 2. Hard-crash recovery during Phase 6 soak with active CS resets CS to 0 without relaxing per-core CO!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6cs-crash-") as td:
+            sim2 = SimHardwareBackend(true_limits=[-24, -24], hard_crash_core=-1)
+            orch2 = UndervoltyOrchestrator(data_root=td, backend=sim2, profile_name="SelfTest", use_watchdog=False)
+            st2 = orch2._init_fresh_state(sim2.info())
+            st2["currentPhase"] = "Phase6_LongSoak"
+            st2["cores"]["0"]["combinedLimit"] = -20
+            st2["cores"]["0"]["finalRecommendedCo"] = -18
+            st2["cores"]["1"]["combinedLimit"] = -22
+            st2["cores"]["1"]["finalRecommendedCo"] = -20
+            st2["curveShaper"].update({
+                "supported": True, "done": True, "tuned": True,
+                "medFreqFinal": -6, "highFreqFinal": -3, "maxFreqFinal": 0,
+                "spec": "med:0,-6,-6;high:0,-3,-3",
+            })
+            orch2.state = st2
+            orch2.write_precommit("Phase6_LongSoak", None, None, "soak_block")
+            orch2._recover_from_precommit_crash()
+
+            self.assertFalse(orch2.state["curveShaper"]["tuned"])
+            self.assertEqual(orch2.state["curveShaper"]["spec"], "")
+            self.assertEqual(orch2.state["cores"]["0"]["finalRecommendedCo"], -18)
+            self.assertEqual(orch2.state["cores"]["1"]["finalRecommendedCo"], -20)
+
+        # 3. Verify Phase 2 & Phase 4 wrap probes in C0WarmHandoffScope and pause/resume around mwaitx_pulse!
+        with tempfile.TemporaryDirectory(prefix="uv-test-c0wrap-") as td:
+            sim3 = SimHardwareBackend(true_limits=[-20, -20], hard_crash_core=-1)
+            orch3 = UndervoltyOrchestrator(data_root=td, backend=sim3, profile_name="SelfTest", use_watchdog=False)
+            st3 = orch3.run(fresh=True)
+            self.assertEqual(st3["status"], "COMPLETED")
+            kinds = [ev[0] for ev in sim3.c0_handoff_events]
+            self.assertIn("start", kinds)
+            self.assertIn("pause", kinds)
+            self.assertIn("resume", kinds)
+            self.assertIn("stop", kinds)
+            self.assertEqual(kinds.count("start"), kinds.count("stop"))
+            self.assertEqual(kinds.count("pause"), kinds.count("resume"))
+
+    def test_kernel_lockdown_detection_and_tui_banner(self) -> None:
+        """Verify /sys/kernel/security/lockdown parsing and TUI warning banner when /dev/undervolty_smu is blocked."""
+        self.assertEqual(get_kernel_lockdown_mode("[none] integrity confidentiality\n"), "none")
+        self.assertEqual(get_kernel_lockdown_mode("none [integrity] confidentiality\n"), "integrity")
+        self.assertEqual(get_kernel_lockdown_mode("none integrity [confidentiality]\n"), "confidentiality")
+        self.assertEqual(get_kernel_lockdown_mode(""), "none")
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-ld-") as td:
+            sim = SimHardwareBackend(true_limits=[-20, -20], hard_crash_core=-1)
+            frame_blocked = render_dashboard_frame(
+                td, sim.info(), {}, None, 8484,
+                kernel_lockdown="integrity", smu_present=False,
+            )
+            self.assertIn("SECURE BOOT KERNEL LOCKDOWN ACTIVE", frame_blocked)
+            self.assertIn("OS Type = Other OS", frame_blocked)
+
+            frame_clean = render_dashboard_frame(
+                td, sim.info(), {}, None, 8484,
+                kernel_lockdown="none", smu_present=True,
+            )
+            self.assertNotIn("SECURE BOOT KERNEL LOCKDOWN ACTIVE", frame_clean)
 
     def test_dual_ccd_pbo200_safety_buffer_bump(self) -> None:
         """Dual-CCD non-7000X3D with +200 MHz PBO adds +1 CO safety buffer on non-SelfTest profiles."""
@@ -837,6 +981,8 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                     st_j = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(st_j["ok"])
                 self.assertEqual(st_j["state"]["status"], "COMPLETED")
+                self.assertIn("kernelLockdown", st_j)
+                self.assertTrue(st_j["smuDevicePresent"])
                 csrf = st_j["csrfToken"]
 
                 with urllib.request.urlopen(f"{base}/", timeout=5) as r:
@@ -846,6 +992,7 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 self.assertIn("pollFailures >= 2", spa_html)
                 self.assertIn("/api/export/bios_qr.svg", spa_html)
                 self.assertIn("hasExportable", spa_html)
+                self.assertIn("lockdownBanner", spa_html)
 
                 with urllib.request.urlopen(f"{base}/api/export/bios_qr.svg", timeout=5) as r:
                     self.assertEqual(r.status, 200)

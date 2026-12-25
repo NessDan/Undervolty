@@ -26,6 +26,22 @@ if grep -Eq "isolcpus=.*,domain" "$STAGE_GRUB"; then
 fi
 echo "[qemu-test] PASS: Staged grub.cfg verified (nohz_full=1-63 + irqaffinity=0, zero isolcpus domain trap)"
 
+# 0b. Verify standalone BOOTX64.EFI has --disable-shim-lock (OBJ_TYPE_DISABLE_SHIM_LOCK=6) and NO broken 'set prefix=($root)' override!
+STAGE_EFI="$DIST_DIR/usb-boot-files/EFI/BOOT/BOOTX64.EFI"
+[[ -f "$STAGE_EFI" ]] || { echo "Missing staged BOOTX64.EFI: $STAGE_EFI" >&2; exit 1; }
+python3 - "$STAGE_EFI" <<'PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+if b"set prefix=($root)" in data:
+    print("[qemu-test] FAIL: BOOTX64.EFI still embeds 'set prefix=($root)' which breaks (memdisk)/boot/grub modules!", file=sys.stderr)
+    sys.exit(1)
+# GRUB core module header for --disable-shim-lock: OBJ_TYPE_DISABLE_SHIM_LOCK (6), size=8, right before OBJ_TYPE_PREFIX (3)
+if struct.pack("<II", 6, 8) not in data:
+    print("[qemu-test] FAIL: BOOTX64.EFI is missing OBJ_TYPE_DISABLE_SHIM_LOCK (--disable-shim-lock)!", file=sys.stderr)
+    sys.exit(1)
+print("[qemu-test] PASS: BOOTX64.EFI verified (--disable-shim-lock present, no 'set prefix=($root)' override)")
+PYEOF
+
 rm -rf "$WORK"
 mkdir -p "$WORK/extracted"
 
@@ -49,7 +65,7 @@ ACCEL_ARG="-machine accel=kvm:tcg"
 
 timeout 240 qemu-system-x86_64 \
     $ACCEL_ARG \
-    -m 1024M \
+    -m 2048M \
     -smp 2 \
     -nographic \
     -no-reboot \
@@ -134,7 +150,7 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
 
     timeout 240 qemu-system-x86_64 \
         $ACCEL_ARG \
-        -m 1024M \
+        -m 2048M \
         -smp 2 \
         -nographic \
         -no-reboot \
@@ -164,6 +180,43 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     mdir -i "${UEFI_IMG}@@${P2_START_B}" ::/undervolty/ | grep -qi "qemu_selftest_receipt" || \
         mtype -i "${UEFI_IMG}@@${P2_START_B}" ::/undervolty/qemu_selftest_receipt.json >/dev/null
     echo "[qemu-test] PASS: FULL UEFI OVMF -> BOOTX64.EFI -> GRUB -> Linux -> Ring-0 kmod -> UVDATA GPT persistence verified!"
+
+    # 8. Also verify booting under Secure-Boot-capable OVMF firmware (OVMF_CODE_4M.secboot.fd + OVMF_VARS_4M.fd)
+    #    to guard against GRUB 2.12 "shim_lock protocol not found." regressions on ASUS/AM5 UEFI boards!
+    OVMF_SB_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+    if [[ -f "$OVMF_SB_CODE" && -f "$OVMF_VARS" ]]; then
+        echo "[qemu-test] Verifying OVMF Secure-Boot-capable firmware (OVMF_CODE_4M.secboot.fd) -> BOOTX64.EFI -> GRUB -> Linux..."
+        UEFI_SB_VARS="$WORK/ovmf_sb_vars.fd"
+        UEFI_SB_LOG="$WORK/qemu_uefi_secboot_firmware.log"
+        cp "$OVMF_VARS" "$UEFI_SB_VARS"
+        timeout 240 qemu-system-x86_64 \
+            -machine q35,smm=on,accel=kvm:tcg \
+            -m 2048M \
+            -smp 2 \
+            -nographic \
+            -no-reboot \
+            -global driver=cfi.pflash01,property=secure,value=on \
+            -drive "if=pflash,format=raw,readonly=on,file=$OVMF_SB_CODE" \
+            -drive "if=pflash,format=raw,file=$UEFI_SB_VARS" \
+            -drive file="$DUMMY_NVME",if=none,id=nvme0,format=raw \
+            -device nvme,drive=nvme0,serial=WINSSD001 \
+            -device qemu-xhci,id=xhci \
+            -drive file="$UEFI_IMG",if=none,id=usbimg,format=raw \
+            -device usb-storage,bus=xhci.0,drive=usbimg,removable=on \
+            -netdev user,id=net0 \
+            -device virtio-net-pci,netdev=net0 \
+            | tee "$UEFI_SB_LOG"
+
+        if grep -qi "shim_lock protocol not found" "$UEFI_SB_LOG"; then
+            echo "[qemu-test] FAIL: GRUB hit 'shim_lock protocol not found' under OVMF_CODE_4M.secboot.fd!" >&2
+            exit 1
+        fi
+        if ! grep -q "UNDERVOLTY_QEMU_SELFTEST_PASS" "$UEFI_SB_LOG"; then
+            echo "[qemu-test] FAIL: OVMF_CODE_4M.secboot.fd boot did NOT reach UNDERVOLTY_QEMU_SELFTEST_PASS!" >&2
+            exit 1
+        fi
+        echo "[qemu-test] PASS: OVMF_CODE_4M.secboot.fd -> BOOTX64.EFI (--disable-shim-lock) -> GRUB -> Linux verified!"
+    fi
 fi
 
 echo "[qemu-test] ALL QEMU END-TO-END CHECKS PASSED!"

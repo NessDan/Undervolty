@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -142,6 +143,26 @@ def main() -> int:
         assert_true(bool(bundled_bins.get("ycruncher_kizuna")) and bool(bundled_bins.get("ycruncher_kagari")),
                     f"Bundled AM5 y-cruncher binaries discovered ({bundled_bins.get('ycruncher_kizuna')}, {bundled_bins.get('ycruncher_kagari')})")
 
+    # Verify uv-hwctl hold-c0 warm-handoff bridge lifecycle (READY -> SIGUSR1 pause -> SIGUSR2 resume -> SIGTERM exit 0)
+    hc_proc = subprocess.Popen(
+        ["/usr/local/bin/uv-hwctl", "hold-c0", "--cpus", "0", "--max-sec", "5"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        ready_line = (hc_proc.stdout.readline() if hc_proc.stdout else "").strip()
+        assert_true(ready_line == "READY", f"uv-hwctl hold-c0 emitted READY handshake ({ready_line!r})")
+        hc_proc.send_signal(signal.SIGUSR1)
+        time.sleep(0.03)
+        hc_proc.send_signal(signal.SIGUSR2)
+        time.sleep(0.03)
+        hc_proc.send_signal(signal.SIGTERM)
+        hc_rc = hc_proc.wait(timeout=3)
+        assert_true(hc_rc == 0, f"uv-hwctl hold-c0 exited cleanly on SIGTERM (rc={hc_rc})")
+    finally:
+        if hc_proc.poll() is None:
+            hc_proc.kill()
+            hc_proc.wait(timeout=2)
+
     # Verify uv-hwctl negative-path JSON correctness (set-co --map failure & invalid set-cs spec)
     bad_map = hw._run(["set-co", "--map", "0:-10,999:-10"])
     assert_true(bad_map.get("ok") is False, f"uv-hwctl set-co --map invalid core emits ok=false ({bad_map})")
@@ -173,7 +194,13 @@ def main() -> int:
     try:
         with urllib.request.urlopen("http://127.0.0.1:18484/api/status", timeout=5) as r:
             st_json = json.loads(r.read().decode("utf-8"))
-        assert_true(st_json.get("ok") and st_json.get("nvmeMountedCount") == 0, "HTTP /api/status OK & nvmeMountedCount == 0")
+        assert_true(
+            st_json.get("ok")
+            and st_json.get("nvmeMountedCount") == 0
+            and st_json.get("smuDevicePresent") is True
+            and st_json.get("kernelLockdown") == "none",
+            f"HTTP /api/status OK (nvme=0, smuDevicePresent={st_json.get('smuDevicePresent')}, kernelLockdown={st_json.get('kernelLockdown')})",
+        )
 
         with urllib.request.urlopen("http://127.0.0.1:18484/?view=bios", timeout=5) as r:
             bios_html = r.read().decode("utf-8")

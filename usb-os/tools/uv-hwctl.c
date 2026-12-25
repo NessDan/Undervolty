@@ -13,6 +13,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1382,6 +1384,171 @@ static int cmd_selftest(int fd, int argc, char **argv)
 	return all_ok ? 0 : 1;
 }
 
+/* --------------------------------------------------------------------------
+ * Pinned C0 Warm-Handoff Bridge (prevents accidental C6 VRM cliffs between
+ * SMU CO transitions and stress process spawns; pauses cleanly on SIGUSR1)
+ * -------------------------------------------------------------------------- */
+
+static volatile sig_atomic_t g_hold_stop = 0;
+static volatile sig_atomic_t g_hold_paused = 0;
+
+static void hold_c0_sig_stop(int sig)
+{
+	(void)sig;
+	g_hold_stop = 1;
+}
+
+static void hold_c0_sig_pause(int sig)
+{
+	(void)sig;
+	g_hold_paused = 1;
+}
+
+static void hold_c0_sig_resume(int sig)
+{
+	(void)sig;
+	g_hold_paused = 0;
+}
+
+struct hold_c0_worker_arg {
+	uint32_t os_cpu;
+	atomic_int *ready_count;
+	uint64_t sink;
+};
+
+static void *hold_c0_worker_fn(void *arg)
+{
+	struct hold_c0_worker_arg *w = arg;
+	uint64_t x = 0x9E3779B97F4A7C15ULL ^ (uint64_t)w->os_cpu;
+
+	pin_thread_to_cpu(w->os_cpu);
+	atomic_fetch_add_explicit(w->ready_count, 1, memory_order_release);
+
+	while (!g_hold_stop) {
+		if (g_hold_paused) {
+			sleep_ms(2);
+			continue;
+		}
+		for (uint32_t k = 0; k < 4096U; k++)
+			x = (x ^ (x >> 13)) * 0xBF58476D1CE4E5B9ULL + (uint64_t)k;
+		sched_yield();
+	}
+	w->sink = x;
+	return NULL;
+}
+
+static int parse_cpu_csv_list(const char *spec, uint32_t *out, uint32_t max_out)
+{
+	uint32_t count = 0;
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+
+	if (ncpu <= 0)
+		ncpu = 1;
+	if (!spec || !*spec || !strcasecmp(spec, "all")) {
+		for (long c = 0; c < ncpu && count < max_out; c++)
+			out[count++] = (uint32_t)c;
+		return (int)count;
+	}
+
+	char *dup = strdup(spec);
+	char *saveptr = NULL, *tok;
+
+	if (!dup)
+		return 0;
+	for (tok = strtok_r(dup, ",", &saveptr); tok && count < max_out; tok = strtok_r(NULL, ",", &saveptr)) {
+		int lo = -1, hi = -1;
+
+		if (sscanf(tok, "%d-%d", &lo, &hi) == 2 && lo >= 0 && hi >= lo) {
+			for (int c = lo; c <= hi && count < max_out; c++) {
+				if (c < 1024)
+					out[count++] = (uint32_t)c;
+			}
+		} else if (sscanf(tok, "%d", &lo) == 1 && lo >= 0 && lo < 1024) {
+			out[count++] = (uint32_t)lo;
+		}
+	}
+	free(dup);
+	return (int)count;
+}
+
+static int cmd_hold_c0(int argc, char **argv)
+{
+	const char *cpus_spec = "0";
+	int max_sec = 180;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--cpus") && i + 1 < argc)
+			cpus_spec = argv[++i];
+		else if (!strcmp(argv[i], "--max-sec") && i + 1 < argc)
+			max_sec = atoi(argv[++i]);
+	}
+	if (max_sec < 1) max_sec = 1;
+	if (max_sec > 180) max_sec = 180;
+
+	/* Guarantee zero orphan spinners if parent orchestrator dies unexpectedly */
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+	if (getppid() == 1)
+		return 0;
+
+	g_hold_stop = 0;
+	g_hold_paused = 0;
+
+	struct sigaction sa_stop, sa_pause, sa_resume;
+	memset(&sa_stop, 0, sizeof(sa_stop));
+	memset(&sa_pause, 0, sizeof(sa_pause));
+	memset(&sa_resume, 0, sizeof(sa_resume));
+	sa_stop.sa_handler = hold_c0_sig_stop;
+	sa_pause.sa_handler = hold_c0_sig_pause;
+	sa_resume.sa_handler = hold_c0_sig_resume;
+	sigaction(SIGTERM, &sa_stop, NULL);
+	sigaction(SIGINT, &sa_stop, NULL);
+	sigaction(SIGALRM, &sa_stop, NULL);
+	sigaction(SIGUSR1, &sa_pause, NULL);
+	sigaction(SIGUSR2, &sa_resume, NULL);
+
+	alarm((unsigned int)max_sec);
+
+	uint32_t cpus[128];
+	int ncpus = parse_cpu_csv_list(cpus_spec, cpus, 128);
+	if (ncpus <= 0) {
+		cpus[0] = 0;
+		ncpus = 1;
+	}
+
+	pthread_t tids[128];
+	struct hold_c0_worker_arg wargs[128];
+	atomic_int ready_count = 0;
+	int spawned = 0;
+
+	for (i = 0; i < ncpus; i++) {
+		wargs[i].os_cpu = cpus[i];
+		wargs[i].ready_count = &ready_count;
+		wargs[i].sink = 0;
+		if (pthread_create(&tids[i], NULL, hold_c0_worker_fn, &wargs[i]) == 0)
+			spawned++;
+	}
+
+	/* Wait briefly until all worker threads have pinned themselves to target CPUs */
+	for (i = 0; i < 200 && atomic_load_explicit(&ready_count, memory_order_acquire) < spawned && !g_hold_stop; i++)
+		sleep_ms(1);
+
+	fputs("READY\n", stdout);
+	fflush(stdout);
+
+	while (!g_hold_stop) {
+		if (getppid() == 1) {
+			g_hold_stop = 1;
+			break;
+		}
+		sleep_ms(10);
+	}
+
+	for (i = 0; i < spawned; i++)
+		pthread_join(tids[i], NULL);
+	return 0;
+}
+
 static void print_usage(void)
 {
 	puts("uv-hwctl — Undervolty USB Native AM5 Ring-0 Control & Benchmark CLI\n"
@@ -1390,6 +1557,7 @@ static void print_usage(void)
 	     "  get-cs | set-cs | reset-cs | set-pbo\n"
 	     "  stretch | mwaitx-sweep | smca | telemetry\n"
 	     "  platform-tune [--vcache-mode frequency|cache]\n"
+	     "  hold-c0 --cpus <csv|all> [--max-sec 180]\n"
 	     "  bench (--core L | --all-cores) [--duration-sec S] [--threads-per-core 1|2]\n"
 	     "  pulse (--core L|-1) [--duration-sec S] [--mode mixed|cliff]\n"
 	     "  selftest [--safe-write]");
@@ -1406,6 +1574,8 @@ int main(int argc, char **argv)
 
 	if (!strcmp(argv[1], "platform-tune"))
 		return cmd_platform_tune(argc - 2, argv + 2);
+	if (!strcmp(argv[1], "hold-c0"))
+		return cmd_hold_c0(argc - 2, argv + 2);
 
 	/* bench & pulse can also run without /dev/undervolty_smu in unit tests if needed */
 	if (!strcmp(argv[1], "bench")) {

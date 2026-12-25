@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from undervolty_platform import (
     HardwareBackend,
@@ -290,54 +290,136 @@ def compute_curve_shaper_caps(
     ccds: int,
     is_pbo200_dual_ccd: bool = False,
     preferred_cores: Optional[Set[int]] = None,
+    crash_history: Optional[Sequence[Dict[str, Any]]] = None,
+    is_pbo_boost_active: Optional[bool] = None,
+    cs_backoff: int = 3,
+    cs_step: int = 3,
+    cfg_max_neg_med: int = -12,
+    cfg_max_neg_high: int = -15,
+    cfg_max_neg_max: int = -12,
 ) -> Dict[str, Any]:
-    """Compute Phase 5b Curve Shaper ceilings enforcing the per-core failedOffsets invariant."""
+    """Compute Phase 5b Curve Shaper ceilings enforcing dual per-core failure invariants,
+    crashHistory folding (attributed + unattributed Phase 5 + >=0 offsets), +200 MHz PBO
+    Max-freq boost caps, and 0-yield step-quantized normalization (matching main v3.3.0)."""
     if not co_map:
         return {
             "headroomCapMed": 0,
             "headroomCapHigh": 0,
             "headroomCapMax": 0,
             "headroomCapHighMax": 0,
+            "rawHeadroomCapHighMax": 0,
+            "perCoreProbeCap": 0,
+            "perCoreFinalCap": 0,
+            "phase5UnattributedCap": 0,
             "limitingCore": None,
             "maxBoostCeilingCapped": False,
         }
 
     safe_buf = max(0, int(safety_buffer))
-    abs_floor_high_max = -36 if int(ccds) >= 2 else -42
+    cs_bk = max(0, int(cs_backoff))
+    cs_st = max(1, int(cs_step))
+    abs_floor_high_max = -36 if int(ccds) >= 2 else -38
     abs_floor_med = -40 if int(ccds) >= 2 else -42
     min_co = min(co_map.values())
     any_non_neg = any(v >= 0 for v in co_map.values())
+    any_non_neg_failed = False
 
-    per_core_cap = -15
-    limiting_core: Optional[int] = None
+    max_neg_failed_by_core: Dict[int, int] = {}
     for idx in sorted(co_map.keys()):
         c = cores.get(str(idx)) or {}
-        failed_raw = [int(x) for x in c.get("failedOffsets", [])]
-        if not failed_raw:
+        max_neg: Optional[int] = None
+        for f_item in c.get("failedOffsets", []) or []:
+            if f_item is None:
+                continue
+            fv = int(f_item)
+            if fv >= 0:
+                any_non_neg_failed = True
+            elif max_neg is None or fv > max_neg:
+                max_neg = fv
+        if max_neg is not None:
+            max_neg_failed_by_core[idx] = max_neg
+
+    # Fold non-CurveShaper crashHistory entries into per-core maxNegativeFailed AND unattributed Phase 5 ceiling
+    p5_unattr_neg_fails: List[int] = []
+    for ce in (crash_history or []):
+        if not isinstance(ce, dict):
             continue
-        if any(x >= 0 for x in failed_raw):
-            core_headroom = 0
-        else:
-            max_failed = max(failed_raw)
-            safe_floor = max_failed + safe_buf
-            core_headroom = min(0, safe_floor - int(co_map[idx]))
-        if limiting_core is None or core_headroom > per_core_cap:
-            per_core_cap = core_headroom
+        ce_reason = str(ce.get("reason") or "")
+        ce_workload = str(ce.get("workload") or "")
+        if ce_reason.lower().startswith("curveshaper") or ce_workload.startswith("curve_shaper"):
+            continue
+        ce_phase = str(ce.get("phase") or "")
+        ce_core_raw = ce.get("core")
+        ce_off_raw = ce.get("offset")
+        if ce_off_raw is None:
+            continue
+        ce_off = int(ce_off_raw)
+        has_known_core = (ce_core_raw is not None) and (int(ce_core_raw) in co_map)
+        if has_known_core:
+            ce_core = int(ce_core_raw)
+            if ce_off >= 0:
+                any_non_neg_failed = True
+            elif ce_core not in max_neg_failed_by_core or ce_off > max_neg_failed_by_core[ce_core]:
+                max_neg_failed_by_core[ce_core] = ce_off
+        elif ce_phase == "Phase5_CombinedValidation":
+            if ce_off >= 0:
+                any_non_neg_failed = True
+            else:
+                p5_unattr_neg_fails.append(ce_off)
+
+    # Dual per-core ceiling invariant across ALL cores with negative failure history maxNegativeFailed[i]:
+    #   1. Live probe safety: final_co[i] + cand >= max_failed[i] + 1  => probe_cap = (max_failed + 1) - final_co
+    #   2. Locked post-backoff safety: final_co[i] + (cand + cs_bk) >= max_failed[i] + safe_buf + 1
+    #        => final_cap = (max_failed + safe_buf + 1 - cs_bk) - final_co
+    #   core_allowed = min(0, max(probe_cap, final_cap))
+    cfg_deepest_hm = min(int(cfg_max_neg_high), int(cfg_max_neg_max))
+    per_core_cap = cfg_deepest_hm
+    per_core_probe_cap = cfg_deepest_hm
+    per_core_final_cap = cfg_deepest_hm
+    limiting_core: Optional[int] = None
+
+    for idx in sorted(co_map.keys()):
+        if idx not in max_neg_failed_by_core:
+            continue
+        mf = max_neg_failed_by_core[idx]
+        fco = int(co_map[idx])
+        probe_cap = (mf + 1) - fco
+        final_cap = (mf + safe_buf + 1 - cs_bk) - fco
+        core_allowed = min(0, max(probe_cap, final_cap))
+        if limiting_core is None or core_allowed > per_core_cap:
+            per_core_cap = core_allowed
+            per_core_probe_cap = min(0, probe_cap)
+            per_core_final_cap = min(0, final_cap)
             limiting_core = idx
 
+    # Combine per-core invariant with unattributed Phase 5 ceiling and absolute effective CO floor
     abs_headroom_high_max = min(0, abs_floor_high_max - min_co)
-    if any_non_neg:
-        headroom_cap_high_max = 0
+    if p5_unattr_neg_fails:
+        p5_max_fail = max(p5_unattr_neg_fails)
+        p5_probe_cap = (p5_max_fail + 1) - min_co
+        p5_final_cap = (p5_max_fail + safe_buf + 1 - cs_bk) - min_co
+        p5_unattr_cap = min(0, max(p5_probe_cap, p5_final_cap))
     else:
-        base_cap = per_core_cap if limiting_core is not None else -15
-        headroom_cap_high_max = min(0, max(base_cap, abs_headroom_high_max))
+        p5_unattr_cap = cfg_deepest_hm
 
-    headroom_cap_med = 0 if any_non_neg else min(0, max(-12, abs_floor_med - min_co))
-    headroom_cap_high = min(0, max(-15, headroom_cap_high_max))
-    headroom_cap_max = min(0, max(-12, headroom_cap_high_max))
+    if any_non_neg or any_non_neg_failed:
+        raw_high_max_cap = 0
+    else:
+        base_cap = per_core_cap if limiting_core is not None else cfg_deepest_hm
+        raw_high_max_cap = min(0, max(abs_headroom_high_max, base_cap, p5_unattr_cap))
 
-    # Keep Max-Freq CS at 0 when a +200 MHz dual-CCD preferred core hit its boost ceiling
+    raw_high = min(0, max(int(cfg_max_neg_high), raw_high_max_cap))
+    raw_max = min(0, max(int(cfg_max_neg_max), raw_high_max_cap))
+
+    # Protect +200 MHz PBO Max-Freq boost walls (Dual-CCD: -3, Single-CCD: -6; 0 if dual-CCD preferred hit ceiling)
+    pbo_boost = bool(is_pbo_boost_active) if is_pbo_boost_active is not None else bool(is_pbo200_dual_ccd)
     max_boost_capped = False
+    if pbo_boost:
+        boost_max_cap = -3 if int(ccds) >= 2 else -6
+        if raw_max < boost_max_cap:
+            raw_max = boost_max_cap
+            max_boost_capped = True
+
     pref_set = preferred_cores if preferred_cores is not None else set()
     if is_pbo200_dual_ccd and pref_set:
         pref_hit_ceiling = any(
@@ -346,15 +428,38 @@ def compute_curve_shaper_caps(
             or int((cores.get(str(i)) or {}).get("softErrors", 0)) > 0
             for i in pref_set
         )
-        if pref_hit_ceiling and headroom_cap_max < 0:
-            headroom_cap_max = 0
+        if pref_hit_ceiling and raw_max < 0:
+            raw_max = 0
             max_boost_capped = True
+
+    # 0-yield step-quantized normalization: if deepest step-aligned probe yields >= 0 after +cs_bk, clamp to 0
+    def _normalize_zero_yield(cap_val: int) -> int:
+        if cap_val >= 0:
+            return 0
+        deepest_step = -((abs(cap_val) // cs_st) * cs_st)
+        if deepest_step >= 0 or (deepest_step + cs_bk) >= 0:
+            return 0
+        return cap_val
+
+    headroom_cap_high_max = _normalize_zero_yield(raw_high_max_cap)
+    headroom_cap_high = _normalize_zero_yield(raw_high)
+    headroom_cap_max = _normalize_zero_yield(raw_max)
+
+    if any_non_neg:
+        headroom_cap_med = 0
+    else:
+        raw_med = min(0, max(int(cfg_max_neg_med), abs_floor_med - min_co))
+        headroom_cap_med = _normalize_zero_yield(raw_med)
 
     return {
         "headroomCapMed": headroom_cap_med,
         "headroomCapHigh": headroom_cap_high,
         "headroomCapMax": headroom_cap_max,
         "headroomCapHighMax": headroom_cap_high_max,
+        "rawHeadroomCapHighMax": raw_high_max_cap,
+        "perCoreProbeCap": per_core_probe_cap,
+        "perCoreFinalCap": per_core_final_cap,
+        "phase5UnattributedCap": p5_unattr_cap,
         "limitingCore": limiting_core,
         "maxBoostCeilingCapped": max_boost_capped,
     }
@@ -642,6 +747,42 @@ class UndervoltyOrchestrator:
             "exports": {},
         }
 
+    def _reset_phase6_curve_shaper_first(self, reason: str, error_type: str = "SOFT_ERROR") -> bool:
+        """If Zen 5 Curve Shaper is active during Phase 6 soak instability/crash, reset CS to 0 first
+        before penalizing verified per-core CO offsets (matching main v3.3.0 soak backoff policy)."""
+        cs = self.state.get("curveShaper") or {}
+        if not cs.get("tuned"):
+            return False
+        cur_med = int(cs.get("medFreqFinal", 0))
+        cur_high = int(cs.get("highFreqFinal", 0))
+        cur_max = int(cs.get("maxFreqFinal", 0))
+        if not (cur_med < 0 or cur_high < 0 or cur_max < 0 or cs.get("spec")):
+            return False
+
+        old_spec = str(cs.get("spec") or "")
+        cs["medFreqFinal"] = 0
+        cs["highFreqFinal"] = 0
+        cs["maxFreqFinal"] = 0
+        cs["spec"] = ""
+        cs["tuned"] = False
+        cs["skippedReason"] = f"Reset to 0 after Phase 6 soak {error_type} ({reason})"
+
+        self.state.setdefault("crashHistory", []).append({
+            "timestampUtc": utc_now_iso(),
+            "type": error_type,
+            "phase": "Phase6_LongSoak",
+            "core": None,
+            "offset": None,
+            "workload": "curve_shaper_soak_backoff",
+            "reason": f"CurveShaper reset to 0 first (was '{old_spec}'): {reason}",
+        })
+        soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
+        soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
+        soak["cleanSecondsElapsed"] = 0.0
+        self.backend.reset_cs()
+        self.log(f"Phase 6 soak {error_type} ({reason}) while Curve Shaper active ('{old_spec}') -> reset Curve Shaper to 0 first; per-core CO untouched.")
+        return True
+
     def _recover_from_precommit_crash(self) -> Optional[Dict[str, Any]]:
         """Detect an uncommitted USB pre-commit marker after an unexpected crash reboot."""
         if not os.path.isfile(self.precommit_file):
@@ -672,7 +813,30 @@ class UndervoltyOrchestrator:
         }
         self.state.setdefault("crashHistory", []).append(event)
 
-        if core is not None and str(core) in self.state.get("cores", {}):
+        if phase == "Phase6_LongSoak":
+            # Back off active Curve Shaper to 0 first before touching verified per-core CO!
+            if not self._reset_phase6_curve_shaper_first(f"hard crash during {workload}", error_type="HARD_CRASH"):
+                soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
+                soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
+                soak["cleanSecondsElapsed"] = 0.0
+                if core is not None and str(core) in self.state.get("cores", {}):
+                    c = self.state["cores"][str(core)]
+                    c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
+                    cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
+                    if cur_v not in c.get("failedOffsets", []):
+                        c.setdefault("failedOffsets", []).append(cur_v)
+                    new_v = min(self.co_max, cur_v + 1)
+                    c["combinedLimit"] = min(self.co_max, int(c.get("combinedLimit", 0)) + 1)
+                    c["discoveredFinalCo"] = new_v
+                    c["finalRecommendedCo"] = new_v
+                else:
+                    for c in self.state.get("cores", {}).values():
+                        cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
+                        new_v = min(self.co_max, cur_v + 1)
+                        c["combinedLimit"] = min(self.co_max, int(c.get("combinedLimit", 0)) + 1)
+                        c["discoveredFinalCo"] = new_v
+                        c["finalRecommendedCo"] = new_v
+        elif core is not None and str(core) in self.state.get("cores", {}):
             c = self.state["cores"][str(core)]
             c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
             if offset is not None and int(offset) not in c.get("failedOffsets", []):
@@ -685,7 +849,7 @@ class UndervoltyOrchestrator:
                     c["deepIsolatedLimit"] = safe_ceil
                 elif phase == "Phase2_BinarySearch":
                     c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
-                elif phase in ("Phase5_CombinedValidation", "Phase6_LongSoak"):
+                elif phase == "Phase5_CombinedValidation":
                     c["combinedLimit"] = safe_ceil
         elif phase == "Phase5_CombinedValidation" and marker.get("extra", {}).get("curveShaperTier"):
             self.state["curveShaper"]["done"] = True
@@ -1067,63 +1231,75 @@ class UndervoltyOrchestrator:
         baseline_ipc: float = 0.0,
     ) -> Tuple[bool, str]:
         self.write_precommit(phase, core_idx, offset, "isolated_probe")
-        self.backend.isolate_co(core_idx, offset)
-        r_heavy = self.backend.run_workload("ycruncher_kagari", os_cpus, core_idx, stress_sec, max_temp_c, self.watchdog)
-        if not r_heavy["passed"]:
-            self._record_soft_fail(core_idx, offset, phase, r_heavy)
-            self.backend.reset_co()
-            self.clear_precommit()
-            return False, r_heavy["reason"]
-        r_pulse = self.backend.run_workload("mwaitx_pulse", os_cpus, core_idx, max(0.3, stress_sec * 0.5), max_temp_c, self.watchdog)
-        if not r_pulse["passed"]:
-            self._record_soft_fail(core_idx, offset, phase, r_pulse)
-            self.backend.reset_co()
-            self.clear_precommit()
-            return False, r_pulse["reason"]
-        if offset < 0:
-            st = self.backend.stretch(core_idx, window_us=250)
-            if st.get("ok"):
-                sppm = int(st.get("stretchPpm") or 1_000_000)
-                ipc_milli = float(st.get("ipcMilli") or 0.0)
-                ipc_drop_pct = (
-                    ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
-                    if (baseline_ipc > 0.0 and ipc_milli > 0.0)
-                    else 0.0
-                )
-                tripped = sppm < self.stretch_min_ppm or (
-                    baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
-                )
-                # Confirm on a 2nd 250us window so a single transient SMI never falsely aborts Phase 2
-                if tripped:
-                    st2 = self.backend.stretch(core_idx, window_us=250)
-                    if st2.get("ok"):
-                        sppm = int(st2.get("stretchPpm") or 1_000_000)
-                        ipc_milli = float(st2.get("ipcMilli") or 0.0)
-                        ipc_drop_pct = (
-                            ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
-                            if (baseline_ipc > 0.0 and ipc_milli > 0.0)
-                            else 0.0
-                        )
-                        st = st2
-                        tripped = sppm < self.stretch_min_ppm or (
+        with self.backend.c0_warm_handoff(os_cpus) as c0_scope:
+            self.backend.isolate_co(core_idx, offset)
+            r_heavy = self.backend.run_workload("ycruncher_kagari", os_cpus, core_idx, stress_sec, max_temp_c, self.watchdog)
+            if not r_heavy["passed"]:
+                self._record_soft_fail(core_idx, offset, phase, r_heavy)
+                self.backend.reset_co()
+                self.clear_precommit()
+                return False, r_heavy["reason"]
+            c0_scope.pause()
+            try:
+                r_pulse = self.backend.run_workload("mwaitx_pulse", os_cpus, core_idx, max(0.3, stress_sec * 0.5), max_temp_c, self.watchdog)
+            finally:
+                c0_scope.resume()
+            if not r_pulse["passed"]:
+                self._record_soft_fail(core_idx, offset, phase, r_pulse)
+                self.backend.reset_co()
+                self.clear_precommit()
+                return False, r_pulse["reason"]
+            if offset < 0:
+                c0_scope.pause()
+                try:
+                    st = self.backend.stretch(core_idx, window_us=250)
+                    sppm = int(st.get("stretchPpm") or 1_000_000) if st.get("ok") else 1_000_000
+                    ipc_milli = float(st.get("ipcMilli") or 0.0) if st.get("ok") else 0.0
+                    ipc_drop_pct = (
+                        ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
+                        if (st.get("ok") and baseline_ipc > 0.0 and ipc_milli > 0.0)
+                        else 0.0
+                    )
+                    tripped = bool(st.get("ok")) and (
+                        sppm < self.stretch_min_ppm or (
                             baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
                         )
-                c = self.state["cores"][str(core_idx)]
-                c["lastStretchPpm"] = sppm
-                if st.get("effectiveMhz"):
-                    c["lastEffectiveMhz"] = round(float(st["effectiveMhz"]), 1)
-                if tripped:
-                    self._record_soft_fail(core_idx, offset, phase, {
-                        "workload": "ring0_micro_stretch",
-                        "reason": "MICRO_STRETCH",
-                        "smcaNewErrors": 0,
-                        "stretchPpm": sppm,
-                        "ipcMilli": ipc_milli,
-                        "ipcDropPct": round(ipc_drop_pct, 3),
-                    })
-                    self.backend.reset_co()
-                    self.clear_precommit()
-                    return False, "MICRO_STRETCH"
+                    )
+                    # Confirm on a 2nd 250us window so a single transient SMI never falsely aborts Phase 2
+                    if tripped:
+                        st2 = self.backend.stretch(core_idx, window_us=250)
+                        if st2.get("ok"):
+                            sppm = int(st2.get("stretchPpm") or 1_000_000)
+                            ipc_milli = float(st2.get("ipcMilli") or 0.0)
+                            ipc_drop_pct = (
+                                ((baseline_ipc - ipc_milli) / baseline_ipc * 100.0)
+                                if (baseline_ipc > 0.0 and ipc_milli > 0.0)
+                                else 0.0
+                            )
+                            st = st2
+                            tripped = sppm < self.stretch_min_ppm or (
+                                baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
+                            )
+                finally:
+                    c0_scope.resume()
+                if st.get("ok"):
+                    c = self.state["cores"][str(core_idx)]
+                    c["lastStretchPpm"] = sppm
+                    if st.get("effectiveMhz"):
+                        c["lastEffectiveMhz"] = round(float(st["effectiveMhz"]), 1)
+                    if tripped:
+                        self._record_soft_fail(core_idx, offset, phase, {
+                            "workload": "ring0_micro_stretch",
+                            "reason": "MICRO_STRETCH",
+                            "smcaNewErrors": 0,
+                            "stretchPpm": sppm,
+                            "ipcMilli": ipc_milli,
+                            "ipcDropPct": round(ipc_drop_pct, 3),
+                        })
+                        self.backend.reset_co()
+                        self.clear_precommit()
+                        return False, "MICRO_STRETCH"
+            self.backend.reset_co()
         self.clear_precommit()
         return True, "OK"
 
@@ -1238,18 +1414,26 @@ class UndervoltyOrchestrator:
                 pct = 52.0 + (22.0 * pos / max(1, len(core_ids)))
                 self._set_progress("Phase4_DeepIsolated", pct, f"Phase 4: Deep Gauntlet Core {core_idx} @ CO={cand}")
                 all_passed = True
-                for wname, wdur in gauntlet:
-                    self.check_control_commands()
-                    self.write_precommit("Phase4_DeepIsolated", core_idx, cand, wname)
+                with self.backend.c0_warm_handoff(os_cpus) as c0_scope:
                     self.backend.isolate_co(core_idx, cand)
-                    res = self.backend.run_workload(wname, os_cpus, core_idx, wdur, max_t, self.watchdog)
-                    self.clear_precommit()
-                    if not res["passed"]:
-                        self._record_soft_fail(core_idx, cand, "Phase4_DeepIsolated", res)
-                        last_fail_reason = str(res.get("reason") or "ERROR")
-                        all_passed = False
-                        break
-                self.backend.reset_co()
+                    for wname, wdur in gauntlet:
+                        self.check_control_commands()
+                        self.write_precommit("Phase4_DeepIsolated", core_idx, cand, wname)
+                        if wname in ("mwaitx_pulse", "cstate_pulse"):
+                            c0_scope.pause()
+                            try:
+                                res = self.backend.run_workload(wname, os_cpus, core_idx, wdur, max_t, self.watchdog)
+                            finally:
+                                c0_scope.resume()
+                        else:
+                            res = self.backend.run_workload(wname, os_cpus, core_idx, wdur, max_t, self.watchdog)
+                        self.clear_precommit()
+                        if not res["passed"]:
+                            self._record_soft_fail(core_idx, cand, "Phase4_DeepIsolated", res)
+                            last_fail_reason = str(res.get("reason") or "ERROR")
+                            all_passed = False
+                            break
+                    self.backend.reset_co()
                 if all_passed:
                     passed_deep = True
                     break
@@ -1333,8 +1517,18 @@ class UndervoltyOrchestrator:
                 self._record_soft_fail(hint_idx, failed_off, "Phase5_CombinedValidation", failed_res)
                 co_map[hint_idx] = min(self.co_max, failed_off + 2)
             else:
-                # Step back most-aggressive cores uniformly by +2
+                # Record unattributed Phase 5 combined failure for Curve Shaper ceiling folding,
+                # then step back most-aggressive cores uniformly by +2.
                 min_v = min(co_map.values())
+                self.state.setdefault("crashHistory", []).append({
+                    "timestampUtc": utc_now_iso(),
+                    "type": "SMCA_ERROR" if last_comb_reason == "SMCA_ERROR" else "SOFT_ERROR",
+                    "phase": "Phase5_CombinedValidation",
+                    "core": None,
+                    "offset": min_v,
+                    "workload": str(failed_res.get("workload") or "combined_all_core"),
+                    "reason": last_comb_reason,
+                })
                 for k in co_map:
                     if co_map[k] <= min_v + 2:
                         co_map[k] = min(self.co_max, co_map[k] + 2)
@@ -1390,6 +1584,8 @@ class UndervoltyOrchestrator:
                 ccds=ccds,
                 is_pbo200_dual_ccd=is_pbo200_dual_ccd,
                 preferred_cores=pref_set,
+                crash_history=self.state.get("crashHistory", []),
+                is_pbo_boost_active=bool(buf_meta["isPbo200Boost"]),
             )
             cap_med = int(caps["headroomCapMed"])
             cap_high = int(caps["headroomCapHigh"])
@@ -1527,9 +1723,12 @@ class UndervoltyOrchestrator:
             soak_iter += 1
             self._set_progress("Phase6_LongSoak", pct, f"Phase 6: Soak ({elapsed:.0f}s / {target_sec:.0f}s clean, pulse C{pulse_core})")
 
+            cs_spec = self.state.get("curveShaper", {}).get("spec", "")
             self.backend.set_co_map(co_map)
             if cs_spec:
                 self.backend.set_cs(cs_spec)
+            else:
+                self.backend.reset_cs()
 
             block = min(15.0, max(0.25, target_sec - elapsed))
             t0 = time.monotonic()
@@ -1553,6 +1752,20 @@ class UndervoltyOrchestrator:
                     self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
                     self.save_state()
                     raise AbortRequested()
+
+                # Reset active Curve Shaper to 0 first before relaxing verified per-core CO offsets!
+                if self._reset_phase6_curve_shaper_first(bad_reason, error_type=bad_reason):
+                    elapsed = 0.0
+                    self.save_state()
+                    if int(soak["adjustments"]) >= max_soak_adjustments:
+                        self.backend.reset_co()
+                        self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
+                        self.state["abortCategory"] = "SOAK_INSTABILITY"
+                        self.state["abortReason"] = f"Phase 6 soak exceeded adjustment limit ({soak['adjustments']}) due to {bad_reason}."
+                        self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
+                        self.save_state()
+                        raise AbortRequested()
+                    continue
 
                 soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
                 hint = bad_r.get("failingCoreHint")
