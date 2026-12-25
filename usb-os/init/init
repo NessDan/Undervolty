@@ -50,10 +50,11 @@ load_mod() {
 }
 
 if [ -d "$MODROOT" ]; then
-    # USB keyboard/HID & storage for USB persistence partition (NEVER nvme!)
+    # USB keyboard/HID, USB 3.x/2.x controllers, SCSI disk & FAT/exFAT for USB persistence (NEVER nvme!)
     for m in usbhid hid-generic hid-apple hid-logitech-dj hid-logitech-hidpp \
+             scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci \
              usb-storage uas virtio_blk virtio_scsi \
-             nls_iso8859-1 nls_utf8 exfat; do
+             fat vfat nls_cp437 nls_iso8859-1 nls_utf8 exfat; do
         load_mod "$m"
     done
 
@@ -90,13 +91,7 @@ if [ -d "$MODROOT" ]; then
     fi
 fi
 
-# Wait briefly for USB storage enumeration (up to 6s until a block device appears)
-for _w in 1 2 3 4 5 6; do
-    ls /dev/sd* /dev/vd* >/dev/null 2>&1 && break
-    sleep 1
-done
-
-# Discover and mount ONLY the writable USB persistence partition (UVDATA) — NEVER internal NVMe!
+# Discover and mount ONLY the writable USB persistence partition (UVDATA or Ventoy data partition) — NEVER internal NVMe!
 DATA_ROOT="/tmp/undervolty-ram"
 USB_MOUNTED=0
 
@@ -106,45 +101,72 @@ mount_usb_candidate() {
     case "$dev" in
         /dev/nvme*) return 1 ;;
     esac
-    if busybox mount -t vfat -o rw,flush,noatime,umask=000 "$dev" /mnt/usb 2>/tmp/uv_mount.err || \
-       busybox mount -t exfat -o rw,noatime "$dev" /mnt/usb 2>>/tmp/uv_mount.err; then
-        mkdir -p /mnt/usb/undervolty/state /mnt/usb/undervolty/profiles /mnt/usb/undervolty/exports /mnt/usb/undervolty/reports /mnt/usb/undervolty/logs /mnt/usb/undervolty/tools
-        DATA_ROOT="/mnt/usb/undervolty"
-        USB_MOUNTED=1
-        echo "[init] Mounted writable USB persistence partition: $dev -> /mnt/usb"
-        return 0
+    if busybox mount -t exfat -o rw,noatime "$dev" /mnt/usb 2>/tmp/uv_mount.err || \
+       busybox mount -t vfat -o rw,flush,noatime,umask=000 "$dev" /mnt/usb 2>>/tmp/uv_mount.err; then
+        if mkdir -p /mnt/usb/undervolty/state /mnt/usb/undervolty/profiles /mnt/usb/undervolty/exports /mnt/usb/undervolty/reports /mnt/usb/undervolty/logs /mnt/usb/undervolty/tools 2>/tmp/uv_mount.err && \
+           echo "ok" > /mnt/usb/undervolty/state/.mount_probe 2>>/tmp/uv_mount.err; then
+            rm -f /mnt/usb/undervolty/state/.mount_probe 2>/dev/null || true
+            DATA_ROOT="/mnt/usb/undervolty"
+            USB_MOUNTED=1
+            echo "[init] Mounted writable USB persistence partition: $dev -> /mnt/usb"
+            return 0
+        fi
+        busybox umount /mnt/usb 2>/dev/null || true
     fi
     echo "[init] mount failed for $dev: $(cat /tmp/uv_mount.err 2>/dev/null)"
     return 1
 }
 
-# Pass 1: Exact label UVDATA (created by dual-partition .img or New-UndervoltyUsb.ps1)
-for line in $(blkid 2>/dev/null | grep -i 'LABEL="UVDATA"' | cut -d: -f1); do
-    mount_usb_candidate "$line" && break
-done
+try_mount_usb_persistence() {
+    # Pass 1: Exact label UVDATA (created by dual-partition .img or New-UndervoltyUsb.ps1)
+    for line in $(blkid 2>/dev/null | grep -i 'LABEL="UVDATA"' | cut -d: -f1); do
+        mount_usb_candidate "$line" && return 0
+    done
 
-# Pass 2: Any removable USB FAT32/exFAT partition (excluding nvme and ISO9660 boot medium)
-if [ "$USB_MOUNTED" = "0" ]; then
-    for blk in /sys/block/sd* /sys/block/vd*; do
-        [ -d "$blk" ] || continue
-        bname=$(basename "$blk")
-        is_rem=$(cat "$blk/removable" 2>/dev/null || echo 0)
-        devpath=$(readlink -f "$blk" 2>/dev/null || true)
-        # Allow removable USB sticks or virtual test disks labeled UVDATA
-        case "$devpath" in
-            */usb*) is_rem=1 ;;
-        esac
-        [ "$is_rem" = "1" ] || continue
-        for part in /dev/${bname}[0-9]* /dev/${bname}; do
-            [ -b "$part" ] || continue
-            ptype=$(blkid "$part" 2>/dev/null || true)
-            case "$ptype" in
-                *iso9660*|*LABEL=\"UVBOOT\"*) continue ;;
-                *vfat*|*exfat*) mount_usb_candidate "$part" && break 2 ;;
+    # Pass 2: Removable USB / Ventoy FAT32/exFAT data partition (skipping NVMe, ISO9660, UVBOOT, VTOYEFI & tiny <48MB ESPs)
+    for pass in preferred fallback; do
+        for blk in /sys/block/sd* /sys/block/vd*; do
+            [ -d "$blk" ] || continue
+            bname=$(basename "$blk")
+            is_rem=$(cat "$blk/removable" 2>/dev/null || echo 0)
+            devpath=$(readlink -f "$blk" 2>/dev/null || true)
+            case "$devpath" in
+                */usb*) is_rem=1 ;;
             esac
+            [ "$is_rem" = "1" ] || continue
+            for part in /dev/${bname}[0-9]* /dev/${bname}; do
+                [ -b "$part" ] || continue
+                pname=$(basename "$part")
+                # Skip tiny boot/EFI partitions (<48 MiB = 98304 sectors, e.g. Ventoy's 32 MiB VTOYEFI)
+                psectors=$(cat "/sys/class/block/$pname/size" 2>/dev/null || echo 0)
+                if [ "$psectors" -gt 0 ] 2>/dev/null && [ "$psectors" -lt 98304 ] 2>/dev/null; then
+                    continue
+                fi
+                ptype=$(blkid "$part" 2>/dev/null || true)
+                case "$ptype" in
+                    *iso9660*|*ISO9660*|*LABEL=\"UVBOOT\"*|*LABEL=\"VTOYEFI\"*|*PARTLABEL=\"VTOYEFI\"*|*PARTLABEL=\"EFI*) continue ;;
+                esac
+                if [ "$pass" = "preferred" ]; then
+                    case "$ptype" in
+                        *LABEL=\"Ventoy\"*|*exfat*|*EXFAT*|*vfat*|*VFAT*) mount_usb_candidate "$part" && return 0 ;;
+                    esac
+                else
+                    case "$ptype" in
+                        *ext2*|*ext3*|*ext4*|*xfs*|*btrfs*|*ntfs*|*BitLocker*|*swap*|*LVM2*) continue ;;
+                        *) mount_usb_candidate "$part" && return 0 ;;
+                    esac
+                fi
+            done
         done
     done
-fi
+    return 1
+}
+
+# Retry up to 8s so multi-hub USB 3.x controllers and partition tables (e.g. Ventoy exFAT) finish enumerating
+for _try in 1 2 3 4 5 6 7 8; do
+    try_mount_usb_persistence && break
+    sleep 1
+done
 
 if [ "$USB_MOUNTED" = "0" ]; then
     echo "[init] WARN: No writable UVDATA USB partition found; using volatile RAM ($DATA_ROOT)."

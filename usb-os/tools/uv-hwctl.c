@@ -164,6 +164,46 @@ static bool find_vcache_sysfs(char *out, size_t out_len)
 	return false;
 }
 
+static int32_t resolve_tctl_mc_with_hwmon_fallback(int32_t smn_tctl_mc)
+{
+	glob_t g;
+	size_t i;
+
+	if (smn_tctl_mc > 0 && smn_tctl_mc <= 135000)
+		return smn_tctl_mc;
+
+	memset(&g, 0, sizeof(g));
+	if (glob("/sys/class/hwmon/hwmon*/name", 0, NULL, &g) == 0) {
+		for (i = 0; i < g.gl_pathc; i++) {
+			char name[64] = "";
+
+			if (!read_sysfs_str(g.gl_pathv[i], name, sizeof(name)))
+				continue;
+			if (!strcmp(name, "k10temp") || !strcmp(name, "zenpower")) {
+				char tpath[320];
+				const char *slash = strrchr(g.gl_pathv[i], '/');
+
+				if (slash) {
+					size_t dir_len = (size_t)(slash - g.gl_pathv[i]);
+					long val;
+
+					if (dir_len + 16 < sizeof(tpath)) {
+						snprintf(tpath, sizeof(tpath), "%.*s/temp1_input",
+							 (int)dir_len, g.gl_pathv[i]);
+						val = read_sysfs_long(tpath, -1);
+						if (val > 0 && val <= 135000) {
+							globfree(&g);
+							return (int32_t)val;
+						}
+					}
+				}
+			}
+		}
+	}
+	globfree(&g);
+	return 0;
+}
+
 static bool pin_thread_to_cpu(uint32_t os_cpu)
 {
 	cpu_set_t set;
@@ -331,7 +371,9 @@ static int cmd_info(int fd)
 			has_nonzero_co = true;
 	}
 
-	double rec_temp = info.is_x3d ? (info.arch_gen >= 5 ? 90.0 : 87.0) : 92.0;
+	/* Zen 4 7000X3D hardware TjMax = 89C; Zen 5 9000X3D (2nd-Gen inverted V-Cache) & non-X3D = 95C */
+	double rec_temp = (info.is_x3d && info.arch_gen < 5) ? 89.0 : 95.0;
+	int32_t eff_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(info.tctl_mc);
 
 	printf("{\"ok\":true,\"abiVersion\":%u,\"simMode\":%s,\"cpu\":{",
 	       info.abi_version, info.sim_mode ? "true" : "false");
@@ -371,7 +413,7 @@ static int cmd_info(int fd)
 		       i ? "," : "", tier_names[i],
 		       (int)cs.tiers[i].low, (int)cs.tiers[i].med, (int)cs.tiers[i].high);
 	}
-	printf("]},\"thermal\":{\"tctlC\":%.2f,\"ccd0C\":", info.tctl_mc / 1000.0);
+	printf("]},\"thermal\":{\"tctlC\":%.2f,\"ccd0C\":", eff_tctl_mc / 1000.0);
 	if (info.ccd0_valid) printf("%.2f", info.ccd0_mc / 1000.0); else printf("null");
 	printf(",\"ccd1C\":");
 	if (info.ccd1_valid) printf("%.2f", info.ccd1_mc / 1000.0); else printf("null");
@@ -934,7 +976,9 @@ static int cmd_telemetry(int fd)
 	}
 	ioctl(fd, UV_IOC_POLL_SMCA, &smca);
 
-	printf("{\"ok\":true,\"tctlC\":%.2f,\"ccd0C\":", thm.tctl_mc / 1000.0);
+	int32_t eff_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(thm.tctl_mc);
+
+	printf("{\"ok\":true,\"tctlC\":%.2f,\"ccd0C\":", eff_tctl_mc / 1000.0);
 	if (thm.ccd0_valid) printf("%.2f", thm.ccd0_mc / 1000.0); else printf("null");
 	printf(",\"ccd1C\":");
 	if (thm.ccd1_valid) printf("%.2f", thm.ccd1_mc / 1000.0); else printf("null");
@@ -1167,6 +1211,8 @@ static int cmd_bench(int fd, int argc, char **argv)
 	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
 	bool passed = all_ok && (new_smca == 0U);
 
+	int32_t eff_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(thm.tctl_mc);
+
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
 	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
 	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
@@ -1179,7 +1225,7 @@ static int cmd_bench(int fd, int argc, char **argv)
 	       got_stretch ? (st_req.reported_khz / 1000.0) : 0.0,
 	       got_stretch ? (st_req.stretch_ppm / 1000000.0) : 1.0,
 	       got_stretch ? st_req.stretch_ppm : 1000000U,
-	       thm.tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
+	       eff_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
 	return passed ? 0 : 4;
 }
 

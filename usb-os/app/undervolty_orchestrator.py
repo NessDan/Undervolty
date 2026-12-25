@@ -610,8 +610,9 @@ class UndervoltyOrchestrator:
         cpu_name = str(cpu.get("name", "AMD Ryzen AM5"))
         arch_gen = str(cpu.get("archGeneration", "Zen5"))
         is_x3d = bool(cpu.get("isX3d", False))
-        rec_temp = float(cpu.get("recommendedMaxTempC") or 90.0)
-        eff_temp = min(92.0, rec_temp)
+        default_tjmax = 89.0 if (is_x3d and arch_gen != "Zen5") else 95.0
+        rec_temp = float(cpu.get("recommendedMaxTempC") or default_tjmax)
+        eff_temp = min(95.0, rec_temp)
         pbo_fmax = int(pbo.get("fmaxMhz") or 0)
         plat_fmax = int(round(float(plat.get("amdPstateMaxMhz") or 0.0)))
         init_fmax = max(pbo_fmax, plat_fmax)
@@ -875,7 +876,7 @@ class UndervoltyOrchestrator:
         self.save_state()
 
     def _effective_max_temp(self) -> float:
-        return float(self.state.get("hardware", {}).get("effectiveMaxTempC", 90.0))
+        return float(self.state.get("hardware", {}).get("effectiveMaxTempC", 95.0))
 
     # ------------------------------------------------------------------
     # Standalone Utility Modes (Pre-flight RAM Gate & A/B Benchmark)
@@ -1040,11 +1041,16 @@ class UndervoltyOrchestrator:
         self.clear_precommit()
 
         if not r1["passed"] or not r2["passed"]:
-            reason = r1["reason"] if not r1["passed"] else r2["reason"]
+            failed_res = r1 if not r1["passed"] else r2
+            reason = failed_res["reason"]
             if reason == "THERMAL_LIMIT":
+                peak_t = float(failed_res.get("peakTempC") or 0.0)
                 self.state["status"] = "ABORTED_THERMAL_LIMIT"
                 self.state["abortCategory"] = "THERMAL_LIMIT"
-                self.state["abortReason"] = f"Thermal cap ({max_t:.1f}C) exceeded during stock CO=0 baseline."
+                self.state["abortReason"] = (
+                    f"Sustained thermal emergency (peak {peak_t:.1f}C; TjMax {max_t:.1f}C) "
+                    "during stock CO=0 baseline. Check cooler/pump PWM in BIOS."
+                )
             else:
                 self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
                 self.state["abortCategory"] = "BASELINE_RAM_UNSTABLE"

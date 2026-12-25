@@ -423,7 +423,7 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 		ctx->sim_ppt_w = 200U;
 		ctx->sim_tdc_a = 160U;
 		ctx->sim_edc_a = 225U;
-		ctx->sim_tctl_c = 90U;
+		ctx->sim_tctl_c = sim_zen4 ? 89U : 95U;
 		ctx->sim_scalar_x100 = 100U;
 		return;
 	}
@@ -953,30 +953,41 @@ static int read_thermal_locked(struct uv_driver_ctx *ctx, struct uv_thermal_samp
 	if (!ctx->hw_ready)
 		return -ENODEV;
 
-	if (smn_read_locked(ctx, THM_CUR_TEMP_REG, &thm) == 0) {
+	if (smn_read_locked(ctx, THM_CUR_TEMP_REG, &thm) == 0 &&
+	    thm != 0xFFFFFFFFU && thm != 0U) {
 		s64 mc = ((s64)(thm >> 21)) * 125LL;
 
 		if ((thm & THM_RANGE_SEL_MASK) ||
 		    (thm & THM_TJ_SEL_MASK) == THM_TJ_SEL_MASK)
 			mc -= 49000LL;
-		out->tctl_mc = (s32)mc;
+		if (mc >= -20000LL && mc <= 135000LL)
+			out->tctl_mc = (s32)mc;
 	}
 
 	if (ctx->cfg.ccd_temp_base) {
 		if (smn_read_locked(ctx, ctx->cfg.ccd_temp_base, &ccd_raw) == 0 &&
 		    ccd_raw != 0xFFFFFFFFU && (ccd_raw & THM_CCD_VALID_MASK)) {
-			out->ccd0_mc = (s32)(((s64)(ccd_raw & THM_CCD_TEMP_MASK)) * 125LL - 49000LL);
-			out->ccd0_valid = 1;
+			s64 ccd_mc = ((s64)(ccd_raw & THM_CCD_TEMP_MASK)) * 125LL - 49000LL;
+
+			if (ccd_mc >= -20000LL && ccd_mc <= 135000LL) {
+				out->ccd0_mc = (s32)ccd_mc;
+				out->ccd0_valid = 1;
+			}
 		}
 		if (ctx->ccds > 1 &&
 		    smn_read_locked(ctx, ctx->cfg.ccd_temp_base + 0x4U, &ccd_raw) == 0 &&
 		    ccd_raw != 0xFFFFFFFFU && (ccd_raw & THM_CCD_VALID_MASK)) {
-			out->ccd1_mc = (s32)(((s64)(ccd_raw & THM_CCD_TEMP_MASK)) * 125LL - 49000LL);
-			out->ccd1_valid = 1;
+			s64 ccd_mc = ((s64)(ccd_raw & THM_CCD_TEMP_MASK)) * 125LL - 49000LL;
+
+			if (ccd_mc >= -20000LL && ccd_mc <= 135000LL) {
+				out->ccd1_mc = (s32)ccd_mc;
+				out->ccd1_valid = 1;
+			}
 		}
 	}
 
-	if (smn_read_locked(ctx, THM_PROCHOT_REG, &prochot_raw) == 0)
+	if (smn_read_locked(ctx, THM_PROCHOT_REG, &prochot_raw) == 0 &&
+	    prochot_raw != 0xFFFFFFFFU)
 		out->prochot = (u8)(prochot_raw & 1U);
 
 	if (ctx->cfg.vid_smn_addr &&

@@ -1121,6 +1121,76 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             IsaStubBackend({"avx2", "avx512f"}, allow_ext=False).run_workload("ycruncher_kizuna", [0], 0, 1.0)
             self.assertEqual(chosen_log[-1], "native_bench")
 
+    def test_zen5_x3d_tjmax_thermal_margin_and_smn_glitch_guard(self) -> None:
+        """Zen 5 9000X3D uses 95C TjMax (+3C sustained emergency margin), ignores >135C SMN glitches, and reports peakTempC on runaway."""
+        sim9950 = SimHardwareBackend(true_limits=[-24, -24], arch_gen="Zen5", is_x3d=True, dual_ccd=True, hard_crash_core=-1)
+        info9950 = sim9950.info()
+        self.assertEqual(info9950["cpu"]["recommendedMaxTempC"], 95.0)
+
+        sim7950 = SimHardwareBackend(true_limits=[-24, -24], arch_gen="Zen4", is_x3d=True, dual_ccd=True, hard_crash_core=-1)
+        info7950 = sim7950.info()
+        self.assertEqual(info7950["cpu"]["recommendedMaxTempC"], 89.0)
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-tjmax-") as td:
+            orch9950 = UndervoltyOrchestrator(data_root=td, backend=sim9950, profile_name="SelfTest", use_watchdog=False)
+            st9950 = orch9950._init_fresh_state(info9950)
+            self.assertEqual(st9950["hardware"]["effectiveMaxTempC"], 95.0)
+
+            orch7950 = UndervoltyOrchestrator(data_root=td, backend=sim7950, profile_name="SelfTest", use_watchdog=False)
+            st7950 = orch7950._init_fresh_state(info7950)
+            self.assertEqual(st7950["hardware"]["effectiveMaxTempC"], 89.0)
+
+            # Exercise _run_external_pinned thermal margin & bogus SMN spike filter using a short python child process
+            class ThermalStubBackend(HardwareBackend):
+                def __init__(self, temps: list[float], abort_polls: int = 3):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.allow_external_stressers = True
+                    self.thermal_abort_margin_c = 3.0
+                    self.thermal_abort_polls = abort_polls
+                    self.cpu_flags = {"avx2", "avx512f"}
+                    self.stress_bins = {}
+                    self._temps = list(temps)
+                    self._idx = 0
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0}
+
+                def telemetry(self):
+                    val = self._temps[min(self._idx, len(self._temps) - 1)]
+                    self._idx += 1
+                    return {"ok": True, "tctlC": val}
+
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(1.8)"]
+
+            # 1. Normal Zen 5 PBO 95-96.5C regulation (< 95 + 3 = 98C) must NOT false-abort
+            b_pbo = ThermalStubBackend([95.2, 96.4, 95.8, 96.1], abort_polls=3)
+            r_pbo = b_pbo._run_external_pinned(sleep_cmd, "baseline_ycruncher_vt3", "y-cruncher", [0], 5.0, 95.0, 0, None)
+            self.assertTrue(r_pbo["passed"], f"Normal 95-96.4C PBO regulation falsely aborted: {r_pbo}")
+            self.assertAlmostEqual(r_pbo["peakTempC"], 96.4, places=1)
+
+            # 2. Bogus 0xFFFFFFFF SMN decode (206.88C > 135C) must be ignored and NOT false-abort
+            b_glitch = ThermalStubBackend([206.88, 206.88, 206.88, 62.5], abort_polls=3)
+            r_glitch = b_glitch._run_external_pinned(sleep_cmd, "baseline_ycruncher_vt3", "y-cruncher", [0], 5.0, 95.0, 0, None)
+            self.assertTrue(r_glitch["passed"], f"Implausible 206.88C SMN glitch falsely aborted: {r_glitch}")
+            self.assertLessEqual(r_glitch["peakTempC"], 63.0)
+
+            # 3. Genuine sustained runaway (>= 98.0C across required polls) MUST abort cleanly
+            long_sleep_cmd = [sys.executable, "-c", "import time; time.sleep(5.0)"]
+            b_runaway = ThermalStubBackend([99.2, 99.5, 99.8, 100.1], abort_polls=3)
+            r_runaway = b_runaway._run_external_pinned(long_sleep_cmd, "baseline_ycruncher_vt3", "y-cruncher", [0], 5.0, 95.0, 0, None)
+            self.assertFalse(r_runaway["passed"])
+            self.assertEqual(r_runaway["reason"], "THERMAL_LIMIT")
+            self.assertGreaterEqual(r_runaway["peakTempC"], 99.0)
+
+            # 4. Phase 0 thermal abort reason includes actual measured peakTempC
+            sim_trip = SimHardwareBackend(true_limits=[-20, -20], thermal_trip=True, hard_crash_core=-1)
+            orch_trip = UndervoltyOrchestrator(data_root=td, backend=sim_trip, profile_name="SelfTest", use_watchdog=False)
+            st_trip = orch_trip.run(fresh=True)
+            self.assertEqual(st_trip["status"], "ABORTED_THERMAL_LIMIT")
+            self.assertIn("100.0C", st_trip["abortReason"])
+            self.assertIn("TjMax 95.0C", st_trip["abortReason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

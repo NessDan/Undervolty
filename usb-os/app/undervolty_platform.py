@@ -28,6 +28,11 @@ FS_IOC_SETFLAGS = 0x40086602
 FS_IMMUTABLE_FL = 0x00000010
 EFI_OS_INDICATIONS_PATH = "/sys/firmware/efi/efivars/OsIndications-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 EFI_OS_INDICATIONS_SUP_PATH = "/sys/firmware/efi/efivars/OsIndicationsSupported-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+# Allow AMD's SMU to regulate normally at hardware TjMax (e.g. 95C on Zen 5 / 9950X3D)
+# and only abort on genuine sustained cooling failure (+3C above TjMax for 10s = 20 x 0.5s polls).
+EMERGENCY_THERMAL_ABORT_MARGIN_C = 3.0
+THERMAL_ABORT_CONSECUTIVE_POLLS = 20
+MAX_PLAUSIBLE_TEMP_C = 135.0
 
 
 def parse_cpulist(spec: str) -> List[int]:
@@ -583,6 +588,8 @@ class HardwareBackend:
         self.hwctl_bin = hwctl_bin if os.path.exists(hwctl_bin) else (shutil.which("uv-hwctl") or hwctl_bin)
         self.soft_clamp_khz = soft_clamp_khz
         self.allow_external_stressers = bool(allow_external_stressers)
+        self.thermal_abort_margin_c = EMERGENCY_THERMAL_ABORT_MARGIN_C
+        self.thermal_abort_polls = THERMAL_ABORT_CONSECUTIVE_POLLS
         self.cpu_flags: Optional[set[str]] = get_cpu_isa_flags()
         self.stress_bins = find_stress_binaries()
 
@@ -856,22 +863,25 @@ class HardwareBackend:
         peak_temp = 0.0
         thermal_abort = False
         over_polls = 0
+        abort_temp_c = float(max_temp_c) + float(getattr(self, "thermal_abort_margin_c", EMERGENCY_THERMAL_ABORT_MARGIN_C))
+        req_polls = max(2, int(getattr(self, "thermal_abort_polls", THERMAL_ABORT_CONSECUTIVE_POLLS)))
         try:
             while proc.poll() is None:
                 if watchdog:
                     watchdog.ping()
                 tel = self.telemetry()
                 t = float(tel.get("tctlC") or 0.0)
-                if t > peak_temp:
-                    peak_temp = t
-                if t >= max_temp_c:
-                    over_polls += 1
-                    if over_polls >= 3:
-                        thermal_abort = True
-                        proc.terminate()
-                        break
-                else:
-                    over_polls = 0
+                if 0.0 < t <= MAX_PLAUSIBLE_TEMP_C:
+                    if t > peak_temp:
+                        peak_temp = t
+                    if t >= abort_temp_c:
+                        over_polls += 1
+                        if over_polls >= req_polls:
+                            thermal_abort = True
+                            proc.terminate()
+                            break
+                    else:
+                        over_polls = 0
                 if (time.monotonic() - t0) >= limit_sec:
                     proc.terminate()
                     break
@@ -990,7 +1000,7 @@ class SimHardwareBackend:
                 "archGeneration": self.arch_gen,
                 "isX3d": self.is_x3d,
                 "isApuSmu": False,
-                "recommendedMaxTempC": 90.0 if (self.is_x3d and self.arch_gen == "Zen5") else (87.0 if self.is_x3d else 92.0),
+                "recommendedMaxTempC": 89.0 if (self.is_x3d and self.arch_gen != "Zen5") else 95.0,
                 "mwaitxSupported": True,
                 "mbVendor": "ASUSTeK COMPUTER INC.",
                 "mbName": "ROG CROSSHAIR X870E HERO",
@@ -1056,7 +1066,7 @@ class SimHardwareBackend:
 
     def telemetry(self) -> Dict[str, Any]:
         avg_co = sum(self.current_co.values()) / max(1, len(self.current_co))
-        t = 96.0 if self.thermal_trip else max(38.0, 66.0 + avg_co * 0.25)
+        t = 101.0 if self.thermal_trip else max(38.0, 66.0 + avg_co * 0.25)
         return {"ok": True, "tctlC": round(t, 2), "ccd0C": round(t - 1.5, 2), "ccd1C": round(t - 2.5, 2) if self.ccds > 1 else None, "prochot": False, "smcaEvents": 0}
 
     def stretch(self, core: int, window_us: int = 250) -> Dict[str, Any]:
@@ -1087,7 +1097,7 @@ class SimHardwareBackend:
             avg_co = sum(self.current_co.values()) / n
             gain = 1.0 + max(-0.08, min(0.12, -avg_co * 0.0022))
             ops = 100000.0 * n * gain
-            t = 96.0 if self.thermal_trip else max(52.0, 79.0 + avg_co * 0.25)
+            t = 101.0 if self.thermal_trip else max(52.0, 79.0 + avg_co * 0.25)
             eff = 5350.0 + (-avg_co * 7.5)
             return {"ok": True, "passed": True, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops / n, 1), "effectiveMhz": round(eff, 1), "stretchRatio": 0.9998, "stretchPpm": 999800, "peakTempC": round(t, 1), "checksumOk": True, "smcaNewErrors": 0}
         c = int(core or 0)
