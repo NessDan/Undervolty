@@ -377,7 +377,30 @@ namespace Undervolty.App
             }
 
             report.BiosPocketQrPayload = BuildBiosPocketQrPayload(snap, report, null);
+            report.WatchdogBiosPath = ResolveWatchdogTimerBiosPath(vendor);
+            report.WatchdogTimerTip = "Optional unattended crash-recovery tip: enable Core Watchdog Timer (~1.3s-2.7s) & DF Watchdog Timer Interval in BIOS AMD CBS so hard hangs auto-reboot into Undervolty-Resume.";
             return report;
+        }
+
+        public static string ResolveWatchdogTimerBiosPath(string vendor)
+        {
+            if (string.Equals(vendor, "ASUS", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+            }
+            if (string.Equals(vendor, "MSI", StringComparison.OrdinalIgnoreCase))
+            {
+                return "OC -> Advanced CPU Configuration -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+            }
+            if (string.Equals(vendor, "Gigabyte", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+            }
+            if (string.Equals(vendor, "ASRock", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+            }
+            return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
         }
 
         public static bool DetectAsyncEclkBoard(string mbName, double bclkMhz)

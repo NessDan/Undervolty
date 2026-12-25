@@ -188,6 +188,14 @@ if (-not $KeepSmuProfile -and (Test-Path $cfg.Paths.SmuCtlExe)) {
     Write-Host "[OK] SMU Curve Optimizer reset to 0." -ForegroundColor Green
 }
 
+# 4b. Restore active tuning interference guard (amd3dvcacheSvc, Windows core parking, & volatile FMax safety net)
+try {
+    $guardRestore = Restore-TuningInterferenceGuard -Config $cfg
+    if ($null -ne $guardRestore -and $guardRestore.HadGuard) {
+        Write-Host "[OK] Restored tuning interference guard (amd3dvcacheSvc restarted=$($guardRestore.ServiceRestarted), core-parking restored=$($guardRestore.ParkingRestored), FMax restored=$($guardRestore.FmaxRestored))." -ForegroundColor Green
+    }
+} catch {}
+
 # 5. Restore power plan & BSOD settings
 $origPath = Join-Path $cfg.Paths.StateDir 'original_system_settings.json'
 if (Test-Path $origPath) {

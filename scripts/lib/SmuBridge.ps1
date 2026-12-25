@@ -4,11 +4,32 @@ Set-StrictMode -Version Latest
 # Global simulation context when running with -Simulate (for automated integration tests & dry runs)
 $script:SimState = $null
 
+$script:FmaxHandoffState = @{
+    IsClamped         = $false
+    OriginalFmaxMhz   = 0
+    ClampMhz          = 0
+    UnsupportedCached = $false
+}
+
+function Reset-SmuFmaxHandoffCache {
+    $script:FmaxHandoffState = @{
+        IsClamped         = $false
+        OriginalFmaxMhz   = 0
+        ClampMhz          = 0
+        UnsupportedCached = $false
+    }
+}
+
+function Test-SmuFmaxHandoffClamped {
+    return [bool]$script:FmaxHandoffState['IsClamped']
+}
+
 function Initialize-SmuSimulation {
     param(
         [int[]]$TrueCrashLimits = @(-32, -26, -38, -22, -35, -28),
         [int[]]$ClockStretchKnees = @(-30, -26, -32, -22, -34, -28),
         [int[]]$CombinedPenalty = @(2, 0, 2, 0, 1, 0),
+        [int[]]$CliffWakeLimits = $null,
         [int]$SimulateHardCrashCore = 3,
         [int]$SimulateHardCrashAtOrBelow = -24,
         [double]$BaseTempC = 64.0,
@@ -22,10 +43,13 @@ function Initialize-SmuSimulation {
         [int]$ThreadsPerCore = 2,
         [int[]]$InitialOffsets = $null,
         [double]$Ccd1TempOffsetC = -0.5,
+        [int]$TrueCurveShaperMedLimit = -12,
         [int]$TrueCurveShaperHighLimit = -9,
         [int]$TrueCurveShaperMaxLimit = -6,
-        [switch]$CurveShaperLocked
+        [switch]$CurveShaperLocked,
+        [int]$InitialFmaxMhz = 0
     )
+    Reset-SmuFmaxHandoffCache
 
     if ($DualCcd -and (-not $PSBoundParameters.ContainsKey('TrueCrashLimits'))) {
         $TrueCrashLimits = @(-30, -26, -34, -22, -32, -28, -24, -20, -28, -26, -30, -22)
@@ -155,14 +179,20 @@ function Initialize-SmuSimulation {
         TrueCrashLimits            = $TrueCrashLimits
         ClockStretchKnees          = $knees
         CombinedPenalty            = $penalties
+        CliffWakeLimits            = $CliffWakeLimits
         SimulateHardCrashCore      = $SimulateHardCrashCore
         SimulateHardCrashAtOrBelow = $SimulateHardCrashAtOrBelow
         CurrentOffsets             = $offsets
+        TrueCurveShaperMedLimit    = $TrueCurveShaperMedLimit
         TrueCurveShaperHighLimit   = $TrueCurveShaperHighLimit
         TrueCurveShaperMaxLimit    = $TrueCurveShaperMaxLimit
         CurveShaperLocked          = [bool]$CurveShaperLocked
         CurrentCurveShaper         = $currentCs
-        CurrentFmaxMhz             = 4950
+        CurrentFmaxMhz             = if ($InitialFmaxMhz -gt 0) { $InitialFmaxMhz } else { 4950 }
+        OriginalFmaxMhz            = if ($InitialFmaxMhz -gt 0) { $InitialFmaxMhz } else { 4950 }
+        FmaxClampCount             = 0
+        FmaxRestoreCount           = 0
+        FmaxClampEvents            = [System.Collections.Generic.List[string]]::new()
         CurrentPptW                = 88
         CurrentTdcA                = 75
         CurrentEdcA                = 150
@@ -206,6 +236,7 @@ function Convert-SimCurveShaperToSnapshot {
 
 function Disable-SmuSimulation {
     $script:SimState = $null
+    Reset-SmuFmaxHandoffCache
 }
 
 function Test-SmuSimulationActive {
@@ -424,15 +455,41 @@ function Set-SmuCoIsolate {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][int]$Core,
-        [Parameter(Mandatory)][int]$Offset
+        [Parameter(Mandatory)][int]$Offset,
+        [int]$ClampFmaxMhz = 0,
+        [switch]$KeepClamped
     )
     if (Test-SmuSimulationActive) {
-        for ($i = 0; $i -lt $script:SimState.CoreCount; $i++) {
-            $script:SimState.CurrentOffsets["$i"] = if ($i -eq $Core) { $Offset } else { 0 }
+        $s = $script:SimState
+        $allowClamp = ($ClampFmaxMhz -gt 0) -and (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        $wasAbove = ($s.CurrentFmaxMhz -gt $ClampFmaxMhz)
+        if ($allowClamp -and $wasAbove) {
+            $prevFm = [int]$s.CurrentFmaxMhz
+            $s.FmaxClampCount++
+            $s.FmaxClampEvents.Add("isolate-co:clamp:$ClampFmaxMhz")
+            if ($KeepClamped) {
+                $s.CurrentFmaxMhz = $ClampFmaxMhz
+                $script:FmaxHandoffState['IsClamped'] = $true
+                $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                $script:FmaxHandoffState['ClampMhz'] = $ClampFmaxMhz
+            } else {
+                $s.FmaxRestoreCount++
+                $s.FmaxClampEvents.Add("isolate-co:restore:$prevFm")
+            }
+        }
+        for ($i = 0; $i -lt $s.CoreCount; $i++) {
+            $s.CurrentOffsets["$i"] = if ($i -eq $Core) { $Offset } else { 0 }
         }
         return [PSCustomObject]@{ ok = $true; simulated = $true; core = $Core; offset = $Offset }
     }
-    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('isolate-co', '--core', "$Core", '--offset', "$Offset")
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    foreach ($tok in @('isolate-co', '--core', "$Core", '--offset', "$Offset")) { $argsList.Add($tok) }
+    if ($ClampFmaxMhz -gt 0 -and (-not [bool]$script:FmaxHandoffState['UnsupportedCached'])) {
+        $argsList.Add('--clamp-fmax')
+        $argsList.Add("$ClampFmaxMhz")
+        if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+    }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl isolate-co (core $Core, offset $Offset) failed: $($res.Raw)"
     }
@@ -442,16 +499,42 @@ function Set-SmuCoIsolate {
 function Set-SmuCoMap {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$OffsetMap
+        [Parameter(Mandatory)][System.Collections.IDictionary]$OffsetMap,
+        [int]$ClampFmaxMhz = 0,
+        [switch]$KeepClamped
     )
     if (Test-SmuSimulationActive) {
+        $s = $script:SimState
+        $allowClamp = ($ClampFmaxMhz -gt 0) -and (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        $wasAbove = ($s.CurrentFmaxMhz -gt $ClampFmaxMhz)
+        if ($allowClamp -and $wasAbove) {
+            $prevFm = [int]$s.CurrentFmaxMhz
+            $s.FmaxClampCount++
+            $s.FmaxClampEvents.Add("set-co:clamp:$ClampFmaxMhz")
+            if ($KeepClamped) {
+                $s.CurrentFmaxMhz = $ClampFmaxMhz
+                $script:FmaxHandoffState['IsClamped'] = $true
+                $script:FmaxHandoffState['OriginalFmaxMhz'] = $prevFm
+                $script:FmaxHandoffState['ClampMhz'] = $ClampFmaxMhz
+            } else {
+                $s.FmaxRestoreCount++
+                $s.FmaxClampEvents.Add("set-co:restore:$prevFm")
+            }
+        }
         foreach ($k in $OffsetMap.Keys) {
-            $script:SimState.CurrentOffsets["$k"] = [int]$OffsetMap[$k]
+            $s.CurrentOffsets["$k"] = [int]$OffsetMap[$k]
         }
         return [PSCustomObject]@{ ok = $true; simulated = $true }
     }
     $pairs = ($OffsetMap.Keys | Sort-Object { [int]$_ } | ForEach-Object { "${_}:$($OffsetMap[$_])" }) -join ','
-    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('set-co', '--map', $pairs)
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    foreach ($tok in @('set-co', '--map', $pairs)) { $argsList.Add($tok) }
+    if ($ClampFmaxMhz -gt 0 -and (-not [bool]$script:FmaxHandoffState['UnsupportedCached'])) {
+        $argsList.Add('--clamp-fmax')
+        $argsList.Add("$ClampFmaxMhz")
+        if ($KeepClamped) { $argsList.Add('--keep-clamped') }
+    }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl set-co ($pairs) failed: $($res.Raw)"
     }
@@ -459,18 +542,150 @@ function Set-SmuCoMap {
 }
 
 function Reset-SmuCo {
-    param([Parameter(Mandatory)]$Config)
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$ClampFmaxMhz = 0,
+        [int]$RestoreFmaxMhz = 0
+    )
+    $effectiveRestore = if ($RestoreFmaxMhz -gt 0) {
+        $RestoreFmaxMhz
+    } elseif ([bool]$script:FmaxHandoffState['IsClamped'] -and [int]$script:FmaxHandoffState['OriginalFmaxMhz'] -gt 0) {
+        [int]$script:FmaxHandoffState['OriginalFmaxMhz']
+    } else {
+        0
+    }
     if (Test-SmuSimulationActive) {
-        for ($i = 0; $i -lt $script:SimState.CoreCount; $i++) {
-            $script:SimState.CurrentOffsets["$i"] = 0
+        $s = $script:SimState
+        $allowClamp = (-not ($s.IsX3d -and $s.ArchGeneration -ne 'Zen5'))
+        if ($allowClamp -and $ClampFmaxMhz -gt 0 -and $s.CurrentFmaxMhz -gt $ClampFmaxMhz) {
+            $prevFm = [int]$s.CurrentFmaxMhz
+            $s.FmaxClampCount++
+            $s.FmaxClampEvents.Add("reset-co:clamp:$ClampFmaxMhz")
+            $restoreTarget = if ($effectiveRestore -gt 0) { $effectiveRestore } else { $prevFm }
+            $s.CurrentFmaxMhz = $restoreTarget
+            $s.FmaxRestoreCount++
+            $s.FmaxClampEvents.Add("reset-co:restore:$restoreTarget")
+            $script:FmaxHandoffState['IsClamped'] = $false
+        }
+        elseif ($allowClamp -and $effectiveRestore -gt 0 -and $s.CurrentFmaxMhz -lt $effectiveRestore) {
+            $s.CurrentFmaxMhz = $effectiveRestore
+            $s.FmaxRestoreCount++
+            $s.FmaxClampEvents.Add("reset-co:restore:$effectiveRestore")
+            $script:FmaxHandoffState['IsClamped'] = $false
+        }
+        for ($i = 0; $i -lt $s.CoreCount; $i++) {
+            $s.CurrentOffsets["$i"] = 0
         }
         return [PSCustomObject]@{ ok = $true; simulated = $true }
     }
-    $res = Invoke-SmuCtlRaw -Config $Config -Arguments @('reset-co')
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('reset-co')
+    if (-not [bool]$script:FmaxHandoffState['UnsupportedCached']) {
+        if ($ClampFmaxMhz -gt 0) {
+            $argsList.Add('--clamp-fmax')
+            $argsList.Add("$ClampFmaxMhz")
+        }
+        if ($effectiveRestore -gt 0) {
+            $argsList.Add('--restore-fmax')
+            $argsList.Add("$effectiveRestore")
+        }
+    }
+    $res = Invoke-SmuCtlRaw -Config $Config -Arguments $argsList.ToArray()
     if (-not (Get-Prop $res.Json 'ok' $false)) {
         throw "SmuCtl reset-co failed: $($res.Raw)"
     }
+    if ($effectiveRestore -gt 0) {
+        $script:FmaxHandoffState['IsClamped'] = $false
+    }
     return $res.Json
+}
+
+function Enter-SmuFmaxHandoffClamp {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$OriginalFmaxMhz = 0,
+        [int]$ClampMhz = 3800,
+        [bool]$IsX3d = $false,
+        [string]$ArchGeneration = 'Zen5'
+    )
+    if ($ClampMhz -le 0 -or $OriginalFmaxMhz -le $ClampMhz -or $OriginalFmaxMhz -gt 8000) {
+        return $false
+    }
+    # Zen 4 7000X3D locks SetFMax in SMU; Zen 5 9000X3D and non-X3D allow volatile FMax clamp
+    if ($IsX3d -and ($ArchGeneration -ine 'Zen5')) {
+        return $false
+    }
+    if ([bool]$script:FmaxHandoffState['UnsupportedCached']) {
+        return $false
+    }
+    if ([bool]$script:FmaxHandoffState['IsClamped']) {
+        return $true
+    }
+
+    try {
+        $r = Set-SmuPbo -Config $Config -Fmax $ClampMhz
+        if ([bool](Get-Prop $r 'ok' $false)) {
+            $script:FmaxHandoffState['IsClamped'] = $true
+            $script:FmaxHandoffState['OriginalFmaxMhz'] = $OriginalFmaxMhz
+            $script:FmaxHandoffState['ClampMhz'] = $ClampMhz
+            if (Test-SmuSimulationActive) {
+                $script:SimState.FmaxClampCount++
+                $script:SimState.FmaxClampEvents.Add("handoff:clamp:$ClampMhz")
+            }
+            else {
+                Start-Sleep -Milliseconds 15
+            }
+            return $true
+        }
+        else {
+            if (-not (Test-SmuSimulationActive)) {
+                $script:FmaxHandoffState['UnsupportedCached'] = $true
+            }
+            return $false
+        }
+    }
+    catch {
+        if (-not (Test-SmuSimulationActive)) {
+            $script:FmaxHandoffState['UnsupportedCached'] = $true
+        }
+        return $false
+    }
+}
+
+function Exit-SmuFmaxHandoffClamp {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [int]$FallbackOriginalFmaxMhz = 0
+    )
+    $wasClamped = [bool]$script:FmaxHandoffState['IsClamped']
+    $orig = [int]$script:FmaxHandoffState['OriginalFmaxMhz']
+    if ($orig -le 0 -and $FallbackOriginalFmaxMhz -gt 0) {
+        $orig = $FallbackOriginalFmaxMhz
+    }
+    if ((-not $wasClamped) -and $FallbackOriginalFmaxMhz -le 0) {
+        return $false
+    }
+    if (-not $wasClamped) {
+        return $false
+    }
+    $script:FmaxHandoffState['IsClamped'] = $false
+    if ($orig -lt 3000 -or $orig -gt 8000) {
+        return $false
+    }
+    try {
+        $r = Set-SmuPbo -Config $Config -Fmax $orig
+        if ([bool](Get-Prop $r 'ok' $false)) {
+            if (Test-SmuSimulationActive) {
+                $script:SimState.FmaxRestoreCount++
+                $script:SimState.FmaxClampEvents.Add("handoff:restore:$orig")
+            }
+            else {
+                Start-Sleep -Milliseconds 10
+            }
+            return $true
+        }
+    } catch {}
+    return $false
 }
 
 function Get-SmuCurveShaper {
@@ -710,10 +925,16 @@ function Invoke-SmuAllCoreBench {
         $fmaxBonusPct = [Math]::Max(-0.04, ($s.CurrentFmaxMhz - 4750) * 0.00018)
         $csAllCoreBonus = 0.0
         if ($s.ArchGeneration -eq 'Zen5' -and $null -ne (Get-Prop $s 'CurrentCurveShaper' $null)) {
+            $csM = $s.CurrentCurveShaper['Med']
+            $csMMin = [Math]::Min([int]$csM['med'], [int]$csM['high'])
+            $trueMedLim = [int](Get-Prop $s 'TrueCurveShaperMedLimit' -12)
+            if ($csMMin -lt 0 -and $csMMin -ge $trueMedLim) {
+                $csAllCoreBonus += (-$csMMin) * 3.5
+            }
             $csH = $s.CurrentCurveShaper['High']
             $csHMin = [Math]::Min([int]$csH['med'], [int]$csH['high'])
             if ($csHMin -lt 0 -and $csHMin -ge [int]$s.TrueCurveShaperHighLimit) {
-                $csAllCoreBonus = (-$csHMin) * 4.5
+                $csAllCoreBonus += (-$csHMin) * 4.5
             }
         }
         $perCoreOps = [System.Collections.Generic.List[double]]::new()

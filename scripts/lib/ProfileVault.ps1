@@ -1178,6 +1178,7 @@ function ConvertFrom-UndervoltyTransferCode {
         }
     }
 
+    $csMedVal = 0
     $csHighVal = 0
     $csMaxVal = 0
     $hwTiers = [System.Collections.Generic.List[object]]::new()
@@ -1186,7 +1187,8 @@ function ConvertFrom-UndervoltyTransferCode {
             if ($seg -imatch '^(min|low|med|high|max):(-?\d+),(-?\d+),(-?\d+)$') {
                 $tName = $Matches[1].Substring(0, 1).ToUpperInvariant() + $Matches[1].Substring(1).ToLowerInvariant()
                 $tLo = [int]$Matches[2]; $tMd = [int]$Matches[3]; $tHi = [int]$Matches[4]
-                if ($tName -eq 'High') { $csHighVal = $tHi }
+                if ($tName -eq 'Med') { $csMedVal = $tHi }
+                elseif ($tName -eq 'High') { $csHighVal = $tHi }
                 elseif ($tName -eq 'Max') { $csMaxVal = $tHi }
                 $hwTiers.Add([ordered]@{ tier = $tName; low = $tLo; med = $tMd; high = $tHi })
             }
@@ -1249,10 +1251,13 @@ function ConvertFrom-UndervoltyTransferCode {
             tuned         = $hasCs
             skippedReason = if ($hasCs) { '' } elseif ($archGen -ne 'Zen5') { "Not Zen 5 ($archGen)" } else { '' }
             spec          = $cleanCs
+            medFreqRaw    = $csMedVal
+            medFreqFinal  = $csMedVal
             highFreqRaw   = $csHighVal
             highFreqFinal = $csHighVal
             maxFreqRaw    = $csMaxVal
             maxFreqFinal  = $csMaxVal
+            medBandDone   = $true
             highBandDone  = $true
             maxBandDone   = $true
         }

@@ -3917,6 +3917,37 @@ namespace Undervolty.App
                     qrSetup9950 != null && qrSetup9950.GetLength(0) >= 21 &&
                     qrSetup7800 != null && qrSetup7800.GetLength(0) >= 21,
                     "v321_anywhere_bios_setup_qr_url_and_matrix");
+
+                // 47. v3.3.0 MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write, Med-Freq Curve Shaper formatting, & BIOS Watchdog guidance
+                string wtPath = Path.Combine(tempRoot, "v330_wt_atomic.json");
+                StateService.WriteTextAtomic(wtPath, "{\"step\":1}");
+                string wtFirst = StateService.ReadTextShared(wtPath);
+                StateService.WriteTextAtomic(wtPath, "{\"step\":2,\"durable\":true}");
+                string wtSecond = StateService.ReadTextShared(wtPath);
+
+                string medSpec = "med:0,-6,-6;high:0,-3,-3;max:0,-3,-3";
+                string medCompact = StateService.FormatCompactCurveShaperQueryParam(medSpec);
+                string medSummary = StateService.FormatCurveShaperDisplaySummary(medSpec);
+                Dictionary<string, object> medDict = StateService.BuildCurveShaperStateDict(medSpec);
+                string medOnlyCompact = StateService.FormatCompactCurveShaperQueryParam("med:0,-9,-9");
+
+                check(
+                    string.Equals(wtFirst, "{\"step\":1}", StringComparison.Ordinal) &&
+                    string.Equals(wtSecond, "{\"step\":2,\"durable\":true}", StringComparison.Ordinal) &&
+                    string.Equals(medCompact, "Med-6,H-3,M-3", StringComparison.Ordinal) &&
+                    string.Equals(medOnlyCompact, "Med-9", StringComparison.Ordinal) &&
+                    medSummary.IndexOf("Med Freq -6", StringComparison.Ordinal) >= 0 &&
+                    medSummary.IndexOf("High Freq -3", StringComparison.Ordinal) >= 0 &&
+                    medSummary.IndexOf("Max Freq -3", StringComparison.Ordinal) >= 0 &&
+                    medDict != null &&
+                    medDict.ContainsKey("medFreqFinal") &&
+                    Convert.ToInt32(medDict["medFreqFinal"], CultureInfo.InvariantCulture) == -6 &&
+                    !string.IsNullOrEmpty(repCppcActive.WatchdogBiosPath) &&
+                    repCppcActive.WatchdogBiosPath.IndexOf("Core Watchdog Timer", StringComparison.Ordinal) >= 0 &&
+                    !string.IsNullOrEmpty(repCppcActive.WatchdogTimerTip) &&
+                    rep9950.Unlocks.Count == 5 &&
+                    rep9950.OnboardingSteps.Count == 4,
+                    "v330_write_through_atomic_med_curve_shaper_and_watchdog_guidance");
             }
             catch (Exception ex)
             {

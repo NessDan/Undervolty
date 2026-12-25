@@ -1492,18 +1492,21 @@ namespace Undervolty.App
                 fs.Flush(true);
             }
 
+            if (File.Exists(path))
+            {
+                FileAttributes existingAttr = File.GetAttributes(path);
+                if ((existingAttr & FileAttributes.ReparsePoint) != 0)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    throw new IOException("Refusing to atomically overwrite reparse point: " + path);
+                }
+            }
+
             for (int attempt = 1; attempt <= 5; attempt++)
             {
                 try
                 {
-                    if (File.Exists(path))
-                    {
-                        File.Replace(tmp, path, null, true);
-                    }
-                    else
-                    {
-                        File.Move(tmp, path);
-                    }
+                    NativeMethods.MoveReplaceWriteThrough(tmp, path);
                     return;
                 }
                 catch
@@ -6573,8 +6576,9 @@ namespace Undervolty.App
             return false;
         }
 
-        private static void ParseCurveShaperHighMax(string csSpec, out int highVal, out int maxVal)
+        private static void ParseCurveShaperBands(string csSpec, out int medVal, out int highVal, out int maxVal)
         {
+            medVal = 0;
             highVal = 0;
             maxVal = 0;
             if (string.IsNullOrEmpty(csSpec)) return;
@@ -6596,7 +6600,12 @@ namespace Undervolty.App
                         break;
                     }
                 }
-                if (string.Equals(band, "high", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(band, "med", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(band, "medium", StringComparison.OrdinalIgnoreCase))
+                {
+                    medVal = bandVal;
+                }
+                else if (string.Equals(band, "high", StringComparison.OrdinalIgnoreCase))
                 {
                     highVal = bandVal;
                 }
@@ -6610,10 +6619,15 @@ namespace Undervolty.App
         public static string FormatCompactCurveShaperQueryParam(string csSpec)
         {
             if (string.IsNullOrEmpty(csSpec)) return string.Empty;
+            int medVal;
             int highVal;
             int maxVal;
-            ParseCurveShaperHighMax(csSpec, out highVal, out maxVal);
+            ParseCurveShaperBands(csSpec, out medVal, out highVal, out maxVal);
             List<string> parts = new List<string>();
+            if (medVal != 0)
+            {
+                parts.Add("Med" + FormatSigned(medVal));
+            }
             if (highVal != 0)
             {
                 parts.Add("H" + FormatSigned(highVal));
@@ -6628,10 +6642,15 @@ namespace Undervolty.App
         public static string FormatCurveShaperDisplaySummary(string csSpec)
         {
             if (string.IsNullOrEmpty(csSpec)) return string.Empty;
+            int medVal;
             int highVal;
             int maxVal;
-            ParseCurveShaperHighMax(csSpec, out highVal, out maxVal);
+            ParseCurveShaperBands(csSpec, out medVal, out highVal, out maxVal);
             List<string> parts = new List<string>();
+            if (medVal != 0)
+            {
+                parts.Add(string.Format(CultureInfo.InvariantCulture, "Med Freq {0}", FormatSigned(medVal)));
+            }
             if (highVal != 0)
             {
                 parts.Add(string.Format(CultureInfo.InvariantCulture, "High Freq {0}", FormatSigned(highVal)));
@@ -6654,12 +6673,14 @@ namespace Undervolty.App
             {
                 return null;
             }
+            int medVal;
             int highVal;
             int maxVal;
-            ParseCurveShaperHighMax(clean, out highVal, out maxVal);
+            ParseCurveShaperBands(clean, out medVal, out highVal, out maxVal);
             Dictionary<string, object> cs = new Dictionary<string, object>();
             cs["tuned"] = true;
             cs["spec"] = clean;
+            cs["medFreqFinal"] = medVal;
             cs["highFreqFinal"] = highVal;
             cs["maxFreqFinal"] = maxVal;
             return cs;

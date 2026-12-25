@@ -104,13 +104,32 @@ function Invoke-SimulatedStressOutcome {
 
     # Zen 5 Curve Shaper simulation stability check
     if ($s.ArchGeneration -eq 'Zen5' -and $null -ne (Get-Prop $s 'CurrentCurveShaper' $null)) {
+        $csMed  = $s.CurrentCurveShaper['Med']
         $csHigh = $s.CurrentCurveShaper['High']
         $csMax  = $s.CurrentCurveShaper['Max']
+        $csMedMin  = if ($null -ne $csMed) { [Math]::Min([int]$csMed['med'], [int]$csMed['high']) } else { 0 }
         $csHighMin = [Math]::Min([int]$csHigh['med'], [int]$csHigh['high'])
         $csMaxMin  = [Math]::Min([int]$csMax['med'], [int]$csMax['high'])
+        $trueMedLim  = [int](Get-Prop $s 'TrueCurveShaperMedLimit' -12)
         $trueHighLim = [int](Get-Prop $s 'TrueCurveShaperHighLimit' -9)
         $trueMaxLim  = [int](Get-Prop $s 'TrueCurveShaperMaxLimit' -6)
 
+        if ($IsCombined -and $csMedMin -lt $trueMedLim) {
+            return [PSCustomObject]@{
+                Status          = 'CALC_ERROR'
+                Passed          = $false
+                Reason          = "[SIM] Zen 5 Curve Shaper Med-freq band unstable (med=$($csMed['med']), high=$($csMed['high']) < limit $trueMedLim) during $TestName"
+                ElapsedSec      = 0.5
+                OffendingCore   = -1
+                WheaEvents      = @()
+                PeakTempC       = $peakTemp
+                AvgTempC        = $peakTemp
+                AvgReportedMhz  = 4900.0
+                AvgEffectiveMhz = 4870.0
+                MinStretchRatio = 0.99
+                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            }
+        }
         if ($IsCombined -and $csHighMin -lt $trueHighLim) {
             return [PSCustomObject]@{
                 Status          = 'CALC_ERROR'
@@ -146,11 +165,15 @@ function Invoke-SimulatedStressOutcome {
         }
     }
 
+    $simCliffLimits = Get-Prop $s 'CliffWakeLimits' $null
     foreach ($c in $TargetCores) {
         $co = [int]$s.CurrentOffsets["$c"]
         $limit = $s.TrueCrashLimits[$c] + $SensitivityBias
         if ($IsCombined) {
             $limit += $s.CombinedPenalty[$c]
+        }
+        if ($TestName -eq 'TransientCliffDrop' -and $null -ne $simCliffLimits -and $c -lt $simCliffLimits.Count -and $null -ne $simCliffLimits[$c]) {
+            $limit = [Math]::Max($limit, [int]$simCliffLimits[$c])
         }
         if ($co -lt $limit) {
             $coreApics = Get-Prop $s 'CoreApicIds' $null
@@ -236,13 +259,19 @@ function Invoke-YCruncherStress {
         [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
         [string]$CoMapStr = '',
-        [bool]$IsCombined = $false
+        [bool]$IsCombined = $false,
+        [switch]$UseFmaxSoftLanding,
+        [scriptblock]$BeforeProcessTerminate = $null
     )
     if (Test-SmuSimulationActive) {
         $bias = if ($BinaryProfile -eq 'Kagari') { 0 } else { 1 }
-        return Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
+        $simOut = Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
             -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
+        if ($null -ne $BeforeProcessTerminate) {
+            try { & $BeforeProcessTerminate } catch {}
+        }
+        return $simOut
     }
 
     $exePath = switch ($BinaryProfile) {
@@ -275,6 +304,7 @@ function Invoke-YCruncherStress {
     $testsBlock = ($effectiveTests | ForEach-Object { "            `"$_`"" }) -join "`n"
     $coresBlock = ($logicalThreads -join ' ')
 
+    $cfgSecondsTotal = if ($UseFmaxSoftLanding -and $null -ne $BeforeProcessTerminate) { $DurationSec + 3 } else { $DurationSec }
     $cfgContent = @"
 {
     Action : "StressTest"
@@ -283,7 +313,7 @@ function Invoke-YCruncherStress {
         LogicalCores : [$coresBlock]
         TotalMemory : $totalMemBytes
         SecondsPerTest : $perTestSec
-        SecondsTotal : $DurationSec
+        SecondsTotal : $cfgSecondsTotal
         StopOnError : "true"
         Tests : [
 $testsBlock
@@ -325,13 +355,24 @@ $testsBlock
     }
 
     try {
-        $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
-            -DurationSec ($DurationSec + 15) -StartUtc $startUtc `
-            -Phase $Phase -TestName "yCruncher-$BinaryProfile($($effectiveTests -join '+'))" `
-            -TargetCores $TargetCores -CoMapStr $CoMapStr `
-            -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
-            -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
-            -LiveErrorCheck $liveCheck -ExpectNaturalExit
+        if ($UseFmaxSoftLanding -and $null -ne $BeforeProcessTerminate) {
+            $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
+                -DurationSec $DurationSec -StartUtc $startUtc `
+                -Phase $Phase -TestName "yCruncher-$BinaryProfile($($effectiveTests -join '+'))" `
+                -TargetCores $TargetCores -CoMapStr $CoMapStr `
+                -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+                -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
+                -LiveErrorCheck $liveCheck -BeforeProcessTerminate $BeforeProcessTerminate
+        }
+        else {
+            $result = Wait-StressProcessWithWatchdog -Config $Config -Process $proc `
+                -DurationSec ($DurationSec + 15) -StartUtc $startUtc `
+                -Phase $Phase -TestName "yCruncher-$BinaryProfile($($effectiveTests -join '+'))" `
+                -TargetCores $TargetCores -CoMapStr $CoMapStr `
+                -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
+                -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
+                -LiveErrorCheck $liveCheck -ExpectNaturalExit -BeforeProcessTerminate $BeforeProcessTerminate
+        }
     }
     finally {
         Stop-ProcessTreeSafe -Process $proc
@@ -355,13 +396,18 @@ function Invoke-Prime95Stress {
         [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
         [string]$CoMapStr = '',
-        [bool]$IsCombined = $false
+        [bool]$IsCombined = $false,
+        [scriptblock]$BeforeProcessTerminate = $null
     )
     if (Test-SmuSimulationActive) {
         $bias = if ($Preset -like 'SSE*') { 0 } else { 1 }
-        return Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
+        $simOutP95 = Invoke-SimulatedStressOutcome -Config $Config -TestName "Prime95-$Preset" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
             -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
+        if ($null -ne $BeforeProcessTerminate) {
+            try { & $BeforeProcessTerminate } catch {}
+        }
+        return $simOutP95
     }
 
     $srcExe = $Config.Paths.Prime95Exe
@@ -461,7 +507,7 @@ NumCPUs=$threadCount
             -TargetCores $TargetCores -CoMapStr $CoMapStr `
             -ThreadsPerCore $ThreadsPerCore -PhysicalCores $PhysicalCores `
             -ApicToCoreMap $ApicToCoreMap -EffectiveMaxTempC $EffectiveMaxTempC `
-            -LiveErrorCheck $liveCheck
+            -LiveErrorCheck $liveCheck -BeforeProcessTerminate $BeforeProcessTerminate
     }
     finally {
         Stop-ProcessTreeSafe -Process $proc
@@ -563,9 +609,13 @@ function Invoke-CoreMicroBenchCanary {
         [System.Collections.IDictionary]$ApicToCoreMap = $null,
         [Nullable[double]]$EffectiveMaxTempC = $null,
         [string]$Phase = '',
-        [string]$CoMapStr = ''
+        [string]$CoMapStr = '',
+        [double]$BaselineOpsPerAperf = 0.0,
+        [int]$Windows = 3,
+        [double]$OpsPerAperfDropPct = 3.0
     )
     $dur = [Math]::Max(1, $DurationSec)
+    $winCount = [Math]::Max(1, [Math]::Min(5, $Windows))
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
 
     if (Test-SmuSimulationActive) {
@@ -576,19 +626,23 @@ function Invoke-CoreMicroBenchCanary {
 
         if (Test-Path $stopSentinel) {
             return [PSCustomObject]@{
-                Status          = 'USER_STOP'
-                Passed          = $false
-                CanaryCaught    = $false
-                Reason          = '[SIM] Graceful stop requested via stop.requested sentinel during pre-stress canary.'
-                ElapsedSec      = 0.1
-                OffendingCore   = -1
-                WheaEvents      = @()
-                PeakTempC       = $peakTemp
-                AvgTempC        = $peakTemp
-                AvgReportedMhz  = 4850.0
-                AvgEffectiveMhz = 4830.0
-                MinStretchRatio = 1.0
-                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+                Status            = 'USER_STOP'
+                Passed            = $false
+                CanaryCaught      = $false
+                Reason            = '[SIM] Graceful stop requested via stop.requested sentinel during pre-stress canary.'
+                ElapsedSec        = 0.1
+                OffendingCore     = -1
+                WheaEvents        = @()
+                PeakTempC         = $peakTemp
+                AvgTempC          = $peakTemp
+                AvgReportedMhz    = 4850.0
+                AvgEffectiveMhz   = 4830.0
+                MinStretchRatio   = 1.0
+                AvgVcoreV         = $tel.latest.vcoreVidApproxV
+                AperfClockMhz     = 4830.0
+                OpsPerAperf       = 0.0
+                WindowOpsPerAperf = @()
+                StretchEval       = $null
             }
         }
 
@@ -606,207 +660,336 @@ function Invoke-CoreMicroBenchCanary {
         }
         if ($peakTemp -ge $abortTempC) {
             return [PSCustomObject]@{
-                Status          = 'THERMAL_LIMIT'
-                Passed          = $false
-                CanaryCaught    = $false
-                Reason          = "[SIM] Pre-stress canary die temperature exceeded abort cap (${peakTemp}C >= ${abortTempC}C; Tctl limit ${maxTempC}C)"
-                ElapsedSec      = 0.2
-                OffendingCore   = -1
-                WheaEvents      = @()
-                PeakTempC       = $peakTemp
-                AvgTempC        = $peakTemp
-                AvgReportedMhz  = 4850.0
-                AvgEffectiveMhz = 4830.0
-                MinStretchRatio = 1.0
-                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+                Status            = 'THERMAL_LIMIT'
+                Passed            = $false
+                CanaryCaught      = $false
+                Reason            = "[SIM] Pre-stress canary die temperature exceeded abort cap (${peakTemp}C >= ${abortTempC}C; Tctl limit ${maxTempC}C)"
+                ElapsedSec        = 0.2
+                OffendingCore     = -1
+                WheaEvents        = @()
+                PeakTempC         = $peakTemp
+                AvgTempC          = $peakTemp
+                AvgReportedMhz    = 4850.0
+                AvgEffectiveMhz   = 4830.0
+                MinStretchRatio   = 1.0
+                AvgVcoreV         = $tel.latest.vcoreVidApproxV
+                AperfClockMhz     = 4830.0
+                OpsPerAperf       = 0.0
+                WindowOpsPerAperf = @()
+                StretchEval       = $null
             }
         }
 
         $co = [int]$s.CurrentOffsets["$Core"]
         $trueLim = [int]$s.TrueCrashLimits[$Core]
+        $kneeSim = if ($Core -lt $s.ClockStretchKnees.Count) { [int]$s.ClockStretchKnees[$Core] } else { $trueLim }
+        $baseSimOpa = [Math]::Round(860.0 + ($Core * 2.5), 4)
+        $stretchDropFactor = if ($co -lt $kneeSim) {
+            [Math]::Max(0.70, 1.0 - (($kneeSim - $co) * 0.018))
+        } else {
+            1.0
+        }
+        $simOpa = [Math]::Round($baseSimOpa * $stretchDropFactor, 4)
+        $simWins = [double[]]@(for ($wi = 0; $wi -lt $winCount; $wi++) { $simOpa })
+
         if ($co -le ($trueLim - 4)) {
             return [PSCustomObject]@{
-                Status          = 'CALC_ERROR'
-                Passed          = $false
-                CanaryCaught    = $true
-                Reason          = "[SIM] Pre-stress ${dur}s ALU/FPU canary caught gross instability on Core $Core at CO=$co (true limit $trueLim) before heavy load"
-                ElapsedSec      = 0.2
-                OffendingCore   = $Core
-                WheaEvents      = @()
-                PeakTempC       = $peakTemp
-                AvgTempC        = $peakTemp
-                AvgReportedMhz  = 4850.0
-                AvgEffectiveMhz = 4830.0
-                MinStretchRatio = 1.0
-                AvgVcoreV       = $tel.latest.vcoreVidApproxV
+                Status            = 'CALC_ERROR'
+                Passed            = $false
+                CanaryCaught      = $true
+                Reason            = "[SIM] Pre-stress ${dur}s ALU/FPU canary caught gross instability on Core $Core at CO=$co (true limit $trueLim) before heavy load"
+                ElapsedSec        = 0.2
+                OffendingCore     = $Core
+                WheaEvents        = @()
+                PeakTempC         = $peakTemp
+                AvgTempC          = $peakTemp
+                AvgReportedMhz    = 4850.0
+                AvgEffectiveMhz   = 4830.0
+                MinStretchRatio   = 1.0
+                AvgVcoreV         = $tel.latest.vcoreVidApproxV
+                AperfClockMhz     = 4830.0
+                OpsPerAperf       = $simOpa
+                WindowOpsPerAperf = $simWins
+                StretchEval       = $null
+            }
+        }
+
+        $simStretchEval = if ($BaselineOpsPerAperf -gt 0.0) {
+            Test-OpsPerAperfStretch -BaselineOpsPerAperf $BaselineOpsPerAperf -WindowOpsPerAperf $simWins `
+                -MedianOpsPerAperf $simOpa -DropThresholdPct $OpsPerAperfDropPct
+        } else { $null }
+        if ($null -ne $simStretchEval -and $simStretchEval.Stretched) {
+            return [PSCustomObject]@{
+                Status            = 'CLOCK_STRETCH'
+                Passed            = $false
+                CanaryCaught      = $true
+                Reason            = "[SIM] $($simStretchEval.Reason)"
+                ElapsedSec        = 0.2
+                OffendingCore     = $Core
+                WheaEvents        = @()
+                PeakTempC         = $peakTemp
+                AvgTempC          = $peakTemp
+                AvgReportedMhz    = 4850.0
+                AvgEffectiveMhz   = [Math]::Round(4830.0 * $stretchDropFactor, 1)
+                MinStretchRatio   = [Math]::Round($stretchDropFactor, 4)
+                AvgVcoreV         = $tel.latest.vcoreVidApproxV
+                AperfClockMhz     = [Math]::Round(4830.0 * $stretchDropFactor, 1)
+                OpsPerAperf       = $simOpa
+                WindowOpsPerAperf = $simWins
+                StretchEval       = $simStretchEval
             }
         }
 
         return [PSCustomObject]@{
-            Status          = 'PASS'
-            Passed          = $true
-            CanaryCaught    = $false
-            Reason          = ''
-            ElapsedSec      = 0.2
-            OffendingCore   = -1
-            WheaEvents      = @()
-            PeakTempC       = $peakTemp
-            AvgTempC        = $peakTemp
-            AvgReportedMhz  = 4850.0
-            AvgEffectiveMhz = 4830.0
-            MinStretchRatio = 1.0
-            AvgVcoreV       = $tel.latest.vcoreVidApproxV
+            Status            = 'PASS'
+            Passed            = $true
+            CanaryCaught      = $false
+            Reason            = ''
+            ElapsedSec        = 0.2
+            OffendingCore     = -1
+            WheaEvents        = @()
+            PeakTempC         = $peakTemp
+            AvgTempC          = $peakTemp
+            AvgReportedMhz    = 4850.0
+            AvgEffectiveMhz   = 4830.0
+            MinStretchRatio   = 1.0
+            AvgVcoreV         = $tel.latest.vcoreVidApproxV
+            AperfClockMhz     = 4830.0
+            OpsPerAperf       = $simOpa
+            WindowOpsPerAperf = $simWins
+            StretchEval       = $simStretchEval
         }
     }
 
     if (Test-Path $stopSentinel) {
         return [PSCustomObject]@{
-            Status          = 'USER_STOP'
-            Passed          = $false
-            CanaryCaught    = $false
-            Reason          = 'Graceful stop requested via stop.requested sentinel before pre-stress canary.'
-            ElapsedSec      = 0.0
-            OffendingCore   = -1
-            WheaEvents      = @()
-            PeakTempC       = 0.0
-            AvgTempC        = 0.0
-            AvgReportedMhz  = 0.0
-            AvgEffectiveMhz = 0.0
-            MinStretchRatio = 1.0
-            AvgVcoreV       = 0.0
+            Status            = 'USER_STOP'
+            Passed            = $false
+            CanaryCaught      = $false
+            Reason            = 'Graceful stop requested via stop.requested sentinel before pre-stress canary.'
+            ElapsedSec        = 0.0
+            OffendingCore     = -1
+            WheaEvents        = @()
+            PeakTempC         = 0.0
+            AvgTempC          = 0.0
+            AvgReportedMhz    = 0.0
+            AvgEffectiveMhz   = 0.0
+            MinStretchRatio   = 1.0
+            AvgVcoreV         = 0.0
+            AperfClockMhz     = 0.0
+            OpsPerAperf       = 0.0
+            WindowOpsPerAperf = @()
+            StretchEval       = $null
         }
     }
 
     $preYield = Get-Session0DesktopYieldDecision
     if ($preYield.ShouldYield -or ($preYield.WaitForLogonBurst -and (-not $preYield.AutoLogon))) {
         return [PSCustomObject]@{
-            Status          = 'DESKTOP_YIELD'
-            Passed          = $false
-            CanaryCaught    = $false
-            Reason          = $preYield.Reason
-            ElapsedSec      = 0.0
-            OffendingCore   = -1
-            WheaEvents      = @()
-            PeakTempC       = 0.0
-            AvgTempC        = 0.0
-            AvgReportedMhz  = 0.0
-            AvgEffectiveMhz = 0.0
-            MinStretchRatio = 1.0
-            AvgVcoreV       = 0.0
+            Status            = 'DESKTOP_YIELD'
+            Passed            = $false
+            CanaryCaught      = $false
+            Reason            = $preYield.Reason
+            ElapsedSec        = 0.0
+            OffendingCore     = -1
+            WheaEvents        = @()
+            PeakTempC         = 0.0
+            AvgTempC          = 0.0
+            AvgReportedMhz    = 0.0
+            AvgEffectiveMhz   = 0.0
+            MinStretchRatio   = 1.0
+            AvgVcoreV         = 0.0
+            AperfClockMhz     = 0.0
+            OpsPerAperf       = 0.0
+            WindowOpsPerAperf = @()
+            StretchEval       = $null
         }
     }
 
     $tpc = [Math]::Max(1, [Math]::Min(2, $ThreadsPerCore))
-    $startUtc = [DateTime]::UtcNow
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $Config.Paths.SmuCtlExe
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$dur")) {
-        $psi.ArgumentList.Add($a)
-    }
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $outTask = $proc.StandardOutput.ReadToEndAsync()
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $timeoutSec = [Math]::Max(15, $dur + 12)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $status = 'PASS'
-    $reason = ''
-    $canaryCaught = $false
-    $offendingCore = -1
-    $wheaHit = @()
-    $outText = ''
-    $errText = ''
-    $exitCode = -1
-
-    try {
-        while (-not $proc.HasExited) {
-            if (Test-Path $stopSentinel) {
-                $status = 'USER_STOP'
-                $reason = 'Graceful stop requested via stop.requested sentinel during pre-stress canary.'
-                Stop-ProcessTreeSafe -Process $proc
-                break
-            }
-            $yd = Get-Session0DesktopYieldDecision
-            if ($yd.ShouldYield -or ($yd.WaitForLogonBurst -and (-not $yd.AutoLogon))) {
-                $status = 'DESKTOP_YIELD'
-                $reason = $yd.Reason
-                Stop-ProcessTreeSafe -Process $proc
-                break
-            }
-            if ($sw.Elapsed.TotalSeconds -ge $timeoutSec) {
-                $status = 'CALC_ERROR'
-                $canaryCaught = $true
-                $offendingCore = $Core
-                $reason = "Pre-stress ${dur}s ALU/FPU canary timed out after ${timeoutSec}s on Core $Core (possible soft hang)"
-                Stop-ProcessTreeSafe -Process $proc
-                break
-            }
-            Start-Sleep -Milliseconds 200
+    $invokeCanaryOnce = {
+        $startUtcOnce = [DateTime]::UtcNow
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $Config.Paths.SmuCtlExe
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        foreach ($a in @('bench', '--core', "$Core", '--duration-sec', "$dur", '--windows', "$winCount")) {
+            $psi.ArgumentList.Add($a)
         }
 
-        if ($status -eq 'PASS' -and $proc.HasExited) {
-            $exitCode = [int]$proc.ExitCode
-            $outText = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
-            $errText = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
-        }
-    }
-    finally {
-        $sw.Stop()
-        if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
-        $proc.Dispose()
-    }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $timeoutSec = [Math]::Max(15, $dur + 12)
+        $swOnce = [System.Diagnostics.Stopwatch]::StartNew()
+        $stOnce = 'PASS'
+        $rsnOnce = ''
+        $caughtOnce = $false
+        $offCoreOnce = -1
+        $wheaOnce = @()
+        $outText = ''
+        $errText = ''
+        $exitCode = -1
+        $aperfMhzOnce = 0.0
+        $opaOnce = 0.0
+        $winOpaList = [System.Collections.Generic.List[double]]::new()
 
-    if ($status -eq 'PASS') {
-        $whea = @(Get-WheaEventsSince -SinceUtc $startUtc -ThreadsPerCore $tpc `
-            -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
-        if ($whea.Count -gt 0) {
-            $status = 'WHEA_ERROR'
-            $canaryCaught = $true
-            $wheaHit = $whea
-            $offendingCore = if ($whea[0].LogicalCore -ge 0) { $whea[0].LogicalCore } else { $Core }
-            $reason = "Pre-stress canary WHEA Event ID $($whea[0].EventId) (APIC=$($whea[0].ApicId), Core=$offendingCore): $($whea[0].Message)"
-        }
-        else {
-            $j = $null
-            try {
-                if (-not [string]::IsNullOrWhiteSpace($outText)) {
-                    $j = $outText.Trim() | ConvertFrom-Json -ErrorAction Stop
+        try {
+            while (-not $proc.HasExited) {
+                if (Test-Path $stopSentinel) {
+                    $stOnce = 'USER_STOP'
+                    $rsnOnce = 'Graceful stop requested via stop.requested sentinel during pre-stress canary.'
+                    Stop-ProcessTreeSafe -Process $proc
+                    break
                 }
-            } catch {}
-            $jsonOk = ($null -ne $j) -and [bool](Get-Prop $j 'ok' $false)
-            $checksumOk = ($null -ne $j) -and [bool](Get-Prop $j 'checksumValid' $false)
-            if ($exitCode -ne 0 -or (-not $jsonOk) -or (-not $checksumOk)) {
-                $status = 'CALC_ERROR'
-                $canaryCaught = $true
-                $offendingCore = $Core
-                $jErr = if ($null -ne $j) { [string](Get-Prop $j 'error' (Get-Prop $j 'message' '')) } else { '' }
-                if ([string]::IsNullOrWhiteSpace($jErr) -and (-not [string]::IsNullOrWhiteSpace($errText))) {
-                    $jErr = $errText.Trim()
+                $yd = Get-Session0DesktopYieldDecision
+                if ($yd.ShouldYield -or ($yd.WaitForLogonBurst -and (-not $yd.AutoLogon))) {
+                    $stOnce = 'DESKTOP_YIELD'
+                    $rsnOnce = $yd.Reason
+                    Stop-ProcessTreeSafe -Process $proc
+                    break
                 }
-                $detailSuffix = if ($jErr) { " ($jErr)" } else { '' }
-                $reason = "Pre-stress ${dur}s ALU/FPU canary failed on Core $Core (exit=$exitCode, ok=$jsonOk, checksumValid=$checksumOk)$detailSuffix"
+                if ($swOnce.Elapsed.TotalSeconds -ge $timeoutSec) {
+                    $stOnce = 'CALC_ERROR'
+                    $caughtOnce = $true
+                    $offCoreOnce = $Core
+                    $rsnOnce = "Pre-stress ${dur}s ALU/FPU canary timed out after ${timeoutSec}s on Core $Core (possible soft hang)"
+                    Stop-ProcessTreeSafe -Process $proc
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+
+            if ($stOnce -eq 'PASS' -and $proc.HasExited) {
+                $exitCode = [int]$proc.ExitCode
+                $outText = if ($outTask.Wait(2000)) { $outTask.Result } else { '' }
+                $errText = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
+            }
+        }
+        finally {
+            $swOnce.Stop()
+            if (-not $proc.HasExited) { Stop-ProcessTreeSafe -Process $proc }
+            $proc.Dispose()
+        }
+
+        if ($stOnce -eq 'PASS') {
+            $whea = @(Get-WheaEventsSince -SinceUtc $startUtcOnce -ThreadsPerCore $tpc `
+                -PhysicalCores $PhysicalCores -ApicToCoreMap $ApicToCoreMap | Where-Object { $null -ne $_ -and ($null -ne (Get-Prop $_ 'LogicalCore' $null)) })
+            if ($whea.Count -gt 0) {
+                $stOnce = 'WHEA_ERROR'
+                $caughtOnce = $true
+                $wheaOnce = $whea
+                $offCoreOnce = if ($whea[0].LogicalCore -ge 0) { $whea[0].LogicalCore } else { $Core }
+                $rsnOnce = "Pre-stress canary WHEA Event ID $($whea[0].EventId) (APIC=$($whea[0].ApicId), Core=$offCoreOnce): $($whea[0].Message)"
+            }
+            else {
+                $j = $null
+                try {
+                    if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                        $j = $outText.Trim() | ConvertFrom-Json -ErrorAction Stop
+                    }
+                } catch {}
+                $jsonOk = ($null -ne $j) -and [bool](Get-Prop $j 'ok' $false)
+                $checksumOk = ($null -ne $j) -and [bool](Get-Prop $j 'checksumValid' $false)
+                if ($exitCode -ne 0 -or (-not $jsonOk) -or (-not $checksumOk)) {
+                    $stOnce = 'CALC_ERROR'
+                    $caughtOnce = $true
+                    $offCoreOnce = $Core
+                    $jErr = if ($null -ne $j) { [string](Get-Prop $j 'error' (Get-Prop $j 'message' '')) } else { '' }
+                    if ([string]::IsNullOrWhiteSpace($jErr) -and (-not [string]::IsNullOrWhiteSpace($errText))) {
+                        $jErr = $errText.Trim()
+                    }
+                    $detailSuffix = if ($jErr) { " ($jErr)" } else { '' }
+                    $rsnOnce = "Pre-stress ${dur}s ALU/FPU canary failed on Core $Core (exit=$exitCode, ok=$jsonOk, checksumValid=$checksumOk)$detailSuffix"
+                }
+                else {
+                    $aperfMhzOnce = [double](Get-Prop $j 'aperfClockMhz' 0.0)
+                    $opaOnce = [double](Get-Prop $j 'opsPerAperf' 0.0)
+                    foreach ($wm in @(Get-Prop $j 'windowMetrics' @())) {
+                        if ($null -eq $wm) { continue }
+                        $wOpa = [double](Get-Prop $wm 'opsPerAperf' 0.0)
+                        if ($wOpa -gt 0.0) { $winOpaList.Add($wOpa) }
+                    }
+                }
+            }
+        }
+
+        return [PSCustomObject]@{
+            Status            = $stOnce
+            CanaryCaught      = $caughtOnce
+            Reason            = $rsnOnce
+            ElapsedSec        = [Math]::Round($swOnce.Elapsed.TotalSeconds, 2)
+            OffendingCore     = $offCoreOnce
+            WheaEvents        = $wheaOnce
+            AperfClockMhz     = $aperfMhzOnce
+            OpsPerAperf       = $opaOnce
+            WindowOpsPerAperf = [double[]]$winOpaList.ToArray()
+        }
+    }
+
+    $run1 = & $invokeCanaryOnce
+    $status = $run1.Status
+    $reason = $run1.Reason
+    $canaryCaught = $run1.CanaryCaught
+    $offendingCore = $run1.OffendingCore
+    $wheaHit = $run1.WheaEvents
+    $totalElapsed = [double]$run1.ElapsedSec
+    $aperfMhzOut = [double]$run1.AperfClockMhz
+    $opaOut = [double]$run1.OpsPerAperf
+    $winOpaOut = [double[]]$run1.WindowOpsPerAperf
+    $stretchEval = $null
+
+    if ($status -eq 'PASS' -and $BaselineOpsPerAperf -gt 0.0) {
+        $stretchEval = Test-OpsPerAperfStretch -BaselineOpsPerAperf $BaselineOpsPerAperf `
+            -WindowOpsPerAperf $winOpaOut -MedianOpsPerAperf $opaOut -DropThresholdPct $OpsPerAperfDropPct
+        if ($stretchEval.Stretched) {
+            # Confirmation re-probe across a fresh multi-window burst so transient Windows IRQ/background spikes never false-trip
+            $run2 = & $invokeCanaryOnce
+            $totalElapsed += [double]$run2.ElapsedSec
+            if ($run2.Status -ne 'PASS') {
+                $status = $run2.Status
+                $reason = $run2.Reason
+                $canaryCaught = $run2.CanaryCaught
+                $offendingCore = $run2.OffendingCore
+                $wheaHit = $run2.WheaEvents
+            }
+            else {
+                $eval2 = Test-OpsPerAperfStretch -BaselineOpsPerAperf $BaselineOpsPerAperf `
+                    -WindowOpsPerAperf $run2.WindowOpsPerAperf -MedianOpsPerAperf $run2.OpsPerAperf -DropThresholdPct $OpsPerAperfDropPct
+                $stretchEval = $eval2
+                $aperfMhzOut = [double]$run2.AperfClockMhz
+                $opaOut = [double]$run2.OpsPerAperf
+                $winOpaOut = [double[]]$run2.WindowOpsPerAperf
+                if ($eval2.Stretched) {
+                    $status = 'CLOCK_STRETCH'
+                    $canaryCaught = $true
+                    $offendingCore = $Core
+                    $reason = "$($eval2.Reason) (confirmed across 2 consecutive multi-window probes)"
+                }
             }
         }
     }
 
     return [PSCustomObject]@{
-        Status          = $status
-        Passed          = ($status -eq 'PASS')
-        CanaryCaught    = $canaryCaught
-        Reason          = $reason
-        ElapsedSec      = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
-        OffendingCore   = $offendingCore
-        WheaEvents      = $wheaHit
-        PeakTempC       = 0.0
-        AvgTempC        = 0.0
-        AvgReportedMhz  = 0.0
-        AvgEffectiveMhz = 0.0
-        MinStretchRatio = 1.0
-        AvgVcoreV       = 0.0
+        Status            = $status
+        Passed            = ($status -eq 'PASS')
+        CanaryCaught      = $canaryCaught
+        Reason            = $reason
+        ElapsedSec        = [Math]::Round($totalElapsed, 2)
+        OffendingCore     = $offendingCore
+        WheaEvents        = $wheaHit
+        PeakTempC         = 0.0
+        AvgTempC          = 0.0
+        AvgReportedMhz    = 0.0
+        AvgEffectiveMhz   = [Math]::Round($aperfMhzOut, 1)
+        MinStretchRatio   = 1.0
+        AvgVcoreV         = 0.0
+        AperfClockMhz     = [Math]::Round($aperfMhzOut, 1)
+        OpsPerAperf       = [Math]::Round($opaOut, 4)
+        WindowOpsPerAperf = $winOpaOut
+        StretchEval       = $stretchEval
     }
 }
 

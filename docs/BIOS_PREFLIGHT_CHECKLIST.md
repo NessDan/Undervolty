@@ -57,6 +57,7 @@ Configure the following settings in your vendor's PBO menu before starting:
 | **Platform Thermal Throttle Limit** | `Auto` *(or `Manual`: `87` on 7000X3D, `90` on 9000X3D, `92` on non-X3D)* | Hardware thermal backstop matching the software watchdog |
 | **Curve Optimizer** | **`Disabled`** *(or `All Cores = 0`)* | **CRITICAL for fresh runs:** ensures hard crashes always reboot safely to `CO = 0` |
 | **Global C-state Control** *(under `AMD CBS → CPU Common Options`)* | **`Enabled`** | **Required** so Phase 4–6 idle-transient tests catch low-voltage C6 sleep/wake crashes |
+| **Core / DF Watchdog Timer** *(under `AMD CBS → CPU Common Options` & `DF Common Options`)* | **`Enabled`** *(~1.3s–2.7s / Auto; optional)* | Turns silent undervolt deadlocks (frozen black screen without reboot) into automatic hardware resets so `Undervolty-Resume` recovers unattended |
 | **Power Supply Idle Control** | `Auto` *(or `Typical Current Idle` only if PSU trips at low load)* | Ensures realistic idle load behavior |
 | **Restore on AC Power Loss** *(under `Advanced → APM / Power Management / ACPI Configuration`)* | **`Power On`** *(recommended for `Overnight` / `FullWeek`)* | Automatically powers the PC back on if a hard crash triggers a full power-off or PSU trip instead of a warm reboot |
 

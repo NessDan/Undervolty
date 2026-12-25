@@ -39,6 +39,17 @@ function Resolve-Am5BiosEntryHelpers {
     }
 }
 
+function Resolve-Am5WatchdogTimerBiosPath {
+    param([string]$Vendor = 'Generic AM5')
+    switch ($Vendor) {
+        'ASUS'     { return 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)' }
+        'MSI'      { return 'OC -> Advanced CPU Configuration -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)' }
+        'Gigabyte' { return 'Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)' }
+        'ASRock'   { return 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)' }
+        default    { return 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)' }
+    }
+}
+
 function Get-Am5StockFusedFmaxCeilingMhz {
     param([string]$CpuName = '')
     if ([string]::IsNullOrWhiteSpace($CpuName)) { return 0 }
@@ -1149,6 +1160,13 @@ function Get-Am5HardwareAdvisorReport {
         "${totalSteps} Quick BIOS Steps"
     }
 
+    $watchdogPath = Resolve-Am5WatchdogTimerBiosPath -Vendor $vendor
+    $watchdogGuidanceObj = [ordered]@{
+        recommendedSetting = 'Core Watchdog Timer Enable = Enabled (~1.3s-2.7s) & DF Watchdog Timer Interval = Auto/Short'
+        biosPath           = $watchdogPath
+        summary            = 'Optional unattended crash-recovery tip: enabling AMD CBS Core/DF Watchdog Timers turns silent hard-hangs (black screen / frozen fans) into automatic hardware resets so Undervolty-Resume recovers unattended.'
+    }
+
     return [ordered]@{
         schemaVersion         = 1
         cpuName               = $cpuNameVal
@@ -1179,6 +1197,7 @@ function Get-Am5HardwareAdvisorReport {
         x3dDualCcdParking     = $x3dDualCcdObj
         zen5CurveShaper       = $zen5CsObj
         pboAndPower           = $pboPowerObj
+        watchdogTimerGuidance = $watchdogGuidanceObj
         unlocks               = $unlocks
         biosChecklist         = $biosChecklist.ToArray()
     }

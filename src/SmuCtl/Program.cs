@@ -225,7 +225,7 @@ internal static class Program
                 "reset-cs" => RunResetCs(cpu),
                 "set-co" => RunSetCo(cpu, opts),
                 "isolate-co" => RunIsolateCo(cpu, opts),
-                "reset-co" => RunResetCo(cpu),
+                "reset-co" => RunResetCo(cpu, opts),
                 "set-pbo" => RunSetPbo(cpu, opts),
                 "telemetry" => RunTelemetry(cpu, opts),
                 "selftest" => RunSelfTest(cpu, opts),
@@ -267,9 +267,12 @@ Commands (require Administrator + PawnIO driver):
   set-co --core <L> --offset <V>         Set single logical core CO offset (with readback verify)
   set-co --map "0:-20,1:-25,..."         Set multiple logical core CO offsets
   set-co --all <V>                       Set all active cores to the same CO offset
-         [--no-verify]                   Skip readback verification
-  isolate-co --core <L> --offset <V>     Set core L to V and all other active cores to 0
-  reset-co                               Reset all active cores to CO = 0
+         [--no-verify] [--clamp-fmax <MHz>] [--keep-clamped]
+                                         Skip verify / apply volatile FMax soft-landing clamp around CO write
+  isolate-co --core <L> --offset <V> [--clamp-fmax <MHz>] [--keep-clamped]
+                                         Set core L to V and all other active cores to 0
+  reset-co [--clamp-fmax <MHz>] [--restore-fmax <MHz>]
+                                         Reset all active cores to CO = 0
   set-pbo [--ppt <W>] [--slow <W>] [--stapm <W>] [--tdc <A>] [--edc <A>]
           [--tctl <C>] [--fmax <MHz>] [--scalar <1-10>]
   telemetry [--samples <N>] [--interval-ms <ms>] [--include-sensors]
@@ -279,8 +282,8 @@ Commands (no Administrator required):
   pulse --core <L|-1> --duration-sec <S> [--threads <1|2>] [--threads-per-core <1|2>] [--seed <N>]
         [--mode <mixed|cliff>] [--sync-drop]
                                          Low-load / C-state transient & rapid load-drop cliff stresser with checksums
-  bench --core <L> [--duration-sec <S>] [--iterations <N>] [--threads-per-core <1|2>]
-                                         Deterministic per-core micro-benchmark for clock-stretch checks
+  bench --core <L> [--duration-sec <S>] [--iterations <N>] [--windows <1-5>] [--threads-per-core <1|2>]
+                                         Deterministic per-core micro-benchmark with PDH ops_per_APERF clock-stretch checks
   bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>]
                                          Simultaneous multi-core deterministic benchmark across all physical cores
   run-pinned --mask <decOrHex> --exe <path> [--cwd <dir>] [-- <child args...>]
@@ -1505,7 +1508,7 @@ Commands (no Administrator required):
             return 3;
         }
 
-        return ApplyAndVerifyCoTargets(cpu, cores, targets, verify);
+        return ApplyAndVerifyCoTargets(cpu, cores, targets, verify, opts);
     }
 
     private static int RunIsolateCo(Cpu cpu, Dictionary<string, string> opts)
@@ -1535,61 +1538,200 @@ Commands (no Administrator required):
         foreach (var c in cores)
             targets[c.LogicalCore] = c.LogicalCore == targetCore ? offsetVal : 0;
 
-        return ApplyAndVerifyCoTargets(cpu, cores, targets, verify);
+        return ApplyAndVerifyCoTargets(cpu, cores, targets, verify, opts);
     }
 
-    private static int RunResetCo(Cpu cpu)
+    private static bool IsFmaxClampAllowedOnCpu(Cpu cpu)
+    {
+        string cpuName = cpu.info.cpuName?.Trim() ?? string.Empty;
+        bool isX3d = cpuName.Contains("X3D", StringComparison.OrdinalIgnoreCase);
+        bool isZen5OrNewer = cpu.info.family >= Cpu.Family.FAMILY_1AH;
+        // Zen 4 7000X3D (7800X3D/7900X3D/7950X3D) locks FMax SMU mailbox; Zen 5 9000X3D & non-X3D allow volatile FMax clamp
+        return !(isX3d && !isZen5OrNewer);
+    }
+
+    private sealed class FmaxClampScope : IDisposable
+    {
+        private readonly Cpu _cpu;
+        private readonly bool _keepClamped;
+        private bool _disposed;
+        public uint RequestedClampMhz { get; }
+        public uint OriginalFmaxMhz { get; }
+        public uint RestoreTargetMhz { get; }
+        public bool Applied { get; }
+        public bool Restored { get; private set; }
+        public string Note { get; }
+
+        public FmaxClampScope(Cpu cpu, Dictionary<string, string>? opts)
+        {
+            _cpu = cpu;
+            _keepClamped = opts != null && opts.TryGetValue("keep-clamped", out string? kc) &&
+                !string.Equals(kc, "false", StringComparison.OrdinalIgnoreCase);
+
+            uint reqClamp = 0;
+            if (opts != null && opts.TryGetValue("clamp-fmax", out string? clampStr) &&
+                uint.TryParse(clampStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parsedClamp) &&
+                parsedClamp > 0)
+            {
+                reqClamp = Math.Clamp(parsedClamp, 2500u, 6500u);
+            }
+            RequestedClampMhz = reqClamp;
+
+            uint explicitRestore = 0;
+            if (opts != null && opts.TryGetValue("restore-fmax", out string? restStr) &&
+                uint.TryParse(restStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parsedRest) &&
+                parsedRest >= 3000u && parsedRest <= 8000u)
+            {
+                explicitRestore = parsedRest;
+            }
+
+            if (reqClamp == 0 && explicitRestore == 0)
+            {
+                Note = "disabled";
+                return;
+            }
+
+            if (!IsFmaxClampAllowedOnCpu(cpu))
+            {
+                Note = "skipped_locked_7000x3d";
+                return;
+            }
+
+            OriginalFmaxMhz = SafeCall(() => cpu.GetFMax());
+            RestoreTargetMhz = explicitRestore > 0 ? explicitRestore : OriginalFmaxMhz;
+
+            if (reqClamp > 0 && OriginalFmaxMhz > reqClamp && OriginalFmaxMhz <= 8000u)
+            {
+                bool ok = SafeCall(() => cpu.SetFMax(reqClamp));
+                if (ok)
+                {
+                    Applied = true;
+                    Note = _keepClamped ? "clamped_held" : "clamped";
+                    Thread.Sleep(10);
+                }
+                else
+                {
+                    Note = "smu_rejected";
+                }
+            }
+            else if (reqClamp > 0 && OriginalFmaxMhz > 0 && OriginalFmaxMhz <= reqClamp)
+            {
+                Note = "already_clamped";
+            }
+            else if (explicitRestore > 0)
+            {
+                Note = "restore_only";
+            }
+            else
+            {
+                Note = "unavailable";
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            if (_keepClamped)
+                return;
+            if ((Applied || RestoreTargetMhz > OriginalFmaxMhz) && RestoreTargetMhz >= 3000u && RestoreTargetMhz <= 8000u)
+            {
+                Restored = SafeCall(() => _cpu.SetFMax(RestoreTargetMhz));
+                if (Restored)
+                    Thread.Sleep(5);
+            }
+        }
+
+        public object? ToSummaryOrNull()
+        {
+            if (RequestedClampMhz == 0 && RestoreTargetMhz == 0)
+                return null;
+            return new
+            {
+                requestedMhz = RequestedClampMhz,
+                originalFmaxMhz = OriginalFmaxMhz,
+                restoreTargetMhz = RestoreTargetMhz,
+                applied = Applied,
+                restored = Restored,
+                keptClamped = _keepClamped,
+                note = Note
+            };
+        }
+    }
+
+    private static int RunResetCo(Cpu cpu, Dictionary<string, string> opts)
     {
         var cores = GetActiveCores(cpu);
+        using var clampScope = new FmaxClampScope(cpu, opts);
+
         // Try fast all-core zero first, then verify per-core
         bool allOk = cpu.SetPsmMarginAllCores(0);
         var targets = cores.ToDictionary(c => c.LogicalCore, _ => 0);
 
-        // If any core didn't reset to 0 (or all-core msg unsupported), set individually
+        // If any core didn't reset to 0 (or all-core msg unsupported), set individually under the same clamp scope
         bool needsPerCore = !allOk || cores.Any(c => ReadCoreCo(cpu, c) != 0);
         if (needsPerCore)
-            return ApplyAndVerifyCoTargets(cpu, cores, targets, verify: true);
+            return ApplyAndVerifyCoTargets(cpu, cores, targets, verify: true, opts: opts, existingClampScope: clampScope);
 
+        clampScope.Dispose();
         EmitJson(new
         {
             ok = true,
             action = "reset-co",
             verified = true,
+            fmaxClamp = clampScope.ToSummaryOrNull(),
             offsetsByLogical = cores.ToDictionary(c => c.LogicalCore.ToString(CultureInfo.InvariantCulture), _ => 0)
         });
         return 0;
     }
 
-    private static int ApplyAndVerifyCoTargets(Cpu cpu, List<CoreDescriptor> cores, Dictionary<int, int> targets, bool verify)
+    private static int ApplyAndVerifyCoTargets(
+        Cpu cpu,
+        List<CoreDescriptor> cores,
+        Dictionary<int, int> targets,
+        bool verify,
+        Dictionary<string, string>? opts = null,
+        FmaxClampScope? existingClampScope = null)
     {
         var results = new List<object>();
         bool allOk = true;
+        FmaxClampScope? ownedClamp = existingClampScope == null ? new FmaxClampScope(cpu, opts) : null;
+        FmaxClampScope activeClamp = existingClampScope ?? ownedClamp!;
 
-        foreach (var kv in targets.OrderBy(k => k.Key))
+        try
         {
-            var c = cores[kv.Key];
-            bool writeOk = WriteCoreCo(cpu, c, kv.Value);
-            Thread.Sleep(5);
-            int? readBack = verify ? ReadCoreCo(cpu, c) : null;
-            bool match = !verify || (readBack.HasValue && readBack.Value == kv.Value);
-            if (!writeOk || !match)
-                allOk = false;
-
-            results.Add(new
+            foreach (var kv in targets.OrderBy(k => k.Key))
             {
-                logicalCore = c.LogicalCore,
-                physicalSlot = c.PhysicalSlot,
-                requested = kv.Value,
-                writeOk,
-                readBack,
-                verified = match
-            });
+                var c = cores[kv.Key];
+                bool writeOk = WriteCoreCo(cpu, c, kv.Value);
+                Thread.Sleep(5);
+                int? readBack = verify ? ReadCoreCo(cpu, c) : null;
+                bool match = !verify || (readBack.HasValue && readBack.Value == kv.Value);
+                if (!writeOk || !match)
+                    allOk = false;
+
+                results.Add(new
+                {
+                    logicalCore = c.LogicalCore,
+                    physicalSlot = c.PhysicalSlot,
+                    requested = kv.Value,
+                    writeOk,
+                    readBack,
+                    verified = match
+                });
+            }
+        }
+        finally
+        {
+            activeClamp.Dispose();
         }
 
         EmitJson(new
         {
             ok = allOk,
             timestampUtc = DateTime.UtcNow.ToString("O"),
+            fmaxClamp = activeClamp.ToSummaryOrNull(),
             results
         });
 
@@ -2389,6 +2531,7 @@ Commands (no Administrator required):
         }
         int durationSec = opts.TryGetValue("duration-sec", out string? dStr) && int.TryParse(dStr, out int d) ? Math.Clamp(d, 1, 120) : 5;
         int fixedIter = opts.TryGetValue("iterations", out string? iStr) && int.TryParse(iStr, out int it) ? Math.Clamp(it, 10, 500000) : 0;
+        int windowCount = opts.TryGetValue("windows", out string? wStr) && int.TryParse(wStr, out int wParsed) ? Math.Clamp(wParsed, 1, 5) : 1;
 
         if (targetCore < 0 || targetCore >= coreMap.Count)
         {
@@ -2398,9 +2541,37 @@ Commands (no Administrator required):
 
         int osThread = coreMap[targetCore][0];
 
+        IntPtr hPdhQuery = IntPtr.Zero;
+        IntPtr hPerfCounter = IntPtr.Zero;
+        IntPtr hFreqCounter = IntPtr.Zero;
+        bool pdhReady = false;
+        try
+        {
+            if (PdhOpenQueryW(null, IntPtr.Zero, out hPdhQuery) == ERROR_SUCCESS && hPdhQuery != IntPtr.Zero)
+            {
+                var (group, bitIndex) = GetProcessorGroupAndIndex(osThread);
+                string inst = string.Create(CultureInfo.InvariantCulture, $"{group},{bitIndex}");
+                string perfPath = $@"\Processor Information({inst})\% Processor Performance";
+                string freqPath = $@"\Processor Information({inst})\Processor Frequency";
+                if (PdhAddEnglishCounterW(hPdhQuery, perfPath, IntPtr.Zero, out hPerfCounter) == ERROR_SUCCESS && hPerfCounter != IntPtr.Zero)
+                {
+                    _ = PdhAddEnglishCounterW(hPdhQuery, freqPath, IntPtr.Zero, out hFreqCounter);
+                    pdhReady = true;
+                }
+            }
+        }
+        catch
+        {
+            pdhReady = false;
+        }
+
         Stopwatch sw;
         bool valid = true;
         long completed = 0;
+        var windowMetrics = new List<object>(windowCount);
+        var validAperfMhzList = new List<double>(windowCount);
+        var validOpsPerAperfList = new List<double>(windowCount);
+
         Thread.BeginThreadAffinity();
         GROUP_AFFINITY? previousAffinity = null;
         try
@@ -2413,30 +2584,82 @@ Commands (no Administrator required):
             while (warmSw.ElapsedMilliseconds < warmupMs)
                 _ = ComputeDeterministicKernel(262144, 4242);
 
-            sw = Stopwatch.StartNew();
-            if (fixedIter > 0)
+            if (pdhReady)
             {
-                for (int i = 0; i < fixedIter; i++)
-                {
-                    if (ComputeDeterministicKernel(262144, 4242) != golden)
-                    {
-                        valid = false;
-                        break;
-                    }
-                    completed++;
-                }
+                if (PdhCollectQueryData(hPdhQuery) != ERROR_SUCCESS)
+                    pdhReady = false;
             }
-            else
+
+            sw = Stopwatch.StartNew();
+            double windowTargetSec = (double)durationSec / windowCount;
+            int baseWinIter = fixedIter > 0 ? Math.Max(1, fixedIter / windowCount) : 0;
+
+            for (int w = 0; w < windowCount && valid; w++)
             {
-                while (sw.Elapsed.TotalSeconds < durationSec)
+                var winSw = Stopwatch.StartNew();
+                long winCompleted = 0;
+
+                if (fixedIter > 0)
                 {
-                    if (ComputeDeterministicKernel(262144, 4242) != golden)
+                    int targetThisWin = (w == windowCount - 1) ? Math.Max(1, fixedIter - (int)completed) : baseWinIter;
+                    for (int i = 0; i < targetThisWin; i++)
                     {
-                        valid = false;
-                        break;
+                        if (ComputeDeterministicKernel(262144, 4242) != golden)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        winCompleted++;
+                        completed++;
                     }
-                    completed++;
                 }
+                else
+                {
+                    double winEndTotal = (w == windowCount - 1) ? durationSec : windowTargetSec * (w + 1);
+                    while (sw.Elapsed.TotalSeconds < winEndTotal)
+                    {
+                        if (ComputeDeterministicKernel(262144, 4242) != golden)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        winCompleted++;
+                        completed++;
+                    }
+                }
+
+                winSw.Stop();
+                double winElapsed = winSw.Elapsed.TotalSeconds;
+                double winOpsPerSec = winElapsed > 0 ? winCompleted / winElapsed : 0.0;
+                double winAperfMhz = 0.0;
+                double winOpsPerAperf = 0.0;
+
+                if (pdhReady && PdhCollectQueryData(hPdhQuery) == ERROR_SUCCESS)
+                {
+                    if (TryReadPdhDouble(hPerfCounter, out double perfPct) && perfPct > 0.0)
+                    {
+                        double baseMhz = TryReadPdhDouble(hFreqCounter, out double freqVal) && freqVal >= 500.0
+                            ? freqVal
+                            : 4200.0;
+                        winAperfMhz = Math.Round(baseMhz * (perfPct / 100.0), 1);
+                        if (winAperfMhz > 500.0 && winOpsPerSec > 0.0)
+                        {
+                            winOpsPerAperf = Math.Round((winOpsPerSec * 1000.0) / winAperfMhz, 4);
+                            validAperfMhzList.Add(winAperfMhz);
+                            validOpsPerAperfList.Add(winOpsPerAperf);
+                        }
+                    }
+                }
+
+                windowMetrics.Add(new
+                {
+                    windowIdx = w,
+                    completedUnits = winCompleted,
+                    elapsedSec = Math.Round(winElapsed, 4),
+                    scoreOpsPerSec = Math.Round(winOpsPerSec, 3),
+                    aperfClockMhz = winAperfMhz,
+                    opsPerAperf = winOpsPerAperf
+                });
             }
             sw.Stop();
         }
@@ -2445,9 +2668,23 @@ Commands (no Administrator required):
             if (previousAffinity.HasValue)
                 RestoreThreadAffinity(previousAffinity.Value);
             Thread.EndThreadAffinity();
+            if (hPdhQuery != IntPtr.Zero)
+            {
+                try { _ = PdhCloseQuery(hPdhQuery); } catch { /* ignore */ }
+            }
+        }
+
+        double ComputeMedian(List<double> vals)
+        {
+            if (vals.Count == 0) return 0.0;
+            vals.Sort();
+            int mid = vals.Count / 2;
+            return (vals.Count % 2 == 1) ? vals[mid] : Math.Round((vals[mid - 1] + vals[mid]) / 2.0, 4);
         }
 
         double opsPerSec = sw.Elapsed.TotalSeconds > 0 ? completed / sw.Elapsed.TotalSeconds : 0;
+        double medianAperfMhz = Math.Round(ComputeMedian(validAperfMhzList), 1);
+        double medianOpsPerAperf = Math.Round(ComputeMedian(validOpsPerAperfList), 4);
         EmitJson(new
         {
             ok = valid,
@@ -2459,6 +2696,10 @@ Commands (no Administrator required):
             completedUnits = completed,
             elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 4),
             scoreOpsPerSec = Math.Round(opsPerSec, 3),
+            aperfClockMhz = medianAperfMhz,
+            opsPerAperf = medianOpsPerAperf,
+            windowCount,
+            windowMetrics,
             checksumValid = valid
         });
         return valid ? 0 : 42;
