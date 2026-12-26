@@ -990,6 +990,9 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 self.assertEqual(st_j["state"]["status"], "COMPLETED")
                 self.assertIn("kernelLockdown", st_j)
                 self.assertTrue(st_j["smuDevicePresent"])
+                self.assertIn("biosGuide", st_j)
+                self.assertEqual(st_j["biosGuide"]["vendor"], "ASUS")
+                self.assertIn("Curve Optimizer", st_j["biosGuide"]["coPath"])
                 csrf = st_j["csrfToken"]
 
                 with urllib.request.urlopen(f"{base}/", timeout=5) as r:
@@ -1000,6 +1003,18 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 self.assertIn("/api/export/bios_qr.svg", spa_html)
                 self.assertIn("hasExportable", spa_html)
                 self.assertIn("lockdownBanner", spa_html)
+                self.assertIn("completeHeroCard", spa_html)
+                self.assertIn("finalCoGrid", spa_html)
+                self.assertIn("biosPathLine", spa_html)
+                self.assertIn("btnToggleMatrix", spa_html)
+
+                # TUI COMPLETED summary view vs detailed engineering matrix toggle
+                self.assertIn("TUNE COMPLETE", frame)
+                self.assertIn("Curve Optimizer", frame)
+                detail_frame = render_dashboard_frame(td, sim.info(), sim.telemetry(), state, 8484, show_details=True)
+                self.assertIn("EffMHz", detail_frame)
+                self.assertIn("Stretch", detail_frame)
+                self.assertNotIn("TUNE COMPLETE — FINAL BIOS VALUES", detail_frame)
 
                 with urllib.request.urlopen(f"{base}/api/export/bios_qr.svg", timeout=5) as r:
                     self.assertEqual(r.status, 200)
@@ -1423,6 +1438,76 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             res0 = orch0.run(fresh=False)
             self.assertEqual(res0["status"], "ABORTED_BASELINE_UNSTABLE")
             self.assertEqual(res0["abortCategory"], "BOOTLOOP_GUARD")
+
+    def test_phase3_relative_stretch_baseline_and_phase6_zero_clamp(self) -> None:
+        """Regression: AM5 Spread-Spectrum (998,000 ppm) or steady low CO=0 stretch baseline must NOT wipe perfKnee to 0,
+        genuine >= 3,500 ppm relative stretch drop DOES cap perfKnee, and Phase 6 buffer clamps <= 0 when comb <= 0."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-p3rel-") as td:
+            class SpreadSpectrumSim(SimHardwareBackend):
+                def bench(self, core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None):
+                    if all_cores:
+                        return super().bench(core=core, all_cores=True, duration_sec=duration_sec, threads_per_core=threads_per_core, watchdog=watchdog)
+                    c = int(core or 0)
+                    co = self.current_co.get(c, 0)
+                    # Core 0: ASUS Spread-Spectrum ~998,000 ppm at all COs down to -36 (no real stretch -> knee stays -36!)
+                    if c == 0:
+                        sp = 998000
+                        ops = 120000.0 * (1.0 + (-co) * 0.0012)
+                    # Core 1: Low CO=0 baseline (820,000 ppm, simulating steady ratio offset) that stays steady at -20 (must NOT falsely fail at CO=0!)
+                    elif c == 1:
+                        sp = 820000 if co >= -20 else 810000
+                        ops = 120000.0 * (1.0 + (-co) * 0.0010)
+                    # Core 2: Spread-Spectrum 998,000 ppm down to -20, then genuine 5,000 ppm stretch drop at -24 (993,000 < 994,500 -> caps knee at -20!)
+                    else:
+                        sp = 998000 if co >= -20 else 993000
+                        ops = 120000.0 * (1.0 + (-co) * 0.0010) if co >= -20 else 117000.0
+                    eff = round(5950.0 * (sp / 1000000.0), 1)
+                    return {
+                        "ok": True, "passed": True, "totalScoreOpsPerSec": round(ops, 1),
+                        "scoreOpsPerSec": round(ops, 1), "effectiveMhz": eff,
+                        "stretchRatio": round(sp / 1000000.0, 6), "stretchPpm": sp,
+                        "peakTempC": 62.0, "checksumOk": True, "smcaNewErrors": 0,
+                    }
+
+            sim = SpreadSpectrumSim(true_limits=[-36, -24, -30], stretch_knees=[-36, -20, -20], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase3_ClockStretch"
+            st["cores"]["0"]["roughLimit"] = -36
+            st["cores"]["1"]["roughLimit"] = -20
+            st["cores"]["2"]["roughLimit"] = -28
+            for cid in ("0", "1", "2"):
+                st["cores"][cid]["phase2Done"] = True
+            orch.state = st
+            orch._phase3_clock_stretch()
+
+            # Core 0: 998,000 ppm Spread-Spectrum must NOT trip stretch -> keeps full -36!
+            self.assertEqual(orch.state["cores"]["0"]["perfKnee"], -36)
+            # Core 1: CO=0 anchor at 820,000 ppm must NOT falsely wipe perfKnee to 0 -> keeps -20!
+            self.assertEqual(orch.state["cores"]["1"]["perfKnee"], -20)
+            # Core 2: Genuine 5,000 ppm relative drop + ops drop below -20 MUST cap perfKnee at -20!
+            self.assertEqual(orch.state["cores"]["2"]["perfKnee"], -20)
+
+        # Phase 6 <= 0 safety buffer clamp: 0-limit cores must NEVER get pushed into +3 overvolt!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6clamp-") as td:
+            sim6 = SimHardwareBackend(true_limits=[-30, -30, -30, -30], hard_crash_core=-1)
+            orch6 = UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False)
+            st6 = orch6._init_fresh_state(sim6.info())
+            st6["baseline"] = {"ramGatePassed": True}
+            st6["currentPhase"] = "Phase6_LongSoak"
+            st6["safetyBufferCo"] = 3
+            st6["cores"]["0"]["combinedLimit"] = 0     # 0 + 3 clamped to 0 (never +3!)
+            st6["cores"]["1"]["combinedLimit"] = -2    # -2 + 3 clamped to 0 (never +1!)
+            st6["cores"]["2"]["combinedLimit"] = -20   # -20 + 3 = -17
+            st6["cores"]["3"]["combinedLimit"] = 2     # positive comb (+2) still gets +3 -> +5 (capped at co_max)
+            orch6.state = st6
+            orch6._phase6_soak()
+
+            self.assertEqual(orch6.state["cores"]["0"]["finalRecommendedCo"], 0)
+            self.assertEqual(orch6.state["cores"]["1"]["finalRecommendedCo"], 0)
+            self.assertEqual(orch6.state["cores"]["2"]["finalRecommendedCo"], -17)
+            self.assertEqual(orch6.state["cores"]["3"]["finalRecommendedCo"], 5)
 
 
 if __name__ == "__main__":

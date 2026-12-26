@@ -3957,6 +3957,64 @@ namespace Undervolty.App
                     rep9950.Unlocks.Count == 5 &&
                     rep9950.OnboardingSteps.Count == 4,
                     "v330_write_through_atomic_med_curve_shaper_and_watchdog_guidance");
+
+                // 34. Undervolty USB auto-detect, dedup, CPU matching, and 1-click banner layout
+                string usbTestStateDir = Path.Combine(tempRoot, "usb_detect_state");
+                string mockUsbGood = Path.Combine(tempRoot, "mock_usb_good");
+                string mockUsbRunning = Path.Combine(tempRoot, "mock_usb_running");
+                Directory.CreateDirectory(usbTestStateDir);
+                Directory.CreateDirectory(Path.Combine(mockUsbGood, "undervolty", "profiles"));
+                Directory.CreateDirectory(Path.Combine(mockUsbRunning, "undervolty", "state"));
+
+                string goodUsbProfJson =
+                    "{\"schemaVersion\":1,\"id\":\"usb-standard-9950\",\"name\":\"Undervolty USB: Standard (Avg CO -28.0)\"," +
+                    "\"savedUtc\":\"2026-12-26T04:15:00Z\",\"cpuName\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cpuid\":\"0x00B40F40\",\"physicalCores\":2," +
+                    "\"tuningProfile\":\"Standard\",\"avgCo\":-28.0," +
+                    "\"state\":{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"completedUtc\":\"2026-12-26T04:15:00Z\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cpuid\":\"0x00B40F40\",\"physicalCores\":2,\"ccds\":2,\"isX3d\":true}," +
+                    "\"curveShaper\":{\"tuned\":true,\"spec\":\"med:0,-6,-6\"}," +
+                    "\"cores\":{\"0\":{\"logicalCore\":0,\"finalRecommendedCo\":-30},\"1\":{\"logicalCore\":1,\"finalRecommendedCo\":-26}}}}";
+                File.WriteAllText(Path.Combine(mockUsbGood, "undervolty", "profiles", "usb-standard-9950.uvprofile.json"), goodUsbProfJson, Encoding.UTF8);
+
+                string runningUsbStateJson =
+                    "{\"status\":\"RUNNING\",\"profileName\":\"Overnight\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cpuid\":\"0x00B40F40\",\"physicalCores\":2}," +
+                    "\"cores\":{\"0\":{\"logicalCore\":0,\"finalRecommendedCo\":-20}}}";
+                File.WriteAllText(Path.Combine(mockUsbRunning, "undervolty", "state", "state.json"), runningUsbStateJson, Encoding.UTF8);
+
+                CpuIdentity cpu9950Match = new CpuIdentity { CpuName = "AMD Ryzen 9 9950X3D 16-Core Processor", Cpuid = "178BFBFF00B40F40", PhysicalCores = 2 };
+                CpuIdentity cpu8400Mismatch = new CpuIdentity { CpuName = "AMD Ryzen 5 8400F 6-Core Processor", Cpuid = "178BFBFF00A70F52", PhysicalCores = 6 };
+                string[] usbRoots = new string[] { mockUsbGood, mockUsbRunning };
+
+                List<UsbTuneCandidate> detectedMatch = StateService.DetectCompletedUsbTunes(cpu9950Match, usbTestStateDir, null, usbRoots);
+                List<UsbTuneCandidate> detectedWrong = StateService.DetectCompletedUsbTunes(cpu8400Mismatch, usbTestStateDir, null, usbRoots);
+                bool usbMatchOk = detectedMatch.Count == 1 &&
+                    detectedMatch[0].MatchesLiveCpu &&
+                    Math.Abs(detectedMatch[0].AvgCo - (-28.0)) < 0.05 &&
+                    string.Equals(detectedMatch[0].ShortCpuName, "9950X3D", StringComparison.Ordinal) &&
+                    string.Equals(detectedMatch[0].CurveShaperSpec, "med:0,-6,-6", StringComparison.Ordinal);
+                bool usbWrongOk = detectedWrong.Count == 1 && !detectedWrong[0].MatchesLiveCpu;
+
+                bool usbBannerOk = false;
+                if (detectedMatch.Count == 1)
+                {
+                    using (MainForm usbForm = new MainForm(tempRoot, usbTestStateDir, true, true))
+                    {
+                        bool beforeHidden = !usbForm.IsUsbImportBannerVisible && usbForm.ClientSize.Height == 720;
+                        usbForm.SetDetectedUsbTuneForTest(detectedMatch[0]);
+                        bool shownOk = usbForm.IsUsbImportBannerVisible &&
+                            usbForm.ClientSize.Height == 768 &&
+                            usbForm.UsbBannerText.IndexOf("9950X3D", StringComparison.Ordinal) >= 0 &&
+                            usbForm.UsbBannerText.IndexOf("-28.0", StringComparison.Ordinal) >= 0;
+                        usbForm.SetDetectedUsbTuneForTest(null);
+                        bool afterHidden = !usbForm.IsUsbImportBannerVisible && usbForm.ClientSize.Height == 720;
+                        usbBannerOk = beforeHidden && shownOk && afterHidden;
+                    }
+
+                    StateService.MarkUsbTuneHandled(usbTestStateDir, detectedMatch[0].FingerprintKey);
+                }
+                List<UsbTuneCandidate> detectedAfterDedup = StateService.DetectCompletedUsbTunes(cpu9950Match, usbTestStateDir, null, usbRoots);
+                check(usbMatchOk && usbWrongOk && usbBannerOk && detectedAfterDedup.Count == 0, "usb_tune_auto_detect_dedup_and_banner");
             }
             catch (Exception ex)
             {

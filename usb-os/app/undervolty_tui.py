@@ -34,6 +34,7 @@ from undervolty_platform import (
 from undervolty_qr import encode_qr, render_ansi_halfblock
 from undervolty_transfer import (
     export_all_usb_artifacts,
+    get_vendor_bios_guide,
     load_state_resilient,
     save_atomic_fsync,
     upload_cloud_transfer_code,
@@ -84,6 +85,7 @@ def render_dashboard_frame(
     kernel_lockdown: Optional[str] = None,
     smu_present: Optional[bool] = None,
     auto_resume: Optional[Dict[str, Any]] = None,
+    show_details: bool = False,
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -170,30 +172,74 @@ def render_dashboard_frame(
         lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_lbl}  |  Profile: {state.get('profileName')}  |  Hard Crashes Recovered: {crashes}")
         lines.append(f" [{ANSI_CYAN}{bar}{ANSI_RESET}] {pct:5.1f}%  {prog.get('activeStageLabel', '')}")
         lines.append("")
-        lines.append(f" {ANSI_BOLD}{'Core':<6} {'CCD':<5} {'CPPC':<5} {'EffMHz':<7} {'Stretch':<8} {'Rough':<6} {'Knee':<6} {'Deep':<6} {'Final':<6} {'Crash':<5}{ANSI_RESET}")
-        lines.append(" " + "─" * 74)
         cores = state.get("cores") or {}
         sorted_keys = sorted(cores.keys(), key=int)
-        for k in sorted_keys[:16]:
-            c = cores[k]
-            sp = f"{c.get('lastStretchPpm', 1000000) / 10000.0:.2f}%"
-            em = f"{c.get('lastEffectiveMhz', 0.0):.0f}" if c.get("lastEffectiveMhz") else "--"
-            lines.append(
-                f" C{int(k):<5d} {c.get('ccd',0):<5d} {c.get('cppcPerfRank',0):<5d} {em:<7s} {sp:<8s} "
-                f"{str(c.get('roughLimit','—')):<6s} {str(c.get('perfKnee','—')):<6s} "
-                f"{str(c.get('deepIsolatedLimit','—')):<6s} {str(c.get('finalRecommendedCo','—')):<6s} {c.get('hardCrashes',0):<5d}"
+        has_final_co = any((cores.get(k) or {}).get("finalRecommendedCo") is not None for k in sorted_keys)
+
+        if st_lbl == "COMPLETED" and has_final_co and not show_details:
+            hw_state = state.get("hardware") or cpu
+            guide = get_vendor_bios_guide(
+                str(hw_state.get("mbVendor") or cpu.get("mbVendor") or ""),
+                str(hw_state.get("mbName") or cpu.get("mbName") or ""),
             )
-        if len(sorted_keys) > 16:
-            lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 16} more cores (view full matrix in Phone Web UI){ANSI_RESET}")
+            fin_vals = [int(cores[k]["finalRecommendedCo"]) for k in sorted_keys if cores[k].get("finalRecommendedCo") is not None]
+            avg_co = (sum(fin_vals) / len(fin_vals)) if fin_vals else 0.0
+            lines.append(
+                f" {ANSI_BOLD}{ANSI_GREEN}✓ TUNE COMPLETE — FINAL BIOS VALUES  "
+                f"(Avg CO: {avg_co:+.1f}  |  {state.get('profileName')}){ANSI_RESET}"
+            )
+            lines.append(" " + "─" * 74)
+            # 4-per-row final values grid (cleanly fits 16 cores in 4 compact rows)
+            for row_start in range(0, min(len(sorted_keys), 32), 4):
+                row_cells: List[str] = []
+                for k in sorted_keys[row_start : row_start + 4]:
+                    idx = int(k)
+                    fin = cores[k].get("finalRecommendedCo")
+                    if fin is None:
+                        cell = f"C{idx:<2d}:  --      "
+                    else:
+                        v = int(fin)
+                        tag = "Neg" if v < 0 else ("Pos" if v > 0 else "Stk")
+                        col = ANSI_GREEN if v < 0 else (ANSI_YELLOW if v > 0 else ANSI_DIM)
+                        cell = f"C{idx:<2d}: {col}{v:+3d} ({tag}){ANSI_RESET}"
+                    row_cells.append(cell)
+                lines.append("  " + "   ".join(row_cells))
+            if len(sorted_keys) > 32:
+                lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 32} more cores (view full list in Phone Web UI){ANSI_RESET}")
+
+            cs_obj = state.get("curveShaper") or {}
+            if cs_obj.get("tuned") and cs_obj.get("spec"):
+                lines.append(f" {ANSI_BOLD}Curve Shaper:{ANSI_RESET} {ANSI_CYAN}{cs_obj['spec']}{ANSI_RESET}  ({guide['csPath']})")
+
+            lines.append(" " + "─" * 74)
+            lines.append(f" {ANSI_BOLD}Option 1 (Windows):{ANSI_RESET} Reboot to Windows -> open Undervolty for 1-click Auto-Import.")
+            lines.append(f" {ANSI_BOLD}Option 2 ({guide['vendor']} BIOS):{ANSI_RESET} {guide['entryKey']}  |  Save: {guide['saveKey']}")
+            lines.append(f"   {ANSI_CYAN}{guide['coPath']}{ANSI_RESET}")
+            lines.append(f"   {ANSI_DIM}Press [Q] Phone BIOS QR -> [X] Reboot to BIOS  |  Press [D] for Full Engineering Matrix{ANSI_RESET}")
+        else:
+            lines.append(f" {ANSI_BOLD}{'Core':<6} {'CCD':<5} {'CPPC':<5} {'EffMHz':<7} {'Stretch':<8} {'Rough':<6} {'Knee':<6} {'Deep':<6} {'Final':<6} {'Crash':<5}{ANSI_RESET}")
+            lines.append(" " + "─" * 74)
+            for k in sorted_keys[:16]:
+                c = cores[k]
+                sp = f"{c.get('lastStretchPpm', 1000000) / 10000.0:.2f}%"
+                em = f"{c.get('lastEffectiveMhz', 0.0):.0f}" if c.get("lastEffectiveMhz") else "--"
+                lines.append(
+                    f" C{int(k):<5d} {c.get('ccd',0):<5d} {c.get('cppcPerfRank',0):<5d} {em:<7s} {sp:<8s} "
+                    f"{str(c.get('roughLimit','—')):<6s} {str(c.get('perfKnee','—')):<6s} "
+                    f"{str(c.get('deepIsolatedLimit','—')):<6s} {str(c.get('finalRecommendedCo','—')):<6s} {c.get('hardCrashes',0):<5d}"
+                )
+            if len(sorted_keys) > 16:
+                lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 16} more cores (view full matrix in Phone Web UI){ANSI_RESET}")
     else:
         lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start {selected_profile} tune ([M] to change profile).{ANSI_RESET}")
 
     if status_msg:
         lines.append(f"\n {ANSI_CYAN}» {status_msg}{ANSI_RESET}")
 
+    detail_hint = f"   {ANSI_BOLD}[D]{ANSI_RESET} {'Summary' if show_details else 'Matrix'}" if (state and state.get("status") == "COMPLETED") else ""
     lines.extend([
         "",
-        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({selected_profile})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench",
+        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({selected_profile})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}",
         f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
     ])
     return "\n".join(lines)
@@ -215,6 +261,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     old_tty = termios.tcgetattr(fd) if sys.stdin.isatty() else None
     runner_proc: Optional[subprocess.Popen] = None
     qr_mode = False
+    show_details = False
     profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
     profile_idx = 1  # Standard
     confirm_bios_until = 0.0
@@ -246,6 +293,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                     data_root, hw_info, tel, st, port, status_msg, qr_mode,
                     selected_profile=profile_choices[profile_idx],
                     auto_resume=ar,
+                    show_details=show_details,
                 )
             )
             sys.stdout.flush()
@@ -268,6 +316,9 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
 
             if ch == "q":
                 qr_mode = not qr_mode
+            elif ch == "d":
+                show_details = not show_details
+                status_msg = "Showing full engineering matrix." if show_details else "Showing completed final BIOS summary."
             elif ch == "m":
                 profile_idx = (profile_idx + 1) % len(profile_choices)
                 status_msg = f"Selected tuning profile: {profile_choices[profile_idx]}"

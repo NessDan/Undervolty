@@ -878,6 +878,8 @@ static int cmd_set_pbo(int fd, int argc, char **argv)
 	return 0;
 }
 
+static uint64_t deterministic_work_block(uint64_t seed, uint32_t iters, double *fp_sink);
+
 static int cmd_stretch(int fd, int argc, char **argv)
 {
 	struct uv_topology_req topo;
@@ -903,9 +905,34 @@ static int cmd_stretch(int fd, int argc, char **argv)
 	req.window_us = win_us;
 	req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | (with_load ? UV_STRETCH_FLAG_WITH_LOAD : 0U);
 
+	/*
+	 * Warm the target core in userspace (IRQs enabled) for ~6 ms so amd-pstate-epp,
+	 * AMD SMU, and the physical DPLL settle at steady-state peak PBO boost before the
+	 * 250 us IRQ-disabled Ring-0 sample (avoids ~4.4 GHz C6 wakeup ramp false-stretches).
+	 */
+	if (with_load) {
+		double warm_sink = 0.0;
+		uint64_t t_warm = now_mono_ns();
+
+		pin_thread_to_cpu(req.cpu);
+		while ((now_mono_ns() - t_warm) < 6000000ULL)
+			(void)deterministic_work_block(0x55AA7733ULL, 1024, &warm_sink);
+	}
+
 	if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req) < 0) {
 		printf("{\"ok\":false,\"error\":\"STRETCH_IOCTL_FAILED\",\"errno\":%d}\n", errno);
 		return 2;
+	}
+
+	/* If a late P-state FID step happened right at warmup end, spin 4 ms more and re-sample once */
+	if (with_load && req.reported_khz > 0U &&
+	    (uint64_t)req.effective_khz * 100ULL < (uint64_t)req.reported_khz * 88ULL) {
+		double warm_sink = 0.0;
+		uint64_t t_warm = now_mono_ns();
+
+		while ((now_mono_ns() - t_warm) < 4000000ULL)
+			(void)deterministic_work_block(0x55AA7733ULL, 1024, &warm_sink);
+		(void)ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req);
 	}
 
 	double stretch_ratio = req.stretch_ppm / 1000000.0;

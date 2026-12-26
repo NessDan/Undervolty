@@ -98,6 +98,11 @@ class ControlCenterContext:
         auto_resume = read_auto_resume_status(self.data_root)
         usb_writable = bool(os.path.isdir(self.data_root) and os.access(self.data_root, os.W_OK))
         exports = (st or {}).get("exports") or {}
+        hw_obj = (st or {}).get("hardware") or (hw or {}).get("cpu") or {}
+        bios_guide = get_vendor_bios_guide(
+            str(hw_obj.get("mbVendor") or ""),
+            str(hw_obj.get("mbName") or ""),
+        )
         return {
             "ok": True,
             "timestampUtc": utc_now_iso(),
@@ -113,8 +118,9 @@ class ControlCenterContext:
             "kernelLockdown": get_kernel_lockdown_mode(),
             "smuDevicePresent": bool(os.path.exists("/dev/undervolty_smu") or self.simulate),
             "telemetry": tel,
-            "hardware": (st or {}).get("hardware") or (hw or {}).get("cpu") or {},
+            "hardware": hw_obj,
             "platform": ((st or {}).get("hardware") or {}).get("platform") or (hw or {}).get("platform") or {},
+            "biosGuide": bios_guide,
             "state": st,
             "exports": exports,
         }
@@ -262,6 +268,23 @@ th,td{{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;white
 th{{color:var(--mut);font-weight:600;}}
 .scroll{{overflow-x:auto;}}
 code.box{{display:block;background:#070a14;border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;color:#86efac;font-size:12px;}}
+.hero-complete{{border-color:#16a34a;background:linear-gradient(180deg,#0f2419 0%,#131b31 100%);}}
+.co-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0;}}
+@media(max-width:560px){{.co-grid{{grid-template-columns:repeat(2,minmax(0,1fr));}}}}
+.co-tile{{background:#0b1224;border:1px solid var(--line);border-radius:9px;padding:9px 10px;display:flex;flex-direction:column;gap:2px;}}
+.co-tile.neg{{border-color:#166534;}}
+.co-tile.pos{{border-color:#854d0e;}}
+.co-tile-top{{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--mut);}}
+.co-tile-val{{font-size:18px;font-weight:700;}}
+.co-tile.neg .co-tile-val{{color:var(--ok);}}
+.co-tile.pos .co-tile-val{{color:var(--warn);}}
+.co-tile-sub{{font-size:11px;color:var(--mut);}}
+.two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:12px;}}
+.opt-box{{background:#0b1224;border:1px solid var(--line);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:6px;}}
+.opt-title{{font-weight:700;font-size:14px;color:#e2e8f0;}}
+.opt-desc{{font-size:13px;color:var(--mut);line-height:1.4;}}
+.bios-crumb{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#7dd3fc;background:#070b17;border:1px solid var(--line);border-radius:6px;padding:6px 8px;word-break:break-word;}}
+.card-hdr{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;}}
 </style>
 </head>
 <body>
@@ -340,9 +363,46 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     <div id="msgLine" style="margin-top:8px;color:var(--acc);font-size:13px;"></div>
   </div>
 
-  <div class="card">
-    <h3 style="margin:0 0 10px 0;">Per-Core Curve Optimizer &amp; Ring-0 Micro-Stretch Matrix</h3>
-    <div class="scroll">
+  <div class="card hero-complete" id="completeHeroCard" style="display:none;">
+    <div class="card-hdr">
+      <div>
+        <div style="font-weight:700;font-size:18px;color:#4ade80;">&#10003; Tune Complete — Apply Your Values</div>
+        <div id="completeSummaryLine" style="color:#cbd5e1;font-size:13px;margin-top:2px;">Final per-core Curve Optimizer offsets verified and saved to USB.</div>
+      </div>
+      <span class="pill ok" id="completeAvgPill">Avg CO --</span>
+    </div>
+    <div class="co-grid" id="finalCoGrid"></div>
+    <div id="completeCsWrap" style="display:none;margin-top:8px;">
+      <div style="font-size:12px;color:var(--mut);margin-bottom:4px;">Zen 5 Curve Shaper (optional BIOS bonus):</div>
+      <div class="bios-crumb" id="completeCsSpec"></div>
+      <div style="font-size:12px;color:var(--mut);margin-top:4px;" id="csPathLine"></div>
+    </div>
+    <div class="two-col">
+      <div class="opt-box">
+        <div class="opt-title">Option 1 — Windows 1-Click (Easiest)</div>
+        <div class="opt-desc">Leave this USB plugged in, reboot into Windows, and open Undervolty. It auto-detects this completed tune for 1-click import &amp; apply.</div>
+        <div class="btns" style="margin-top:4px;">
+          <a class="btn" href="/api/export/profile.uvprofile.json" download="undervolty-usb.uvprofile.json">Download .uvprofile.json</a>
+        </div>
+      </div>
+      <div class="opt-box">
+        <div class="opt-title" id="biosVendorTitle">Option 2 — Permanent UEFI BIOS</div>
+        <div class="opt-desc" id="biosEntryLine">Enter BIOS and type the per-core values above:</div>
+        <div class="bios-crumb" id="biosPathLine">Precision Boost Overdrive -&gt; Curve Optimizer</div>
+        <div class="btns" style="margin-top:4px;">
+          <a class="btn" id="heroBiosGuideBtn" href="/?view=bios" target="_blank">Phone BIOS Guide</a>
+          <button class="primary" onclick="if(confirm('Reboot directly into UEFI BIOS?'))act('reboot_bios')">Reboot to BIOS</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="engMatrixCard">
+    <div class="card-hdr">
+      <h3 style="margin:0;">Per-Core Curve Optimizer &amp; Ring-0 Micro-Stretch Matrix</h3>
+      <button id="btnToggleMatrix" style="display:none;" onclick="toggleMatrixDetails()">Show Engineering Details</button>
+    </div>
+    <div class="scroll" id="engMatrixWrap">
       <table>
         <thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Eff MHz</th><th>Stretch</th><th>Rough</th><th>Knee</th><th>Deep</th><th>Final CO</th><th>Crashes</th></tr></thead>
         <tbody id="coreRows"><tr><td colspan="10" style="color:var(--mut)">Waiting for telemetry...</td></tr></tbody>
@@ -371,6 +431,53 @@ let CSRF = {json.dumps(ctx.csrf_token)};
 let pollFailures = 0;
 let lastState = null;
 let userPickedProf = false;
+let matrixExpandedOverride = null;
+let lastCompletedBannerState = false;
+function toggleMatrixDetails() {{
+  const wrap = document.getElementById('engMatrixWrap');
+  const btn = document.getElementById('btnToggleMatrix');
+  const isHidden = wrap.style.display === 'none';
+  matrixExpandedOverride = isHidden;
+  wrap.style.display = isHidden ? '' : 'none';
+  btn.textContent = isHidden ? 'Hide Engineering Details' : 'Show Engineering Details';
+}}
+function renderFinalCoGrid(cores) {{
+  const grid = document.getElementById('finalCoGrid');
+  const keys = Object.keys(cores || {{}}).sort((a,b) => Number(a)-Number(b));
+  const frag = document.createDocumentFragment();
+  let sum = 0;
+  let cnt = 0;
+  for (const k of keys) {{
+    const c = cores[k] || {{}};
+    const fin = c.finalRecommendedCo;
+    if (fin == null) continue;
+    const v = Number(fin);
+    sum += v;
+    cnt += 1;
+    const tile = document.createElement('div');
+    tile.className = 'co-tile ' + (v < 0 ? 'neg' : (v > 0 ? 'pos' : ''));
+    const top = document.createElement('div');
+    top.className = 'co-tile-top';
+    const spCore = document.createElement('span');
+    spCore.textContent = 'Core ' + k;
+    const spCcd = document.createElement('span');
+    spCcd.textContent = 'CCD' + (c.ccd ?? 0);
+    top.appendChild(spCore);
+    top.appendChild(spCcd);
+    const valEl = document.createElement('div');
+    valEl.className = 'co-tile-val';
+    valEl.textContent = (v > 0 ? '+' : '') + String(v);
+    const subEl = document.createElement('div');
+    subEl.className = 'co-tile-sub';
+    subEl.textContent = v < 0 ? ('Negative ' + Math.abs(v)) : (v > 0 ? ('Positive ' + v) : 'Stock (0)');
+    tile.appendChild(top);
+    tile.appendChild(valEl);
+    tile.appendChild(subEl);
+    frag.appendChild(tile);
+  }}
+  grid.replaceChildren(frag);
+  return cnt > 0 ? (sum / cnt) : null;
+}}
 function startFreshGuarded() {{
   if (lastState && (lastState.status === 'PAUSED' || lastState.status === 'RUNNING')) {{
     const pct = Number((lastState.progress && lastState.progress.percentComplete) || 0).toFixed(0);
@@ -565,7 +672,53 @@ async function poll() {{
 
       const ex = st.exports || {{}};
       const hasFinalCo = Object.values(st.cores || {{}}).some(c => c && c.finalRecommendedCo != null);
-      const hasExportable = Boolean(ex.uv1Code || ex.profilePath || (st.status === 'COMPLETED' && hasFinalCo));
+      const isCompleteHero = Boolean(st.status === 'COMPLETED' && hasFinalCo);
+      const heroCard = document.getElementById('completeHeroCard');
+      const matrixWrap = document.getElementById('engMatrixWrap');
+      const matrixBtn = document.getElementById('btnToggleMatrix');
+      if (isCompleteHero) {{
+        heroCard.style.display = 'block';
+        const avgCo = renderFinalCoGrid(st.cores || {{}});
+        document.getElementById('completeAvgPill').textContent =
+          avgCo != null ? ('Avg CO ' + (avgCo > 0 ? '+' : '') + avgCo.toFixed(1)) : 'Completed';
+        const bufCo = st.safetyBufferCo != null ? (' • +' + st.safetyBufferCo + ' safety margin') : '';
+        document.getElementById('completeSummaryLine').textContent =
+          (st.profileName || 'Standard') + ' tune verified' + bufCo + ' • Saved to USB';
+        const bg = d.biosGuide || {{}};
+        document.getElementById('biosVendorTitle').textContent =
+          'Option 2 — Permanent ' + (bg.vendor || 'AM5') + ' UEFI BIOS';
+        document.getElementById('biosEntryLine').textContent =
+          'Enter BIOS (' + (bg.entryKey || 'Del / F2') + '), set Per-Core Curve Optimizer, press ' + (bg.saveKey || 'F10') + ':';
+        document.getElementById('biosPathLine').textContent =
+          bg.coPath || 'Precision Boost Overdrive -> Curve Optimizer';
+        document.getElementById('heroBiosGuideBtn').href = ex.biosQrUrl || '/?view=bios';
+        const csObj = st.curveShaper || {{}};
+        const csWrap = document.getElementById('completeCsWrap');
+        if (csObj.tuned && csObj.spec) {{
+          csWrap.style.display = 'block';
+          document.getElementById('completeCsSpec').textContent = csObj.spec;
+          document.getElementById('csPathLine').textContent =
+            'BIOS Path: ' + (bg.csPath || 'Precision Boost Overdrive -> Curve Shaper');
+        }} else {{
+          csWrap.style.display = 'none';
+        }}
+        if (!lastCompletedBannerState) {{
+          matrixExpandedOverride = false;
+          lastCompletedBannerState = true;
+        }}
+        const showMatrix = Boolean(matrixExpandedOverride);
+        matrixWrap.style.display = showMatrix ? '' : 'none';
+        matrixBtn.style.display = '';
+        matrixBtn.textContent = showMatrix ? 'Hide Engineering Details' : 'Show Engineering Details';
+      }} else {{
+        heroCard.style.display = 'none';
+        lastCompletedBannerState = false;
+        matrixExpandedOverride = null;
+        matrixWrap.style.display = '';
+        matrixBtn.style.display = 'none';
+      }}
+
+      const hasExportable = Boolean(ex.uv1Code || ex.profilePath || isCompleteHero);
       const exportCard = document.getElementById('exportCard');
       const qrWrap = document.getElementById('qrWrap');
       const qrImg = document.getElementById('biosQrImg');

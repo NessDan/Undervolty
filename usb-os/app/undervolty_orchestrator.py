@@ -492,7 +492,7 @@ class UndervoltyOrchestrator:
         bclk_mhz: float = 100.0,
         co_min: int = -40,
         co_max: int = 5,
-        stretch_min_ppm: int = 999500,  # < 0.05% micro-stretch tolerance!
+        stretch_min_ppm: int = 996500,  # 0.35% tolerance (immune to AM5 Spread-Spectrum & 5 MHz FID quantization)
     ) -> None:
         self.data_root = os.path.abspath(data_root)
         self.state_dir = os.path.join(self.data_root, "state")
@@ -1243,10 +1243,11 @@ class UndervoltyOrchestrator:
                     if base_st.get("stretchPpm"):
                         base_sppms.append(int(base_st["stretchPpm"]))
             baseline_ipc = sorted(base_ipcs)[len(base_ipcs) // 2] if base_ipcs else 0.0
+            baseline_sppm = sorted(base_sppms)[len(base_sppms) // 2] if base_sppms else 1_000_000
             if baseline_ipc > 0.0:
                 c["baselineIpcMilli"] = round(baseline_ipc, 2)
             if base_sppms:
-                c["lastStretchPpm"] = sorted(base_sppms)[len(base_sppms) // 2]
+                c["lastStretchPpm"] = baseline_sppm
 
             # CRITICAL: CO offsets are negative, so the highest (least-negative) failed offset
             # is max(failed_set), NOT min(failed_set) — never re-probe at or below worst_fail!
@@ -1264,7 +1265,7 @@ class UndervoltyOrchestrator:
                         break
                     ok, reason = self._probe_isolated_core(
                         "Phase2_BinarySearch", core_idx, os_cpus, probe, stress_sec, max_t,
-                        baseline_ipc=baseline_ipc,
+                        baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
                     )
                     if ok:
                         best_pass = probe
@@ -1296,7 +1297,7 @@ class UndervoltyOrchestrator:
                         break
                     ok, reason = self._probe_isolated_core(
                         "Phase2_BinarySearch", core_idx, os_cpus, next_probe, stress_sec, max_t,
-                        baseline_ipc=baseline_ipc,
+                        baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
                     )
                     if ok:
                         best_pass = next_probe
@@ -1346,7 +1347,7 @@ class UndervoltyOrchestrator:
                         break
                     ok, _ = self._probe_isolated_core(
                         "Phase2_BinarySearch", core_idx, os_cpus, mid, stress_sec, max_t,
-                        baseline_ipc=baseline_ipc,
+                        baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
                     )
                     if ok:
                         best_pass = mid
@@ -1360,12 +1361,12 @@ class UndervoltyOrchestrator:
             self.backend.reset_co()
             self.save_state()
 
-        self._set_progress("Phase3_ClockStretchMap", 40.0, "Phase 3: Ring-0 <0.05% Clock-Stretch & Perf Knee Mapping")
+        self._set_progress("Phase3_ClockStretchMap", 40.0, "Phase 3: Ring-0 Warm-Boost Clock-Stretch & Perf Knee Mapping")
 
     def _probe_isolated_core(
         self, phase: str, core_idx: int, os_cpus: List[int],
         offset: int, stress_sec: float, max_temp_c: float,
-        baseline_ipc: float = 0.0,
+        baseline_ipc: float = 0.0, baseline_sppm: int = 1_000_000,
     ) -> Tuple[bool, str]:
         self.write_precommit(phase, core_idx, offset, "isolated_probe")
         with self.backend.c0_warm_handoff(os_cpus) as c0_scope:
@@ -1387,6 +1388,7 @@ class UndervoltyOrchestrator:
                 self.clear_precommit()
                 return False, r_pulse["reason"]
             if offset < 0:
+                rel_floor_ppm = min(self.stretch_min_ppm, max(0, int(baseline_sppm) - 3500))
                 c0_scope.pause()
                 try:
                     st = self.backend.stretch(core_idx, window_us=250)
@@ -1398,8 +1400,8 @@ class UndervoltyOrchestrator:
                         else 0.0
                     )
                     tripped = bool(st.get("ok")) and (
-                        sppm < self.stretch_min_ppm or (
-                            baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
+                        sppm < rel_floor_ppm or (
+                            baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.8
                         )
                     )
                     # Confirm on a 2nd 250us window so a single transient SMI never falsely aborts Phase 2
@@ -1414,8 +1416,8 @@ class UndervoltyOrchestrator:
                                 else 0.0
                             )
                             st = st2
-                            tripped = sppm < self.stretch_min_ppm or (
-                                baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.7
+                            tripped = sppm < rel_floor_ppm or (
+                                baseline_ipc > 0.0 and ipc_milli > 0.0 and ipc_drop_pct >= 0.8
                             )
                 finally:
                     c0_scope.resume()
@@ -1467,6 +1469,7 @@ class UndervoltyOrchestrator:
             if c.get("phase3Done"):
                 continue
             core_idx = int(cid)
+            os_cpus = list(c.get("osThreads") or [core_idx])
             rough = int(c.get("roughLimit") if c.get("roughLimit") is not None else 0)
             pct = 40.0 + (12.0 * pos / max(1, len(core_ids)))
             self._set_progress("Phase3_ClockStretchMap", pct, f"Phase 3: Ring-0 Micro-Stretch Map Core {core_idx} (0 -> {rough})")
@@ -1474,6 +1477,7 @@ class UndervoltyOrchestrator:
             curve: List[Dict[str, Any]] = []
             peak_ops = 0.0
             peak_eff_mhz = 0.0
+            base_sppm = 1_000_000
             best_no_stretch_co = 0
 
             # Sample from 0 down to rough in steps of 5 (plus exact rough)
@@ -1481,34 +1485,48 @@ class UndervoltyOrchestrator:
             if rough not in points:
                 points.append(rough)
 
-            for co in points:
-                self.check_control_commands()
-                self.backend.isolate_co(core_idx, co)
-                b = self.backend.bench(core=core_idx, all_cores=False, duration_sec=bench_sec)
-                st = self.backend.stretch(core=core_idx, window_us=250)
-                ops = float(b.get("scoreOpsPerSec") or 0.0)
-                sppm = int(st.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
-                eff_mhz = float(st.get("effectiveMhz") or b.get("effectiveMhz") or 0.0)
-                if ops > peak_ops:
-                    peak_ops = ops
-                if eff_mhz > peak_eff_mhz:
-                    peak_eff_mhz = eff_mhz
-                ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
-                eff_drop_ppm = int(round(((peak_eff_mhz - eff_mhz) / peak_eff_mhz) * 1_000_000)) if peak_eff_mhz > 0 else 0
-                eff_ratio_ppm = max(0, 1_000_000 - eff_drop_ppm)
-                effective_stretch_ppm = min(sppm, eff_ratio_ppm) if eff_mhz > 0 else sppm
-                stretched = (effective_stretch_ppm < self.stretch_min_ppm) or (ops_drop_pct >= 1.5)
-                curve.append({
-                    "co": co,
-                    "opsPerSec": round(ops, 1),
-                    "effectiveMhz": round(eff_mhz, 1),
-                    "stretchPpm": effective_stretch_ppm,
-                    "stretched": stretched,
-                })
-                if not stretched:
-                    best_no_stretch_co = co
-                    c["lastStretchPpm"] = effective_stretch_ppm
-                    c["lastEffectiveMhz"] = round(eff_mhz, 1)
+            with self.backend.c0_warm_handoff(os_cpus) as c0_scope:
+                for co in points:
+                    self.check_control_commands()
+                    self.backend.isolate_co(core_idx, co)
+                    c0_scope.pause()
+                    try:
+                        b = self.backend.bench(core=core_idx, all_cores=False, duration_sec=bench_sec)
+                        # Prefer mid-benchmark in-flight Ring-0 stretch sample (measured at 100% steady-state boost);
+                        # only fall back to standalone stretch() if bench did not return a valid sample.
+                        if b.get("stretchValid") or b.get("stretchPpm") is not None:
+                            sppm = int(b.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
+                            eff_mhz = float(b.get("effectiveMhz") or 0.0)
+                        else:
+                            st = self.backend.stretch(core=core_idx, window_us=250)
+                            sppm = int(st.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
+                            eff_mhz = float(st.get("effectiveMhz") or b.get("effectiveMhz") or 0.0)
+                    finally:
+                        c0_scope.resume()
+                    ops = float(b.get("scoreOpsPerSec") or 0.0)
+                    if ops > peak_ops:
+                        peak_ops = ops
+                    if eff_mhz > peak_eff_mhz:
+                        peak_eff_mhz = eff_mhz
+                    if co == 0:
+                        base_sppm = sppm
+                        stretched = False
+                    else:
+                        ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
+                        eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
+                        rel_floor_ppm = min(self.stretch_min_ppm, max(0, base_sppm - 3500))
+                        stretched = (sppm < rel_floor_ppm) or (ops_drop_pct >= 1.5) or (eff_drop_pct >= 1.0)
+                    curve.append({
+                        "co": co,
+                        "opsPerSec": round(ops, 1),
+                        "effectiveMhz": round(eff_mhz, 1),
+                        "stretchPpm": sppm,
+                        "stretched": stretched,
+                    })
+                    if not stretched:
+                        best_no_stretch_co = co
+                        c["lastStretchPpm"] = sppm
+                        c["lastEffectiveMhz"] = round(eff_mhz, 1)
 
             c["perfCurve"] = curve
             c["perfKnee"] = best_no_stretch_co
@@ -1847,7 +1865,8 @@ class UndervoltyOrchestrator:
         for cid, c in cores.items():
             idx = int(cid)
             comb = int(c.get("combinedLimit") if c.get("combinedLimit") is not None else 0)
-            fin = min(self.co_max, comb + buf)
+            # Never push a stock-stable (<= 0) core into positive overvolt (+1..+3) when adding safety margin!
+            fin = min(0, comb + buf) if comb <= 0 else min(self.co_max, comb + buf)
             c["discoveredFinalCo"] = fin
             c["finalRecommendedCo"] = fin
             co_map[idx] = fin

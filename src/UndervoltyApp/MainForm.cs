@@ -89,6 +89,15 @@ namespace Undervolty.App
         private DoubleBufferedPanel _transientInstallBanner;
         private Label _lblTransientBanner;
         private PillButton _btnInstallToPc;
+        private DoubleBufferedPanel _usbImportBanner;
+        private Label _lblUsbBanner;
+        private PillButton _btnUsbImportApply;
+        private PillButton _btnUsbDismiss;
+        private UsbTuneCandidate _detectedUsbTune;
+        private int _usbScanInFlight;
+        private ulong _lastUsbScanTick;
+        private bool _usbBannerTestOverride;
+        private bool _usbBannerActive;
 
         // 3-Step First-Run Wizard & Tab containers
         private DoubleBufferedPanel _onboardingPanel;
@@ -412,6 +421,23 @@ namespace Undervolty.App
             get { return _abortedBannerActive; }
         }
 
+        public bool IsUsbImportBannerVisible
+        {
+            get { return _usbBannerActive; }
+        }
+
+        public string UsbBannerText
+        {
+            get { return _lblUsbBanner != null ? _lblUsbBanner.Text : string.Empty; }
+        }
+
+        public void SetDetectedUsbTuneForTest(UsbTuneCandidate candidate)
+        {
+            _usbBannerTestOverride = (candidate != null);
+            _detectedUsbTune = candidate;
+            UpdateTransientBannerLayout();
+        }
+
         public string TuneBannerText
         {
             get { return _lblTuneBanner != null ? _lblTuneBanner.Text : string.Empty; }
@@ -674,6 +700,8 @@ namespace Undervolty.App
             if (wiz)
             {
                 if (_transientInstallBanner != null) _transientInstallBanner.Visible = false;
+                if (_usbImportBanner != null) _usbImportBanner.Visible = false;
+                _usbBannerActive = false;
                 if (_tab0Panel != null) _tab0Panel.Visible = false;
                 if (_tab1Panel != null) _tab1Panel.Visible = false;
                 if (_tab2Panel != null) _tab2Panel.Visible = false;
@@ -1728,6 +1756,56 @@ namespace Undervolty.App
             _btnInstallToPc.Size = new Size(188, 30);
             _btnInstallToPc.Click += OnInstallToPcClicked;
             _transientInstallBanner.Controls.Add(_btnInstallToPc);
+
+            // 2c. Optional "New Undervolty USB Tune Found" 1-Click Auto-Import Banner
+            _usbImportBanner = new DoubleBufferedPanel();
+            _usbImportBanner.Location = new Point(20, 120);
+            _usbImportBanner.Size = new Size(1040, 42);
+            _usbImportBanner.Visible = false;
+            _usbImportBanner.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                Graphics g = pe.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Rectangle r = new Rectangle(0, 0, _usbImportBanner.Width - 1, _usbImportBanner.Height - 1);
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(14, 38, 28)))
+                using (Pen bd = new Pen(Color.FromArgb(165, DarkTheme.AccentGreen), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, bg, r, 8);
+                    DarkTheme.DrawRoundedRect(g, bd, r, 8);
+                }
+            };
+            _rootPanel.Controls.Add(_usbImportBanner);
+
+            _lblUsbBanner = new Label();
+            _lblUsbBanner.UseMnemonic = false;
+            _lblUsbBanner.Text = "New Undervolty USB Tune Found";
+            _lblUsbBanner.Font = _smallFont;
+            _lblUsbBanner.ForeColor = DarkTheme.TextPrimary;
+            _lblUsbBanner.BackColor = Color.Transparent;
+            _lblUsbBanner.TextAlign = ContentAlignment.MiddleLeft;
+            _lblUsbBanner.Location = new Point(14, 6);
+            _lblUsbBanner.Size = new Size(734, 30);
+            _usbImportBanner.Controls.Add(_lblUsbBanner);
+
+            _btnUsbImportApply = new PillButton();
+            _btnUsbImportApply.Text = "Import & Apply Now";
+            _btnUsbImportApply.Font = _smallFont;
+            _btnUsbImportApply.IsPrimary = true;
+            _btnUsbImportApply.AccentColor = DarkTheme.AccentGreen;
+            _btnUsbImportApply.Location = new Point(756, 6);
+            _btnUsbImportApply.Size = new Size(184, 30);
+            _btnUsbImportApply.Click += OnUsbImportApplyClicked;
+            _usbImportBanner.Controls.Add(_btnUsbImportApply);
+
+            _btnUsbDismiss = new PillButton();
+            _btnUsbDismiss.Text = "Later";
+            _btnUsbDismiss.Font = _smallFont;
+            _btnUsbDismiss.IsPrimary = false;
+            _btnUsbDismiss.AccentColor = DarkTheme.TextSecondary;
+            _btnUsbDismiss.Location = new Point(948, 6);
+            _btnUsbDismiss.Size = new Size(78, 30);
+            _btnUsbDismiss.Click += OnUsbDismissClicked;
+            _usbImportBanner.Controls.Add(_btnUsbDismiss);
 
             // 3. Guided 3-Step First-Run Wizard & Tab Content Containers
             _onboardingPanel = new DoubleBufferedPanel();
@@ -6088,6 +6166,7 @@ namespace Undervolty.App
             }
 
             BindSnapshotToUi();
+            TriggerUsbDriveScanAsync();
 
             EventHandler<AppSnapshot> handler = SnapshotRefreshed;
             if (handler != null)
@@ -8832,20 +8911,180 @@ namespace Undervolty.App
             if (_isGuidedSetupVisible)
             {
                 _transientInstallBanner.Visible = false;
+                if (_usbImportBanner != null) _usbImportBanner.Visible = false;
+                _usbBannerActive = false;
                 return;
             }
-            bool show = _snapshot.IsRunningFromTransientFolder && !_allowSampleFallback;
-            if (_transientInstallBanner.Visible == show) return;
+            bool showTransient = _snapshot.IsRunningFromTransientFolder && !_allowSampleFallback;
+            bool showUsb = _detectedUsbTune != null &&
+                _detectedUsbTune.MatchesLiveCpu &&
+                (_usbBannerTestOverride || (!_allowSampleFallback && !_snapshot.State.IsSampleShowcase));
+            _usbBannerActive = showUsb;
 
-            _transientInstallBanner.Visible = show;
-            int tabY = show ? 170 : 122;
-            _tab0Panel.Location = new Point(20, tabY);
-            _tab1Panel.Location = new Point(20, tabY);
-            _tab2Panel.Location = new Point(20, tabY);
-            _tab3Panel.Location = new Point(20, tabY);
-            int targetH = show ? 768 : 720;
-            _rootPanel.Size = new Size(1080, targetH);
-            ClientSize = new Size(1080, targetH);
+            if (showUsb && _lblUsbBanner != null)
+            {
+                string driveDisp = string.IsNullOrEmpty(_detectedUsbTune.DriveRoot) ? "USB" : _detectedUsbTune.DriveRoot;
+                string cpuDisp = string.IsNullOrEmpty(_detectedUsbTune.ShortCpuName) ? _detectedUsbTune.CpuName : _detectedUsbTune.ShortCpuName;
+                string csSuffix = string.IsNullOrEmpty(_detectedUsbTune.CurveShaperSpec) ? string.Empty : " • +Curve Shaper";
+                _lblUsbBanner.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "New Undervolty USB Tune Found on {0} ({1} • {2} • Avg {3:+0.0;-0.0;0.0} CO{4})",
+                    driveDisp,
+                    cpuDisp,
+                    _detectedUsbTune.ProfileName,
+                    _detectedUsbTune.AvgCo,
+                    csSuffix);
+            }
+
+            int nextY = 120;
+            if (showTransient)
+            {
+                _transientInstallBanner.Location = new Point(20, nextY);
+                nextY += 48;
+            }
+            _transientInstallBanner.Visible = showTransient;
+
+            if (_usbImportBanner != null)
+            {
+                if (showUsb)
+                {
+                    _usbImportBanner.Location = new Point(20, nextY);
+                    nextY += 48;
+                }
+                _usbImportBanner.Visible = showUsb;
+            }
+
+            int visibleCount = (showTransient ? 1 : 0) + (showUsb ? 1 : 0);
+            int tabY = 122 + (visibleCount * 48);
+            int targetH = 720 + (visibleCount * 48);
+            if (_tab0Panel.Top != tabY)
+            {
+                _tab0Panel.Location = new Point(20, tabY);
+                _tab1Panel.Location = new Point(20, tabY);
+                _tab2Panel.Location = new Point(20, tabY);
+                _tab3Panel.Location = new Point(20, tabY);
+            }
+            if (_rootPanel.Height != targetH || ClientSize.Height != targetH)
+            {
+                _rootPanel.Size = new Size(1080, targetH);
+                ClientSize = new Size(1080, targetH);
+            }
+        }
+
+        private void TriggerUsbDriveScanAsync()
+        {
+            if (_allowSampleFallback || _usbBannerTestOverride || !string.IsNullOrEmpty(_stateDirOverride)) return;
+            if (_snapshot == null || _snapshot.State == null || _snapshot.State.IsSampleShowcase) return;
+
+            ulong nowTick = NativeMethods.GetTickCount64();
+            if (_lastUsbScanTick != 0 && (nowTick - _lastUsbScanTick) < 8000UL) return;
+            if (Interlocked.CompareExchange(ref _usbScanInFlight, 1, 0) != 0) return;
+            _lastUsbScanTick = nowTick;
+
+            CpuIdentity liveCpuCopy = StateService.CloneCpuIdentity(_snapshot.LiveCpu);
+            string stateDir = _snapshot.StateDir;
+            UndervoltyState activeState = _snapshot.State;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                UsbTuneCandidate bestMatch = null;
+                try
+                {
+                    List<UsbTuneCandidate> found = StateService.DetectCompletedUsbTunes(liveCpuCopy, stateDir, activeState, null);
+                    for (int i = 0; i < found.Count; i++)
+                    {
+                        if (found[i].MatchesLiveCpu)
+                        {
+                            bestMatch = found[i];
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _usbScanInFlight, 0);
+                }
+
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (IsDisposed || _usbBannerTestOverride) return;
+                            string prevKey = _detectedUsbTune != null ? _detectedUsbTune.FingerprintKey : string.Empty;
+                            string nextKey = bestMatch != null ? bestMatch.FingerprintKey : string.Empty;
+                            if (!string.Equals(prevKey, nextKey, StringComparison.Ordinal))
+                            {
+                                _detectedUsbTune = bestMatch;
+                                UpdateTransientBannerLayout();
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void OnUsbDismissClicked(object sender, EventArgs e)
+        {
+            if (_snapshot != null && _detectedUsbTune != null)
+            {
+                StateService.MarkUsbTuneHandled(_snapshot.StateDir, _detectedUsbTune.FingerprintKey);
+            }
+            _detectedUsbTune = null;
+            _usbBannerTestOverride = false;
+            UpdateTransientBannerLayout();
+            SetStatusMessage("Dismissed USB tune prompt — you can still import it anytime from Profiles.", DarkTheme.TextSecondary);
+        }
+
+        private void OnUsbImportApplyClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null || _detectedUsbTune == null) return;
+            UsbTuneCandidate cand = _detectedUsbTune;
+            string err;
+            SavedProfileEntry imported = StateService.ImportProfileFromFileOrFolder(
+                cand.SourceFilePath,
+                _snapshot.ProfilesDir,
+                string.Empty,
+                out err);
+            if (imported == null)
+            {
+                SetStatusMessage("USB import failed: " + (string.IsNullOrEmpty(err) ? "Could not read profile." : err), DarkTheme.AccentRed);
+                return;
+            }
+
+            StateService.MarkUsbTuneHandled(_snapshot.StateDir, cand.FingerprintKey);
+            _detectedUsbTune = null;
+            _usbBannerTestOverride = false;
+
+            bool actOk = StateService.ActivateSavedProfile(
+                _repoRoot,
+                _snapshot.StateDir,
+                _snapshot.ProfilesDir,
+                imported.Id,
+                0,
+                false,
+                _snapshot.LiveCpu,
+                true,
+                out err);
+            if (!actOk)
+            {
+                UpdateTransientBannerLayout();
+                SetStatusMessage("Imported to Profiles, but activation failed: " + (string.IsNullOrEmpty(err) ? "Unknown error." : err), DarkTheme.AccentAmber);
+                return;
+            }
+
+            RefreshData(true);
+            SelectTab(0);
+            UpdateTransientBannerLayout();
+            SetStatusMessage("Imported Undervolty USB tune — applying to live CPU...", DarkTheme.AccentGreen);
+            OnApplyCurveClicked(this, EventArgs.Empty);
         }
 
         private void OnInstallToPcClicked(object sender, EventArgs e)

@@ -8223,5 +8223,280 @@ namespace Undervolty.App
             if (!TryGetValueIgnoreCase(dict, key, out val)) return null;
             return val as IDictionary<string, object>;
         }
+
+        public static string ReadLastHandledUsbTuneKey(string stateDir)
+        {
+            if (string.IsNullOrEmpty(stateDir)) return string.Empty;
+            string p = Path.Combine(stateDir, "last_imported_usb_tune.txt");
+            return (ReadTextShared(p) ?? string.Empty).Trim();
+        }
+
+        public static void MarkUsbTuneHandled(string stateDir, string fingerprintKey)
+        {
+            if (string.IsNullOrEmpty(stateDir) || string.IsNullOrEmpty(fingerprintKey)) return;
+            try
+            {
+                if (!Directory.Exists(stateDir))
+                {
+                    Directory.CreateDirectory(stateDir);
+                }
+                WriteTextAtomic(Path.Combine(stateDir, "last_imported_usb_tune.txt"), fingerprintKey.Trim());
+            }
+            catch
+            {
+            }
+        }
+
+        public static List<UsbTuneCandidate> DetectCompletedUsbTunes(
+            CpuIdentity liveCpu,
+            string stateDir,
+            UndervoltyState currentActiveState,
+            IEnumerable<string> explicitRoots)
+        {
+            List<UsbTuneCandidate> results = new List<UsbTuneCandidate>();
+            string lastHandled = ReadLastHandledUsbTuneKey(stateDir);
+            string activeCompletedUtc = (currentActiveState != null &&
+                currentActiveState.HasState &&
+                string.Equals(currentActiveState.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+                ? (currentActiveState.CompletedUtc ?? string.Empty).Trim()
+                : string.Empty;
+
+            List<string> rootsToScan = new List<string>();
+            if (explicitRoots != null)
+            {
+                foreach (string r in explicitRoots)
+                {
+                    if (!string.IsNullOrEmpty(r) && Directory.Exists(r))
+                    {
+                        rootsToScan.Add(r);
+                    }
+                }
+            }
+            else
+            {
+                try
+                {
+                    DriveInfo[] drives = DriveInfo.GetDrives();
+                    for (int i = 0; i < drives.Length; i++)
+                    {
+                        DriveInfo d = drives[i];
+                        try
+                        {
+                            if (!d.IsReady) continue;
+                            bool isRemovable = (d.DriveType == DriveType.Removable);
+                            bool isUvDataLabel = string.Equals(d.VolumeLabel ?? string.Empty, "UVDATA", StringComparison.OrdinalIgnoreCase);
+                            bool isFat32FixedUsb = (d.DriveType == DriveType.Fixed &&
+                                string.Equals(d.DriveFormat ?? string.Empty, "FAT32", StringComparison.OrdinalIgnoreCase) &&
+                                Directory.Exists(Path.Combine(d.RootDirectory.FullName, "undervolty")));
+                            if (isRemovable || isUvDataLabel || isFat32FixedUsb)
+                            {
+                                rootsToScan.Add(d.RootDirectory.FullName);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            HashSet<string> seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < rootsToScan.Count; i++)
+            {
+                string driveRoot = rootsToScan[i];
+                string usbDataRoot = Path.Combine(driveRoot, "undervolty");
+                if (!Directory.Exists(usbDataRoot))
+                {
+                    if (explicitRoots != null &&
+                        (Directory.Exists(Path.Combine(driveRoot, "profiles")) || File.Exists(Path.Combine(driveRoot, "state", "state.json"))))
+                    {
+                        usbDataRoot = driveRoot;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+
+                UsbTuneCandidate cand = TryReadUsbTuneCandidate(driveRoot, usbDataRoot, liveCpu);
+                if (cand == null) continue;
+                if (!string.IsNullOrEmpty(lastHandled) && string.Equals(lastHandled, cand.FingerprintKey, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(activeCompletedUtc) &&
+                    !string.IsNullOrEmpty(cand.CompletedUtc) &&
+                    string.Equals(activeCompletedUtc, cand.CompletedUtc, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (seenKeys.Add(cand.FingerprintKey))
+                {
+                    results.Add(cand);
+                }
+            }
+
+            results.Sort(delegate(UsbTuneCandidate a, UsbTuneCandidate b)
+            {
+                if (a.MatchesLiveCpu != b.MatchesLiveCpu)
+                {
+                    return a.MatchesLiveCpu ? -1 : 1;
+                }
+                return string.Compare(b.CompletedUtc ?? string.Empty, a.CompletedUtc ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            });
+            return results;
+        }
+
+        private static UsbTuneCandidate TryReadUsbTuneCandidate(string driveRoot, string usbDataRoot, CpuIdentity liveCpu)
+        {
+            string sourceFile = null;
+            try
+            {
+                string profDir = Path.Combine(usbDataRoot, "profiles");
+                if (Directory.Exists(profDir))
+                {
+                    string[] files = Directory.GetFiles(profDir, "*.uvprofile.json", SearchOption.TopDirectoryOnly);
+                    DateTime newest = DateTime.MinValue;
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        DateTime wt = File.GetLastWriteTimeUtc(files[i]);
+                        if (sourceFile == null || wt > newest)
+                        {
+                            newest = wt;
+                            sourceFile = files[i];
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrEmpty(sourceFile))
+            {
+                string stPath = Path.Combine(usbDataRoot, "state", "state.json");
+                if (File.Exists(stPath))
+                {
+                    sourceFile = stPath;
+                }
+            }
+            if (string.IsNullOrEmpty(sourceFile) || !File.Exists(sourceFile))
+            {
+                return null;
+            }
+
+            IDictionary<string, object> parsed = ParseJsonObject(ReadTextShared(sourceFile));
+            if (parsed == null) return null;
+
+            IDictionary<string, object> rawState = GetDict(parsed, "state");
+            bool isProfileWrapper = (rawState != null && GetDict(rawState, "cores") != null);
+            if (!isProfileWrapper)
+            {
+                rawState = parsed;
+            }
+
+            string status = GetString(rawState, "status", string.Empty);
+            if (!string.Equals(status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            IDictionary<string, object> coresDict = GetDict(rawState, "cores");
+            if (coresDict == null || coresDict.Count == 0)
+            {
+                return null;
+            }
+
+            List<int> coreKeys = new List<int>();
+            foreach (string k in coresDict.Keys)
+            {
+                int idx;
+                if (int.TryParse(k, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
+                {
+                    coreKeys.Add(idx);
+                }
+            }
+            if (coreKeys.Count == 0) return null;
+            coreKeys.Sort();
+
+            int sumCo = 0;
+            int validCoCount = 0;
+            StringBuilder coSumSb = new StringBuilder();
+            for (int i = 0; i < coreKeys.Count; i++)
+            {
+                int idx = coreKeys[i];
+                IDictionary<string, object> cd = coresDict[idx.ToString(CultureInfo.InvariantCulture)] as IDictionary<string, object>;
+                if (cd == null) continue;
+                int? fin = GetNullableInt(cd, "finalRecommendedCo");
+                if (!fin.HasValue) fin = GetNullableInt(cd, "discoveredFinalCo");
+                if (!fin.HasValue) fin = GetNullableInt(cd, "combinedLimit");
+                if (!fin.HasValue) continue;
+                sumCo += fin.Value;
+                validCoCount++;
+                if (coSumSb.Length > 0) coSumSb.Append(',');
+                coSumSb.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", idx, fin.Value);
+            }
+            if (validCoCount == 0) return null;
+
+            IDictionary<string, object> hwDict = GetDict(rawState, "hardware");
+            string cpuName = GetString(hwDict, "cpuName", GetString(parsed, "cpuName", "AMD Ryzen AM5"));
+            string cpuid = GetString(hwDict, "cpuid", GetString(parsed, "cpuid", string.Empty));
+            int physCores = GetInt(hwDict, "physicalCores", GetInt(parsed, "physicalCores", validCoCount));
+            string profName = GetString(rawState, "profileName", GetString(parsed, "tuningProfile", "Standard"));
+            string completedUtc = GetString(rawState, "completedUtc", GetString(parsed, "savedUtc", GetString(rawState, "updatedUtc", string.Empty)));
+            IDictionary<string, object> csDict = GetDict(rawState, "curveShaper");
+            string csSpec = (csDict != null && GetBool(csDict, "tuned", false)) ? GetString(csDict, "spec", string.Empty) : string.Empty;
+
+            HardwareInfo savedHw = new HardwareInfo
+            {
+                CpuName = cpuName,
+                Cpuid = cpuid,
+                PhysicalCores = physCores
+            };
+            CpuMatchResult match = CompareCpuIdentity(savedHw, liveCpu);
+            double avgCo = Math.Round((double)sumCo / validCoCount, 1);
+
+            string shortCpu = cpuName;
+            Match mRyzen = Regex.Match(cpuName ?? string.Empty, @"Ryzen\s+\d+\s+([A-Za-z0-9\-]+)", RegexOptions.IgnoreCase);
+            if (mRyzen.Success)
+            {
+                shortCpu = mRyzen.Groups[1].Value;
+            }
+
+            string driveDisplay = driveRoot;
+            if (!string.IsNullOrEmpty(driveDisplay) && driveDisplay.Length >= 2 && driveDisplay[1] == ':')
+            {
+                driveDisplay = driveDisplay.Substring(0, 2).ToUpperInvariant() + "\\";
+            }
+
+            string fp = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1}|{2}|{3}",
+                NormalizeCpuid8(cpuid),
+                completedUtc,
+                profName,
+                coSumSb.ToString());
+
+            UsbTuneCandidate cand = new UsbTuneCandidate();
+            cand.DriveRoot = driveDisplay;
+            cand.UsbDataRoot = usbDataRoot;
+            cand.SourceFilePath = sourceFile;
+            cand.ProfileId = isProfileWrapper ? GetString(parsed, "id", string.Empty) : string.Empty;
+            cand.ProfileName = profName;
+            cand.DisplayName = isProfileWrapper ? GetString(parsed, "name", string.Empty) : string.Format(CultureInfo.InvariantCulture, "Undervolty USB: {0}", profName);
+            cand.CpuName = cpuName;
+            cand.ShortCpuName = shortCpu;
+            cand.Cpuid = cpuid;
+            cand.PhysicalCores = physCores;
+            cand.AvgCo = avgCo;
+            cand.CompletedUtc = completedUtc;
+            cand.CurveShaperSpec = csSpec;
+            cand.MatchesLiveCpu = match.Matches;
+            cand.FingerprintKey = fp;
+            return cand;
+        }
     }
 }

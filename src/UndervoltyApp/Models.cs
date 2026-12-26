@@ -898,6 +898,41 @@ namespace Undervolty.App
         }
     }
 
+    public sealed class UsbTuneCandidate
+    {
+        public string DriveRoot { get; set; }
+        public string UsbDataRoot { get; set; }
+        public string SourceFilePath { get; set; }
+        public string ProfileId { get; set; }
+        public string ProfileName { get; set; }
+        public string DisplayName { get; set; }
+        public string CpuName { get; set; }
+        public string ShortCpuName { get; set; }
+        public string Cpuid { get; set; }
+        public int PhysicalCores { get; set; }
+        public double AvgCo { get; set; }
+        public string CompletedUtc { get; set; }
+        public string CurveShaperSpec { get; set; }
+        public bool MatchesLiveCpu { get; set; }
+        public string FingerprintKey { get; set; }
+
+        public UsbTuneCandidate()
+        {
+            DriveRoot = string.Empty;
+            UsbDataRoot = string.Empty;
+            SourceFilePath = string.Empty;
+            ProfileId = string.Empty;
+            ProfileName = "Standard";
+            DisplayName = string.Empty;
+            CpuName = string.Empty;
+            ShortCpuName = string.Empty;
+            Cpuid = string.Empty;
+            CompletedUtc = string.Empty;
+            CurveShaperSpec = string.Empty;
+            FingerprintKey = string.Empty;
+        }
+    }
+
     public sealed class AppSnapshot
     {
         public string RepoRoot { get; set; }
