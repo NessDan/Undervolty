@@ -45,6 +45,8 @@ from undervolty_net import (
 from undervolty_orchestrator import (
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
+    estimate_usb_profile_minutes,
+    get_all_usb_profile_estimates,
     get_ccd_preferred_cores,
     get_phase2_next_negative_probe,
     resolve_recommended_safety_buffer,
@@ -78,9 +80,12 @@ from undervolty_transfer import (
     decode_uv1_transfer_code,
     encode_uv1_transfer_code,
     export_all_usb_artifacts,
+    format_elapsed_human,
     load_state_resilient,
     read_precommit_slot,
+    resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    summarize_crash_counts,
 )
 from undervolty_tui import render_dashboard_frame
 from undervolty_web import create_server
@@ -1508,6 +1513,101 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             self.assertEqual(orch6.state["cores"]["1"]["finalRecommendedCo"], 0)
             self.assertEqual(orch6.state["cores"]["2"]["finalRecommendedCo"], -17)
             self.assertEqual(orch6.state["cores"]["3"]["finalRecommendedCo"], 5)
+
+    def test_usb_core_scaled_estimates_runtime_tracking_and_allcore_crash_clarity(self) -> None:
+        """Verify core-count-aware profile estimates (6C < 8C < 12C < 16C), live ETA/elapsed tracking,
+        and explicit single-core vs all-core crash breakdown in /api/status, TUI, and FINAL_REPORT.md."""
+        # 1. Core-count monotonic scaling
+        e6 = estimate_usb_profile_minutes("Express", 6)
+        e8 = estimate_usb_profile_minutes("Express", 8)
+        e12 = estimate_usb_profile_minutes("Express", 12)
+        e16 = estimate_usb_profile_minutes("Express", 16)
+        self.assertTrue(18.0 <= e6 <= 30.0, f"Unexpected 6C Express estimate: {e6}")
+        self.assertTrue(48.0 <= e16 <= 70.0, f"Unexpected 16C Express estimate: {e16}")
+        self.assertLess(e6, e8)
+        self.assertLess(e8, e12)
+        self.assertLess(e12, e16)
+
+        s6 = estimate_usb_profile_minutes("Standard", 6)
+        s16 = estimate_usb_profile_minutes("Standard", 16)
+        self.assertGreater(s16, s6 * 2.0)
+
+        ests16 = get_all_usb_profile_estimates(16)
+        self.assertIn("Express", ests16)
+        self.assertIn("Standard", ests16)
+        self.assertIn("Overnight", ests16)
+        self.assertIn("FullWeek", ests16)
+        self.assertEqual(format_elapsed_human(3909.0), "1h 05m")
+
+        # 2. Live ETA > 0 during active phase & 0/Completed at completion + all-core crash breakdown
+        with tempfile.TemporaryDirectory(prefix="uv-test-timing-") as td:
+            sim = SimHardwareBackend(true_limits=[-30] * 16, dual_ccd=True, hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="Express", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            orch.state = st
+            orch._set_progress("Phase2_BinarySearch", 25.0, "Phase 2: Core 0")
+            self.assertGreater(orch.state["progress"]["estimatedRemainingMin"], 35.0)
+            self.assertTrue(orch.state["progress"]["etaText"].startswith("~"))
+
+            # Simulate completed run with 1 all-core Phase 5 hard crash (0 per-core crashes) & 3909s runtime
+            st["status"] = "COMPLETED"
+            st["elapsedSeconds"] = 3909.0
+            st["startedUtc"] = "2026-12-26T04:35:18.000000Z"
+            st["completedUtc"] = "2026-12-26T05:40:27.000000Z"
+            st["progress"] = {"phaseIndex": 7, "totalPhases": 8, "percentComplete": 100.0, "estimatedRemainingMin": 0.0, "etaText": "Completed", "elapsedSeconds": 3909.0, "activeStageLabel": "Completed"}
+            for cid in st["cores"]:
+                st["cores"][cid]["finalRecommendedCo"] = -35
+                st["cores"][cid]["hardCrashes"] = 0
+            st["crashHistory"] = [{
+                "timestampUtc": "2026-12-26T05:37:13.000000Z",
+                "type": "HARD_CRASH",
+                "phase": "Phase5_CombinedValidation",
+                "core": None,
+                "offset": None,
+                "workload": "combined_all_core",
+            }]
+            csum = summarize_crash_counts(st)
+            self.assertEqual(csum, {"totalHardCrashes": 1, "perCoreHardCrashes": 0, "allCoreHardCrashes": 1})
+            self.assertAlmostEqual(resolve_state_elapsed_seconds(st), 3909.0, places=1)
+
+            ex = export_all_usb_artifacts(td, st)
+            st["exports"] = ex
+            orch.save_state()
+            with open(ex["markdownReportPath"], "r", encoding="utf-8") as mf:
+                md_txt = mf.read()
+            self.assertIn("Total Run Time", md_txt)
+            self.assertIn("1h 05m", md_txt)
+            self.assertIn("1 all-core combined", md_txt)
+
+            # TUI shows Run Time + all-core crash clarification
+            tui_frame = render_dashboard_frame(td, sim.info(), sim.telemetry(), st, 8484)
+            self.assertIn("1h 05m", tui_frame)
+            self.assertIn("1 all-core", tui_frame)
+
+            # Web /api/status surfaces profileEstimates, crashSummary, runTiming, and zero innerHTML
+            srv, _ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/api/status", timeout=5) as r:
+                    j = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(j["physicalCores"], 16)
+                self.assertEqual(j["crashSummary"]["allCoreHardCrashes"], 1)
+                self.assertEqual(j["crashSummary"]["perCoreHardCrashes"], 0)
+                self.assertEqual(j["runTiming"]["elapsedText"], "1h 05m")
+                self.assertIn("Express", j["profileEstimates"])
+                self.assertGreater(j["profileEstimates"]["Express"]["minutes"], 45.0)
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                    spa = r.read().decode("utf-8")
+                self.assertNotIn("innerHTML", spa)
+                self.assertIn("runTimeLine", spa)
+                self.assertIn("kpiCrashSub", spa)
+                self.assertIn("updateProfileSelectorEstimates", spa)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

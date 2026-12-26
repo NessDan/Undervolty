@@ -2701,6 +2701,56 @@ namespace Undervolty.App
             return "Standard";
         }
 
+        private int ResolveEffectiveCoreCountForEstimates()
+        {
+            if (_snapshot != null)
+            {
+                if (_snapshot.LiveCpu != null && _snapshot.LiveCpu.PhysicalCores > 0)
+                {
+                    return _snapshot.LiveCpu.PhysicalCores;
+                }
+                if (_snapshot.State != null && _snapshot.State.Hardware != null && _snapshot.State.Hardware.PhysicalCores > 0)
+                {
+                    return _snapshot.State.Hardware.PhysicalCores;
+                }
+            }
+            return 6;
+        }
+
+        private bool ResolveCurveShaperSupportedForEstimates()
+        {
+            if (_snapshot == null) return false;
+            if (_snapshot.AdvisorReport != null && _snapshot.AdvisorReport.CurveShaperSupported) return true;
+            if (_snapshot.LiveCpu != null && _snapshot.LiveCpu.CurveShaperSupported) return true;
+            if (_snapshot.State != null && _snapshot.State.Hardware != null && _snapshot.State.Hardware.CurveShaperSupported) return true;
+            return false;
+        }
+
+        private void UpdateSpeedCardDurationEstimates(bool simpleMode)
+        {
+            if (_speedCards == null || _speedCards.Length < 4) return;
+            int physCores = ResolveEffectiveCoreCountForEstimates();
+            bool csSup = ResolveCurveShaperSupportedForEstimates();
+            bool cpuMismatch = _snapshot != null && _snapshot.State != null && _snapshot.State.HasState && _snapshot.CpuMatch != null && !_snapshot.CpuMatch.Matches;
+            int curDoneRank = 0;
+            string nextProf;
+            bool canDeepenAny = !cpuMismatch && CanWizardDeepenExistingTune(out curDoneRank, out nextProf);
+            bool applyDeepen = canDeepenAny && _deepenMode && !_resumeInterruptedMode;
+            for (int i = 0; i < _speedCards.Length; i++)
+            {
+                SpeedProfileCard card = _speedCards[i];
+                if (card == null) continue;
+                int cardRank = StateService.GetProfileRank(card.ProfileKey);
+                bool skipDisc = applyDeepen && cardRank > curDoneRank;
+                card.DurationText = StateService.FormatProfileDurationEstimate(
+                    card.ProfileKey,
+                    physCores,
+                    csSup,
+                    skipDisc,
+                    simpleMode);
+            }
+        }
+
         private void UpdateOnboardingPresetSelection()
         {
             bool hasExisting = HasExistingMatchingCompletedTune();
@@ -2708,6 +2758,8 @@ namespace Undervolty.App
             string nextProf;
             bool canDeepen = CanWizardDeepenExistingTune(out curRank, out nextProf);
             bool isMaxDepth = hasExisting && curRank >= 4;
+            int physCores = ResolveEffectiveCoreCountForEstimates();
+            bool csSup = ResolveCurveShaperSupportedForEstimates();
 
             if (_btnWizardModeDeepen != null)
             {
@@ -2733,6 +2785,13 @@ namespace Undervolty.App
                     if (tc == null) continue;
                     tc.Location = new Point(130 + (i * 208), cardY);
                     int cardRank = StateService.GetProfileRank(tc.ProfileKey);
+                    bool skipDisc = hasExisting && !_wizardExistingStartFresh && canDeepen && cardRank > curRank;
+                    tc.DurationText = StateService.FormatProfileDurationEstimate(
+                        tc.ProfileKey,
+                        physCores,
+                        csSup,
+                        skipDisc,
+                        true);
 
                     if (!hasExisting)
                     {
@@ -3609,21 +3668,18 @@ namespace Undervolty.App
                 if (_speedCards != null && _speedCards.Length == 4)
                 {
                     _speedCards[0].DisplayTitle = "Express";
-                    _speedCards[0].DurationText = "~25-35 min";
                     _speedCards[0].BufferText = "+2 CO Safety Buffer";
                     _speedCards[0].DescriptionText = "Fast per-core discovery & PBO tune.";
                     _speedCards[1].DisplayTitle = "Standard";
-                    _speedCards[1].DurationText = "~1.8-2.5 hrs";
                     _speedCards[1].BufferText = "+2 CO Safety Buffer";
                     _speedCards[1].DescriptionText = "Daily-driver 5-stage per-core validation.";
                     _speedCards[2].DisplayTitle = "Overnight";
-                    _speedCards[2].DurationText = "~8-10 hrs";
                     _speedCards[2].BufferText = "+1 CO Enthusiast";
                     _speedCards[2].DescriptionText = "Deep multi-workload run with 3h soak.";
                     _speedCards[3].DisplayTitle = "FullWeek";
-                    _speedCards[3].DurationText = "~5-6 days";
                     _speedCards[3].BufferText = "+1 CO Maximum";
                     _speedCards[3].DescriptionText = "Enthusiast 42h thermal & idle soak.";
+                    UpdateSpeedCardDurationEstimates(false);
 
                     for (int i = 0; i < 4; i++)
                     {
@@ -3832,21 +3888,18 @@ namespace Undervolty.App
             if (_speedCards != null && _speedCards.Length == 4)
             {
                 _speedCards[0].DisplayTitle = "Quick";
-                _speedCards[0].DurationText = "~30 min";
                 _speedCards[0].BufferText = string.Empty;
                 _speedCards[0].DescriptionText = "Fast safe boost";
                 _speedCards[1].DisplayTitle = "Standard";
-                _speedCards[1].DurationText = "~2 hours";
                 _speedCards[1].BufferText = string.Empty;
                 _speedCards[1].DescriptionText = "Best for daily gaming";
                 _speedCards[2].DisplayTitle = "Overnight";
-                _speedCards[2].DurationText = "~8 hours";
                 _speedCards[2].BufferText = string.Empty;
                 _speedCards[2].DescriptionText = "Deep tune while you sleep";
                 _speedCards[3].DisplayTitle = "Full Week";
-                _speedCards[3].DurationText = "~5 days";
                 _speedCards[3].BufferText = string.Empty;
                 _speedCards[3].DescriptionText = "Maximum marathon test";
+                UpdateSpeedCardDurationEstimates(true);
 
                 for (int i = 0; i < 4; i++)
                 {
@@ -5341,11 +5394,25 @@ namespace Undervolty.App
                     "Run Progress  •  {0} ({1})",
                     string.IsNullOrEmpty(activeProf) ? "Custom" : activeProf,
                     displayStage);
-                rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%   •   ETA: {1}", pct, _snapshot.State.Progress.EtaText);
+                string elapsedStr = StateService.FormatElapsedShort(StateService.ResolveLiveElapsedSeconds(_snapshot));
+                if (string.Equals(_snapshot.State.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+                {
+                    rightMeta = string.IsNullOrEmpty(elapsedStr)
+                        ? "100%   •   Completed"
+                        : string.Format(CultureInfo.InvariantCulture, "100%  •  Run Time: {0}", elapsedStr);
+                }
+                else if (!string.IsNullOrEmpty(elapsedStr))
+                {
+                    rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%  •  Elapsed: {1}  •  ETA: {2}", pct, elapsedStr, _snapshot.State.Progress.EtaText);
+                }
+                else
+                {
+                    rightMeta = string.Format(CultureInfo.InvariantCulture, "{0:F0}%   •   ETA: {1}", pct, _snapshot.State.Progress.EtaText);
+                }
             }
 
             int innerW = Math.Max(200, _liveProgressCard.Width - 32);
-            int rightW = 204;
+            int rightW = 286;
             int leftW = Math.Max(120, innerW - rightW - 8);
 
             TextRenderer.DrawText(
@@ -5474,6 +5541,18 @@ namespace Undervolty.App
                 new Rectangle(_liveProgressCard.Width - 220, 120, 194, 28),
                 accent,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            string simpleElapsedStr = StateService.FormatElapsedShort(StateService.ResolveLiveElapsedSeconds(_snapshot));
+            if (!string.IsNullOrEmpty(simpleElapsedStr))
+            {
+                TextRenderer.DrawText(
+                    g,
+                    "Elapsed: " + simpleElapsedStr,
+                    _smallFont,
+                    new Rectangle(_liveProgressCard.Width - 220, 150, 194, 20),
+                    DarkTheme.TextMuted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
 
             // Sleek 14px rounded progress bar
             Rectangle barTrack = new Rectangle(26, 188, _liveProgressCard.Width - 52, 14);
@@ -7163,6 +7242,7 @@ namespace Undervolty.App
                 }
             }
 
+            UpdateSpeedCardDurationEstimates(!expertTab1);
             for (int i = 0; i < _speedCards.Length; i++)
             {
                 SpeedProfileCard card = _speedCards[i];
@@ -7486,6 +7566,14 @@ namespace Undervolty.App
                     _btnSimpleModeDeepen.Selected = _deepenMode && (canDeepenAny || isMaxDepth);
                     _btnSimpleModeFresh.Text = "Start Fresh";
                     _btnSimpleModeFresh.Selected = !_btnSimpleModeDeepen.Selected;
+                }
+            }
+            UpdateSpeedCardDurationEstimates(!expert);
+            if (_speedCards != null)
+            {
+                for (int si = 0; si < _speedCards.Length; si++)
+                {
+                    if (_speedCards[si] != null) _speedCards[si].Invalidate();
                 }
             }
         }

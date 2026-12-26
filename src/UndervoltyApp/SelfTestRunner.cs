@@ -4015,6 +4015,41 @@ namespace Undervolty.App
                 }
                 List<UsbTuneCandidate> detectedAfterDedup = StateService.DetectCompletedUsbTunes(cpu9950Match, usbTestStateDir, null, usbRoots);
                 check(usbMatchOk && usbWrongOk && usbBannerOk && detectedAfterDedup.Count == 0, "usb_tune_auto_detect_dedup_and_banner");
+
+                // 35. Core-count-aware Windows profile estimates, Deepen skip discount, & elapsed/all-core crash parsing
+                double winExp6 = StateService.EstimateWindowsProfileMinutes("Express", 6, false, false);
+                double winExp8 = StateService.EstimateWindowsProfileMinutes("Express", 8, true, false);
+                double winExp12 = StateService.EstimateWindowsProfileMinutes("Express", 12, true, false);
+                double winExp16 = StateService.EstimateWindowsProfileMinutes("Express", 16, true, false);
+                double winStd6 = StateService.EstimateWindowsProfileMinutes("Standard", 6, false, false);
+                double winStd16Fresh = StateService.EstimateWindowsProfileMinutes("Standard", 16, true, false);
+                double winStd16Deepen = StateService.EstimateWindowsProfileMinutes("Standard", 16, true, true);
+                string lblExp6Simple = StateService.FormatProfileDurationEstimate("Express", 6, false, false, true);
+                string lblExp16Simple = StateService.FormatProfileDurationEstimate("Express", 16, true, false, true);
+                string lblStd16Expert = StateService.FormatProfileDurationEstimate("Standard", 16, true, false, false);
+                string elapFmt = StateService.FormatElapsedShort(3909.0);
+
+                string allCoreCrashStatePath = Path.Combine(tempRoot, "allcore_crash_state.json");
+                File.WriteAllText(
+                    allCoreCrashStatePath,
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Express\",\"startedUtc\":\"2026-12-26T04:35:18Z\",\"completedUtc\":\"2026-12-26T05:40:27Z\"," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 9 9950X3D\",\"physicalCores\":2}," +
+                    "\"cores\":{\"0\":{\"finalRecommendedCo\":-35,\"hardCrashes\":0},\"1\":{\"finalRecommendedCo\":-35,\"hardCrashes\":0}}," +
+                    "\"crashHistory\":[{\"type\":\"HARD_CRASH\",\"phase\":\"Phase5_CombinedValidation\",\"core\":null,\"workload\":\"combined_all_core\"}]}",
+                    Encoding.UTF8);
+                UndervoltyState parsedAllCore = StateService.LoadStateFile(allCoreCrashStatePath);
+                check(
+                    winExp6 < winExp8 && winExp8 < winExp12 && winExp12 < winExp16 &&
+                    winStd16Fresh > winStd6 * 1.8 &&
+                    winStd16Deepen < winStd16Fresh * 0.7 &&
+                    lblExp6Simple.IndexOf("min", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    lblExp16Simple.IndexOf("hour", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    lblStd16Expert.IndexOf("hrs", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    string.Equals(elapFmt, "1h 05m", StringComparison.Ordinal) &&
+                    parsedAllCore.ElapsedSeconds >= 3900.0 &&
+                    parsedAllCore.TotalHardCrashes == 1 &&
+                    parsedAllCore.AllCoreHardCrashes == 1,
+                    "core_aware_profile_estimates_deepen_discount_and_allcore_crash_parse");
             }
             catch (Exception ex)
             {

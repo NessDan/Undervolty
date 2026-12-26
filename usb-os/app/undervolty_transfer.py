@@ -35,6 +35,105 @@ def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def parse_iso_utc_timestamp(iso_str: Any) -> Optional[dt.datetime]:
+    """Parse an ISO-8601 UTC timestamp string safely into an aware UTC datetime."""
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    s = iso_str.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def resolve_state_elapsed_seconds(state: Optional[Dict[str, Any]], live_running: bool = False) -> float:
+    """Resolve cumulative active/wall-clock elapsed seconds for a USB tuning state."""
+    if not isinstance(state, dict):
+        return 0.0
+    stored = state.get("elapsedSeconds")
+    base_sec = 0.0
+    if stored is not None:
+        try:
+            base_sec = max(0.0, float(stored))
+        except (TypeError, ValueError):
+            base_sec = 0.0
+
+    started_dt = parse_iso_utc_timestamp(state.get("startedUtc"))
+    completed_dt = parse_iso_utc_timestamp(state.get("completedUtc"))
+    updated_dt = parse_iso_utc_timestamp(state.get("updatedUtc"))
+    now_dt = dt.datetime.now(dt.timezone.utc)
+
+    if live_running and base_sec > 0.0 and updated_dt is not None:
+        delta = (now_dt - updated_dt).total_seconds()
+        if 0.0 < delta <= 3600.0:
+            return round(base_sec + delta, 1)
+        return round(base_sec, 1)
+
+    if base_sec > 0.0:
+        return round(base_sec, 1)
+
+    if started_dt is not None:
+        if live_running:
+            return round(max(0.0, (now_dt - started_dt).total_seconds()), 1)
+        end_dt = completed_dt or updated_dt
+        if end_dt is not None:
+            return round(max(0.0, (end_dt - started_dt).total_seconds()), 1)
+    return 0.0
+
+
+def format_elapsed_human(seconds: float) -> str:
+    """Format elapsed seconds compactly: '42s', '24m 10s', '1h 05m', '2d 03h'."""
+    sec = max(0.0, float(seconds or 0.0))
+    total_int = int(round(sec))
+    if total_int < 60:
+        return f"{total_int}s"
+    if total_int < 3600:
+        mins, rem_s = divmod(total_int, 60)
+        return f"{mins}m {rem_s:02d}s" if mins < 10 and rem_s > 0 else f"{mins}m"
+    if total_int < 86400:
+        hrs = total_int // 3600
+        mins = (total_int % 3600) // 60
+        return f"{hrs}h {mins:02d}m"
+    days = total_int // 86400
+    hrs = (total_int % 86400) // 3600
+    return f"{days}d {hrs:02d}h"
+
+
+def summarize_crash_counts(state: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Break down total hard crashes into single-core attributed vs all-core combined/soak crashes."""
+    if not isinstance(state, dict):
+        return {"totalHardCrashes": 0, "perCoreHardCrashes": 0, "allCoreHardCrashes": 0}
+    cores_map = state.get("cores") or {}
+    per_core_sum = sum(
+        int((c or {}).get("hardCrashes") or 0)
+        for c in cores_map.values()
+        if isinstance(c, dict)
+    )
+    hist = state.get("crashHistory") or []
+    hist_hard_total = 0
+    all_core_hard = 0
+    for e in hist:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("type") or "").upper() == "HARD_CRASH":
+            hist_hard_total += 1
+            if e.get("core") is None:
+                all_core_hard += 1
+    total_hard = max(hist_hard_total, per_core_sum + all_core_hard)
+    return {
+        "totalHardCrashes": total_hard,
+        "perCoreHardCrashes": per_core_sum,
+        "allCoreHardCrashes": all_core_hard,
+    }
+
+
 def sanitize_slug(text: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
     s = s[:63].strip("-")
@@ -635,6 +734,16 @@ def export_all_usb_artifacts(
     html_path = os.path.join(rep_dir, "dashboard.html")
 
     ab = _compute_ab_deltas(state)
+    elapsed_sec = resolve_state_elapsed_seconds(state, live_running=False)
+    run_time_str = format_elapsed_human(elapsed_sec) if elapsed_sec > 0.0 else ""
+    csum = summarize_crash_counts(state)
+    if csum["allCoreHardCrashes"] > 0:
+        crash_desc = (
+            f"{csum['totalHardCrashes']} "
+            f"({csum['perCoreHardCrashes']} single-core, {csum['allCoreHardCrashes']} all-core combined)"
+        )
+    else:
+        crash_desc = str(csum["totalHardCrashes"])
     md_lines = [
         "# Undervolty USB — Layer-0 AM5 Per-Core Undervolt Report",
         "",
@@ -643,13 +752,17 @@ def export_all_usb_artifacts(
         f"- **CPU:** {hw.get('cpuName', 'AMD Ryzen AM5')} (`{hw.get('archGeneration', 'AM5')}` / `{hw.get('codeName', '')}`, {hw.get('physicalCores', 0)}C, {hw.get('ccds', 1)} CCD, CPUID `{hw.get('cpuid', '')}`)",
         f"- **Motherboard:** {hw.get('mbVendor', '')} {hw.get('mbName', '')} (BIOS `{hw.get('biosVersion', 'N/A')}` | Guide: **{guide['vendor']}**)",
         f"- **NVMe Protection:** RAM-resident Layer-0 Linux (`0` internal NVMe/Windows drives mounted)",
-        f"- **Hard Crashes Recovered:** {sum(1 for e in state.get('crashHistory', []) if e.get('type') == 'HARD_CRASH')}",
+    ]
+    if run_time_str:
+        md_lines.append(f"- **Total Run Time:** `{run_time_str}`")
+    md_lines.extend([
+        f"- **Hard Crashes Recovered:** {crash_desc}",
         "",
         "## 1. Per-Core Curve Optimizer Table (Enter in UEFI BIOS)",
         "",
         "| Core | CCD | Slot | CPPC | Rough | Stretch Knee | Deep | Combined | **Final CO** | BIOS Entry | Crashes |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
-    ]
+    ])
     txt_lines = [
         "==============================================================",
         "  UNDERVOLTY USB — AM5 UEFI BIOS POCKET CHEAT SHEET",
@@ -660,8 +773,10 @@ def export_all_usb_artifacts(
         f"PBO Path:   {guide['pboPath']}",
         f"CO Path:    {guide['coPath']}",
         f"Save & Exit:{guide['saveKey']}",
-        "--------------------------------------------------------------",
     ]
+    if run_time_str:
+        txt_lines.append(f"Run Time:   {run_time_str}  |  Crashes: {crash_desc}")
+    txt_lines.append("--------------------------------------------------------------")
     cores_map = state.get("cores") or {}
     for i in range(int(hw.get("physicalCores", len(cores_map)))):
         c = cores_map.get(str(i)) or {}
@@ -735,7 +850,7 @@ h1,h2{{margin-top:0;color:#7dd3fc;}} table{{width:100%;border-collapse:collapse;
 code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-radius:8px;color:#86efac;}}
 </style></head><body><div class="wrap">
 <div class="card"><h1>Undervolty USB — AM5 Report</h1>
-<p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}</p>
+<p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}{f" | <b>Run Time:</b> {html.escape(run_time_str)}" if run_time_str else ""} | <b>Crashes:</b> {html.escape(crash_desc)}</p>
 <p><b>BIOS CO Path:</b> {html.escape(guide['coPath'])}</p></div>
 {ab_html}
 <div class="card"><h2>Per-Core Curve Optimizer</h2><table><thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Final CO</th><th>BIOS Entry</th><th>Crashes</th></tr></thead>

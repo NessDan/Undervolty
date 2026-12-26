@@ -31,12 +31,16 @@ from undervolty_platform import (
     reboot_to_uefi_bios,
     write_control_command,
 )
+from undervolty_orchestrator import format_estimate_badge, get_all_usb_profile_estimates
 from undervolty_qr import encode_qr, render_ansi_halfblock
 from undervolty_transfer import (
     export_all_usb_artifacts,
+    format_elapsed_human,
     get_vendor_bios_guide,
     load_state_resilient,
+    resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
 )
@@ -162,15 +166,45 @@ def render_dashboard_frame(
             "",
         ])
 
+    phys_cores = int(
+        ((state or {}).get("hardware") or {}).get("physicalCores")
+        or (hw_info.get("topology") or {}).get("physicalCores")
+        or len((state or {}).get("cores") or {})
+        or 8
+    )
+    cs_sup = bool(
+        (((state or {}).get("hardware") or {}).get("curveShaper") or hw_info.get("curveShaper") or {}).get("supported", True)
+    )
+    est_map = get_all_usb_profile_estimates(phys_cores, curve_shaper_supported=cs_sup)
+    sel_est_lbl = (est_map.get(selected_profile) or {}).get("label", "")
+    sel_prof_disp = f"{selected_profile} {sel_est_lbl}".strip()
+
     if state:
         st_lbl = state.get("status", "IDLE")
         prog = state.get("progress") or {}
         pct = float(prog.get("percentComplete", 0.0))
         filled = int(pct / 2.5)
         bar = "█" * filled + "░" * (40 - filled)
-        crashes = sum(1 for e in state.get("crashHistory", []) if e.get("type") == "HARD_CRASH")
-        lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_lbl}  |  Profile: {state.get('profileName')}  |  Hard Crashes Recovered: {crashes}")
-        lines.append(f" [{ANSI_CYAN}{bar}{ANSI_RESET}] {pct:5.1f}%  {prog.get('activeStageLabel', '')}")
+        csum = summarize_crash_counts(state)
+        crash_str = (
+            f"{csum['totalHardCrashes']} ({csum['allCoreHardCrashes']} all-core)"
+            if csum["allCoreHardCrashes"] > 0
+            else str(csum["totalHardCrashes"])
+        )
+        elap_s = resolve_state_elapsed_seconds(state, live_running=(st_lbl == "RUNNING"))
+        elap_str = format_elapsed_human(elap_s) if elap_s > 0.0 else "0s"
+        eta_txt = str(prog.get("etaText") or "")
+        if not eta_txt and prog.get("estimatedRemainingMin"):
+            eta_txt = format_estimate_badge(float(prog["estimatedRemainingMin"]))
+        time_meta = (
+            f"Run Time: {elap_str}"
+            if st_lbl == "COMPLETED"
+            else (f"Elapsed: {elap_str}" + (f"  |  ETA: {eta_txt}" if (eta_txt and eta_txt != "Completed") else ""))
+        )
+        lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_lbl}  |  Profile: {state.get('profileName')}  |  Crashes: {crash_str}")
+        lines.append(f" [{ANSI_CYAN}{bar}{ANSI_RESET}] {pct:5.1f}%  {time_meta}")
+        if prog.get("activeStageLabel"):
+            lines.append(f" {ANSI_DIM}{prog.get('activeStageLabel', '')}{ANSI_RESET}")
         lines.append("")
         cores = state.get("cores") or {}
         sorted_keys = sorted(cores.keys(), key=int)
@@ -186,7 +220,7 @@ def render_dashboard_frame(
             avg_co = (sum(fin_vals) / len(fin_vals)) if fin_vals else 0.0
             lines.append(
                 f" {ANSI_BOLD}{ANSI_GREEN}✓ TUNE COMPLETE — FINAL BIOS VALUES  "
-                f"(Avg CO: {avg_co:+.1f}  |  {state.get('profileName')}){ANSI_RESET}"
+                f"(Avg CO: {avg_co:+.1f}  |  {state.get('profileName')}  |  {elap_str}){ANSI_RESET}"
             )
             lines.append(" " + "─" * 74)
             # 4-per-row final values grid (cleanly fits 16 cores in 4 compact rows)
@@ -231,7 +265,7 @@ def render_dashboard_frame(
             if len(sorted_keys) > 16:
                 lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 16} more cores (view full matrix in Phone Web UI){ANSI_RESET}")
     else:
-        lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start {selected_profile} tune ([M] to change profile).{ANSI_RESET}")
+        lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start {sel_prof_disp} ({phys_cores}C) ([M] to change profile).{ANSI_RESET}")
 
     if status_msg:
         lines.append(f"\n {ANSI_CYAN}» {status_msg}{ANSI_RESET}")
@@ -239,7 +273,7 @@ def render_dashboard_frame(
     detail_hint = f"   {ANSI_BOLD}[D]{ANSI_RESET} {'Summary' if show_details else 'Matrix'}" if (state and state.get("status") == "COMPLETED") else ""
     lines.extend([
         "",
-        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({selected_profile})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}",
+        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({sel_prof_disp})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}",
         f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
     ])
     return "\n".join(lines)

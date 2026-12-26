@@ -591,6 +591,34 @@ function Get-PhaseIndex {
     }
 }
 
+$script:TrackedStateStartUtc = ''
+$script:SessionElapsedAnchorUtc = [DateTime]::UtcNow
+$script:BaseElapsedSeconds = 0.0
+
+function Resolve-RunElapsedSeconds {
+    param([Parameter(Mandatory)][hashtable]$State)
+    $startIso = [string](Get-Prop $State 'startedUtc' '')
+    if ($script:TrackedStateStartUtc -ne $startIso) {
+        $script:TrackedStateStartUtc = $startIso
+        $script:SessionElapsedAnchorUtc = [DateTime]::UtcNow
+        $storedEl = [double](Get-Prop $State 'elapsedSeconds' 0.0)
+        if ($storedEl -le 0.0 -and -not [string]::IsNullOrWhiteSpace($startIso)) {
+            $endIso = [string](Get-Prop $State 'updatedUtc' '')
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($endIso)) {
+                    $sDt = [DateTime]::Parse($startIso, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                    $eDt = [DateTime]::Parse($endIso, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                    $diff = ($eDt - $sDt).TotalSeconds
+                    if ($diff -gt 0.0) { $storedEl = $diff }
+                }
+            } catch {}
+        }
+        $script:BaseElapsedSeconds = [Math]::Max(0.0, $storedEl)
+    }
+    $sessionSec = [Math]::Max(0.0, ([DateTime]::UtcNow - $script:SessionElapsedAnchorUtc).TotalSeconds)
+    return [Math]::Round($script:BaseElapsedSeconds + $sessionSec, 1)
+}
+
 function Update-RunProgress {
     param(
         [Parameter(Mandatory)][hashtable]$State,
@@ -602,12 +630,15 @@ function Update-RunProgress {
     $hw = Get-Prop $State 'hardware' $null
     $physCores = [Math]::Max(1, [int](Get-Prop $hw 'physicalCores' 6))
     $cbEnabled = Get-EffectiveIncludeCinebench -State $State
+    $elapsedNowSec = Resolve-RunElapsedSeconds -State $State
+    $State['elapsedSeconds'] = $elapsedNowSec
 
     if ($status -eq 'COMPLETED') {
         $State['progress'] = [ordered]@{
             phaseIndex            = 8
             totalPhases           = 8
             estimatedRemainingMin = 0.0
+            elapsedSeconds        = $elapsedNowSec
             percentComplete       = 100.0
             activeStageLabel      = if ($ActiveStageLabel) { $ActiveStageLabel } else { 'Completed' }
         }
@@ -628,14 +659,15 @@ function Update-RunProgress {
     $p1Total = $candCount * $p1PerCand
 
     $bsGran = [Math]::Max(1, [int](Get-Prop $cfg.Profile 'binarySearchStepGranularity' 2))
-    $estProbes = if ($bsGran -ge 5) { 3.0 } elseif ($bsGran -ge 4) { 3.5 } else { 4.5 }
+    # Calibrated for v3.3.0 CPPC-aware decelerating Phase 2 schedule + sibling seeding
+    $estProbes = if ($bsGran -ge 5) { 5.5 } elseif ($bsGran -ge 4) { 6.5 } else { 7.5 }
     $canarySec = [Math]::Max(0, [int](Get-Prop $cfg.Safety 'preStressCanarySec' 2))
     $bsKizSec = [int](Get-Prop $cfg.Profile 'binarySearchYcruncherSec' 60)
     $bsKagRaw = Get-Prop $cfg.Profile 'binarySearchYcruncherKagariSec' $null
     $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
     $p2PerProbe = $canarySec + $bsKagSec + $bsKizSec +
                   [int](Get-Prop $cfg.Profile 'binarySearchPrime95Sec' 60) +
-                  [int](Get-Prop $cfg.Profile 'binarySearchPulseSec' 30)
+                  [int](Get-Prop $cfg.Profile 'binarySearchPulseSec' 30) + 4
     $p2PerCore = $estProbes * $p2PerProbe
     $p2Total = $physCores * $p2PerCore
 
@@ -658,7 +690,9 @@ function Update-RunProgress {
     $p5Stage2 = $partialCount * [int](Get-Prop $cfg.Profile 'combinedPartialLoadSecEach' 90)
     $p5Stage3 = $physCores * [int](Get-Prop $cfg.Profile 'combinedPerCoreCycleSec' 120)
     $p5Stage4 = [int](Get-Prop $cfg.Profile 'combinedCliffDropSec' 30)
-    $p5Total = $p5Stage0 + $p5Stage1 + $p5Stage2 + $p5Stage3 + $p5Stage4
+    $csSupportedEst = [bool](Get-Prop $cfg.CurveShaper 'enabled' $false) -and [bool](Get-Prop (Get-Prop $State 'curveShaper' $null) 'supported' $false)
+    $p5Stage5Cs = if ($csSupportedEst) { 3 * [int](Get-Prop $cfg.Profile 'curveShaperProbeSec' 30) } else { 0 }
+    $p5Total = $p5Stage0 + $p5Stage1 + $p5Stage2 + $p5Stage3 + $p5Stage4 + $p5Stage5Cs
 
     $p6Total = [double](Get-Prop $cfg.Profile 'soakTotalHours' 0.5) * 3600.0
     $p7Total = $allCoreSec + ($physCores * $microSec) + 20 + $cbFinEst
@@ -687,7 +721,13 @@ function Update-RunProgress {
         for ($i = 0; $i -lt $physCores; $i++) {
             $c = Get-Prop $coresObj "$i" $null
             if ($null -ne $c -and (-not [bool](Get-Prop $c 'bsDone' $false))) {
-                $remProbes = if ([bool](Get-Prop $c 'bsZeroVerified' $false)) { [Math]::Max(1.0, $estProbes - 1.0) } else { $estProbes }
+                $bestP = Get-Prop $c 'bsBestPass' $null
+                $doneProbes = 0.0
+                if ([bool](Get-Prop $c 'bsZeroVerified' $false)) { $doneProbes += 1.0 }
+                if ($null -ne $bestP -and [int]$bestP -lt 0) {
+                    $doneProbes += [Math]::Min($estProbes - 1.5, [Math]::Abs([int]$bestP) / 5.0)
+                }
+                $remProbes = [Math]::Max(1.0, $estProbes - $doneProbes)
                 $remSec += $remProbes * $p2PerProbe
             }
         }
@@ -739,6 +779,9 @@ function Update-RunProgress {
             $remSec += $remCores * [int](Get-Prop $cfg.Profile 'combinedPerCoreCycleSec' 120)
         }
         if ($cStage -le 4) { $remSec += $p5Stage4 }
+        if ($p5Stage5Cs -gt 0 -and (-not [bool](Get-Prop (Get-Prop $State 'curveShaper' $null) 'done' $false))) {
+            $remSec += $p5Stage5Cs
+        }
     }
     # Remaining in Phase 6
     if ($phaseIdx -lt 6) {
@@ -761,6 +804,7 @@ function Update-RunProgress {
         phaseIndex            = $phaseIdx
         totalPhases           = 8
         estimatedRemainingMin = [Math]::Round($remSec / 60.0, 1)
+        elapsedSeconds        = $elapsedNowSec
         percentComplete       = $pct
         activeStageLabel      = $label
     }

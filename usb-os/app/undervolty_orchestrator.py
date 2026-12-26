@@ -10,6 +10,7 @@ strictly to the writable USB persistence partition (zero internal NVMe mounts).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -32,10 +33,14 @@ from undervolty_platform import (
 from undervolty_transfer import (
     clear_precommit_slot,
     export_all_usb_artifacts,
+    format_elapsed_human,
     load_state_resilient,
+    parse_iso_utc_timestamp,
     read_precommit_slot,
+    resolve_state_elapsed_seconds,
     save_atomic_fsync,
     save_state_dual_fsync,
+    summarize_crash_counts,
     utc_now_iso,
     write_precommit_slot,
 )
@@ -113,6 +118,133 @@ PHASE_ORDER = [
     "Phase6_LongSoak",
     "Phase7_FinalBenchmarkAndReport",
 ]
+
+
+def format_duration_compact(seconds: float) -> str:
+    """Format remaining duration seconds compactly ('< 1m', '24m', '1h 05m', '1.8d')."""
+    sec = max(0.0, float(seconds or 0.0))
+    if sec < 60.0:
+        return "< 1m"
+    if sec < 3600.0:
+        return f"{int(round(sec / 60.0))}m"
+    if sec < 86400.0:
+        total_min = int(round(sec / 60.0))
+        hrs, mins = divmod(total_min, 60)
+        return f"{hrs}h {mins:02d}m"
+    days = sec / 86400.0
+    s = f"{days:.1f}".rstrip("0").rstrip(".")
+    return f"{s}d"
+
+
+def format_estimate_badge(minutes: float) -> str:
+    """Format a pre-run or live ETA estimate string ('~25m', '~1h', '~2.8h', '~1.8d')."""
+    m = max(0.0, float(minutes or 0.0))
+    if m < 1.0:
+        return "< 1m"
+    if m < 55.0:
+        rounded = max(5, int(round(m / 5.0) * 5)) if m >= 10.0 else max(1, int(round(m)))
+        return f"~{rounded}m"
+    if m < 105.0:
+        if m < 68.0:
+            return "~1h"
+        if m < 83.0:
+            return "~1h 15m"
+        return "~1.5h"
+    if m < 1440.0:
+        hrs_half = round((m / 60.0) * 2.0) / 2.0
+        if hrs_half >= 10.0:
+            return f"~{int(round(m / 60.0))}h"
+        s = f"{hrs_half:.1f}".rstrip("0").rstrip(".")
+        return f"~{s}h"
+    days = round((m / 1440.0) * 10.0) / 10.0
+    s = f"{days:.1f}".rstrip("0").rstrip(".")
+    return f"~{s}d"
+
+
+def estimate_usb_phase_seconds(
+    profile_name: str,
+    physical_cores: int,
+    curve_shaper_supported: bool = True,
+) -> Dict[str, float]:
+    """Estimate realistic phase-by-phase wall-clock seconds for Undervolty USB on N physical cores."""
+    prof = PROFILES.get(profile_name) or PROFILES["Standard"]
+    n = max(1, int(physical_cores or 8))
+    if profile_name == "SelfTest":
+        return {
+            "p0": 1.0,
+            "p1": 0.2,
+            "p2": 1.5,
+            "p2_per_core": 1.5 / n,
+            "p3": 0.8,
+            "p3_per_core": 0.8 / n,
+            "p4": 1.5,
+            "p4_per_core": 1.5 / n,
+            "p5": 0.6,
+            "p6": 0.6,
+            "p7": 0.5,
+            "total": 6.7,
+        }
+
+    ram_sec = float(prof["ramGateSec"])
+    bench_sec = float(prof["benchSec"])
+    bin_stress_sec = float(prof["binStressSec"])
+    deep_sec = float(prof["deepWorkloadSec"])
+    pulse_sec = float(prof["pulseSec"])
+    comb_sec = float(prof["combinedSec"])
+    cs_sec = float(prof["csProbeSec"])
+    soak_sec = float(prof["soakTotalSec"])
+
+    p0 = (2.0 * ram_sec) + bench_sec + (n * max(0.25, bench_sec * 0.6)) + 12.0
+    p1 = 3.0
+    p2_per_probe = bin_stress_sec + max(0.3, bin_stress_sec * 0.5) + 1.4
+    p2_probes = 10.0
+    p2_per_core = p2_probes * p2_per_probe
+    p2 = n * p2_per_core
+    p3_per_core = 7.5 * (max(0.25, bench_sec * 0.5) + 0.35)
+    p3 = n * p3_per_core
+    p4_per_core = (3.75 * deep_sec) + pulse_sec + 5.0
+    p4 = n * p4_per_core
+    p5 = ((2.4 * comb_sec) + 10.0) * 1.25 + ((3.0 * cs_sec) if curve_shaper_supported else 0.0)
+    p6 = soak_sec * 1.08
+    p7 = bench_sec + (n * max(0.25, bench_sec * 0.5)) + 8.0
+    total = p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
+    return {
+        "p0": p0,
+        "p1": p1,
+        "p2": p2,
+        "p2_per_core": p2_per_core,
+        "p3": p3,
+        "p3_per_core": p3_per_core,
+        "p4": p4,
+        "p4_per_core": p4_per_core,
+        "p5": p5,
+        "p6": p6,
+        "p7": p7,
+        "total": total,
+    }
+
+
+def estimate_usb_profile_minutes(
+    profile_name: str,
+    physical_cores: int,
+    curve_shaper_supported: bool = True,
+) -> float:
+    phases = estimate_usb_phase_seconds(profile_name, physical_cores, curve_shaper_supported=curve_shaper_supported)
+    return round(phases["total"] / 60.0, 1)
+
+
+def get_all_usb_profile_estimates(
+    physical_cores: int,
+    curve_shaper_supported: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for pname in ("Express", "Standard", "Overnight", "FullWeek"):
+        mins = estimate_usb_profile_minutes(pname, physical_cores, curve_shaper_supported=curve_shaper_supported)
+        out[pname] = {
+            "minutes": mins,
+            "label": format_estimate_badge(mins),
+        }
+    return out
 
 AM5_STOCK_FUSED_FMAX_MHZ: Dict[str, int] = {
     "9950X3D": 5750,
@@ -518,6 +650,13 @@ class UndervoltyOrchestrator:
             self.backend.watchdog = self.watchdog
         self.run_lock = OrchestratorLock(self.data_root)
         self.state: Dict[str, Any] = {}
+        self._session_start_mono: Optional[float] = None
+        self._base_elapsed_sec: float = 0.0
+
+    def _current_elapsed_sec(self) -> float:
+        if self._session_start_mono is None:
+            return round(max(0.0, float(self.state.get("elapsedSeconds") or 0.0)), 1)
+        return round(max(0.0, self._base_elapsed_sec + max(0.0, time.monotonic() - self._session_start_mono)), 1)
 
     # ------------------------------------------------------------------
     # Atomic USB persistence & pre-commit crash markers
@@ -533,6 +672,8 @@ class UndervoltyOrchestrator:
 
     def save_state(self) -> None:
         self.state["updatedUtc"] = utc_now_iso()
+        if self._session_start_mono is not None:
+            self.state["elapsedSeconds"] = self._current_elapsed_sec()
         sync_fs = not isinstance(self.backend, SimHardwareBackend)
         save_state_dual_fsync(
             self.state_file,
@@ -664,6 +805,11 @@ class UndervoltyOrchestrator:
             }
 
         now = utc_now_iso()
+        est_init_min = estimate_usb_profile_minutes(
+            self.profile_name,
+            phys_cores,
+            curve_shaper_supported=bool(cs_hw.get("supported", False)),
+        )
         return {
             "schemaVersion": 2,
             "appliance": "Undervolty-USB-Linux",
@@ -677,6 +823,8 @@ class UndervoltyOrchestrator:
             "bclkMhz": self.bclk_mhz,
             "notes": "",
             "startedUtc": now,
+            "attemptStartedUtc": now,
+            "elapsedSeconds": 0.0,
             "completedUtc": None,
             "updatedUtc": now,
             "activeTest": None,
@@ -744,7 +892,9 @@ class UndervoltyOrchestrator:
                 "phaseIndex": 0,
                 "totalPhases": 8,
                 "percentComplete": 0.0,
-                "estimatedRemainingMin": 0.0,
+                "estimatedRemainingMin": est_init_min,
+                "etaText": format_estimate_badge(est_init_min),
+                "elapsedSeconds": 0.0,
                 "activeStageLabel": "Initializing Layer-0 AM5 Environment",
             },
             "crashHistory": [],
@@ -905,14 +1055,83 @@ class UndervoltyOrchestrator:
         self.save_state()
         return event
 
+    def _estimate_remaining_seconds(self, phase: str) -> float:
+        idx = PHASE_ORDER.index(phase) if phase in PHASE_ORDER else 0
+        if self.state.get("status") == "COMPLETED":
+            return 0.0
+        cores = self.state.get("cores") or {}
+        hw = self.state.get("hardware") or {}
+        n_cores = max(1, int(hw.get("physicalCores") or len(cores) or 1))
+        cs_sup = bool((self.state.get("curveShaper") or {}).get("supported", False))
+        ph = estimate_usb_phase_seconds(self.profile_name, n_cores, curve_shaper_supported=cs_sup)
+
+        rem = 0.0
+        if idx == 0:
+            rem += (ph["p0"] * 0.6) if self.state.get("baseline") is None else 0.0
+        if idx < 1:
+            rem += ph["p1"]
+        elif idx == 1:
+            rem += ph["p1"] * 0.5
+
+        if idx < 2:
+            rem += ph["p2"]
+        elif idx == 2:
+            undone2 = sum(1 for c in cores.values() if isinstance(c, dict) and not c.get("phase2Done"))
+            rem += max(0, undone2) * ph["p2_per_core"]
+
+        if idx < 3:
+            rem += ph["p3"]
+        elif idx == 3:
+            undone3 = sum(1 for c in cores.values() if isinstance(c, dict) and not c.get("phase3Done"))
+            rem += max(0, undone3) * ph["p3_per_core"]
+
+        if idx < 4:
+            rem += ph["p4"]
+        elif idx == 4:
+            undone4 = sum(1 for c in cores.values() if isinstance(c, dict) and not c.get("phase4Done"))
+            rem += max(0, undone4) * ph["p4_per_core"]
+
+        if idx < 5:
+            rem += ph["p5"]
+        elif idx == 5:
+            cs_obj = self.state.get("curveShaper") or {}
+            all_comb_set = bool(cores) and all((c or {}).get("combinedLimit") is not None for c in cores.values())
+            if all_comb_set and cs_sup and not cs_obj.get("done"):
+                rem += 3.0 * float(self.prof["csProbeSec"])
+            else:
+                rem += ph["p5"] * 0.55
+
+        if idx < 6:
+            rem += ph["p6"]
+        elif idx == 6:
+            soak_target = float(self.prof["soakTotalSec"])
+            soak_el = float((self.state.get("soak") or {}).get("cleanSecondsElapsed", 0.0))
+            rem += max(0.0, soak_target - soak_el) * 1.05
+
+        if idx <= 7:
+            rem += ph["p7"] if idx < 7 else (ph["p7"] * 0.5)
+        return max(0.0, rem)
+
     def _set_progress(self, phase: str, pct: float, label: str) -> None:
         idx = PHASE_ORDER.index(phase) if phase in PHASE_ORDER else 0
         self.state["currentPhase"] = phase
+        pct_clamped = round(max(0.0, min(100.0, pct)), 1)
+        rem_sec = 0.0 if pct_clamped >= 100.0 else self._estimate_remaining_seconds(phase)
+        rem_min = round(rem_sec / 60.0, 1)
+        if pct_clamped >= 100.0:
+            eta_txt = "Completed"
+        elif rem_sec < 45.0:
+            eta_txt = "< 1m"
+        else:
+            eta_txt = format_estimate_badge(rem_sec / 60.0)
+        elapsed_now = self._current_elapsed_sec()
         self.state["progress"] = {
             "phaseIndex": idx,
             "totalPhases": len(PHASE_ORDER),
-            "percentComplete": round(max(0.0, min(100.0, pct)), 1),
-            "estimatedRemainingMin": 0.0,
+            "percentComplete": pct_clamped,
+            "estimatedRemainingMin": rem_min,
+            "etaText": eta_txt,
+            "elapsedSeconds": elapsed_now,
             "activeStageLabel": label,
         }
         self.save_state()
@@ -1086,6 +1305,19 @@ class UndervoltyOrchestrator:
             if existing and existing.get("status") in ("RUNNING", "PAUSED"):
                 self.state = existing
                 self.state["status"] = "RUNNING"
+                prev_el = resolve_state_elapsed_seconds(existing, live_running=False)
+                pre_marker = read_precommit_slot(self.precommit_file)
+                if pre_marker is not None:
+                    mk_dt = parse_iso_utc_timestamp(pre_marker.get("writtenUtc"))
+                    if mk_dt is not None:
+                        reboot_delta = (dt.datetime.now(dt.timezone.utc) - mk_dt).total_seconds()
+                        prev_el += min(180.0, max(0.0, reboot_delta))
+                    else:
+                        prev_el += 45.0
+                self._base_elapsed_sec = max(0.0, prev_el)
+                self._session_start_mono = time.monotonic()
+                self.state["attemptStartedUtc"] = utc_now_iso()
+                self.state["elapsedSeconds"] = round(self._base_elapsed_sec, 1)
                 saved_prof = self.state.get("profileName")
                 if saved_prof in PROFILES:
                     self.profile_name = saved_prof
@@ -1104,6 +1336,8 @@ class UndervoltyOrchestrator:
                     raise AbortRequested()
             else:
                 self.clear_precommit(unlink=True)
+                self._base_elapsed_sec = 0.0
+                self._session_start_mono = time.monotonic()
                 self.state = self._init_fresh_state(hw_info)
                 self.save_state()
                 self.log(f"Started fresh Undervolty USB run (profile={self.profile_name}, cpu={self.state['hardware']['cpuName']})")
@@ -1991,11 +2225,15 @@ class UndervoltyOrchestrator:
         }
         self.state["status"] = "COMPLETED"
         self.state["completedUtc"] = utc_now_iso()
+        final_elapsed = self._current_elapsed_sec()
+        self.state["elapsedSeconds"] = final_elapsed
         self.state["progress"] = {
             "phaseIndex": 7,
             "totalPhases": 8,
             "percentComplete": 100.0,
             "estimatedRemainingMin": 0.0,
+            "etaText": "Completed",
+            "elapsedSeconds": final_elapsed,
             "activeStageLabel": "Completed — Verified Profile Exported to USB!",
         }
 

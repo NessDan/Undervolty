@@ -1922,6 +1922,67 @@ function Format-BiosPocketHtml {
     return $out
 }
 
+function Format-WebEstimateRange {
+    param([double]$Minutes)
+    $lo = $Minutes * 0.88
+    $hi = $Minutes * 1.12
+    if ($hi -lt 75.0) {
+        $loM = [Math]::Max(15, [int]([Math]::Round($lo / 5.0) * 5))
+        $hiM = [Math]::Max($loM + 5, [int]([Math]::Round($hi / 5.0) * 5))
+        return "~$loM-$hiM min"
+    }
+    if ($Minutes -lt 1440.0) {
+        $loH = $lo / 60.0
+        $hiH = $hi / 60.0
+        if ($Minutes -lt 360.0) {
+            return ('~{0:0.0}-{1:0.0} hrs' -f [Math]::Round($loH, 1), [Math]::Round($hiH, 1))
+        }
+        $loHi = [Math]::Max(1, [int][Math]::Floor($loH))
+        $hiHi = [Math]::Max($loHi + 1, [int][Math]::Ceiling($hiH))
+        return "~$loHi-$hiHi hrs"
+    }
+    $fmtHalf = {
+        param([double]$v)
+        $h = [Math]::Round($v * 2.0) / 2.0
+        if ([Math]::Abs($h - [Math]::Round($h)) -lt 0.01) { return "$([int][Math]::Round($h))" }
+        return ('{0:0.0}' -f $h)
+    }
+    $loD = & $fmtHalf ($lo / 1440.0)
+    $hiD = & $fmtHalf ([Math]::Max(([double]$loD) + 0.5, $hi / 1440.0))
+    return "~$loD-$hiD days"
+}
+
+function Get-WebProfileEstimates {
+    param(
+        [int]$PhysicalCores = 6,
+        [bool]$CurveShaperSupported = $false
+    )
+    $n = if ($PhysicalCores -gt 0) { $PhysicalCores } else { 6 }
+    $csAdd = if ($CurveShaperSupported) { 1.0 } else { 0.0 }
+    $expMin = (1.2 + ($n * 3.6)) + (5.0 + ($n * 1.65) + ($csAdd * 0.8))
+    $stdDisc = 2.0 + ($n * 7.8)
+    $stdVal  = 38.0 + ($n * 7.6) + ($csAdd * 1.8)
+    $ovDisc  = 3.5 + ($n * 24.0)
+    $ovVal   = 212.0 + ($n * 35.0) + ($csAdd * 3.8)
+    $fwDisc  = 6.0 + ($n * 48.0)
+    $fwVal   = 2760.0 + ($n * 225.0) + ($csAdd * 9.0)
+    return [ordered]@{
+        physicalCores = $n
+        fresh = [ordered]@{
+            Express   = Format-WebEstimateRange -Minutes $expMin
+            Standard  = Format-WebEstimateRange -Minutes ($stdDisc + $stdVal)
+            Overnight = Format-WebEstimateRange -Minutes ($ovDisc + $ovVal)
+            FullWeek  = Format-WebEstimateRange -Minutes ($fwDisc + $fwVal)
+        }
+        deepen = [ordered]@{
+            Express   = Format-WebEstimateRange -Minutes $expMin
+            Standard  = Format-WebEstimateRange -Minutes $stdVal
+            Overnight = Format-WebEstimateRange -Minutes $ovVal
+            FullWeek  = Format-WebEstimateRange -Minutes $fwVal
+        }
+    }
+}
+
 function Get-StatusApiPayload {
     $statePath = $cfg.Paths.StateFile
     $dashPath = Join-Path $cfg.Paths.ReportsDir 'dashboard.html'
@@ -1951,6 +2012,7 @@ function Get-StatusApiPayload {
         $siNoState  = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
         $liveBiosGuide = Get-VendorBiosGuide -MbVendor $boardInfoNow.mbVendor -MbName $boardInfoNow.mbName
         $advNoState = Get-WebHardwareAdvisor -State $null -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $liveBiosGuide -BoardInfo $boardInfoNow
+        $estNoState = Get-WebProfileEstimates -PhysicalCores ([int]$liveHw.PhysicalCores) -CurveShaperSupported ([bool](Get-Prop $advNoState 'curveShaperSupported' $false))
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -1960,6 +2022,9 @@ function Get-StatusApiPayload {
             upgradedFromProfile       = ''
             upgradableTargets         = @()
             completedSourceProfile    = ''
+            profileEstimates          = $estNoState
+            elapsedSeconds            = 0.0
+            allCoreHardCrashes        = 0
             liveCpuName               = $liveHw.CpuName
             livePhysicalCores         = $liveHw.PhysicalCores
             liveLogicalThreads        = $liveHw.LogicalThreads
@@ -2040,6 +2105,7 @@ function Get-StatusApiPayload {
         $siUnreadable = Get-WebSiliconIntelligence -State $null -LiveIdentity $liveHw
         $liveBiosGuide2 = Get-VendorBiosGuide -MbVendor $boardInfoNow.mbVendor -MbName $boardInfoNow.mbName
         $advUnreadable = Get-WebHardwareAdvisor -State $null -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $liveBiosGuide2 -BoardInfo $boardInfoNow
+        $estUnreadable = Get-WebProfileEstimates -PhysicalCores ([int]$liveHw.PhysicalCores) -CurveShaperSupported ([bool](Get-Prop $advUnreadable 'curveShaperSupported' $false))
         return [ordered]@{
             ok                        = $true
             hasState                  = $false
@@ -2049,6 +2115,9 @@ function Get-StatusApiPayload {
             upgradedFromProfile       = ''
             upgradableTargets         = @()
             completedSourceProfile    = ''
+            profileEstimates          = $estUnreadable
+            elapsedSeconds            = 0.0
+            allCoreHardCrashes        = 0
             liveCpuName               = $liveHw.CpuName
             livePhysicalCores         = $liveHw.PhysicalCores
             liveLogicalThreads        = $liveHw.LogicalThreads
@@ -2212,16 +2281,40 @@ function Get-StatusApiPayload {
     $crashesAll = @(Get-Prop $state 'crashHistory' @())
     $recentCrashes = if ($crashesAll.Count -gt 20) { @($crashesAll[($crashesAll.Count - 20)..($crashesAll.Count - 1)]) } else { $crashesAll }
     $histHardCrashes = 0
+    $allCoreHardCrashes = 0
     $histSoftErrors = 0
     foreach ($ch in $crashesAll) {
         if ($null -eq $ch) { continue }
         $chType = [string](Get-Prop $ch 'type' '')
         if ([string]::IsNullOrWhiteSpace($chType)) { continue }
-        if ($chType -ieq 'HARD_CRASH') { $histHardCrashes++ }
+        if ($chType -ieq 'HARD_CRASH') {
+            $histHardCrashes++
+            $chCore = Get-Prop $ch 'core' $null
+            if ($null -eq $chCore) { $allCoreHardCrashes++ }
+        }
         else { $histSoftErrors++ }
     }
-    $totalHardCrashes = [Math]::Max($sumHardCrashes, $histHardCrashes)
+    $totalHardCrashes = [Math]::Max($sumHardCrashes + $allCoreHardCrashes, $histHardCrashes)
     $totalSoftErrors  = [Math]::Max($sumSoftErrors, $histSoftErrors)
+
+    $elapsedSecWeb = [double](Get-Prop $state 'elapsedSeconds' 0.0)
+    $stStartedIso = Convert-IsoUtcString (Get-Prop $state 'startedUtc' '')
+    $stCompletedIso = Convert-IsoUtcString (Get-Prop $state 'completedUtc' '')
+    $stUpdatedIso = Convert-IsoUtcString (Get-Prop $state 'updatedUtc' '')
+    if ($elapsedSecWeb -le 0.0 -and -not [string]::IsNullOrWhiteSpace($stStartedIso)) {
+        $endIsoWeb = if (-not [string]::IsNullOrWhiteSpace($stCompletedIso)) { $stCompletedIso } else { $stUpdatedIso }
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($endIsoWeb)) {
+                $sDtW = [DateTime]::Parse($stStartedIso, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                $eDtW = [DateTime]::Parse($endIsoWeb, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                $dSecW = ($eDtW - $sDtW).TotalSeconds
+                if ($dSecW -gt 0.0) { $elapsedSecWeb = [Math]::Round($dSecW, 1) }
+            }
+        } catch {}
+    }
+    $webAdvNow = Get-WebHardwareAdvisor -State $state -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $biosGuide -BoardInfo $boardInfoNow
+    $estCoresWeb = if ([int]$liveHw.PhysicalCores -gt 0) { [int]$liveHw.PhysicalCores } elseif ($physCores -gt 0) { $physCores } else { 6 }
+    $estWeb = Get-WebProfileEstimates -PhysicalCores $estCoresWeb -CurveShaperSupported ([bool](Get-Prop $webAdvNow 'curveShaperSupported' $false))
 
     $upgTargets = [System.Collections.Generic.List[string]]::new()
     $upgSrcProf = ''
@@ -2258,6 +2351,9 @@ function Get-StatusApiPayload {
         upgradedFromProfile       = [string](Get-Prop $state 'upgradedFromProfile' '')
         upgradableTargets         = $upgTargets.ToArray()
         completedSourceProfile    = $upgSrcProf
+        profileEstimates          = $estWeb
+        elapsedSeconds            = $elapsedSecWeb
+        allCoreHardCrashes        = $allCoreHardCrashes
         liveCpuName               = $liveHw.CpuName
         livePhysicalCores         = $liveHw.PhysicalCores
         liveLogicalThreads        = $liveHw.LogicalThreads
@@ -2295,7 +2391,7 @@ function Get-StatusApiPayload {
         canSubmitTelemetry        = $canSubmitTelem
         publicStatsUrl            = [string](Get-Prop $cfg.Telemetry 'publicStatsUrl' 'https://undervolty-api.undervolty.workers.dev/stats')
         ramAdvisory               = $ramAdvNow
-        advisor                   = (Get-WebHardwareAdvisor -State $state -LiveIdentity $liveHw -RamAdvisory $ramAdvNow -BiosGuide $biosGuide -BoardInfo $boardInfoNow)
+        advisor                   = $webAdvNow
         biosGuide                 = [ordered]@{
             vendor             = $biosGuide.Vendor
             entryKey           = $biosGuide.EntryKey
@@ -3820,6 +3916,8 @@ let latestTempC = null;
 let latestEffMhz = null;
 let latestStateUpdatedIso = '';
 let latestStartedIso = '';
+let latestElapsedSec = 0;
+let latestProfileEstimates = null;
 let latestStageLabelStr = '';
 let launchUserExpanded = false;
 let adaptiveLastMode = '';
@@ -4019,6 +4117,25 @@ function updateUpgradeToggleUi() {
   }
 }
 
+function updateProfileCardTimes() {
+  if (!latestProfileEstimates) return;
+  const freshChk = document.getElementById('optFresh');
+  const upgChk = document.getElementById('optUpgrade');
+  const useDeepen = Boolean(upgChk && upgChk.checked && (!freshChk || !freshChk.checked));
+  const coreCnt = Number(latestProfileEstimates.physicalCores || 0);
+  const coreTag = coreCnt > 0 ? ` (${coreCnt}C)` : '';
+  document.querySelectorAll('#profileCards .prof-opt').forEach(el => {
+    const pKey = el.dataset.profile;
+    const tEl = el.querySelector('.prof-time');
+    if (!pKey || !tEl) return;
+    const isDeepenTarget = useDeepen && upgradableTargets.includes(pKey);
+    const map = isDeepenTarget ? latestProfileEstimates.deepen : latestProfileEstimates.fresh;
+    if (map && map[pKey]) {
+      tEl.textContent = map[pKey] + (isDeepenTarget ? ' (deepen)' : coreTag);
+    }
+  });
+}
+
 function syncUpgradeFresh(which) {
   const chk = document.getElementById('optUpgrade');
   const freshChk = document.getElementById('optFresh');
@@ -4033,6 +4150,7 @@ function syncUpgradeFresh(which) {
     refineWrap.style.display = chk.checked ? 'none' : 'inline-flex';
   }
   updateUpgradeToggleUi();
+  updateProfileCardTimes();
 }
 
 function selectProfile(name, isSystemSync) {
@@ -4374,7 +4492,12 @@ function renderHeroVitals(d) {
     }
     const hardCount = Math.max(hardFromCores, Number(snap.hardCrashes) || 0, histHard);
     const softCount = Math.max(softFromCores, Number(snap.softErrors) || 0, histSoft);
-    vh.textContent = `${hardCount} reboot${hardCount === 1 ? '' : 's'} • ${softCount} soft`;
+    const allCoreHard = Number(snap.allCoreHardCrashes || 0);
+    if (allCoreHard > 0 && hardFromCores === 0) {
+      vh.textContent = `${hardCount} all-core • ${softCount} soft`;
+    } else {
+      vh.textContent = `${hardCount} reboot${hardCount === 1 ? '' : 's'} • ${softCount} soft`;
+    }
   }
 }
 
@@ -4560,7 +4683,9 @@ function updateSyncUi(justPulled) {
     } else if (latestRunStatus === 'PAUSED' || latestRunStatus === 'ABORTED_ERROR') {
       elap.textContent = 'Paused / Interrupted — all completed progress safely saved';
     } else if (latestRunStatus === 'COMPLETED') {
-      elap.textContent = 'Run Complete — verified offsets ready';
+      elap.textContent = latestElapsedSec > 0
+        ? `Run Complete (${fmtDurationShort(latestElapsedSec * 1000)}) — offsets ready`
+        : 'Run Complete — verified offsets ready';
     } else {
       elap.textContent = 'Ready — complete BIOS prep before starting';
     }
@@ -5474,6 +5599,11 @@ async function loadStatus() {
   }
   latestStateUpdatedIso = d.activeRunUpdatedUtc || d.updatedUtc || '';
   latestStartedIso = d.attemptStartedUtc || d.startedUtc || '';
+  latestElapsedSec = Number(d.elapsedSeconds || 0);
+  if (d.profileEstimates) {
+    latestProfileEstimates = d.profileEstimates;
+    updateProfileCardTimes();
+  }
   latestStageLabelStr = stageLabelNow;
   document.getElementById('phaseTitle').textContent = stageLabelNow;
   document.getElementById('etaLabel').textContent = `${pctValNow}% • ETA: ${prog.etaText || 'Ready'}`;

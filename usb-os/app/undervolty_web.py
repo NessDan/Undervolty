@@ -36,13 +36,20 @@ from undervolty_platform import (
     reboot_to_uefi_bios,
     write_control_command,
 )
+from undervolty_orchestrator import (
+    format_estimate_badge,
+    get_all_usb_profile_estimates,
+)
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 from undervolty_transfer import (
     build_uvprofile_object,
     export_all_usb_artifacts,
+    format_elapsed_human,
     get_vendor_bios_guide,
     load_state_resilient,
+    resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
 )
@@ -103,6 +110,27 @@ class ControlCenterContext:
             str(hw_obj.get("mbVendor") or ""),
             str(hw_obj.get("mbName") or ""),
         )
+        phys_cores = int(
+            hw_obj.get("physicalCores")
+            or ((hw or {}).get("topology") or {}).get("physicalCores")
+            or len((st or {}).get("cores") or {})
+            or 8
+        )
+        cs_sup = bool(
+            ((hw_obj.get("curveShaper") or (hw or {}).get("curveShaper") or {}).get("supported", True))
+        )
+        prof_estimates = get_all_usb_profile_estimates(phys_cores, curve_shaper_supported=cs_sup)
+        crash_summary = summarize_crash_counts(st)
+        is_running_state = bool(runner_alive or (st and st.get("status") == "RUNNING"))
+        elapsed_s = resolve_state_elapsed_seconds(st, live_running=is_running_state)
+        prog_obj = (st or {}).get("progress") or {}
+        rem_min = prog_obj.get("estimatedRemainingMin")
+        eta_txt = str(prog_obj.get("etaText") or "")
+        if st and st.get("status") == "COMPLETED":
+            rem_min = 0.0
+            eta_txt = "Completed"
+        elif not eta_txt and rem_min is not None and float(rem_min) > 0.0:
+            eta_txt = format_estimate_badge(float(rem_min))
         return {
             "ok": True,
             "timestampUtc": utc_now_iso(),
@@ -120,6 +148,15 @@ class ControlCenterContext:
             "telemetry": tel,
             "hardware": hw_obj,
             "platform": ((st or {}).get("hardware") or {}).get("platform") or (hw or {}).get("platform") or {},
+            "physicalCores": phys_cores,
+            "profileEstimates": prof_estimates,
+            "crashSummary": crash_summary,
+            "runTiming": {
+                "elapsedSeconds": elapsed_s,
+                "elapsedText": format_elapsed_human(elapsed_s) if elapsed_s > 0.0 else "",
+                "estimatedRemainingMin": rem_min,
+                "etaText": eta_txt,
+            },
             "biosGuide": bios_guide,
             "state": st,
             "exports": exports,
@@ -335,21 +372,22 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     </div>
     <div class="bar"><div id="progBar" style="width:0%"></div></div>
     <div id="stageLabel" style="color:var(--mut);font-size:13px;">Ready to tune.</div>
+    <div id="runTimeLine" style="color:var(--acc);font-size:13px;font-weight:600;margin-top:4px;"></div>
   </div>
 
   <div class="grid">
     <div class="card"><div class="kpi-lbl">Tctl / CCD0 / CCD1</div><div class="kpi-val" id="kpiTemp">--</div></div>
-    <div class="card"><div class="kpi-lbl">Progress</div><div class="kpi-val" id="kpiPct">0%</div></div>
-    <div class="card"><div class="kpi-lbl">Hard Crashes</div><div class="kpi-val" id="kpiCrash">0</div></div>
+    <div class="card"><div class="kpi-lbl">Progress</div><div class="kpi-val" id="kpiPct">0%</div><div id="kpiPctSub" style="color:var(--mut);font-size:12px;margin-top:3px;"></div></div>
+    <div class="card"><div class="kpi-lbl">Hard Crashes</div><div class="kpi-val" id="kpiCrash">0</div><div id="kpiCrashSub" style="color:var(--mut);font-size:12px;margin-top:3px;"></div></div>
     <div class="card"><div class="kpi-lbl">SMCA Errors</div><div class="kpi-val" id="kpiSmca">0</div></div>
   </div>
 
   <div class="card">
     <div class="btns">
-      <select id="profSel" onchange="userPickedProf=true">
-        <option value="Express">Express (~25m)</option>
-        <option value="Standard" selected>Standard (~2h)</option>
-        <option value="Overnight">Overnight (~8h)</option>
+      <select id="profSel" onchange="userPickedProf=true;updateIdleEstimateLine()">
+        <option value="Express">Express</option>
+        <option value="Standard" selected>Standard</option>
+        <option value="Overnight">Overnight</option>
         <option value="FullWeek">FullWeek</option>
       </select>
       <button id="btnResume" class="primary" style="display:none;" onclick="act('resume')">Resume Run</button>
@@ -430,9 +468,37 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 let CSRF = {json.dumps(ctx.csrf_token)};
 let pollFailures = 0;
 let lastState = null;
+let lastProfileEstimates = null;
+let lastPhysCores = 0;
 let userPickedProf = false;
 let matrixExpandedOverride = null;
 let lastCompletedBannerState = false;
+function updateIdleEstimateLine() {{
+  if (lastState && lastState.status && lastState.status !== 'IDLE') return;
+  const rtEl = document.getElementById('runTimeLine');
+  const sel = document.getElementById('profSel');
+  if (!rtEl || !sel || !lastProfileEstimates) return;
+  const est = lastProfileEstimates[sel.value];
+  if (est && est.label) {{
+    const cTag = lastPhysCores > 0 ? (' for ' + lastPhysCores + ' cores') : '';
+    rtEl.textContent = 'Estimated ' + sel.value + ' run time' + cTag + ': ' + est.label;
+  }}
+}}
+function updateProfileSelectorEstimates(estMap, physCores) {{
+  if (!estMap) return;
+  lastProfileEstimates = estMap;
+  lastPhysCores = Number(physCores || 0);
+  const sel = document.getElementById('profSel');
+  if (!sel) return;
+  const coreTag = lastPhysCores > 0 ? (' • ' + lastPhysCores + 'C') : '';
+  for (let i = 0; i < sel.options.length; i++) {{
+    const opt = sel.options[i];
+    const info = estMap[opt.value];
+    if (info && info.label) {{
+      opt.textContent = opt.value + ' (' + info.label + coreTag + ')';
+    }}
+  }}
+}}
 function toggleMatrixDetails() {{
   const wrap = document.getElementById('engMatrixWrap');
   const btn = document.getElementById('btnToggleMatrix');
@@ -659,14 +725,52 @@ async function poll() {{
 
     const st = d.state;
     lastState = st || null;
+    updateProfileSelectorEstimates(d.profileEstimates, d.physicalCores || hw.physicalCores);
+    const rt = d.runTiming || {{}};
+    const csum = d.crashSummary || {{}};
+    const rtEl = document.getElementById('runTimeLine');
+    const pctSubEl = document.getElementById('kpiPctSub');
+    const crashSubEl = document.getElementById('kpiCrashSub');
     if (st) {{
       document.getElementById('statusPill').textContent = st.status || 'IDLE';
       const pct = (st.progress && st.progress.percentComplete) || 0;
       document.getElementById('progBar').style.width = pct + '%';
       document.getElementById('kpiPct').textContent = pct.toFixed(0) + '%';
       document.getElementById('stageLabel').textContent = (st.progress && st.progress.activeStageLabel) || '';
-      const crashes = (st.crashHistory || []).filter(e => e.type === 'HARD_CRASH').length;
-      document.getElementById('kpiCrash').textContent = String(crashes);
+
+      const totalHard = Number(csum.totalHardCrashes ?? (st.crashHistory || []).filter(e => e.type === 'HARD_CRASH').length);
+      const perCoreHard = Number(csum.perCoreHardCrashes || 0);
+      const allCoreHard = Number(csum.allCoreHardCrashes || 0);
+      document.getElementById('kpiCrash').textContent = String(totalHard);
+      if (allCoreHard > 0) {{
+        crashSubEl.textContent = perCoreHard > 0
+          ? (perCoreHard + ' core • ' + allCoreHard + ' all-core')
+          : (allCoreHard + ' all-core (Phase 5/6)');
+      }} else {{
+        crashSubEl.textContent = totalHard > 0 ? (totalHard + ' single-core') : '0 crashes';
+      }}
+
+      const elapTxt = rt.elapsedText || '';
+      const etaTxt = rt.etaText || '';
+      if (st.status === 'COMPLETED') {{
+        rtEl.textContent = elapTxt ? ('Total Run Time: ' + elapTxt) : 'Run Complete';
+        pctSubEl.textContent = elapTxt ? ('Done in ' + elapTxt) : 'Completed';
+      }} else if (d.runnerAlive || st.status === 'RUNNING') {{
+        const parts = [];
+        if (elapTxt) parts.push('Elapsed: ' + elapTxt);
+        if (etaTxt && etaTxt !== 'Completed') parts.push('Remaining: ' + etaTxt);
+        rtEl.textContent = parts.join(' • ');
+        pctSubEl.textContent = (elapTxt ? (elapTxt + ' elapsed') : '') + (etaTxt && etaTxt !== 'Completed' ? ((elapTxt ? ' • ' : '') + etaTxt + ' left') : '');
+      }} else if (st.status === 'PAUSED') {{
+        const parts = [];
+        if (elapTxt) parts.push('Paused at ' + elapTxt);
+        if (etaTxt && etaTxt !== 'Completed') parts.push('Remaining: ' + etaTxt);
+        rtEl.textContent = parts.join(' • ');
+        pctSubEl.textContent = etaTxt && etaTxt !== 'Completed' ? (etaTxt + ' remaining') : 'Paused';
+      }} else {{
+        rtEl.textContent = elapTxt ? ('Elapsed: ' + elapTxt) : '';
+        pctSubEl.textContent = elapTxt ? (elapTxt + ' elapsed') : '';
+      }}
 
       renderCoreRows(st.cores || {{}});
 
@@ -682,8 +786,9 @@ async function poll() {{
         document.getElementById('completeAvgPill').textContent =
           avgCo != null ? ('Avg CO ' + (avgCo > 0 ? '+' : '') + avgCo.toFixed(1)) : 'Completed';
         const bufCo = st.safetyBufferCo != null ? (' • +' + st.safetyBufferCo + ' safety margin') : '';
+        const durTag = elapTxt ? (' • Completed in ' + elapTxt) : '';
         document.getElementById('completeSummaryLine').textContent =
-          (st.profileName || 'Standard') + ' tune verified' + bufCo + ' • Saved to USB';
+          (st.profileName || 'Standard') + ' tune verified' + bufCo + durTag + ' • Saved to USB';
         const bg = d.biosGuide || {{}};
         document.getElementById('biosVendorTitle').textContent =
           'Option 2 — Permanent ' + (bg.vendor || 'AM5') + ' UEFI BIOS';
@@ -745,6 +850,9 @@ async function poll() {{
       }}
     }} else {{
       document.getElementById('statusPill').textContent = 'IDLE';
+      pctSubEl.textContent = '';
+      crashSubEl.textContent = '0 crashes';
+      updateIdleEstimateLine();
     }}
     updateActionButtons(d);
   }} catch (e) {{

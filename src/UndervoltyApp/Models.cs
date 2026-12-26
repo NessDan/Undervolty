@@ -183,6 +183,9 @@ namespace Undervolty.App
         public int SafetyBufferCo { get; set; }
         public int UserSafetyAddCo { get; set; }
         public double SoakHours { get; set; }
+        public double ElapsedSeconds { get; set; }
+        public int TotalHardCrashes { get; set; }
+        public int AllCoreHardCrashes { get; set; }
         public double? AllCoreOpsPerSec { get; set; }
         public double? YcMultiSec { get; set; }
         public double? PeakTempC { get; set; }

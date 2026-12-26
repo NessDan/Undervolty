@@ -2314,6 +2314,19 @@ namespace Undervolty.App
             st.UpdatedUtc = GetString(root, "updatedUtc", string.Empty);
             st.CompletedUtc = GetString(root, "completedUtc", string.Empty);
             st.AttemptStartedUtc = GetString(root, "attemptStartedUtc", string.Empty);
+            st.ElapsedSeconds = Math.Max(0.0, GetDouble(root, "elapsedSeconds", 0.0));
+            if (st.ElapsedSeconds <= 0.0 && !string.IsNullOrEmpty(st.StartedUtc))
+            {
+                string endIso = !string.IsNullOrEmpty(st.CompletedUtc) ? st.CompletedUtc : st.UpdatedUtc;
+                DateTime sDt, eDt;
+                if (!string.IsNullOrEmpty(endIso) &&
+                    DateTime.TryParse(st.StartedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out sDt) &&
+                    DateTime.TryParse(endIso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out eDt))
+                {
+                    double diff = (eDt.ToUniversalTime() - sDt.ToUniversalTime()).TotalSeconds;
+                    if (diff > 0.0) st.ElapsedSeconds = Math.Round(diff, 1);
+                }
+            }
             st.AbortReason = GetString(root, "abortReason", string.Empty);
             st.AbortCategory = GetString(root, "abortCategory", string.Empty);
             st.PauseReason = GetString(root, "pauseReason", string.Empty);
@@ -2578,6 +2591,38 @@ namespace Undervolty.App
                     }
                 }
             }
+
+            int perCoreHardSum = 0;
+            for (int ci = 0; ci < st.Cores.Count; ci++)
+            {
+                perCoreHardSum += Math.Max(0, st.Cores[ci].HardCrashes);
+            }
+            int histHardTotal = 0;
+            int allCoreHardTotal = 0;
+            object chObj;
+            if (TryGetValueIgnoreCase(root, "crashHistory", out chObj) && chObj != null)
+            {
+                IEnumerable chEnum = chObj as IEnumerable;
+                if (chEnum != null && !(chObj is string))
+                {
+                    foreach (object item in chEnum)
+                    {
+                        IDictionary<string, object> ce = item as IDictionary<string, object>;
+                        if (ce == null) continue;
+                        string cType = GetString(ce, "type", string.Empty);
+                        if (string.Equals(cType, "HARD_CRASH", StringComparison.OrdinalIgnoreCase))
+                        {
+                            histHardTotal++;
+                            if (!GetNullableInt(ce, "core").HasValue)
+                            {
+                                allCoreHardTotal++;
+                            }
+                        }
+                    }
+                }
+            }
+            st.AllCoreHardCrashes = allCoreHardTotal;
+            st.TotalHardCrashes = Math.Max(histHardTotal, perCoreHardSum + allCoreHardTotal);
 
             return st;
         }
@@ -3856,6 +3901,158 @@ namespace Undervolty.App
             int hrs = (int)Math.Floor(m / 60.0);
             int rem = (int)Math.Round(m - (hrs * 60.0));
             return string.Format(CultureInfo.InvariantCulture, "~{0}h {1}m", hrs, rem);
+        }
+
+        public static double EstimateWindowsProfileMinutes(
+            string profileKey,
+            int physicalCores,
+            bool isZen5CurveShaper,
+            bool skipDiscoveryPhases0To3)
+        {
+            int n = physicalCores > 0 ? physicalCores : 6;
+            string key = (profileKey ?? "Standard").Trim();
+            double discMin;
+            double valMin;
+            if (string.Equals(key, "Express", StringComparison.OrdinalIgnoreCase))
+            {
+                discMin = 1.2 + (n * 3.6);
+                valMin = 5.0 + (n * 1.65) + (isZen5CurveShaper ? 0.8 : 0.0);
+                return Math.Round(discMin + valMin, 1);
+            }
+            if (string.Equals(key, "Overnight", StringComparison.OrdinalIgnoreCase))
+            {
+                discMin = 3.5 + (n * 24.0);
+                valMin = 212.0 + (n * 35.0) + (isZen5CurveShaper ? 3.8 : 0.0);
+                return Math.Round((skipDiscoveryPhases0To3 ? 0.0 : discMin) + valMin, 1);
+            }
+            if (string.Equals(key, "FullWeek", StringComparison.OrdinalIgnoreCase))
+            {
+                discMin = 6.0 + (n * 48.0);
+                valMin = 2760.0 + (n * 225.0) + (isZen5CurveShaper ? 9.0 : 0.0);
+                return Math.Round((skipDiscoveryPhases0To3 ? 0.0 : discMin) + valMin, 1);
+            }
+            // Standard (default)
+            discMin = 2.0 + (n * 7.8);
+            valMin = 38.0 + (n * 7.6) + (isZen5CurveShaper ? 1.8 : 0.0);
+            return Math.Round((skipDiscoveryPhases0To3 ? 0.0 : discMin) + valMin, 1);
+        }
+
+        private static string FormatCleanHalfDecimal(double val)
+        {
+            double half = Math.Round(val * 2.0) / 2.0;
+            if (Math.Abs(half - Math.Round(half)) < 0.01)
+            {
+                return ((int)Math.Round(half)).ToString(CultureInfo.InvariantCulture);
+            }
+            return half.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatProfileDurationEstimate(
+            string profileKey,
+            int physicalCores,
+            bool isZen5CurveShaper,
+            bool skipDiscoveryPhases0To3,
+            bool simpleMode)
+        {
+            double mins = EstimateWindowsProfileMinutes(profileKey, physicalCores, isZen5CurveShaper, skipDiscoveryPhases0To3);
+            if (simpleMode)
+            {
+                if (mins < 55.0)
+                {
+                    int rounded = Math.Max(15, (int)(Math.Round(mins / 5.0) * 5.0));
+                    return string.Format(CultureInfo.InvariantCulture, "~{0} min", rounded);
+                }
+                if (mins < 1440.0)
+                {
+                    double hrs = mins / 60.0;
+                    if (hrs < 1.15) return "~1 hour";
+                    if (hrs < 6.0)
+                    {
+                        return string.Format(CultureInfo.InvariantCulture, "~{0} hours", FormatCleanHalfDecimal(hrs));
+                    }
+                    return string.Format(CultureInfo.InvariantCulture, "~{0} hours", (int)Math.Round(hrs));
+                }
+                double days = mins / 1440.0;
+                string dStr = FormatCleanHalfDecimal(days);
+                return string.Equals(dStr, "1", StringComparison.Ordinal) ? "~1 day" : string.Format(CultureInfo.InvariantCulture, "~{0} days", dStr);
+            }
+
+            // Expert compact range (±12%)
+            double lo = mins * 0.88;
+            double hi = mins * 1.12;
+            if (hi < 75.0)
+            {
+                int loM = Math.Max(15, (int)(Math.Round(lo / 5.0) * 5.0));
+                int hiM = Math.Max(loM + 5, (int)(Math.Round(hi / 5.0) * 5.0));
+                return string.Format(CultureInfo.InvariantCulture, "~{0}-{1} min", loM, hiM);
+            }
+            if (mins < 1440.0)
+            {
+                double loH = lo / 60.0;
+                double hiH = hi / 60.0;
+                if (mins < 360.0)
+                {
+                    return string.Format(CultureInfo.InvariantCulture, "~{0:0.0}-{1:0.0} hrs", Math.Round(loH, 1), Math.Round(hiH, 1));
+                }
+                int loHi = Math.Max(1, (int)Math.Floor(loH));
+                int hiHi = Math.Max(loHi + 1, (int)Math.Ceiling(hiH));
+                return string.Format(CultureInfo.InvariantCulture, "~{0}-{1} hrs", loHi, hiHi);
+            }
+            double loD = Math.Round((lo / 1440.0) * 2.0) / 2.0;
+            double hiD = Math.Max(loD + 0.5, Math.Round((hi / 1440.0) * 2.0) / 2.0);
+            return string.Format(CultureInfo.InvariantCulture, "~{0}-{1} days", FormatCleanHalfDecimal(loD), FormatCleanHalfDecimal(hiD));
+        }
+
+        public static string FormatElapsedShort(double totalSeconds)
+        {
+            if (totalSeconds <= 0.0) return string.Empty;
+            int sec = (int)Math.Round(totalSeconds);
+            if (sec < 60) return string.Format(CultureInfo.InvariantCulture, "{0}s", sec);
+            if (sec < 3600)
+            {
+                int m = sec / 60;
+                int s = sec % 60;
+                return (m < 10 && s > 0)
+                    ? string.Format(CultureInfo.InvariantCulture, "{0}m {1:00}s", m, s)
+                    : string.Format(CultureInfo.InvariantCulture, "{0}m", m);
+            }
+            if (sec < 86400)
+            {
+                int h = sec / 3600;
+                int m = (sec % 3600) / 60;
+                return string.Format(CultureInfo.InvariantCulture, "{0}h {1:00}m", h, m);
+            }
+            int d = sec / 86400;
+            int dh = (sec % 86400) / 3600;
+            return string.Format(CultureInfo.InvariantCulture, "{0}d {1:00}h", d, dh);
+        }
+
+        public static double ResolveLiveElapsedSeconds(AppSnapshot snap)
+        {
+            if (snap == null || snap.State == null) return 0.0;
+            UndervoltyState st = snap.State;
+            double baseSec = st.ElapsedSeconds;
+            if (snap.IsRunActive)
+            {
+                string refIso = !string.IsNullOrEmpty(st.UpdatedUtc) ? st.UpdatedUtc : (!string.IsNullOrEmpty(st.AttemptStartedUtc) ? st.AttemptStartedUtc : st.StartedUtc);
+                DateTime refDt;
+                if (baseSec > 0.0 && !string.IsNullOrEmpty(refIso) &&
+                    DateTime.TryParse(refIso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out refDt))
+                {
+                    double delta = (DateTime.UtcNow - refDt.ToUniversalTime()).TotalSeconds;
+                    if (delta > 0.0 && delta <= 3600.0) return baseSec + delta;
+                    return baseSec;
+                }
+                string stIso = !string.IsNullOrEmpty(st.AttemptStartedUtc) ? st.AttemptStartedUtc : st.StartedUtc;
+                DateTime stDt;
+                if (!string.IsNullOrEmpty(stIso) &&
+                    DateTime.TryParse(stIso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out stDt))
+                {
+                    double diff = (DateTime.UtcNow - stDt.ToUniversalTime()).TotalSeconds;
+                    if (diff > 0.0) return diff;
+                }
+            }
+            return baseSec;
         }
 
         public static string ResolveProfilesDir(string dataRoot, string stateDirOverride)
