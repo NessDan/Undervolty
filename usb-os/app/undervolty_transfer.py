@@ -11,11 +11,13 @@ Opt-In 8-Char Cloud Transfer Code Uploader, and Offline BIOS Reports.
 from __future__ import annotations
 
 import base64
+import ctypes
 import datetime as dt
 import html
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -24,6 +26,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 
 DEFAULT_CLOUD_ORIGIN = "https://undervolty-api.undervolty.workers.dev"
+PRECOMMIT_SLOT_BYTES = 1024
+_LIBC_SYNCFS: Any = None
+_LIBC_SYNCFS_LOADED = False
 
 
 def utc_now_iso() -> str:
@@ -343,8 +348,52 @@ def upload_cloud_transfer_code(
         return {"ok": False, "error": "NETWORK_ERROR", "detail": str(e)}
 
 
-def save_atomic_fsync(path: str, content: bytes) -> None:
-    """Write atomically with file + parent-directory fsync (crash-safe on USB FAT32/exFAT)."""
+def sync_filesystem_for_path(path: str) -> None:
+    """Flush the mounted filesystem (FAT1/FAT2, directory entries, block cache) for path.
+
+    Linux vfat ignores fsync() on directory fds; syncfs(fd) flushes the specific mount
+    superblock and issues block-layer SYNCHRONIZE CACHE without stalling unrelated disks.
+    """
+    global _LIBC_SYNCFS, _LIBC_SYNCFS_LOADED
+    if not _LIBC_SYNCFS_LOADED:
+        _LIBC_SYNCFS_LOADED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            fn = getattr(libc, "syncfs", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_int]
+                fn.restype = ctypes.c_int
+                _LIBC_SYNCFS = fn
+        except Exception:
+            _LIBC_SYNCFS = None
+
+    target = os.path.abspath(path)
+    if not os.path.exists(target):
+        target = os.path.dirname(target)
+    synced = False
+    if _LIBC_SYNCFS is not None and os.path.exists(target):
+        fd = None
+        try:
+            fd = os.open(target, os.O_RDONLY)
+            if _LIBC_SYNCFS(fd) == 0:
+                synced = True
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if not synced and hasattr(os, "sync"):
+        try:
+            os.sync()
+        except OSError:
+            pass
+
+
+def save_atomic_fsync(path: str, content: bytes, sync_fs: bool = False) -> None:
+    """Write atomically with file + parent-directory fsync (and optional syncfs for USB FAT32)."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
@@ -363,6 +412,138 @@ def save_atomic_fsync(path: str, content: bytes) -> None:
             os.close(dfd)
     except OSError:
         pass
+    if sync_fs:
+        sync_filesystem_for_path(parent)
+
+
+def save_state_dual_fsync(state_file: str, content: bytes, sync_fs: bool = True) -> None:
+    """Persist state.json and rolling backup state.bak.json sequentially so at least one
+    complete, synced copy survives an unexpected power cut or silicon lockup on FAT32."""
+    save_atomic_fsync(state_file, content, sync_fs=sync_fs)
+    bak_file = os.path.join(os.path.dirname(os.path.abspath(state_file)), "state.bak.json")
+    try:
+        save_atomic_fsync(bak_file, content, sync_fs=sync_fs)
+    except OSError:
+        pass
+
+
+def load_state_resilient(data_root: str, repair: bool = False) -> Optional[Dict[str, Any]]:
+    """Load state.json with automatic fallback (and optional self-heal) from state.bak.json."""
+    state_dir = os.path.join(os.path.abspath(data_root), "state")
+    primary = os.path.join(state_dir, "state.json")
+    backup = os.path.join(state_dir, "state.bak.json")
+
+    def _try_read(p: str) -> Optional[Dict[str, Any]]:
+        if not os.path.isfile(p):
+            return None
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict) and isinstance(obj.get("status"), str):
+                return obj
+        except Exception:
+            return None
+        return None
+
+    st = _try_read(primary)
+    if st is not None:
+        return st
+
+    bak = _try_read(backup)
+    if bak is not None:
+        if repair:
+            try:
+                save_atomic_fsync(primary, json.dumps(bak, indent=2).encode("utf-8"), sync_fs=True)
+            except OSError:
+                pass
+        return bak
+    return None
+
+
+def _pad_precommit_bytes(payload: Dict[str, Any], slot_bytes: int = PRECOMMIT_SLOT_BYTES) -> bytes:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(raw) + 1 <= slot_bytes:
+        return raw + (b" " * (slot_bytes - len(raw) - 1)) + b"\n"
+    return raw + b"\n"
+
+
+def write_precommit_slot(
+    path: str,
+    marker: Dict[str, Any],
+    sync_fs: bool = True,
+    settle_sec: float = 0.0,
+) -> None:
+    """Overwrite a fixed-size 1024-byte pre-commit slot in-place (zero FAT cluster/dir churn)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    payload = dict(marker)
+    payload["active"] = True
+    data = _pad_precommit_bytes(payload)
+    existed = os.path.isfile(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        cur_size = os.fstat(fd).st_size
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
+        if cur_size != len(data):
+            os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed or sync_fs:
+        sync_filesystem_for_path(parent)
+    if settle_sec > 0.0:
+        if hasattr(os, "sync"):
+            try:
+                os.sync()
+            except OSError:
+                pass
+        time.sleep(settle_sec)
+
+
+def read_precommit_slot(path: str) -> Optional[Dict[str, Any]]:
+    """Read active pre-commit crash marker; returns None if missing, corrupt, or inactive."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            return None
+        if obj.get("active", True) is False:
+            return None
+        return obj
+    except Exception:
+        return None
+
+
+def clear_precommit_slot(path: str, unlink: bool = False) -> None:
+    """Deactivate pre-commit slot in-place (zero FAT churn) or unlink on run exit/recovery."""
+    if not os.path.exists(path):
+        return
+    if unlink:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    data = _pad_precommit_bytes({"active": False})
+    try:
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            cur_size = os.fstat(fd).st_size
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, data)
+            if cur_size != len(data):
+                os.ftruncate(fd, len(data))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def export_all_usb_artifacts(

@@ -136,9 +136,16 @@ if [[ -f /lib64/ld-linux-x86-64.so.2 ]]; then
     cp -L /lib64/ld-linux-x86-64.so.2 "$ROOT/lib64/ld-linux-x86-64.so.2"
 fi
 
-# Copy uv-hwctl, blkid (util-linux), kmod (modprobe/insmod/depmod), ip, iw, wpa_supplicant, python3
+# Copy uv-hwctl, blkid (util-linux), fsck.fat (dosfstools), kmod (modprobe/insmod/depmod), ip, iw, wpa_supplicant, python3
 copy_elf_with_libs "$WORK_DIR/tools/uv-hwctl" "/usr/local/bin/uv-hwctl"
 copy_elf_with_libs "$(command -v blkid)" "/sbin/blkid"
+if command -v fsck.fat >/dev/null 2>&1; then
+    copy_elf_with_libs "$(command -v fsck.fat)" "/sbin/fsck.fat"
+    ln -sf /sbin/fsck.fat "$ROOT/sbin/dosfsck"
+fi
+if command -v fsck.exfat >/dev/null 2>&1; then
+    copy_elf_with_libs "$(command -v fsck.exfat)" "/sbin/fsck.exfat"
+fi
 copy_elf_with_libs "$(command -v kmod)" "/bin/kmod"
 for klink in insmod rmmod lsmod modprobe modinfo depmod; do
     ln -sf /bin/kmod "$ROOT/sbin/$klink"

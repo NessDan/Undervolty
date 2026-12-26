@@ -28,16 +28,20 @@ from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
 from undervolty_platform import (
     HardwareBackend,
     check_uefi_bios_reboot_supported,
+    clear_control_commands,
     get_kernel_lockdown_mode,
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
+    read_auto_resume_status,
     reboot_to_uefi_bios,
+    write_control_command,
 )
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 from undervolty_transfer import (
     build_uvprofile_object,
     export_all_usb_artifacts,
     get_vendor_bios_guide,
+    load_state_resilient,
     save_atomic_fsync,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -61,14 +65,7 @@ class ControlCenterContext:
         self._tel_cache_ts: float = 0.0
 
     def read_state(self) -> Optional[Dict[str, Any]]:
-        path = os.path.join(self.data_root, "state", "state.json")
-        if not os.path.isfile(path):
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
+        return load_state_resilient(self.data_root, repair=False)
 
     def get_status_payload(self) -> Dict[str, Any]:
         st = self.read_state()
@@ -98,6 +95,8 @@ class ControlCenterContext:
             (self.runner_proc is not None and self.runner_proc.poll() is None)
             or is_orchestrator_running(self.data_root)
         )
+        auto_resume = read_auto_resume_status(self.data_root)
+        usb_writable = bool(os.path.isdir(self.data_root) and os.access(self.data_root, os.W_OK))
         exports = (st or {}).get("exports") or {}
         return {
             "ok": True,
@@ -107,6 +106,8 @@ class ControlCenterContext:
             "lanIp": get_primary_lan_ip() or "",
             "interfaces": [{"iface": i, "ip": ip} for i, ip in list_ipv4_addresses()],
             "runnerAlive": runner_alive,
+            "autoResume": auto_resume,
+            "usbWritable": usb_writable,
             "uefiBiosRebootSupported": check_uefi_bios_reboot_supported(),
             "nvmeMountedCount": self._count_mounted_nvme(),
             "kernelLockdown": get_kernel_lockdown_mode(),
@@ -171,13 +172,11 @@ class ControlCenterContext:
 
     def handle_action(self, body: Dict[str, Any]) -> Dict[str, Any]:
         action = str(body.get("action", "")).lower().strip()
-        cmd_path = os.path.join(self.data_root, "control", "command.json")
-        os.makedirs(os.path.dirname(cmd_path), exist_ok=True)
 
         with self.lock:
             if action in ("pause", "abort"):
-                save_atomic_fsync(cmd_path, json.dumps({"action": action, "utc": utc_now_iso()}).encode("utf-8"))
-                return {"ok": True, "action": action, "message": f"Queued '{action}' command."}
+                written = write_control_command(self.data_root, action)
+                return {"ok": True, "action": action, "message": f"Queued '{action}' command.", "path": written}
 
             if action == "reset_co":
                 if self.backend:
@@ -189,12 +188,11 @@ class ControlCenterContext:
                 if (self.runner_proc is not None and self.runner_proc.poll() is None) or is_orchestrator_running(self.data_root):
                     return {"ok": False, "error": "ALREADY_RUNNING", "message": "A tuning run is already active."}
                 # Clear any stale pause/abort command before launching a new/resumed run
-                if os.path.isfile(cmd_path):
-                    try:
-                        os.unlink(cmd_path)
-                    except OSError:
-                        pass
+                clear_control_commands(self.data_root)
+                st_cur = self.read_state()
                 profile = str(body.get("profile") or "Standard")
+                if action == "resume" and st_cur and st_cur.get("profileName") in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
+                    profile = str(st_cur["profileName"])
                 if profile not in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
                     profile = "Standard"
                 cmd = [sys.executable, self.orchestrator_script, "--data-root", self.data_root, "--profile", profile]
@@ -289,6 +287,21 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     </div>
   </div>
 
+  <div class="card" id="autoResumeBanner" style="display:none;border-color:#38bdf8;background:#0f2338;">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+      <div>
+        <div id="autoResumeTitle" style="font-weight:700;color:#7dd3fc;">Auto-resuming interrupted run...</div>
+        <div style="font-size:13px;color:#cbd5e1;margin-top:2px;">Tap Cancel Auto-Resume to hold safe CO=0 and stay paused.</div>
+      </div>
+      <button class="primary" onclick="act('pause')">Cancel Auto-Resume</button>
+    </div>
+  </div>
+
+  <div class="card" id="roWarnBanner" style="display:none;border-color:#f59e0b;background:#2a1f0d;">
+    <div style="font-weight:700;color:#fcd34d;margin-bottom:4px;">USB Persistence Partition Is Read-Only</div>
+    <div style="font-size:13px;color:#fde68a;">The USB filesystem mounted read-only after an unclean shutdown. Reboot once so automatic <code>fsck.fat</code> repairs it, or inspect the drive on Windows.</div>
+  </div>
+
   <div class="card">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
       <div>
@@ -310,15 +323,15 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 
   <div class="card">
     <div class="btns">
-      <select id="profSel">
+      <select id="profSel" onchange="userPickedProf=true">
         <option value="Express">Express (~25m)</option>
         <option value="Standard" selected>Standard (~2h)</option>
         <option value="Overnight">Overnight (~8h)</option>
         <option value="FullWeek">FullWeek</option>
       </select>
-      <button class="primary" onclick="act('start',true)">Start Fresh</button>
-      <button onclick="act('resume')">Resume</button>
-      <button onclick="act('pause')">Pause Run</button>
+      <button id="btnResume" class="primary" style="display:none;" onclick="act('resume')">Resume Run</button>
+      <button id="btnStartFresh" class="primary" onclick="startFreshGuarded()">Start Tuning Run</button>
+      <button id="btnPause" style="display:none;" onclick="act('pause')">Pause Run</button>
       <button onclick="act('ram_gate')">RAM/EXPO Gate</button>
       <button onclick="act('bench_ab')">A/B Bench</button>
       <button onclick="act('reset_co')">Reset CO=0</button>
@@ -356,6 +369,84 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 <script>
 let CSRF = {json.dumps(ctx.csrf_token)};
 let pollFailures = 0;
+let lastState = null;
+let userPickedProf = false;
+function startFreshGuarded() {{
+  if (lastState && (lastState.status === 'PAUSED' || lastState.status === 'RUNNING')) {{
+    const pct = Number((lastState.progress && lastState.progress.percentComplete) || 0).toFixed(0);
+    const prof = lastState.profileName || 'existing';
+    if (!confirm('Start over from 0% and overwrite your existing ' + pct + '% ' + prof + ' progress?')) return;
+  }} else if (lastState && lastState.status === 'COMPLETED') {{
+    if (!confirm('Start a new run and overwrite the completed tune on this USB drive?')) return;
+  }}
+  act('start', true);
+}}
+function updateActionButtons(d) {{
+  const st = d.state || null;
+  const ar = d.autoResume || null;
+  const alive = Boolean(d.runnerAlive);
+  const btnRes = document.getElementById('btnResume');
+  const btnStart = document.getElementById('btnStartFresh');
+  const btnPause = document.getElementById('btnPause');
+  const profSel = document.getElementById('profSel');
+  const arBanner = document.getElementById('autoResumeBanner');
+  const arTitle = document.getElementById('autoResumeTitle');
+  const roBanner = document.getElementById('roWarnBanner');
+
+  roBanner.style.display = (d.usbWritable === false) ? 'block' : 'none';
+
+  if (ar && ar.active) {{
+    const sec = Math.max(1, Math.ceil(Number(ar.remainingSec || 0)));
+    const pct = Number(ar.percentComplete || 0).toFixed(0);
+    arTitle.textContent = 'Auto-resuming ' + (ar.profileName || 'tuning') + ' run (' + pct + '%) in ' + sec + 's...';
+    arBanner.style.display = 'block';
+    btnRes.style.display = 'none';
+    btnStart.style.display = 'none';
+    btnPause.style.display = '';
+    btnPause.className = 'primary';
+    btnPause.textContent = 'Cancel Auto-Resume';
+    profSel.disabled = true;
+    document.getElementById('statusPill').textContent = 'AUTO-RESUMING (' + sec + 's)';
+    return;
+  }}
+  arBanner.style.display = 'none';
+
+  if (alive) {{
+    btnRes.style.display = 'none';
+    btnStart.style.display = 'none';
+    btnPause.style.display = '';
+    btnPause.className = 'primary';
+    btnPause.textContent = 'Pause Run';
+    profSel.disabled = true;
+    return;
+  }}
+
+  profSel.disabled = false;
+  if (st && (st.status === 'PAUSED' || st.status === 'RUNNING')) {{
+    const pct = Number((st.progress && st.progress.percentComplete) || 0).toFixed(0);
+    const prof = st.profileName || 'Standard';
+    if (!userPickedProf && prof) profSel.value = prof;
+    btnRes.style.display = '';
+    btnRes.className = 'primary';
+    btnRes.textContent = 'Resume ' + prof + ' (' + pct + '%)';
+    btnStart.style.display = '';
+    btnStart.className = '';
+    btnStart.textContent = 'Start Over (0%)...';
+    btnPause.style.display = 'none';
+  }} else if (st && st.status === 'COMPLETED') {{
+    btnRes.style.display = 'none';
+    btnStart.style.display = '';
+    btnStart.className = '';
+    btnStart.textContent = 'Start New Run...';
+    btnPause.style.display = 'none';
+  }} else {{
+    btnRes.style.display = 'none';
+    btnStart.style.display = '';
+    btnStart.className = 'primary';
+    btnStart.textContent = 'Start Tuning Run';
+    btnPause.style.display = 'none';
+  }}
+}}
 async function act(action, fresh=false) {{
   const el = document.getElementById('msgLine');
   el.textContent = 'Sending ' + action + '...';
@@ -460,6 +551,7 @@ async function poll() {{
     document.getElementById('kpiSmca').textContent = String(t.smcaEvents || 0);
 
     const st = d.state;
+    lastState = st || null;
     if (st) {{
       document.getElementById('statusPill').textContent = st.status || 'IDLE';
       const pct = (st.progress && st.progress.percentComplete) || 0;
@@ -498,7 +590,10 @@ async function poll() {{
         qrWrap.style.display = 'none';
         qrImg.dataset.qrKey = '';
       }}
+    }} else {{
+      document.getElementById('statusPill').textContent = 'IDLE';
     }}
+    updateActionButtons(d);
   }} catch (e) {{
     pollFailures += 1;
     if (pollFailures >= 2) {{
@@ -693,8 +788,12 @@ def make_handler(ctx: ControlCenterContext):
                 self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"INVALID_JSON"}')
                 return
 
-            res = ctx.handle_action(body if isinstance(body, dict) else {})
-            self._send(200 if res.get("ok") else 400, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+            try:
+                res = ctx.handle_action(body if isinstance(body, dict) else {})
+                self._send(200 if res.get("ok") else 400, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+            except Exception as exc:
+                err_payload = {"ok": False, "error": "ACTION_ERROR", "message": str(exc)}
+                self._send(500, "application/json; charset=utf-8", json.dumps(err_payload).encode("utf-8"))
 
     return Handler
 

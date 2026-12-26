@@ -22,13 +22,22 @@ from undervolty_platform import (
     HardwareWatchdog,
     OrchestratorLock,
     SimHardwareBackend,
+    clear_auto_resume_status,
+    clear_control_commands,
     pin_to_housekeeping_cpu,
+    read_control_command,
     read_pstore_crash_logs,
+    write_auto_resume_status,
 )
 from undervolty_transfer import (
+    clear_precommit_slot,
     export_all_usb_artifacts,
+    load_state_resilient,
+    read_precommit_slot,
     save_atomic_fsync,
+    save_state_dual_fsync,
     utc_now_iso,
+    write_precommit_slot,
 )
 
 PROFILES: Dict[str, Dict[str, Any]] = {
@@ -522,21 +531,22 @@ class UndervoltyOrchestrator:
 
     def save_state(self) -> None:
         self.state["updatedUtc"] = utc_now_iso()
-        save_atomic_fsync(self.state_file, json.dumps(self.state, indent=2).encode("utf-8"))
+        sync_fs = not isinstance(self.backend, SimHardwareBackend)
+        save_state_dual_fsync(
+            self.state_file,
+            json.dumps(self.state, indent=2).encode("utf-8"),
+            sync_fs=sync_fs,
+        )
 
     def load_state(self) -> Optional[Dict[str, Any]]:
-        if not os.path.isfile(self.state_file):
-            return None
-        try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
+        return load_state_resilient(self.data_root, repair=True)
 
     def write_precommit(self, phase: str, core: Optional[int], offset: Optional[int],
                         workload: str, extra: Optional[Dict[str, Any]] = None) -> None:
-        """Persist crash marker to USB with fsync BEFORE applying risky SMU CO offset."""
+        """Persist fixed-sector in-place crash marker to USB with fsync + syncfs BEFORE applying
+        risky SMU CO offsets. Never rewrites state.json right before a crash-prone probe."""
         marker = {
+            "active": True,
             "writtenUtc": utc_now_iso(),
             "phase": phase,
             "core": core,
@@ -544,49 +554,40 @@ class UndervoltyOrchestrator:
             "workload": workload,
             "extra": extra or {},
         }
-        save_atomic_fsync(self.precommit_file, json.dumps(marker, indent=2).encode("utf-8"))
+        is_sim = isinstance(self.backend, SimHardwareBackend)
+        write_precommit_slot(
+            self.precommit_file,
+            marker,
+            sync_fs=not is_sim,
+            settle_sec=(0.05 if not is_sim else 0.0),
+        )
         self.state["activeTest"] = marker
-        self.save_state()
 
-    def clear_precommit(self) -> None:
-        if os.path.exists(self.precommit_file):
-            try:
-                os.unlink(self.precommit_file)
-            except OSError:
-                pass
+    def clear_precommit(self, unlink: bool = False) -> None:
+        clear_precommit_slot(self.precommit_file, unlink=unlink)
         if self.state:
             self.state["activeTest"] = None
 
     def check_control_commands(self) -> None:
         if self.watchdog:
             self.watchdog.ping()
-        if not os.path.isfile(self.cmd_file):
-            return
-        try:
-            with open(self.cmd_file, "r", encoding="utf-8") as f:
-                cmd = json.load(f)
-        except Exception:
+        cmd = read_control_command(self.data_root)
+        if not cmd:
             return
         action = str(cmd.get("action", "")).lower()
         if action in ("pause", "stop"):
-            try:
-                os.unlink(self.cmd_file)
-            except OSError:
-                pass
+            clear_control_commands(self.data_root)
             self.backend.reset_co()
-            self.clear_precommit()
+            self.clear_precommit(unlink=True)
             self.state["status"] = "PAUSED"
             self.state["progress"]["activeStageLabel"] = "Paused by user (SMU held at safe CO=0)"
             self.save_state()
             self.log("Run paused by user control command; SMU reset to CO=0.")
             raise PauseRequested()
         if action == "abort":
-            try:
-                os.unlink(self.cmd_file)
-            except OSError:
-                pass
+            clear_control_commands(self.data_root)
             self.backend.reset_co()
-            self.clear_precommit()
+            self.clear_precommit(unlink=True)
             self.state["status"] = "ABORTED_USER"
             self.state["abortReason"] = "Aborted by user."
             self.save_state()
@@ -785,14 +786,10 @@ class UndervoltyOrchestrator:
         return True
 
     def _recover_from_precommit_crash(self) -> Optional[Dict[str, Any]]:
-        """Detect an uncommitted USB pre-commit marker after an unexpected crash reboot."""
-        if not os.path.isfile(self.precommit_file):
-            return None
-        try:
-            with open(self.precommit_file, "r", encoding="utf-8") as f:
-                marker = json.load(f)
-        except Exception:
-            self.clear_precommit()
+        """Detect an active uncommitted USB pre-commit marker after an unexpected crash reboot."""
+        marker = read_precommit_slot(self.precommit_file)
+        if marker is None:
+            self.clear_precommit(unlink=True)
             return None
 
         pstore = read_pstore_crash_logs(clear=True)
@@ -858,7 +855,7 @@ class UndervoltyOrchestrator:
 
         self.backend.reset_co()
         self.backend.reset_cs()
-        self.clear_precommit()
+        self.clear_precommit(unlink=True)
         self.log(f"CRASH RECOVERED from USB pre-commit marker: phase={phase} core={core} co={offset} workload={workload}")
         self.save_state()
         return event
@@ -883,11 +880,7 @@ class UndervoltyOrchestrator:
     # ------------------------------------------------------------------
 
     def _clear_stale_control_cmd(self) -> None:
-        if os.path.isfile(self.cmd_file):
-            try:
-                os.unlink(self.cmd_file)
-            except OSError:
-                pass
+        clear_control_commands(self.data_root)
 
     def run_ram_gate_only(self) -> Dict[str, Any]:
         """Standalone DDR5/EXPO/IMC stability verification at stock CO=0."""
@@ -952,11 +945,89 @@ class UndervoltyOrchestrator:
     # Full 8-Phase Tuning State Machine
     # ------------------------------------------------------------------
 
+    def run_boot_auto_resume(self, delay_sec: float = 5.0) -> Optional[Dict[str, Any]]:
+        """Automatically resume an interrupted RUNNING tune after a visible, cancellable
+        countdown on boot (Monitor TUI + Phone Web UI both display live remaining seconds)."""
+        existing = self.load_state()
+        marker = read_precommit_slot(self.precommit_file)
+        if not existing:
+            return None
+        st_val = str(existing.get("status", ""))
+        should_resume = (st_val == "RUNNING") or (marker is not None and st_val in ("RUNNING", "PAUSED"))
+        if not should_resume:
+            return None
+
+        if not self.run_lock.acquire():
+            return None
+        pin_to_housekeeping_cpu()
+        self._clear_stale_control_cmd()
+        try:
+            try:
+                self.backend.reset_co()
+            except Exception:
+                pass
+            wait_s = max(0.0, float(delay_sec))
+            deadline = time.monotonic() + wait_s
+            prof_name = str(existing.get("profileName") or self.profile_name)
+            phase_name = str(existing.get("currentPhase") or "")
+            pct_val = float((existing.get("progress") or {}).get("percentComplete", 0.0))
+            self.log(f"Boot auto-resume armed for {prof_name} ({phase_name}, {pct_val:.1f}%) in {wait_s:.1f}s...")
+
+            while True:
+                rem = max(0.0, deadline - time.monotonic())
+                write_auto_resume_status(
+                    self.data_root,
+                    {
+                        "active": True,
+                        "remainingSec": round(rem, 1),
+                        "totalDelaySec": wait_s,
+                        "expiresEpoch": time.time() + rem,
+                        "profileName": prof_name,
+                        "currentPhase": phase_name,
+                        "percentComplete": pct_val,
+                        "crashMarkerPresent": marker is not None,
+                    },
+                )
+                cmd = read_control_command(self.data_root)
+                if cmd and str(cmd.get("action", "")).lower() in ("pause", "stop", "abort"):
+                    act = str(cmd.get("action", "")).lower()
+                    clear_control_commands(self.data_root)
+                    clear_auto_resume_status(self.data_root)
+                    self.state = existing
+                    try:
+                        self.backend.reset_co()
+                    except Exception:
+                        pass
+                    self.state["status"] = "ABORTED_USER" if act == "abort" else "PAUSED"
+                    self.state.setdefault("progress", {})["activeStageLabel"] = (
+                        "Auto-resume cancelled by user (SMU held at safe CO=0)"
+                    )
+                    self.save_state()
+                    self.log(f"Boot auto-resume cancelled by user ({act}); holding safe CO=0.")
+                    return self.state
+                if rem <= 0.0:
+                    break
+                time.sleep(min(0.2, rem))
+
+            clear_auto_resume_status(self.data_root)
+            self.log("Boot auto-resume countdown complete — resuming interrupted run automatically.")
+            return self._run_locked(fresh=False)
+        finally:
+            clear_auto_resume_status(self.data_root)
+            self.run_lock.release()
+
     def run(self, fresh: bool = False) -> Dict[str, Any]:
         if not self.run_lock.acquire():
             raise RuntimeError("Another Undervolty orchestrator instance is already running.")
+        try:
+            return self._run_locked(fresh=fresh)
+        finally:
+            self.run_lock.release()
+
+    def _run_locked(self, fresh: bool = False) -> Dict[str, Any]:
         pin_to_housekeeping_cpu()
         self._clear_stale_control_cmd()
+        clear_auto_resume_status(self.data_root)
         if self.watchdog:
             self.watchdog.arm()
 
@@ -977,7 +1048,7 @@ class UndervoltyOrchestrator:
                 self.log(f"Resuming existing run (profile={self.profile_name}, phase={self.state.get('currentPhase')})")
                 self._recover_from_precommit_crash()
             else:
-                self.clear_precommit()
+                self.clear_precommit(unlink=True)
                 self.state = self._init_fresh_state(hw_info)
                 self.save_state()
                 self.log(f"Started fresh Undervolty USB run (profile={self.profile_name}, cpu={self.state['hardware']['cpuName']})")
@@ -1018,14 +1089,14 @@ class UndervoltyOrchestrator:
             return self.state
         finally:
             try:
-                # Never leave aggressive test CO active when exiting/pausing on USB appliance
+                # Never leave aggressive test CO active or stale pre-commit marker on non-RUNNING exit
                 if self.state.get("status") != "RUNNING":
+                    self.clear_precommit(unlink=True)
                     self.backend.reset_co()
             except Exception:
                 pass
             if self.watchdog:
                 self.watchdog.disarm()
-            self.run_lock.release()
 
     def _phase0_baseline(self) -> None:
         self._set_progress("Phase0_Baseline", 4.0, "Phase 0: Pre-Flight DDR5/EXPO Gate & Stock Baseline (CO=0)")
@@ -1845,6 +1916,8 @@ def main() -> int:
     parser.add_argument("--data-root", default="/mnt/usb/undervolty", help="Writable USB persistence path")
     parser.add_argument("--profile", default="Standard", choices=list(PROFILES.keys()))
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--boot-auto-resume", action="store_true", help="Auto-resume an interrupted RUNNING tune after --delay-sec")
+    parser.add_argument("--delay-sec", type=float, default=5.0, help="Countdown seconds before boot auto-resume (default 5.0)")
     parser.add_argument("--ram-gate-only", action="store_true")
     parser.add_argument("--benchmark-ab-only", action="store_true")
     parser.add_argument("--simulate", action="store_true", help="Use in-process Python hardware simulator")
@@ -1876,6 +1949,14 @@ def main() -> int:
         res = orch.run_benchmark_ab_only()
         print(json.dumps(res, indent=2))
         return 0
+
+    if args.boot_auto_resume:
+        st_auto = orch.run_boot_auto_resume(delay_sec=args.delay_sec)
+        if st_auto is None:
+            print(json.dumps({"ok": True, "autoResumed": False, "status": "IDLE"}))
+            return 0
+        print(json.dumps({"ok": st_auto.get("status") in ("COMPLETED", "PAUSED"), "autoResumed": True, "status": st_auto.get("status")}, indent=2))
+        return 0 if st_auto.get("status") in ("COMPLETED", "PAUSED") else 1
 
     st = orch.run(fresh=args.fresh)
     print(json.dumps({"ok": st.get("status") == "COMPLETED", "status": st.get("status"), "exports": st.get("exports", {})}, indent=2))

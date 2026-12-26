@@ -101,6 +101,21 @@ mount_usb_candidate() {
     case "$dev" in
         /dev/nvme*) return 1 ;;
     esac
+    # Self-heal dirty/interrupted FAT32/exFAT metadata from a hard silicon reset BEFORE mounting
+    # so Linux vfat never hits fat_fs_error() -> errors=remount-ro!
+    fsinfo=$(blkid "$dev" 2>/dev/null || true)
+    case "$fsinfo" in
+        *TYPE=\"vfat\"*|*TYPE=\"FAT*)
+            if [ -x /sbin/fsck.fat ]; then
+                /sbin/fsck.fat -a -w "$dev" >/tmp/uv_fsck.log 2>&1 || true
+            fi
+            ;;
+        *TYPE=\"exfat\"*|*TYPE=\"EXFAT*)
+            if [ -x /sbin/fsck.exfat ]; then
+                /sbin/fsck.exfat -p "$dev" >/tmp/uv_fsck.log 2>&1 || true
+            fi
+            ;;
+    esac
     if busybox mount -t exfat -o rw,noatime "$dev" /mnt/usb 2>/tmp/uv_mount.err || \
        busybox mount -t vfat -o rw,flush,noatime,umask=000 "$dev" /mnt/usb 2>>/tmp/uv_mount.err; then
         if mkdir -p /mnt/usb/undervolty/state /mnt/usb/undervolty/profiles /mnt/usb/undervolty/exports /mnt/usb/undervolty/reports /mnt/usb/undervolty/logs /mnt/usb/undervolty/tools 2>/tmp/uv_mount.err && \
@@ -231,8 +246,11 @@ python3 /opt/undervolty/app/undervolty_web.py \
     --orchestrator /opt/undervolty/app/undervolty_orchestrator.py \
     >"$DATA_ROOT/logs/web.log" 2>&1 &
 
-# Crash-reboot recovery banner if an uncommitted pre-commit marker survived a hard reboot
-if [ -f "$DATA_ROOT/state/precommit_marker.json" ]; then
+# Crash-reboot recovery banner if an active uncommitted pre-commit marker survived a hard reboot
+if [ -f "$DATA_ROOT/state/precommit_marker.json" ] && \
+   (grep -q '"active"[[:space:]]*:[[:space:]]*true' "$DATA_ROOT/state/precommit_marker.json" 2>/dev/null || \
+    (grep -q '"writtenUtc"' "$DATA_ROOT/state/precommit_marker.json" 2>/dev/null && \
+     ! grep -q '"active"[[:space:]]*:[[:space:]]*false' "$DATA_ROOT/state/precommit_marker.json" 2>/dev/null)); then
     echo "================================================================"
     echo "[init] CRASH RECOVERY: Uncommitted USB pre-commit marker detected!"
     echo "[init]   Marker: $DATA_ROOT/state/precommit_marker.json"
@@ -241,14 +259,15 @@ if [ -f "$DATA_ROOT/state/precommit_marker.json" ]; then
     echo "================================================================"
 fi
 
-# Automatic Crash-Reboot Recovery: if state.json was RUNNING before reboot, resume automatically!
-if [ -f "$DATA_ROOT/state/state.json" ]; then
-    if grep -q '"status"[[:space:]]*:[[:space:]]*"RUNNING"' "$DATA_ROOT/state/state.json" 2>/dev/null; then
-        echo "[init] Active tuning run detected on USB — auto-resuming after 5s boot settle..."
-        (sleep 5; python3 /opt/undervolty/app/undervolty_orchestrator.py --data-root "$DATA_ROOT" --hwctl /usr/local/bin/uv-hwctl) \
-            >>"$DATA_ROOT/logs/boot_resume.log" 2>&1 &
-    fi
-fi
+# Coordinated 5-second Boot Auto-Resume: checks state.json + state.bak.json resiliently,
+# shows live 5s countdown on both Monitor TUI & Phone Web UI (cancellable via [P] / Pause),
+# recovers pre-commit crash markers, and resumes automatically unattended!
+python3 /opt/undervolty/app/undervolty_orchestrator.py \
+    --data-root "$DATA_ROOT" \
+    --hwctl /usr/local/bin/uv-hwctl \
+    --boot-auto-resume \
+    --delay-sec 5 \
+    >>"$DATA_ROOT/logs/boot_resume.log" 2>&1 &
 
 # Launch interactive Monitor TUI on main console, with shell fallback on exit
 while true; do

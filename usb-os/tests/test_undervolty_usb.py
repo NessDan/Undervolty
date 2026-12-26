@@ -59,6 +59,7 @@ from undervolty_platform import (
     SimHardwareBackend,
     YCRUNCHER_ERROR_RE,
     build_ycruncher_stress_cfg,
+    clear_control_commands,
     clear_immutable_flag,
     find_stress_binaries,
     get_all_online_cpus,
@@ -66,13 +67,19 @@ from undervolty_platform import (
     get_kernel_lockdown_mode,
     is_orchestrator_running,
     parse_cpulist,
+    read_auto_resume_status,
+    read_control_command,
+    write_control_command,
 )
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_ansi_halfblock, render_svg
 from undervolty_transfer import (
+    PRECOMMIT_SLOT_BYTES,
     build_uvprofile_object,
     decode_uv1_transfer_code,
     encode_uv1_transfer_code,
     export_all_usb_artifacts,
+    load_state_resilient,
+    read_precommit_slot,
     save_atomic_fsync,
 )
 from undervolty_tui import render_dashboard_frame
@@ -1190,6 +1197,133 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             self.assertEqual(st_trip["status"], "ABORTED_THERMAL_LIMIT")
             self.assertIn("100.0C", st_trip["abortReason"])
             self.assertIn("TjMax 95.0C", st_trip["abortReason"])
+
+    def test_resilient_state_backup_fixed_precommit_and_boot_auto_resume(self) -> None:
+        """Verify state.bak.json self-heal, fixed-1024B precommit slot (without rewriting state.json),
+        5s boot auto-resume completion + mid-countdown cancellation, RAM IPC EROFS fallback, & UI banners."""
+        # 1. Dual state.json + state.bak.json self-healing & fixed-slot precommit
+        with tempfile.TemporaryDirectory(prefix="uv-test-resil-") as td:
+            sim = SimHardwareBackend(
+                true_limits=[-24, -22, -26, -20],
+                hard_crash_core=1,
+                hard_crash_at_or_below=-20,
+            )
+            orch1 = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            with self.assertRaises(SystemError):
+                orch1.run(fresh=True)
+
+            state_p = os.path.join(td, "state", "state.json")
+            bak_p = os.path.join(td, "state", "state.bak.json")
+            pre_p = os.path.join(td, "state", "precommit_marker.json")
+            self.assertTrue(os.path.isfile(state_p))
+            self.assertTrue(os.path.isfile(bak_p))
+            self.assertEqual(os.path.getsize(pre_p), PRECOMMIT_SLOT_BYTES)
+            marker = read_precommit_slot(pre_p)
+            self.assertIsNotNone(marker)
+            self.assertTrue(marker.get("active"))
+
+            # Simulate FAT32 crash corruption of state.json -> load_state_resilient heals from state.bak.json!
+            with open(state_p, "wb") as f:
+                f.write(b"\x00\x00CORRUPTED_FAT_CLUSTER")
+            healed = load_state_resilient(td, repair=True)
+            self.assertIsNotNone(healed)
+            self.assertEqual(healed["status"], "RUNNING")
+            with open(state_p, "r", encoding="utf-8") as f:
+                repaired = json.load(f)
+            self.assertEqual(repaired["status"], "RUNNING")
+
+            # Verify write_precommit does NOT rewrite state.json on disk
+            mtime_before = os.stat(state_p).st_mtime_ns
+            orch1.write_precommit("Phase4_DeepIsolated", 1, -20, "ycruncher_kizuna")
+            self.assertEqual(os.stat(state_p).st_mtime_ns, mtime_before)
+            self.assertEqual(os.path.getsize(pre_p), PRECOMMIT_SLOT_BYTES)
+
+            # 2. Boot auto-resume countdown completes and finishes the crashed run automatically!
+            orch2 = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            res_auto = orch2.run_boot_auto_resume(delay_sec=0.25)
+            self.assertIsNotNone(res_auto)
+            self.assertEqual(res_auto["status"], "COMPLETED")
+            self.assertIsNone(read_auto_resume_status(td))
+            self.assertFalse(os.path.exists(pre_p))
+
+        # 3. Boot auto-resume countdown cancelled mid-countdown via pause command -> PAUSED at safe CO=0
+        with tempfile.TemporaryDirectory(prefix="uv-test-ar-cancel-") as td:
+            sim_c = SimHardwareBackend(true_limits=[-24, -22], hard_crash_core=-1)
+            orch_c = UndervoltyOrchestrator(data_root=td, backend=sim_c, profile_name="SelfTest", use_watchdog=False)
+            st_c = orch_c._init_fresh_state(sim_c.info())
+            st_c["status"] = "RUNNING"
+            st_c["progress"]["percentComplete"] = 55.0
+            orch_c.state = st_c
+            orch_c.save_state()
+
+            seen_active: list[dict] = []
+            def _cancel_mid_countdown() -> None:
+                for _ in range(30):
+                    ar = read_auto_resume_status(td)
+                    if ar and ar.get("active"):
+                        seen_active.append(ar)
+                        write_control_command(td, "pause")
+                        return
+                    time.sleep(0.05)
+
+            t = threading.Thread(target=_cancel_mid_countdown, daemon=True)
+            t.start()
+            res_cancel = orch_c.run_boot_auto_resume(delay_sec=2.0)
+            t.join(timeout=5.0)
+            self.assertTrue(seen_active, "Expected live auto_resume.json status during countdown")
+            self.assertIsNotNone(res_cancel)
+            self.assertEqual(res_cancel["status"], "PAUSED")
+            self.assertIsNone(read_auto_resume_status(td))
+
+            # TUI renders visible auto-resume banner when active
+            tui_ar = render_dashboard_frame(td, sim_c.info(), {}, st_c, 8484, auto_resume=seen_active[0])
+            self.assertIn("AUTO-RESUMING", tui_ar)
+            self.assertIn("Press [P] to cancel", tui_ar)
+
+            # Web UI exposes autoResumeBanner, btnResume, startFreshGuarded, and handles EROFS IPC fallback cleanly
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                    html_spa = r.read().decode("utf-8")
+                self.assertIn("autoResumeBanner", html_spa)
+                self.assertIn("btnResume", html_spa)
+                self.assertIn("startFreshGuarded", html_spa)
+                self.assertIn("roWarnBanner", html_spa)
+
+                with urllib.request.urlopen(f"{base}/api/status", timeout=5) as r:
+                    st_api = json.loads(r.read().decode("utf-8"))
+                self.assertIn("autoResume", st_api)
+                self.assertIn("usbWritable", st_api)
+                csrf = st_api["csrfToken"]
+
+                # Simulate EROFS on primary control path -> write_control_command falls back to RAM IPC!
+                orig_makedirs = os.makedirs
+                def _ro_makedirs(p, exist_ok=False):
+                    if p.startswith(os.path.join(os.path.abspath(td), "control")):
+                        raise OSError(errno.EROFS, "Read-only file system")
+                    return orig_makedirs(p, exist_ok=exist_ok)
+
+                with mock.patch("undervolty_platform.os.makedirs", side_effect=_ro_makedirs):
+                    req_p = urllib.request.Request(
+                        f"{base}/api/action",
+                        data=b'{"action":"pause"}',
+                        headers={"Content-Type": "application/json", "X-Undervolty-Csrf": csrf, "Origin": base},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_p, timeout=5) as r:
+                        res_p = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(res_p["ok"])
+                cmd_read = read_control_command(td)
+                self.assertIsNotNone(cmd_read)
+                self.assertEqual(cmd_read["action"], "pause")
+                clear_control_commands(td)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

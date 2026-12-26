@@ -23,14 +23,18 @@ from typing import Any, Dict, List, Optional
 from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
 from undervolty_platform import (
     HardwareBackend,
+    clear_control_commands,
     get_kernel_lockdown_mode,
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
+    read_auto_resume_status,
     reboot_to_uefi_bios,
+    write_control_command,
 )
 from undervolty_qr import encode_qr, render_ansi_halfblock
 from undervolty_transfer import (
     export_all_usb_artifacts,
+    load_state_resilient,
     save_atomic_fsync,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -79,6 +83,7 @@ def render_dashboard_frame(
     selected_profile: str = "Standard",
     kernel_lockdown: Optional[str] = None,
     smu_present: Optional[bool] = None,
+    auto_resume: Optional[Dict[str, Any]] = None,
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -146,6 +151,15 @@ def render_dashboard_frame(
         "",
     ])
 
+    if auto_resume and auto_resume.get("active"):
+        rem_s = max(1, int(round(float(auto_resume.get("remainingSec") or 0.0))))
+        ar_prof = auto_resume.get("profileName") or "tuning"
+        ar_pct = float(auto_resume.get("percentComplete") or 0.0)
+        lines.extend([
+            f" {ANSI_BOLD}{ANSI_YELLOW}⚡ AUTO-RESUMING {ar_prof} run ({ar_pct:.1f}%) in {rem_s}s...  Press [P] to cancel & pause at CO=0{ANSI_RESET}",
+            "",
+        ])
+
     if state:
         st_lbl = state.get("status", "IDLE")
         prog = state.get("progress") or {}
@@ -192,8 +206,9 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
 
     if once:
         tel = backend.telemetry() if backend else {}
-        st = _read_json(os.path.join(data_root, "state", "state.json"))
-        print(render_dashboard_frame(data_root, hw_info, tel, st, port))
+        st = load_state_resilient(data_root, repair=False)
+        ar = read_auto_resume_status(data_root)
+        print(render_dashboard_frame(data_root, hw_info, tel, st, port, auto_resume=ar))
         return 0
 
     fd = sys.stdin.fileno()
@@ -203,6 +218,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
     profile_idx = 1  # Standard
     confirm_bios_until = 0.0
+    confirm_fresh_until = 0.0
     status_msg = "USB persistence ready at " + data_root
 
     def _is_running() -> bool:
@@ -213,12 +229,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
         if _is_running():
             status_msg = "Orchestrator already running!"
             return
-        cmd_p = os.path.join(data_root, "control", "command.json")
-        if os.path.isfile(cmd_p):
-            try:
-                os.unlink(cmd_p)
-            except OSError:
-                pass
+        clear_control_commands(data_root)
         cmd = [sys.executable, orchestrator_script, "--data-root", data_root, "--hwctl", hwctl_bin] + extra_args
         runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         status_msg = f"Launched orchestrator (pid {runner_proc.pid})"
@@ -228,16 +239,19 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             tty.setcbreak(fd)
         while True:
             tel = backend.telemetry() if backend else {}
-            st = _read_json(os.path.join(data_root, "state", "state.json"))
+            st = load_state_resilient(data_root, repair=False)
+            ar = read_auto_resume_status(data_root)
             sys.stdout.write(
                 render_dashboard_frame(
                     data_root, hw_info, tel, st, port, status_msg, qr_mode,
                     selected_profile=profile_choices[profile_idx],
+                    auto_resume=ar,
                 )
             )
             sys.stdout.flush()
 
-            rlist, _, _ = select.select([sys.stdin], [], [], 2.0)
+            wait_sec = 0.5 if (ar and ar.get("active")) else 2.0
+            rlist, _, _ = select.select([sys.stdin], [], [], wait_sec)
             if not rlist:
                 continue
             ch = sys.stdin.read(1).lower()
@@ -249,6 +263,8 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                 time.sleep(2.0)
                 continue
             confirm_bios_until = 0.0
+            if ch != "s":
+                confirm_fresh_until = 0.0
 
             if ch == "q":
                 qr_mode = not qr_mode
@@ -256,16 +272,28 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                 profile_idx = (profile_idx + 1) % len(profile_choices)
                 status_msg = f"Selected tuning profile: {profile_choices[profile_idx]}"
             elif ch == "s":
-                _launch(["--profile", profile_choices[profile_idx], "--fresh"])
+                has_unfinished = bool(st and st.get("status") in ("PAUSED", "RUNNING") and not _is_running())
+                if has_unfinished and time.monotonic() >= confirm_fresh_until:
+                    confirm_fresh_until = time.monotonic() + 8.0
+                    pct_f = float(((st or {}).get("progress") or {}).get("percentComplete", 0.0))
+                    status_msg = (
+                        f"Unfinished {pct_f:.0f}% run exists! Press [P] to RESUME, or press [S] again within 8s to wipe & Start Fresh."
+                    )
+                else:
+                    confirm_fresh_until = 0.0
+                    _launch(["--profile", profile_choices[profile_idx], "--fresh"])
             elif ch == "r":
                 _launch(["--ram-gate-only"])
             elif ch == "b":
                 _launch(["--benchmark-ab-only"])
             elif ch == "p":
-                if _is_running():
-                    cmd_p = os.path.join(data_root, "control", "command.json")
-                    save_atomic_fsync(cmd_p, json.dumps({"action": "pause", "utc": utc_now_iso()}).encode("utf-8"))
-                    status_msg = "Pause requested (SMU resetting safely to CO=0)..."
+                if _is_running() or (ar and ar.get("active")):
+                    write_control_command(data_root, "pause")
+                    status_msg = (
+                        "Cancelling auto-resume (holding safe CO=0)..."
+                        if (ar and ar.get("active"))
+                        else "Pause requested (SMU resetting safely to CO=0)..."
+                    )
                 else:
                     _launch(["--profile", (st or {}).get("profileName", profile_choices[profile_idx])])
             elif ch == "0":

@@ -6,9 +6,11 @@ Housekeeping CPU Pinning, and UEFI Reboot-to-BIOS helper.
 
 from __future__ import annotations
 
+import datetime as dt
 import errno
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -89,6 +91,117 @@ def pin_to_housekeeping_cpu() -> List[int]:
         return [target]
     except Exception:
         return [0]
+
+
+def get_runtime_ipc_dir(data_root: str) -> str:
+    """Return a per-data_root RAM-backed runtime IPC directory (/run/undervolty or tempdir)."""
+    key = hashlib.sha256(os.path.abspath(data_root).encode("utf-8")).hexdigest()[:12]
+    base = "/run/undervolty" if (os.path.isdir("/run") and os.access("/run", os.W_OK)) else os.path.join(tempfile.gettempdir(), "undervolty-ipc")
+    return os.path.join(base, key)
+
+
+def get_control_cmd_paths(data_root: str) -> List[str]:
+    """Return [primary USB path, fallback RAM IPC path] for ephemeral control commands."""
+    primary = os.path.join(os.path.abspath(data_root), "control", "command.json")
+    fallback = os.path.join(get_runtime_ipc_dir(data_root), "command.json")
+    return [primary, fallback]
+
+
+def write_control_command(data_root: str, action: str) -> str:
+    """Queue a pause/abort control command, falling back cleanly to RAM IPC if USB is read-only."""
+    payload = json.dumps({
+        "action": str(action).lower().strip(),
+        "utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    }).encode("utf-8")
+    last_err: Optional[OSError] = None
+    for path in get_control_cmd_paths(data_root):
+        try:
+            parent = os.path.dirname(path)
+            os.makedirs(parent, exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+            return path
+        except OSError as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
+    return get_control_cmd_paths(data_root)[-1]
+
+
+def read_control_command(data_root: str) -> Optional[Dict[str, Any]]:
+    """Read queued pause/abort control command from either USB or RAM IPC fallback."""
+    for path in get_control_cmd_paths(data_root):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict) and obj.get("action"):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def clear_control_commands(data_root: str) -> None:
+    """Clear any queued control commands across both USB and RAM IPC fallback."""
+    for path in get_control_cmd_paths(data_root):
+        if os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _auto_resume_status_path(data_root: str) -> str:
+    return os.path.join(get_runtime_ipc_dir(data_root), "auto_resume.json")
+
+
+def write_auto_resume_status(data_root: str, payload: Dict[str, Any]) -> None:
+    """Publish live boot auto-resume countdown state in RAM (zero USB flash wear)."""
+    path = _auto_resume_status_path(data_root)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(json.dumps(payload).encode("utf-8"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_auto_resume_status(data_root: str) -> Optional[Dict[str, Any]]:
+    """Read active boot auto-resume countdown status from RAM if still live."""
+    path = _auto_resume_status_path(data_root)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict) or not obj.get("active"):
+            return None
+        expires = float(obj.get("expiresEpoch") or 0.0)
+        if expires > 0.0 and time.time() > (expires + 2.0):
+            return None
+        return obj
+    except Exception:
+        return None
+
+
+def clear_auto_resume_status(data_root: str) -> None:
+    path = _auto_resume_status_path(data_root)
+    if os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 class OrchestratorLock:
