@@ -1184,7 +1184,7 @@ static int cmd_bench(int fd, int argc, char **argv)
 		else if (!strcmp(argv[i], "--threads-per-core") && i + 1 < argc) tpc = atoi(argv[++i]);
 	}
 	if (dur_sec < 0.2) dur_sec = 0.2;
-	if (dur_sec > 60.0) dur_sec = 60.0;
+	if (dur_sec > 3600.0) dur_sec = 3600.0;
 	if (tpc < 1) tpc = 1;
 	if (tpc > 2) tpc = 2;
 
@@ -1330,7 +1330,7 @@ static int cmd_pulse(int fd, int argc, char **argv)
 		else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
 	}
 	if (dur_sec < 0.5) dur_sec = 0.5;
-	if (dur_sec > 300.0) dur_sec = 300.0;
+	if (dur_sec > 3600.0) dur_sec = 3600.0;
 
 	memset(&topo, 0, sizeof(topo));
 	if (fd >= 0) ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);

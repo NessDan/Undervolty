@@ -514,6 +514,8 @@ class UndervoltyOrchestrator:
         self.co_max = max(0, min(30, int(co_max)))
         self.stretch_min_ppm = int(stretch_min_ppm)
         self.watchdog = HardwareWatchdog() if use_watchdog else None
+        if hasattr(self.backend, "watchdog"):
+            self.backend.watchdog = self.watchdog
         self.run_lock = OrchestratorLock(self.data_root)
         self.state: Dict[str, Any] = {}
 
@@ -815,10 +817,15 @@ class UndervoltyOrchestrator:
             # Back off active Curve Shaper to 0 first before touching verified per-core CO!
             if not self._reset_phase6_curve_shaper_first(f"hard crash during {workload}", error_type="HARD_CRASH"):
                 soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
+                cores_map = self.state.get("cores", {})
+                prev_all_max = bool(cores_map) and all(
+                    int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0)) >= self.co_max
+                    for c in cores_map.values()
+                )
                 soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
                 soak["cleanSecondsElapsed"] = 0.0
-                if core is not None and str(core) in self.state.get("cores", {}):
-                    c = self.state["cores"][str(core)]
+                if core is not None and str(core) in cores_map:
+                    c = cores_map[str(core)]
                     c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
                     cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
                     if cur_v not in c.get("failedOffsets", []):
@@ -828,30 +835,68 @@ class UndervoltyOrchestrator:
                     c["discoveredFinalCo"] = new_v
                     c["finalRecommendedCo"] = new_v
                 else:
-                    for c in self.state.get("cores", {}).values():
+                    for c in cores_map.values():
                         cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
                         new_v = min(self.co_max, cur_v + 1)
                         c["combinedLimit"] = min(self.co_max, int(c.get("combinedLimit", 0)) + 1)
                         c["discoveredFinalCo"] = new_v
                         c["finalRecommendedCo"] = new_v
+                max_soak_adj = max(12, len(cores_map) * 3)
+                if prev_all_max or int(soak["adjustments"]) >= max_soak_adj:
+                    soak["exhausted"] = True
         elif core is not None and str(core) in self.state.get("cores", {}):
             c = self.state["cores"][str(core)]
             c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
             if offset is not None and int(offset) not in c.get("failedOffsets", []):
                 c.setdefault("failedOffsets", []).append(int(offset))
-            # Apply adaptive backoff so recovery never re-enters the exact crash cliff
+            # Apply adaptive backoff; if offset is ALREADY at or above co_max (+5), mark > co_max so we NEVER bootloop!
             backoff = min(6, 2 + c["hardCrashes"])
             if offset is not None:
-                safe_ceil = min(self.co_max, int(offset) + backoff)
+                safe_ceil = (self.co_max + 1) if int(offset) >= self.co_max else min(self.co_max, int(offset) + backoff)
                 if phase == "Phase4_DeepIsolated":
                     c["deepIsolatedLimit"] = safe_ceil
                 elif phase == "Phase2_BinarySearch":
                     c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
                 elif phase == "Phase5_CombinedValidation":
                     c["combinedLimit"] = safe_ceil
-        elif phase == "Phase5_CombinedValidation" and marker.get("extra", {}).get("curveShaperTier"):
+        elif phase == "Phase5_CombinedValidation" and (marker.get("extra") or {}).get("curveShaperTier"):
             self.state["curveShaper"]["done"] = True
             self.state["curveShaper"]["skippedReason"] = "Backed off after Curve Shaper hard crash"
+        elif phase == "Phase5_CombinedValidation":
+            # All-core Phase 5 combined hard crash (core=None): step back most-aggressive cores by +2
+            # so resume never re-runs the exact same crashing co_map!
+            cores_map = self.state.get("cores", {})
+            raw_co_map = (marker.get("extra") or {}).get("coMap") or {}
+            eff_map: Dict[int, int] = {}
+            for cid, c in cores_map.items():
+                idx = int(cid)
+                v = raw_co_map.get(cid, raw_co_map.get(idx))
+                if v is None:
+                    v = c.get("combinedLimit") if c.get("combinedLimit") is not None else c.get("deepIsolatedLimit", 0)
+                eff_map[idx] = int(v)
+            if eff_map:
+                if all(v >= self.co_max for v in eff_map.values()):
+                    self.state["phase5Exhausted"] = True
+                else:
+                    min_v = min(eff_map.values())
+                    for idx, val in eff_map.items():
+                        new_v = min(self.co_max, val + 2) if val <= min_v + 2 else val
+                        cores_map[str(idx)]["combinedLimit"] = new_v
+
+        # Global 2-strike anti-bootloop fuse: if the exact same (phase, core, offset, workload)
+        # has hard-crashed >= 2 times, abort cleanly at safe CO=0 instead of rebooting forever!
+        same_crashes = sum(
+            1 for e in self.state.get("crashHistory", [])
+            if e.get("type") == "HARD_CRASH"
+            and e.get("phase") == phase
+            and e.get("core") == core
+            and e.get("offset") == offset
+            and e.get("workload") == workload
+        )
+        if same_crashes >= 2:
+            self.state["bootloopTripped"] = (
+                f"Anti-bootloop guard stopped repeated hard crash ({phase}, core={core}, co={offset}, workload={workload})."
+            )
 
         self.backend.reset_co()
         self.backend.reset_cs()
@@ -1047,6 +1092,16 @@ class UndervoltyOrchestrator:
                     self.prof = dict(PROFILES[saved_prof])
                 self.log(f"Resuming existing run (profile={self.profile_name}, phase={self.state.get('currentPhase')})")
                 self._recover_from_precommit_crash()
+                if self.state.get("bootloopTripped"):
+                    self.backend.reset_co()
+                    self.backend.reset_cs()
+                    self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
+                    self.state["abortCategory"] = "BOOTLOOP_GUARD"
+                    self.state["abortReason"] = str(self.state["bootloopTripped"])
+                    self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
+                    self.save_state()
+                    self.log(f"ABORTED by anti-bootloop guard: {self.state['abortReason']}")
+                    raise AbortRequested()
             else:
                 self.clear_precommit(unlink=True)
                 self.state = self._init_fresh_state(hw_info)
@@ -1253,14 +1308,19 @@ class UndervoltyOrchestrator:
                             break
                         break
 
-            # Verify CO=0 if initial negative probe failed (or no negative step could run)
+            # Verify CO=0 if initial negative probe failed (or no negative step could run);
+            # never re-probe 0 or co_max if they already hard-crashed on a prior boot!
             if best_pass is None:
-                ok0, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, 0, stress_sec, max_t)
+                failed_now = set(int(x) for x in c.get("failedOffsets", []))
+                ok0 = False
+                if 0 not in failed_now:
+                    ok0, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, 0, stress_sec, max_t)
                 if ok0:
                     best_pass = 0
                 else:
-                    # Try positive CO headroom (helpful for eCLK/BCLK > 100 MHz!)
-                    ok_pos, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, self.co_max, stress_sec, max_t)
+                    ok_pos = False
+                    if self.co_max not in failed_now and not any(f >= self.co_max for f in failed_now):
+                        ok_pos, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, self.co_max, stress_sec, max_t)
                     if ok_pos:
                         best_pass = self.co_max
                     else:
@@ -1483,9 +1543,16 @@ class UndervoltyOrchestrator:
             if start_co is None:
                 start_co = c.get("perfKnee") if c.get("perfKnee") is not None else c.get("roughLimit", 0)
             cand = int(start_co)
+            failed_set = set(int(x) for x in c.get("failedOffsets", []))
 
             passed_deep = False
             last_fail_reason = "ERROR"
+            if any(f >= self.co_max for f in failed_set) or cand > self.co_max:
+                last_fail_reason = "HARD_CRASH_AT_CO_MAX"
+                cand = self.co_max + 1
+            elif failed_set and cand <= max(failed_set):
+                cand = min(self.co_max, max(failed_set) + 2)
+
             while cand <= self.co_max:
                 self.check_control_commands()
                 pct = 52.0 + (22.0 * pos / max(1, len(core_ids)))
@@ -1557,8 +1624,9 @@ class UndervoltyOrchestrator:
         ]
 
         combined_passed = False
-        last_comb_reason = "ERROR"
-        for _attempt in range(12):
+        last_comb_reason = "HARD_CRASH_AT_CO_MAX" if self.state.get("phase5Exhausted") else "ERROR"
+        max_comb_attempts = 0 if self.state.get("phase5Exhausted") else 12
+        for _attempt in range(max_comb_attempts):
             self.check_control_commands()
             self._set_progress("Phase5_CombinedValidation", 78.0, "Phase 5: Combined All-Core + Synchronized Cliff-Drop Sweep")
             self.write_precommit("Phase5_CombinedValidation", None, None, "combined_all_core", {"coMap": co_map})
@@ -1792,6 +1860,16 @@ class UndervoltyOrchestrator:
         core_order = sorted(co_map.keys())
         soak_iter = 0
         max_soak_adjustments = max(12, len(core_order) * 3)
+
+        if soak.get("exhausted"):
+            self.backend.reset_co()
+            self.backend.reset_cs()
+            self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
+            self.state["abortCategory"] = "SOAK_INSTABILITY"
+            self.state["abortReason"] = f"Phase 6 soak exhausted CO ceiling (+{self.co_max}) after repeated hard crashes."
+            self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
+            self.save_state()
+            raise AbortRequested()
 
         while elapsed < target_sec:
             self.check_control_commands()

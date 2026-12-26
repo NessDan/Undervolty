@@ -267,9 +267,9 @@ class HardwareWatchdog:
     Writes magic 'V' before close on graceful shutdown so pausing/exiting never resets.
     """
 
-    def __init__(self, device: str = "/dev/watchdog", timeout_sec: int = 25) -> None:
+    def __init__(self, device: str = "/dev/watchdog", timeout_sec: int = 60) -> None:
         self.device = device
-        self.timeout_sec = max(10, min(120, int(timeout_sec)))
+        self.timeout_sec = max(15, min(120, int(timeout_sec)))
         self._fd: Optional[int] = None
         self.armed = False
 
@@ -705,16 +705,44 @@ class HardwareBackend:
         self.thermal_abort_polls = THERMAL_ABORT_CONSECUTIVE_POLLS
         self.cpu_flags: Optional[set[str]] = get_cpu_isa_flags()
         self.stress_bins = find_stress_binaries()
+        self.watchdog: Optional[HardwareWatchdog] = None
 
-    def _run(self, args: List[str], timeout_sec: int = 90) -> Dict[str, Any]:
-        proc = subprocess.run(
+    def _run(
+        self,
+        args: List[str],
+        timeout_sec: int = 90,
+        watchdog: Optional[HardwareWatchdog] = None,
+    ) -> Dict[str, Any]:
+        wd = watchdog or self.watchdog
+        if wd:
+            wd.ping()
+        proc = subprocess.Popen(
             [self.hwctl_bin] + args,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
         )
-        raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        out, err = "", ""
+        while True:
+            if wd:
+                wd.ping()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                proc.kill()
+                try:
+                    out, err = proc.communicate(timeout=2.0)
+                except Exception:
+                    pass
+                raise subprocess.TimeoutExpired([self.hwctl_bin] + args, timeout_sec, output=out, stderr=err)
+            try:
+                out, err = proc.communicate(timeout=min(0.5, rem))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if wd:
+            wd.ping()
+        raw = (out or "").strip() or (err or "").strip()
         try:
             data = json.loads(raw)
         except Exception:
@@ -798,20 +826,22 @@ class HardwareBackend:
         return self._run(args)
 
     def bench(self, core: Optional[int] = None, all_cores: bool = False,
-              duration_sec: float = 2.0, threads_per_core: int = 1) -> Dict[str, Any]:
+              duration_sec: float = 2.0, threads_per_core: int = 1,
+              watchdog: Optional[HardwareWatchdog] = None) -> Dict[str, Any]:
         args = ["bench", "--duration-sec", f"{duration_sec:.2f}", "--threads-per-core", str(threads_per_core)]
         if all_cores:
             args.append("--all-cores")
         else:
             args += ["--core", str(core or 0)]
-        return self._run(args, timeout_sec=max(45, int(duration_sec) + 30))
+        return self._run(args, timeout_sec=max(45, int(duration_sec) + 45), watchdog=watchdog)
 
-    def pulse(self, core: int = 0, duration_sec: float = 4.0, mode: str = "mixed") -> Dict[str, Any]:
+    def pulse(self, core: int = 0, duration_sec: float = 4.0, mode: str = "mixed",
+              watchdog: Optional[HardwareWatchdog] = None) -> Dict[str, Any]:
         return self._run([
             "pulse", "--core", str(core),
             "--duration-sec", f"{duration_sec:.2f}",
             "--mode", mode,
-        ], timeout_sec=max(45, int(duration_sec) + 30))
+        ], timeout_sec=max(45, int(duration_sec) + 45), watchdog=watchdog)
 
     def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 180) -> C0WarmHandoffScope:
         return C0WarmHandoffScope(self.hwctl_bin, os_cpus=os_cpus, max_sec=max_sec, enabled=True)
@@ -830,11 +860,11 @@ class HardwareBackend:
         pre_events = int(smca_pre.get("eventCount", 0))
 
         if workload in ("mwaitx_pulse", "cstate_pulse"):
-            res = self.pulse(core=core_index, duration_sec=duration_sec, mode="mixed")
+            res = self.pulse(core=core_index, duration_sec=duration_sec, mode="mixed", watchdog=watchdog)
             return self._finalize_workload(workload, res, pre_events)
 
         if workload == "cliff_drop":
-            res = self.pulse(core=-1, duration_sec=duration_sec, mode="cliff")
+            res = self.pulse(core=-1, duration_sec=duration_sec, mode="cliff", watchdog=watchdog)
             return self._finalize_workload(workload, res, pre_events)
 
         if getattr(self, "allow_external_stressers", True):
@@ -869,7 +899,7 @@ class HardwareBackend:
 
         # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled
         all_c = (core_index < 0)
-        res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec))
+        res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec), watchdog=watchdog)
         res["engine"] = "uv-hwctl-native-fallback"
         return self._finalize_workload(workload, res, pre_events)
 
@@ -1204,7 +1234,8 @@ class SimHardwareBackend:
         return {"ok": True, "banksScanned": len(self.true_limits) * 24, "eventCount": 0, "uncorrectedCount": 0, "correctedCount": 0, "events": []}
 
     def bench(self, core: Optional[int] = None, all_cores: bool = False,
-              duration_sec: float = 0.5, threads_per_core: int = 1) -> Dict[str, Any]:
+              duration_sec: float = 0.5, threads_per_core: int = 1,
+              watchdog: Optional[HardwareWatchdog] = None) -> Dict[str, Any]:
         n = len(self.true_limits)
         if all_cores:
             avg_co = sum(self.current_co.values()) / n

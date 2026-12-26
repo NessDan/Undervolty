@@ -1103,7 +1103,7 @@ class TestWebControlCenterAndTui(unittest.TestCase):
                 def poll_smca(self, clear=False):
                     return {"ok": True, "eventCount": 0}
 
-                def bench(self, core=None, all_cores=False, duration_sec=2.0, threads_per_core=1):
+                def bench(self, core=None, all_cores=False, duration_sec=2.0, threads_per_core=1, watchdog=None):
                     chosen_log.append("native_bench")
                     return {"ok": True, "passed": True, "scoreOpsPerSec": 1000.0}
 
@@ -1324,6 +1324,105 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_watchdog_fed_during_long_hwctl_pulse_and_hard_crash_ceiling_never_bootloops(self) -> None:
+        """Regression: HardwareBackend._run must ping /dev/watchdog every 0.5s during long pulse/bench calls,
+        Phase 4 must abort cleanly if CO=+co_max already crashed, Phase 5 must back off after all-core hard crash,
+        and 2 identical hard crashes must trigger BOOTLOOP_GUARD."""
+        # 1. Verify HardwareBackend.pulse() feeds watchdog repeatedly during >1s uv-hwctl run
+        with tempfile.TemporaryDirectory(prefix="uv-test-wd-") as td:
+            fake_hwctl = os.path.join(td, "uv-hwctl")
+            with open(fake_hwctl, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys, time\n"
+                    "if len(sys.argv) > 1 and sys.argv[1] == 'pulse':\n"
+                    "    time.sleep(1.3)\n"
+                    "    print(json.dumps({'ok': True, 'passed': True, 'bursts': 42}))\n"
+                    "else:\n"
+                    "    print(json.dumps({'ok': True, 'eventCount': 0}))\n"
+                )
+            os.chmod(fake_hwctl, 0o755)
+
+            class SpyWatchdog:
+                def __init__(self) -> None:
+                    self.pings = 0
+                def ping(self) -> None:
+                    self.pings += 1
+
+            hb = HardwareBackend(hwctl_bin=fake_hwctl, allow_external_stressers=False)
+            spy = SpyWatchdog()
+            res = hb.run_workload("mwaitx_pulse", [0], 0, 1.3, 95.0, watchdog=spy)
+            self.assertTrue(res["passed"])
+            self.assertGreaterEqual(spy.pings, 3, f"Expected >=3 watchdog pings during 1.3s pulse, got {spy.pings}")
+
+        # 2. Phase 4 hard crash at CO=+5 (co_max) must abort cleanly WITHOUT re-probing +5!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p4ceil-") as td:
+            probed_p4: list[int] = []
+
+            class RecSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    if core == 0:
+                        probed_p4.append(offset)
+                    return super().isolate_co(core, offset)
+
+            sim = RecSim(true_limits=[-24, -24], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False, co_max=5)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase4_DeepIsolated"
+            st["cores"]["0"]["phase2Done"] = True
+            st["cores"]["0"]["phase3Done"] = True
+            st["cores"]["0"]["deepIsolatedLimit"] = 5
+            st["cores"]["0"]["failedOffsets"] = [-40, 2]
+            orch.state = st
+            orch.save_state()
+            orch.write_precommit("Phase4_DeepIsolated", 0, 5, "mwaitx_pulse")
+
+            res4 = orch.run(fresh=False)
+            self.assertEqual(res4["status"], "ABORTED_BASELINE_UNSTABLE")
+            self.assertEqual(res4["abortCategory"], "CORE_FREQUENCY_CEILING")
+            self.assertEqual(probed_p4, [], f"Must NOT re-probe Core 0 after +5 hard crash: {probed_p4}")
+
+        # 3. Phase 5 all-core combined_all_core hard crash (core=None) must back off deepest cores by +2
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5crash-") as td:
+            sim5 = SimHardwareBackend(true_limits=[-20, -20], hard_crash_core=-1)
+            orch5 = UndervoltyOrchestrator(data_root=td, backend=sim5, profile_name="SelfTest", use_watchdog=False, co_max=5)
+            st5 = orch5._init_fresh_state(sim5.info())
+            st5["baseline"] = {"ramGatePassed": True}
+            st5["currentPhase"] = "Phase5_CombinedValidation"
+            for cid in ("0", "1"):
+                st5["cores"][cid]["phase2Done"] = True
+                st5["cores"][cid]["phase3Done"] = True
+                st5["cores"][cid]["phase4Done"] = True
+                st5["cores"][cid]["deepIsolatedLimit"] = -26
+                st5["cores"][cid]["combinedLimit"] = -26
+            orch5.state = st5
+            orch5.save_state()
+            orch5.write_precommit("Phase5_CombinedValidation", None, None, "combined_all_core", {"coMap": {0: -26, 1: -26}})
+            orch5._recover_from_precommit_crash()
+            self.assertEqual(orch5.state["cores"]["0"]["combinedLimit"], -24)
+            self.assertEqual(orch5.state["cores"]["1"]["combinedLimit"], -24)
+
+        # 4. Global 2-strike identical hard-crash fuse aborts cleanly with BOOTLOOP_GUARD (e.g. Phase 0 CO=0 crash)
+        with tempfile.TemporaryDirectory(prefix="uv-test-bootloop-") as td:
+            sim0 = SimHardwareBackend(true_limits=[-20, -20], hard_crash_core=-1)
+            orch0 = UndervoltyOrchestrator(data_root=td, backend=sim0, profile_name="SelfTest", use_watchdog=False)
+            st0 = orch0._init_fresh_state(sim0.info())
+            st0["crashHistory"] = [{
+                "timestampUtc": "2026-12-26T00:00:00Z",
+                "type": "HARD_CRASH",
+                "phase": "Phase0_Baseline",
+                "core": None,
+                "offset": 0,
+                "workload": "baseline_ram_gate",
+            }]
+            orch0.state = st0
+            orch0.save_state()
+            orch0.write_precommit("Phase0_Baseline", None, 0, "baseline_ram_gate")
+            res0 = orch0.run(fresh=False)
+            self.assertEqual(res0["status"], "ABORTED_BASELINE_UNSTABLE")
+            self.assertEqual(res0["abortCategory"], "BOOTLOOP_GUARD")
 
 
 if __name__ == "__main__":
