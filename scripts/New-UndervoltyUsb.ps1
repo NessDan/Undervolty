@@ -14,11 +14,13 @@
     .\scripts\New-UndervoltyUsb.ps1 -ListDrives
     .\scripts\New-UndervoltyUsb.ps1 -DiskNumber 2 -WifiSsid "MyHomeWiFi" -WifiPassword "secret" -WhatIf
     .\scripts\New-UndervoltyUsb.ps1 -DiskNumber 2
+    .\scripts\New-UndervoltyUsb.ps1 -DiskNumber 2 -UpdateBootOnly
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
     [switch]$ListDrives,
     [int]$DiskNumber = -1,
+    [switch]$UpdateBootOnly,
     [string]$DistDir = '',
     [string]$WifiSsid = '',
     [string]$WifiPassword = '',
@@ -79,9 +81,13 @@ foreach ($rf in $reqFiles) {
     }
 }
 
-$desc = "ERASE Disk $DiskNumber ($($targetDisk.FriendlyName), $([Math]::Round($targetDisk.Size / 1GB, 2)) GB USB) and write Undervolty USB (UVBOOT + UVDATA)"
+$desc = if ($UpdateBootOnly) {
+    "UPDATE Partition 1 (UVBOOT) boot payload ONLY on Disk $DiskNumber ($($targetDisk.FriendlyName), USB) — Partition 2 (UVDATA) preserved untouched"
+} else {
+    "ERASE Disk $DiskNumber ($($targetDisk.FriendlyName), $([Math]::Round($targetDisk.Size / 1GB, 2)) GB USB) and write Undervolty USB (UVBOOT + UVDATA)"
+}
 if (-not $PSCmdlet.ShouldProcess("Disk $DiskNumber ($($targetDisk.FriendlyName))", $desc)) {
-    Write-Host "[Dry-Run] Verified safety checks and boot payload for Disk $DiskNumber. No writes performed." -ForegroundColor Yellow
+    Write-Host "[Dry-Run] Verified safety checks and boot payload for Disk $DiskNumber (UpdateBootOnly=$UpdateBootOnly). No writes performed." -ForegroundColor Yellow
     exit 0
 }
 
@@ -89,6 +95,110 @@ if (-not $PSCmdlet.ShouldProcess("Disk $DiskNumber ($($targetDisk.FriendlyName))
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     throw "Writing to a USB disk requires an elevated (Run as Administrator) PowerShell prompt."
+}
+
+if ($UpdateBootOnly) {
+    Write-Host "[1/3] Validating existing dual-partition Undervolty USB layout on Disk $DiskNumber..." -ForegroundColor Cyan
+    $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop | Sort-Object PartitionNumber)
+    $pBoot = $parts | Where-Object { $_.PartitionNumber -eq 1 } | Select-Object -First 1
+    $pData = $parts | Where-Object { $_.PartitionNumber -eq 2 } | Select-Object -First 1
+    if (-not $pBoot -or -not $pData) {
+        throw "Disk $DiskNumber does not have the expected dual-partition (UVBOOT + UVDATA) layout. Run without -UpdateBootOnly to initialize it."
+    }
+    $bootVolPath = @($pBoot.AccessPaths | Where-Object { $_ -like '\\?\Volume{*}\' }) | Select-Object -First 1
+    $bootVolInfo = Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -eq $bootVolPath } | Select-Object -First 1
+    $dataVolPath = @($pData.AccessPaths | Where-Object { $_ -like '\\?\Volume{*}\' }) | Select-Object -First 1
+    $dataVolInfo = Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -eq $dataVolPath } | Select-Object -First 1
+    if ($bootVolInfo -and $bootVolInfo.Label -and $bootVolInfo.Label -ne 'UVBOOT') {
+        throw "SAFETY BLOCK: Partition 1 on Disk $DiskNumber has label '$($bootVolInfo.Label)' (expected 'UVBOOT'). Aborting!"
+    }
+    if ($dataVolInfo -and $dataVolInfo.Label -and $dataVolInfo.Label -ne 'UVDATA') {
+        throw "SAFETY BLOCK: Partition 2 on Disk $DiskNumber has label '$($dataVolInfo.Label)' (expected 'UVDATA'). Aborting!"
+    }
+    if ($pBoot.Size -gt 1GB) {
+        throw "SAFETY BLOCK: Partition 1 size ($([Math]::Round($pBoot.Size / 1MB, 1)) MB) exceeds expected UVBOOT ESP ceiling (1024 MB). Aborting!"
+    }
+
+    $relFiles = @(
+        'EFI\BOOT\BOOTX64.EFI',
+        'boot\vmlinuz',
+        'boot\initramfs.img',
+        'boot\.undervolty-usb-boot',
+        'boot\grub\grub.cfg'
+    )
+
+    Write-Host "[2/3] Updating ONLY Partition 1 (UVBOOT) boot payload (Partition 2 UVDATA untouched)..." -ForegroundColor Cyan
+    $copiedViaGuid = $false
+    if ($bootVolPath) {
+        try {
+            [System.IO.Directory]::CreateDirectory((Join-Path $bootVolPath 'EFI\BOOT')) | Out-Null
+            [System.IO.Directory]::CreateDirectory((Join-Path $bootVolPath 'boot\grub')) | Out-Null
+            foreach ($rel in $relFiles) {
+                $src = Join-Path $bootStage $rel
+                $dst = Join-Path $bootVolPath $rel
+                [System.IO.File]::Copy($src, $dst, $true)
+            }
+            $copiedViaGuid = $true
+        } catch {
+            Write-Host "  Direct volume-GUID copy unavailable ($($_.Exception.Message)); falling back to temporary drive letter..." -ForegroundColor Yellow
+        }
+    }
+
+    if (-not $copiedViaGuid) {
+        $origGptType = $pBoot.GptType
+        $tempLetter = ''
+        $flippedType = $false
+        try {
+            if ($origGptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}') {
+                Set-Partition -DiskNumber $DiskNumber -PartitionNumber 1 -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -ErrorAction Stop
+                $flippedType = $true
+            }
+            $pBootNow = Get-Partition -DiskNumber $DiskNumber -PartitionNumber 1
+            if (-not $pBootNow.DriveLetter -or "$($pBootNow.DriveLetter)" -notmatch '^[A-Za-z]$') {
+                Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber 1 -AssignDriveLetter -ErrorAction Stop
+                Start-Sleep -Milliseconds 400
+                $pBootNow = Get-Partition -DiskNumber $DiskNumber -PartitionNumber 1
+            }
+            $tempLetter = "$($pBootNow.DriveLetter)"
+            if ($tempLetter -notmatch '^[A-Za-z]$') {
+                throw "Failed to assign temporary drive letter to UVBOOT on Disk $DiskNumber."
+            }
+            $bootRoot = "${tempLetter}:\"
+            New-Item -ItemType Directory -Force -Path (Join-Path $bootRoot 'EFI\BOOT'), (Join-Path $bootRoot 'boot\grub') | Out-Null
+            foreach ($rel in $relFiles) {
+                Copy-Item -Path (Join-Path $bootStage $rel) -Destination (Join-Path $bootRoot $rel) -Force
+            }
+        } finally {
+            if ($tempLetter -match '^[A-Za-z]$') {
+                try { Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber 1 -AccessPath "${tempLetter}:\" -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($flippedType) {
+                try { Set-Partition -DiskNumber $DiskNumber -PartitionNumber 1 -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    }
+
+    Write-Host "[3/3] Verifying SHA-256 checksums of all 5 updated UVBOOT files..." -ForegroundColor Cyan
+    if ($bootVolPath) {
+        foreach ($rel in $relFiles) {
+            $srcHash = (Get-FileHash -Path (Join-Path $bootStage $rel) -Algorithm SHA256).Hash
+            $fs = [System.IO.File]::OpenRead((Join-Path $bootVolPath $rel))
+            try {
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $dstHash = ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-', '')
+                } finally { $sha.Dispose() }
+            } finally { $fs.Dispose() }
+            if ($srcHash -ne $dstHash) {
+                throw "SHA-256 verification FAILED for UVBOOT:\$rel ($srcHash != $dstHash)!"
+            }
+            Write-Host "  [OK] $rel ($($dstHash.Substring(0, 12))...)" -ForegroundColor Green
+        }
+    }
+
+    Write-Host ""
+    Write-Host "[OK] UVBOOT updated cleanly on Disk $DiskNumber! Partition 2 (UVDATA) was NOT touched." -ForegroundColor Green
+    exit 0
 }
 
 Write-Host "[1/4] Clearing and initializing Disk $DiskNumber as GPT..." -ForegroundColor Cyan

@@ -54,7 +54,7 @@ try {
     $wslPath = "/mnt/" + $repoRoot.Substring(0, 1).ToLowerInvariant() + $repoRoot.Substring(2).Replace('\', '/')
     $wslUsbMock = "/mnt/" + $usbMockRoot.Substring(0, 1).ToLowerInvariant() + $usbMockRoot.Substring(2).Replace('\', '/')
 
-    Write-Host "[1/5] Generating real Undervolty USB exports via Python 8-phase orchestrator..." -ForegroundColor Cyan
+    Write-Host "[1/6] Generating real Undervolty USB exports via Python 8-phase orchestrator & shift-left bare-metal guards..." -ForegroundColor Cyan
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         & wsl.exe -d $WslDistro -u root -- bash -lc "python3 '$wslPath/usb-os/tests/test_undervolty_usb.py' && python3 '$wslPath/usb-os/app/undervolty_orchestrator.py' --data-root '$wslUsbMock' --profile SelfTest --fresh --simulate"
         Assert-Check ($LASTEXITCODE -eq 0) "WSL2 Python unit tests + simulated 8-phase USB export succeeded"
@@ -68,7 +68,7 @@ try {
     }
 
     # 2. Cross-ecosystem UV1 codec check: Python encoder -> Windows PowerShell ProfileVault decoder!
-    Write-Host "[2/5] Testing Python UV1:... transfer code -> Windows PowerShell decoder..." -ForegroundColor Cyan
+    Write-Host "[2/6] Testing Python UV1:... transfer code -> Windows PowerShell decoder..." -ForegroundColor Cyan
     $uv1Path = Join-Path $usbMockRoot 'exports\transfer_code.txt'
     Assert-Check (Test-Path -Path $uv1Path) "transfer_code.txt exists on mock USB"
     $uv1Code = (Get-Content -Path $uv1Path -Raw).Trim()
@@ -81,7 +81,7 @@ try {
     Assert-Check ($decoded.CurveShaperSpec -match '(?:med|high):0,-\d+,-\d+') "PowerShell preserved Zen 5 Curve Shaper spec ($($decoded.CurveShaperSpec))"
 
     # 3. Cross-ecosystem Import-UndervoltyUsb.ps1 -> isolated Windows Undervolty vault + Activate + Apply script
-    Write-Host "[3/5] Testing Import-UndervoltyUsb.ps1 into isolated Windows runtime root..." -ForegroundColor Cyan
+    Write-Host "[3/6] Testing Import-UndervoltyUsb.ps1 into isolated Windows runtime root..." -ForegroundColor Cyan
     $winRuntime = Join-Path $tempRoot 'win_runtime'
     $impJson = & (Join-Path $repoRoot 'scripts\Import-UndervoltyUsb.ps1') `
         -UsbPath $usbMockRoot -RuntimeRootOverride $winRuntime -Activate -AddSafetyMargin 1 -ForceCpuMismatch -Json
@@ -98,7 +98,7 @@ try {
     Assert-Check ($uv1Imported['id'] -eq 'uv1-direct-import-test') "Direct UV1 import saved cleanly to Windows Profile Vault"
 
     # 4. Cross-ecosystem Phone BIOS URL check against Cloudflare worker biosPage.mjs!
-    Write-Host "[4/5] Verifying USB /b?... Phone BIOS URL renders cleanly via cloud/src/biosPage.mjs..." -ForegroundColor Cyan
+    Write-Host "[4/6] Verifying USB /b?... Phone BIOS URL renders cleanly via cloud/src/biosPage.mjs..." -ForegroundColor Cyan
     $biosUrlPath = Join-Path $usbMockRoot 'exports\bios_qr_url.txt'
     $biosUrl = (Get-Content -Path $biosUrlPath -Raw).Trim()
     Assert-Check ($biosUrl -match '/b\?.*h=[0-9a-f]{16}') "BIOS QR URL contains valid hex-encoded 8-core CO payload"
@@ -109,8 +109,17 @@ try {
         Assert-Check ($LASTEXITCODE -eq 0 -and $nodeOut -match 'BIOS_RENDER_OK:') "biosPage.mjs rendered USB /b?... URL cleanly ($nodeOut)"
     }
 
-    # 5. Verify New-UndervoltyUsb.ps1 -ListDrives works under StrictMode & safety guard genuinely blocks Disk 0
-    Write-Host "[5/5] Testing New-UndervoltyUsb.ps1 -ListDrives & non-USB Disk 0 safety block..." -ForegroundColor Cyan
+    # 5. Shift-Left Headless Browser Audit of USB Phone Control Center & SSR BIOS (360/390/412/1280)
+    Write-Host "[5/6] Running headless Edge/Chrome Shift-Left audit of USB Phone Web UI (Invoke-UsbWebUiAudit.mjs)..." -ForegroundColor Cyan
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        & node (Join-Path $repoRoot 'tests\Invoke-UsbWebUiAudit.mjs') --wsl-distro $WslDistro
+        Assert-Check ($LASTEXITCODE -eq 0) "Headless USB Phone Web UI & Mobile Shift-Left audit passed"
+    } else {
+        Write-Host "  [SKIP] node not found; skipped Invoke-UsbWebUiAudit.mjs" -ForegroundColor Yellow
+    }
+
+    # 6. Verify New-UndervoltyUsb.ps1 -ListDrives works under StrictMode & safety guard genuinely blocks Disk 0 (full & -UpdateBootOnly)
+    Write-Host "[6/6] Testing New-UndervoltyUsb.ps1 -ListDrives & non-USB Disk 0 safety block (full & -UpdateBootOnly)..." -ForegroundColor Cyan
     & (Join-Path $repoRoot 'scripts\New-UndervoltyUsb.ps1') -ListDrives | Out-Null
     Assert-Check ($LASTEXITCODE -eq 0) "New-UndervoltyUsb.ps1 -ListDrives exited cleanly under StrictMode"
     # Stage dummy boot files so New-UndervoltyUsb.ps1 CANNOT fail early on missing files — MUST hit SAFETY BLOCK!
@@ -132,6 +141,18 @@ try {
         }
     }
     Assert-Check $blocked "New-UndervoltyUsb.ps1 triggered explicit SAFETY BLOCK on Disk 0 ($blockMsg)"
+
+    $blockedUpd = $false
+    $blockUpdMsg = ''
+    try {
+        & (Join-Path $repoRoot 'scripts\New-UndervoltyUsb.ps1') -DiskNumber 0 -UpdateBootOnly -DistDir (Join-Path $tempRoot 'dummy-dist') -WhatIf -ErrorAction Stop | Out-Null
+    } catch {
+        $blockUpdMsg = $_.Exception.Message
+        if ($blockUpdMsg -match 'SAFETY BLOCK') {
+            $blockedUpd = $true
+        }
+    }
+    Assert-Check $blockedUpd "New-UndervoltyUsb.ps1 -UpdateBootOnly triggered explicit SAFETY BLOCK on Disk 0 ($blockUpdMsg)"
 
     if ($IncludeWslBuildAndQemu) {
         Write-Host "[EXTRA] Running full WSL2 ISO/IMG build + QEMU UEFI/Ring-0 boot verification..." -ForegroundColor Cyan

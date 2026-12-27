@@ -1553,7 +1553,8 @@ static void *hold_c0_worker_fn(void *arg)
 
 	while (!g_hold_stop) {
 		if (g_hold_paused) {
-			sleep_ms(2);
+			struct timespec ts = { 0, 5000000L };
+			nanosleep(&ts, NULL);
 			continue;
 		}
 		for (uint32_t k = 0; k < 4096U; k++)
@@ -1601,7 +1602,9 @@ static int parse_cpu_csv_list(const char *spec, uint32_t *out, uint32_t max_out)
 static int cmd_hold_c0(int argc, char **argv)
 {
 	const char *cpus_spec = "0";
-	int max_sec = 180;
+	/* 0 = no premature SIGALRM kill during long Overnight/FullWeek Phase 4 runs;
+	 * PR_SET_PDEATHSIG + getppid()==1 guarantees zero orphan spinners if parent dies. */
+	int max_sec = 0;
 	int i;
 
 	for (i = 0; i < argc; i++) {
@@ -1610,8 +1613,8 @@ static int cmd_hold_c0(int argc, char **argv)
 		else if (!strcmp(argv[i], "--max-sec") && i + 1 < argc)
 			max_sec = atoi(argv[++i]);
 	}
-	if (max_sec < 1) max_sec = 1;
-	if (max_sec > 180) max_sec = 180;
+	if (max_sec < 0) max_sec = 0;
+	if (max_sec > 86400) max_sec = 86400;
 
 	/* Guarantee zero orphan spinners if parent orchestrator dies unexpectedly */
 	prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -1634,7 +1637,8 @@ static int cmd_hold_c0(int argc, char **argv)
 	sigaction(SIGUSR1, &sa_pause, NULL);
 	sigaction(SIGUSR2, &sa_resume, NULL);
 
-	alarm((unsigned int)max_sec);
+	if (max_sec > 0)
+		alarm((unsigned int)max_sec);
 
 	uint32_t cpus[128];
 	int ncpus = parse_cpu_csv_list(cpus_spec, cpus, 128);
@@ -1684,7 +1688,7 @@ static void print_usage(void)
 	     "  get-cs | set-cs | reset-cs | set-pbo\n"
 	     "  stretch | mwaitx-sweep | smca | telemetry\n"
 	     "  platform-tune [--vcache-mode frequency|cache]\n"
-	     "  hold-c0 --cpus <csv|all> [--max-sec 180]\n"
+	     "  hold-c0 --cpus <csv|all> [--max-sec 0]\n"
 	     "  bench (--core L | --all-cores) [--duration-sec S] [--threads-per-core 1|2]\n"
 	     "  pulse (--core L|-1) [--duration-sec S] [--mode mixed|cliff]\n"
 	     "  selftest [--safe-write]");

@@ -755,6 +755,10 @@ def export_all_usb_artifacts(
     ]
     if run_time_str:
         md_lines.append(f"- **Total Run Time:** `{run_time_str}`")
+    ab_reason_rep = str(state.get("abortReason") or "").strip()
+    ab_cat_rep = str(state.get("abortCategory") or "").strip()
+    if status.startswith("ABORTED") and ab_reason_rep:
+        md_lines.append(f"- **Abort Reason (`{ab_cat_rep or status}`):** {ab_reason_rep}")
     md_lines.extend([
         f"- **Hard Crashes Recovered:** {crash_desc}",
         "",
@@ -776,6 +780,8 @@ def export_all_usb_artifacts(
     ]
     if run_time_str:
         txt_lines.append(f"Run Time:   {run_time_str}  |  Crashes: {crash_desc}")
+    if status.startswith("ABORTED") and ab_reason_rep:
+        txt_lines.append(f"ABORTED:    [{ab_cat_rep or status}] {ab_reason_rep}")
     txt_lines.append("--------------------------------------------------------------")
     cores_map = state.get("cores") or {}
     for i in range(int(hw.get("physicalCores", len(cores_map)))):
@@ -838,6 +844,11 @@ def export_all_usb_artifacts(
             f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> | "
             f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b></p></div>"
         )
+    ab_reason_html = (
+        f"<div class='card' style='border-color:#ef4444;background:#2a1215;'>"
+        f"<h2 style='color:#fca5a5;'>Run Aborted ({html.escape(ab_cat_rep or status)}) — SMU Reset to Safe CO=0</h2>"
+        f"<p style='color:#fecaca;word-break:break-word;'>{html.escape(ab_reason_rep)}</p></div>"
+    ) if (status.startswith("ABORTED") and ab_reason_rep) else ""
     qr_html = f"<div class='card'><h2>Phone BIOS Cheat-Sheet QR</h2>{bios_svg}<p><small>{html.escape(bios_url)}</small></p></div>" if bios_svg else ""
     uv1_html = f"<div class='card'><h2>Windows Import Code (UV1)</h2><code>{html.escape(uv1_code)}</code></div>" if uv1_code else ""
     doc_html = f"""<!doctype html>
@@ -852,7 +863,7 @@ code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-
 <div class="card"><h1>Undervolty USB — AM5 Report</h1>
 <p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}{f" | <b>Run Time:</b> {html.escape(run_time_str)}" if run_time_str else ""} | <b>Crashes:</b> {html.escape(crash_desc)}</p>
 <p><b>BIOS CO Path:</b> {html.escape(guide['coPath'])}</p></div>
-{ab_html}
+{ab_reason_html}{ab_html}
 <div class="card"><h2>Per-Core Curve Optimizer</h2><table><thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Final CO</th><th>BIOS Entry</th><th>Crashes</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody></table></div>
 {qr_html}{uv1_html}

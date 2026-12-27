@@ -16,7 +16,8 @@ Automated Per-Core Curve Optimizer & PBO2 discovery suite for AMD AM5 (Ryzen 700
 - `tests/Invoke-TestSuite.ps1` — Isolated end-to-end PowerShell verification suite (includes `Start-WebDashboard.ps1 -SelfTest` and `tests/Invoke-WebUiAudit.mjs`).
 - `tests/Invoke-WebUiAudit.mjs` — Zero-dependency shift-left headless Edge/Chrome CDP layout, anti-flicker, and mobile regression audit.
 - `usb-os/` — Layer-0 RAM-boot Linux x86-64 AM5 tuning appliance (`kmod/undervolty_smu.c` Ring-0 SMU/stretch/MWAITX/SMCA driver, native C `tools/uv-hwctl.c` + `hold-c0`, 8-phase Python orchestrator/TUI/mobile web UI, zero NVMe mounts via `modprobe.blacklist=nvme`) + companion scripts `scripts/Build-UndervoltyUsb.ps1`, `scripts/New-UndervoltyUsb.ps1`, `scripts/Import-UndervoltyUsb.ps1` (`docs/UNDERVOLTY_USB.md`).
-- `tests/Test-UndervoltyUsb.ps1` — Cross-ecosystem Python ↔ PowerShell `UV1` transfer, ProfileVault import, BIOS QR, Disk 0 safety block, and WSL2/QEMU OVMF boot verification (`usb-os/tests/test-qemu-boot.sh`).
+- `tests/Test-UndervoltyUsb.ps1` — Cross-ecosystem Python ↔ PowerShell `UV1` transfer, ProfileVault import, BIOS QR, Disk 0 safety block (full & `-UpdateBootOnly`), headless USB Phone Web UI audit (`tests/Invoke-UsbWebUiAudit.mjs`), and WSL2/QEMU OVMF boot verification (`usb-os/tests/test-qemu-boot.sh`).
+- `tests/Invoke-UsbWebUiAudit.mjs` — Zero-dependency shift-left headless Edge/Chrome CDP layout, anti-flicker, red abort banner, and mobile regression audit for `usb-os/app/undervolty_web.py` across all 9 appliance states + SSR BIOS.
 
 ## Live-Run & DataRoot Safety Rules (Critical)
 
@@ -48,6 +49,30 @@ What `tests/Invoke-WebUiAudit.mjs` gates automatically:
 - Zero 1-char vertical text crushes, zero multi-line pill/badge wrapping (including CCD badges and Tune History Rank pills), and zero runaway table cell heights.
 - Strict zero layout shift (`<= 1.5px`) across Live → Syncing → single transient failure → sustained failure → Recovered → Paused poll transitions; single transient fetch failures never flash an amber/yellow pill; `Pause Run` stays on one row with `Pull`.
 - Authentic Undervolty SVG brand logo, structured CPU/Board hardware strip, unambiguous `Pause Run` labeling, and zero uncaught JS/console errors.
+
+## Mandatory Shift-Left Undervolty USB Verification
+
+Do **not** ship or flash changes to `usb-os/` or `scripts/*UndervoltyUsb*.ps1` based only on static reading or happy-path `SelfTest`. Always run the full USB shift-left gates **before** updating `UVBOOT` or committing:
+
+```powershell
+# 1. Cross-ecosystem Python bare-metal invariants + PowerShell UV1/import + Headless USB Phone Web UI audit + Disk 0 safety block
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-UndervoltyUsb.ps1
+
+# 2. Strict headless browser audit with screenshots when editing usb-os/app/undervolty_web.py
+$usbShotDir = Join-Path ([System.IO.Path]::GetTempPath()) 'undervolty-usb-ui-shots'
+node .\tests\Invoke-UsbWebUiAudit.mjs --require-browser --screenshots $usbShotDir
+
+# 3. Full WSL2 kernel module + uv-hwctl (-Werror) + ISO/IMG build + OVMF & Secure-Boot-OVMF QEMU end-to-end boot verification
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-UndervoltyUsb.ps1 -IncludeWifiFirmware -BundleStressers -RunQemuTest
+```
+
+What the Undervolty USB shift-left suite gates automatically:
+- **C0 Warm-Handoff & Stresser Contention:** Verifies `hold-c0` defaults to `--max-sec 0` (no 180s premature death during `Overnight`/`FullWeek` Phase 4), pauses once `y-cruncher`/`mprime` is running (100% uncontested execution so weak CCD1 cores are caught individually), re-arms right before process exit/termination, prevents 64 KB stdout pipe deadlocks, and catches premature `mprime` crashes (`SIGSEGV`/non-zero exit).
+- **Multi-Reboot Progression & Anti-Bootloop Fingerprint:** Runs multi-reboot Dual-CCD `9950X3D` campaigns verifying Phase 5 & Phase 6 pre-commit markers store exact `coMap` + `csSpec` fingerprints so progressing backoffs never trip `BOOTLOOP_GUARD`, while stuck identical offsets trip `BOOTLOOP_GUARD` on strike 2.
+- **Monotonic Phase 6 Soak Floor Across Reboots:** Verifies Phase 6 soft-error `+1` backoffs sync `combinedLimit` / soak floor cleanly across reboots (including near-zero clamp `comb=-1, buf=3 -> 0 -> +1`) without ever clobbering prior backoffs or jumping into positive overvolt.
+- **Abort Banner & Mobile Layout Parity (`tests/Invoke-UsbWebUiAudit.mjs`):** Renders `usb-os/app/undervolty_web.py` in headless Edge/Chrome across `360px`/`390px`/`412px`/`1280px` and all 9 appliance states (`IDLE`, `RUNNING`, `PAUSED`, `AUTO_RESUMING`, `LOCKDOWN`, `RO_USB`, `COMPLETED`, `ABORTED_BOOTLOOP`, `ABORTED_THERMAL`) plus SSR `/?view=bios`, gating zero overflow, zero layout shift, and unmistakable red `abortReason` banners on both TUI and Phone Web UI.
+- **Bare-Metal Build & Safety Contracts:** Enforces LF-only (`\n`) on all `usb-os/` files, `--disable-shim-lock` on both `grub-mkrescue` & `grub-mkstandalone`, zero `set prefix=($root)`, `modprobe.blacklist=nvme`, `nohz_full=1-63` + `irqaffinity=0` (zero `isolcpus=...,domain`), `usbhid`, `fsck.fat`, native `gcc -O2 -Wall -Wextra -Werror` compilation of `uv-hwctl.c`, and real OVMF UEFI + `OVMF_CODE_4M.secboot.fd` QEMU boot tests with zero-byte-change NVMe SHA-256 verification.
+- **Non-Destructive USB Boot Updates:** When updating an already-flashed USB stick with preserved user data on `UVDATA`, use `.\scripts\New-UndervoltyUsb.ps1 -DiskNumber <N> -UpdateBootOnly` (strictly updates Partition 1 `UVBOOT` with SHA-256 verification and never touches Partition 2 `UVDATA` or Disk 0).
 
 ## Verification Commands
 

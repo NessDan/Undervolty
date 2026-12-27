@@ -582,22 +582,26 @@ class C0WarmHandoffScope:
         self,
         hwctl_bin: Optional[str],
         os_cpus: Sequence[int],
-        max_sec: int = 180,
+        max_sec: int = 0,
         enabled: bool = True,
         event_log: Optional[List[Tuple[str, Any]]] = None,
+        owner: Optional[Any] = None,
     ) -> None:
         self.hwctl_bin = hwctl_bin
         self.os_cpus = [int(c) for c in os_cpus]
-        self.max_sec = max(1, min(180, int(max_sec)))
+        # 0 = no premature SIGALRM death in long Phase 4 Overnight/FullWeek profiles;
+        # uv-hwctl uses PR_SET_PDEATHSIG + getppid()==1 so zero orphan spinners can survive.
+        req_max = int(max_sec)
+        self.max_sec = 0 if req_max <= 0 else min(86400, req_max)
         self.enabled = bool(enabled)
         self.event_log = event_log
+        self._owner = owner
+        self._prev_owner_scope: Optional[Any] = None
         self._proc: Optional[subprocess.Popen] = None
         self.active = False
         self.paused = False
 
-    def start(self) -> bool:
-        if self.event_log is not None:
-            self.event_log.append(("start", list(self.os_cpus)))
+    def _spawn_proc(self) -> bool:
         if not self.enabled or not self.hwctl_bin or not os.path.isfile(self.hwctl_bin):
             return False
         cpu_spec = ",".join(str(c) for c in self.os_cpus) if self.os_cpus else "all"
@@ -628,40 +632,12 @@ class C0WarmHandoffScope:
                 return True
         except OSError:
             pass
-        self.stop()
+        self._terminate_proc()
         return False
 
-    def pause(self, settle_ms: int = 10) -> None:
-        if self.event_log is not None:
-            self.event_log.append(("pause", list(self.os_cpus)))
-        self.paused = True
-        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR1"):
-            try:
-                self._proc.send_signal(signal.SIGUSR1)
-                if settle_ms > 0:
-                    time.sleep(settle_ms / 1000.0)
-            except OSError:
-                pass
-
-    def resume(self, settle_ms: int = 15) -> None:
-        if self.event_log is not None:
-            self.event_log.append(("resume", list(self.os_cpus)))
-        self.paused = False
-        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR2"):
-            try:
-                self._proc.send_signal(signal.SIGUSR2)
-                if settle_ms > 0:
-                    time.sleep(settle_ms / 1000.0)
-            except OSError:
-                pass
-
-    def stop(self) -> None:
-        if self.event_log is not None:
-            self.event_log.append(("stop", list(self.os_cpus)))
+    def _terminate_proc(self) -> None:
         proc = self._proc
         self._proc = None
-        self.active = False
-        self.paused = False
         if proc is None:
             return
         try:
@@ -681,12 +657,73 @@ class C0WarmHandoffScope:
                 except OSError:
                     pass
 
+    def start(self) -> bool:
+        if self.event_log is not None:
+            self.event_log.append(("start", list(self.os_cpus)))
+        self.paused = False
+        if not self.enabled or not self.hwctl_bin or not os.path.isfile(self.hwctl_bin):
+            return False
+        if self._spawn_proc():
+            return True
+        self.active = False
+        return False
+
+    def pause(self, settle_ms: int = 10) -> None:
+        if self.paused:
+            return
+        if self.event_log is not None:
+            self.event_log.append(("pause", list(self.os_cpus)))
+        self.paused = True
+        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR1"):
+            try:
+                self._proc.send_signal(signal.SIGUSR1)
+                if settle_ms > 0:
+                    time.sleep(settle_ms / 1000.0)
+            except OSError:
+                pass
+
+    def resume(self, settle_ms: int = 15) -> None:
+        proc_dead = self.enabled and self.active and (self._proc is None or self._proc.poll() is not None)
+        if not self.paused and not proc_dead:
+            return
+        if self.paused and self.event_log is not None:
+            self.event_log.append(("resume", list(self.os_cpus)))
+        self.paused = False
+        if proc_dead:
+            self._terminate_proc()
+            self._spawn_proc()
+            if settle_ms > 0:
+                time.sleep(settle_ms / 1000.0)
+            return
+        if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR2"):
+            try:
+                self._proc.send_signal(signal.SIGUSR2)
+                if settle_ms > 0:
+                    time.sleep(settle_ms / 1000.0)
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        if self.event_log is not None:
+            self.event_log.append(("stop", list(self.os_cpus)))
+        self.active = False
+        self.paused = False
+        self._terminate_proc()
+
     def __enter__(self) -> "C0WarmHandoffScope":
+        if self._owner is not None:
+            self._prev_owner_scope = getattr(self._owner, "_active_c0_scope", None)
+            self._owner._active_c0_scope = self
         self.start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.stop()
+        try:
+            self.stop()
+        finally:
+            if self._owner is not None:
+                self._owner._active_c0_scope = self._prev_owner_scope
+                self._prev_owner_scope = None
 
 
 class HardwareBackend:
@@ -843,8 +880,8 @@ class HardwareBackend:
             "--mode", mode,
         ], timeout_sec=max(45, int(duration_sec) + 45), watchdog=watchdog)
 
-    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 180) -> C0WarmHandoffScope:
-        return C0WarmHandoffScope(self.hwctl_bin, os_cpus=os_cpus, max_sec=max_sec, enabled=True)
+    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 0) -> C0WarmHandoffScope:
+        return C0WarmHandoffScope(self.hwctl_bin, os_cpus=os_cpus, max_sec=max_sec, enabled=True, owner=self)
 
     def run_workload(
         self,
@@ -854,10 +891,12 @@ class HardwareBackend:
         duration_sec: float,
         max_temp_c: float = 92.0,
         watchdog: Optional[HardwareWatchdog] = None,
+        c0_scope: Optional[C0WarmHandoffScope] = None,
     ) -> Dict[str, Any]:
         """Run named stress workload (y-cruncher KZN/KGR/VT3, mprime SSE/AVX2/Blend, or native C pulse/bench)."""
         smca_pre = self.poll_smca()
         pre_events = int(smca_pre.get("eventCount", 0))
+        eff_c0 = c0_scope if c0_scope is not None else getattr(self, "_active_c0_scope", None)
 
         if workload in ("mwaitx_pulse", "cstate_pulse"):
             res = self.pulse(core=core_index, duration_sec=duration_sec, mode="mixed", watchdog=watchdog)
@@ -892,14 +931,26 @@ class HardwareBackend:
                 elif "avx2" in cpu_flags:
                     chosen_yc = yc_kgr
                 if chosen_yc:
-                    return self._run_linux_ycruncher(chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+                    return self._run_linux_ycruncher(
+                        chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog, c0_scope=eff_c0,
+                    )
 
             if "mprime" in workload and mp_bin:
-                return self._run_linux_mprime(mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog)
+                return self._run_linux_mprime(
+                    mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog, c0_scope=eff_c0,
+                )
 
-        # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled
+        # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled.
+        # Pause hold-c0 while bench runs so the native worker gets 100% uncontested execution.
         all_c = (core_index < 0)
-        res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec), watchdog=watchdog)
+        paused_here = bool(eff_c0 is not None and not eff_c0.paused)
+        if paused_here and eff_c0 is not None:
+            eff_c0.pause(settle_ms=0)
+        try:
+            res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec), watchdog=watchdog)
+        finally:
+            if paused_here and eff_c0 is not None:
+                eff_c0.resume(settle_ms=0)
         res["engine"] = "uv-hwctl-native-fallback"
         return self._finalize_workload(workload, res, pre_events)
 
@@ -923,7 +974,8 @@ class HardwareBackend:
 
     def _run_linux_ycruncher(
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
-        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
+        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog],
+        c0_scope: Optional[C0WarmHandoffScope] = None,
     ) -> Dict[str, Any]:
         work_dir = tempfile.mkdtemp(prefix="uv-yc-")
         try:
@@ -931,16 +983,19 @@ class HardwareBackend:
             with open(cfg_path, "w", encoding="ascii") as f:
                 f.write(build_ycruncher_stress_cfg(workload, os_cpus, duration_sec))
             cmd = [binary, "pause:-2", "skip-warnings", "config", cfg_path]
+            natural_sec = float(max(5, int(round(duration_sec))))
             return self._run_external_pinned(
                 cmd, workload, "y-cruncher", os_cpus, duration_sec + 25.0,
                 max_temp_c, pre_events, watchdog, cwd=os.path.dirname(binary) or None,
+                c0_scope=c0_scope, natural_exit_sec=natural_sec,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
     def _run_linux_mprime(
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
-        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog]
+        max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog],
+        c0_scope: Optional[C0WarmHandoffScope] = None,
     ) -> Dict[str, Any]:
         work_dir = tempfile.mkdtemp(prefix="uv-mprime-")
         effective_cpus = list(os_cpus) if os_cpus else get_all_online_cpus()
@@ -969,6 +1024,7 @@ class HardwareBackend:
             res = self._run_external_pinned(
                 cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c,
                 pre_events, watchdog, stop_at_duration=True, cwd=work_dir,
+                c0_scope=c0_scope,
             )
             res_txt = os.path.join(work_dir, "results.txt")
             if os.path.exists(res_txt):
@@ -986,6 +1042,8 @@ class HardwareBackend:
         limit_sec: float, max_temp_c: float, pre_events: int,
         watchdog: Optional[HardwareWatchdog], stop_at_duration: bool = False,
         cwd: Optional[str] = None,
+        c0_scope: Optional[C0WarmHandoffScope] = None,
+        natural_exit_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         # CRITICAL: Orchestrator is pinned to housekeeping CPU 0; all-core workloads (os_cpus == [])
         # MUST explicitly restore child affinity to ALL online CPUs so stressers aren't trapped on CPU 0!
@@ -998,17 +1056,40 @@ class HardwareBackend:
                 except OSError:
                     pass
 
+        # Hold C0 warm across stresser process spawn, then pause once running so y-cruncher/mprime
+        # gets 100% uncontested execution, and re-arm right before process exit/termination!
+        if c0_scope is not None and c0_scope.paused:
+            c0_scope.resume(settle_ms=0)
+
+        out_f = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, preexec_fn=_preexec, cwd=cwd,
+            cmd, stdout=out_f, stderr=subprocess.STDOUT,
+            preexec_fn=_preexec, cwd=cwd,
         )
         t0 = time.monotonic()
         peak_temp = 0.0
         thermal_abort = False
+        terminated_by_us = False
         over_polls = 0
         abort_temp_c = float(max_temp_c) + float(getattr(self, "thermal_abort_margin_c", EMERGENCY_THERMAL_ABORT_MARGIN_C))
         req_polls = max(2, int(getattr(self, "thermal_abort_polls", THERMAL_ABORT_CONSECUTIVE_POLLS)))
+        rearm_before_exit_sec: Optional[float] = (
+            max(0.25, float(natural_exit_sec) - 1.5)
+            if (c0_scope is not None and not stop_at_duration and natural_exit_sec is not None)
+            else None
+        )
+        out = ""
         try:
+            # Brief warm-handoff overlap (up to 200ms) while stresser finishes exec and loads the core,
+            # then pause hold-c0 so it never steals CPU slices or masks weak cores!
+            if c0_scope is not None:
+                overlap_sec = min(0.2, max(0.05, float(limit_sec) * 0.25))
+                overlap_end = t0 + overlap_sec
+                while time.monotonic() < overlap_end and proc.poll() is None:
+                    time.sleep(min(0.025, max(0.005, overlap_end - time.monotonic())))
+                if proc.poll() is None:
+                    c0_scope.pause(settle_ms=0)
+
             while proc.poll() is None:
                 if watchdog:
                     watchdog.ping()
@@ -1021,28 +1102,72 @@ class HardwareBackend:
                         over_polls += 1
                         if over_polls >= req_polls:
                             thermal_abort = True
+                            if c0_scope is not None and c0_scope.paused:
+                                c0_scope.resume(settle_ms=20)
                             proc.terminate()
                             break
                     else:
                         over_polls = 0
-                if (time.monotonic() - t0) >= limit_sec:
+                elapsed_now = time.monotonic() - t0
+                if (
+                    rearm_before_exit_sec is not None
+                    and c0_scope is not None
+                    and c0_scope.paused
+                    and elapsed_now >= rearm_before_exit_sec
+                ):
+                    c0_scope.resume(settle_ms=0)
+                if elapsed_now >= limit_sec:
+                    terminated_by_us = True
+                    if c0_scope is not None and c0_scope.paused:
+                        c0_scope.resume(settle_ms=20)
                     proc.terminate()
                     break
-                time.sleep(0.5)
-            out, _ = proc.communicate(timeout=5)
+                sleep_cap = max(0.02, float(limit_sec) - elapsed_now)
+                if (
+                    rearm_before_exit_sec is not None
+                    and c0_scope is not None
+                    and c0_scope.paused
+                    and rearm_before_exit_sec > elapsed_now
+                ):
+                    sleep_cap = min(sleep_cap, max(0.02, rearm_before_exit_sec - elapsed_now))
+                time.sleep(min(0.5, sleep_cap))
+
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+            out_f.seek(0)
+            out = out_f.read()
         except Exception:
-            proc.kill()
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
             out = ""
+        finally:
+            try:
+                out_f.close()
+            except OSError:
+                pass
+            if c0_scope is not None and c0_scope.paused:
+                c0_scope.resume(settle_ms=0)
 
         smca_post = self.poll_smca()
         new_smca = max(0, int(smca_post.get("eventCount", 0)) - pre_events)
         # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
         calc_err = bool(YCRUNCHER_ERROR_RE.search(out or ""))
+        rc = proc.returncode
+        unexpected_exit = (
+            (stop_at_duration and (not terminated_by_us) and rc != 0)
+            or ((not stop_at_duration) and rc not in (0, -signal.SIGTERM))
+        )
         if thermal_abort:
             passed, reason = False, "THERMAL_LIMIT"
         elif new_smca > 0:
             passed, reason = False, "SMCA_ERROR"
-        elif calc_err or (not stop_at_duration and proc.returncode not in (0, -signal.SIGTERM)):
+        elif calc_err or unexpected_exit:
             passed, reason = False, "CALC_ERROR"
         else:
             passed, reason = True, "OK"
@@ -1107,8 +1232,11 @@ class SimHardwareBackend:
         self.stress_bins = {"ycruncher": None, "mprime": None}
         self.c0_handoff_events: List[Tuple[str, Any]] = []
 
-    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 180) -> C0WarmHandoffScope:
-        return C0WarmHandoffScope(None, os_cpus=os_cpus, max_sec=max_sec, enabled=False, event_log=self.c0_handoff_events)
+    def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 0) -> C0WarmHandoffScope:
+        return C0WarmHandoffScope(
+            None, os_cpus=os_cpus, max_sec=max_sec, enabled=False,
+            event_log=self.c0_handoff_events, owner=self,
+        )
 
     def info(self) -> Dict[str, Any]:
         n = len(self.true_limits)
@@ -1256,34 +1384,47 @@ class SimHardwareBackend:
 
     def run_workload(
         self, workload: str, os_cpus: List[int], core_index: int,
-        duration_sec: float, max_temp_c: float = 92.0, watchdog: Optional[HardwareWatchdog] = None
+        duration_sec: float, max_temp_c: float = 92.0, watchdog: Optional[HardwareWatchdog] = None,
+        c0_scope: Optional[C0WarmHandoffScope] = None,
     ) -> Dict[str, Any]:
-        if self.thermal_trip:
-            return {"passed": False, "workload": workload, "engine": "sim", "reason": "THERMAL_LIMIT", "smcaNewErrors": 0, "peakTempC": max_temp_c + 5.0}
-        if workload.startswith("baseline_") and self.fail_baseline_ram:
-            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 1, "peakTempC": 68.0}
+        eff_c0 = c0_scope if c0_scope is not None else getattr(self, "_active_c0_scope", None)
+        pause_for_stresser = bool(
+            eff_c0 is not None
+            and not eff_c0.paused
+            and workload not in ("mwaitx_pulse", "cstate_pulse", "cliff_drop")
+        )
+        if pause_for_stresser and eff_c0 is not None:
+            eff_c0.pause(settle_ms=0)
+        try:
+            if self.thermal_trip:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "THERMAL_LIMIT", "smcaNewErrors": 0, "peakTempC": max_temp_c + 5.0}
+            if workload.startswith("baseline_") and self.fail_baseline_ram:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 1, "peakTempC": 68.0}
 
-        # Curve Shaper check
-        med_cs = self.current_cs["Med"][2]
-        hi_cs = self.current_cs["High"][2]
-        mx_cs = self.current_cs["Max"][2]
-        if med_cs < self.cs_med_limit or hi_cs < self.cs_high_limit or mx_cs < self.cs_max_limit:
-            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
+            # Curve Shaper check
+            med_cs = self.current_cs["Med"][2]
+            hi_cs = self.current_cs["High"][2]
+            mx_cs = self.current_cs["Max"][2]
+            if med_cs < self.cs_med_limit or hi_cs < self.cs_high_limit or mx_cs < self.cs_max_limit:
+                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
 
-        if core_index >= 0:
-            co = self.current_co.get(core_index, 0)
-            if (core_index == self.hard_crash_core and co <= self.hard_crash_at_or_below and not self.hard_crash_triggered):
-                self.hard_crash_triggered = True
-                raise SystemError(f"SIMULATED_HARD_CRASH_REBOOT core={core_index} co={co}")
-            if core_index == self.smca_error_core and co <= self.smca_error_at_or_below:
-                return {"passed": False, "workload": workload, "engine": "sim", "reason": "SMCA_ERROR", "smcaNewErrors": 1, "peakTempC": 66.0}
-            if co < self.true_limits[core_index]:
-                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 68.0}
-            return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 64.0}
+            if core_index >= 0:
+                co = self.current_co.get(core_index, 0)
+                if (core_index == self.hard_crash_core and co <= self.hard_crash_at_or_below and not self.hard_crash_triggered):
+                    self.hard_crash_triggered = True
+                    raise SystemError(f"SIMULATED_HARD_CRASH_REBOOT core={core_index} co={co}")
+                if core_index == self.smca_error_core and co <= self.smca_error_at_or_below:
+                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "SMCA_ERROR", "smcaNewErrors": 1, "peakTempC": 66.0}
+                if co < self.true_limits[core_index]:
+                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 68.0}
+                return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 64.0}
 
-        # Combined all-core check
-        for i, co in self.current_co.items():
-            eff_lim = self.true_limits[i] + self.combined_penalty[i]
-            if co < eff_lim:
-                return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": i, "smcaNewErrors": 0, "peakTempC": 76.0}
-        return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 75.0}
+            # Combined all-core check
+            for i, co in self.current_co.items():
+                eff_lim = self.true_limits[i] + self.combined_penalty[i]
+                if co < eff_lim:
+                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": i, "smcaNewErrors": 0, "peakTempC": 76.0}
+            return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 75.0}
+        finally:
+            if pause_for_stresser and eff_c0 is not None:
+                eff_c0.resume(settle_ms=0)

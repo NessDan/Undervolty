@@ -286,7 +286,7 @@ def render_spa_html(ctx: ControlCenterContext) -> str:
 body{{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15px;}}
 .wrap{{max-width:1080px;margin:0 auto;padding:14px;}}
 header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px;}}
-.brand{{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;}}
+.brand{{display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-weight:700;font-size:18px;}}
 .pill{{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;border:1px solid var(--line);white-space:nowrap;}}
 .pill.ok{{color:var(--ok);border-color:#166534;}} .pill.warn{{color:var(--warn);border-color:#854d0e;}} .pill.bad{{color:var(--bad);border-color:#991b1b;}}
 #syncPill{{min-width:156px;text-align:center;display:inline-flex;align-items:center;justify-content:center;}}
@@ -360,6 +360,11 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
   <div class="card" id="roWarnBanner" style="display:none;border-color:#f59e0b;background:#2a1f0d;">
     <div style="font-weight:700;color:#fcd34d;margin-bottom:4px;">USB Persistence Partition Is Read-Only</div>
     <div style="font-size:13px;color:#fde68a;">The USB filesystem mounted read-only after an unclean shutdown. Reboot once so automatic <code>fsck.fat</code> repairs it, or inspect the drive on Windows.</div>
+  </div>
+
+  <div class="card" id="abortBanner" style="display:none;border-color:#ef4444;background:#2a1215;">
+    <div id="abortBannerTitle" style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Run Aborted — SMU Reset to Safe CO=0</div>
+    <div id="abortBannerReason" style="font-size:13px;color:#fecaca;line-height:1.45;overflow-wrap:anywhere;word-break:break-word;"></div>
   </div>
 
   <div class="card">
@@ -731,8 +736,29 @@ async function poll() {{
     const rtEl = document.getElementById('runTimeLine');
     const pctSubEl = document.getElementById('kpiPctSub');
     const crashSubEl = document.getElementById('kpiCrashSub');
+    const statusPillEl = document.getElementById('statusPill');
+    const abortBannerEl = document.getElementById('abortBanner');
+    const abortTitleEl = document.getElementById('abortBannerTitle');
+    const abortReasonEl = document.getElementById('abortBannerReason');
     if (st) {{
-      document.getElementById('statusPill').textContent = st.status || 'IDLE';
+      const stStr = String(st.status || 'IDLE');
+      statusPillEl.textContent = stStr;
+      if (stStr.startsWith('ABORTED')) {{
+        statusPillEl.className = 'pill bad';
+        const abCat = String(st.abortCategory || '').trim();
+        abortTitleEl.textContent = 'Run Aborted' + (abCat ? (' (' + abCat + ')') : '') + ' — SMU Reset to Safe CO=0';
+        abortReasonEl.textContent = String(st.abortReason || '').trim() || 'Run aborted cleanly and SMU offsets were reset to safe CO=0.';
+        abortBannerEl.style.display = 'block';
+      }} else {{
+        abortBannerEl.style.display = 'none';
+        if (stStr === 'COMPLETED' || stStr === 'RUNNING') {{
+          statusPillEl.className = 'pill ok';
+        }} else if (stStr === 'PAUSED') {{
+          statusPillEl.className = 'pill warn';
+        }} else {{
+          statusPillEl.className = 'pill';
+        }}
+      }}
       const pct = (st.progress && st.progress.percentComplete) || 0;
       document.getElementById('progBar').style.width = pct + '%';
       document.getElementById('kpiPct').textContent = pct.toFixed(0) + '%';
@@ -849,7 +875,11 @@ async function poll() {{
         qrImg.dataset.qrKey = '';
       }}
     }} else {{
-      document.getElementById('statusPill').textContent = 'IDLE';
+      statusPillEl.textContent = 'IDLE';
+      statusPillEl.className = 'pill';
+      abortBannerEl.style.display = 'none';
+      document.getElementById('completeHeroCard').style.display = 'none';
+      document.getElementById('exportCard').style.display = 'none';
       pctSubEl.textContent = '';
       crashSubEl.textContent = '0 crashes';
       updateIdleEstimateLine();

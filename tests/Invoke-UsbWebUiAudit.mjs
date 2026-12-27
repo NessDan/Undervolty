@@ -1,0 +1,759 @@
+#!/usr/bin/env node
+/**
+ * Shift-Left Headless Browser UI & Mobile Layout Regression Audit for Undervolty USB Phone Control Center.
+ *
+ * Zero external dependencies — uses Node 24 built-in WebSocket + fetch + system Edge/Chrome via CDP.
+ * Renders the REAL SPA HTML & SSR BIOS HTML from usb-os/app/undervolty_web.py across mobile (360, 390, 412)
+ * and desktop (1280) viewports and across ALL bare-metal appliance states:
+ *   IDLE, RUNNING, PAUSED, AUTO_RESUMING, LOCKDOWN, RO_USB, COMPLETED, ABORTED_BOOTLOOP, ABORTED_THERMAL, SSR_BIOS.
+ *
+ * Asserts:
+ *   1. Zero horizontal overflow (scrollWidth <= innerWidth) — including long 16-core coMap abort reasons at 360px
+ *   2. Zero visible elements clipped past viewport right edge (outside .scroll)
+ *   3. Zero 1-char vertical text crushes or multi-line pill bloat
+ *   4. Zero uncaught JS exceptions or console errors
+ *   5. Zero layout shift (<= 1.5px) across Live -> transient failure -> sustained failure -> recovered polling;
+ *      single transient failure never flashes amber "Reconnecting..."
+ *   6. Exact functional visibility of #abortBanner (red, with category + abortReason), #lockdownBanner,
+ *      #autoResumeBanner, #roWarnBanner, #completeHeroCard (16-core grid + engineering matrix toggle),
+ *      core-scaled profile estimates, runtime/ETA, and SSR /?view=bios QR & table.
+ *
+ * Usage:
+ *   node tests/Invoke-UsbWebUiAudit.mjs
+ *   node tests/Invoke-UsbWebUiAudit.mjs --screenshots <dir> --require-browser
+ */
+
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '..');
+
+function parseArgs(argv) {
+  const out = { screenshotsDir: '', requireBrowser: false, verbose: false, wslDistro: 'Ubuntu' };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--screenshots' && argv[i + 1]) { out.screenshotsDir = path.resolve(argv[++i]); }
+    else if (a === '--wsl-distro' && argv[i + 1]) { out.wslDistro = argv[++i]; }
+    else if (a === '--require-browser') { out.requireBrowser = true; }
+    else if (a === '--verbose' || a === '-v') { out.verbose = true; }
+  }
+  return out;
+}
+
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.UNDERVOLTY_AUDIT_BROWSER,
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  for (const bin of ['msedge.exe', 'chrome.exe', 'msedge', 'google-chrome', 'chromium']) {
+    try {
+      const r = spawnSync(process.platform === 'win32' ? 'where' : 'which', [bin], { encoding: 'utf8', timeout: 3000 });
+      if (r.status === 0 && r.stdout) {
+        const hit = r.stdout.split(/\r?\n/).map((s) => s.trim()).find((s) => s && fs.existsSync(s));
+        if (hit) return hit;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function toWslPath(winPath) {
+  const norm = winPath.replace(/\\/g, '/');
+  const m = norm.match(/^([A-Za-z]):\/(.*)$/);
+  if (!m) return norm;
+  return `/mnt/${m[1].toLowerCase()}/${m[2]}`;
+}
+
+function renderRealUsbHtmlBundle(wslDistro) {
+  const pyCode = [
+    'import json, os, sys, tempfile',
+    'sys.path.insert(0, sys.argv[1])',
+    'from undervolty_web import ControlCenterContext, render_spa_html, render_ssr_bios_html',
+    'from undervolty_transfer import save_atomic_fsync',
+    'with tempfile.TemporaryDirectory(prefix="uv-web-audit-") as td:',
+    '    cores = {}',
+    '    for i in range(16):',
+    '        fin = -38 if i < 8 else -26',
+    '        cores[str(i)] = {"logicalCore": i, "physicalSlot": i % 8, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 236 - (i % 8) * 5, "finalRecommendedCo": fin, "hardCrashes": 0}',
+    '    st = {',
+    '        "schemaVersion": 2, "status": "COMPLETED", "profileName": "Overnight", "bclkMhz": 100.0,',
+    '        "hardware": {"cpuName": "AMD Ryzen 9 9950X3D 16-Core Processor", "mbVendor": "ASUSTeK COMPUTER INC.", "mbName": "ROG STRIX X870E-E GAMING WIFI", "physicalCores": 16, "ccds": 2, "effectiveMaxTempC": 95.0},',
+    '        "pboEnvelope": {"selectedName": "BIOS_Current", "ppt": None, "fmaxMhz": 5950},',
+    '        "curveShaper": {"supported": True, "tuned": True, "spec": "med:0,-6,-6"},',
+    '        "cores": cores,',
+    '    }',
+    '    save_atomic_fsync(os.path.join(td, "state", "state.json"), json.dumps(st).encode("utf-8"))',
+    '    ctx = ControlCenterContext(data_root=td, simulate=True)',
+    '    spa = render_spa_html(ctx)',
+    '    bios = render_ssr_bios_html(ctx)',
+    '    qr_svg = (ctx.get_bios_qr_svg() or b"").decode("utf-8")',
+    '    print(json.dumps({"spaHtml": spa, "ssrBiosHtml": bios, "qrSvg": qr_svg, "csrfToken": ctx.csrf_token}))',
+  ].join('\n');
+
+  const appDirWin = path.join(repoRoot, 'usb-os', 'app');
+  const attempts = [];
+  if (process.platform === 'win32') {
+    attempts.push(['wsl.exe', ['-d', wslDistro, '--', 'python3', '-c', pyCode, toWslPath(appDirWin)]]);
+    attempts.push(['python3', ['-c', pyCode, appDirWin]]);
+    attempts.push(['python', ['-c', pyCode, appDirWin]]);
+  } else {
+    attempts.push(['python3', ['-c', pyCode, appDirWin]]);
+    attempts.push(['python', ['-c', pyCode, appDirWin]]);
+  }
+
+  let lastErr = '';
+  for (const [cmd, cmdArgs] of attempts) {
+    try {
+      const r = spawnSync(cmd, cmdArgs, { encoding: 'utf8', timeout: 20000, maxBuffer: 10 * 1024 * 1024 });
+      if (r.status === 0 && r.stdout && r.stdout.trim().startsWith('{')) {
+        return JSON.parse(r.stdout.trim());
+      }
+      lastErr = `${cmd}: rc=${r.status} stderr=${(r.stderr || '').slice(0, 400)}`;
+    } catch (e) {
+      lastErr = `${cmd}: ${e.message}`;
+    }
+  }
+  throw new Error(`Unable to render HTML from usb-os/app/undervolty_web.py (${lastErr})`);
+}
+
+function make16CoreMap(completed) {
+  const cores = {};
+  for (let i = 0; i < 16; i++) {
+    const isCcd0 = i < 8;
+    const rough = isCcd0 ? -40 : -28;
+    const knee = rough;
+    const deep = isCcd0 ? -40 : -26;
+    const comb = isCcd0 ? -38 : -26;
+    const fin = completed ? (comb + 2) : (i < 8 ? -36 : -24);
+    cores[String(i)] = {
+      logicalCore: i,
+      physicalSlot: i % 8,
+      ccd: isCcd0 ? 0 : 1,
+      ccx: isCcd0 ? 0 : 1,
+      cppcPerfRank: isCcd0 ? (166 + (i * 5)) : (236 - ((i - 8) * 4)),
+      roughLimit: rough,
+      perfKnee: knee,
+      deepIsolatedLimit: deep,
+      combinedLimit: comb,
+      discoveredFinalCo: fin,
+      finalRecommendedCo: fin,
+      hardCrashes: i === 9 ? 1 : 0,
+      softErrors: i === 12 ? 1 : 0,
+      smcaErrors: 0,
+      lastStretchPpm: isCcd0 ? 1000000 : 999350,
+      lastEffectiveMhz: isCcd0 ? 5584.2 : 5696.4,
+    };
+  }
+  return cores;
+}
+
+function makeUsbFixtureStatus(mode, csrfToken) {
+  const cores = mode === 'IDLE' ? {} : make16CoreMap(mode === 'COMPLETED');
+  const base = {
+    ok: true,
+    timestampUtc: '2026-12-27T08:00:00.000000Z',
+    appliance: 'Undervolty-USB',
+    csrfToken,
+    lanIp: '192.168.1.42',
+    interfaces: [{ iface: 'eth0', ip: '192.168.1.42' }],
+    runnerAlive: mode === 'RUNNING',
+    autoResume: mode === 'AUTO_RESUMING' ? {
+      active: true,
+      remainingSec: 4.0,
+      totalDelaySec: 5.0,
+      profileName: 'Overnight',
+      currentPhase: 'Phase6_LongSoak',
+      percentComplete: 86.1,
+      crashMarkerPresent: true,
+    } : null,
+    usbWritable: mode !== 'RO_USB',
+    uefiBiosRebootSupported: true,
+    nvmeMountedCount: 0,
+    kernelLockdown: mode === 'LOCKDOWN' ? 'integrity' : 'none',
+    smuDevicePresent: mode !== 'LOCKDOWN',
+    telemetry: { tctlC: 71.4, ccd0C: 68.0, ccd1C: 70.2, prochot: false, smcaEvents: 0 },
+    hardware: {
+      cpuName: 'AMD Ryzen 9 9950X3D 16-Core Processor',
+      mbVendor: 'ASUSTeK COMPUTER INC.',
+      mbName: 'ROG STRIX X870E-E GAMING WIFI',
+      physicalCores: 16,
+      ccds: 2,
+      effectiveMaxTempC: 95.0,
+    },
+    platform: {
+      scalingDriver: 'amd-pstate-epp',
+      governor: 'performance',
+      epp: 'performance',
+      amd3dVcacheMode: 'frequency',
+      nohzFullCpus: '1-63',
+      isolatedCpus: '',
+    },
+    physicalCores: 16,
+    profileEstimates: {
+      Express: { minutes: 58.0, label: '~1h' },
+      Standard: { minutes: 148.0, label: '~2.5h' },
+      Overnight: { minutes: 540.0, label: '~9h' },
+      FullWeek: { minutes: 2160.0, label: '~1.5d' },
+    },
+    crashSummary: {
+      totalHardCrashes: mode === 'ABORTED_BOOTLOOP' ? 2 : (mode === 'IDLE' ? 0 : 1),
+      perCoreHardCrashes: mode === 'IDLE' ? 0 : (mode === 'ABORTED_BOOTLOOP' ? 0 : 1),
+      allCoreHardCrashes: mode === 'ABORTED_BOOTLOOP' ? 2 : 0,
+    },
+    runTiming: {
+      elapsedSeconds: mode === 'IDLE' ? 0 : 36034.8,
+      elapsedText: mode === 'IDLE' ? '' : '10h 00m',
+      estimatedRemainingMin: mode === 'COMPLETED' ? 0 : 125.0,
+      etaText: mode === 'COMPLETED' ? 'Completed' : '~2h',
+    },
+    biosGuide: {
+      vendor: 'ASUS',
+      entryKey: 'Del or F2 -> F7 (Advanced Mode)',
+      pboPath: 'Ai Tweaker -> Precision Boost Overdrive',
+      coPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer',
+      csPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper',
+      saveKey: 'F10',
+    },
+    state: null,
+    exports: {},
+  };
+
+  if (mode === 'IDLE' || mode === 'LOCKDOWN') {
+    return base;
+  }
+
+  const coMapLong = Array.from({ length: 16 }, (_, i) => `${i}:${i < 8 ? -35 : -24}`).join(',');
+  const statusMap = {
+    RUNNING: 'RUNNING',
+    PAUSED: 'PAUSED',
+    AUTO_RESUMING: 'RUNNING',
+    RO_USB: 'RUNNING',
+    COMPLETED: 'COMPLETED',
+    ABORTED_BOOTLOOP: 'ABORTED_BASELINE_UNSTABLE',
+    ABORTED_THERMAL: 'ABORTED_THERMAL_LIMIT',
+  };
+  const abortCategoryMap = {
+    ABORTED_BOOTLOOP: 'BOOTLOOP_GUARD',
+    ABORTED_THERMAL: 'THERMAL_LIMIT',
+  };
+  const abortReasonMap = {
+    ABORTED_BOOTLOOP: `Anti-bootloop guard stopped repeated hard crash (Phase6_LongSoak, core=None, co=-35, workload=soak_block, coMap=${coMapLong}).`,
+    ABORTED_THERMAL: 'Thermal cap (95.0C) exceeded during Phase 6 Soak. Check cooler/pump PWM in BIOS.',
+  };
+  const stageMap = {
+    RUNNING: 'Phase 6: Soak (1420s / 7200s clean, pulse C9)',
+    PAUSED: 'Paused by user (SMU held at safe CO=0)',
+    AUTO_RESUMING: 'Phase 6: Soak (66s / 7200s clean, pulse C6)',
+    RO_USB: 'Phase 4: Deep Gauntlet Core 9 @ CO=-24',
+    COMPLETED: 'Completed — Verified Profile Exported to USB!',
+    ABORTED_BOOTLOOP: 'Aborted (BOOTLOOP_GUARD) — SMU reset to safe CO=0',
+    ABORTED_THERMAL: 'Aborted (THERMAL_LIMIT) — SMU reset to safe CO=0',
+  };
+
+  base.state = {
+    schemaVersion: 2,
+    status: statusMap[mode] || 'RUNNING',
+    profileName: 'Overnight',
+    safetyBufferCo: 2,
+    currentPhase: mode === 'COMPLETED' ? 'Phase7_FinalBenchmarkAndReport' : 'Phase6_LongSoak',
+    abortCategory: abortCategoryMap[mode] || '',
+    abortReason: abortReasonMap[mode] || '',
+    progress: {
+      phaseIndex: mode === 'COMPLETED' ? 7 : 6,
+      totalPhases: 8,
+      percentComplete: mode === 'COMPLETED' ? 100.0 : 86.1,
+      estimatedRemainingMin: mode === 'COMPLETED' ? 0.0 : 125.0,
+      etaText: mode === 'COMPLETED' ? 'Completed' : '~2h',
+      elapsedSeconds: 36034.8,
+      activeStageLabel: stageMap[mode] || '',
+    },
+    curveShaper: mode === 'COMPLETED'
+      ? { supported: true, done: true, tuned: true, spec: 'med:0,-6,-6' }
+      : { supported: true, done: false, tuned: false, spec: '' },
+    cores,
+    crashHistory: mode === 'ABORTED_BOOTLOOP' ? [
+      { type: 'HARD_CRASH', phase: 'Phase6_LongSoak', core: null, offset: -35, workload: 'soak_block', coFingerprint: coMapLong },
+      { type: 'HARD_CRASH', phase: 'Phase6_LongSoak', core: null, offset: -35, workload: 'soak_block', coFingerprint: coMapLong },
+    ] : [],
+    exports: mode === 'COMPLETED' ? {
+      profilePath: '/mnt/usb/undervolty/profiles/undervolty-usb-overnight.uvprofile.json',
+      uv1Code: 'UV1:eJzLSM3JyVcozy_KSVEozy9KycxL1y8uSUxJLEpVyC9KLMpJTM5WAAIAAAA',
+      biosQrUrl: 'https://undervolty.org/b?v=A&h=5c5c5c5c5c5c5c5c6868686868686868&t=95&cpu=9950X3D',
+      biosQrSvgPath: '/mnt/usb/undervolty/exports/bios_qr.svg',
+      cloudShareCode: 'UV99-50XD',
+    } : {},
+  };
+  base.exports = base.state.exports;
+  return base;
+}
+
+function startUsbFixtureServer(bundle) {
+  const control = { mode: 'RUNNING', failStatusCount: 0 };
+  const server = http.createServer((req, res) => {
+    const urlObj = new URL(req.url, 'http://127.0.0.1');
+    const secHeaders = {
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+    };
+    if (urlObj.pathname === '/favicon.ico') {
+      res.writeHead(204, secHeaders);
+      res.end();
+      return;
+    }
+    if (urlObj.pathname === '/' || urlObj.pathname === '/index.html') {
+      const isBios = (urlObj.searchParams.get('view') || '').toLowerCase() === 'bios';
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(isBios ? bundle.ssrBiosHtml : bundle.spaHtml);
+      return;
+    }
+    if (urlObj.pathname === '/api/export/bios_qr.svg') {
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'image/svg+xml; charset=utf-8' });
+      res.end(bundle.qrSvg || '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="#fff"/></svg>');
+      return;
+    }
+    if (urlObj.pathname === '/api/status') {
+      if (control.failStatusCount > 0) {
+        control.failStatusCount -= 1;
+        res.writeHead(503, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Simulated transient reboot' }));
+        return;
+      }
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(makeUsbFixtureStatus(control.mode, bundle.csrfToken)));
+      return;
+    }
+    res.writeHead(404, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end('{"ok":false,"error":"NOT_FOUND"}');
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, control }));
+  });
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ws = null;
+  }
+  async connect() {
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.wsUrl);
+      this.ws = ws;
+      ws.addEventListener('open', () => resolve());
+      ws.addEventListener('error', (err) => reject(err));
+      ws.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id) {
+          const p = this.pending.get(msg.id);
+          if (p) {
+            this.pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(`CDP ${p.method}: ${msg.error.message}`));
+            else p.resolve(msg.result);
+          }
+        } else if (msg.method) {
+          const fns = this.listeners.get(msg.method);
+          if (fns) fns.forEach((fn) => fn(msg.params));
+        }
+      });
+    });
+  }
+  on(method, fn) {
+    if (!this.listeners.has(method)) this.listeners.set(method, []);
+    this.listeners.get(method).push(fn);
+    return () => {
+      const arr = this.listeners.get(method);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    };
+  }
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evalJs(expression) {
+    const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (res.exceptionDetails) {
+      throw new Error(`Page JS error: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ''}`);
+    }
+    return res.result?.value;
+  }
+  close() {
+    try { this.ws?.close(); } catch {}
+  }
+}
+
+async function launchHeadlessBrowser(browserExe) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'undervolty-usb-ui-audit-'));
+  const args = [
+    '--headless=new',
+    '--disable-gpu',
+    '--window-size=1280,960',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    'about:blank',
+  ];
+  const proc = spawn(browserExe, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderrBuf = '';
+  const wsUrl = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`Browser startup timed out:\n${stderrBuf}`)), 15000);
+    const onData = (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timeout);
+        resolve(m[1]);
+      }
+    };
+    proc.stderr.on('data', onData);
+    proc.stdout.on('data', onData);
+    proc.on('exit', (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`Browser exited early (code=${code}):\n${stderrBuf}`));
+    });
+  });
+  const httpBase = wsUrl.replace(/^ws:\/\//, 'http://').replace(/\/devtools\/browser\/.*$/, '');
+  const targets = await (await fetch(`${httpBase}/json/list`)).json();
+  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) || targets[0];
+  if (!pageTarget?.webSocketDebuggerUrl) throw new Error('Could not find CDP page target');
+  return {
+    pageWsUrl: pageTarget.webSocketDebuggerUrl,
+    async dispose() {
+      try { proc.kill(); } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    },
+  };
+}
+
+const AUDIT_DOM_FN = `(() => {
+  const issues = [];
+  const vw = window.innerWidth;
+  const docSw = document.documentElement.scrollWidth;
+  if (docSw > vw + 1) {
+    issues.push({ code: 'HORIZONTAL_OVERFLOW', detail: 'scrollWidth=' + docSw + ' > innerWidth=' + vw });
+  }
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0.5 && r.height > 0.5;
+  };
+  for (const el of Array.from(document.querySelectorAll('body *'))) {
+    if (!isVisible(el)) continue;
+    if (el.closest('.scroll')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.right > vw + 2) {
+      issues.push({
+        code: 'VIEWPORT_CLIP',
+        detail: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + ' right=' + r.right.toFixed(1) + ' > vw=' + vw + ' text=' + JSON.stringify((el.textContent || '').trim().slice(0, 50)),
+      });
+      if (issues.length > 30) break;
+    }
+  }
+  for (const el of Array.from(document.querySelectorAll('.pill'))) {
+    if (!isVisible(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.height > 40) {
+      issues.push({ code: 'PILL_WRAP', detail: (el.id || '.pill') + ' h=' + r.height.toFixed(1) + ' text=' + JSON.stringify((el.textContent || '').trim()) });
+    }
+  }
+  for (const el of Array.from(document.querySelectorAll('p, div, span, strong, button, a, h1, h2, h3'))) {
+    if (!isVisible(el)) continue;
+    const directText = Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
+    if (directText.length < 10) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 46 && r.height > 64) {
+      issues.push({ code: 'VERTICAL_TEXT_CRUSH', detail: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + ' w=' + r.width.toFixed(1) + ' h=' + r.height.toFixed(1) });
+    }
+  }
+  return { vw, docSw, issueCount: issues.length, issues };
+})()`;
+
+async function waitMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function setViewport(cdp, width, height) {
+  await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: 2,
+    mobile: width < 768,
+    screenWidth: width,
+    screenHeight: height,
+    screenOrientation: height >= width ? { type: 'portraitPrimary', angle: 0 } : { type: 'landscapePrimary', angle: 90 },
+  });
+}
+
+async function navigateAndPoll(cdp, url) {
+  let resolveLoad;
+  const loadP = new Promise((r) => { resolveLoad = r; });
+  const off = cdp.on('Page.loadEventFired', () => resolveLoad(true));
+  try {
+    await cdp.send('Page.navigate', { url });
+    await Promise.race([loadP, waitMs(5000)]);
+  } finally {
+    off();
+  }
+  await cdp.evalJs(`(async () => {
+    if (typeof poll === 'function') { await poll(); }
+    window.scrollTo(0, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+}
+
+async function captureScreenshot(cdp, outPath) {
+  await waitMs(40);
+  const res = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, fromSurface: true });
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, Buffer.from(res.data, 'base64'));
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+  const browserExe = findBrowserExecutable();
+  const mustHaveBrowser = args.requireBrowser || /^(1|true)$/i.test(String(process.env.CI || ''));
+  if (!browserExe) {
+    if (mustHaveBrowser) {
+      console.error('[FAIL] No Edge/Chrome executable found (required by --require-browser / CI).');
+      process.exit(2);
+    }
+    console.log('[SKIP] No Edge/Chrome executable found for USB Phone Web UI audit.');
+    process.exit(0);
+  }
+
+  const bundle = renderRealUsbHtmlBundle(args.wslDistro);
+  const { server, port, control } = await startUsbFixtureServer(bundle);
+  const browser = await launchHeadlessBrowser(browserExe);
+  const cdp = new CdpClient(browser.pageWsUrl);
+  const failures = [];
+  const consoleErrors = [];
+
+  try {
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    cdp.on('Runtime.exceptionThrown', (ev) => {
+      consoleErrors.push(`Exception: ${ev.exceptionDetails?.text || ''} ${ev.exceptionDetails?.exception?.description || ''}`);
+    });
+    cdp.on('Runtime.consoleAPICalled', (ev) => {
+      if (ev.type === 'error') {
+        consoleErrors.push(`console.error: ${(ev.args || []).map((a) => a.value ?? a.description ?? '').join(' ')}`);
+      }
+    });
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const viewports = [
+      { name: '360', w: 360, h: 780 },
+      { name: '390', w: 390, h: 844 },
+      { name: '412', w: 412, h: 915 },
+      { name: '1280', w: 1280, h: 960 },
+    ];
+    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL'];
+
+    let checksPassed = 0;
+    for (const vp of viewports) {
+      await setViewport(cdp, vp.w, vp.h);
+      for (const mode of modes) {
+        // Audit all 9 states at 360px & 412px, and key states at 390px & 1280px to stay super fast
+        if ((vp.name === '390' || vp.name === '1280') && !['RUNNING', 'COMPLETED', 'ABORTED_BOOTLOOP'].includes(mode)) {
+          continue;
+        }
+        control.mode = mode;
+        control.failStatusCount = 0;
+        await navigateAndPoll(cdp, `${baseUrl}/`);
+        const domRes = await cdp.evalJs(AUDIT_DOM_FN);
+        if (domRes.issueCount > 0) {
+          failures.push(`[${mode}@${vp.name}] Layout issues: ${JSON.stringify(domRes.issues)}`);
+        } else {
+          checksPassed++;
+        }
+
+        // Functional state assertions
+        const vis = await cdp.evalJs(`(() => {
+          const shown = (id) => {
+            const el = document.getElementById(id);
+            if (!el) return false;
+            const cs = getComputedStyle(el);
+            return cs.display !== 'none' && cs.visibility !== 'hidden' && el.getBoundingClientRect().height > 1;
+          };
+          return {
+            abortShown: shown('abortBanner'),
+            abortTitle: (document.getElementById('abortBannerTitle')?.textContent || '').trim(),
+            abortReason: (document.getElementById('abortBannerReason')?.textContent || '').trim(),
+            statusText: (document.getElementById('statusPill')?.textContent || '').trim(),
+            statusClass: document.getElementById('statusPill')?.className || '',
+            lockdownShown: shown('lockdownBanner'),
+            autoResumeShown: shown('autoResumeBanner'),
+            roShown: shown('roWarnBanner'),
+            heroShown: shown('completeHeroCard'),
+            tileCount: document.querySelectorAll('#finalCoGrid .co-tile').length,
+            matrixHidden: getComputedStyle(document.getElementById('engMatrixWrap')).display === 'none',
+            runTimeText: (document.getElementById('runTimeLine')?.textContent || '').trim(),
+            profOpt0: document.getElementById('profSel')?.options?.[0]?.textContent || '',
+          };
+        })()`);
+
+        if (mode === 'ABORTED_BOOTLOOP') {
+          if (!vis.abortShown || !vis.abortTitle.includes('BOOTLOOP_GUARD') || !vis.abortReason.includes('coMap=0:-35') || !vis.statusClass.includes('bad') || vis.heroShown) {
+            failures.push(`[${mode}@${vp.name}] Abort banner/status mismatch: ${JSON.stringify(vis)}`);
+          } else {
+            checksPassed++;
+          }
+        } else if (mode === 'ABORTED_THERMAL') {
+          if (!vis.abortShown || !vis.abortTitle.includes('THERMAL_LIMIT') || !vis.abortReason.includes('95.0C') || !vis.statusClass.includes('bad')) {
+            failures.push(`[${mode}@${vp.name}] Thermal abort banner mismatch: ${JSON.stringify(vis)}`);
+          } else {
+            checksPassed++;
+          }
+        } else {
+          if (vis.abortShown) {
+            failures.push(`[${mode}@${vp.name}] #abortBanner MUST be hidden for non-aborted state!`);
+          }
+          if (mode === 'LOCKDOWN' && !vis.lockdownShown) failures.push(`[${mode}@${vp.name}] #lockdownBanner not visible`);
+          if (mode === 'AUTO_RESUMING' && !vis.autoResumeShown) failures.push(`[${mode}@${vp.name}] #autoResumeBanner not visible`);
+          if (mode === 'RO_USB' && !vis.roShown) failures.push(`[${mode}@${vp.name}] #roWarnBanner not visible`);
+          if (mode === 'IDLE' && (!vis.profOpt0.includes('16C') || !vis.runTimeText.includes('16 cores'))) {
+            failures.push(`[${mode}@${vp.name}] Missing core-scaled 16C profile estimate: ${JSON.stringify(vis)}`);
+          }
+          if (mode === 'COMPLETED') {
+            if (!vis.heroShown || vis.tileCount !== 16 || !vis.matrixHidden) {
+              failures.push(`[${mode}@${vp.name}] Completed hero / 16 tiles / collapsed matrix check failed: ${JSON.stringify(vis)}`);
+            }
+            // Verify Show/Hide Engineering Details button actually expands matrix cleanly
+            if (vp.name === '412') {
+              await cdp.evalJs(`document.getElementById('btnToggleMatrix').click()`);
+              const afterToggle = await cdp.evalJs(`getComputedStyle(document.getElementById('engMatrixWrap')).display !== 'none'`);
+              if (!afterToggle) failures.push('[COMPLETED@412] Clicking Show Engineering Details did not expand matrix');
+              await cdp.evalJs(`document.getElementById('btnToggleMatrix').click()`);
+            }
+          }
+          checksPassed++;
+        }
+
+        // Optional screenshots for visual inspection
+        if (args.screenshotsDir) {
+          if (vp.name === '360' && mode === 'ABORTED_BOOTLOOP') {
+            await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-aborted-bootloop-360.png'));
+          } else if (vp.name === '412' && ['RUNNING', 'COMPLETED', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
+            await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
+          } else if (vp.name === '1280' && ['ABORTED_BOOTLOOP', 'COMPLETED'].includes(mode)) {
+            await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));
+          }
+        }
+      }
+
+      // Anti-flicker & zero-layout-shift poll transition test on 412px mobile
+      if (vp.name === '412') {
+        control.mode = 'RUNNING';
+        control.failStatusCount = 0;
+        await navigateAndPoll(cdp, `${baseUrl}/`);
+        const snap = () => cdp.evalJs(`(() => {
+          const sp = document.getElementById('syncPill');
+          const r = sp.getBoundingClientRect();
+          const hr = document.querySelector('header').getBoundingClientRect();
+          return { text: sp.textContent.trim(), cls: sp.className, x: r.x, y: r.y, w: r.width, h: r.height, hh: hr.height };
+        })()`);
+        const s0 = await snap();
+
+        // 1 transient failure MUST NOT flash amber Reconnecting...
+        control.failStatusCount = 1;
+        await cdp.evalJs(`poll()`);
+        const s1 = await snap();
+        if (s1.cls.includes('warn') || s1.text.includes('Reconnecting')) {
+          failures.push(`[ANTI_FLICKER@412] Single transient poll failure flashed warning pill: ${JSON.stringify(s1)}`);
+        }
+
+        // 2nd consecutive failure -> Reconnecting... with zero layout shift (<= 1.5px)
+        control.failStatusCount = 1;
+        await cdp.evalJs(`poll()`);
+        const s2 = await snap();
+        if (!s2.cls.includes('warn') || !s2.text.includes('Reconnecting')) {
+          failures.push(`[ANTI_FLICKER@412] 2nd consecutive poll failure did not show Reconnecting...: ${JSON.stringify(s2)}`);
+        }
+
+        // Recovery -> Live with zero layout shift
+        control.failStatusCount = 0;
+        await cdp.evalJs(`poll()`);
+        const s3 = await snap();
+        for (const [lbl, s] of [['fail1', s1], ['fail2', s2], ['recover', s3]]) {
+          const dx = Math.abs(s.x - s0.x);
+          const dy = Math.abs(s.y - s0.y);
+          const dh = Math.abs(s.hh - s0.hh);
+          if (dx > 1.5 || dy > 1.5 || dh > 1.5) {
+            failures.push(`[LAYOUT_SHIFT@412:${lbl}] syncPill/header shifted (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)}, dh=${dh.toFixed(1)})`);
+          }
+        }
+        checksPassed++;
+      }
+    }
+
+    // Audit SSR /?view=bios across 360px & 412px mobile
+    for (const vp of [{ name: '360', w: 360, h: 780 }, { name: '412', w: 412, h: 915 }]) {
+      await setViewport(cdp, vp.w, vp.h);
+      await navigateAndPoll(cdp, `${baseUrl}/?view=bios`);
+      const domBios = await cdp.evalJs(AUDIT_DOM_FN);
+      const biosInfo = await cdp.evalJs(`(() => ({
+        hasSvg: !!document.querySelector('svg'),
+        rows: document.querySelectorAll('tbody tr').length,
+        title: document.querySelector('h1')?.textContent || '',
+      }))()`);
+      if (domBios.issueCount > 0 || !biosInfo.hasSvg || biosInfo.rows !== 16 || !biosInfo.title.includes('ASUS')) {
+        failures.push(`[SSR_BIOS@${vp.name}] Issues=${JSON.stringify(domBios.issues)} info=${JSON.stringify(biosInfo)}`);
+      } else {
+        checksPassed++;
+      }
+      if (args.screenshotsDir && vp.name === '412') {
+        await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-ssr-bios-412.png'));
+      }
+    }
+
+    if (consoleErrors.length > 0) {
+      failures.push(`Uncaught JS / console errors: ${JSON.stringify(consoleErrors)}`);
+    }
+
+    if (failures.length > 0) {
+      console.error(`\n[FAIL] Undervolty USB Phone Web UI Audit failed (${failures.length} failure(s)):`);
+      for (const f of failures) console.error('  - ' + f);
+      process.exit(1);
+    }
+
+    console.log(`[PASS] Undervolty USB Phone Web UI & Mobile Shift-Left Audit passed (${checksPassed} checks, 0 overflow/clip/crush/flicker/console errors)!`);
+  } finally {
+    cdp.close();
+    await browser.dispose();
+    server.close();
+  }
+}
+
+main().catch((err) => {
+  console.error('[FATAL] Invoke-UsbWebUiAudit.mjs:', err);
+  process.exit(1);
+});

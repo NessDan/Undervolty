@@ -22,7 +22,10 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,6 +49,7 @@ from undervolty_orchestrator import (
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
     estimate_usb_profile_minutes,
+    format_co_map_fingerprint,
     get_all_usb_profile_estimates,
     get_ccd_preferred_cores,
     get_phase2_next_negative_probe,
@@ -1608,6 +1612,556 @@ class TestWebControlCenterAndTui(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
+    """Shift-left bare-metal regression gates catching long-run C0 contention, multi-reboot
+    anti-bootloop false aborts, Phase 6 soft-backoff clobbers, abort banners, and build contracts."""
+
+    def test_c0_warm_handoff_pauses_during_stressers_rearms_before_exit_and_no_180s_death(self) -> None:
+        # 1. Default C0WarmHandoffScope has max_sec=0 (no 180s premature death in Overnight/FullWeek Phase 4!)
+        scope_def = C0WarmHandoffScope(None, [0, 16], enabled=False)
+        self.assertEqual(scope_def.max_sec, 0)
+        scope_long = C0WarmHandoffScope(None, [0, 16], max_sec=7200, enabled=False)
+        self.assertEqual(scope_long.max_sec, 7200)
+
+        # 2. Real subprocess y-cruncher & mprime: verify hold-c0 pauses once stresser is running,
+        #    re-arms RIGHT BEFORE mprime SIGTERM and BEFORE y-cruncher exit, handles >100KB stdout
+        #    without pipe deadlock, and catches unexpected premature mprime crash!
+        with tempfile.TemporaryDirectory(prefix="uv-test-c0-real-") as td:
+            events_ts: list[tuple[str, float]] = []
+
+            class TimedSpyC0Scope(C0WarmHandoffScope):
+                def __init__(self, os_cpus):
+                    super().__init__(None, os_cpus=os_cpus, max_sec=0, enabled=False)
+                    self.active = True
+
+                def pause(self, settle_ms: int = 10) -> None:
+                    if self.paused:
+                        return
+                    self.paused = True
+                    events_ts.append(("pause", time.monotonic()))
+
+                def resume(self, settle_ms: int = 15) -> None:
+                    if not self.paused:
+                        return
+                    self.paused = False
+                    events_ts.append(("resume", time.monotonic()))
+
+            class MockStresserBackend(HardwareBackend):
+                def __init__(self, bins):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.allow_external_stressers = True
+                    self.cpu_flags = {"avx2", "avx512f"}
+                    self.stress_bins = bins
+                    self.watchdog = None
+                    self._active_c0_scope = None
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0}
+
+                def telemetry(self):
+                    return {"ok": True, "tctlC": 62.0}
+
+            # 2a. Mock mprime that logs the exact monotonic timestamp when it receives SIGTERM
+            sigterm_ts_file = os.path.join(td, "mprime_sigterm.txt")
+            mp_bin = os.path.join(td, "mprime")
+            with open(mp_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, sys, time\n"
+                    "def _on_term(signum, frame):\n"
+                    f"    open({sigterm_ts_file!r}, 'w').write(f'{{time.monotonic():.6f}}')\n"
+                    "    sys.exit(0)\n"
+                    "signal.signal(signal.SIGTERM, _on_term)\n"
+                    "while True:\n"
+                    "    time.sleep(0.05)\n"
+                )
+            os.chmod(mp_bin, 0o755)
+
+            # 2b. Mock y-cruncher that emits >100 KB stdout (proves zero 64KB pipe deadlock!) and runs 1.6s
+            yc_bin = os.path.join(td, "y-cruncher")
+            with open(yc_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import sys, time\n"
+                    "for i in range(1600):\n"
+                    "    sys.stdout.write(f'Iteration {i:04d}: checksum ok, Total Errors: 0' + ' ' * 40 + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "time.sleep(1.5)\n"
+                    "print('Test Passed! Total Errors: 0')\n"
+                )
+            os.chmod(yc_bin, 0o755)
+
+            hb = MockStresserBackend({"ycruncher": yc_bin, "mprime": mp_bin})
+
+            # Verify mprime pauses hold-c0 while running and re-arms BEFORE SIGTERM arrives!
+            spy_mp = TimedSpyC0Scope([0, 16])
+            events_ts.clear()
+            r_mp = hb.run_workload("mprime_sse_huge", [0, 16], 0, 0.8, 95.0, c0_scope=spy_mp)
+            self.assertTrue(r_mp["passed"], f"Mock mprime failed: {r_mp}")
+            self.assertFalse(spy_mp.paused, "hold-c0 must be re-armed after mprime finishes")
+            self.assertEqual([e[0] for e in events_ts], ["pause", "resume"])
+            self.assertTrue(os.path.isfile(sigterm_ts_file))
+            with open(sigterm_ts_file, encoding="utf-8") as sf:
+                sigterm_ts = float(sf.read().strip())
+            pause_ts = events_ts[0][1]
+            resume_ts = events_ts[1][1]
+            self.assertLess(pause_ts, resume_ts)
+            self.assertLessEqual(resume_ts, sigterm_ts, "hold-c0 MUST re-arm BEFORE SIGTERM stops mprime!")
+
+            # Verify y-cruncher pauses hold-c0 while running, does NOT deadlock on >100KB stdout, and re-arms!
+            spy_yc = TimedSpyC0Scope([0, 16])
+            events_ts.clear()
+            r_yc = hb._run_external_pinned(
+                [yc_bin], "ycruncher_kagari", "y-cruncher", [0, 16],
+                limit_sec=5.0, max_temp_c=95.0, pre_events=0, watchdog=None,
+                stop_at_duration=False, c0_scope=spy_yc, natural_exit_sec=2.0,
+            )
+            self.assertTrue(r_yc["passed"], f"Mock y-cruncher (>100KB stdout) failed: {r_yc}")
+            self.assertFalse(spy_yc.paused, "hold-c0 must be re-armed after y-cruncher exits")
+            self.assertEqual([e[0] for e in events_ts], ["pause", "resume"])
+
+            # Verify premature mprime crash (non-zero exit / SIGSEGV before limit_sec) is CAUGHT as CALC_ERROR!
+            mp_crash = os.path.join(td, "mprime_crash")
+            with open(mp_crash, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport os, signal, time\ntime.sleep(0.25)\nos.kill(os.getpid(), signal.SIGSEGV)\n")
+            os.chmod(mp_crash, 0o755)
+            hb_crash = MockStresserBackend({"mprime": mp_crash})
+            spy_cr = TimedSpyC0Scope([0, 16])
+            events_ts.clear()
+            r_cr = hb_crash.run_workload("mprime_avx2_small", [0, 16], 0, 3.0, 95.0, c0_scope=spy_cr)
+            self.assertFalse(r_cr["passed"], "Premature mprime SIGSEGV must NOT falsely pass!")
+            self.assertEqual(r_cr["reason"], "CALC_ERROR")
+            self.assertFalse(spy_cr.paused, "hold-c0 must still be re-armed after premature stresser crash")
+
+        # 3. Asymmetric 16-core Dual-CCD 9950X3D simulation: assert c0_scope is PAUSED during
+        #    every Phase 2 & Phase 4 stresser and ACTIVE during isolate_co/reset_co, catching weak
+        #    CCD1 cores individually while strong CCD0 cores keep full depth!
+        with tempfile.TemporaryDirectory(prefix="uv-test-c0-9950-") as td:
+            c0_during_smu: list[tuple[str, bool]] = []
+            c0_during_stress: list[tuple[str, bool]] = []
+
+            class C0InvariantSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    sc = getattr(self, "_active_c0_scope", None)
+                    if sc is not None:
+                        c0_during_smu.append(("isolate_co", sc.paused))
+                    return super().isolate_co(core, offset)
+
+                def reset_co(self):
+                    sc = getattr(self, "_active_c0_scope", None)
+                    if sc is not None:
+                        c0_during_smu.append(("reset_co", sc.paused))
+                    return super().reset_co()
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    eff = c0_scope if c0_scope is not None else getattr(self, "_active_c0_scope", None)
+                    if eff is not None and workload in ("ycruncher_kizuna", "ycruncher_kagari", "mprime_sse_huge", "mprime_avx2_small"):
+                        res = super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=eff)
+                        # Verify C0 was actually paused inside super().run_workload by checking event log tail
+                        c0_during_stress.append((workload, len(self.c0_handoff_events) >= 2 and self.c0_handoff_events[-2][0] == "pause" and self.c0_handoff_events[-1][0] == "resume"))
+                        return res
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=eff)
+
+            # CCD0 (cores 0..7): strong -38..-40; CCD1 (cores 8..15): weak preferred cores (-22..-28)
+            limits = [-40, -40, -38, -40, -38, -40, -38, -40, -24, -22, -28, -26, -28, -24, -30, -28]
+            sim = C0InvariantSim(true_limits=limits, stretch_knees=limits, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch.run(fresh=True)
+            self.assertEqual(st["status"], "COMPLETED")
+            self.assertTrue(c0_during_smu, "Expected SMU calls inside C0 warm-handoff scope")
+            self.assertTrue(all(paused is False for _, paused in c0_during_smu), f"C0 must be ACTIVE during isolate_co/reset_co: {c0_during_smu[:10]}")
+            self.assertTrue(c0_during_stress, "Expected stresser runs inside C0 warm-handoff scope")
+            self.assertTrue(all(was_paused for _, was_paused in c0_during_stress), f"C0 must be PAUSED during every y-cruncher/mprime run: {c0_during_stress[:10]}")
+            # Strong CCD0 cores retain deep undervolt while weak CCD1 core 9 is caught individually!
+            self.assertLessEqual(st["cores"]["0"]["finalRecommendedCo"], -36)
+            self.assertGreaterEqual(st["cores"]["9"]["finalRecommendedCo"], -20)
+
+    def test_phase5_and_phase6_co_fingerprint_bootloop_guard_and_multi_reboot_progression(self) -> None:
+        """Multi-reboot campaign: progressing Phase 5 & Phase 6 hard crashes MUST NOT falsely trip
+        BOOTLOOP_GUARD, while exact-same (coMap + csSpec) crashing twice MUST trip BOOTLOOP_GUARD!"""
+        # 1. Phase 5: 2 consecutive progressing hard crashes (-38 -> -36 -> -34) -> MUST complete, NOT bootloop!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5-prog-") as td:
+            class Phase5TwoCrashSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kizuna" and core_index == -1 and min(self.current_co.values()) <= -36:
+                        raise SystemError(f"SIMULATED_P5_HARD_CRASH min={min(self.current_co.values())}")
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim5 = Phase5TwoCrashSim(true_limits=[-40] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            orch_init = UndervoltyOrchestrator(data_root=td, backend=sim5, profile_name="SelfTest", use_watchdog=False)
+            st5 = orch_init._init_fresh_state(sim5.info())
+            st5["baseline"] = {"ramGatePassed": True}
+            st5["currentPhase"] = "Phase5_CombinedValidation"
+            for cid in st5["cores"]:
+                st5["cores"][cid]["phase2Done"] = True
+                st5["cores"][cid]["phase3Done"] = True
+                st5["cores"][cid]["phase4Done"] = True
+                st5["cores"][cid]["deepIsolatedLimit"] = -38
+                st5["cores"][cid]["combinedLimit"] = -38
+            orch_init.state = st5
+            orch_init.save_state()
+
+            # Boot 1: crashes at -38 -> precommit stores offset=-38 and full 16-core coFingerprint
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim5, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            mk1 = read_precommit_slot(os.path.join(td, "state", "precommit_marker.json"))
+            self.assertIsNotNone(mk1)
+            self.assertEqual(mk1["offset"], -38)
+            self.assertEqual(mk1["extra"]["coFingerprint"], format_co_map_fingerprint({i: -38 for i in range(16)}))
+
+            # Boot 2: recovers -38 -> -36, then crashes again at -36!
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim5, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            mk2 = read_precommit_slot(os.path.join(td, "state", "precommit_marker.json"))
+            self.assertIsNotNone(mk2)
+            self.assertEqual(mk2["offset"], -36)
+            self.assertNotEqual(mk2["extra"]["coFingerprint"], mk1["extra"]["coFingerprint"])
+
+            # Boot 3: recovers -36 -> -34 -> MUST NOT trip BOOTLOOP_GUARD -> completes cleanly!
+            final5 = UndervoltyOrchestrator(data_root=td, backend=sim5, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            self.assertEqual(final5["status"], "COMPLETED", f"Progressing Phase 5 crashes falsely aborted: {final5.get('abortReason')}")
+            self.assertEqual(final5["cores"]["0"]["combinedLimit"], -34)
+
+        # 2. Exact user 9950X3D Overnight Phase 6 scenario:
+        #    Start at -36 -> soft error (-36 -> -35) -> hard crash #1 at -35 -> reboot (MUST resume at -34, NOT -35!)
+        #    -> hard crash #2 at -34 -> reboot (MUST NOT trip BOOTLOOP_GUARD; resumes at -33!) -> COMPLETES!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-overnight-") as td:
+            seen_p6_min_cos: list[int] = []
+            soft_fired = {"done": False}
+
+            class OvernightPhase6Sim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kagari" and core_index == -1:
+                        cur_min = min(self.current_co.values())
+                        seen_p6_min_cos.append(cur_min)
+                        if cur_min == -36 and not soft_fired["done"]:
+                            soft_fired["done"] = True
+                            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 75.0}
+                        if cur_min <= -34:
+                            raise SystemError(f"SIMULATED_P6_HARD_CRASH min={cur_min}")
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim6 = OvernightPhase6Sim(true_limits=[-40] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            o6_init = UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False)
+            st6 = o6_init._init_fresh_state(sim6.info())
+            st6["baseline"] = {"ramGatePassed": True}
+            st6["currentPhase"] = "Phase6_LongSoak"
+            st6["safetyBufferCo"] = 2
+            st6["curveShaper"]["done"] = True
+            for cid in st6["cores"]:
+                st6["cores"][cid]["phase2Done"] = True
+                st6["cores"][cid]["phase3Done"] = True
+                st6["cores"][cid]["phase4Done"] = True
+                st6["cores"][cid]["combinedLimit"] = -38  # -38 + 2 = -36
+            o6_init.state = st6
+            o6_init.save_state()
+
+            # Boot 1: -36 soft error -> backs off to -35 -> hard crash #1 at -35!
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            mk_p6_1 = read_precommit_slot(os.path.join(td, "state", "precommit_marker.json"))
+            self.assertEqual(mk_p6_1["offset"], -35)
+
+            # Boot 2: recovers -35 -> -34 (MUST NOT clobber back to -35!), then hard crash #2 at -34!
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            mk_p6_2 = read_precommit_slot(os.path.join(td, "state", "precommit_marker.json"))
+            self.assertEqual(mk_p6_2["offset"], -34)
+
+            # Boot 3: recovers -34 -> -33 (different fingerprint -> MUST NOT trip BOOTLOOP_GUARD!) -> completes at -33!
+            final6 = UndervoltyOrchestrator(data_root=td, backend=sim6, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            self.assertEqual(final6["status"], "COMPLETED", f"Progressing Phase 6 crashes falsely aborted: {final6.get('abortReason')}")
+            self.assertEqual(final6["cores"]["0"]["finalRecommendedCo"], -33)
+            self.assertEqual(final6["cores"]["0"]["combinedLimit"], -35)
+            # Strictly monotonic progression: -36 -> -35 -> -34 -> -33 (NEVER repeated -35!)
+            self.assertEqual(seen_p6_min_cos[:4], [-36, -35, -34, -33], f"Unexpected Phase 6 CO sequence: {seen_p6_min_cos}")
+
+        # 3. Phase 6 Curve Shaper active -> crash #1 resets CS to "" (same CO -30) -> crash #2 at CO -30 w/ CS=""
+        #    MUST NOT trip BOOTLOOP_GUARD because csSpec changed in coFingerprint -> backs off CO to -29 -> completes!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-csfp-") as td:
+            class Phase6CsThenCoCrashSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kagari" and core_index == -1:
+                        if self.current_cs["Med"][2] < 0 or min(self.current_co.values()) <= -30:
+                            raise SystemError("SIMULATED_P6_CS_OR_CO_CRASH")
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_cs = Phase6CsThenCoCrashSim(true_limits=[-32, -32], combined_penalty=[0, 0], hard_crash_core=-1)
+            o_cs = UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False)
+            st_cs = o_cs._init_fresh_state(sim_cs.info())
+            st_cs["baseline"] = {"ramGatePassed": True}
+            st_cs["currentPhase"] = "Phase6_LongSoak"
+            st_cs["safetyBufferCo"] = 2
+            st_cs["curveShaper"].update({"done": True, "tuned": True, "medFreqFinal": -6, "spec": "med:0,-6,-6"})
+            for cid in st_cs["cores"]:
+                st_cs["cores"][cid]["combinedLimit"] = -32
+            o_cs.state = st_cs
+            o_cs.save_state()
+
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            fin_cs = UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            self.assertEqual(fin_cs["status"], "COMPLETED")
+            self.assertFalse(fin_cs["curveShaper"]["tuned"])
+            self.assertEqual(fin_cs["cores"]["0"]["finalRecommendedCo"], -29)
+
+        # 4. Exact same Phase 6 AND Phase 5 coMap crashing TWICE without progressing MUST trip BOOTLOOP_GUARD!
+        for ph_name, wl_name in (("Phase6_LongSoak", "soak_block"), ("Phase5_CombinedValidation", "combined_all_core")):
+            with tempfile.TemporaryDirectory(prefix="uv-test-same-bl-") as td:
+                sim_bl = SimHardwareBackend(true_limits=[-30, -30], hard_crash_core=-1)
+                o_bl = UndervoltyOrchestrator(data_root=td, backend=sim_bl, profile_name="SelfTest", use_watchdog=False)
+                st_bl = o_bl._init_fresh_state(sim_bl.info())
+                st_bl["baseline"] = {"ramGatePassed": True}
+                st_bl["currentPhase"] = ph_name
+                stuck_map = {0: -28, 1: -28}
+                stuck_fp = format_co_map_fingerprint(stuck_map)
+                st_bl["crashHistory"] = [{
+                    "timestampUtc": "2026-12-26T16:48:00Z",
+                    "type": "HARD_CRASH",
+                    "phase": ph_name,
+                    "core": None,
+                    "offset": -28,
+                    "workload": wl_name,
+                    "coFingerprint": stuck_fp,
+                }]
+                o_bl.state = st_bl
+                o_bl.save_state()
+                o_bl.write_precommit(ph_name, None, -28, wl_name, {"coMap": stuck_map, "coFingerprint": stuck_fp})
+                res_bl = o_bl.run(fresh=False)
+                self.assertEqual(res_bl["status"], "ABORTED_BASELINE_UNSTABLE")
+                self.assertEqual(res_bl["abortCategory"], "BOOTLOOP_GUARD")
+                self.assertIn(stuck_fp, res_bl["abortReason"])
+
+    def test_phase6_soft_backoff_preserved_across_reboot_including_near_zero_clamp(self) -> None:
+        """Phase 6 soft-error +1 backoff MUST survive a reboot (both deep negative AND near-0 clamp
+        where comb=-1, buf=3 -> 0 -> +1 must stay +1 without dropping to 0 or jumping to +4!)."""
+        # Case A: comb=-1, buf=3 -> starts at 0 (zero clamp) -> soft fail -> +1 -> reboot -> MUST resume at +1!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-zero-reboot-") as td:
+            seen_c0: list[int] = []
+            soft_once = {"done": False}
+
+            class NearZeroSoftSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kagari" and core_index == -1:
+                        seen_c0.append(self.current_co[0])
+                        if self.current_co[0] == 0 and not soft_once["done"]:
+                            soft_once["done"] = True
+                            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": 0, "smcaNewErrors": 0, "peakTempC": 70.0}
+                        if self.current_co[0] == 1 and len(seen_c0) == 2:
+                            # Simulate clean pause/reboot right after +1 soft backoff took effect
+                            write_control_command(td, "pause")
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            # Use Express (soakTotalSec=120s -> 15s instant simulated blocks) so pause triggers mid-soak cleanly!
+            sim_z = NearZeroSoftSim(true_limits=[-10, -20], hard_crash_core=-1)
+            o_z1 = UndervoltyOrchestrator(data_root=td, backend=sim_z, profile_name="Express", use_watchdog=False)
+            st_z = o_z1._init_fresh_state(sim_z.info())
+            st_z["baseline"] = {"ramGatePassed": True}
+            st_z["currentPhase"] = "Phase6_LongSoak"
+            st_z["safetyBufferCo"] = 3
+            st_z["curveShaper"]["done"] = True
+            st_z["cores"]["0"]["combinedLimit"] = -1  # init_fin = min(0, -1+3) = 0
+            st_z["cores"]["1"]["combinedLimit"] = -20 # init_fin = -17
+            o_z1.state = st_z
+            o_z1.save_state()
+
+            # Run 1: soft error on Core 0 at 0 -> backs off to +1, runs 1 block at +1, then pauses mid-soak
+            res1 = o_z1.run(fresh=False)
+            self.assertEqual(res1["status"], "PAUSED")
+            self.assertEqual(res1["cores"]["0"]["finalRecommendedCo"], 1)
+            self.assertEqual(res1["cores"]["1"]["finalRecommendedCo"], -17)
+
+            # Run 2 (fresh orchestrator after simulated reboot): MUST resume Core 0 at +1 (NOT 0 and NOT +4!)
+            o_z2 = UndervoltyOrchestrator(data_root=td, backend=sim_z, profile_name="Express", use_watchdog=False)
+            res2 = o_z2.run(fresh=False)
+            self.assertEqual(res2["status"], "COMPLETED")
+            self.assertEqual(res2["cores"]["0"]["finalRecommendedCo"], 1)
+            self.assertEqual(res2["cores"]["1"]["finalRecommendedCo"], -17)
+            self.assertEqual(seen_c0[0], 0)
+            self.assertTrue(all(v == 1 for v in seen_c0[1:]), f"Core 0 drifted across reboot: {seen_c0}")
+
+        # Case B: Legacy state.json (pre-patch without soak.initialized, adjustments=1, comb=-38, final=-35)
+        #         MUST preserve -35 on resume instead of clobbering back to -36!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-legacy-") as td:
+            seen_leg: list[int] = []
+
+            class RecLegSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kagari" and core_index == -1:
+                        seen_leg.append(self.current_co[0])
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_l = RecLegSim(true_limits=[-40, -40], hard_crash_core=-1)
+            o_l = UndervoltyOrchestrator(data_root=td, backend=sim_l, profile_name="SelfTest", use_watchdog=False)
+            st_l = o_l._init_fresh_state(sim_l.info())
+            st_l["baseline"] = {"ramGatePassed": True}
+            st_l["currentPhase"] = "Phase6_LongSoak"
+            st_l["safetyBufferCo"] = 2
+            st_l["soak"] = {"cleanSecondsElapsed": 0.0, "adjustments": 1, "done": False}
+            st_l["curveShaper"]["done"] = True
+            for cid in st_l["cores"]:
+                st_l["cores"][cid]["combinedLimit"] = -38
+                st_l["cores"][cid]["discoveredFinalCo"] = -35
+                st_l["cores"][cid]["finalRecommendedCo"] = -35
+            o_l.state = st_l
+            o_l.save_state()
+            fin_l = o_l.run(fresh=False)
+            self.assertEqual(fin_l["status"], "COMPLETED")
+            self.assertEqual(seen_leg[0], -35, f"Legacy soft backoff was clobbered: {seen_leg}")
+            self.assertEqual(fin_l["cores"]["0"]["finalRecommendedCo"], -35)
+
+    def test_aborted_run_displays_red_banner_in_tui_web_and_reports(self) -> None:
+        """Both Monitor TUI, Phone Web UI, and USB reports MUST prominently display abortReason on ABORTED*."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-abort-ui-") as td:
+            sim = SimHardwareBackend(true_limits=[-30] * 16, dual_ccd=True, hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="Overnight", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            reason_msg = (
+                "Anti-bootloop guard stopped repeated hard crash "
+                "(Phase6_LongSoak, core=None, co=-35, workload=soak_block, coMap=0:-35,1:-35)."
+            )
+            st["status"] = "ABORTED_BASELINE_UNSTABLE"
+            st["abortCategory"] = "BOOTLOOP_GUARD"
+            st["abortReason"] = reason_msg
+            st["progress"]["activeStageLabel"] = "Aborted (BOOTLOOP_GUARD) — SMU reset to safe CO=0"
+            st["exports"] = export_all_usb_artifacts(td, st)
+            orch.state = st
+            orch.save_state()
+
+            # 1. Monitor TUI renders unmistakable red abort banner with category + reason
+            tui_abort = render_dashboard_frame(td, sim.info(), sim.telemetry(), st, 8484)
+            self.assertIn("RUN ABORTED", tui_abort)
+            self.assertIn("BOOTLOOP_GUARD", tui_abort)
+            self.assertIn(reason_msg, tui_abort)
+            self.assertIn("\x1b[31m", tui_abort)
+
+            # Non-aborted RUNNING frame must NOT show RUN ABORTED
+            st_ok = dict(st, status="RUNNING", abortCategory="", abortReason="")
+            tui_run = render_dashboard_frame(td, sim.info(), sim.telemetry(), st_ok, 8484)
+            self.assertNotIn("RUN ABORTED", tui_run)
+
+            # 2. Exported USB reports include abortReason & refuse UV1/profile export
+            with open(st["exports"]["markdownReportPath"], encoding="utf-8") as mf:
+                md_txt = mf.read()
+            with open(st["exports"]["biosTextPath"], encoding="utf-8") as tf:
+                txt_txt = tf.read()
+            with open(st["exports"]["htmlReportPath"], encoding="utf-8") as hf:
+                html_txt = hf.read()
+            self.assertIn(reason_msg, md_txt)
+            self.assertIn(reason_msg, txt_txt)
+            self.assertIn(reason_msg, html_txt)
+            self.assertNotIn("profilePath", st["exports"])
+
+            # 3. Phone Web UI serves #abortBanner with zero innerHTML and returns abortReason in /api/status
+            srv, _ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/api/status", timeout=5) as r:
+                    api = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(api["state"]["status"], "ABORTED_BASELINE_UNSTABLE")
+                self.assertEqual(api["state"]["abortCategory"], "BOOTLOOP_GUARD")
+                self.assertEqual(api["state"]["abortReason"], reason_msg)
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                    spa = r.read().decode("utf-8")
+                self.assertIn("abortBanner", spa)
+                self.assertIn("abortBannerTitle", spa)
+                self.assertIn("abortBannerReason", spa)
+                self.assertIn("pill bad", spa)
+                self.assertNotIn("innerHTML", spa)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_usb_shift_left_static_and_bare_metal_contracts(self) -> None:
+        """Shift-left static & native compile gates catching LF-only violations, GRUB shim_lock/prefix
+        regressions, isolcpus domain traps, NVMe blacklist omissions, and uv-hwctl hold-c0 180s cap."""
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+        # 1. Strict LF-only line endings on ALL tracked/source files in usb-os/
+        crlf_files: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(usb_os_root):
+            dirnames[:] = [d for d in dirnames if d not in ("dist", "__pycache__", ".git")]
+            for fn in filenames:
+                if fn.endswith((".pyc", ".o", ".ko", ".iso", ".img")):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                with open(fp, "rb") as rf:
+                    raw = rf.read()
+                if b"\r\n" in raw:
+                    crlf_files.append(os.path.relpath(fp, usb_os_root))
+        self.assertEqual(crlf_files, [], f"CRLF line endings found in usb-os/ (must be LF-only): {crlf_files}")
+
+        # 2. build-iso.sh bare-metal UEFI/NVMe/scheduler/HID/FAT32 contracts
+        with open(os.path.join(usb_os_root, "build", "build-iso.sh"), encoding="utf-8") as bf:
+            build_sh = bf.read()
+        self.assertGreaterEqual(build_sh.count("--disable-shim-lock"), 2, "Both grub-mkrescue and grub-mkstandalone MUST use --disable-shim-lock!")
+        self.assertNotIn("set prefix=($root)", build_sh, "BOOTX64.EFI must NEVER override prefix away from (memdisk)/boot/grub!")
+        self.assertIn("modprobe.blacklist=nvme", build_sh)
+        self.assertIn("nohz_full=1-63", build_sh)
+        self.assertIn("irqaffinity=0", build_sh)
+        self.assertNotIn("isolcpus=", build_sh, "Never reintroduce isolcpus=...,domain trap!")
+        self.assertIn("fsck.fat", build_sh)
+        self.assertIn("usbhid", build_sh)
+
+        # 3. init script zero-NVMe & auto-resume contracts
+        with open(os.path.join(usb_os_root, "init", "init"), encoding="utf-8") as inf:
+            init_sh = inf.read()
+        self.assertIn("/dev/nvme*)", init_sh)
+        self.assertIn("fsck.fat -a -w", init_sh)
+        self.assertIn("--boot-auto-resume", init_sh)
+
+        # 4. uv-hwctl.c hold-c0 unlimited lifetime contract + native -Wall -Wextra -Werror compile & live test
+        with open(os.path.join(usb_os_root, "tools", "uv-hwctl.c"), encoding="utf-8") as cf:
+            hwctl_c = cf.read()
+        hold_idx = hwctl_c.index("static int cmd_hold_c0(")
+        hold_end = hwctl_c.index("static void print_usage(", hold_idx)
+        hold_fn = hwctl_c[hold_idx:hold_end]
+        self.assertNotIn("max_sec > 180", hold_fn, "cmd_hold_c0 must NOT cap lifetime at 180s!")
+        self.assertIn("if (max_sec > 0)", hold_fn, "cmd_hold_c0 must allow max_sec == 0 without arming SIGALRM!")
+
+        if sys.platform.startswith("linux") and shutil.which("gcc"):
+            with tempfile.TemporaryDirectory(prefix="uv-test-hwctl-cc-") as td:
+                out_bin = os.path.join(td, "uv-hwctl")
+                cc = subprocess.run(
+                    [
+                        "gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", os.path.join(usb_os_root, "kmod"),
+                        os.path.join(usb_os_root, "tools", "uv-hwctl.c"),
+                        "-o", out_bin, "-lpthread", "-lm",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(cc.returncode, 0, f"uv-hwctl.c failed -Werror compile:\n{cc.stderr}")
+                # Live native test of hold-c0 --max-sec 0 (READY -> SIGUSR1 -> SIGUSR2 -> SIGTERM exit 0)
+                p = subprocess.Popen(
+                    [out_bin, "hold-c0", "--cpus", "0", "--max-sec", "0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    ready = (p.stdout.readline() if p.stdout else "").strip()
+                    self.assertEqual(ready, "READY")
+                    p.send_signal(signal.SIGUSR1)
+                    time.sleep(0.03)
+                    p.send_signal(signal.SIGUSR2)
+                    time.sleep(0.03)
+                    p.send_signal(signal.SIGTERM)
+                    self.assertEqual(p.wait(timeout=3), 0)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=2)
+                    if p.stdout is not None:
+                        p.stdout.close()
+                    if p.stderr is not None:
+                        p.stderr.close()
 
 
 if __name__ == "__main__":

@@ -201,11 +201,26 @@ def render_dashboard_frame(
             if st_lbl == "COMPLETED"
             else (f"Elapsed: {elap_str}" + (f"  |  ETA: {eta_txt}" if (eta_txt and eta_txt != "Completed") else ""))
         )
-        lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_lbl}  |  Profile: {state.get('profileName')}  |  Crashes: {crash_str}")
+        st_disp = (
+            f"{ANSI_BOLD}{ANSI_RED}{st_lbl}{ANSI_RESET}"
+            if str(st_lbl).startswith("ABORTED")
+            else (f"{ANSI_BOLD}{ANSI_GREEN}{st_lbl}{ANSI_RESET}" if st_lbl == "COMPLETED" else str(st_lbl))
+        )
+        lines.append(f" {ANSI_BOLD}Status:{ANSI_RESET} {st_disp}  |  Profile: {state.get('profileName')}  |  Crashes: {crash_str}")
         lines.append(f" [{ANSI_CYAN}{bar}{ANSI_RESET}] {pct:5.1f}%  {time_meta}")
         if prog.get("activeStageLabel"):
             lines.append(f" {ANSI_DIM}{prog.get('activeStageLabel', '')}{ANSI_RESET}")
         lines.append("")
+        if str(st_lbl).startswith("ABORTED"):
+            ab_cat = str(state.get("abortCategory") or "").strip()
+            ab_reason = str(state.get("abortReason") or "").strip() or "Run aborted cleanly (SMU reset to safe CO=0)."
+            cat_tag = f" [{ab_cat}]" if ab_cat else ""
+            lines.extend([
+                f" {ANSI_BOLD}{ANSI_RED}⚠ RUN ABORTED{cat_tag} — SMU RESET TO SAFE CO=0{ANSI_RESET}",
+                f" {ANSI_BOLD}{ANSI_RED}  Reason: {ab_reason}{ANSI_RESET}",
+                f" {ANSI_YELLOW}  Press [S] to start a fresh run, [R] for RAM/EXPO Gate, or [X] to reboot to BIOS.{ANSI_RESET}",
+                "",
+            ])
         cores = state.get("cores") or {}
         sorted_keys = sorted(cores.keys(), key=int)
         has_final_co = any((cores.get(k) or {}).get("finalRecommendedCo") is not None for k in sorted_keys)

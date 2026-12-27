@@ -143,14 +143,15 @@ def main() -> int:
         assert_true(bool(bundled_bins.get("ycruncher_kizuna")) and bool(bundled_bins.get("ycruncher_kagari")),
                     f"Bundled AM5 y-cruncher binaries discovered ({bundled_bins.get('ycruncher_kizuna')}, {bundled_bins.get('ycruncher_kagari')})")
 
-    # Verify uv-hwctl hold-c0 warm-handoff bridge lifecycle (READY -> SIGUSR1 pause -> SIGUSR2 resume -> SIGTERM exit 0)
+    # Verify uv-hwctl hold-c0 warm-handoff bridge lifecycle with --max-sec 0 (unlimited; no 180s premature death)
+    # READY -> SIGUSR1 pause -> SIGUSR2 resume -> SIGTERM exit 0
     hc_proc = subprocess.Popen(
-        ["/usr/local/bin/uv-hwctl", "hold-c0", "--cpus", "0", "--max-sec", "5"],
+        ["/usr/local/bin/uv-hwctl", "hold-c0", "--cpus", "0", "--max-sec", "0"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         ready_line = (hc_proc.stdout.readline() if hc_proc.stdout else "").strip()
-        assert_true(ready_line == "READY", f"uv-hwctl hold-c0 emitted READY handshake ({ready_line!r})")
+        assert_true(ready_line == "READY", f"uv-hwctl hold-c0 (--max-sec 0) emitted READY handshake ({ready_line!r})")
         hc_proc.send_signal(signal.SIGUSR1)
         time.sleep(0.03)
         hc_proc.send_signal(signal.SIGUSR2)
@@ -201,6 +202,10 @@ def main() -> int:
             and st_json.get("kernelLockdown") == "none",
             f"HTTP /api/status OK (nvme=0, smuDevicePresent={st_json.get('smuDevicePresent')}, kernelLockdown={st_json.get('kernelLockdown')})",
         )
+
+        with urllib.request.urlopen("http://127.0.0.1:18484/", timeout=5) as r:
+            spa_html = r.read().decode("utf-8")
+        assert_true("abortBanner" in spa_html and "innerHTML" not in spa_html, "Live SPA serves abortBanner with zero innerHTML")
 
         with urllib.request.urlopen("http://127.0.0.1:18484/?view=bios", timeout=5) as r:
             bios_html = r.read().decode("utf-8")

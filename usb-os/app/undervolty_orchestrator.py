@@ -120,6 +120,23 @@ PHASE_ORDER = [
 ]
 
 
+def format_co_map_fingerprint(co_map: Optional[Dict[Any, Any]], cs_spec: str = "") -> str:
+    """Return a canonical sorted CO-map (+ optional Curve Shaper spec) fingerprint for crash markers."""
+    if not co_map or not isinstance(co_map, dict):
+        return ""
+    try:
+        items = sorted((int(k), int(v)) for k, v in co_map.items() if v is not None)
+    except (TypeError, ValueError):
+        return ""
+    if not items:
+        return ""
+    fp = ",".join(f"{k}:{v}" for k, v in items)
+    cs_clean = str(cs_spec or "").strip()
+    if cs_clean:
+        fp += f"|cs={cs_clean}"
+    return fp
+
+
 def format_duration_compact(seconds: float) -> str:
     """Format remaining duration seconds compactly ('< 1m', '24m', '1h 05m', '1.8d')."""
     sec = max(0.0, float(seconds or 0.0))
@@ -732,7 +749,9 @@ class UndervoltyOrchestrator:
             self.backend.reset_co()
             self.clear_precommit(unlink=True)
             self.state["status"] = "ABORTED_USER"
+            self.state["abortCategory"] = "USER_ABORT"
             self.state["abortReason"] = "Aborted by user."
+            self.state.setdefault("progress", {})["activeStageLabel"] = "Aborted by user (SMU held at safe CO=0)"
             self.save_state()
             self.log("Run aborted by user.")
             raise AbortRequested()
@@ -931,11 +950,39 @@ class UndervoltyOrchestrator:
             "reason": f"CurveShaper reset to 0 first (was '{old_spec}'): {reason}",
         })
         soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
+        soak["initialized"] = True
         soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
         soak["cleanSecondsElapsed"] = 0.0
         self.backend.reset_cs()
         self.log(f"Phase 6 soak {error_type} ({reason}) while Curve Shaper active ('{old_spec}') -> reset Curve Shaper to 0 first; per-core CO untouched.")
         return True
+
+    def _sync_core_combined_floor(self, core_obj: Dict[str, Any], new_final_co: int, safety_buf: int) -> None:
+        """Keep combinedLimit monotonically synced with Phase 6 soak backoffs without overshooting > 0."""
+        buf = max(0, int(safety_buf))
+        cur_comb = core_obj.get("combinedLimit")
+        target_comb = int(new_final_co) - buf
+        if cur_comb is None:
+            core_obj["combinedLimit"] = min(self.co_max, target_comb)
+        else:
+            core_obj["combinedLimit"] = min(self.co_max, max(int(cur_comb), target_comb))
+
+    def _abort_run(self, status: str, category: str, reason: str, reset_hw: bool = True) -> None:
+        """Persist clean abort status/reason/stage label, export USB reports, and raise AbortRequested."""
+        if reset_hw:
+            try:
+                self.backend.reset_co()
+                self.backend.reset_cs()
+            except Exception:
+                pass
+        self.state["status"] = status
+        self.state["abortCategory"] = category
+        self.state["abortReason"] = reason
+        self.state.setdefault("progress", {})["activeStageLabel"] = f"Aborted ({category}) — SMU reset to safe CO=0"
+        self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
+        self.save_state()
+        self.log(f"ABORTED ({category}): {reason}")
+        raise AbortRequested()
 
     def _recover_from_precommit_crash(self) -> Optional[Dict[str, Any]]:
         """Detect an active uncommitted USB pre-commit marker after an unexpected crash reboot."""
@@ -950,8 +997,21 @@ class UndervoltyOrchestrator:
         offset = marker.get("offset")
         phase = marker.get("phase", self.state.get("currentPhase", ""))
         workload = marker.get("workload", "unknown")
+        extra = marker.get("extra") if isinstance(marker.get("extra"), dict) else {}
+        raw_co_map = extra.get("coMap") if isinstance(extra.get("coMap"), dict) else None
+        cs_spec_mk = str(extra.get("csSpec") or "").strip()
+        co_fp = str(extra.get("coFingerprint") or "").strip()
+        if not co_fp and raw_co_map:
+            co_fp = format_co_map_fingerprint(raw_co_map, cs_spec=cs_spec_mk)
+        if offset is None and raw_co_map:
+            try:
+                vals = [int(v) for v in raw_co_map.values() if v is not None]
+                if vals:
+                    offset = min(vals)
+            except (TypeError, ValueError):
+                pass
 
-        event = {
+        event: Dict[str, Any] = {
             "timestampUtc": utc_now_iso(),
             "type": "HARD_CRASH",
             "phase": phase,
@@ -961,6 +1021,8 @@ class UndervoltyOrchestrator:
             "pstoreCount": len(pstore),
             "smcaBootEvents": int(smca.get("eventCount", 0)),
         }
+        if co_fp:
+            event["coFingerprint"] = co_fp
         self.state.setdefault("crashHistory", []).append(event)
 
         if phase == "Phase6_LongSoak":
@@ -968,27 +1030,45 @@ class UndervoltyOrchestrator:
             if not self._reset_phase6_curve_shaper_first(f"hard crash during {workload}", error_type="HARD_CRASH"):
                 soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
                 cores_map = self.state.get("cores", {})
+                buf = int(self.state.get("safetyBufferCo", 2))
+                soak["initialized"] = True
+
+                def _cur_soak_co(cid_str: str, core_obj: Dict[str, Any]) -> int:
+                    cands: List[int] = []
+                    if raw_co_map is not None:
+                        mv = raw_co_map.get(cid_str, raw_co_map.get(int(cid_str)))
+                        if mv is not None:
+                            cands.append(int(mv))
+                    if core_obj.get("finalRecommendedCo") is not None:
+                        cands.append(int(core_obj["finalRecommendedCo"]))
+                    elif core_obj.get("discoveredFinalCo") is not None:
+                        cands.append(int(core_obj["discoveredFinalCo"]))
+                    if not cands:
+                        comb = int(core_obj.get("combinedLimit") if core_obj.get("combinedLimit") is not None else 0)
+                        cands.append(min(0, comb + buf) if comb <= 0 else min(self.co_max, comb + buf))
+                    return max(cands)
+
                 prev_all_max = bool(cores_map) and all(
-                    int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0)) >= self.co_max
-                    for c in cores_map.values()
+                    _cur_soak_co(cid, c) >= self.co_max
+                    for cid, c in cores_map.items()
                 )
                 soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
                 soak["cleanSecondsElapsed"] = 0.0
                 if core is not None and str(core) in cores_map:
                     c = cores_map[str(core)]
                     c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
-                    cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
+                    cur_v = _cur_soak_co(str(core), c)
                     if cur_v not in c.get("failedOffsets", []):
                         c.setdefault("failedOffsets", []).append(cur_v)
                     new_v = min(self.co_max, cur_v + 1)
-                    c["combinedLimit"] = min(self.co_max, int(c.get("combinedLimit", 0)) + 1)
+                    self._sync_core_combined_floor(c, new_v, buf)
                     c["discoveredFinalCo"] = new_v
                     c["finalRecommendedCo"] = new_v
                 else:
-                    for c in cores_map.values():
-                        cur_v = int(c.get("finalRecommendedCo") if c.get("finalRecommendedCo") is not None else c.get("combinedLimit", 0))
+                    for cid, c in cores_map.items():
+                        cur_v = _cur_soak_co(cid, c)
                         new_v = min(self.co_max, cur_v + 1)
-                        c["combinedLimit"] = min(self.co_max, int(c.get("combinedLimit", 0)) + 1)
+                        self._sync_core_combined_floor(c, new_v, buf)
                         c["discoveredFinalCo"] = new_v
                         c["finalRecommendedCo"] = new_v
                 max_soak_adj = max(12, len(cores_map) * 3)
@@ -1009,18 +1089,18 @@ class UndervoltyOrchestrator:
                     c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
                 elif phase == "Phase5_CombinedValidation":
                     c["combinedLimit"] = safe_ceil
-        elif phase == "Phase5_CombinedValidation" and (marker.get("extra") or {}).get("curveShaperTier"):
+        elif phase == "Phase5_CombinedValidation" and extra.get("curveShaperTier"):
             self.state["curveShaper"]["done"] = True
             self.state["curveShaper"]["skippedReason"] = "Backed off after Curve Shaper hard crash"
         elif phase == "Phase5_CombinedValidation":
             # All-core Phase 5 combined hard crash (core=None): step back most-aggressive cores by +2
             # so resume never re-runs the exact same crashing co_map!
             cores_map = self.state.get("cores", {})
-            raw_co_map = (marker.get("extra") or {}).get("coMap") or {}
+            co_map_src = raw_co_map or {}
             eff_map: Dict[int, int] = {}
             for cid, c in cores_map.items():
                 idx = int(cid)
-                v = raw_co_map.get(cid, raw_co_map.get(idx))
+                v = co_map_src.get(cid, co_map_src.get(idx))
                 if v is None:
                     v = c.get("combinedLimit") if c.get("combinedLimit") is not None else c.get("deepIsolatedLimit", 0)
                 eff_map[idx] = int(v)
@@ -1033,8 +1113,8 @@ class UndervoltyOrchestrator:
                         new_v = min(self.co_max, val + 2) if val <= min_v + 2 else val
                         cores_map[str(idx)]["combinedLimit"] = new_v
 
-        # Global 2-strike anti-bootloop fuse: if the exact same (phase, core, offset, workload)
-        # has hard-crashed >= 2 times, abort cleanly at safe CO=0 instead of rebooting forever!
+        # Global 2-strike anti-bootloop fuse: ONLY trips if the exact same
+        # (phase, core, offset, workload, coFingerprint) hard-crashes >= 2 times without progressing!
         same_crashes = sum(
             1 for e in self.state.get("crashHistory", [])
             if e.get("type") == "HARD_CRASH"
@@ -1042,16 +1122,19 @@ class UndervoltyOrchestrator:
             and e.get("core") == core
             and e.get("offset") == offset
             and e.get("workload") == workload
+            and str(e.get("coFingerprint") or "") == co_fp
         )
         if same_crashes >= 2:
+            fp_tag = f", coMap={co_fp}" if co_fp else ""
             self.state["bootloopTripped"] = (
-                f"Anti-bootloop guard stopped repeated hard crash ({phase}, core={core}, co={offset}, workload={workload})."
+                f"Anti-bootloop guard stopped repeated hard crash ({phase}, core={core}, co={offset}, workload={workload}{fp_tag})."
             )
 
         self.backend.reset_co()
         self.backend.reset_cs()
         self.clear_precommit(unlink=True)
-        self.log(f"CRASH RECOVERED from USB pre-commit marker: phase={phase} core={core} co={offset} workload={workload}")
+        fp_log = f" fp={co_fp}" if co_fp else ""
+        self.log(f"CRASH RECOVERED from USB pre-commit marker: phase={phase} core={core} co={offset} workload={workload}{fp_log}")
         self.save_state()
         return event
 
@@ -1170,6 +1253,7 @@ class UndervoltyOrchestrator:
             if not passed:
                 self.state["abortCategory"] = "BASELINE_RAM_UNSTABLE"
                 self.state["abortReason"] = "DDR5/EXPO/IMC failed at stock CO=0."
+                self.state.setdefault("progress", {})["activeStageLabel"] = "Aborted (BASELINE_RAM_UNSTABLE) — SMU reset to safe CO=0"
             self.save_state()
             return result
         finally:
@@ -1263,6 +1347,9 @@ class UndervoltyOrchestrator:
                     except Exception:
                         pass
                     self.state["status"] = "ABORTED_USER" if act == "abort" else "PAUSED"
+                    if act == "abort":
+                        self.state["abortCategory"] = "USER_ABORT"
+                        self.state["abortReason"] = "Auto-resume aborted by user."
                     self.state.setdefault("progress", {})["activeStageLabel"] = (
                         "Auto-resume cancelled by user (SMU held at safe CO=0)"
                     )
@@ -1325,15 +1412,11 @@ class UndervoltyOrchestrator:
                 self.log(f"Resuming existing run (profile={self.profile_name}, phase={self.state.get('currentPhase')})")
                 self._recover_from_precommit_crash()
                 if self.state.get("bootloopTripped"):
-                    self.backend.reset_co()
-                    self.backend.reset_cs()
-                    self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                    self.state["abortCategory"] = "BOOTLOOP_GUARD"
-                    self.state["abortReason"] = str(self.state["bootloopTripped"])
-                    self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                    self.save_state()
-                    self.log(f"ABORTED by anti-bootloop guard: {self.state['abortReason']}")
-                    raise AbortRequested()
+                    self._abort_run(
+                        "ABORTED_BASELINE_UNSTABLE",
+                        "BOOTLOOP_GUARD",
+                        str(self.state["bootloopTripped"]),
+                    )
             else:
                 self.clear_precommit(unlink=True)
                 self._base_elapsed_sec = 0.0
@@ -1405,19 +1488,18 @@ class UndervoltyOrchestrator:
             reason = failed_res["reason"]
             if reason == "THERMAL_LIMIT":
                 peak_t = float(failed_res.get("peakTempC") or 0.0)
-                self.state["status"] = "ABORTED_THERMAL_LIMIT"
-                self.state["abortCategory"] = "THERMAL_LIMIT"
-                self.state["abortReason"] = (
+                self._abort_run(
+                    "ABORTED_THERMAL_LIMIT",
+                    "THERMAL_LIMIT",
                     f"Sustained thermal emergency (peak {peak_t:.1f}C; TjMax {max_t:.1f}C) "
-                    "during stock CO=0 baseline. Check cooler/pump PWM in BIOS."
+                    "during stock CO=0 baseline. Check cooler/pump PWM in BIOS.",
                 )
             else:
-                self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                self.state["abortCategory"] = "BASELINE_RAM_UNSTABLE"
-                self.state["abortReason"] = f"Stock CO=0 RAM/EXPO/IMC gate failed ({reason}). Stabilize DDR5/EXPO in BIOS before undervolting."
-            self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-            self.save_state()
-            raise AbortRequested()
+                self._abort_run(
+                    "ABORTED_BASELINE_UNSTABLE",
+                    "BASELINE_RAM_UNSTABLE",
+                    f"Stock CO=0 RAM/EXPO/IMC gate failed ({reason}). Stabilize DDR5/EXPO in BIOS before undervolting.",
+                )
 
         dur = float(self.prof["benchSec"])
         all_core = self.backend.bench(all_cores=True, duration_sec=dur)
@@ -1559,12 +1641,11 @@ class UndervoltyOrchestrator:
                     if ok_pos:
                         best_pass = self.co_max
                     else:
-                        self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                        self.state["abortCategory"] = "CORE_FREQUENCY_CEILING"
-                        self.state["abortReason"] = f"Core {core_idx} unstable even at CO=+{self.co_max}."
-                        self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                        self.save_state()
-                        raise AbortRequested()
+                        self._abort_run(
+                            "ABORTED_BASELINE_UNSTABLE",
+                            "CORE_FREQUENCY_CEILING",
+                            f"Core {core_idx} unstable even at CO=+{self.co_max}.",
+                        )
 
             # Binary refine between worst_fail (exclusive) and best_pass (inclusive)
             if worst_fail is not None and best_pass > worst_fail + step:
@@ -1834,23 +1915,21 @@ class UndervoltyOrchestrator:
                     passed_deep = True
                     break
                 if last_fail_reason == "THERMAL_LIMIT":
-                    self.state["status"] = "ABORTED_THERMAL_LIMIT"
-                    self.state["abortCategory"] = "THERMAL_LIMIT"
-                    self.state["abortReason"] = f"Thermal cap ({max_t:.1f}C) exceeded on Core {core_idx} in Phase 4."
-                    self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                    self.save_state()
-                    raise AbortRequested()
+                    self._abort_run(
+                        "ABORTED_THERMAL_LIMIT",
+                        "THERMAL_LIMIT",
+                        f"Thermal cap ({max_t:.1f}C) exceeded on Core {core_idx} in Phase 4.",
+                    )
                 if cand >= self.co_max:
                     break
                 cand = min(self.co_max, cand + 2)
 
             if not passed_deep:
-                self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                self.state["abortCategory"] = "CORE_FREQUENCY_CEILING"
-                self.state["abortReason"] = f"Core {core_idx} failed deep gauntlet even at CO=+{self.co_max} ({last_fail_reason})."
-                self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                self.save_state()
-                raise AbortRequested()
+                self._abort_run(
+                    "ABORTED_BASELINE_UNSTABLE",
+                    "CORE_FREQUENCY_CEILING",
+                    f"Core {core_idx} failed deep gauntlet even at CO=+{self.co_max} ({last_fail_reason}).",
+                )
 
             c["deepIsolatedLimit"] = cand
             c["phase4Done"] = True
@@ -1881,7 +1960,15 @@ class UndervoltyOrchestrator:
         for _attempt in range(max_comb_attempts):
             self.check_control_commands()
             self._set_progress("Phase5_CombinedValidation", 78.0, "Phase 5: Combined All-Core + Synchronized Cliff-Drop Sweep")
-            self.write_precommit("Phase5_CombinedValidation", None, None, "combined_all_core", {"coMap": co_map})
+            min_co_p5 = min(co_map.values()) if co_map else None
+            p5_fp = format_co_map_fingerprint(co_map)
+            self.write_precommit(
+                "Phase5_CombinedValidation",
+                None,
+                min_co_p5,
+                "combined_all_core",
+                {"coMap": co_map, "coFingerprint": p5_fp},
+            )
             self.backend.set_co_map(co_map)
 
             failed_res: Optional[Dict[str, Any]] = None
@@ -1899,13 +1986,11 @@ class UndervoltyOrchestrator:
 
             last_comb_reason = str(failed_res.get("reason") or "ERROR")
             if last_comb_reason == "THERMAL_LIMIT":
-                self.backend.reset_co()
-                self.state["status"] = "ABORTED_THERMAL_LIMIT"
-                self.state["abortCategory"] = "THERMAL_LIMIT"
-                self.state["abortReason"] = f"Thermal cap ({max_t:.1f}C) exceeded during Phase 5 Combined Validation."
-                self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                self.save_state()
-                raise AbortRequested()
+                self._abort_run(
+                    "ABORTED_THERMAL_LIMIT",
+                    "THERMAL_LIMIT",
+                    f"Thermal cap ({max_t:.1f}C) exceeded during Phase 5 Combined Validation.",
+                )
 
             hint = failed_res.get("failingCoreHint")
             if hint is not None and int(hint) in co_map:
@@ -1933,13 +2018,11 @@ class UndervoltyOrchestrator:
                 break
 
         if not combined_passed:
-            self.backend.reset_co()
-            self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-            self.state["abortCategory"] = "COMBINED_INSTABILITY"
-            self.state["abortReason"] = f"Combined all-core validation failed to stabilize ({last_comb_reason})."
-            self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-            self.save_state()
-            raise AbortRequested()
+            self._abort_run(
+                "ABORTED_BASELINE_UNSTABLE",
+                "COMBINED_INSTABILITY",
+                f"Combined all-core validation failed to stabilize ({last_comb_reason}).",
+            )
 
         for cid, c in cores.items():
             c["combinedLimit"] = co_map[int(cid)]
@@ -2095,18 +2178,27 @@ class UndervoltyOrchestrator:
     def _phase6_soak(self) -> None:
         buf = int(self.state.get("safetyBufferCo", 2))
         cores = self.state["cores"]
+        soak = self.state.setdefault("soak", {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False})
+        preserve_soak_floor = bool(soak.get("initialized")) or int(soak.get("adjustments", 0)) > 0
         co_map: Dict[int, int] = {}
         for cid, c in cores.items():
             idx = int(cid)
             comb = int(c.get("combinedLimit") if c.get("combinedLimit") is not None else 0)
             # Never push a stock-stable (<= 0) core into positive overvolt (+1..+3) when adding safety margin!
-            fin = min(0, comb + buf) if comb <= 0 else min(self.co_max, comb + buf)
+            init_fin = min(0, comb + buf) if comb <= 0 else min(self.co_max, comb + buf)
+            existing_fin = c.get("finalRecommendedCo")
+            if existing_fin is None:
+                existing_fin = c.get("discoveredFinalCo")
+            if preserve_soak_floor and existing_fin is not None:
+                fin = min(self.co_max, max(int(existing_fin), init_fin))
+            else:
+                fin = init_fin
             c["discoveredFinalCo"] = fin
             c["finalRecommendedCo"] = fin
             co_map[idx] = fin
+        soak["initialized"] = True
 
         target_sec = float(self.prof["soakTotalSec"])
-        soak = self.state["soak"]
         elapsed = float(soak.get("cleanSecondsElapsed", 0.0))
         max_t = self._effective_max_temp()
         cs_spec = self.state.get("curveShaper", {}).get("spec", "")
@@ -2115,14 +2207,11 @@ class UndervoltyOrchestrator:
         max_soak_adjustments = max(12, len(core_order) * 3)
 
         if soak.get("exhausted"):
-            self.backend.reset_co()
-            self.backend.reset_cs()
-            self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-            self.state["abortCategory"] = "SOAK_INSTABILITY"
-            self.state["abortReason"] = f"Phase 6 soak exhausted CO ceiling (+{self.co_max}) after repeated hard crashes."
-            self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-            self.save_state()
-            raise AbortRequested()
+            self._abort_run(
+                "ABORTED_BASELINE_UNSTABLE",
+                "SOAK_INSTABILITY",
+                f"Phase 6 soak exhausted CO ceiling (+{self.co_max}) after repeated hard crashes.",
+            )
 
         while elapsed < target_sec:
             self.check_control_commands()
@@ -2140,7 +2229,15 @@ class UndervoltyOrchestrator:
 
             block = min(15.0, max(0.25, target_sec - elapsed))
             t0 = time.monotonic()
-            self.write_precommit("Phase6_LongSoak", None, None, "soak_block")
+            min_co_p6 = min(co_map.values()) if co_map else None
+            p6_fp = format_co_map_fingerprint(co_map, cs_spec=cs_spec)
+            self.write_precommit(
+                "Phase6_LongSoak",
+                None,
+                min_co_p6,
+                "soak_block",
+                {"coMap": co_map, "coFingerprint": p6_fp, "csSpec": cs_spec, "pulseCore": pulse_core},
+            )
             r1 = self.backend.run_workload("ycruncher_kagari", [], -1, block * 0.5, max_t, self.watchdog)
             os_cpus_p = list(cores[str(pulse_core)].get("osThreads") or [pulse_core]) if str(pulse_core) in cores else [pulse_core]
             r2 = self.backend.run_workload("mwaitx_pulse", os_cpus_p, pulse_core, block * 0.5, max_t, self.watchdog)
@@ -2153,51 +2250,62 @@ class UndervoltyOrchestrator:
                 bad_r = r1 if not r1["passed"] else r2
                 bad_reason = str(bad_r.get("reason") or "ERROR")
                 if bad_reason == "THERMAL_LIMIT":
-                    self.backend.reset_co()
-                    self.state["status"] = "ABORTED_THERMAL_LIMIT"
-                    self.state["abortCategory"] = "THERMAL_LIMIT"
-                    self.state["abortReason"] = f"Thermal cap ({max_t:.1f}C) exceeded during Phase 6 Soak."
-                    self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                    self.save_state()
-                    raise AbortRequested()
+                    self._abort_run(
+                        "ABORTED_THERMAL_LIMIT",
+                        "THERMAL_LIMIT",
+                        f"Thermal cap ({max_t:.1f}C) exceeded during Phase 6 Soak.",
+                    )
 
                 # Reset active Curve Shaper to 0 first before relaxing verified per-core CO offsets!
                 if self._reset_phase6_curve_shaper_first(bad_reason, error_type=bad_reason):
                     elapsed = 0.0
                     self.save_state()
                     if int(soak["adjustments"]) >= max_soak_adjustments:
-                        self.backend.reset_co()
-                        self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                        self.state["abortCategory"] = "SOAK_INSTABILITY"
-                        self.state["abortReason"] = f"Phase 6 soak exceeded adjustment limit ({soak['adjustments']}) due to {bad_reason}."
-                        self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                        self.save_state()
-                        raise AbortRequested()
+                        self._abort_run(
+                            "ABORTED_BASELINE_UNSTABLE",
+                            "SOAK_INSTABILITY",
+                            f"Phase 6 soak exceeded adjustment limit ({soak['adjustments']}) due to {bad_reason}.",
+                        )
                     continue
 
                 soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
                 hint = bad_r.get("failingCoreHint")
                 prev_all_max = all(v >= self.co_max for v in co_map.values())
                 if hint is not None and int(hint) in co_map:
-                    co_map[int(hint)] = min(self.co_max, co_map[int(hint)] + 1)
+                    hint_idx = int(hint)
+                    failed_off = co_map[hint_idx]
+                    self._record_soft_fail(hint_idx, failed_off, "Phase6_LongSoak", bad_r)
+                    co_map[hint_idx] = min(self.co_max, failed_off + 1)
                 else:
+                    ev_soft: Dict[str, Any] = {
+                        "timestampUtc": utc_now_iso(),
+                        "type": "SMCA_ERROR" if bad_reason == "SMCA_ERROR" else "SOFT_ERROR",
+                        "phase": "Phase6_LongSoak",
+                        "core": None,
+                        "offset": min_co_p6,
+                        "workload": str(bad_r.get("workload") or "soak_block"),
+                        "reason": bad_reason,
+                    }
+                    if p6_fp:
+                        ev_soft["coFingerprint"] = p6_fp
+                    self.state.setdefault("crashHistory", []).append(ev_soft)
                     for k in co_map:
                         co_map[k] = min(self.co_max, co_map[k] + 1)
                 for cid, c in cores.items():
-                    c["discoveredFinalCo"] = co_map[int(cid)]
-                    c["finalRecommendedCo"] = co_map[int(cid)]
+                    new_v = co_map[int(cid)]
+                    self._sync_core_combined_floor(c, new_v, buf)
+                    c["discoveredFinalCo"] = new_v
+                    c["finalRecommendedCo"] = new_v
                 elapsed = 0.0
                 soak["cleanSecondsElapsed"] = 0.0
                 self.save_state()
 
                 if prev_all_max or int(soak["adjustments"]) >= max_soak_adjustments:
-                    self.backend.reset_co()
-                    self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
-                    self.state["abortCategory"] = "SOAK_INSTABILITY"
-                    self.state["abortReason"] = f"Phase 6 soak exceeded adjustment limit ({soak['adjustments']}) due to {bad_reason}."
-                    self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
-                    self.save_state()
-                    raise AbortRequested()
+                    self._abort_run(
+                        "ABORTED_BASELINE_UNSTABLE",
+                        "SOAK_INSTABILITY",
+                        f"Phase 6 soak exceeded adjustment limit ({soak['adjustments']}) due to {bad_reason}.",
+                    )
                 continue
             self.save_state()
 
