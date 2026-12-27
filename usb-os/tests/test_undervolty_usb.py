@@ -46,6 +46,7 @@ from undervolty_net import (
     connect_wifi,
 )
 from undervolty_orchestrator import (
+    PauseRequested,
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
     estimate_usb_profile_minutes,
@@ -370,13 +371,15 @@ class TestOrchestratorAndExports(unittest.TestCase):
             with open(mp, "w", encoding="utf-8") as f:
                 f.write(
                     "#!/usr/bin/env python3\n"
-                    "import os, sys, time\n"
+                    "import os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda s, fr: sys.exit(0))\n"
                     "wdir = [a[2:] for a in sys.argv[1:] if a.startswith('-W')][0]\n"
                     f"with open({mp_log!r}, 'w') as o:\n"
                     "    o.write(open(os.path.join(wdir, 'prime.txt')).read())\n"
                     "print('Self-test 4096K passed!')\n"
                     "sys.stdout.flush()\n"
-                    "time.sleep(0.2)\n"
+                    "while True:\n"
+                    "    time.sleep(0.05)\n"
                 )
             os.chmod(mp, 0o755)
 
@@ -1635,6 +1638,7 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 def __init__(self, os_cpus):
                     super().__init__(None, os_cpus=os_cpus, max_sec=0, enabled=False)
                     self.active = True
+                    self.resume_settle_ms: list[int] = []
 
                 def pause(self, settle_ms: int = 10) -> None:
                     if self.paused:
@@ -1646,6 +1650,7 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                     if not self.paused:
                         return
                     self.paused = False
+                    self.resume_settle_ms.append(settle_ms)
                     events_ts.append(("resume", time.monotonic()))
 
             class MockStresserBackend(HardwareBackend):
@@ -1735,6 +1740,41 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertFalse(r_cr["passed"], "Premature mprime SIGSEGV must NOT falsely pass!")
             self.assertEqual(r_cr["reason"], "CALC_ERROR")
             self.assertFalse(spy_cr.paused, "hold-c0 must still be re-armed after premature stresser crash")
+            self.assertTrue(spy_cr.resume_settle_ms and spy_cr.resume_settle_ms[-1] >= 10,
+                            f"Early-exit finally resume must settle >= 10ms before SMU reset: {spy_cr.resume_settle_ms}")
+
+            # Verify premature mprime exit with rc==0 before limit_sec is ALSO caught as CALC_ERROR (continuous torture never self-exits!)
+            mp_early0 = os.path.join(td, "mprime_early0")
+            with open(mp_early0, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport sys, time\ntime.sleep(0.25)\nprint('No work')\nsys.exit(0)\n")
+            os.chmod(mp_early0, 0o755)
+            hb_early0 = MockStresserBackend({"mprime": mp_early0})
+            r_early0 = hb_early0.run_workload("mprime_sse_huge", [0, 16], 0, 3.0, 95.0)
+            self.assertFalse(r_early0["passed"], "Premature mprime exit with rc==0 must NOT falsely pass!")
+            self.assertEqual(r_early0["reason"], "CALC_ERROR")
+
+            # Verify mprime stdout 'Hardware failure detected' triggers CALC_ERROR even if results.txt is absent
+            mp_hwfail = os.path.join(td, "mprime_hwfail")
+            with open(mp_hwfail, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport signal, sys, time\nsignal.signal(signal.SIGTERM, lambda s, fr: sys.exit(0))\nprint('Hardware failure detected!', flush=True)\nwhile True:\n    time.sleep(0.05)\n")
+            os.chmod(mp_hwfail, 0o755)
+            hb_hwfail = MockStresserBackend({"mprime": mp_hwfail})
+            r_hwfail = hb_hwfail.run_workload("mprime_sse_huge", [0, 16], 0, 0.5, 95.0)
+            self.assertFalse(r_hwfail["passed"], "mprime stdout 'Hardware failure detected' must fail!")
+            self.assertEqual(r_hwfail["reason"], "CALC_ERROR")
+
+            # Verify hung y-cruncher killed by limit_sec timeout (SIGTERM) MUST fail as TIMEOUT (never pass!)
+            yc_hang = os.path.join(td, "yc_hang")
+            with open(yc_hang, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+            os.chmod(yc_hang, 0o755)
+            r_hang = hb._run_external_pinned(
+                [yc_hang], "ycruncher_kagari", "y-cruncher", [0, 16],
+                limit_sec=0.5, max_temp_c=95.0, pre_events=0, watchdog=None,
+                stop_at_duration=False,
+            )
+            self.assertFalse(r_hang["passed"], "Hung y-cruncher terminated by timeout SIGTERM must NOT pass!")
+            self.assertEqual(r_hang["reason"], "TIMEOUT")
 
         # 3. Asymmetric 16-core Dual-CCD 9950X3D simulation: assert c0_scope is PAUSED during
         #    every Phase 2 & Phase 4 stresser and ACTIVE during isolate_co/reset_co, catching weak
@@ -2033,12 +2073,14 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             orch.state = st
             orch.save_state()
 
-            # 1. Monitor TUI renders unmistakable red abort banner with category + reason
+            # 1. Monitor TUI renders unmistakable red abort banner with category + reason AND hides stale ETA!
+            st["progress"]["etaText"] = "~2h"
             tui_abort = render_dashboard_frame(td, sim.info(), sim.telemetry(), st, 8484)
             self.assertIn("RUN ABORTED", tui_abort)
             self.assertIn("BOOTLOOP_GUARD", tui_abort)
             self.assertIn(reason_msg, tui_abort)
             self.assertIn("\x1b[31m", tui_abort)
+            self.assertNotIn("ETA:", tui_abort, "Aborted TUI frame must NOT show stale ETA!")
 
             # Non-aborted RUNNING frame must NOT show RUN ABORTED
             st_ok = dict(st, status="RUNNING", abortCategory="", abortReason="")
@@ -2057,7 +2099,11 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertIn(reason_msg, html_txt)
             self.assertNotIn("profilePath", st["exports"])
 
-            # 3. Phone Web UI serves #abortBanner with zero innerHTML and returns abortReason in /api/status
+            # 3. Phone Web UI serves #abortBanner with zero innerHTML, clears stale ETA in /api/status,
+            #    and SSR /?view=bios shows red abort warning while suppressing unverified BIOS QR SVG!
+            for cid in st["cores"]:
+                st["cores"][cid]["finalRecommendedCo"] = -33
+            orch.save_state()
             srv, _ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
             port = srv.server_address[1]
             th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -2069,6 +2115,7 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 self.assertEqual(api["state"]["status"], "ABORTED_BASELINE_UNSTABLE")
                 self.assertEqual(api["state"]["abortCategory"], "BOOTLOOP_GUARD")
                 self.assertEqual(api["state"]["abortReason"], reason_msg)
+                self.assertEqual(api["runTiming"]["etaText"], "Aborted")
                 with urllib.request.urlopen(f"{base}/", timeout=5) as r:
                     spa = r.read().decode("utf-8")
                 self.assertIn("abortBanner", spa)
@@ -2076,9 +2123,57 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 self.assertIn("abortBannerReason", spa)
                 self.assertIn("pill bad", spa)
                 self.assertNotIn("innerHTML", spa)
+                with urllib.request.urlopen(f"{base}/?view=bios", timeout=5) as r:
+                    bios_ab = r.read().decode("utf-8")
+                self.assertIn("ssrAbortBanner", bios_ab)
+                self.assertIn("BOOTLOOP_GUARD", bios_ab)
+                self.assertIn(reason_msg, bios_ab)
+                self.assertIn("(Unverified)", bios_ab)
+                self.assertNotIn("<svg", bios_ab, "Aborted SSR /?view=bios must NOT emit scannable BIOS QR SVG!")
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+        # 4. Phase 6 short-circuits mwaitx_pulse when ycruncher_kagari fails, and Pause/Abort resets Curve Shaper!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-shortcircuit-") as td:
+            workloads_seen: list[str] = []
+            reset_cs_calls = {"n": 0}
+
+            class ShortCircuitSim(SimHardwareBackend):
+                def reset_cs(self):
+                    reset_cs_calls["n"] += 1
+                    return super().reset_cs()
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    workloads_seen.append(workload)
+                    if workload == "ycruncher_kagari":
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "THERMAL_LIMIT", "smcaNewErrors": 0, "peakTempC": 99.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_sc = ShortCircuitSim(true_limits=[-30, -30], hard_crash_core=-1)
+            o_sc = UndervoltyOrchestrator(data_root=td, backend=sim_sc, profile_name="SelfTest", use_watchdog=False)
+            st_sc = o_sc._init_fresh_state(sim_sc.info())
+            st_sc["baseline"] = {"ramGatePassed": True}
+            st_sc["currentPhase"] = "Phase6_LongSoak"
+            st_sc["curveShaper"].update({"done": True, "tuned": True, "medFreqFinal": -6, "spec": "med:0,-6,-6"})
+            for cid in st_sc["cores"]:
+                st_sc["cores"][cid]["combinedLimit"] = -30
+            o_sc.state = st_sc
+            o_sc.save_state()
+
+            res_sc = o_sc.run(fresh=False)
+            self.assertEqual(res_sc["status"], "ABORTED_THERMAL_LIMIT")
+            self.assertEqual(res_sc["progress"]["etaText"], "Aborted")
+            self.assertEqual(workloads_seen, ["ycruncher_kagari"], f"mwaitx_pulse must NOT run after r1 failed: {workloads_seen}")
+            self.assertGreaterEqual(reset_cs_calls["n"], 1)
+            self.assertEqual(sim_sc.current_cs["Med"], (0, 0, 0))
+
+            # Pause command during Phase 6 must ALSO reset active Curve Shaper to 0!
+            sim_sc.set_cs("med:0,-6,-6")
+            write_control_command(td, "pause")
+            with self.assertRaises(PauseRequested):
+                o_sc.check_control_commands()
+            self.assertEqual(sim_sc.current_cs["Med"], (0, 0, 0), "Pause must reset active Zen 5 Curve Shaper to 0!")
 
     def test_usb_shift_left_static_and_bare_metal_contracts(self) -> None:
         """Shift-left static & native compile gates catching LF-only violations, GRUB shim_lock/prefix
@@ -2140,7 +2235,8 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(cc.returncode, 0, f"uv-hwctl.c failed -Werror compile:\n{cc.stderr}")
-                # Live native test of hold-c0 --max-sec 0 (READY -> SIGUSR1 -> SIGUSR2 -> SIGTERM exit 0)
+                # Live native test of hold-c0 --max-sec 0:
+                # READY -> SIGUSR1 pause (assert 0 wakeups on paused worker thread!) -> SIGUSR2 resume -> SIGTERM exit 0
                 p = subprocess.Popen(
                     [out_bin, "hold-c0", "--cpus", "0", "--max-sec", "0"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -2149,7 +2245,28 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                     ready = (p.stdout.readline() if p.stdout else "").strip()
                     self.assertEqual(ready, "READY")
                     p.send_signal(signal.SIGUSR1)
-                    time.sleep(0.03)
+                    time.sleep(0.05)
+
+                    def _worker_voluntary_switches(pid: int) -> int:
+                        tot = 0
+                        task_dir = f"/proc/{pid}/task"
+                        for tid in os.listdir(task_dir):
+                            if tid == str(pid):
+                                continue
+                            with open(f"{task_dir}/{tid}/status", encoding="utf-8") as sf:
+                                for ln in sf:
+                                    if ln.startswith("voluntary_ctxt_switches:"):
+                                        tot += int(ln.split()[1])
+                        return tot
+
+                    sw1 = _worker_voluntary_switches(p.pid)
+                    time.sleep(0.4)
+                    sw2 = _worker_voluntary_switches(p.pid)
+                    self.assertLessEqual(
+                        sw2 - sw1,
+                        1,
+                        f"Paused hold-c0 worker thread must sleep with 0 Hz wakeups on nohz_full CPU (got {sw2 - sw1} switches in 0.4s)!",
+                    )
                     p.send_signal(signal.SIGUSR2)
                     time.sleep(0.03)
                     p.send_signal(signal.SIGTERM)

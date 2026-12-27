@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -1516,25 +1517,40 @@ static int cmd_selftest(int fd, int argc, char **argv)
  * SMU CO transitions and stress process spawns; pauses cleanly on SIGUSR1)
  * -------------------------------------------------------------------------- */
 
-static volatile sig_atomic_t g_hold_stop = 0;
-static volatile sig_atomic_t g_hold_paused = 0;
+static atomic_int g_hold_stop = 0;
+static atomic_int g_hold_paused = 0;
+static int g_hold_wake_pipe[2] = { -1, -1 };
+static pthread_mutex_t g_hold_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hold_cond = PTHREAD_COND_INITIALIZER;
+
+static void hold_c0_wake_main(void)
+{
+	if (g_hold_wake_pipe[1] >= 0) {
+		char b = 1;
+		ssize_t r = write(g_hold_wake_pipe[1], &b, 1);
+		(void)r;
+	}
+}
 
 static void hold_c0_sig_stop(int sig)
 {
 	(void)sig;
-	g_hold_stop = 1;
+	atomic_store_explicit(&g_hold_stop, 1, memory_order_release);
+	hold_c0_wake_main();
 }
 
 static void hold_c0_sig_pause(int sig)
 {
 	(void)sig;
-	g_hold_paused = 1;
+	atomic_store_explicit(&g_hold_paused, 1, memory_order_release);
+	hold_c0_wake_main();
 }
 
 static void hold_c0_sig_resume(int sig)
 {
 	(void)sig;
-	g_hold_paused = 0;
+	atomic_store_explicit(&g_hold_paused, 0, memory_order_release);
+	hold_c0_wake_main();
 }
 
 struct hold_c0_worker_arg {
@@ -1551,10 +1567,14 @@ static void *hold_c0_worker_fn(void *arg)
 	pin_thread_to_cpu(w->os_cpu);
 	atomic_fetch_add_explicit(w->ready_count, 1, memory_order_release);
 
-	while (!g_hold_stop) {
-		if (g_hold_paused) {
-			struct timespec ts = { 0, 5000000L };
-			nanosleep(&ts, NULL);
+	while (!atomic_load_explicit(&g_hold_stop, memory_order_acquire)) {
+		if (atomic_load_explicit(&g_hold_paused, memory_order_acquire)) {
+			pthread_mutex_lock(&g_hold_mtx);
+			while (atomic_load_explicit(&g_hold_paused, memory_order_acquire) &&
+			       !atomic_load_explicit(&g_hold_stop, memory_order_acquire)) {
+				pthread_cond_wait(&g_hold_cond, &g_hold_mtx);
+			}
+			pthread_mutex_unlock(&g_hold_mtx);
 			continue;
 		}
 		for (uint32_t k = 0; k < 4096U; k++)
@@ -1621,8 +1641,25 @@ static int cmd_hold_c0(int argc, char **argv)
 	if (getppid() == 1)
 		return 0;
 
-	g_hold_stop = 0;
-	g_hold_paused = 0;
+	atomic_store_explicit(&g_hold_stop, 0, memory_order_release);
+	atomic_store_explicit(&g_hold_paused, 0, memory_order_release);
+	g_hold_wake_pipe[0] = -1;
+	g_hold_wake_pipe[1] = -1;
+	if (pipe2(g_hold_wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+		g_hold_wake_pipe[0] = -1;
+		g_hold_wake_pipe[1] = -1;
+	}
+
+	/* Block control signals before spawning workers so signals are delivered
+	 * exclusively to the main thread, giving paused workers 0 Hz wakeups on nohz_full CPUs. */
+	sigset_t hold_mask, orig_mask;
+	sigemptyset(&hold_mask);
+	sigaddset(&hold_mask, SIGTERM);
+	sigaddset(&hold_mask, SIGINT);
+	sigaddset(&hold_mask, SIGALRM);
+	sigaddset(&hold_mask, SIGUSR1);
+	sigaddset(&hold_mask, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &hold_mask, &orig_mask);
 
 	struct sigaction sa_stop, sa_pause, sa_resume;
 	memset(&sa_stop, 0, sizeof(sa_stop));
@@ -1660,23 +1697,54 @@ static int cmd_hold_c0(int argc, char **argv)
 			spawned++;
 	}
 
+	/* Unblock control signals ONLY in the main thread */
+	pthread_sigmask(SIG_SETMASK, &orig_mask, NULL);
+
 	/* Wait briefly until all worker threads have pinned themselves to target CPUs */
-	for (i = 0; i < 200 && atomic_load_explicit(&ready_count, memory_order_acquire) < spawned && !g_hold_stop; i++)
+	for (i = 0; i < 200 && atomic_load_explicit(&ready_count, memory_order_acquire) < spawned &&
+	     !atomic_load_explicit(&g_hold_stop, memory_order_acquire); i++)
 		sleep_ms(1);
 
 	fputs("READY\n", stdout);
 	fflush(stdout);
 
-	while (!g_hold_stop) {
+	while (!atomic_load_explicit(&g_hold_stop, memory_order_acquire)) {
 		if (getppid() == 1) {
-			g_hold_stop = 1;
+			atomic_store_explicit(&g_hold_stop, 1, memory_order_release);
 			break;
 		}
-		sleep_ms(10);
+		if (g_hold_wake_pipe[0] >= 0) {
+			struct pollfd pfd = { .fd = g_hold_wake_pipe[0], .events = POLLIN, .revents = 0 };
+			int pr = poll(&pfd, 1, 100);
+			if (pr > 0 || (pr < 0 && errno == EINTR)) {
+				char drain[64];
+				while (read(g_hold_wake_pipe[0], drain, sizeof(drain)) > 0) {}
+				pthread_mutex_lock(&g_hold_mtx);
+				pthread_cond_broadcast(&g_hold_cond);
+				pthread_mutex_unlock(&g_hold_mtx);
+			}
+		} else {
+			sleep_ms(5);
+			pthread_mutex_lock(&g_hold_mtx);
+			pthread_cond_broadcast(&g_hold_cond);
+			pthread_mutex_unlock(&g_hold_mtx);
+		}
 	}
+
+	pthread_mutex_lock(&g_hold_mtx);
+	pthread_cond_broadcast(&g_hold_cond);
+	pthread_mutex_unlock(&g_hold_mtx);
 
 	for (i = 0; i < spawned; i++)
 		pthread_join(tids[i], NULL);
+	if (g_hold_wake_pipe[0] >= 0) {
+		close(g_hold_wake_pipe[0]);
+		g_hold_wake_pipe[0] = -1;
+	}
+	if (g_hold_wake_pipe[1] >= 0) {
+		close(g_hold_wake_pipe[1]);
+		g_hold_wake_pipe[1] = -1;
+	}
 	return 0;
 }
 

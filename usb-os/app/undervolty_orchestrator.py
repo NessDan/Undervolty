@@ -738,6 +738,7 @@ class UndervoltyOrchestrator:
         if action in ("pause", "stop"):
             clear_control_commands(self.data_root)
             self.backend.reset_co()
+            self.backend.reset_cs()
             self.clear_precommit(unlink=True)
             self.state["status"] = "PAUSED"
             self.state["progress"]["activeStageLabel"] = "Paused by user (SMU held at safe CO=0)"
@@ -747,11 +748,15 @@ class UndervoltyOrchestrator:
         if action == "abort":
             clear_control_commands(self.data_root)
             self.backend.reset_co()
+            self.backend.reset_cs()
             self.clear_precommit(unlink=True)
             self.state["status"] = "ABORTED_USER"
             self.state["abortCategory"] = "USER_ABORT"
             self.state["abortReason"] = "Aborted by user."
-            self.state.setdefault("progress", {})["activeStageLabel"] = "Aborted by user (SMU held at safe CO=0)"
+            prog = self.state.setdefault("progress", {})
+            prog["estimatedRemainingMin"] = 0.0
+            prog["etaText"] = "Aborted"
+            prog["activeStageLabel"] = "Aborted by user (SMU held at safe CO=0)"
             self.save_state()
             self.log("Run aborted by user.")
             raise AbortRequested()
@@ -978,7 +983,10 @@ class UndervoltyOrchestrator:
         self.state["status"] = status
         self.state["abortCategory"] = category
         self.state["abortReason"] = reason
-        self.state.setdefault("progress", {})["activeStageLabel"] = f"Aborted ({category}) — SMU reset to safe CO=0"
+        prog = self.state.setdefault("progress", {})
+        prog["estimatedRemainingMin"] = 0.0
+        prog["etaText"] = "Aborted"
+        prog["activeStageLabel"] = f"Aborted ({category}) — SMU reset to safe CO=0"
         self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
         self.save_state()
         self.log(f"ABORTED ({category}): {reason}")
@@ -1246,14 +1254,35 @@ class UndervoltyOrchestrator:
             max_t = self._effective_max_temp()
             dur = float(self.prof["ramGateSec"])
             r1 = self.backend.run_workload("baseline_ycruncher_vt3", [], -1, dur, max_t, self.watchdog)
-            r2 = self.backend.run_workload("baseline_mprime_blend", [], -1, dur, max_t, self.watchdog)
+            r2 = (
+                self.backend.run_workload("baseline_mprime_blend", [], -1, dur, max_t, self.watchdog)
+                if r1["passed"]
+                else {"passed": True, "skipped": True, "reason": "SKIPPED_AFTER_PREV_FAILURE"}
+            )
             passed = bool(r1["passed"] and r2["passed"])
             result = {"ok": passed, "passed": passed, "ycruncherVt3": r1, "mprimeBlend": r2}
-            self.state["status"] = "COMPLETED" if passed else "ABORTED_BASELINE_UNSTABLE"
-            if not passed:
-                self.state["abortCategory"] = "BASELINE_RAM_UNSTABLE"
-                self.state["abortReason"] = "DDR5/EXPO/IMC failed at stock CO=0."
-                self.state.setdefault("progress", {})["activeStageLabel"] = "Aborted (BASELINE_RAM_UNSTABLE) — SMU reset to safe CO=0"
+            if passed:
+                self.state["status"] = "COMPLETED"
+            else:
+                failed_res = r1 if not r1["passed"] else r2
+                reason = str(failed_res.get("reason") or "CALC_ERROR")
+                prog = self.state.setdefault("progress", {})
+                prog["estimatedRemainingMin"] = 0.0
+                prog["etaText"] = "Aborted"
+                if reason == "THERMAL_LIMIT":
+                    peak_t = float(failed_res.get("peakTempC") or 0.0)
+                    self.state["status"] = "ABORTED_THERMAL_LIMIT"
+                    self.state["abortCategory"] = "THERMAL_LIMIT"
+                    self.state["abortReason"] = (
+                        f"Sustained thermal emergency (peak {peak_t:.1f}C; TjMax {max_t:.1f}C) "
+                        "during stock CO=0 RAM/EXPO gate."
+                    )
+                    prog["activeStageLabel"] = "Aborted (THERMAL_LIMIT) — SMU reset to safe CO=0"
+                else:
+                    self.state["status"] = "ABORTED_BASELINE_UNSTABLE"
+                    self.state["abortCategory"] = "BASELINE_RAM_UNSTABLE"
+                    self.state["abortReason"] = f"DDR5/EXPO/IMC failed at stock CO=0 ({reason})."
+                    prog["activeStageLabel"] = "Aborted (BASELINE_RAM_UNSTABLE) — SMU reset to safe CO=0"
             self.save_state()
             return result
         finally:
@@ -1344,13 +1373,17 @@ class UndervoltyOrchestrator:
                     self.state = existing
                     try:
                         self.backend.reset_co()
+                        self.backend.reset_cs()
                     except Exception:
                         pass
                     self.state["status"] = "ABORTED_USER" if act == "abort" else "PAUSED"
+                    prog = self.state.setdefault("progress", {})
                     if act == "abort":
                         self.state["abortCategory"] = "USER_ABORT"
                         self.state["abortReason"] = "Auto-resume aborted by user."
-                    self.state.setdefault("progress", {})["activeStageLabel"] = (
+                        prog["estimatedRemainingMin"] = 0.0
+                        prog["etaText"] = "Aborted"
+                    prog["activeStageLabel"] = (
                         "Auto-resume cancelled by user (SMU held at safe CO=0)"
                     )
                     self.save_state()
@@ -1461,10 +1494,11 @@ class UndervoltyOrchestrator:
             return self.state
         finally:
             try:
-                # Never leave aggressive test CO active or stale pre-commit marker on non-RUNNING exit
+                # Never leave aggressive test CO/CS active or stale pre-commit marker on non-RUNNING exit
                 if self.state.get("status") != "RUNNING":
                     self.clear_precommit(unlink=True)
                     self.backend.reset_co()
+                    self.backend.reset_cs()
             except Exception:
                 pass
             if self.watchdog:
@@ -1480,7 +1514,11 @@ class UndervoltyOrchestrator:
         ram_sec = float(self.prof["ramGateSec"])
         self.write_precommit("Phase0_Baseline", None, 0, "baseline_ram_gate")
         r1 = self.backend.run_workload("baseline_ycruncher_vt3", [], -1, ram_sec, max_t, self.watchdog)
-        r2 = self.backend.run_workload("baseline_mprime_blend", [], -1, ram_sec, max_t, self.watchdog)
+        r2 = (
+            self.backend.run_workload("baseline_mprime_blend", [], -1, ram_sec, max_t, self.watchdog)
+            if r1["passed"]
+            else {"passed": True, "skipped": True, "reason": "SKIPPED_AFTER_PREV_FAILURE"}
+        )
         self.clear_precommit()
 
         if not r1["passed"] or not r2["passed"]:
@@ -2239,8 +2277,11 @@ class UndervoltyOrchestrator:
                 {"coMap": co_map, "coFingerprint": p6_fp, "csSpec": cs_spec, "pulseCore": pulse_core},
             )
             r1 = self.backend.run_workload("ycruncher_kagari", [], -1, block * 0.5, max_t, self.watchdog)
-            os_cpus_p = list(cores[str(pulse_core)].get("osThreads") or [pulse_core]) if str(pulse_core) in cores else [pulse_core]
-            r2 = self.backend.run_workload("mwaitx_pulse", os_cpus_p, pulse_core, block * 0.5, max_t, self.watchdog)
+            if r1["passed"]:
+                os_cpus_p = list(cores[str(pulse_core)].get("osThreads") or [pulse_core]) if str(pulse_core) in cores else [pulse_core]
+                r2 = self.backend.run_workload("mwaitx_pulse", os_cpus_p, pulse_core, block * 0.5, max_t, self.watchdog)
+            else:
+                r2 = {"passed": True, "skipped": True, "reason": "SKIPPED_AFTER_PREV_FAILURE"}
             self.clear_precommit()
 
             if r1["passed"] and r2["passed"]:

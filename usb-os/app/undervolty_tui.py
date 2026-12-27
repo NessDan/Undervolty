@@ -196,11 +196,12 @@ def render_dashboard_frame(
         eta_txt = str(prog.get("etaText") or "")
         if not eta_txt and prog.get("estimatedRemainingMin"):
             eta_txt = format_estimate_badge(float(prog["estimatedRemainingMin"]))
-        time_meta = (
-            f"Run Time: {elap_str}"
-            if st_lbl == "COMPLETED"
-            else (f"Elapsed: {elap_str}" + (f"  |  ETA: {eta_txt}" if (eta_txt and eta_txt != "Completed") else ""))
-        )
+        if st_lbl == "COMPLETED":
+            time_meta = f"Run Time: {elap_str}"
+        elif str(st_lbl).startswith("ABORTED"):
+            time_meta = f"Elapsed: {elap_str}  |  Aborted"
+        else:
+            time_meta = f"Elapsed: {elap_str}" + (f"  |  ETA: {eta_txt}" if (eta_txt and eta_txt not in ("Completed", "Aborted")) else "")
         st_disp = (
             f"{ANSI_BOLD}{ANSI_RED}{st_lbl}{ANSI_RESET}"
             if str(st_lbl).startswith("ABORTED")
@@ -355,6 +356,10 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             if ch == "y" and time.monotonic() < confirm_bios_until:
                 if backend:
                     backend.reset_co()
+                    try:
+                        backend.reset_cs()
+                    except Exception:
+                        pass
                 status_msg = "Rebooting directly into UEFI BIOS..."
                 reboot_to_uefi_bios(dry_run=False)
                 time.sleep(2.0)
@@ -399,6 +404,10 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             elif ch == "0":
                 if backend:
                     backend.reset_co()
+                    try:
+                        backend.reset_cs()
+                    except Exception:
+                        pass
                 status_msg = "Emergency SMU Reset: All cores set to CO = 0."
             elif ch == "u":
                 if st and st.get("status") == "COMPLETED":

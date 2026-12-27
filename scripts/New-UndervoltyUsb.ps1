@@ -109,10 +109,10 @@ if ($UpdateBootOnly) {
     $bootVolInfo = Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -eq $bootVolPath } | Select-Object -First 1
     $dataVolPath = @($pData.AccessPaths | Where-Object { $_ -like '\\?\Volume{*}\' }) | Select-Object -First 1
     $dataVolInfo = Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID -eq $dataVolPath } | Select-Object -First 1
-    if ($bootVolInfo -and $bootVolInfo.Label -and $bootVolInfo.Label -ne 'UVBOOT') {
+    if ($bootVolInfo -and ($bootVolInfo.Label -ne 'UVBOOT')) {
         throw "SAFETY BLOCK: Partition 1 on Disk $DiskNumber has label '$($bootVolInfo.Label)' (expected 'UVBOOT'). Aborting!"
     }
-    if ($dataVolInfo -and $dataVolInfo.Label -and $dataVolInfo.Label -ne 'UVDATA') {
+    if ($dataVolInfo -and ($dataVolInfo.Label -ne 'UVDATA')) {
         throw "SAFETY BLOCK: Partition 2 on Disk $DiskNumber has label '$($dataVolInfo.Label)' (expected 'UVDATA'). Aborting!"
     }
     if ($pBoot.Size -gt 1GB) {
@@ -127,8 +127,31 @@ if ($UpdateBootOnly) {
         'boot\grub\grub.cfg'
     )
 
+    function Assert-UvBootSha256 {
+        param(
+            [Parameter(Mandatory)][string]$SourceRoot,
+            [Parameter(Mandatory)][string]$TargetRoot,
+            [Parameter(Mandatory)][string[]]$RelativeFiles
+        )
+        foreach ($rel in $RelativeFiles) {
+            $srcHash = (Get-FileHash -Path (Join-Path $SourceRoot $rel) -Algorithm SHA256).Hash
+            $fs = [System.IO.File]::OpenRead((Join-Path $TargetRoot $rel))
+            try {
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $dstHash = ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-', '')
+                } finally { $sha.Dispose() }
+            } finally { $fs.Dispose() }
+            if ($srcHash -ne $dstHash) {
+                throw "SHA-256 verification FAILED for UVBOOT:\$rel ($srcHash != $dstHash)!"
+            }
+            Write-Host "  [OK] $rel ($($dstHash.Substring(0, 12))...)" -ForegroundColor Green
+        }
+    }
+
     Write-Host "[2/3] Updating ONLY Partition 1 (UVBOOT) boot payload (Partition 2 UVDATA untouched)..." -ForegroundColor Cyan
     $copiedViaGuid = $false
+    $verified = $false
     if ($bootVolPath) {
         try {
             [System.IO.Directory]::CreateDirectory((Join-Path $bootVolPath 'EFI\BOOT')) | Out-Null
@@ -144,7 +167,11 @@ if ($UpdateBootOnly) {
         }
     }
 
-    if (-not $copiedViaGuid) {
+    if ($copiedViaGuid) {
+        Write-Host "[3/3] Verifying SHA-256 checksums of all 5 updated UVBOOT files..." -ForegroundColor Cyan
+        Assert-UvBootSha256 -SourceRoot $bootStage -TargetRoot $bootVolPath -RelativeFiles $relFiles
+        $verified = $true
+    } else {
         $origGptType = $pBoot.GptType
         $tempLetter = ''
         $flippedType = $false
@@ -168,6 +195,9 @@ if ($UpdateBootOnly) {
             foreach ($rel in $relFiles) {
                 Copy-Item -Path (Join-Path $bootStage $rel) -Destination (Join-Path $bootRoot $rel) -Force
             }
+            Write-Host "[3/3] Verifying SHA-256 checksums of all 5 updated UVBOOT files..." -ForegroundColor Cyan
+            Assert-UvBootSha256 -SourceRoot $bootStage -TargetRoot $bootRoot -RelativeFiles $relFiles
+            $verified = $true
         } finally {
             if ($tempLetter -match '^[A-Za-z]$') {
                 try { Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber 1 -AccessPath "${tempLetter}:\" -ErrorAction SilentlyContinue } catch {}
@@ -178,22 +208,8 @@ if ($UpdateBootOnly) {
         }
     }
 
-    Write-Host "[3/3] Verifying SHA-256 checksums of all 5 updated UVBOOT files..." -ForegroundColor Cyan
-    if ($bootVolPath) {
-        foreach ($rel in $relFiles) {
-            $srcHash = (Get-FileHash -Path (Join-Path $bootStage $rel) -Algorithm SHA256).Hash
-            $fs = [System.IO.File]::OpenRead((Join-Path $bootVolPath $rel))
-            try {
-                $sha = [System.Security.Cryptography.SHA256]::Create()
-                try {
-                    $dstHash = ([BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-', '')
-                } finally { $sha.Dispose() }
-            } finally { $fs.Dispose() }
-            if ($srcHash -ne $dstHash) {
-                throw "SHA-256 verification FAILED for UVBOOT:\$rel ($srcHash != $dstHash)!"
-            }
-            Write-Host "  [OK] $rel ($($dstHash.Substring(0, 12))...)" -ForegroundColor Green
-        }
+    if (-not $verified) {
+        throw "UVBOOT update failed SHA-256 verification on Disk $DiskNumber!"
     }
 
     Write-Host ""

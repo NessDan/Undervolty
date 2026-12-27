@@ -459,23 +459,29 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
         "/usr/local/bin",
         "/usr/bin",
     ]
-    # Expand 1 level of subdirectories (e.g. extracted "y-cruncher v0.8.6.9545-static/")
+    # Expand up to 2 levels of subdirectories (e.g. "stressers/y-cruncher/y-cruncher v0.8.7-static/")
     search_dirs: List[str] = []
     seen_dirs: set[str] = set()
-    for d in base_dirs:
-        if not d or not os.path.isdir(d):
-            continue
-        if d not in seen_dirs:
-            seen_dirs.add(d)
-            search_dirs.append(d)
+
+    def _add_dir(path: str, depth: int) -> None:
+        if not path or path in seen_dirs or not os.path.isdir(path):
+            return
+        seen_dirs.add(path)
+        search_dirs.append(path)
+        if depth <= 0:
+            return
         try:
-            for entry in sorted(os.listdir(d)):
-                sub = os.path.join(d, entry)
-                if os.path.isdir(sub) and sub not in seen_dirs:
-                    seen_dirs.add(sub)
-                    search_dirs.append(sub)
+            for entry in sorted(os.listdir(path)):
+                if entry.startswith("."):
+                    continue
+                sub = os.path.join(path, entry)
+                if os.path.isdir(sub) and not os.path.islink(sub):
+                    _add_dir(sub, depth - 1)
         except OSError:
             pass
+
+    for d in base_dirs:
+        _add_dir(d, 2)
 
     found: Dict[str, Optional[str]] = {
         "ycruncher": None,
@@ -519,7 +525,7 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
 
 
 YCRUNCHER_ERROR_RE = re.compile(
-    r"Coefficient is too large|Hardware Error|Logical Error|Computation failed|"
+    r"Coefficient is too large|Hardware Error|Hardware Failure|Logical Error|Computation failed|"
     r"AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|"
     r"CORRUPTION|[1-9]\d*\s+error\(s\)\s+(?:detected|encountered)|"
     r"Total Errors:\s*[1-9]|Stopping test|FATAL ERROR|ROUNDING|ILLEGAL SUMOUT",
@@ -691,8 +697,8 @@ class C0WarmHandoffScope:
         self.paused = False
         if proc_dead:
             self._terminate_proc()
-            self._spawn_proc()
-            if settle_ms > 0:
+            self.active = self._spawn_proc()
+            if self.active and settle_ms > 0:
                 time.sleep(settle_ms / 1000.0)
             return
         if self._proc is not None and self._proc.poll() is None and hasattr(signal, "SIGUSR2"):
@@ -743,6 +749,7 @@ class HardwareBackend:
         self.cpu_flags: Optional[set[str]] = get_cpu_isa_flags()
         self.stress_bins = find_stress_binaries()
         self.watchdog: Optional[HardwareWatchdog] = None
+        self._active_c0_scope: Optional[C0WarmHandoffScope] = None
 
     def _run(
         self,
@@ -950,7 +957,7 @@ class HardwareBackend:
             res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec), watchdog=watchdog)
         finally:
             if paused_here and eff_c0 is not None:
-                eff_c0.resume(settle_ms=0)
+                eff_c0.resume(settle_ms=10)
         res["engine"] = "uv-hwctl-native-fallback"
         return self._finalize_workload(workload, res, pre_events)
 
@@ -1152,21 +1159,26 @@ class HardwareBackend:
             except OSError:
                 pass
             if c0_scope is not None and c0_scope.paused:
-                c0_scope.resume(settle_ms=0)
+                c0_scope.resume(settle_ms=15)
 
         smca_post = self.poll_smca()
         new_smca = max(0, int(smca_post.get("eventCount", 0)) - pre_events)
         # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
         calc_err = bool(YCRUNCHER_ERROR_RE.search(out or ""))
         rc = proc.returncode
+        # Continuous stressers (stop_at_duration=True, e.g. mprime -t) must NEVER exit on their
+        # own before limit_sec (even with rc==0); self-terminating stressers (y-cruncher) must
+        # exit cleanly with rc==0 and must NOT have been killed by a hang timeout!
         unexpected_exit = (
-            (stop_at_duration and (not terminated_by_us) and rc != 0)
-            or ((not stop_at_duration) and rc not in (0, -signal.SIGTERM))
+            (stop_at_duration and (not terminated_by_us) and (not thermal_abort))
+            or ((not stop_at_duration) and (terminated_by_us or rc != 0))
         )
         if thermal_abort:
             passed, reason = False, "THERMAL_LIMIT"
         elif new_smca > 0:
             passed, reason = False, "SMCA_ERROR"
+        elif (not stop_at_duration) and terminated_by_us:
+            passed, reason = False, "TIMEOUT"
         elif calc_err or unexpected_exit:
             passed, reason = False, "CALC_ERROR"
         else:

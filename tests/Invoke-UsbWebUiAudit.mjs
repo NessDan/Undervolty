@@ -99,7 +99,11 @@ function renderRealUsbHtmlBundle(wslDistro) {
     '    spa = render_spa_html(ctx)',
     '    bios = render_ssr_bios_html(ctx)',
     '    qr_svg = (ctx.get_bios_qr_svg() or b"").decode("utf-8")',
-    '    print(json.dumps({"spaHtml": spa, "ssrBiosHtml": bios, "qrSvg": qr_svg, "csrfToken": ctx.csrf_token}))',
+    '    co_long = ",".join(f"{i}:{-35 if i < 8 else -24}" for i in range(16))',
+    '    st_ab = dict(st, status="ABORTED_BASELINE_UNSTABLE", abortCategory="BOOTLOOP_GUARD", abortReason=f"Anti-bootloop guard stopped repeated hard crash (Phase6_LongSoak, core=None, co=-35, workload=soak_block, coMap={co_long}).")',
+    '    save_atomic_fsync(os.path.join(td, "state", "state.json"), json.dumps(st_ab).encode("utf-8"))',
+    '    bios_aborted = render_ssr_bios_html(ctx)',
+    '    print(json.dumps({"spaHtml": spa, "ssrBiosHtml": bios, "ssrBiosAbortedHtml": bios_aborted, "qrSvg": qr_svg, "csrfToken": ctx.csrf_token}))',
   ].join('\n');
 
   const appDirWin = path.join(repoRoot, 'usb-os', 'app');
@@ -315,9 +319,13 @@ function startUsbFixtureServer(bundle) {
       return;
     }
     if (urlObj.pathname === '/' || urlObj.pathname === '/index.html') {
-      const isBios = (urlObj.searchParams.get('view') || '').toLowerCase() === 'bios';
+      const view = (urlObj.searchParams.get('view') || '').toLowerCase();
       res.writeHead(200, { ...secHeaders, 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(isBios ? bundle.ssrBiosHtml : bundle.spaHtml);
+      if (view === 'bios') {
+        res.end(control.mode.startsWith('ABORTED') ? bundle.ssrBiosAbortedHtml : bundle.ssrBiosHtml);
+      } else {
+        res.end(bundle.spaHtml);
+      }
       return;
     }
     if (urlObj.pathname === '/api/export/bios_qr.svg') {
@@ -622,13 +630,13 @@ async function main() {
         })()`);
 
         if (mode === 'ABORTED_BOOTLOOP') {
-          if (!vis.abortShown || !vis.abortTitle.includes('BOOTLOOP_GUARD') || !vis.abortReason.includes('coMap=0:-35') || !vis.statusClass.includes('bad') || vis.heroShown) {
+          if (!vis.abortShown || !vis.abortTitle.includes('BOOTLOOP_GUARD') || !vis.abortReason.includes('coMap=0:-35') || !vis.statusClass.includes('bad') || vis.heroShown || vis.runTimeText.includes('Remaining:')) {
             failures.push(`[${mode}@${vp.name}] Abort banner/status mismatch: ${JSON.stringify(vis)}`);
           } else {
             checksPassed++;
           }
         } else if (mode === 'ABORTED_THERMAL') {
-          if (!vis.abortShown || !vis.abortTitle.includes('THERMAL_LIMIT') || !vis.abortReason.includes('95.0C') || !vis.statusClass.includes('bad')) {
+          if (!vis.abortShown || !vis.abortTitle.includes('THERMAL_LIMIT') || !vis.abortReason.includes('95.0C') || !vis.statusClass.includes('bad') || vis.runTimeText.includes('Remaining:')) {
             failures.push(`[${mode}@${vp.name}] Thermal abort banner mismatch: ${JSON.stringify(vis)}`);
           } else {
             checksPassed++;
@@ -715,23 +723,41 @@ async function main() {
       }
     }
 
-    // Audit SSR /?view=bios across 360px & 412px mobile
+    // Audit SSR /?view=bios (COMPLETED AND ABORTED) across 360px & 412px mobile
     for (const vp of [{ name: '360', w: 360, h: 780 }, { name: '412', w: 412, h: 915 }]) {
       await setViewport(cdp, vp.w, vp.h);
+
+      control.mode = 'COMPLETED';
       await navigateAndPoll(cdp, `${baseUrl}/?view=bios`);
       const domBios = await cdp.evalJs(AUDIT_DOM_FN);
       const biosInfo = await cdp.evalJs(`(() => ({
         hasSvg: !!document.querySelector('svg'),
+        hasAbortBanner: !!document.getElementById('ssrAbortBanner'),
         rows: document.querySelectorAll('tbody tr').length,
         title: document.querySelector('h1')?.textContent || '',
       }))()`);
-      if (domBios.issueCount > 0 || !biosInfo.hasSvg || biosInfo.rows !== 16 || !biosInfo.title.includes('ASUS')) {
+      if (domBios.issueCount > 0 || !biosInfo.hasSvg || biosInfo.hasAbortBanner || biosInfo.rows !== 16 || !biosInfo.title.includes('ASUS')) {
         failures.push(`[SSR_BIOS@${vp.name}] Issues=${JSON.stringify(domBios.issues)} info=${JSON.stringify(biosInfo)}`);
       } else {
         checksPassed++;
       }
       if (args.screenshotsDir && vp.name === '412') {
         await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-ssr-bios-412.png'));
+      }
+
+      // Aborted SSR BIOS MUST display red #ssrAbortBanner with 0 overflow AND suppress scannable QR SVG!
+      control.mode = 'ABORTED_BOOTLOOP';
+      await navigateAndPoll(cdp, `${baseUrl}/?view=bios`);
+      const domBiosAb = await cdp.evalJs(AUDIT_DOM_FN);
+      const biosAbInfo = await cdp.evalJs(`(() => ({
+        hasSvg: !!document.querySelector('svg'),
+        hasAbortBanner: !!document.getElementById('ssrAbortBanner'),
+        abortText: (document.getElementById('ssrAbortBanner')?.textContent || '').trim(),
+      }))()`);
+      if (domBiosAb.issueCount > 0 || biosAbInfo.hasSvg || !biosAbInfo.hasAbortBanner || !biosAbInfo.abortText.includes('BOOTLOOP_GUARD')) {
+        failures.push(`[SSR_BIOS_ABORTED@${vp.name}] Issues=${JSON.stringify(domBiosAb.issues)} info=${JSON.stringify(biosAbInfo)}`);
+      } else {
+        checksPassed++;
       }
     }
 

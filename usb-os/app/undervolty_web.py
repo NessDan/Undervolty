@@ -129,6 +129,9 @@ class ControlCenterContext:
         if st and st.get("status") == "COMPLETED":
             rem_min = 0.0
             eta_txt = "Completed"
+        elif st and str(st.get("status", "")).startswith("ABORTED"):
+            rem_min = 0.0
+            eta_txt = "Aborted"
         elif not eta_txt and rem_min is not None and float(rem_min) > 0.0:
             eta_txt = format_estimate_badge(float(rem_min))
         return {
@@ -224,6 +227,10 @@ class ControlCenterContext:
             if action == "reset_co":
                 if self.backend:
                     res = self.backend.reset_co()
+                    try:
+                        self.backend.reset_cs()
+                    except Exception:
+                        pass
                     return {"ok": bool(res.get("ok")), "action": "reset_co", "result": res}
                 return {"ok": True, "action": "reset_co", "simulated": True}
 
@@ -267,6 +274,10 @@ class ControlCenterContext:
             if action == "reboot_bios":
                 if self.backend:
                     self.backend.reset_co()
+                    try:
+                        self.backend.reset_cs()
+                    except Exception:
+                        pass
                 return reboot_to_uefi_bios(dry_run=bool(body.get("dryRun", self.simulate)))
 
             return {"ok": False, "error": "UNKNOWN_ACTION", "action": action}
@@ -902,6 +913,10 @@ setInterval(poll, 2500);
 
 def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
     st = ctx.read_state() or {}
+    st_status = str(st.get("status") or "")
+    is_aborted = st_status.startswith("ABORTED")
+    ab_cat = str(st.get("abortCategory") or "").strip()
+    ab_reason = str(st.get("abortReason") or "").strip()
     hw = st.get("hardware") or {}
     cores = st.get("cores") or {}
     guide = get_vendor_bios_guide(hw.get("mbVendor", ""), hw.get("mbName", ""))
@@ -911,15 +926,29 @@ def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
         c = cores[k]
         fin = c.get("finalRecommendedCo")
         if fin is not None:
-            offsets.append(int(fin))
+            if not is_aborted:
+                offsets.append(int(fin))
             bios_val = f"Negative {abs(int(fin))}" if int(fin) <= 0 else f"Positive {int(fin)}"
+            if is_aborted:
+                bios_val += " (Unverified)"
         else:
             bios_val = "Pending"
         rows.append(f"<tr><td>Core {k}</td><td>CCD {c.get('ccd',0)}</td><td><b>{html.escape(bios_val)}</b></td></tr>")
 
+    abort_html = ""
+    if is_aborted:
+        title_txt = f"Run Aborted ({ab_cat}) — Do NOT Apply Unverified Values" if ab_cat else "Run Aborted — Do NOT Apply Unverified Values"
+        reason_txt = ab_reason or "Run aborted cleanly and SMU offsets were reset to safe CO=0."
+        abort_html = (
+            "<div class='card' id='ssrAbortBanner' style='border-color:#ef4444;background:#2a1215;'>"
+            f"<div style='font-weight:700;color:#fca5a5;margin-bottom:4px;'>{html.escape(title_txt)}</div>"
+            f"<div style='font-size:13px;color:#fecaca;line-height:1.45;overflow-wrap:anywhere;word-break:break-word;'>{html.escape(reason_txt)}</div>"
+            "</div>"
+        )
+
     qr_svg = ""
     bios_url = ""
-    if offsets:
+    if offsets and not is_aborted:
         pbo = st.get("pboEnvelope") or {}
         cs = st.get("curveShaper") or {}
         ex = st.get("exports") or {}
@@ -938,7 +967,7 @@ def render_ssr_bios_html(ctx: ControlCenterContext) -> str:
         except ValueError:
             qr_svg = ""
 
-    cs_spec = str((st.get("curveShaper") or {}).get("spec") or "").strip()
+    cs_spec = str((st.get("curveShaper") or {}).get("spec") or "").strip() if not is_aborted else ""
     cs_line = (
         f"<p style='margin:4px 0;'><b>Curve Shaper:</b> <code>{html.escape(cs_spec)}</code> "
         f"({html.escape(guide['csPath'])})</p>"
@@ -954,7 +983,7 @@ body{{margin:0;background:#090d1a;color:#e8eefc;font-family:system-ui,-apple-sys
 table{{width:100%;border-collapse:collapse;}} th,td{{padding:8px;border-bottom:1px solid #243259;text-align:left;}}
 a{{color:#38bdf8;}}
 </style></head><body><div class="wrap">
-<div class="card"><a href="/">&larr; Back to Control Center</a>
+{abort_html}<div class="card"><a href="/">&larr; Back to Control Center</a>
 <h1 style="margin:8px 0 4px 0;font-size:20px;">UEFI BIOS Pocket Guide ({html.escape(guide['vendor'])})</h1>
 <p style="margin:4px 0;"><b>CPU:</b> {html.escape(str(hw.get('cpuName','AMD Ryzen AM5')))}</p>
 <p style="margin:4px 0;"><b>Enter BIOS:</b> {html.escape(guide['entryKey'])}</p>
