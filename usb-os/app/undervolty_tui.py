@@ -39,7 +39,7 @@ from undervolty_transfer import (
     get_vendor_bios_guide,
     load_state_resilient,
     resolve_state_elapsed_seconds,
-    save_atomic_fsync,
+    save_state_dual_fsync,
     summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -417,7 +417,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                         ex = export_all_usb_artifacts(data_root, st, share_code=res["shareCode"])
                         st["exports"] = ex
                         st["exports"]["cloudShareCode"] = res["shareCode"]
-                        save_atomic_fsync(os.path.join(data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
+                        save_state_dual_fsync(os.path.join(data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
                         status_msg = f"Cloud Transfer Code generated: {res['shareCode']}"
                     else:
                         status_msg = f"Cloud upload failed: {res.get('error')}"

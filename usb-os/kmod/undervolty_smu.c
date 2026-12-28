@@ -31,6 +31,8 @@
 #include <linux/capability.h>
 #include <linux/workqueue.h>
 #include <linux/cpu.h>
+#include <linux/notifier.h>
+#include <linux/spinlock.h>
 
 #include <asm/msr.h>
 #include <asm/processor.h>
@@ -39,6 +41,9 @@
 #include <asm/apic.h>
 #include <asm/irqflags.h>
 #include <asm/mwait.h>
+#ifdef CONFIG_X86_MCE
+#include <asm/mce.h>
+#endif
 #if defined(__has_include)
 #if __has_include(<asm/amd/node.h>)
 #include <asm/amd/node.h>
@@ -225,6 +230,13 @@ struct uv_driver_ctx {
 	u32 sim_scalar_x100;
 	u32 sim_injected_smca_bank;
 	u32 sim_cppc_max_perf;
+
+	/* IRQ-safe ring buffer of MCE events captured via mce_register_decode_chain() */
+	spinlock_t mce_ring_lock;
+	struct uv_smca_event mce_ring[UV_MAX_SMCA_EVENTS];
+	u32 mce_ring_head;
+	u32 mce_ring_count;
+	bool mce_nb_registered;
 };
 
 static struct uv_driver_ctx *g_ctx;
@@ -1163,7 +1175,8 @@ static void sample_stretch_on_cpu(void *info)
 	u32 base_khz = tsc_khz ? tsc_khz : 3000000U;
 	u32 pll_khz0 = 0, pll_khz1 = 0, rep_khz = 0;
 	u64 sink = 0;
-	int err_a0, err_m0, err_a1, err_m1;
+	int err_a0 = 0, err_m0 = 0, err_a1 = 0, err_m1 = 0;
+	int attempt;
 
 	if (irq_off)
 		local_irq_save(irq_flags);
@@ -1177,28 +1190,37 @@ static void sample_stretch_on_cpu(void *info)
 			sink ^= ring0_micro_alu_burst(32);
 	}
 
-	pll_khz0 = read_amd_pll_khz_local();
-	ns0 = ktime_get_raw_ns();
-	t0 = rdtsc_ordered();
-	err_a0 = uv_rdmsr64_safe(MSR_IA32_APERF, &a0);
-	err_m0 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m0);
-	uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i0);
+	/*
+	 * Retry once if hardware PLL stepped CurCpuFid mid-window (pll_khz0 != pll_khz1),
+	 * which otherwise creates .5 MHz PLL averages and false 0.5-1.2% stretch readings.
+	 */
+	for (attempt = 0; attempt < 2; attempt++) {
+		pll_khz0 = read_amd_pll_khz_local();
+		ns0 = ktime_get_raw_ns();
+		t0 = rdtsc_ordered();
+		err_a0 = uv_rdmsr64_safe(MSR_IA32_APERF, &a0);
+		err_m0 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m0);
+		uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i0);
 
-	if (with_load) {
-		u64 target_ticks = div_u64((u64)base_khz * win_us, 1000U);
+		if (with_load) {
+			u64 target_ticks = div_u64((u64)base_khz * win_us, 1000U);
 
-		while ((rdtsc_ordered() - t0) < target_ticks)
-			sink ^= ring0_micro_alu_burst(64);
-	} else {
-		udelay(win_us);
+			while ((rdtsc_ordered() - t0) < target_ticks)
+				sink ^= ring0_micro_alu_burst(64);
+		} else {
+			udelay(win_us);
+		}
+
+		err_a1 = uv_rdmsr64_safe(MSR_IA32_APERF, &a1);
+		err_m1 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m1);
+		uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i1);
+		t1 = rdtsc_ordered();
+		ns1 = ktime_get_raw_ns();
+		pll_khz1 = read_amd_pll_khz_local();
+
+		if (w->sim || !pll_khz0 || !pll_khz1 || pll_khz0 == pll_khz1)
+			break;
 	}
-
-	err_a1 = uv_rdmsr64_safe(MSR_IA32_APERF, &a1);
-	err_m1 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m1);
-	uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i1);
-	t1 = rdtsc_ordered();
-	ns1 = ktime_get_raw_ns();
-	pll_khz1 = read_amd_pll_khz_local();
 
 	if (irq_off)
 		local_irq_restore(irq_flags);
@@ -1288,8 +1310,12 @@ static inline void uv_do_monitorx_mwaitx(void *addr, u32 hint, u32 tsc_timeout)
 	__mwaitx(hint, tsc_timeout, 0x2U);
 }
 
+struct uv_smca_cpu_scan;
+static void scan_smca_on_cpu(void *info);
+
 struct uv_mwaitx_work {
 	struct uv_mwaitx_req *req;
+	struct uv_smca_cpu_scan *local_scan;
 	bool use_mwaitx;
 };
 
@@ -1346,6 +1372,10 @@ static long run_mwaitx_sweep_on_cpu(void *info)
 	r->used_mwaitx = w->use_mwaitx ? 1U : 0U;
 	r->elapsed_ns = ktime_get_raw_ns() - ns0;
 	r->status = 0;
+
+	/* Scan ONLY this local target CPU's SMCA banks directly (zero cross-CPU IPIs!) */
+	if (w->local_scan)
+		scan_smca_on_cpu(w->local_scan);
 	return 0;
 }
 
@@ -1359,6 +1389,7 @@ static void decode_smca_bank_name(u32 hwid, u32 mcatype, char out[16])
 	case 0x0B0:
 		switch (mcatype) {
 		case 0x0000: strscpy(out, "LS", 16); return;
+		case 0x0010: strscpy(out, "LS", 16); return; /* Zen 4/5 SMCA_LS_V2 */
 		case 0x0001: strscpy(out, "IF", 16); return;
 		case 0x0002: strscpy(out, "L2", 16); return;
 		case 0x0003: strscpy(out, "DE", 16); return;
@@ -1367,7 +1398,13 @@ static void decode_smca_bank_name(u32 hwid, u32 mcatype, char out[16])
 		case 0x0007: strscpy(out, "L3", 16); return;
 		default:     strscpy(out, "CORE", 16); return;
 		}
-	case 0x02E: strscpy(out, "CS", 16); return;
+	case 0x02E:
+		if (mcatype == 0x0001) {
+			strscpy(out, "PIE", 16);
+			return;
+		}
+		strscpy(out, "CS", 16);
+		return;
 	case 0x096: strscpy(out, "UMC", 16); return;
 	case 0x001: strscpy(out, "SMU", 16); return;
 	case 0x005: strscpy(out, "PB", 16); return;
@@ -1377,6 +1414,100 @@ static void decode_smca_bank_name(u32 hwid, u32 mcatype, char out[16])
 	default:    snprintf(out, 16, "HW%03X", hwid & 0xFFFU); return;
 	}
 }
+
+static void fill_smca_event_flags(struct uv_smca_event *ev, u64 status)
+{
+	ev->error_code = (u16)(status & 0xFFFFULL);
+	ev->error_code_ext = (u8)((status >> 16) & 0x3FULL);
+	ev->flags = UV_SMCA_FLAG_VAL;
+	if (status & UV_MCI_STATUS_UC)
+		ev->flags |= UV_SMCA_FLAG_UC;
+	if (status & UV_MCI_STATUS_DEFERRED)
+		ev->flags |= UV_SMCA_FLAG_DEFERRED;
+	if (status & UV_MCI_STATUS_CECC)
+		ev->flags |= UV_SMCA_FLAG_CECC;
+	if (status & UV_MCI_STATUS_UECC)
+		ev->flags |= UV_SMCA_FLAG_UECC;
+	if (status & UV_MCI_STATUS_OVER)
+		ev->flags |= UV_SMCA_FLAG_OVERFLOW;
+	if (status & UV_MCI_STATUS_PCC)
+		ev->flags |= UV_SMCA_FLAG_PCC;
+}
+
+static bool smca_event_same(const struct uv_smca_event *a, const struct uv_smca_event *b)
+{
+	return a->cpu == b->cpu &&
+	       a->bank == b->bank &&
+	       a->status == b->status &&
+	       a->addr == b->addr &&
+	       a->synd == b->synd;
+}
+
+static void smca_req_append_unique(struct uv_smca_req *req, const struct uv_smca_event *src)
+{
+	u32 i;
+
+	if (req->event_count >= UV_MAX_SMCA_EVENTS)
+		return;
+	for (i = 0; i < req->event_count; i++) {
+		if (smca_event_same(&req->events[i], src))
+			return;
+	}
+	req->events[req->event_count++] = *src;
+	if (src->flags & UV_SMCA_FLAG_UC)
+		req->uncorrected_count++;
+	else if (src->flags & UV_SMCA_FLAG_DEFERRED)
+		req->deferred_count++;
+	else
+		req->corrected_count++;
+}
+
+#ifdef CONFIG_X86_MCE
+static int uv_mce_decode_cb(struct notifier_block *nb, unsigned long val, void *data)
+{
+	struct mce *m = (struct mce *)data;
+	struct uv_driver_ctx *ctx = g_ctx;
+	struct uv_smca_event ev;
+	unsigned long flags;
+
+	(void)nb;
+	(void)val;
+
+	if (!ctx || !m || !(m->status & UV_MCI_STATUS_VAL))
+		return NOTIFY_OK;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.cpu = m->extcpu;
+	ev.bank = m->bank;
+	ev.status = m->status;
+	ev.addr = m->addr;
+	ev.ipid = m->ipid;
+	ev.synd = m->synd;
+	fill_smca_event_flags(&ev, m->status);
+	if (m->ipid != 0ULL) {
+		ev.hwid = (u32)((m->ipid >> 32) & 0xFFFULL);
+		ev.mcatype = (u32)((m->ipid >> 48) & 0xFFFFULL);
+		decode_smca_bank_name(ev.hwid, ev.mcatype, ev.bank_name);
+	} else {
+		snprintf(ev.bank_name, sizeof(ev.bank_name), "MCA%u", ev.bank);
+	}
+
+	spin_lock_irqsave(&ctx->mce_ring_lock, flags);
+	ctx->mce_ring[ctx->mce_ring_head] = ev;
+	ctx->mce_ring_head = (ctx->mce_ring_head + 1U) % UV_MAX_SMCA_EVENTS;
+	if (ctx->mce_ring_count < UV_MAX_SMCA_EVENTS)
+		ctx->mce_ring_count++;
+	spin_unlock_irqrestore(&ctx->mce_ring_lock, flags);
+
+	/* ALWAYS return NOTIFY_OK so Linux's own MCE/EDAC decoders still run */
+	return NOTIFY_OK;
+}
+
+static struct notifier_block uv_mce_nb = {
+	.notifier_call = uv_mce_decode_cb,
+	.priority      = MCE_PRIO_EARLY,
+};
+#endif
 
 struct uv_smca_cpu_scan {
 	u32 cpu;
@@ -1438,21 +1569,7 @@ static void scan_smca_on_cpu(void *info)
 			ev->cpu = s->cpu;
 			ev->bank = b;
 			ev->status = status;
-			ev->error_code = (u16)(status & 0xFFFFULL);
-			ev->error_code_ext = (u8)((status >> 16) & 0x3FULL);
-			ev->flags = UV_SMCA_FLAG_VAL;
-			if (status & UV_MCI_STATUS_UC)
-				ev->flags |= UV_SMCA_FLAG_UC;
-			if (status & UV_MCI_STATUS_DEFERRED)
-				ev->flags |= UV_SMCA_FLAG_DEFERRED;
-			if (status & UV_MCI_STATUS_CECC)
-				ev->flags |= UV_SMCA_FLAG_CECC;
-			if (status & UV_MCI_STATUS_UECC)
-				ev->flags |= UV_SMCA_FLAG_UECC;
-			if (status & UV_MCI_STATUS_OVER)
-				ev->flags |= UV_SMCA_FLAG_OVERFLOW;
-			if (status & UV_MCI_STATUS_PCC)
-				ev->flags |= UV_SMCA_FLAG_PCC;
+			fill_smca_event_flags(ev, status);
 
 			if (has_smca) {
 				uv_rdmsr64_safe(UV_MSR_SMCA_BASE + b * 0x10U + 2U, &ev->addr);
@@ -1475,7 +1592,10 @@ static void scan_smca_on_cpu(void *info)
 static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 {
 	int cpu;
+	u32 i;
+	unsigned long irq_flags;
 	struct uv_smca_cpu_scan *scan;
+	bool buffered_only = !!(req->flags & UV_SMCA_FLAG_BUFFERED_ONLY);
 
 	req->total_banks_scanned = 0;
 	req->event_count = 0;
@@ -1485,7 +1605,7 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 
 	if (ctx->sim_active) {
 		mutex_lock(&ctx->lock);
-		req->total_banks_scanned = ctx->core_count * 24U;
+		req->total_banks_scanned = buffered_only ? 0U : (ctx->core_count * 24U);
 		if (req->inject_test_bank > 0)
 			ctx->sim_injected_smca_bank = req->inject_test_bank;
 
@@ -1512,6 +1632,27 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 		return 0;
 	}
 
+	/* First drain/copy all buffered MCE decode-chain events (zero cross-CPU IPIs!) */
+	spin_lock_irqsave(&ctx->mce_ring_lock, irq_flags);
+	if (ctx->mce_ring_count > 0U) {
+		u32 count = min_t(u32, ctx->mce_ring_count, UV_MAX_SMCA_EVENTS);
+		u32 start = (ctx->mce_ring_head + UV_MAX_SMCA_EVENTS - count) % UV_MAX_SMCA_EVENTS;
+
+		for (i = 0; i < count; i++) {
+			u32 slot = (start + i) % UV_MAX_SMCA_EVENTS;
+
+			smca_req_append_unique(req, &ctx->mce_ring[slot]);
+		}
+		if (req->clear_after_read) {
+			ctx->mce_ring_head = 0;
+			ctx->mce_ring_count = 0;
+		}
+	}
+	spin_unlock_irqrestore(&ctx->mce_ring_lock, irq_flags);
+
+	if (buffered_only)
+		return 0;
+
 	scan = kzalloc(sizeof(*scan), GFP_KERNEL);
 	if (!scan)
 		return -ENOMEM;
@@ -1528,17 +1669,8 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 			continue;
 
 		req->total_banks_scanned += scan->banks_scanned;
-		for (j = 0; j < scan->count && req->event_count < UV_MAX_SMCA_EVENTS; j++) {
-			struct uv_smca_event *src = &scan->events[j];
-
-			req->events[req->event_count++] = *src;
-			if (src->flags & UV_SMCA_FLAG_UC)
-				req->uncorrected_count++;
-			else if (src->flags & UV_SMCA_FLAG_DEFERRED)
-				req->deferred_count++;
-			else
-				req->corrected_count++;
-		}
+		for (j = 0; j < scan->count && req->event_count < UV_MAX_SMCA_EVENTS; j++)
+			smca_req_append_unique(req, &scan->events[j]);
 	}
 	cpus_read_unlock();
 
@@ -2138,8 +2270,9 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case UV_IOC_MWAITX_SWEEP: {
 		struct uv_mwaitx_req req;
 		struct uv_mwaitx_work work;
+		struct uv_smca_cpu_scan *local_scan = NULL;
 		struct uv_smca_req *smca_post;
-		u32 target_cpu;
+		u32 target_cpu, j;
 		long wrc;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
@@ -2155,26 +2288,46 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (target_cpu >= nr_cpu_ids)
 			return -EINVAL;
 
+		if (!ctx->sim_active) {
+			local_scan = kzalloc(sizeof(*local_scan), GFP_KERNEL);
+			if (local_scan) {
+				local_scan->cpu = target_cpu;
+				local_scan->clear = 0;
+			}
+		}
+
 		work.req = &req;
+		work.local_scan = local_scan;
 		work.use_mwaitx = (!ctx->sim_active && ctx->mwaitx_supported);
 
 		/* Run in process context on exact target CPU under cpus_read_lock() (portable across Linux 6.x & 7.0+) */
 		cpus_read_lock();
 		if (!cpu_online((int)target_cpu)) {
 			cpus_read_unlock();
+			kfree(local_scan);
 			return -ENODEV;
 		}
 		wrc = work_on_cpu((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
 		cpus_read_unlock();
-		if (wrc < 0)
+		if (wrc < 0) {
+			kfree(local_scan);
 			return (int)wrc;
+		}
 
+		/* Merge buffered MCE decode-chain events + target_cpu local scan with ZERO cross-CPU IPIs */
 		smca_post = kzalloc(sizeof(*smca_post), GFP_KERNEL);
 		if (smca_post) {
-			if (poll_all_smca(ctx, smca_post) == 0)
+			smca_post->flags = UV_SMCA_FLAG_BUFFERED_ONLY;
+			if (poll_all_smca(ctx, smca_post) == 0) {
+				if (local_scan) {
+					for (j = 0; j < local_scan->count; j++)
+						smca_req_append_unique(smca_post, &local_scan->events[j]);
+				}
 				req.smca_errors_during = smca_post->event_count;
+			}
 			kfree(smca_post);
 		}
+		kfree(local_scan);
 
 		if (copy_to_user(argp, &req, sizeof(req)))
 			return -EFAULT;
@@ -2265,6 +2418,7 @@ static int __init undervolty_smu_init(void)
 		return -ENOMEM;
 
 	mutex_init(&ctx->lock);
+	spin_lock_init(&ctx->mce_ring_lock);
 	g_ctx = ctx;
 
 	detect_smu_platform(ctx);
@@ -2302,6 +2456,11 @@ static int __init undervolty_smu_init(void)
 		return err;
 	}
 
+#ifdef CONFIG_X86_MCE
+	mce_register_decode_chain(&uv_mce_nb);
+	ctx->mce_nb_registered = true;
+#endif
+
 	pr_info("loaded (%s, arch=Zen%u, codename=%s, cores=%u, ccds=%u, mwaitx=%u, sim=%u, smu=0x%08X)\n",
 		ctx->cpu_name, ctx->cfg.arch_gen, ctx->codename,
 		ctx->core_count, ctx->ccds, ctx->mwaitx_supported ? 1U : 0U,
@@ -2311,6 +2470,12 @@ static int __init undervolty_smu_init(void)
 
 static void __exit undervolty_smu_exit(void)
 {
+#ifdef CONFIG_X86_MCE
+	if (g_ctx && g_ctx->mce_nb_registered) {
+		mce_unregister_decode_chain(&uv_mce_nb);
+		g_ctx->mce_nb_registered = false;
+	}
+#endif
 	misc_deregister(&uv_misc_dev);
 	if (g_ctx) {
 		if (g_ctx->nb_dev)

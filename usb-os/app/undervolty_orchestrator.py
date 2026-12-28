@@ -26,6 +26,8 @@ from undervolty_platform import (
     attribute_smca_events,
     clear_auto_resume_status,
     clear_control_commands,
+    diff_smca_events,
+    parse_dmesg_mce_events,
     pin_to_housekeeping_cpu,
     read_control_command,
     read_pstore_crash_logs,
@@ -58,6 +60,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "combinedSec": 20.0,
         "csProbeSec": 12.0,
         "soakTotalSec": 120.0,
+        "soakBlockSec": 20.0,
     },
     "Standard": {
         "safetyBufferCo": 2,
@@ -70,6 +73,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "combinedSec": 120.0,
         "csProbeSec": 25.0,
         "soakTotalSec": 900.0,
+        "soakBlockSec": 45.0,
     },
     "Overnight": {
         "safetyBufferCo": 1,
@@ -82,6 +86,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "combinedSec": 420.0,
         "csProbeSec": 60.0,
         "soakTotalSec": 7200.0,
+        "soakBlockSec": 60.0,
     },
     "FullWeek": {
         "safetyBufferCo": 1,
@@ -94,6 +99,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "combinedSec": 1800.0,
         "csProbeSec": 120.0,
         "soakTotalSec": 36000.0,
+        "soakBlockSec": 60.0,
     },
     "SelfTest": {
         "safetyBufferCo": 2,
@@ -106,6 +112,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
         "combinedSec": 0.4,
         "csProbeSec": 0.3,
         "soakTotalSec": 0.6,
+        "soakBlockSec": 0.3,
     },
 }
 
@@ -1236,7 +1243,12 @@ class UndervoltyOrchestrator:
         pstore = read_pstore_crash_logs(clear=True)
         smca = self.backend.poll_smca(clear=True)
         cores_map = self.state.get("cores", {})
-        smca_attr = attribute_smca_events(smca.get("events") or [], cores_map)
+        smca_events = list(smca.get("events") or [])
+        dmesg_reader = getattr(self.backend, "read_boot_dmesg", None)
+        dmesg_text = dmesg_reader() if callable(dmesg_reader) else ""
+        dmesg_events = parse_dmesg_mce_events(dmesg_text, cores_map)
+        all_boot_mces = smca_events + diff_smca_events(smca_events, dmesg_events)
+        smca_attr = attribute_smca_events(all_boot_mces, cores_map)
         smca_core = smca_attr.get("failingCoreHint")
         smca_ccd = smca_attr.get("attributedCcd")
 
@@ -1256,11 +1268,25 @@ class UndervoltyOrchestrator:
         if isinstance(raw_subset, list):
             subset_cores = sorted({int(x) for x in raw_subset if str(int(x)) in cores_map})
 
-        # Promote single-core SMCA attribution or single-core bisect/subset marker to exact core blame!
+        active_co_cores = (
+            sum(1 for v in raw_co_map.values() if v is not None and int(v) != 0)
+            if raw_co_map
+            else 0
+        )
+        multi_active_co = active_co_cores >= 2
+
+        # Promote single-core SMCA/dmesg MCE attribution to exact core blame; when multiple COs
+        # are simultaneously active (Phase 5/6), prefer hardware core-private SMCA/dmesg over heuristic marker.core!
         smca_attributed_boot = False
-        if core is None and smca_core is not None and str(smca_core) in cores_map:
-            core = int(smca_core)
-            smca_attributed_boot = True
+        orig_marker_core: Optional[int] = None
+        if smca_core is not None and str(smca_core) in cores_map:
+            if core is None:
+                core = int(smca_core)
+                smca_attributed_boot = True
+            elif multi_active_co and int(smca_core) != int(core):
+                orig_marker_core = int(core)
+                core = int(smca_core)
+                smca_attributed_boot = True
         elif core is None and len(subset_cores) == 1:
             core = subset_cores[0]
 
@@ -1284,12 +1310,15 @@ class UndervoltyOrchestrator:
             "offset": offset,
             "workload": workload,
             "pstoreCount": len(pstore),
-            "smcaBootEvents": int(smca.get("eventCount", 0)),
+            "smcaBootEvents": max(int(smca.get("eventCount", 0)), len(all_boot_mces)),
+            "dmesgBootMceEvents": len(dmesg_events),
         }
         if co_fp:
             event["coFingerprint"] = co_fp
         if smca_attributed_boot and smca_attr.get("summary"):
             event["smcaSummary"] = smca_attr["summary"]
+        if orig_marker_core is not None:
+            event["heuristicMarkerCore"] = orig_marker_core
         if subset_cores:
             event["subsetCores"] = subset_cores
         self.state.setdefault("crashHistory", []).append(event)
@@ -1410,8 +1439,34 @@ class UndervoltyOrchestrator:
                         self._mark_bisect_resolved_crashes("Phase5_CombinedValidation", int(core))
             self.state.pop("pendingBisect", None)
         elif phase == "Phase5_CombinedValidation" and extra.get("curveShaperTier"):
-            self.state["curveShaper"]["done"] = True
-            self.state["curveShaper"]["skippedReason"] = "Backed off after Curve Shaper hard crash"
+            tier = str(extra.get("curveShaperTier") or "").lower()
+            cs_obj = self.state.setdefault("curveShaper", {})
+            cs_obj["done"] = True
+            cs_obj["highFreqRaw"] = 0
+            cs_obj["highFreqFinal"] = 0
+            cs_obj["maxFreqRaw"] = 0
+            cs_obj["maxFreqFinal"] = 0
+            if tier in ("high", "max"):
+                saved_med = int(extra.get("medFreqFinal") if extra.get("medFreqFinal") is not None else cs_obj.get("medFreqFinal", 0))
+                saved_med_raw = int(extra.get("medFreqRaw") if extra.get("medFreqRaw") is not None else cs_obj.get("medFreqRaw", 0))
+                if saved_med < 0:
+                    cs_obj["medFreqRaw"] = saved_med_raw
+                    cs_obj["medFreqFinal"] = saved_med
+                    cs_obj["probeVerified"] = True
+                    cs_obj["tuned"] = True
+                    cs_obj["spec"] = f"med:0,{saved_med},{saved_med}"
+                    cs_obj["skippedReason"] = f"Backed off {tier} band after Curve Shaper hard crash (preserved verified med:0,{saved_med},{saved_med})"
+                else:
+                    cs_obj["medFreqFinal"] = 0
+                    cs_obj["tuned"] = False
+                    cs_obj["spec"] = ""
+                    cs_obj["skippedReason"] = f"Backed off after Curve Shaper {tier} hard crash"
+            else:
+                cs_obj["medFreqRaw"] = 0
+                cs_obj["medFreqFinal"] = 0
+                cs_obj["tuned"] = False
+                cs_obj["spec"] = ""
+                cs_obj["skippedReason"] = "Backed off after Curve Shaper med hard crash"
             self.state.pop("pendingBisect", None)
         elif phase == "Phase5_CombinedValidation":
             # Phase 5 multi-core hard crash (all-core, CCD subset, or bisect subset):
@@ -2176,6 +2231,7 @@ class UndervoltyOrchestrator:
             peak_eff_mhz = 0.0
             base_sppm = 1_000_000
             best_no_stretch_co = 0
+            stretch_confirmed = False
 
             # Sample from 0 down to rough in steps of 5 (plus exact rough)
             points = list(range(0, rough - 1, -5)) if rough < 0 else [0]
@@ -2198,21 +2254,33 @@ class UndervoltyOrchestrator:
                             st = self.backend.stretch(core=core_idx, window_us=250)
                             sppm = int(st.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
                             eff_mhz = float(st.get("effectiveMhz") or b.get("effectiveMhz") or 0.0)
+                        ops = float(b.get("scoreOpsPerSec") or 0.0)
+                        if ops > peak_ops:
+                            peak_ops = ops
+                        if eff_mhz > peak_eff_mhz:
+                            peak_eff_mhz = eff_mhz
+                        if co == 0:
+                            base_sppm = sppm
+                            stretched = False
+                        else:
+                            ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
+                            eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
+                            rel_floor_ppm = min(self.stretch_min_ppm, max(0, base_sppm - 3500))
+                            # Confirm transient ppm-only stretch once before locking the monotonic knee
+                            if sppm < rel_floor_ppm and ops_drop_pct < 1.5 and eff_drop_pct < 1.0:
+                                st_conf = self.backend.stretch(core=core_idx, window_us=250)
+                                if st_conf.get("ok") and st_conf.get("stretchPpm") is not None:
+                                    sppm_conf = int(st_conf["stretchPpm"])
+                                    if sppm_conf > sppm:
+                                        sppm = sppm_conf
+                                        if st_conf.get("effectiveMhz"):
+                                            eff_mhz = float(st_conf["effectiveMhz"])
+                                            if eff_mhz > peak_eff_mhz:
+                                                peak_eff_mhz = eff_mhz
+                                            eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
+                            stretched = (sppm < rel_floor_ppm) or (ops_drop_pct >= 1.5) or (eff_drop_pct >= 1.0)
                     finally:
                         c0_scope.resume()
-                    ops = float(b.get("scoreOpsPerSec") or 0.0)
-                    if ops > peak_ops:
-                        peak_ops = ops
-                    if eff_mhz > peak_eff_mhz:
-                        peak_eff_mhz = eff_mhz
-                    if co == 0:
-                        base_sppm = sppm
-                        stretched = False
-                    else:
-                        ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
-                        eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
-                        rel_floor_ppm = min(self.stretch_min_ppm, max(0, base_sppm - 3500))
-                        stretched = (sppm < rel_floor_ppm) or (ops_drop_pct >= 1.5) or (eff_drop_pct >= 1.0)
                     curve.append({
                         "co": co,
                         "opsPerSec": round(ops, 1),
@@ -2220,7 +2288,9 @@ class UndervoltyOrchestrator:
                         "stretchPpm": sppm,
                         "stretched": stretched,
                     })
-                    if not stretched:
+                    if stretched:
+                        stretch_confirmed = True
+                    elif not stretch_confirmed:
                         best_no_stretch_co = co
                         c["lastStretchPpm"] = sppm
                         c["lastEffectiveMhz"] = round(eff_mhz, 1)
@@ -2695,6 +2765,14 @@ class UndervoltyOrchestrator:
                     else:
                         break
             med_final = min(0, med_raw + 3) if med_raw < 0 else 0
+            # Persist verified Band 0 before probing Band 1/2 so a High/Max hard crash never erases Med!
+            cs["medFreqRaw"] = med_raw
+            cs["medFreqFinal"] = med_final
+            if med_final < 0:
+                cs["probeVerified"] = True
+                cs["tuned"] = True
+                cs["spec"] = f"med:0,{med_final},{med_final}"
+                self.save_state()
             self.backend.reset_cs()
 
             # Band 1: High Frequency (clamped by per-core ceiling invariant, stacked on locked Med)
@@ -2706,7 +2784,10 @@ class UndervoltyOrchestrator:
                     self.check_control_commands()
                     parts = ([f"med:0,{med_final},{med_final}"] if med_final < 0 else []) + [f"high:0,{val},{val}"]
                     spec = ";".join(parts)
-                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_high", {"curveShaperTier": "high"})
+                    self.write_precommit(
+                        "Phase5_CombinedValidation", None, val, "curve_shaper_high",
+                        {"curveShaperTier": "high", "medFreqRaw": med_raw, "medFreqFinal": med_final},
+                    )
                     self.backend.set_cs(spec)
                     r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
                     self.clear_precommit()
@@ -2731,7 +2812,10 @@ class UndervoltyOrchestrator:
                         parts.append(f"high:0,{hi_final},{hi_final}")
                     parts.append(f"max:0,{val},{val}")
                     spec = ";".join(parts)
-                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_max", {"curveShaperTier": "max"})
+                    self.write_precommit(
+                        "Phase5_CombinedValidation", None, val, "curve_shaper_max",
+                        {"curveShaperTier": "max", "medFreqRaw": med_raw, "medFreqFinal": med_final},
+                    )
                     self.backend.set_cs(spec)
                     all_max_ok = True
                     for pcore in max_probe_cores:
@@ -2892,6 +2976,13 @@ class UndervoltyOrchestrator:
         else:
             soak_subsets = []
 
+        applied_co_map: Optional[Dict[int, int]] = None
+        applied_cs_spec: Optional[str] = None
+        block_cap = float(
+            self.prof.get("soakBlockSec")
+            or (0.3 if self.profile_name == "SelfTest" else (20.0 if self.profile_name == "Express" else (45.0 if self.profile_name == "Standard" else 60.0)))
+        )
+
         while elapsed < target_sec:
             self.check_control_commands()
             pct = 86.0 + (10.0 * min(1.0, elapsed / max(0.1, target_sec)))
@@ -2902,13 +2993,17 @@ class UndervoltyOrchestrator:
                 mode = 0
 
             cs_spec = self.state.get("curveShaper", {}).get("spec", "")
-            self.backend.set_co_map(co_map)
-            if cs_spec:
-                self.backend.set_cs(cs_spec)
-            else:
-                self.backend.reset_cs()
+            # Apply SMU CO map & Curve Shaper ONLY on entry or after a backoff (zero redundant 3.8 GHz soft-clamps!)
+            if applied_co_map != co_map:
+                self.backend.set_co_map(co_map)
+                applied_co_map = dict(co_map)
+            if applied_cs_spec != cs_spec:
+                if cs_spec:
+                    self.backend.set_cs(cs_spec)
+                else:
+                    self.backend.reset_cs()
+                applied_cs_spec = cs_spec
 
-            block_cap = 15.0 if target_sec <= 180.0 else 30.0
             block = min(block_cap, max(0.25, target_sec - elapsed))
             t0 = time.monotonic()
             min_co_p6 = min(co_map.values()) if co_map else None
@@ -3037,6 +3132,7 @@ class UndervoltyOrchestrator:
 
                 # Reset active Curve Shaper to 0 first before relaxing verified per-core CO offsets!
                 if self._reset_phase6_curve_shaper_first(bad_reason, error_type=bad_reason):
+                    applied_cs_spec = ""
                     elapsed = 0.0
                     self.save_state()
                     if int(soak["adjustments"]) >= max_soak_adjustments:
@@ -3047,6 +3143,8 @@ class UndervoltyOrchestrator:
                         )
                     continue
 
+                applied_co_map = None
+                applied_cs_spec = None
                 soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
                 hint = bad_r.get("failingCoreHint")
                 if hint is None and direct_fail_core_p6 is not None:

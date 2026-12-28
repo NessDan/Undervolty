@@ -560,7 +560,183 @@ MPRIME_AFFINITY_RE = re.compile(
     r"\[Worker\s*#(\d+)[^\]]*\]\s*Setting affinity to run worker on CPU core\s*#(\d+)",
     re.I,
 )
+MPRIME_CPUSET_RE = re.compile(
+    r"\[Worker\s*#(\d+)[^\]]*\]\s*Affinity set to cpuset\s+(0x[0-9a-fA-F]+(?:,(?:0x)?[0-9a-fA-F]+)*)",
+    re.I,
+)
+DMESG_MCE_HDR_RE = re.compile(
+    r"mce:\s*\[Hardware Error\]:\s*CPU\s+(\d+)\s*:\s*Machine Check(?: Exception)?:\s*[0-9a-fA-F]+\s+Bank\s+(\d+)\s*:\s*(?:0x)?([0-9a-fA-F]+)",
+    re.I,
+)
 SMCA_CORE_PRIVATE_BANKS = frozenset({"LS", "IF", "L2", "DE", "EX", "FP", "CORE"})
+
+
+def decode_smca_ipid(ipid_val: int) -> Tuple[int, int, str]:
+    """Decode AMD SMCA MCA_IPID[43:32]=HWID and [63:48]=McaType into bank name (Zen 4/5 parity)."""
+    hwid = (int(ipid_val) >> 32) & 0xFFF
+    mcatype = (int(ipid_val) >> 48) & 0xFFFF
+    if hwid == 0x0B0:
+        core_map = {
+            0x0000: "LS",
+            0x0010: "LS",  # Zen 4/5 SMCA_LS_V2
+            0x0001: "IF",
+            0x0002: "L2",
+            0x0003: "DE",
+            0x0005: "EX",
+            0x0006: "FP",
+            0x0007: "L3",
+        }
+        return hwid, mcatype, core_map.get(mcatype, "CORE")
+    if hwid == 0x02E:
+        return hwid, mcatype, ("PIE" if mcatype == 0x0001 else "CS")
+    uncore_map = {
+        0x096: "UMC",
+        0x001: "SMU",
+        0x005: "PB",
+        0x018: "NBIO",
+        0x046: "PCIE",
+        0x0FF: "PIE",
+    }
+    return hwid, mcatype, uncore_map.get(hwid, f"HW{hwid:03X}")
+
+
+def parse_dmesg_mce_events(
+    dmesg_text: str,
+    cores_topology: Any = None,
+) -> List[Dict[str, Any]]:
+    """Parse early-boot Linux mcheck_cpu_init fatal MCE logs from dmesg into normalized SMCA events.
+
+    Extracts CPU <N>, Bank <B>, MCi_STATUS, ADDR, SYND, IPID, and APIC <hex> lines emitted by
+    Linux arch/x86/kernel/cpu/mce/core.c (__print_mce) before undervolty_smu.ko loads.
+    """
+    if not dmesg_text:
+        return []
+
+    os_cpu_known: set[int] = set()
+    apic_to_os_cpu: Dict[int, int] = {}
+    items = cores_topology.values() if isinstance(cores_topology, dict) else (cores_topology or ())
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        threads = [int(t) for t in (c.get("osThreads") or [])]
+        apics = [int(a) for a in (c.get("apicIds") or [])]
+        os_cpu_known.update(threads)
+        for idx, apic in enumerate(apics):
+            if idx < len(threads):
+                apic_to_os_cpu[apic] = threads[idx]
+            elif threads:
+                apic_to_os_cpu[apic] = threads[0]
+
+    lines = dmesg_text.splitlines()
+    events: List[Dict[str, Any]] = []
+    i = 0
+    while i < len(lines):
+        m = DMESG_MCE_HDR_RE.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        cpu_id = int(m.group(1))
+        bank_num = int(m.group(2))
+        try:
+            status_val = int(m.group(3), 16)
+        except ValueError:
+            i += 1
+            continue
+
+        addr_val = 0
+        synd_val = 0
+        ipid_val = 0
+        apic_val: Optional[int] = None
+
+        j = i + 1
+        while j < len(lines) and j <= i + 4:
+            nxt = lines[j]
+            if DMESG_MCE_HDR_RE.search(nxt):
+                break
+            if "mce:" not in nxt.lower() and "hardware error" not in nxt.lower():
+                break
+            ma = re.search(r"\bADDR\s+(?:0x)?([0-9a-fA-F]+)\b", nxt, re.I)
+            if ma:
+                addr_val = int(ma.group(1), 16)
+            ms = re.search(r"\bSYND\s+(?:0x)?([0-9a-fA-F]+)\b", nxt, re.I)
+            if ms:
+                synd_val = int(ms.group(1), 16)
+            mi = re.search(r"\bIPID\s+(?:0x)?([0-9a-fA-F]+)\b", nxt, re.I)
+            if mi:
+                ipid_val = int(mi.group(1), 16)
+            mp = re.search(r"\bAPIC\s+(?:0x)?([0-9a-fA-F]+)\b", nxt, re.I)
+            if mp:
+                apic_val = int(mp.group(1), 16)
+            j += 1
+
+        i = j
+
+        # Require MCi_STATUS VAL bit (bit 63)
+        if not (status_val & (1 << 63)):
+            continue
+
+        resolved_cpu = cpu_id
+        if os_cpu_known and (resolved_cpu not in os_cpu_known) and (apic_val is not None) and (apic_val in apic_to_os_cpu):
+            resolved_cpu = apic_to_os_cpu[apic_val]
+
+        if ipid_val:
+            hwid, mcatype, bank_name = decode_smca_ipid(ipid_val)
+        else:
+            hwid, mcatype, bank_name = 0, 0, f"MCA{bank_num}"
+
+        events.append({
+            "cpu": resolved_cpu,
+            "bank": bank_num,
+            "bankName": bank_name,
+            "hwid": f"0x{hwid:03X}",
+            "mcatype": f"0x{mcatype:04X}",
+            "status": f"0x{status_val:016X}",
+            "addr": f"0x{addr_val:016X}",
+            "ipid": f"0x{ipid_val:016X}",
+            "synd": f"0x{synd_val:016X}",
+            "uncorrected": bool(status_val & (1 << 61)),
+            "deferred": bool(status_val & (1 << 44)),
+            "cecc": bool(status_val & (1 << 46)),
+            "uecc": bool(status_val & (1 << 45)),
+            "source": "dmesg",
+        })
+    return events
+
+
+def find_k10temp_hwmon_path(hwmon_glob: str = "/sys/class/hwmon/hwmon*") -> Optional[str]:
+    """Locate AMD k10temp/zenpower temp1_input sysfs path for zero-fork 2 Hz thermal polling."""
+    for hdir in sorted(glob.glob(hwmon_glob)):
+        name_path = os.path.join(hdir, "name")
+        temp_path = os.path.join(hdir, "temp1_input")
+        if not os.path.isfile(name_path) or not os.path.isfile(temp_path):
+            continue
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                name = f.read(64).strip().lower()
+            if name in ("k10temp", "zenpower"):
+                return temp_path
+        except OSError:
+            continue
+    return None
+
+
+def _parse_hwloc_cpuset_hex(mask_str: str) -> List[int]:
+    """Decode hwloc/mprime hex cpuset masks (single-word '0x0000000c' or multi-word '0x1,0x00000001')."""
+    parts = [p.strip() for p in (mask_str or "").split(",") if p.strip()]
+    cpus: List[int] = []
+    for word_idx, part in enumerate(reversed(parts)):
+        try:
+            val = int(part, 16)
+        except ValueError:
+            return []
+        base = word_idx * 32
+        bit = 0
+        while val:
+            if val & 1:
+                cpus.append(base + bit)
+            val >>= 1
+            bit += 1
+    return sorted(cpus)
 
 
 def _smca_event_sig(ev: Dict[str, Any]) -> Tuple[Any, ...]:
@@ -687,12 +863,14 @@ def parse_mprime_failing_cores(
     physical_cores: int = 0,
     is_all_core: bool = False,
     target_cores: Sequence[int] = (),
+    os_cpu_to_core: Optional[Dict[int, int]] = None,
 ) -> List[int]:
     """Parse mprime stdout / results.txt for [Worker #k] failure attribution.
 
     - Single-core pinned runs (len(target_cores) == 1) always attribute directly to that core.
-    - All-core runs (EnableSetAffinity=1, AffinityVerbosityTorture=1) map all failing [Worker #k]
-      entries via observed 'Setting affinity to run worker on CPU core #m' (or 1:1 k-1 fallback).
+    - All-core runs (EnableSetAffinity=1, AffinityVerbosityTorture=2) prefer exact hex OS-CPU
+      bitmasks ('Affinity set to cpuset 0x...') mapped through os_cpu_to_core, falling back to
+      'Setting affinity to run worker on CPU core #m' (and 1:1 k-1 fallback).
     - Multi-core subset runs (EnableSetAffinity=0) return [] so bisect narrows cleanly
       within the subset instead of guessing a floating OS thread.
     """
@@ -701,14 +879,22 @@ def parse_mprime_failing_cores(
     if not is_all_core:
         return []
 
-    worker_to_core: Dict[int, int] = {}
+    worker_to_core_cpuset: Dict[int, int] = {}
+    worker_to_core_legacy: Dict[int, int] = {}
     for line in (stdout_text or "").splitlines():
+        mc = MPRIME_CPUSET_RE.search(line)
+        if mc and os_cpu_to_core:
+            w_id = int(mc.group(1))
+            os_cpus = _parse_hwloc_cpuset_hex(mc.group(2))
+            mapped = sorted({int(os_cpu_to_core[c]) for c in os_cpus if c in os_cpu_to_core})
+            if len(mapped) == 1:
+                worker_to_core_cpuset[w_id] = mapped[0]
         ma = MPRIME_AFFINITY_RE.search(line)
         if ma:
             w_id = int(ma.group(1))
             c_id = int(ma.group(2)) - 1
             if c_id >= 0:
-                worker_to_core[w_id] = c_id
+                worker_to_core_legacy[w_id] = c_id
 
     failing_workers: List[int] = []
     for blob in (stdout_text or "", results_text or ""):
@@ -729,7 +915,12 @@ def parse_mprime_failing_cores(
 
     mapped_cores: List[int] = []
     for w_id in failing_workers:
-        core_idx = worker_to_core.get(w_id, w_id - 1)
+        if w_id in worker_to_core_cpuset:
+            core_idx = worker_to_core_cpuset[w_id]
+        elif w_id in worker_to_core_legacy:
+            core_idx = worker_to_core_legacy[w_id]
+        else:
+            core_idx = w_id - 1
         if core_idx >= 0 and (physical_cores <= 0 or core_idx < physical_cores):
             if core_idx not in mapped_cores:
                 mapped_cores.append(core_idx)
@@ -743,6 +934,7 @@ def parse_mprime_failing_core_hint(
     physical_cores: int = 0,
     is_all_core: bool = False,
     target_cores: Sequence[int] = (),
+    os_cpu_to_core: Optional[Dict[int, int]] = None,
 ) -> Optional[int]:
     """Return single failing logical core from mprime output/results, or None if ambiguous."""
     mapped = parse_mprime_failing_cores(
@@ -751,6 +943,7 @@ def parse_mprime_failing_core_hint(
         physical_cores=physical_cores,
         is_all_core=is_all_core,
         target_cores=target_cores,
+        os_cpu_to_core=os_cpu_to_core,
     )
     return mapped[0] if len(mapped) == 1 else None
 
@@ -998,9 +1191,42 @@ class HardwareBackend:
         self._os_cpu_to_core: Dict[int, int] = {}
         self._threads_per_core: int = 2
         self._needs_cppc_boost_unlock: bool = False
+        self._hwmon_temp_path: Optional[str] = None
+        self._hwmon_checked: bool = False
         self.stress_bins = find_stress_binaries()
         self.watchdog: Optional[HardwareWatchdog] = None
         self._active_c0_scope: Optional[C0WarmHandoffScope] = None
+
+    def read_boot_dmesg(self) -> str:
+        """Read kernel ring buffer once during crash recovery to catch early-boot mcheck_cpu_init MCEs."""
+        try:
+            proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=3, check=False)
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+        except Exception:
+            pass
+        return ""
+
+    def _read_fast_tctl_c(self) -> float:
+        """Read Tctl directly from /sys/class/hwmon/hwmon*/temp1_input (k10temp/zenpower)
+        for zero-fork 2 Hz thermal polling, falling back cleanly to self.telemetry()."""
+        hwmon_path = getattr(self, "_hwmon_temp_path", None)
+        if hwmon_path is None and type(self).telemetry is HardwareBackend.telemetry:
+            if not getattr(self, "_hwmon_checked", False):
+                self._hwmon_checked = True
+                hwmon_path = find_k10temp_hwmon_path()
+                self._hwmon_temp_path = hwmon_path
+        if hwmon_path:
+            try:
+                with open(hwmon_path, "r", encoding="utf-8") as f:
+                    raw = f.read(32).strip()
+                temp_c = int(raw) / 1000.0
+                if 0.0 < temp_c <= MAX_PLAUSIBLE_TEMP_C:
+                    return temp_c
+            except (OSError, ValueError):
+                pass
+        tel = self.telemetry()
+        return float((tel or {}).get("tctlC") or 0.0)
 
     def set_topology_cache(
         self,
@@ -1234,16 +1460,20 @@ class HardwareBackend:
             mp_bin = self.stress_bins.get("mprime")
             cpu_flags = getattr(self, "cpu_flags", None)
             arch_gen = str(getattr(self, "arch_gen", "") or "")
-            is_zen5 = (arch_gen.lower() == "zen5") or (int(getattr(self, "cpu_family", 0) or 0) >= 26)
+            is_zen5 = (
+                (arch_gen.lower() == "zen5")
+                if arch_gen
+                else (int(getattr(self, "cpu_family", 0) or 0) >= 26)
+            )
             wl_lower = (workload or "").lower()
 
             if "ycruncher" in wl_lower and (yc_bin or yc_kmr or yc_kzn or yc_kgr):
                 chosen_yc: Optional[str] = None
                 has_avx512 = (cpu_flags is None) or ("avx512f" in cpu_flags)
                 if has_avx512:
-                    if "komari" in wl_lower or ("kizuna" in wl_lower and is_zen5):
+                    if "komari" in wl_lower or (("kizuna" in wl_lower or "vt3" in wl_lower) and is_zen5):
                         chosen_yc = yc_kmr or yc_kzn or yc_bin or yc_kgr
-                    elif "kizuna" in wl_lower:
+                    elif "kizuna" in wl_lower or "vt3" in wl_lower:
                         chosen_yc = yc_kzn or yc_kmr or yc_bin or yc_kgr
                     else:
                         chosen_yc = yc_kgr or yc_bin or yc_kzn or yc_kmr
@@ -1424,11 +1654,11 @@ class HardwareBackend:
             else:
                 min_fft, max_fft, avx, avx2, fma3, avx512, mem_mb = 8, 4096, 1, 1, 1, 0, 512
 
-            # CRITICAL: Linux mprime reads torture FFT/memory/worker/affinity settings from local.txt,
-            # and NumCPUs / AffinityVerbosityTorture from prime.txt!
+            # CRITICAL: Linux mprime v30.19 reads TortureCores / FFT / memory / affinity from local.txt,
+            # and NumCPUs / AffinityVerbosityTorture=2 (hex OS-CPU cpuset masks!) from prime.txt!
             # For single-core & subset runs, EnableSetAffinity=0 MUST be set so hwloc never overrides
-            # sched_setaffinity() back onto Core 0! For all-core runs, EnableSetAffinity=1 pins
-            # Worker #k cleanly to physical Core k-1 so [Worker #k] identifies the exact culprit core.
+            # sched_setaffinity() back onto Core 0! For all-core runs, EnableSetAffinity=1 pins each
+            # worker cleanly so 'Affinity set to cpuset 0x...' maps directly to the exact culprit core.
             enable_set_affinity = 1 if is_all_core else 0
             with open(os.path.join(work_dir, "local.txt"), "w", encoding="utf-8") as f:
                 f.write(
@@ -1439,7 +1669,7 @@ class HardwareBackend:
                     f"MaxTortureFFT={max_fft}\n"
                     f"TortureMem={mem_mb}\n"
                     "TortureWeak=0\n"
-                    f"TortureThreads={max(1, num_workers)}\n"
+                    f"TortureCores={max(1, num_workers)}\n"
                     f"TortureHyperthreading={ht_flag}\n"
                     "TortureTime=1\n"
                     f"EnableSetAffinity={enable_set_affinity}\n"
@@ -1454,19 +1684,19 @@ class HardwareBackend:
                     "StressTester=1\n"
                     "UsePrimenet=0\n"
                     f"NumCPUs={max(1, num_workers)}\n"
-                    f"TortureThreads={max(1, len(effective_cpus))}\n"
-                    "AffinityVerbosityTorture=1\n"
+                    "AffinityVerbosityTorture=2\n"
                 )
+            res_txt_path = os.path.join(work_dir, "results.txt")
             cmd = [binary, "-t", "-W" + work_dir]
             res = self._run_external_pinned(
                 cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c,
                 pre_events, watchdog, stop_at_duration=True, cwd=work_dir,
                 c0_scope=c0_scope, pre_smca_events=pre_smca_events,
                 core_index=core_index, return_stdout=True,
+                results_path=res_txt_path,
             )
             stdout_txt = str(res.pop("_stdout", "") or "")
             res_txt = ""
-            res_txt_path = os.path.join(work_dir, "results.txt")
             if os.path.exists(res_txt_path):
                 with open(res_txt_path, "r", encoding="utf-8", errors="replace") as f:
                     res_txt = f.read()
@@ -1482,6 +1712,7 @@ class HardwareBackend:
                     physical_cores=phys_total,
                     is_all_core=is_all_core,
                     target_cores=target_cores,
+                    os_cpu_to_core=getattr(self, "_os_cpu_to_core", None),
                 )
                 if worker_cores:
                     if res.get("failingCoreHint") is None and len(worker_cores) == 1:
@@ -1503,6 +1734,7 @@ class HardwareBackend:
         pre_smca_events: Sequence[Dict[str, Any]] = (),
         core_index: int = -1,
         return_stdout: bool = False,
+        results_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         # CRITICAL: Orchestrator is pinned to housekeeping CPU 0; all-core workloads (os_cpus == [])
         # MUST explicitly restore child affinity to ALL online CPUs so stressers aren't trapped on CPU 0!
@@ -1540,8 +1772,10 @@ class HardwareBackend:
         t0 = time.monotonic()
         peak_temp = 0.0
         thermal_abort = False
+        early_calc_abort = False
         terminated_by_us = False
         over_polls = 0
+        last_results_sig: Tuple[int, int] = (-1, -1)
         abort_temp_c = float(max_temp_c) + float(getattr(self, "thermal_abort_margin_c", EMERGENCY_THERMAL_ABORT_MARGIN_C))
         req_polls = max(2, int(getattr(self, "thermal_abort_polls", THERMAL_ABORT_CONSECUTIVE_POLLS)))
         rearm_before_exit_sec: Optional[float] = (
@@ -1564,8 +1798,7 @@ class HardwareBackend:
             while proc.poll() is None:
                 if watchdog:
                     watchdog.ping()
-                tel = self.telemetry()
-                t = float(tel.get("tctlC") or 0.0)
+                t = self._read_fast_tctl_c()
                 if 0.0 < t <= MAX_PLAUSIBLE_TEMP_C:
                     if t > peak_temp:
                         peak_temp = t
@@ -1579,6 +1812,22 @@ class HardwareBackend:
                             break
                     else:
                         over_polls = 0
+                if results_path and os.path.isfile(results_path):
+                    try:
+                        rst = os.stat(results_path)
+                        sig = (int(rst.st_size), int(rst.st_mtime_ns))
+                        if rst.st_size > 0 and sig != last_results_sig:
+                            last_results_sig = sig
+                            with open(results_path, "r", encoding="utf-8", errors="replace") as rf:
+                                rtxt = rf.read()
+                            if MPRIME_ERROR_RE.search(rtxt):
+                                early_calc_abort = True
+                                if c0_scope is not None and c0_scope.paused:
+                                    c0_scope.resume(settle_ms=20)
+                                proc.terminate()
+                                break
+                    except OSError:
+                        pass
                 elapsed_now = time.monotonic() - t0
                 if (
                     rearm_before_exit_sec is not None
@@ -1634,13 +1883,15 @@ class HardwareBackend:
         # own before limit_sec (even with rc==0); self-terminating stressers (y-cruncher) must
         # exit cleanly with rc==0 and must NOT have been killed by a hang timeout!
         unexpected_exit = (
-            (stop_at_duration and (not terminated_by_us) and (not thermal_abort))
+            (stop_at_duration and (not terminated_by_us) and (not thermal_abort) and (not early_calc_abort))
             or ((not stop_at_duration) and (terminated_by_us or rc != 0))
         )
         if thermal_abort:
             passed, reason = False, "THERMAL_LIMIT"
         elif new_smca > 0:
             passed, reason = False, "SMCA_ERROR"
+        elif early_calc_abort:
+            passed, reason = False, "CALC_ERROR"
         elif (not stop_at_duration) and terminated_by_us:
             passed, reason = False, "TIMEOUT"
         elif calc_err or unexpected_exit:
@@ -1728,6 +1979,9 @@ class SimHardwareBackend:
 
     def set_topology_cache(self, *args: Any, **kwargs: Any) -> None:
         return None
+
+    def read_boot_dmesg(self) -> str:
+        return ""
 
     def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 0) -> C0WarmHandoffScope:
         return C0WarmHandoffScope(

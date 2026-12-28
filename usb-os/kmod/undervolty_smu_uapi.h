@@ -58,7 +58,7 @@
 #define UV_STRETCH_FLAG_IRQ_DISABLED (1U << 0)
 #define UV_STRETCH_FLAG_WITH_LOAD    (1U << 1)
 
-/* SMCA event flag bits */
+/* SMCA event flag bits (struct uv_smca_event.flags) */
 #define UV_SMCA_FLAG_VAL       (1U << 0)
 #define UV_SMCA_FLAG_UC        (1U << 1)
 #define UV_SMCA_FLAG_DEFERRED  (1U << 2)
@@ -66,6 +66,9 @@
 #define UV_SMCA_FLAG_UECC      (1U << 4)
 #define UV_SMCA_FLAG_OVERFLOW  (1U << 5)
 #define UV_SMCA_FLAG_PCC       (1U << 6)
+
+/* SMCA poll request flag bits (struct uv_smca_req.flags) */
+#define UV_SMCA_FLAG_BUFFERED_ONLY (1U << 0)
 
 /* Raw mailbox selector */
 #define UV_MBOX_RSMU           1U
@@ -241,7 +244,7 @@ struct uv_smca_req {
 	__u32 uncorrected_count;
 	__u32 corrected_count;
 	__u32 deferred_count;
-	__u32 reserved;
+	__u32 flags;              /* UV_SMCA_FLAG_BUFFERED_ONLY (zero cross-CPU IPIs) */
 	struct uv_smca_event events[UV_MAX_SMCA_EVENTS];
 };
 

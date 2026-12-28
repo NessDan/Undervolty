@@ -46,6 +46,7 @@ from undervolty_net import (
     connect_wifi,
 )
 from undervolty_orchestrator import (
+    PROFILES,
     PauseRequested,
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
@@ -70,7 +71,9 @@ from undervolty_platform import (
     build_ycruncher_stress_cfg,
     clear_control_commands,
     clear_immutable_flag,
+    decode_smca_ipid,
     diff_smca_events,
+    find_k10temp_hwmon_path,
     find_stress_binaries,
     get_all_online_cpus,
     get_cpu_family,
@@ -78,6 +81,7 @@ from undervolty_platform import (
     get_kernel_lockdown_mode,
     is_orchestrator_running,
     parse_cpulist,
+    parse_dmesg_mce_events,
     parse_mprime_failing_core_hint,
     parse_mprime_failing_cores,
     read_auto_resume_status,
@@ -382,6 +386,7 @@ class TestOrchestratorAndExports(unittest.TestCase):
                     "wdir = [a[2:] for a in sys.argv[1:] if a.startswith('-W')][0]\n"
                     f"with open({mp_log!r}, 'w') as o:\n"
                     "    o.write(open(os.path.join(wdir, 'prime.txt')).read())\n"
+                    "    o.write(open(os.path.join(wdir, 'local.txt')).read())\n"
                     "print('Self-test 4096K passed!')\n"
                     "sys.stdout.flush()\n"
                     "while True:\n"
@@ -420,7 +425,9 @@ class TestOrchestratorAndExports(unittest.TestCase):
                 self.assertTrue(r_mp["passed"], f"Clean mock mprime failed: {r_mp}")
                 with open(mp_log, encoding="utf-8") as f_mp:
                     mp_seen = f_mp.read()
-                self.assertIn(f"TortureThreads={len(all_online)}", mp_seen)
+                self.assertIn("TortureCores=", mp_seen)
+                self.assertIn("AffinityVerbosityTorture=2", mp_seen)
+                self.assertNotIn("TortureThreads=", mp_seen)
             finally:
                 os.sched_setaffinity(0, orig_aff)
 
@@ -2206,7 +2213,10 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
         self.assertGreaterEqual(build_sh.count("--disable-shim-lock"), 2, "Both grub-mkrescue and grub-mkstandalone MUST use --disable-shim-lock!")
         self.assertNotIn("set prefix=($root)", build_sh, "BOOTX64.EFI must NEVER override prefix away from (memdisk)/boot/grub!")
         self.assertIn("modprobe.blacklist=nvme", build_sh)
-        self.assertIn("nohz_full=1-63", build_sh)
+        self.assertIn("nohz_full=1-N", build_sh)
+        self.assertIn("rcu_nocbs=1-N", build_sh)
+        self.assertNotIn("nohz_full=1-63", build_sh, "Linux 7.0 rejects nohz_full=1-63 on <64T CPUs!")
+        self.assertNotIn("rcu_nocbs=1-63", build_sh, "Linux 7.0 rejects rcu_nocbs=1-63 on <64T CPUs!")
         self.assertIn("irqaffinity=0", build_sh)
         self.assertNotIn("isolcpus=", build_sh, "Never reintroduce isolcpus=...,domain trap!")
         self.assertIn("fsck.fat", build_sh)
@@ -2474,7 +2484,10 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             with open(cfg_dump, encoding="utf-8") as df:
                 dumped_all = json.loads(df.read())
             self.assertIn("EnableSetAffinity=1", dumped_all["local"])
-            self.assertIn("AffinityVerbosityTorture=1", dumped_all["prime"])
+            self.assertIn("TortureCores=16", dumped_all["local"])
+            self.assertNotIn("TortureThreads=", dumped_all["local"])
+            self.assertNotIn("TortureThreads=", dumped_all["prime"])
+            self.assertIn("AffinityVerbosityTorture=2", dumped_all["prime"])
 
             # Single-core mprime_sse_huge: EnableSetAffinity=0, NumCPUs=1, CpuSupportsFMA3=0!
             r_one = mb.run_workload("mprime_sse_huge", [0], 0, 0.5, 90.0)
@@ -2961,6 +2974,363 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
         self.assertIn("unlock_cppc_boost_for_core", hwctl_c)
         self.assertIn("\"--cpus\"", hwctl_c)
         self.assertIn("failingCoreHint", hwctl_c)
+
+    def test_round2_linux7_nohz_mce_zero_ipi_hwmon_vcache_vt3_mprime_soak_stretch_and_persistence(self) -> None:
+        """Round 2 bare-metal Linux 7.0 regression suite:
+        1. C/UAPI contracts: UV_SMCA_FLAG_BUFFERED_ONLY, mce_register_decode_chain (MCE_PRIO_EARLY, NOTIFY_OK),
+           SMCA_LS_V2 (0x0010 -> LS) & PIE (0x02E/0x0001), local target_cpu scan in MWAITX_SWEEP,
+           amd_x3d_mode before amd_3d_vcache_mode, cpufreq boost=1, mid-FID-step & cmd_bench stretch retries.
+        2. dmesg early-boot mcheck_cpu_init MCE parsing + preferring SMCA/dmesg core over heuristic marker.core
+           when multiple COs are active (Phase 5/6) while preserving isolated single-core markers.
+        3. Direct k10temp/zenpower hwmon thermal polling in _run_external_pinned (zero telemetry() fork/exec).
+        4. baseline_ycruncher_vt3 AVX-512 Komari/Kizuna selection + mprime v30.19 hex cpuset attribution +
+           live results.txt early abort (~1s instead of 30m stall).
+        5. Phase 6 soak SMU write caching (1x set_co_map/set_cs across clean blocks) & profile block scaling.
+        6. Phase 3 monotonic knee (confirm transient ppm dip, freeze after confirmed stretch).
+        7. Curve Shaper Band 0 medFreqFinal preservation on Band 1/2 hard crash, PRECOMMIT_SLOT_BYTES=2048,
+           and upload_cloud dual-fsync (state.json + state.bak.json).
+        """
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu_uapi.h"), encoding="utf-8") as uf:
+            uapi_h = uf.read()
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu.c"), encoding="utf-8") as kf:
+            smu_c = kf.read()
+        with open(os.path.join(usb_os_root, "tools", "uv-hwctl.c"), encoding="utf-8") as cf:
+            hwctl_c = cf.read()
+
+        # 1. C / UAPI bare-metal contracts
+        self.assertIn("UV_SMCA_FLAG_BUFFERED_ONLY", uapi_h)
+        self.assertIn("mce_register_decode_chain(&uv_mce_nb)", smu_c)
+        self.assertIn("mce_unregister_decode_chain(&uv_mce_nb)", smu_c)
+        self.assertIn(".priority      = MCE_PRIO_EARLY", smu_c)
+        self.assertIn("spin_lock_irqsave(&ctx->mce_ring_lock", smu_c)
+        self.assertIn("return NOTIFY_OK;", smu_c)
+        self.assertNotIn("NOTIFY_STOP", smu_c)
+        self.assertIn("case 0x0010: strscpy(out, \"LS\", 16); return;", smu_c)
+        self.assertIn("if (mcatype == 0x0001)", smu_c)
+        self.assertIn("scan_smca_on_cpu(w->local_scan)", smu_c)
+        self.assertIn("smca_post->flags = UV_SMCA_FLAG_BUFFERED_ONLY;", smu_c)
+        self.assertIn("if (w->sim || !pll_khz0 || !pll_khz1 || pll_khz0 == pll_khz1)", smu_c)
+
+        # amd_x3d_mode must be searched BEFORE legacy amd_3d_vcache_mode; boost=1 enabled; buffered telemetry & bench retry
+        self.assertLess(hwctl_c.index("amd_x3d_mode"), hwctl_c.index("amd_3d_vcache_mode"))
+        self.assertIn("/sys/devices/system/cpu/cpufreq/boost", hwctl_c)
+        self.assertIn("/sys/devices/system/cpu/cpu%ld/cpufreq/boost", hwctl_c)
+        self.assertIn("smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;", hwctl_c)
+        self.assertIn("--buffered-only", hwctl_c)
+        self.assertIn("st_req.stretch_ppm < 996500U", hwctl_c)
+
+        # 2. IPID decoding & dmesg boot MCE parsing + overriding heuristic marker.core on multi-CO crash
+        self.assertEqual(decode_smca_ipid(0x001000B000000000), (0x0B0, 0x0010, "LS"))
+        self.assertEqual(decode_smca_ipid(0x0001002E00000000), (0x02E, 0x0001, "PIE"))
+        self.assertEqual(decode_smca_ipid(0x0000002E00000000), (0x02E, 0x0000, "CS"))
+
+        topo16 = {
+            str(i): {
+                "logicalCore": i,
+                "ccd": 0 if i < 8 else 1,
+                "osThreads": [i, i + 16],
+                "apicIds": [i * 2, i * 2 + 1],
+            }
+            for i in range(16)
+        }
+        sample_dmesg = (
+            "[    0.180000] mce: [Hardware Error]: Machine check events logged\n"
+            "[    0.180001] mce: [Hardware Error]: CPU 24: Machine Check: 0 Bank 0: bc00400000000135\n"
+            "[    0.180002] mce: [Hardware Error]: TSC 0 ADDR 1ffff80001000 SYND 4d000000 IPID 1000b000000000\n"
+            "[    0.180003] mce: [Hardware Error]: PROCESSOR 2:b40f40 TIME 1735340000 SOCKET 0 APIC 11 microcode b404023\n"
+            "[    0.180004] mce: [Hardware Error]: CPU 0: Machine Check: 0 Bank 18: 9c00400000000813\n"
+            "[    0.180005] mce: [Hardware Error]: TSC 0 IPID 1002e00000000\n"
+        )
+        parsed_mces = parse_dmesg_mce_events(sample_dmesg, topo16)
+        self.assertEqual(len(parsed_mces), 2)
+        self.assertEqual(parsed_mces[0]["bankName"], "LS")
+        self.assertEqual(parsed_mces[0]["cpu"], 24)
+        self.assertTrue(parsed_mces[0]["uncorrected"])
+        self.assertEqual(parsed_mces[1]["bankName"], "PIE")
+        attr_dm = attribute_smca_events(parsed_mces, topo16)
+        self.assertEqual(attr_dm["failingCoreHint"], 8)
+        self.assertEqual(attr_dm["attributedCcd"], 1)
+
+        # APIC hex fallback when CPU number does not exist in osThreads (e.g. CPU 99 with APIC 0x11 = 17 -> Core 8)
+        dmesg_apic_fb = (
+            "[    0.180001] mce: [Hardware Error]: CPU 99: Machine Check: 0 Bank 5: bc00400000050135\n"
+            "[    0.180002] mce: [Hardware Error]: TSC 0 IPID 500b000000000\n"
+            "[    0.180003] mce: [Hardware Error]: PROCESSOR 2:b40f40 TIME 1735340000 SOCKET 0 APIC 11 microcode b404023\n"
+        )
+        fb_mces = parse_dmesg_mce_events(dmesg_apic_fb, topo16)
+        self.assertEqual(len(fb_mces), 1)
+        self.assertEqual(fb_mces[0]["cpu"], 24)
+        self.assertEqual(attribute_smca_events(fb_mces, topo16)["failingCoreHint"], 8)
+
+        # Multi-active-CO Phase 6 crash: heuristic marker.core=0 (soak_mwaitx_pulse), boot dmesg reports Core 8 -> blame Core 8 ONLY!
+        with tempfile.TemporaryDirectory(prefix="uv-test-dmesg-override-") as td:
+            class DmesgMceSim(SimHardwareBackend):
+                def read_boot_dmesg(self) -> str:
+                    # SimHardwareBackend uses osThreads=[i*2, i*2+1], so Core 8 is CPU 16/17!
+                    return (
+                        "[    0.190001] mce: [Hardware Error]: CPU 17: Machine Check: 0 Bank 0: bc00400000000135\n"
+                        "[    0.190002] mce: [Hardware Error]: TSC 0 IPID 1000b000000000\n"
+                    )
+
+            sim_dm = DmesgMceSim(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            o_dm = UndervoltyOrchestrator(data_root=td, backend=sim_dm, profile_name="SelfTest", use_watchdog=False)
+            st_dm = o_dm._init_fresh_state(sim_dm.info())
+            st_dm["currentPhase"] = "Phase6_LongSoak"
+            st_dm["safetyBufferCo"] = 2
+            co_map_dm = {i: (-28 if i == 8 else -34) for i in range(16)}
+            for cid in st_dm["cores"]:
+                v = co_map_dm[int(cid)]
+                st_dm["cores"][cid]["combinedLimit"] = v - 2
+                st_dm["cores"][cid]["discoveredFinalCo"] = v
+                st_dm["cores"][cid]["finalRecommendedCo"] = v
+            o_dm.state = st_dm
+            o_dm.save_state()
+            o_dm.write_precommit("Phase6_LongSoak", 0, -34, "soak_mwaitx_pulse", {"coMap": co_map_dm})
+            ev_rec = o_dm._recover_from_precommit_crash()
+            self.assertIsNotNone(ev_rec)
+            self.assertEqual(ev_rec["core"], 8)
+            self.assertEqual(ev_rec["offset"], -28)
+            self.assertEqual(ev_rec.get("heuristicMarkerCore"), 0)
+            self.assertEqual(ev_rec.get("dmesgBootMceEvents"), 1)
+            self.assertEqual(o_dm.state["cores"]["8"]["finalRecommendedCo"], -27)
+            self.assertEqual(o_dm.state["cores"]["0"]["finalRecommendedCo"], -34)
+
+        # 3. Direct k10temp hwmon polling in _run_external_pinned (zero telemetry() fork/exec calls!)
+        with tempfile.TemporaryDirectory(prefix="uv-test-hwmon-") as td:
+            hw0 = os.path.join(td, "hwmon0")
+            hw1 = os.path.join(td, "hwmon1")
+            os.makedirs(hw0)
+            os.makedirs(hw1)
+            with open(os.path.join(hw0, "name"), "w", encoding="utf-8") as f:
+                f.write("nvme\n")
+            with open(os.path.join(hw0, "temp1_input"), "w", encoding="utf-8") as f:
+                f.write("42000\n")
+            with open(os.path.join(hw1, "name"), "w", encoding="utf-8") as f:
+                f.write("k10temp\n")
+            temp_file = os.path.join(hw1, "temp1_input")
+            with open(temp_file, "w", encoding="utf-8") as f:
+                f.write("71500\n")
+
+            found_hwmon = find_k10temp_hwmon_path(os.path.join(td, "hwmon*"))
+            self.assertEqual(found_hwmon, temp_file)
+
+            hb_hm = HardwareBackend(hwctl_bin="/bin/true")
+            hb_hm._hwmon_temp_path = found_hwmon
+            hb_hm._hwmon_checked = True
+            hb_hm.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+            hb_hm.telemetry = mock.Mock(side_effect=AssertionError("telemetry() must NOT be called when k10temp hwmon works!"))
+            r_hm = hb_hm._run_external_pinned([sys.executable, "-c", "import time; time.sleep(0.35)"], "test", "y-cruncher", [0], 3.0, 95.0, 0, None)
+            self.assertTrue(r_hm["passed"])
+            self.assertAlmostEqual(r_hm["peakTempC"], 71.5, places=1)
+            hb_hm.telemetry.assert_not_called()
+
+        # 4. baseline_ycruncher_vt3 selects Komari (Zen 5) / Kizuna (Zen 4), NOT Kagari; mprime cpuset + live results.txt early abort!
+        with tempfile.TemporaryDirectory(prefix="uv-test-vt3-mp-") as td:
+            bdir = os.path.join(td, "y-cruncher v0.8.7-static", "Binaries")
+            os.makedirs(bdir, exist_ok=True)
+            for name in ("24-ZN5 ~ Komari", "22-ZN4 ~ Kizuna", "19-ZN2 ~ Kagari"):
+                p = os.path.join(bdir, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+            found_yc = find_stress_binaries(extra_dirs=[td])
+            vt3_picked: List[str] = []
+            for arch_name, flags_set, expected_bin in (
+                ("Zen5", {"avx2", "avx512f"}, "24-ZN5 ~ Komari"),
+                ("Zen4", {"avx2", "avx512f"}, "22-ZN4 ~ Kizuna"),
+                ("Zen5", {"avx2"}, "19-ZN2 ~ Kagari"),
+            ):
+                hb_v = HardwareBackend(hwctl_bin="/bin/true")
+                hb_v.arch_gen = arch_name
+                hb_v.cpu_flags = flags_set
+                hb_v.stress_bins = found_yc
+                hb_v.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+                hb_v._run_linux_ycruncher = lambda b, *a, **kw: (vt3_picked.append(os.path.basename(b)) or {"passed": True, "reason": "OK"})  # type: ignore[method-assign]
+                hb_v.run_workload("baseline_ycruncher_vt3", [], -1, 5.0, 95.0)
+                self.assertEqual(vt3_picked[-1], expected_bin)
+
+            # Hex cpuset attribution overrides mismatched Worker #3 / CPU core #3 label!
+            # topo16 maps OS CPUs 8 & 24 -> logicalCore 8 (bitmask 0x01000100)!
+            os_map16 = {i: i for i in range(16)}
+            os_map16.update({i + 16: i for i in range(16)})
+            mp_cpuset_out = (
+                "[Worker #3 Dec 28 03:00] Setting affinity to run worker on CPU core #3\n"
+                "[Worker #3 Dec 28 03:00] Affinity set to cpuset 0x01000100\n"
+                "[Worker #3 Dec 28 03:00] FATAL ERROR: Rounding was 0.5, expected less than 0.4\n"
+            )
+            self.assertEqual(
+                parse_mprime_failing_cores(mp_cpuset_out, "", physical_cores=16, is_all_core=True, os_cpu_to_core=os_map16),
+                [8],
+                "Hex cpuset 0x01000100 (OS CPUs 8,24) must map to logicalCore 8 via os_cpu_to_core!",
+            )
+            # Multi-word >32-CPU hwloc cpuset mask (bit 32 = OS CPU 32 -> logicalCore 16)
+            os_map32 = {32: 16, 33: 17}
+            mp_multiword = (
+                "[Worker #1 Dec 28 03:00] Affinity set to cpuset 0x00000001,0x00000000\n"
+                "[Worker #1 Dec 28 03:00] FATAL ERROR: Rounding was 0.5\n"
+            )
+            self.assertEqual(
+                parse_mprime_failing_cores(mp_multiword, "", physical_cores=32, is_all_core=True, os_cpu_to_core=os_map32),
+                [16],
+            )
+
+            # Live results.txt early abort: mock mprime with 30s limit writes FATAL ERROR to results.txt at 0.15s
+            # and keeps surviving workers alive -> MUST abort in < 3.0s and attribute Core 8 via hex cpuset!
+            mp_early = os.path.join(td, "mprime")
+            with open(mp_early, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda s, fr: sys.exit(0))\n"
+                    "wdir = [a[2:] for a in sys.argv[1:] if a.startswith('-W')][0]\n"
+                    "print('[Worker #3 Dec 28 03:00] Affinity set to cpuset 0x01000100', flush=True)\n"
+                    "time.sleep(0.15)\n"
+                    "with open(os.path.join(wdir, 'results.txt'), 'w') as rf:\n"
+                    "    rf.write('[Worker #3 Dec 28 03:00] FATAL ERROR: Rounding was 0.5, expected less than 0.4\\n')\n"
+                    "while True:\n"
+                    "    time.sleep(0.05)\n"
+                )
+            os.chmod(mp_early, 0o755)
+            hb_early = HardwareBackend(hwctl_bin="/bin/true")
+            hb_early.set_topology_cache(topo16, arch_gen="Zen5", threads_per_core=2)
+            hb_early.stress_bins = {"mprime": mp_early}
+            hb_early.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+            hb_early.telemetry = mock.Mock(return_value={"ok": True, "tctlC": 66.0})
+            hb_early._hwmon_checked = True
+            hb_early._hwmon_temp_path = None
+            t_e0 = time.monotonic()
+            r_early = hb_early.run_workload("mprime_blend", [], -1, 30.0, 95.0)
+            dt_early = time.monotonic() - t_e0
+            self.assertFalse(r_early["passed"])
+            self.assertEqual(r_early["reason"], "CALC_ERROR")
+            self.assertEqual(r_early.get("failingCoreHint"), 8)
+            self.assertLess(dt_early, 3.0, f"mprime live results.txt polling did not abort early (took {dt_early:.2f}s)!")
+
+        # 5. Phase 6 soak caching (1x set_co_map / set_cs across multiple clean blocks) & profile block scaling
+        self.assertEqual(PROFILES["Express"]["soakBlockSec"], 20.0)
+        self.assertEqual(PROFILES["Standard"]["soakBlockSec"], 45.0)
+        self.assertEqual(PROFILES["Overnight"]["soakBlockSec"], 60.0)
+        self.assertEqual(PROFILES["FullWeek"]["soakBlockSec"], 60.0)
+        self.assertEqual(PROFILES["SelfTest"]["soakBlockSec"], 0.3)
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-cache-") as td:
+            counts = {"set_co_map": 0, "set_cs": 0, "reset_cs": 0, "blocks": 0}
+
+            class CountSmuSim(SimHardwareBackend):
+                def set_co_map(self, co_map):
+                    counts["set_co_map"] += 1
+                    return super().set_co_map(co_map)
+
+                def set_cs(self, spec):
+                    counts["set_cs"] += 1
+                    return super().set_cs(spec)
+
+                def reset_cs(self):
+                    counts["reset_cs"] += 1
+                    return super().reset_cs()
+
+                def run_workload(self, *a, **kw):
+                    counts["blocks"] += 1
+                    return super().run_workload(*a, **kw)
+
+            sim_c = CountSmuSim(true_limits=[-30, -30, -30, -30], hard_crash_core=-1)
+            o_c = UndervoltyOrchestrator(data_root=td, backend=sim_c, profile_name="SelfTest", use_watchdog=False)
+            o_c.prof["soakTotalSec"] = 1.5  # 5 blocks of 0.3s!
+            st_c = o_c._init_fresh_state(sim_c.info())
+            st_c["baseline"] = {"ramGatePassed": True}
+            st_c["currentPhase"] = "Phase6_LongSoak"
+            st_c["curveShaper"].update({"supported": True, "done": True, "tuned": True, "medFreqFinal": -6, "spec": "med:0,-6,-6"})
+            for cid in st_c["cores"]:
+                st_c["cores"][cid]["combinedLimit"] = -26
+            o_c.state = st_c
+            o_c._phase6_soak()
+            self.assertGreaterEqual(counts["blocks"], 8)
+            self.assertEqual(counts["set_co_map"], 1, f"Phase 6 thrashed set_co_map {counts['set_co_map']} times across clean blocks!")
+            self.assertEqual(counts["set_cs"], 1, f"Phase 6 thrashed set_cs {counts['set_cs']} times across clean blocks!")
+
+        # 6. Phase 3 monotonic knee (confirm transient ppm dip; freeze best_no_stretch_co after confirmed stretch)
+        with tempfile.TemporaryDirectory(prefix="uv-test-p3-mono-") as td:
+            transient_once = {"done": False}
+
+            class MonoStretchSim(SimHardwareBackend):
+                def bench(self, core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None):
+                    co = self.current_co.get(int(core or 0), 0)
+                    # Core 0: transient single-sample ppm dip at -10 (stretch() confirms clean!),
+                    # genuine stretch at -15 (both bench & stretch() < 996500), then deceptive clean sample at -20 & -25!
+                    if core == 0 and co == -10 and not transient_once["done"]:
+                        transient_once["done"] = True
+                        return {"ok": True, "passed": True, "scoreOpsPerSec": 121000.0, "effectiveMhz": 5950.0, "stretchValid": True, "stretchPpm": 992000, "stretchRatio": 0.992}
+                    if core == 0 and co == -15:
+                        return {"ok": True, "passed": True, "scoreOpsPerSec": 120500.0, "effectiveMhz": 5940.0, "stretchValid": True, "stretchPpm": 991000, "stretchRatio": 0.991}
+                    return {"ok": True, "passed": True, "scoreOpsPerSec": 122000.0, "effectiveMhz": 5950.0, "stretchValid": True, "stretchPpm": 999850, "stretchRatio": 0.99985}
+
+                def stretch(self, core: int, window_us: int = 250):
+                    co = self.current_co.get(core, 0)
+                    if core == 0 and co == -15:
+                        return {"ok": True, "core": 0, "reportedMhz": 5950.0, "effectiveMhz": 5896.0, "stretchPpm": 991000, "stretchRatio": 0.991}
+                    return {"ok": True, "core": 0, "reportedMhz": 5950.0, "effectiveMhz": 5949.0, "stretchPpm": 999850, "stretchRatio": 0.99985}
+
+            sim_m = MonoStretchSim(true_limits=[-30, -30], stretch_knees=[-30, -30], hard_crash_core=-1)
+            o_m = UndervoltyOrchestrator(data_root=td, backend=sim_m, profile_name="SelfTest", use_watchdog=False)
+            st_m = o_m._init_fresh_state(sim_m.info())
+            st_m["baseline"] = {"ramGatePassed": True}
+            st_m["currentPhase"] = "Phase3_ClockStretchMap"
+            st_m["cores"]["0"]["roughLimit"] = -25
+            st_m["cores"]["1"]["roughLimit"] = -15
+            o_m.state = st_m
+            o_m._phase3_clock_stretch()
+            # Transient dip at -10 must pass after confirmation; confirmed stretch at -15 MUST freeze perfKnee at -10 (NOT advance to -20/-25)!
+            self.assertTrue(transient_once["done"])
+            self.assertEqual(o_m.state["cores"]["0"]["perfKnee"], -10)
+
+        # 7. Band 0 medFreqFinal preservation on Band 1/2 CS hard crash + PRECOMMIT_SLOT_BYTES==2048 + upload_cloud dual-fsync
+        self.assertEqual(PRECOMMIT_SLOT_BYTES, 2048)
+        with tempfile.TemporaryDirectory(prefix="uv-test-cs-preserve-") as td:
+            class HighBandCrashSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if self.current_cs["High"][2] < 0:
+                        raise SystemError("SIM_CS_HIGH_HARD_CRASH")
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_cs = HighBandCrashSim(true_limits=[-30] * 4, hard_crash_core=-1, cs_med_limit=-9, cs_high_limit=-12, cs_max_limit=-12)
+            o_cs = UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False)
+            st_cs = o_cs._init_fresh_state(sim_cs.info())
+            st_cs["baseline"] = {"ramGatePassed": True}
+            st_cs["currentPhase"] = "Phase5_CombinedValidation"
+            for cid in st_cs["cores"]:
+                st_cs["cores"][cid]["phase2Done"] = st_cs["cores"][cid]["phase3Done"] = st_cs["cores"][cid]["phase4Done"] = True
+                st_cs["cores"][cid]["deepIsolatedLimit"] = -15
+            o_cs.state = st_cs
+            o_cs.save_state()
+
+            with self.assertRaises(SystemError):
+                o_cs.run(fresh=False)
+            # Pre-commit slot file on disk is exact 2048 bytes!
+            self.assertEqual(os.path.getsize(os.path.join(td, "state", "precommit_marker.json")), 2048)
+
+            # Resume recovers and preserves verified Band 0 med:0,-6,-6 while zeroing High/Max!
+            o_cs2 = UndervoltyOrchestrator(data_root=td, backend=sim_cs, profile_name="SelfTest", use_watchdog=False)
+            fin_cs = o_cs2.run(fresh=False)
+            self.assertEqual(fin_cs["status"], "COMPLETED")
+            self.assertTrue(fin_cs["curveShaper"]["tuned"])
+            self.assertEqual(fin_cs["curveShaper"]["medFreqFinal"], -6)
+            self.assertEqual(fin_cs["curveShaper"]["highFreqFinal"], 0)
+            self.assertEqual(fin_cs["curveShaper"]["maxFreqFinal"], 0)
+            self.assertEqual(fin_cs["curveShaper"]["spec"], "med:0,-6,-6")
+
+            # Verify upload_cloud in undervolty_web persists BOTH state.json AND state.bak.json via save_state_dual_fsync!
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            try:
+                with mock.patch("undervolty_web.upload_cloud_transfer_code", return_value={"ok": True, "shareCode": "TEST-8899"}):
+                    up_res = ctx.handle_action({"action": "upload_cloud"})
+                self.assertTrue(up_res.get("ok"))
+                for fname in ("state.json", "state.bak.json"):
+                    with open(os.path.join(td, "state", fname), encoding="utf-8") as sf:
+                        saved = json.load(sf)
+                    self.assertEqual(saved["exports"].get("cloudShareCode"), "TEST-8899", f"{fname} missing cloudShareCode!")
+            finally:
+                srv.server_close()
 
 
 if __name__ == "__main__":

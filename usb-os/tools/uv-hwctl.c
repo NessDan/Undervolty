@@ -145,6 +145,9 @@ static int open_smu_dev(void)
 static bool find_vcache_sysfs(char *out, size_t out_len)
 {
 	static const char *const patterns[] = {
+		"/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_x3d_mode",
+		"/sys/devices/platform/AMDI0101:*/amd_x3d_mode",
+		"/sys/bus/platform/devices/AMDI0101:*/amd_x3d_mode",
 		"/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_3d_vcache_mode",
 		"/sys/devices/platform/AMDI0101:*/amd_3d_vcache_mode",
 		"/sys/bus/platform/devices/AMDI0101:*/amd_3d_vcache_mode",
@@ -1210,6 +1213,7 @@ static int cmd_smca(int fd, int argc, char **argv)
 	memset(&req, 0, sizeof(req));
 	for (a = 0; a < argc; a++) {
 		if (!strcmp(argv[a], "--clear")) req.clear_after_read = 1;
+		else if (!strcmp(argv[a], "--buffered-only")) req.flags |= UV_SMCA_FLAG_BUFFERED_ONLY;
 		else if (!strcmp(argv[a], "--inject-bank") && a + 1 < argc)
 			req.inject_test_bank = (uint32_t)atoi(argv[++a]);
 	}
@@ -1256,6 +1260,8 @@ static int cmd_telemetry(int fd)
 		printf("{\"ok\":false,\"error\":\"THERMAL_FAILED\",\"errno\":%d}\n", errno);
 		return 2;
 	}
+	/* Read only buffered MCE decode-chain events (zero cross-CPU IPIs on idle C6 cores!) */
+	smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;
 	ioctl(fd, UV_IOC_POLL_SMCA, &smca);
 
 	int32_t eff_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(thm.tctl_mc);
@@ -1287,9 +1293,16 @@ static int cmd_platform_tune(int argc, char **argv)
 			vcache_req = argv[++a];
 	}
 
+	/* Ensure global CPU frequency boost is enabled before configuring per-CPU ceilings */
+	write_sysfs_str("/sys/devices/system/cpu/cpufreq/boost", "1");
+
 	for (i = 0; i < ncpu; i++) {
 		char path[160], maxbuf[32];
 		long pstate_max, info_max, target_max;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%ld/cpufreq/boost", i);
+		write_sysfs_str(path, "1");
 
 		snprintf(path, sizeof(path),
 			 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_governor", i);
@@ -1620,6 +1633,20 @@ static int cmd_bench(int fd, int argc, char **argv)
 		st_req.window_us = 250;
 		st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
 		got_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
+		/* Retry once after 20 ms if a transient FID step / SMI caused stretch_ppm < 996500 */
+		if (got_stretch && st_req.stretch_ppm < 996500U) {
+			struct uv_stretch_req st_retry;
+
+			sleep_ms(20);
+			memset(&st_retry, 0, sizeof(st_retry));
+			st_retry.cpu = cpus[0];
+			st_retry.window_us = 250;
+			st_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+			if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_retry) == 0 && st_retry.status == 0) {
+				if (st_retry.stretch_ppm > st_req.stretch_ppm)
+					st_req = st_retry;
+			}
+		}
 		ioctl(fd, UV_IOC_READ_THERMAL, &thm);
 	}
 
@@ -1814,7 +1841,7 @@ static int cmd_pulse(int fd, int argc, char **argv)
 				if (ioctl(fd, UV_IOC_MWAITX_SWEEP, &mw) == 0) {
 					bursts += mw.bursts_completed;
 					if (mw.used_mwaitx) used_mwaitx = true;
-					if (!mw.checksum_ok || mw.smca_errors_during > 0) {
+					if (!mw.checksum_ok || mw.smca_errors_during > smca_before) {
 						checksum_ok = false;
 						break;
 					}

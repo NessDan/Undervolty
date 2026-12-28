@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 
 DEFAULT_CLOUD_ORIGIN = "https://undervolty-api.undervolty.workers.dev"
-PRECOMMIT_SLOT_BYTES = 1024
+PRECOMMIT_SLOT_BYTES = 2048
 _LIBC_SYNCFS: Any = None
 _LIBC_SYNCFS_LOADED = False
 
@@ -572,7 +572,7 @@ def write_precommit_slot(
     sync_fs: bool = True,
     settle_sec: float = 0.0,
 ) -> None:
-    """Overwrite a fixed-size 1024-byte pre-commit slot in-place (zero FAT cluster/dir churn)."""
+    """Overwrite a fixed-size 2048-byte pre-commit slot in-place (zero FAT cluster/dir churn)."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     payload = dict(marker)

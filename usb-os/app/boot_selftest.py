@@ -69,8 +69,32 @@ def main() -> int:
     info = hw.info()
     assert_true(bool(info.get("ok")) and info["topology"]["physicalCores"] >= 2,
                 f"Ring-0 info OK ({info.get('cpu', {}).get('name')}, {info.get('topology', {}).get('physicalCores')} cores)")
-    assert_true(info.get("platform", {}).get("nohzFullCpus") != "(null)",
-                f"nohzFullCpus sanitized cleanly (value={info.get('platform', {}).get('nohzFullCpus')!r})")
+    nohz_val = str((info.get("platform") or {}).get("nohzFullCpus") or "").strip()
+    assert_true(nohz_val != "(null)", f"nohzFullCpus sanitized cleanly (value={nohz_val!r})")
+
+    # Verify Linux 7.0 accepted nohz_full=1-N cleanly (non-empty /sys/devices/system/cpu/nohz_full & zero kernel warning)
+    cmdline = ""
+    try:
+        with open("/proc/cmdline", "r", encoding="utf-8") as cf:
+            cmdline = cf.read().strip()
+    except OSError:
+        pass
+    if "nohz_full=1-N" in cmdline and (os.cpu_count() or 1) >= 2:
+        sys_nohz = ""
+        try:
+            with open("/sys/devices/system/cpu/nohz_full", "r", encoding="utf-8") as nf:
+                sys_nohz = nf.read().strip()
+        except OSError:
+            pass
+        assert_true(
+            bool(sys_nohz) and sys_nohz.lower() not in ("(null)", "none") and bool(nohz_val),
+            f"Linux 7.0 nohz_full=1-N active on {os.cpu_count()} vCPUs (/sys/devices/system/cpu/nohz_full={sys_nohz!r}, info={nohz_val!r})",
+        )
+        dmesg_boot = hw.read_boot_dmesg()
+        assert_true(
+            "incorrect CPU range" not in dmesg_boot,
+            "Zero Linux housekeeping 'incorrect CPU range' warnings in dmesg for nohz_full=1-N",
+        )
 
     # When booted under real UEFI OVMF (efivarfs mounted), verify pure-Python clear_immutable_flag + OsIndications write!
     if os.path.exists(EFI_OS_INDICATIONS_SUP_PATH):
@@ -117,6 +141,10 @@ def main() -> int:
     smca_inj = hw._run(["smca", "--inject-bank", "5", "--clear"])
     assert_true(int(smca_inj.get("eventCount", 0)) == 1 and smca_inj["events"][0]["bankName"] == "EX",
                 "Ring-0 SMCA #MC bank inspector decoded EX bank error & cleared")
+
+    smca_buf = hw._run(["smca", "--buffered-only"])
+    assert_true(bool(smca_buf.get("ok")) and int(smca_buf.get("banksScanned", -1)) == 0,
+                f"Ring-0 SMCA zero-IPI --buffered-only mode passed ({json.dumps(smca_buf)})")
 
     # Verify Ring-0 CPPC Max_Perf=0xFF boost-unlock ioctl round-trip (query -> unlock -> info readback)
     cppc_q = hw.boost_unlock(query=True)

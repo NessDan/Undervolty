@@ -338,7 +338,7 @@ set default=0
 search --no-floppy --file --set=root /boot/.undervolty-usb-boot
 
 menuentry "Undervolty USB — AM5 Layer-0 Tuning Appliance (Full +200 MHz PBO, RAM-Boot)" {
-    linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-63 rcu_nocbs=1-63 quiet loglevel=3
+    linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-N rcu_nocbs=1-N quiet loglevel=3
     initrd /boot/initramfs.img
 }
 
@@ -348,7 +348,7 @@ menuentry "Undervolty USB — Safe Verbose Mode (No Tickless Isolation, Full Con
 }
 
 menuentry "Undervolty USB — Serial Console + QEMU Simulation Self-Test" {
-    linux /boot/vmlinuz console=tty0 console=ttyS0,115200n8 panic=1 modprobe.blacklist=nvme undervolty.sim=1 undervolty.autotest=1
+    linux /boot/vmlinuz console=tty0 console=ttyS0,115200n8 panic=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-N rcu_nocbs=1-N undervolty.sim=1 undervolty.autotest=1
     initrd /boot/initramfs.img
 }
 

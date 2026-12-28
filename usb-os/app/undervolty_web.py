@@ -48,7 +48,7 @@ from undervolty_transfer import (
     get_vendor_bios_guide,
     load_state_resilient,
     resolve_state_elapsed_seconds,
-    save_atomic_fsync,
+    save_state_dual_fsync,
     summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -268,7 +268,7 @@ class ControlCenterContext:
                     exports = export_all_usb_artifacts(self.data_root, st, share_code=res["shareCode"])
                     st["exports"] = exports
                     st["exports"]["cloudShareCode"] = res["shareCode"]
-                    save_atomic_fsync(os.path.join(self.data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
+                    save_state_dual_fsync(os.path.join(self.data_root, "state", "state.json"), json.dumps(st, indent=2).encode("utf-8"))
                 return res
 
             if action == "reboot_bios":

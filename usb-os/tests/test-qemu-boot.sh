@@ -15,16 +15,21 @@ INITRD="$DIST_DIR/usb-boot-files/boot/initramfs.img"
 [[ -f "$ISO_PATH" ]] || { echo "Missing ISO: $ISO_PATH" >&2; exit 1; }
 [[ -f "$VMLINUZ" && -f "$INITRD" ]] || { echo "Missing kernel/initrd in $DIST_DIR/usb-boot-files" >&2; exit 1; }
 
-# 0. Verify built grub.cfg uses tickless nohz_full + irqaffinity=0 (NEVER isolcpus=...,domain!)
+# 0. Verify built grub.cfg uses Linux 7.0-compatible tickless nohz_full=1-N + rcu_nocbs=1-N + irqaffinity=0
 STAGE_GRUB="$DIST_DIR/usb-boot-files/boot/grub/grub.cfg"
 [[ -f "$STAGE_GRUB" ]] || { echo "Missing staged grub.cfg: $STAGE_GRUB" >&2; exit 1; }
-grep -q "nohz_full=1-63" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing nohz_full=1-63!" >&2; exit 1; }
+grep -q "nohz_full=1-N" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing nohz_full=1-N!" >&2; exit 1; }
+grep -q "rcu_nocbs=1-N" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing rcu_nocbs=1-N!" >&2; exit 1; }
 grep -q "irqaffinity=0" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing irqaffinity=0!" >&2; exit 1; }
+if grep -q "nohz_full=1-63" "$STAGE_GRUB"; then
+    echo "[qemu-test] FAIL: grub.cfg still contains nohz_full=1-63 (rejected by Linux 7.0 on <64T CPUs)!" >&2
+    exit 1
+fi
 if grep -Eq "isolcpus=.*,domain" "$STAGE_GRUB"; then
     echo "[qemu-test] FAIL: grub.cfg still contains isolcpus=...,domain!" >&2
     exit 1
 fi
-echo "[qemu-test] PASS: Staged grub.cfg verified (nohz_full=1-63 + irqaffinity=0, zero isolcpus domain trap)"
+echo "[qemu-test] PASS: Staged grub.cfg verified (nohz_full=1-N + rcu_nocbs=1-N + irqaffinity=0, zero isolcpus domain trap)"
 
 # 0b. Verify standalone BOOTX64.EFI has --disable-shim-lock (OBJ_TYPE_DISABLE_SHIM_LOCK=6) and NO broken 'set prefix=($root)' override!
 STAGE_EFI="$DIST_DIR/usb-boot-files/EFI/BOOT/BOOTX64.EFI"
@@ -61,17 +66,25 @@ mkfs.fat -F 32 -n "UVDATA" "$UVDATA_DISK" >/dev/null
 SERIAL_LOG="$WORK/qemu_serial.log"
 echo "[qemu-test] Booting Undervolty USB (Linux $(basename "$VMLINUZ") + RAM initramfs + undervolty_smu.ko)..."
 
-ACCEL_ARG="-machine accel=kvm:tcg"
+# Prefer KVM when usable; otherwise force deterministic single-threaded TCG to avoid QEMU MTTCG's
+# x86 text_poke_bp (int3) TB-cache race on Linux 7.0 SMP boots!
+if python3 -c 'import fcntl, os; fd=os.open("/dev/kvm", os.O_RDWR); fcntl.ioctl(fd, 0xAE00); os.close(fd)' 2>/dev/null; then
+    ACCEL_ARG="-accel kvm"
+    SB_MACHINE_ARG="-machine q35,smm=on -accel kvm"
+else
+    ACCEL_ARG="-accel tcg,thread=single"
+    SB_MACHINE_ARG="-machine q35,smm=on -accel tcg,thread=single"
+fi
 
 timeout 240 qemu-system-x86_64 \
     $ACCEL_ARG \
     -m 2048M \
-    -smp 2 \
+    -smp 4 \
     -nographic \
     -no-reboot \
     -kernel "$VMLINUZ" \
     -initrd "$INITRD" \
-    -append "console=ttyS0,115200n8 panic=1 modprobe.blacklist=nvme undervolty.sim=1 undervolty.autotest=1" \
+    -append "console=ttyS0,115200n8 panic=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-N rcu_nocbs=1-N undervolty.sim=1 undervolty.autotest=1" \
     -drive file="$DUMMY_NVME",if=none,id=nvme0,format=raw \
     -device nvme,drive=nvme0,serial=WINSSD001 \
     -device qemu-xhci,id=xhci \
@@ -130,13 +143,18 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     # then update grub.cfg to default=2 timeout=1 for unattended UEFI boot autotest
     P1_OFF=$(( 1024 * 1024 ))
     mtype -i "${UEFI_IMG}@@${P1_OFF}" ::/boot/grub/grub.cfg > "$WORK/img_grub.cfg"
-    grep -q "nohz_full=1-63" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing nohz_full=1-63!" >&2; exit 1; }
+    grep -q "nohz_full=1-N" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing nohz_full=1-N!" >&2; exit 1; }
+    grep -q "rcu_nocbs=1-N" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing rcu_nocbs=1-N!" >&2; exit 1; }
     grep -q "irqaffinity=0" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing irqaffinity=0!" >&2; exit 1; }
+    if grep -q "nohz_full=1-63" "$WORK/img_grub.cfg"; then
+        echo "[qemu-test] FAIL: IMG grub.cfg still contains nohz_full=1-63!" >&2
+        exit 1
+    fi
     if grep -Eq "isolcpus=.*,domain" "$WORK/img_grub.cfg"; then
         echo "[qemu-test] FAIL: IMG grub.cfg still contains isolcpus=...,domain!" >&2
         exit 1
     fi
-    echo "[qemu-test] PASS: Dual-partition IMG UVBOOT grub.cfg verified (nohz_full=1-63 + irqaffinity=0, no isolcpus domain)"
+    echo "[qemu-test] PASS: Dual-partition IMG UVBOOT grub.cfg verified (nohz_full=1-N + rcu_nocbs=1-N + irqaffinity=0, no isolcpus domain)"
     sed 's/^set default=0/set default=2/; s/^set timeout=4/set timeout=1/' "$WORK/img_grub.cfg" > "$WORK/uefi_grub.cfg"
     mcopy -o -i "${UEFI_IMG}@@${P1_OFF}" "$WORK/uefi_grub.cfg" ::/boot/grub/grub.cfg
 
@@ -151,7 +169,7 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     timeout 240 qemu-system-x86_64 \
         $ACCEL_ARG \
         -m 2048M \
-        -smp 2 \
+        -smp 4 \
         -nographic \
         -no-reboot \
         "${UEFI_BIOS_ARGS[@]}" \
@@ -190,9 +208,9 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
         UEFI_SB_LOG="$WORK/qemu_uefi_secboot_firmware.log"
         cp "$OVMF_VARS" "$UEFI_SB_VARS"
         timeout 240 qemu-system-x86_64 \
-            -machine q35,smm=on,accel=kvm:tcg \
+            $SB_MACHINE_ARG \
             -m 2048M \
-            -smp 2 \
+            -smp 4 \
             -nographic \
             -no-reboot \
             -global driver=cfi.pflash01,property=secure,value=on \
