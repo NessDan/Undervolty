@@ -146,6 +146,7 @@ static bool find_vcache_sysfs(char *out, size_t out_len)
 {
 	static const char *const patterns[] = {
 		"/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_x3d_mode",
+		"/sys/bus/platform/drivers/amd_3d_vcache/*/amd_x3d_mode",
 		"/sys/devices/platform/AMDI0101:*/amd_x3d_mode",
 		"/sys/bus/platform/devices/AMDI0101:*/amd_x3d_mode",
 		"/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_3d_vcache_mode",
@@ -1121,15 +1122,22 @@ static int cmd_stretch(int fd, int argc, char **argv)
 		return 2;
 	}
 
-	/* If a late P-state FID step happened right at warmup end, spin 4 ms more and re-sample once */
-	if (with_load && req.reported_khz > 0U &&
-	    (uint64_t)req.effective_khz * 100ULL < (uint64_t)req.reported_khz * 88ULL) {
+	/* If a transient mid-FID step / SMI caused stretch_ppm < 996500, spin 4 ms more and re-sample once */
+	if (with_load && req.status == 0 && req.stretch_ppm < 996500U) {
+		struct uv_stretch_req retry_req;
 		double warm_sink = 0.0;
 		uint64_t t_warm = now_mono_ns();
 
 		while ((now_mono_ns() - t_warm) < 4000000ULL)
 			(void)deterministic_work_block(0x55AA7733ULL, 1024, &warm_sink);
-		(void)ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req);
+		memset(&retry_req, 0, sizeof(retry_req));
+		retry_req.cpu = req.cpu;
+		retry_req.window_us = req.window_us;
+		retry_req.flags = req.flags;
+		if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &retry_req) == 0 &&
+		    retry_req.status == 0 &&
+		    retry_req.stretch_ppm > req.stretch_ppm)
+			req = retry_req;
 	}
 
 	double stretch_ratio = req.stretch_ppm / 1000000.0;
@@ -1764,10 +1772,14 @@ static int cmd_pulse(int fd, int argc, char **argv)
 	memset(&topo, 0, sizeof(topo));
 	if (fd >= 0) ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);
 
+	bool cliff_mode = (!strcmp(mode, "cliff") || core < 0);
 	struct uv_smca_req smca;
 	uint32_t smca_before = 0, smca_after = 0;
 	if (fd >= 0) {
 		memset(&smca, 0, sizeof(smca));
+		/* Single-core pulse must not wake idle CO=0 C6 cores with an all-CPU SMCA IPI sweep */
+		if (!cliff_mode)
+			smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;
 		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0) smca_before = smca.event_count;
 	}
 
@@ -1776,11 +1788,12 @@ static int cmd_pulse(int fd, int argc, char **argv)
 	bool checksum_ok = true;
 	uint64_t bursts = 0;
 	bool used_mwaitx = false;
+	uint32_t sweep_smca_errors = 0;
 	int failed_cores[UV_MAX_CORES];
 	uint32_t failed_core_cnt = 0;
 	bool unlock_cppc = (fd >= 0 && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL));
 
-	if (!strcmp(mode, "cliff") || core < 0) {
+	if (cliff_mode) {
 		uint32_t n = topo.count > 0 ? topo.count : (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
 		if (n > 64) n = 64;
 		if (unlock_cppc)
@@ -1841,7 +1854,11 @@ static int cmd_pulse(int fd, int argc, char **argv)
 				if (ioctl(fd, UV_IOC_MWAITX_SWEEP, &mw) == 0) {
 					bursts += mw.bursts_completed;
 					if (mw.used_mwaitx) used_mwaitx = true;
-					if (!mw.checksum_ok || mw.smca_errors_during > smca_before) {
+					if (mw.smca_errors_during > 0U) {
+						sweep_smca_errors += mw.smca_errors_during;
+						break;
+					}
+					if (!mw.checksum_ok) {
 						checksum_ok = false;
 						break;
 					}
@@ -1854,15 +1871,19 @@ static int cmd_pulse(int fd, int argc, char **argv)
 			bursts++;
 			usleep(500);
 		}
-		if (!checksum_ok && core >= 0)
+		if ((!checksum_ok || sweep_smca_errors > 0U) && core >= 0)
 			failed_cores[failed_core_cnt++] = core;
 	}
 
 	if (fd >= 0) {
 		memset(&smca, 0, sizeof(smca));
+		if (!cliff_mode)
+			smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;
 		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0) smca_after = smca.event_count;
 	}
 	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
+	if (sweep_smca_errors > new_smca)
+		new_smca = sweep_smca_errors;
 	bool passed = checksum_ok && (new_smca == 0U);
 
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"bursts\":%" PRIu64 ","

@@ -551,7 +551,7 @@ YCRUNCHER_ERROR_RE = re.compile(
 )
 
 MPRIME_ERROR_RE = re.compile(
-    r"FATAL ERROR|ROUNDING|HARDWARE FAILURE|ILLEGAL SUMOUT|Possible hardware failure|"
+    r"FATAL ERROR|ROUNDING|HARDWARE\s+(?:FAILURE|ERROR)|ILLEGAL SUMOUT|Possible hardware (?:failure|error)|"
     r"\b[1-9]\d*\s+errors?\b",
     re.I,
 )
@@ -595,7 +595,7 @@ def decode_smca_ipid(ipid_val: int) -> Tuple[int, int, str]:
         0x005: "PB",
         0x018: "NBIO",
         0x046: "PCIE",
-        0x0FF: "PIE",
+        0x0FF: "PSP",
     }
     return hwid, mcatype, uncore_map.get(hwid, f"HW{hwid:03X}")
 
@@ -649,12 +649,21 @@ def parse_dmesg_mce_events(
         apic_val: Optional[int] = None
 
         j = i + 1
-        while j < len(lines) and j <= i + 4:
+        last_mce_line = i
+        while j < len(lines) and j <= i + 8:
             nxt = lines[j]
             if DMESG_MCE_HDR_RE.search(nxt):
                 break
-            if "mce:" not in nxt.lower() and "hardware error" not in nxt.lower():
-                break
+            nxt_low = nxt.lower()
+            is_mce_line = ("mce:" in nxt_low) or ("hardware error" in nxt_low)
+            is_cont_reg_line = bool(
+                re.search(r"\b(?:ADDR|SYND|IPID|MISC|TSC)\s+(?:0x)?[0-9a-fA-F]+\b", nxt, re.I)
+            )
+            if not (is_mce_line or is_cont_reg_line):
+                # Skip unrelated interleaved SMP boot log lines (e.g. smpboot/acpi) instead of truncating IPID/APIC!
+                j += 1
+                continue
+            last_mce_line = j
             ma = re.search(r"\bADDR\s+(?:0x)?([0-9a-fA-F]+)\b", nxt, re.I)
             if ma:
                 addr_val = int(ma.group(1), 16)
@@ -668,8 +677,10 @@ def parse_dmesg_mce_events(
             if mp:
                 apic_val = int(mp.group(1), 16)
             j += 1
+            if "processor " in nxt_low and mp is not None:
+                break
 
-        i = j
+        i = max(i + 1, last_mce_line + 1)
 
         # Require MCi_STATUS VAL bit (bit 63)
         if not (status_val & (1 << 63)):
@@ -1193,6 +1204,7 @@ class HardwareBackend:
         self._needs_cppc_boost_unlock: bool = False
         self._hwmon_temp_path: Optional[str] = None
         self._hwmon_checked: bool = False
+        self._hwmon_next_check_mono: float = 0.0
         self.stress_bins = find_stress_binaries()
         self.watchdog: Optional[HardwareWatchdog] = None
         self._active_c0_scope: Optional[C0WarmHandoffScope] = None
@@ -1211,11 +1223,18 @@ class HardwareBackend:
         """Read Tctl directly from /sys/class/hwmon/hwmon*/temp1_input (k10temp/zenpower)
         for zero-fork 2 Hz thermal polling, falling back cleanly to self.telemetry()."""
         hwmon_path = getattr(self, "_hwmon_temp_path", None)
-        if hwmon_path is None and type(self).telemetry is HardwareBackend.telemetry:
-            if not getattr(self, "_hwmon_checked", False):
+        telemetry_unmocked = (
+            "telemetry" not in self.__dict__
+            and type(self).telemetry is HardwareBackend.telemetry
+        )
+        if hwmon_path is None and telemetry_unmocked:
+            now_m = time.monotonic()
+            next_m = float(getattr(self, "_hwmon_next_check_mono", 0.0) or 0.0)
+            if (not getattr(self, "_hwmon_checked", False)) or (next_m > 0.0 and now_m >= next_m):
                 self._hwmon_checked = True
                 hwmon_path = find_k10temp_hwmon_path()
                 self._hwmon_temp_path = hwmon_path
+                self._hwmon_next_check_mono = 0.0 if hwmon_path else (now_m + 30.0)
         if hwmon_path:
             try:
                 with open(hwmon_path, "r", encoding="utf-8") as f:
@@ -1776,6 +1795,7 @@ class HardwareBackend:
         terminated_by_us = False
         over_polls = 0
         last_results_sig: Tuple[int, int] = (-1, -1)
+        out_scan_offset = 0
         abort_temp_c = float(max_temp_c) + float(getattr(self, "thermal_abort_margin_c", EMERGENCY_THERMAL_ABORT_MARGIN_C))
         req_polls = max(2, int(getattr(self, "thermal_abort_polls", THERMAL_ABORT_CONSECUTIVE_POLLS)))
         rearm_before_exit_sec: Optional[float] = (
@@ -1827,6 +1847,22 @@ class HardwareBackend:
                                 proc.terminate()
                                 break
                     except OSError:
+                        pass
+                if engine == "mprime" and not early_calc_abort:
+                    try:
+                        fd_out = out_f.fileno()
+                        cur_sz = os.fstat(fd_out).st_size
+                        if cur_sz > out_scan_offset:
+                            read_from = max(0, out_scan_offset - 64)
+                            chunk_b = os.pread(fd_out, min(65536, cur_sz - read_from), read_from)
+                            out_scan_offset = read_from + len(chunk_b)
+                            if chunk_b and MPRIME_ERROR_RE.search(chunk_b.decode("utf-8", errors="replace")):
+                                early_calc_abort = True
+                                if c0_scope is not None and c0_scope.paused:
+                                    c0_scope.resume(settle_ms=20)
+                                proc.terminate()
+                                break
+                    except (OSError, AttributeError):
                         pass
                 elapsed_now = time.monotonic() - t0
                 if (

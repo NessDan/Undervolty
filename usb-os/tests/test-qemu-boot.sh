@@ -21,8 +21,8 @@ STAGE_GRUB="$DIST_DIR/usb-boot-files/boot/grub/grub.cfg"
 grep -q "nohz_full=1-N" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing nohz_full=1-N!" >&2; exit 1; }
 grep -q "rcu_nocbs=1-N" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing rcu_nocbs=1-N!" >&2; exit 1; }
 grep -q "irqaffinity=0" "$STAGE_GRUB" || { echo "[qemu-test] FAIL: grub.cfg missing irqaffinity=0!" >&2; exit 1; }
-if grep -q "nohz_full=1-63" "$STAGE_GRUB"; then
-    echo "[qemu-test] FAIL: grub.cfg still contains nohz_full=1-63 (rejected by Linux 7.0 on <64T CPUs)!" >&2
+if grep -Eq "nohz_full=1-63|rcu_nocbs=1-63" "$STAGE_GRUB"; then
+    echo "[qemu-test] FAIL: grub.cfg still contains nohz_full=1-63 or rcu_nocbs=1-63 (rejected by Linux 7.0 on <64T CPUs)!" >&2
     exit 1
 fi
 if grep -Eq "isolcpus=.*,domain" "$STAGE_GRUB"; then
@@ -146,8 +146,8 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     grep -q "nohz_full=1-N" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing nohz_full=1-N!" >&2; exit 1; }
     grep -q "rcu_nocbs=1-N" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing rcu_nocbs=1-N!" >&2; exit 1; }
     grep -q "irqaffinity=0" "$WORK/img_grub.cfg" || { echo "[qemu-test] FAIL: IMG grub.cfg missing irqaffinity=0!" >&2; exit 1; }
-    if grep -q "nohz_full=1-63" "$WORK/img_grub.cfg"; then
-        echo "[qemu-test] FAIL: IMG grub.cfg still contains nohz_full=1-63!" >&2
+    if grep -Eq "nohz_full=1-63|rcu_nocbs=1-63" "$WORK/img_grub.cfg"; then
+        echo "[qemu-test] FAIL: IMG grub.cfg still contains nohz_full=1-63 or rcu_nocbs=1-63!" >&2
         exit 1
     fi
     if grep -Eq "isolcpus=.*,domain" "$WORK/img_grub.cfg"; then

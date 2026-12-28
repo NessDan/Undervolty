@@ -1274,12 +1274,15 @@ class UndervoltyOrchestrator:
             else 0
         )
         multi_active_co = active_co_cores >= 2
+        is_cs_marker = (phase == "Phase5_CombinedValidation" and bool(extra.get("curveShaperTier")))
+        is_phase0_marker = (phase == "Phase0_Baseline")
 
         # Promote single-core SMCA/dmesg MCE attribution to exact core blame; when multiple COs
         # are simultaneously active (Phase 5/6), prefer hardware core-private SMCA/dmesg over heuristic marker.core!
+        # NEVER promote onto Curve Shaper or Phase 0 stock baseline markers (their offset is CS delta / 0, not per-core CO!).
         smca_attributed_boot = False
         orig_marker_core: Optional[int] = None
-        if smca_core is not None and str(smca_core) in cores_map:
+        if (not is_cs_marker) and (not is_phase0_marker) and smca_core is not None and str(smca_core) in cores_map:
             if core is None:
                 core = int(smca_core)
                 smca_attributed_boot = True
@@ -1287,7 +1290,7 @@ class UndervoltyOrchestrator:
                 orig_marker_core = int(core)
                 core = int(smca_core)
                 smca_attributed_boot = True
-        elif core is None and len(subset_cores) == 1:
+        elif (not is_cs_marker) and (not is_phase0_marker) and core is None and len(subset_cores) == 1:
             core = subset_cores[0]
 
         if core is not None and raw_co_map is not None:
@@ -1315,7 +1318,7 @@ class UndervoltyOrchestrator:
         }
         if co_fp:
             event["coFingerprint"] = co_fp
-        if smca_attributed_boot and smca_attr.get("summary"):
+        if smca_attr.get("summary"):
             event["smcaSummary"] = smca_attr["summary"]
         if orig_marker_core is not None:
             event["heuristicMarkerCore"] = orig_marker_core
@@ -1412,33 +1415,7 @@ class UndervoltyOrchestrator:
                         c["discoveredFinalCo"] = new_v
                         c["finalRecommendedCo"] = new_v
                     self.state.pop("pendingBisect", None)
-        elif core is not None and str(core) in cores_map:
-            c = cores_map[str(core)]
-            c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
-            eff_off = offset
-            if eff_off is None:
-                if phase == "Phase5_CombinedValidation":
-                    eff_off = c.get("combinedLimit") if c.get("combinedLimit") is not None else c.get("deepIsolatedLimit", 0)
-                elif phase == "Phase4_DeepIsolated":
-                    eff_off = c.get("deepIsolatedLimit", 0)
-            if eff_off is not None and int(eff_off) not in c.get("failedOffsets", []):
-                c.setdefault("failedOffsets", []).append(int(eff_off))
-            # Apply adaptive backoff; if offset is ALREADY at or above co_max (+5), mark > co_max so we NEVER bootloop!
-            backoff = min(6, 2 + c["hardCrashes"])
-            if eff_off is not None:
-                safe_ceil = (self.co_max + 1) if int(eff_off) >= self.co_max else min(self.co_max, int(eff_off) + backoff)
-                if phase == "Phase4_DeepIsolated":
-                    c["deepIsolatedLimit"] = safe_ceil
-                elif phase == "Phase2_BinarySearch":
-                    c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
-                elif phase == "Phase5_CombinedValidation":
-                    c["combinedLimit"] = min(self.co_max, max(int(eff_off) + 2, safe_ceil)) if int(eff_off) < self.co_max else (self.co_max + 1)
-                    if c["combinedLimit"] > self.co_max:
-                        self.state["phase5Exhausted"] = True
-                    if workload == "bisect_probe" or isinstance(self.state.get("pendingBisect"), dict):
-                        self._mark_bisect_resolved_crashes("Phase5_CombinedValidation", int(core))
-            self.state.pop("pendingBisect", None)
-        elif phase == "Phase5_CombinedValidation" and extra.get("curveShaperTier"):
+        elif is_cs_marker:
             tier = str(extra.get("curveShaperTier") or "").lower()
             cs_obj = self.state.setdefault("curveShaper", {})
             cs_obj["done"] = True
@@ -1468,7 +1445,37 @@ class UndervoltyOrchestrator:
                 cs_obj["spec"] = ""
                 cs_obj["skippedReason"] = "Backed off after Curve Shaper med hard crash"
             self.state.pop("pendingBisect", None)
+        elif is_phase0_marker:
+            self.state.pop("pendingBisect", None)
+        elif core is not None and str(core) in cores_map:
+            c = cores_map[str(core)]
+            c["hardCrashes"] = int(c.get("hardCrashes", 0)) + 1
+            eff_off = offset
+            if eff_off is None:
+                if phase == "Phase5_CombinedValidation":
+                    eff_off = c.get("combinedLimit") if c.get("combinedLimit") is not None else c.get("deepIsolatedLimit", 0)
+                elif phase == "Phase4_DeepIsolated":
+                    eff_off = c.get("deepIsolatedLimit", 0)
+            if eff_off is not None and int(eff_off) not in c.get("failedOffsets", []):
+                c.setdefault("failedOffsets", []).append(int(eff_off))
+            # Apply adaptive backoff; if offset is ALREADY at or above co_max (+5), mark > co_max so we NEVER bootloop!
+            backoff = min(6, 2 + c["hardCrashes"])
+            if eff_off is not None:
+                safe_ceil = (self.co_max + 1) if int(eff_off) >= self.co_max else min(self.co_max, int(eff_off) + backoff)
+                if phase == "Phase4_DeepIsolated":
+                    c["deepIsolatedLimit"] = safe_ceil
+                elif phase == "Phase2_BinarySearch":
+                    c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
+                elif phase == "Phase5_CombinedValidation":
+                    self.state["phase5CombinedDone"] = False
+                    c["combinedLimit"] = min(self.co_max, max(int(eff_off) + 2, safe_ceil)) if int(eff_off) < self.co_max else (self.co_max + 1)
+                    if c["combinedLimit"] > self.co_max:
+                        self.state["phase5Exhausted"] = True
+                    if workload == "bisect_probe" or isinstance(self.state.get("pendingBisect"), dict):
+                        self._mark_bisect_resolved_crashes("Phase5_CombinedValidation", int(core))
+            self.state.pop("pendingBisect", None)
         elif phase == "Phase5_CombinedValidation":
+            self.state["phase5CombinedDone"] = False
             # Phase 5 multi-core hard crash (all-core, CCD subset, or bisect subset):
             # narrow via pendingBisect so ONLY the culprit core/CCD backs off!
             co_map_src = raw_co_map or {}
@@ -2230,16 +2237,20 @@ class UndervoltyOrchestrator:
             peak_ops = 0.0
             peak_eff_mhz = 0.0
             base_sppm = 1_000_000
-            best_no_stretch_co = 0
+            best_no_stretch_co = rough if rough > 0 else 0
             stretch_confirmed = False
 
-            # Sample from 0 down to rough in steps of 5 (plus exact rough)
-            points = list(range(0, rough - 1, -5)) if rough < 0 else [0]
-            if rough not in points:
-                points.append(rough)
+            # Sample from 0 down to rough in steps of 5 (plus exact rough);
+            # if rough > 0 (core failed stock CO=0 in Phase 2), sample ONLY [rough] so we never touch unstable CO=0!
+            if rough > 0:
+                points = [rough]
+            else:
+                points = list(range(0, rough - 1, -5)) if rough < 0 else [0]
+                if rough not in points:
+                    points.append(rough)
 
             with self.backend.c0_warm_handoff(os_cpus) as c0_scope:
-                for co in points:
+                for pt_idx, co in enumerate(points):
                     self.check_control_commands()
                     self.backend.isolate_co(core_idx, co)
                     c0_scope.pause()
@@ -2259,22 +2270,24 @@ class UndervoltyOrchestrator:
                             peak_ops = ops
                         if eff_mhz > peak_eff_mhz:
                             peak_eff_mhz = eff_mhz
-                        if co == 0:
+                        if pt_idx == 0:
                             base_sppm = sppm
                             stretched = False
                         else:
                             ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
                             eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
                             rel_floor_ppm = min(self.stretch_min_ppm, max(0, base_sppm - 3500))
-                            # Confirm transient ppm-only stretch once before locking the monotonic knee
-                            if sppm < rel_floor_ppm and ops_drop_pct < 1.5 and eff_drop_pct < 1.0:
+                            # Confirm transient stretch/effectiveMhz dip once when full benchmark throughput (ops) is healthy;
+                            # both sppm and eff_mhz come from the SAME 250us snapshot so eff_drop_pct >= 1.0% MUST still retry!
+                            if ops_drop_pct < 1.5 and (sppm < rel_floor_ppm or eff_drop_pct >= 1.0):
                                 st_conf = self.backend.stretch(core=core_idx, window_us=250)
                                 if st_conf.get("ok") and st_conf.get("stretchPpm") is not None:
                                     sppm_conf = int(st_conf["stretchPpm"])
-                                    if sppm_conf > sppm:
+                                    eff_conf = float(st_conf.get("effectiveMhz") or 0.0)
+                                    if sppm_conf > sppm or (sppm_conf >= sppm and eff_conf > eff_mhz):
                                         sppm = sppm_conf
-                                        if st_conf.get("effectiveMhz"):
-                                            eff_mhz = float(st_conf["effectiveMhz"])
+                                        if eff_conf > 0.0:
+                                            eff_mhz = eff_conf
                                             if eff_mhz > peak_eff_mhz:
                                                 peak_eff_mhz = eff_mhz
                                             eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
@@ -2509,9 +2522,9 @@ class UndervoltyOrchestrator:
         sub_sec = 0.2 if self.profile_name == "SelfTest" else max(10.0, min(35.0, comb_sec * 0.25))
         rot_sec = 0.15 if self.profile_name == "SelfTest" else max(8.0, min(30.0, comb_sec * 0.15))
 
-        combined_passed = False
+        combined_passed = bool(self.state.get("phase5CombinedDone")) and (not self.state.get("phase5Exhausted"))
         last_comb_reason = "HARD_CRASH_AT_CO_MAX" if self.state.get("phase5Exhausted") else "ERROR"
-        max_comb_attempts = 0 if self.state.get("phase5Exhausted") else max(24, len(cores) * 3)
+        max_comb_attempts = 0 if (combined_passed or self.state.get("phase5Exhausted")) else max(24, len(cores) * 3)
         killer_stage: Optional[str] = None
         killer_core: Optional[int] = None
         killer_subset: Optional[List[int]] = None
@@ -2696,6 +2709,7 @@ class UndervoltyOrchestrator:
                 f"Combined all-core validation failed to stabilize ({last_comb_reason}).",
             )
 
+        self.state["phase5CombinedDone"] = True
         _sync_p5_limits()
         self.save_state()
 

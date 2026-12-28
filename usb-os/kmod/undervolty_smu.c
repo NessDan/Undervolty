@@ -236,6 +236,7 @@ struct uv_driver_ctx {
 	struct uv_smca_event mce_ring[UV_MAX_SMCA_EVENTS];
 	u32 mce_ring_head;
 	u32 mce_ring_count;
+	u64 mce_ring_seq;
 	bool mce_nb_registered;
 };
 
@@ -1191,10 +1192,17 @@ static void sample_stretch_on_cpu(void *info)
 	}
 
 	/*
-	 * Retry once if hardware PLL stepped CurCpuFid mid-window (pll_khz0 != pll_khz1),
+	 * Retry up to 2 times if hardware PLL stepped CurCpuFid mid-window (pll_khz0 != pll_khz1),
 	 * which otherwise creates .5 MHz PLL averages and false 0.5-1.2% stretch readings.
 	 */
-	for (attempt = 0; attempt < 2; attempt++) {
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt > 0 && with_load) {
+			u64 settle_start = rdtsc_ordered();
+			u64 settle_ticks = div_u64((u64)base_khz * 15U, 1000U);
+
+			while ((rdtsc_ordered() - settle_start) < settle_ticks)
+				sink ^= ring0_micro_alu_burst(32);
+		}
 		pll_khz0 = read_amd_pll_khz_local();
 		ns0 = ktime_get_raw_ns();
 		t0 = rdtsc_ordered();
@@ -1315,7 +1323,8 @@ static void scan_smca_on_cpu(void *info);
 
 struct uv_mwaitx_work {
 	struct uv_mwaitx_req *req;
-	struct uv_smca_cpu_scan *local_scan;
+	struct uv_smca_cpu_scan *pre_scan;
+	struct uv_smca_cpu_scan *post_scan;
 	bool use_mwaitx;
 };
 
@@ -1337,9 +1346,14 @@ static long run_mwaitx_sweep_on_cpu(void *info)
 	u64 acc = 0xA5A55A5AF0F00F0FULL;
 	u64 exp = 0xA5A55A5AF0F00F0FULL;
 	u64 bursts = 0;
-	u64 ns0 = ktime_get_raw_ns();
+	u64 ns0;
 	u32 us, k;
 
+	/* Pre-sweep local SMCA snapshot on target CPU ONLY (zero cross-CPU IPIs!) */
+	if (w->pre_scan)
+		scan_smca_on_cpu(w->pre_scan);
+
+	ns0 = ktime_get_raw_ns();
 	for (us = min_us; us <= max_us; us += step_us) {
 		u64 ticks64 = div_u64((u64)khz * us, 1000U);
 		u32 ticks32 = (ticks64 > 0x7FFFFFFFULL) ? 0x7FFFFFFFU : (u32)max_t(u64, ticks64, 1000ULL);
@@ -1373,9 +1387,9 @@ static long run_mwaitx_sweep_on_cpu(void *info)
 	r->elapsed_ns = ktime_get_raw_ns() - ns0;
 	r->status = 0;
 
-	/* Scan ONLY this local target CPU's SMCA banks directly (zero cross-CPU IPIs!) */
-	if (w->local_scan)
-		scan_smca_on_cpu(w->local_scan);
+	/* Post-sweep local SMCA snapshot on target CPU ONLY (zero cross-CPU IPIs!) */
+	if (w->post_scan)
+		scan_smca_on_cpu(w->post_scan);
 	return 0;
 }
 
@@ -1410,7 +1424,7 @@ static void decode_smca_bank_name(u32 hwid, u32 mcatype, char out[16])
 	case 0x005: strscpy(out, "PB", 16); return;
 	case 0x018: strscpy(out, "NBIO", 16); return;
 	case 0x046: strscpy(out, "PCIE", 16); return;
-	case 0x0FF: strscpy(out, "PIE", 16); return;
+	case 0x0FF: strscpy(out, "PSP", 16); return;
 	default:    snprintf(out, 16, "HW%03X", hwid & 0xFFFU); return;
 	}
 }
@@ -1497,6 +1511,7 @@ static int uv_mce_decode_cb(struct notifier_block *nb, unsigned long val, void *
 	ctx->mce_ring_head = (ctx->mce_ring_head + 1U) % UV_MAX_SMCA_EVENTS;
 	if (ctx->mce_ring_count < UV_MAX_SMCA_EVENTS)
 		ctx->mce_ring_count++;
+	ctx->mce_ring_seq++;
 	spin_unlock_irqrestore(&ctx->mce_ring_lock, flags);
 
 	/* ALWAYS return NOTIFY_OK so Linux's own MCE/EDAC decoders still run */
@@ -2270,9 +2285,10 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case UV_IOC_MWAITX_SWEEP: {
 		struct uv_mwaitx_req req;
 		struct uv_mwaitx_work work;
-		struct uv_smca_cpu_scan *local_scan = NULL;
-		struct uv_smca_req *smca_post;
-		u32 target_cpu, j;
+		struct uv_smca_cpu_scan *scans = NULL;
+		unsigned long irq_flags;
+		u64 seq_before = 0, seq_after = 0;
+		u32 target_cpu, j, k, new_ring = 0, new_local = 0;
 		long wrc;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
@@ -2289,45 +2305,67 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EINVAL;
 
 		if (!ctx->sim_active) {
-			local_scan = kzalloc(sizeof(*local_scan), GFP_KERNEL);
-			if (local_scan) {
-				local_scan->cpu = target_cpu;
-				local_scan->clear = 0;
+			scans = kcalloc(2, sizeof(*scans), GFP_KERNEL);
+			if (scans) {
+				scans[0].cpu = target_cpu;
+				scans[0].clear = 0;
+				scans[1].cpu = target_cpu;
+				scans[1].clear = 0;
 			}
+			spin_lock_irqsave(&ctx->mce_ring_lock, irq_flags);
+			seq_before = ctx->mce_ring_seq;
+			spin_unlock_irqrestore(&ctx->mce_ring_lock, irq_flags);
 		}
 
 		work.req = &req;
-		work.local_scan = local_scan;
+		work.pre_scan = scans ? &scans[0] : NULL;
+		work.post_scan = scans ? &scans[1] : NULL;
 		work.use_mwaitx = (!ctx->sim_active && ctx->mwaitx_supported);
 
 		/* Run in process context on exact target CPU under cpus_read_lock() (portable across Linux 6.x & 7.0+) */
 		cpus_read_lock();
 		if (!cpu_online((int)target_cpu)) {
 			cpus_read_unlock();
-			kfree(local_scan);
+			kfree(scans);
 			return -ENODEV;
 		}
 		wrc = work_on_cpu((int)target_cpu, run_mwaitx_sweep_on_cpu, &work);
 		cpus_read_unlock();
 		if (wrc < 0) {
-			kfree(local_scan);
+			kfree(scans);
 			return (int)wrc;
 		}
 
-		/* Merge buffered MCE decode-chain events + target_cpu local scan with ZERO cross-CPU IPIs */
-		smca_post = kzalloc(sizeof(*smca_post), GFP_KERNEL);
-		if (smca_post) {
-			smca_post->flags = UV_SMCA_FLAG_BUFFERED_ONLY;
-			if (poll_all_smca(ctx, smca_post) == 0) {
-				if (local_scan) {
-					for (j = 0; j < local_scan->count; j++)
-						smca_req_append_unique(smca_post, &local_scan->events[j]);
+		/* Report ONLY new MCE/SMCA errors during this sweep (zero cross-CPU IPIs, immune to stale/full ring!) */
+		if (ctx->sim_active) {
+			mutex_lock(&ctx->lock);
+			req.smca_errors_during = ctx->sim_injected_smca_bank ? 1U : 0U;
+			mutex_unlock(&ctx->lock);
+		} else {
+			spin_lock_irqsave(&ctx->mce_ring_lock, irq_flags);
+			seq_after = ctx->mce_ring_seq;
+			spin_unlock_irqrestore(&ctx->mce_ring_lock, irq_flags);
+
+			if (seq_after > seq_before)
+				new_ring = (u32)min_t(u64, seq_after - seq_before, (u64)U32_MAX);
+
+			if (scans) {
+				for (j = 0; j < scans[1].count; j++) {
+					bool existed = false;
+
+					for (k = 0; k < scans[0].count; k++) {
+						if (smca_event_same(&scans[1].events[j], &scans[0].events[k])) {
+							existed = true;
+							break;
+						}
+					}
+					if (!existed)
+						new_local++;
 				}
-				req.smca_errors_during = smca_post->event_count;
 			}
-			kfree(smca_post);
+			req.smca_errors_during = max(new_ring, new_local);
 		}
-		kfree(local_scan);
+		kfree(scans);
 
 		if (copy_to_user(argp, &req, sizeof(req)))
 			return -EFAULT;

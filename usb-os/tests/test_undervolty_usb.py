@@ -3007,23 +3007,30 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
         self.assertIn("return NOTIFY_OK;", smu_c)
         self.assertNotIn("NOTIFY_STOP", smu_c)
         self.assertIn("case 0x0010: strscpy(out, \"LS\", 16); return;", smu_c)
+        self.assertIn("case 0x0FF: strscpy(out, \"PSP\", 16); return;", smu_c)
         self.assertIn("if (mcatype == 0x0001)", smu_c)
-        self.assertIn("scan_smca_on_cpu(w->local_scan)", smu_c)
-        self.assertIn("smca_post->flags = UV_SMCA_FLAG_BUFFERED_ONLY;", smu_c)
+        self.assertIn("ctx->mce_ring_seq++;", smu_c)
+        self.assertIn("scan_smca_on_cpu(w->pre_scan)", smu_c)
+        self.assertIn("scan_smca_on_cpu(w->post_scan)", smu_c)
+        self.assertIn("req.smca_errors_during = max(new_ring, new_local);", smu_c)
         self.assertIn("if (w->sim || !pll_khz0 || !pll_khz1 || pll_khz0 == pll_khz1)", smu_c)
 
-        # amd_x3d_mode must be searched BEFORE legacy amd_3d_vcache_mode; boost=1 enabled; buffered telemetry & bench retry
+        # amd_x3d_mode must be searched BEFORE legacy amd_3d_vcache_mode; boost=1 enabled; buffered telemetry/pulse & stretch/bench retry
         self.assertLess(hwctl_c.index("amd_x3d_mode"), hwctl_c.index("amd_3d_vcache_mode"))
+        self.assertIn("/sys/bus/platform/drivers/amd_3d_vcache/*/amd_x3d_mode", hwctl_c)
         self.assertIn("/sys/devices/system/cpu/cpufreq/boost", hwctl_c)
         self.assertIn("/sys/devices/system/cpu/cpu%ld/cpufreq/boost", hwctl_c)
         self.assertIn("smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;", hwctl_c)
+        self.assertIn("if (mw.smca_errors_during > 0U)", hwctl_c)
         self.assertIn("--buffered-only", hwctl_c)
         self.assertIn("st_req.stretch_ppm < 996500U", hwctl_c)
+        self.assertIn("req.stretch_ppm < 996500U", hwctl_c)
 
         # 2. IPID decoding & dmesg boot MCE parsing + overriding heuristic marker.core on multi-CO crash
         self.assertEqual(decode_smca_ipid(0x001000B000000000), (0x0B0, 0x0010, "LS"))
         self.assertEqual(decode_smca_ipid(0x0001002E00000000), (0x02E, 0x0001, "PIE"))
         self.assertEqual(decode_smca_ipid(0x0000002E00000000), (0x02E, 0x0000, "CS"))
+        self.assertEqual(decode_smca_ipid(0x000100FF00000000), (0x0FF, 0x0001, "PSP"))
 
         topo16 = {
             str(i): {
@@ -3331,6 +3338,188 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                     self.assertEqual(saved["exports"].get("cloudShareCode"), "TEST-8899", f"{fname} missing cloudShareCode!")
             finally:
                 srv.server_close()
+
+    def test_round2_deep_review_bug_regressions(self) -> None:
+        """Regression tests for Round 2 deep-review bugs:
+        1. Curve Shaper hard crash + boot dmesg core-private MCE must NOT corrupt per-core combinedLimit
+           or bypass Curve Shaper medFreqFinal preservation, and resume must skip re-running Phase 5 combined.
+        2. Phase0_Baseline hard crash + varying boot dmesg MCEs must NOT pollute per-core failedOffsets
+           or defeat the 2-strike BOOTLOOP_GUARD.
+        3. parse_dmesg_mce_events() survives interleaved SMP boot log lines, RIP lines, and split KERN_CONT IPID lines.
+        4. Phase 3 retries physically realistic 1.1% FID-step dips (eff_drop_pct >= 1.0%) AND skips co=0 when rough > 0.
+        5. mprime stdout-only live early abort (even without results.txt) + 'Possible hardware errors!' match +
+           instance-mocked telemetry() bypassing hwmon auto-discovery cleanly.
+        """
+        # 1. Curve Shaper High hard crash + boot dmesg MCE on Core 8 -> preserve Core 8 CO=-28 AND med:0,-6,-6!
+        with tempfile.TemporaryDirectory(prefix="uv-test-cs-dmesg-mce-") as td:
+            p5_combined_runs = {"n": 0}
+
+            class CsWithDmesgMceSim(SimHardwareBackend):
+                def __init__(self):
+                    super().__init__(true_limits=[-32] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1, cs_med_limit=-9, cs_high_limit=-12, cs_max_limit=-12)
+                    self.emit_dmesg = False
+
+                def read_boot_dmesg(self) -> str:
+                    if not self.emit_dmesg:
+                        return ""
+                    return (
+                        "[    0.180001] mce: [Hardware Error]: CPU 17: Machine Check: 0 Bank 0: bc00400000000135\n"
+                        "[    0.180002] mce: [Hardware Error]: TSC 0 IPID 1000b000000000\n"
+                    )
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "ycruncher_kizuna" and self.current_cs["High"][2] < 0:
+                        self.emit_dmesg = True
+                        raise SystemError("SIM_CS_HIGH_CRASH_WITH_MCE")
+                    if workload == "cliff_drop" and core_index < 0 and self.current_cs["Med"][2] == 0:
+                        p5_combined_runs["n"] += 1
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_cs_mce = CsWithDmesgMceSim()
+            o1 = UndervoltyOrchestrator(data_root=td, backend=sim_cs_mce, profile_name="SelfTest", use_watchdog=False)
+            st1 = o1._init_fresh_state(sim_cs_mce.info())
+            st1["baseline"] = {"ramGatePassed": True}
+            st1["currentPhase"] = "Phase5_CombinedValidation"
+            for cid in st1["cores"]:
+                st1["cores"][cid]["phase2Done"] = st1["cores"][cid]["phase3Done"] = st1["cores"][cid]["phase4Done"] = True
+                st1["cores"][cid]["deepIsolatedLimit"] = -28
+            o1.state = st1
+            o1.save_state()
+
+            with self.assertRaises(SystemError):
+                o1.run(fresh=False)
+            self.assertEqual(p5_combined_runs["n"], 1)
+
+            # Boot 2: boot dmesg reports Core 8 MCE -> MUST preserve Core 8 combinedLimit=-28, preserve med:0,-6,-6,
+            # mark cs.done=True, record smcaSummary, and NOT re-run Phase 5 combined validation!
+            o2 = UndervoltyOrchestrator(data_root=td, backend=sim_cs_mce, profile_name="SelfTest", use_watchdog=False)
+            fin2 = o2.run(fresh=False)
+            self.assertEqual(fin2["status"], "COMPLETED")
+            self.assertEqual(p5_combined_runs["n"], 1, "Resume after Curve Shaper crash must NOT re-run Phase 5 combined!")
+            self.assertEqual(fin2["cores"]["8"]["combinedLimit"], -28, "Curve Shaper dmesg MCE must NOT corrupt Core 8 CO!")
+            self.assertNotIn(-6, fin2["cores"]["8"]["failedOffsets"])
+            self.assertTrue(fin2["curveShaper"]["done"])
+            self.assertTrue(fin2["curveShaper"]["tuned"])
+            self.assertEqual(fin2["curveShaper"]["medFreqFinal"], -6)
+            self.assertEqual(fin2["curveShaper"]["highFreqFinal"], 0)
+            self.assertEqual(fin2["curveShaper"]["maxFreqFinal"], 0)
+            self.assertEqual(fin2["curveShaper"]["spec"], "med:0,-6,-6")
+            hc_cs = [e for e in fin2["crashHistory"] if e.get("type") == "HARD_CRASH"]
+            self.assertTrue(hc_cs and hc_cs[0].get("core") is None and "C8(" in str(hc_cs[0].get("smcaSummary", "")))
+
+        # 2. Phase0_Baseline hard crash + different core MCEs in dmesg on boot 1 & 2 -> trips BOOTLOOP_GUARD cleanly!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p0-dmesg-") as td:
+            boot_idx = {"n": 0}
+
+            class Phase0MceSim(SimHardwareBackend):
+                def read_boot_dmesg(self) -> str:
+                    cpu = 17 if boot_idx["n"] == 1 else 7
+                    return (
+                        f"[    0.180001] mce: [Hardware Error]: CPU {cpu}: Machine Check: 0 Bank 0: bc00400000000135\n"
+                        "[    0.180002] mce: [Hardware Error]: TSC 0 IPID 1000b000000000\n"
+                    )
+
+            sim_p0 = Phase0MceSim(true_limits=[-30] * 16, dual_ccd=True, hard_crash_core=-1)
+            o_p0 = UndervoltyOrchestrator(data_root=td, backend=sim_p0, profile_name="SelfTest", use_watchdog=False)
+            o_p0.state = o_p0._init_fresh_state(sim_p0.info())
+            o_p0.save_state()
+
+            for step_i in (1, 2):
+                boot_idx["n"] = step_i
+                o_p0.write_precommit("Phase0_Baseline", None, 0, "baseline_ram_gate")
+                o_p0._recover_from_precommit_crash()
+
+            self.assertTrue(bool(o_p0.state.get("bootloopTripped")), "Phase0 2nd hard crash must trip BOOTLOOP_GUARD even with varying dmesg MCE cores!")
+            self.assertEqual(o_p0.state["cores"]["8"]["failedOffsets"], [])
+            self.assertEqual(o_p0.state["cores"]["3"]["failedOffsets"], [])
+
+        # 3. Interleaved SMP boot logs + RIP line + bare KERN_CONT IPID line in parse_dmesg_mce_events()
+        topo16 = {
+            str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "osThreads": [i, i + 16], "apicIds": [i * 2, i * 2 + 1]}
+            for i in range(16)
+        }
+        dmesg_noisy = (
+            "[    0.180001] mce: [Hardware Error]: CPU 99: Machine Check Exception: 4 Bank 0: bc00400000000135\n"
+            "[    0.180001] mce: [Hardware Error]: RIP !INEXACT! 10:<ffffffff81001234>\n"
+            "[    0.180002] smpboot: CPU 25 is now online\n"
+            "[    0.180002] acpi: EC initialized\n"
+            "[    0.180003] mce: [Hardware Error]: TSC 0 ADDR 1ffff80001000 SYND 4d000000\n"
+            "[    0.180003] IPID 1000b000000000\n"
+            "[    0.180004] mce: [Hardware Error]: PROCESSOR 2:b40f40 TIME 1735340000 SOCKET 0 APIC 11 microcode b404023\n"
+            "[    0.180005] mce: [Hardware Error]: CPU 0: Machine Check: 0 Bank 22: 9c00400000000813\n"
+            "[    0.180006] IPID 100ff00000000\n"
+        )
+        noisy_mces = parse_dmesg_mce_events(dmesg_noisy, topo16)
+        self.assertEqual(len(noisy_mces), 2)
+        self.assertEqual(noisy_mces[0]["bankName"], "LS")
+        self.assertEqual(noisy_mces[0]["cpu"], 24)  # APIC 0x11 = 17 -> Core 8 OS CPU 24
+        self.assertEqual(noisy_mces[1]["bankName"], "PSP")
+
+        # 4. Phase 3: physically realistic 1.1% transient dip (eff_drop_pct >= 1.0%) MUST retry stretch(),
+        #    AND rough > 0 (+5) MUST NOT probe unstable co=0!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p3-11pct-") as td:
+            conf_calls = {"n": 0}
+
+            class RealisticDipAndPosRoughSim(SimHardwareBackend):
+                def bench(self, core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None):
+                    co = self.current_co.get(int(core or 0), 0)
+                    if core == 0 and co == -10:
+                        # Realistic 1.1% FID-step dip: effectiveMhz = 5950 * 0.989 = 5884.55 (eff_drop_pct = 1.10%!)
+                        return {
+                            "ok": True, "passed": True, "scoreOpsPerSec": 121200.0,
+                            "effectiveMhz": 5884.55, "stretchValid": True, "stretchPpm": 989000, "stretchRatio": 0.989,
+                        }
+                    return {
+                        "ok": True, "passed": True, "scoreOpsPerSec": 121500.0,
+                        "effectiveMhz": 5950.0, "stretchValid": True, "stretchPpm": 999850, "stretchRatio": 0.99985,
+                    }
+
+                def stretch(self, core: int, window_us: int = 250):
+                    conf_calls["n"] += 1
+                    return {"ok": True, "core": core, "reportedMhz": 5950.0, "effectiveMhz": 5949.0, "stretchPpm": 999850, "stretchRatio": 0.99985}
+
+            sim_p3 = RealisticDipAndPosRoughSim(true_limits=[-30, 5], hard_crash_core=-1)
+            o_p3 = UndervoltyOrchestrator(data_root=td, backend=sim_p3, profile_name="SelfTest", use_watchdog=False)
+            st_p3 = o_p3._init_fresh_state(sim_p3.info())
+            st_p3["cores"]["0"]["roughLimit"] = -20
+            st_p3["cores"]["1"]["roughLimit"] = 5
+            o_p3.state = st_p3
+            o_p3._phase3_clock_stretch()
+            self.assertGreaterEqual(conf_calls["n"], 1, "Phase 3 must confirm transient 1.1% dip even when eff_drop_pct >= 1.0%!")
+            self.assertEqual(o_p3.state["cores"]["0"]["perfKnee"], -20)
+            self.assertEqual([pt["co"] for pt in o_p3.state["cores"]["1"]["perfCurve"]], [5], "Phase 3 must never probe unstable co=0 when rough > 0!")
+            self.assertEqual(o_p3.state["cores"]["1"]["perfKnee"], 5)
+
+        # 5. mprime stdout-only live early abort (no results.txt) + 'Possible hardware errors!' + instance-mocked telemetry()
+        self.assertIsNotNone(MPRIME_ERROR_RE.search("[Worker #4 Dec 28 03:00] Possible hardware errors!"))
+        with tempfile.TemporaryDirectory(prefix="uv-test-mp-stdout-early-") as td:
+            mp_out_only = os.path.join(td, "mprime")
+            with open(mp_out_only, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda s, fr: sys.exit(0))\n"
+                    "print('[Worker #3 Dec 28 03:00] Affinity set to cpuset 0x01000100', flush=True)\n"
+                    "time.sleep(0.15)\n"
+                    "print('[Worker #3 Dec 28 03:00] FATAL ERROR: Rounding was 0.5, expected less than 0.4', flush=True)\n"
+                    "while True:\n"
+                    "    time.sleep(0.05)\n"
+                )
+            os.chmod(mp_out_only, 0o755)
+            hb_s = HardwareBackend(hwctl_bin="/bin/true")
+            hb_s.set_topology_cache(topo16, arch_gen="Zen5", threads_per_core=2)
+            hb_s.stress_bins = {"mprime": mp_out_only}
+            hb_s.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+            # Instance-level telemetry mock must work cleanly WITHOUT manually overriding _hwmon_checked!
+            hb_s.telemetry = mock.Mock(return_value={"ok": True, "tctlC": 67.5})
+            t0 = time.monotonic()
+            r_so = hb_s.run_workload("mprime_blend", [], -1, 30.0, 95.0)
+            dt_so = time.monotonic() - t0
+            self.assertFalse(r_so["passed"])
+            self.assertEqual(r_so["reason"], "CALC_ERROR")
+            self.assertEqual(r_so.get("failingCoreHint"), 8)
+            self.assertLess(dt_so, 3.0, f"mprime stdout-only early abort stalled ({dt_so:.2f}s)!")
+            hb_s.telemetry.assert_called()
 
 
 if __name__ == "__main__":
