@@ -230,6 +230,7 @@ struct uv_driver_ctx {
 	u32 sim_scalar_x100;
 	u32 sim_injected_smca_bank;
 	u32 sim_cppc_max_perf;
+	u32 sim_cppc_min_perf;
 
 	/* IRQ-safe ring buffer of MCE events captured via mce_register_decode_chain() */
 	spinlock_t mce_ring_lock;
@@ -450,6 +451,7 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 		ctx->sim_tctl_c = sim_zen4 ? 89U : 95U;
 		ctx->sim_scalar_x100 = 100U;
 		ctx->sim_cppc_max_perf = 236U;
+		ctx->sim_cppc_min_perf = 236U;
 		return;
 	}
 
@@ -1168,6 +1170,7 @@ static void sample_stretch_on_cpu(void *info)
 	struct uv_stretch_work *w = info;
 	struct uv_stretch_req *r = w->req;
 	unsigned long irq_flags = 0;
+	bool snapshot_only = !!(r->flags & UV_STRETCH_FLAG_SNAPSHOT_ONLY);
 	bool irq_off = !!(r->flags & UV_STRETCH_FLAG_IRQ_DISABLED);
 	bool with_load = !!(r->flags & UV_STRETCH_FLAG_WITH_LOAD);
 	u64 a0 = 0, a1 = 0, m0 = 0, m1 = 0, i0 = 0, i1 = 0;
@@ -1178,6 +1181,62 @@ static void sample_stretch_on_cpu(void *info)
 	u64 sink = 0;
 	int err_a0 = 0, err_m0 = 0, err_a1 = 0, err_m1 = 0;
 	int attempt;
+
+	if (snapshot_only) {
+		local_irq_save(irq_flags);
+		pll_khz0 = read_amd_pll_khz_local();
+		ns0 = ktime_get_raw_ns();
+		t0 = rdtsc_ordered();
+		err_a0 = uv_rdmsr64_safe(MSR_IA32_APERF, &a0);
+		err_m0 = uv_rdmsr64_safe(MSR_IA32_MPERF, &m0);
+		uv_rdmsr64_safe(MSR_AMD64_IRPERF, &i0);
+		local_irq_restore(irq_flags);
+
+		r->tsc_delta = t0;
+		r->elapsed_ns = ns0;
+		r->base_khz = base_khz;
+		r->reported_khz = pll_khz0 ? pll_khz0
+					   : (w->fallback_rep_khz ? w->fallback_rep_khz : base_khz);
+
+		if (w->sim) {
+			u32 sim_rep_khz = 5950000U;
+			u32 stretch_ppm = 1000000U;
+
+			if (w->sim_core_co <= -32) {
+				u32 over = (u32)(-31 - w->sim_core_co);
+
+				stretch_ppm = (over * 4500U < 200000U)
+					? (1000000U - over * 4500U)
+					: 800000U;
+			} else if (w->sim_core_co <= -28) {
+				stretch_ppm = 999700U;
+			}
+
+			r->base_khz = 4300000U;
+			r->reported_khz = sim_rep_khz;
+			r->effective_khz = (u32)div_u64((u64)sim_rep_khz * stretch_ppm, 1000000U);
+			r->aperf_mperf_ppm = (u32)div_u64((u64)r->effective_khz * 1000000U, r->base_khz);
+			r->stretch_ppm = stretch_ppm;
+			r->mperf_delta = mul_u64_u64_div_u64(ns0, r->base_khz, 1000000ULL);
+			r->aperf_delta = mul_u64_u64_div_u64(r->mperf_delta, r->aperf_mperf_ppm, 1000000ULL);
+			r->irperf_delta = r->aperf_delta * 2ULL;
+			r->status = 0;
+			return;
+		}
+
+		if (err_a0 == 0 && err_m0 == 0) {
+			r->aperf_delta = a0;
+			r->mperf_delta = m0;
+			r->irperf_delta = i0;
+			r->effective_khz = 0;
+			r->aperf_mperf_ppm = 0;
+			r->stretch_ppm = 0;
+			r->status = 0;
+		} else {
+			r->status = (u32)(-EOPNOTSUPP);
+		}
+		return;
+	}
 
 	if (irq_off)
 		local_irq_save(irq_flags);
@@ -1704,20 +1763,23 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
  * -------------------------------------------------------------------------- */
 
 struct uv_cppc_boost_work {
-	u32 target_max_perf; /* 0 = query only; 1..255 = write Max_Perf */
+	u32 target_max_perf; /* 0 = query only (unless relax_min_perf set); 1..255 = write Max_Perf */
+	bool relax_min_perf; /* relax Min_Perf to CAP1.Lowest_Nonlinear_Perf so idle cores/CCDs enter C6 */
 	u32 enabled;
 	u32 updated;
 	u32 readback_max_perf;
+	u32 readback_min_perf;
 };
 
 static void cppc_boost_on_cpu(void *info)
 {
 	struct uv_cppc_boost_work *w = info;
-	u64 en = 0, req = 0;
+	u64 en = 0, req = 0, cap1 = 0;
 
 	w->enabled = 0;
 	w->updated = 0;
 	w->readback_max_perf = 0;
+	w->readback_min_perf = 0;
 
 	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD)
 		return;
@@ -1728,29 +1790,52 @@ static void cppc_boost_on_cpu(void *info)
 	if (uv_rdmsr64_safe(MSR_AMD_CPPC_REQ, &req) != 0)
 		return;
 
-	if (w->target_max_perf >= 1U && w->target_max_perf <= 255U) {
+	if ((w->target_max_perf >= 1U && w->target_max_perf <= 255U) || w->relax_min_perf) {
 		u64 old_max = req & 0xFFULL;
 		u64 min_perf = (req >> 8) & 0xFFULL;
 		u64 des = (req >> 16) & 0xFFULL;
-		u64 next = (req & ~0xFFULL) | (u64)(w->target_max_perf & 0xFFU);
+		u64 next = req;
+		u64 target_min = min_perf;
 
-		/* Never leave Min_Perf > Max_Perf if caller requests a lower ceiling */
-		if (min_perf > (u64)(w->target_max_perf & 0xFFU))
-			next = (next & ~(0xFFULL << 8)) | ((u64)(w->target_max_perf & 0xFFU) << 8);
+		if (w->target_max_perf >= 1U && w->target_max_perf <= 255U) {
+			next = (next & ~0xFFULL) | (u64)(w->target_max_perf & 0xFFU);
 
-		/* In passive/guided performance mode where Des_Perf tracks Max_Perf, raise Des_Perf too */
-		if (des != 0ULL && des == old_max)
-			next = (next & ~(0xFFULL << 16)) | ((u64)(w->target_max_perf & 0xFFU) << 16);
+			/* Never leave Min_Perf > Max_Perf if caller requests a lower ceiling */
+			if (min_perf > (u64)(w->target_max_perf & 0xFFU))
+				next = (next & ~(0xFFULL << 8)) | ((u64)(w->target_max_perf & 0xFFU) << 8);
+
+			/* In passive/guided performance mode where Des_Perf tracks Max_Perf, raise Des_Perf too */
+			if (des != 0ULL && des == old_max)
+				next = (next & ~(0xFFULL << 16)) | ((u64)(w->target_max_perf & 0xFFU) << 16);
+		}
+
+		if (w->relax_min_perf && uv_rdmsr64_safe(MSR_AMD_CPPC_CAP1, &cap1) == 0) {
+			u64 lowest_nl = (cap1 >> 8) & 0xFFULL;
+			u64 lowest = cap1 & 0xFFULL;
+			u64 eff_max = next & 0xFFULL;
+
+			target_min = lowest_nl ? lowest_nl : (lowest ? lowest : 1ULL);
+			if (eff_max > 0ULL && target_min > eff_max)
+				target_min = eff_max;
+			if (((next >> 8) & 0xFFULL) > target_min)
+				next = (next & ~(0xFFULL << 8)) | (target_min << 8);
+		}
 
 		if (next != req)
 			(void)uv_wrmsr64_safe(MSR_AMD_CPPC_REQ, next);
 
-		if (uv_rdmsr64_safe(MSR_AMD_CPPC_REQ, &req) == 0 &&
-		    (req & 0xFFULL) == (u64)(w->target_max_perf & 0xFFU))
-			w->updated = 1;
+		if (uv_rdmsr64_safe(MSR_AMD_CPPC_REQ, &req) == 0) {
+			bool max_ok = (w->target_max_perf == 0U) ||
+				      ((req & 0xFFULL) == (u64)(w->target_max_perf & 0xFFU));
+			bool min_ok = (!w->relax_min_perf) ||
+				      (((req >> 8) & 0xFFULL) <= target_min);
+			if (max_ok && min_ok)
+				w->updated = 1;
+		}
 	}
 
 	w->readback_max_perf = (u32)(req & 0xFFULL);
+	w->readback_min_perf = (u32)((req >> 8) & 0xFFULL);
 }
 
 static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *argp)
@@ -1758,6 +1843,7 @@ static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *arg
 	struct uv_cppc_boost_req req;
 	struct uv_cppc_boost_work work;
 	bool first_seen = false;
+	bool relax_min;
 	int cpu;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
@@ -1766,21 +1852,27 @@ static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *arg
 	if (req.max_perf > 255U)
 		return -EINVAL;
 
+	relax_min = !!(req.flags & UV_CPPC_FLAG_RELAX_MIN_PERF);
 	req.updated_count = 0;
 	req.readback_max_perf = 0;
+	req.readback_min_perf = 0;
 	req.cppc_enabled = 0;
 	req.status = 0;
 
 	if (ctx->sim_active) {
 		mutex_lock(&ctx->lock);
 		req.cppc_enabled = 1U;
-		if (req.max_perf >= 1U) {
+		if (req.max_perf >= 1U)
 			ctx->sim_cppc_max_perf = req.max_perf;
+		if (relax_min && ctx->sim_cppc_min_perf > 100U)
+			ctx->sim_cppc_min_perf = 100U;
+		if (req.max_perf >= 1U || relax_min) {
 			req.updated_count = (req.flags & UV_CPPC_FLAG_ALL_CPUS)
 				? max_t(u32, 1U, ctx->core_count * ctx->threads_per_core)
 				: 1U;
 		}
 		req.readback_max_perf = ctx->sim_cppc_max_perf;
+		req.readback_min_perf = ctx->sim_cppc_min_perf;
 		mutex_unlock(&ctx->lock);
 		if (copy_to_user(argp, &req, sizeof(req)))
 			return -EFAULT;
@@ -1799,6 +1891,7 @@ static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *arg
 		for_each_online_cpu(cpu) {
 			memset(&work, 0, sizeof(work));
 			work.target_max_perf = req.max_perf;
+			work.relax_min_perf = relax_min;
 			if (smp_call_function_single(cpu, cppc_boost_on_cpu, &work, 1) != 0)
 				continue;
 			if (work.enabled)
@@ -1807,6 +1900,7 @@ static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *arg
 				req.updated_count++;
 			if (!first_seen && work.enabled) {
 				req.readback_max_perf = work.readback_max_perf;
+				req.readback_min_perf = work.readback_min_perf;
 				first_seen = true;
 			}
 		}
@@ -1817,10 +1911,12 @@ static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *arg
 		}
 		memset(&work, 0, sizeof(work));
 		work.target_max_perf = req.max_perf;
+		work.relax_min_perf = relax_min;
 		if (smp_call_function_single((int)req.cpu, cppc_boost_on_cpu, &work, 1) == 0) {
 			req.cppc_enabled = work.enabled;
 			req.updated_count = work.updated;
 			req.readback_max_perf = work.readback_max_perf;
+			req.readback_min_perf = work.readback_min_perf;
 		}
 	}
 	cpus_read_unlock();
@@ -2188,6 +2284,57 @@ static long uv_handle_set_pbo(struct uv_driver_ctx *ctx, void __user *argp)
 	return err;
 }
 
+static long uv_handle_sample_stretch(struct uv_driver_ctx *ctx, void __user *argp)
+{
+	struct uv_stretch_req req;
+	struct uv_stretch_work work;
+	u32 target_cpu;
+	int cur_cpu, err;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+
+	work.req = &req;
+	work.sim = ctx->sim_active;
+	work.sim_core_co = 0;
+	if (ctx->sim_active) {
+		u32 idx = req.cpu < ctx->core_count ? req.cpu : 0U;
+
+		mutex_lock(&ctx->lock);
+		work.sim_core_co = ctx->sim_co[idx];
+		mutex_unlock(&ctx->lock);
+	}
+
+	cpus_read_lock();
+	target_cpu = req.cpu;
+	if (ctx->sim_active && target_cpu >= num_online_cpus())
+		target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
+	if (target_cpu >= nr_cpu_ids || !cpu_online((int)target_cpu)) {
+		cpus_read_unlock();
+		return -EINVAL;
+	}
+
+	/* Pre-fetch cpufreq in process context (NEVER inside IPI/preempt-off section) as fallback only */
+	work.fallback_rep_khz = cpufreq_quick_get((int)target_cpu);
+
+	/* Local get_cpu() fast-path: run directly on target_cpu with ZERO cross-CPU IPIs! */
+	cur_cpu = get_cpu();
+	if (cur_cpu == (int)target_cpu) {
+		sample_stretch_on_cpu(&work);
+		put_cpu();
+		err = 0;
+	} else {
+		put_cpu();
+		err = smp_call_function_single((int)target_cpu, sample_stretch_on_cpu, &work, 1);
+	}
+	cpus_read_unlock();
+	if (err)
+		return err;
+	if (copy_to_user(argp, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
 static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct uv_driver_ctx *ctx = g_ctx;
@@ -2242,45 +2389,8 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return 0;
 	}
 
-	case UV_IOC_SAMPLE_STRETCH: {
-		struct uv_stretch_req req;
-		struct uv_stretch_work work;
-		u32 target_cpu;
-
-		if (copy_from_user(&req, argp, sizeof(req)))
-			return -EFAULT;
-
-		work.req = &req;
-		work.sim = ctx->sim_active;
-		work.sim_core_co = 0;
-		if (ctx->sim_active) {
-			u32 idx = req.cpu < ctx->core_count ? req.cpu : 0U;
-
-			mutex_lock(&ctx->lock);
-			work.sim_core_co = ctx->sim_co[idx];
-			mutex_unlock(&ctx->lock);
-		}
-
-		cpus_read_lock();
-		target_cpu = req.cpu;
-		if (ctx->sim_active && target_cpu >= num_online_cpus())
-			target_cpu = target_cpu % max_t(u32, 1U, num_online_cpus());
-		if (target_cpu >= nr_cpu_ids || !cpu_online((int)target_cpu)) {
-			cpus_read_unlock();
-			return -EINVAL;
-		}
-
-		/* Pre-fetch cpufreq in process context (NEVER inside IPI handler) as fallback only */
-		work.fallback_rep_khz = cpufreq_quick_get((int)target_cpu);
-
-		err = smp_call_function_single((int)target_cpu, sample_stretch_on_cpu, &work, 1);
-		cpus_read_unlock();
-		if (err)
-			return err;
-		if (copy_to_user(argp, &req, sizeof(req)))
-			return -EFAULT;
-		return 0;
-	}
+	case UV_IOC_SAMPLE_STRETCH:
+		return uv_handle_sample_stretch(ctx, argp);
 
 	case UV_IOC_MWAITX_SWEEP: {
 		struct uv_mwaitx_req req;

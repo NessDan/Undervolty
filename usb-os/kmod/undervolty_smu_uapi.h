@@ -55,8 +55,9 @@
 #define UV_PBO_SET_SCALAR      (1U << 6)
 
 /* Stretch sampling flags */
-#define UV_STRETCH_FLAG_IRQ_DISABLED (1U << 0)
-#define UV_STRETCH_FLAG_WITH_LOAD    (1U << 1)
+#define UV_STRETCH_FLAG_IRQ_DISABLED  (1U << 0)
+#define UV_STRETCH_FLAG_WITH_LOAD     (1U << 1)
+#define UV_STRETCH_FLAG_SNAPSHOT_ONLY (1U << 2)
 
 /* SMCA event flag bits (struct uv_smca_event.flags) */
 #define UV_SMCA_FLAG_VAL       (1U << 0)
@@ -75,7 +76,8 @@
 #define UV_MBOX_MP1            2U
 
 /* CPPC boost unlock flags */
-#define UV_CPPC_FLAG_ALL_CPUS  (1U << 0)
+#define UV_CPPC_FLAG_ALL_CPUS        (1U << 0)
+#define UV_CPPC_FLAG_RELAX_MIN_PERF  (1U << 1)
 
 struct uv_hw_info {
 	__u32 abi_version;
@@ -264,7 +266,7 @@ struct uv_cppc_boost_req {
 	__u32 readback_max_perf; /* readback MSR_AMD_CPPC_REQ[7:0] from first probed CPU */
 	__u32 cppc_enabled;      /* 1 if MSR_AMD_CPPC_ENABLE[0] == 1 */
 	__u32 status;
-	__u32 reserved;
+	__u32 readback_min_perf; /* readback MSR_AMD_CPPC_REQ[15:8] from first probed CPU */
 };
 
 #define UV_IOC_MAGIC          'U'

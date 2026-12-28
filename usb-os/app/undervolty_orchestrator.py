@@ -28,6 +28,7 @@ from undervolty_platform import (
     clear_bench_ab_status,
     clear_control_commands,
     diff_smca_events,
+    extract_ycruncher_subtest_from_workload,
     parse_dmesg_mce_events,
     pin_to_housekeeping_cpu,
     read_bench_ab_status,
@@ -50,6 +51,7 @@ from undervolty_transfer import (
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
     save_state_dual_fsync,
+    select_peak_boost_candidate_core,
     select_top_boost_core,
     summarize_crash_counts,
     utc_now_iso,
@@ -856,8 +858,12 @@ class UndervoltyOrchestrator:
                 "softErrors": 0,
                 "smcaErrors": 0,
                 "baselineIpcMilli": None,
+                "baselineStretchPpm": None,
+                "phase2BestPass": None,
+                "phase2CrashCeil": None,
                 "lastStretchPpm": 1000000,
                 "lastEffectiveMhz": 0.0,
+                "lastPeakEffectiveMhz": 0.0,
                 "perfCurve": [],
                 "failedOffsets": [],
                 "phase2Done": False,
@@ -948,6 +954,7 @@ class UndervoltyOrchestrator:
             "cores": cores_dict,
             "baseline": None,
             "finalBench": None,
+            "phase7AbSummary": None,
             "soak": {"cleanSecondsElapsed": 0.0, "adjustments": 0, "done": False},
             "progress": {
                 "phaseIndex": 0,
@@ -1099,16 +1106,24 @@ class UndervoltyOrchestrator:
         ordered = sorted([left, right], key=_risk_key)
         return ordered[0], ordered[1]
 
-    def _bisect_probe_workload(self, failed_workload: str) -> str:
-        wl = (failed_workload or "").lower()
+    def _bisect_probe_workload(self, failed_workload: str, failed_subtest: str = "") -> str:
+        raw_sub = (failed_subtest or "").strip()
+        sub = (
+            (extract_ycruncher_subtest_from_workload(f"y:{raw_sub}") if raw_sub else None)
+            or extract_ycruncher_subtest_from_workload(failed_workload)
+            or ""
+        )
+        base_wl = (failed_workload or "").split(":", 1)[0].lower()
         arch = str((self.state.get("hardware") or {}).get("archGeneration") or "").lower()
-        if "cliff" in wl:
+        if "cliff" in base_wl:
             return "bisect_mprime_sse"
-        if "mprime" in wl:
-            return "bisect_mprime_sse" if "sse" in wl else "bisect_mprime_blend"
-        if "kagari" in wl:
-            return "bisect_ycruncher_kagari"
-        return "bisect_ycruncher_komari" if arch == "zen5" else "bisect_ycruncher_kizuna"
+        if "mprime" in base_wl:
+            return "bisect_mprime_sse" if "sse" in base_wl else "bisect_mprime_blend"
+        if "kagari" in base_wl:
+            target = "bisect_ycruncher_kagari"
+        else:
+            target = "bisect_ycruncher_komari" if arch == "zen5" else "bisect_ycruncher_kizuna"
+        return f"{target}:{sub}" if sub else target
 
     def _mark_bisect_resolved_crashes(self, phase: str, culprit_core: int) -> None:
         """Annotate unresolved pre-bisect / intermediate bisect HARD_CRASH entries in this phase
@@ -1150,6 +1165,7 @@ class UndervoltyOrchestrator:
         max_t: float,
         cs_spec: str = "",
         narrowed_initial: bool = False,
+        failed_subtest: str = "",
     ) -> Dict[str, Any]:
         """Quickly binary-bisect an unattributed multi-core failure across CCD0/CCD1 -> 4 -> 2 -> 1 core
         with all active CO offsets held on the SMU, so ONLY the weak core backs off."""
@@ -1160,7 +1176,7 @@ class UndervoltyOrchestrator:
         if len(current) == 1:
             return {"culpritCore": current[0], "narrowedCores": current, "reason": "SINGLE_CANDIDATE", "res": None}
 
-        probe_wl = self._bisect_probe_workload(failed_workload)
+        probe_wl = self._bisect_probe_workload(failed_workload, failed_subtest=failed_subtest)
         probe_sec = self._bisect_probe_duration()
         narrowed_ever = bool(narrowed_initial)
         last_reason = "CALC_ERROR"
@@ -1473,7 +1489,12 @@ class UndervoltyOrchestrator:
                 if phase == "Phase4_DeepIsolated":
                     c["deepIsolatedLimit"] = safe_ceil
                 elif phase == "Phase2_BinarySearch":
-                    c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else safe_ceil, safe_ceil)
+                    prev_ceil = c.get("phase2CrashCeil")
+                    new_ceil = safe_ceil if prev_ceil is None else max(int(prev_ceil), safe_ceil)
+                    c["phase2CrashCeil"] = new_ceil
+                    c["roughLimit"] = max(c.get("roughLimit") if c.get("roughLimit") is not None else new_ceil, new_ceil)
+                    if c.get("phase2BestPass") is not None and int(c["phase2BestPass"]) < new_ceil:
+                        c["phase2BestPass"] = None
                 elif phase == "Phase5_CombinedValidation":
                     self.state["phase5CombinedDone"] = False
                     c["combinedLimit"] = min(self.co_max, max(int(eff_off) + 2, safe_ceil)) if int(eff_off) < self.co_max else (self.co_max + 1)
@@ -1525,7 +1546,7 @@ class UndervoltyOrchestrator:
                 else:
                     min_v = min(eff_map.values())
                     for idx, val in eff_map.items():
-                        new_v = min(self.co_max, val + 2) if val <= min_v + 2 else val
+                        new_v = min(self.co_max, val + 2) if val == min_v else val
                         cores_map[str(idx)]["combinedLimit"] = new_v
 
         # Global 2-strike anti-bootloop fuse: ONLY trips if the exact same
@@ -1639,6 +1660,40 @@ class UndervoltyOrchestrator:
     def _effective_max_temp(self) -> float:
         return float(self.state.get("hardware", {}).get("effectiveMaxTempC", 95.0))
 
+    def _thermal_settle(self, seconds: float) -> None:
+        """Brief thermal cooldown pause on real hardware so 1T boost tests start cool (no-op in SelfTest/Sim)."""
+        if self.profile_name == "SelfTest" or isinstance(self.backend, SimHardwareBackend):
+            return
+        rem = max(0.0, float(seconds))
+        deadline = time.monotonic() + rem
+        while True:
+            self.check_control_commands()
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                break
+            time.sleep(min(0.5, left))
+
+    @staticmethod
+    def _update_core_clock_telemetry(core_obj: Optional[Dict[str, Any]], bench_res: Optional[Dict[str, Any]]) -> None:
+        """Refresh cores[k]['lastEffectiveMhz'], lastPeakEffectiveMhz, and lastStretchPpm from tuned measurements."""
+        if not isinstance(core_obj, dict) or not isinstance(bench_res, dict):
+            return
+        eff = float(bench_res.get("effectiveMhz") or 0.0)
+        peak_eff = float(bench_res.get("peakEffectiveMhz") or 0.0)
+        if eff > 0.0:
+            core_obj["lastEffectiveMhz"] = round(eff, 1)
+        elif peak_eff > 0.0:
+            core_obj["lastEffectiveMhz"] = round(peak_eff, 1)
+        if peak_eff > 0.0:
+            core_obj["lastPeakEffectiveMhz"] = round(peak_eff, 1)
+        sppm = bench_res.get("stretchPpm")
+        if sppm is not None and int(sppm) > 0:
+            core_obj["lastStretchPpm"] = int(sppm)
+        elif bench_res.get("stretchRatio") is not None:
+            sr = float(bench_res["stretchRatio"])
+            if sr > 0.0:
+                core_obj["lastStretchPpm"] = int(round(sr * 1_000_000))
+
     # ------------------------------------------------------------------
     # Standalone Utility Modes (Pre-flight RAM Gate & A/B Benchmark)
     # ------------------------------------------------------------------
@@ -1737,8 +1792,20 @@ class UndervoltyOrchestrator:
             )
             top_core = select_top_boost_core(self.state)
             top_cppc = int(((self.state.get("cores") or {}).get(str(top_core)) or {}).get("cppcPerfRank", 0))
+            peak_cand_core = select_peak_boost_candidate_core(self.state, top_core=top_core)
+
+            # Archive original Phase 7 A/B summary before standalone A/B overwrites baseline/finalBench
+            if not self.state.get("phase7AbSummary"):
+                orig_ab = self.state.get("abSummary") or compute_ab_summary(self.state)
+                if isinstance(orig_ab, dict):
+                    self.state["phase7AbSummary"] = dict(orig_ab)
 
             saved_prof = str(self.state.get("profileName") or "")
+            is_fast_bench = (
+                self.profile_name == "SelfTest"
+                or saved_prof == "SelfTest"
+                or isinstance(self.backend, SimHardwareBackend)
+            )
             if self.profile_name == "SelfTest" or saved_prof == "SelfTest":
                 dur = float(PROFILES["SelfTest"]["benchSec"])
             else:
@@ -1771,12 +1838,30 @@ class UndervoltyOrchestrator:
                         "percent": pct,
                         "stageLabel": label,
                         "topCore": top_core,
+                        "peakBoostCore": peak_cand_core if peak_cand_core is not None else top_core,
                         "csSpec": cs_spec,
-                        "expiresEpoch": time.time() + max(90.0, dur * 4.0),
+                        "expiresEpoch": time.time() + max(90.0, dur * 6.0),
                     },
                 )
                 return None
 
+            def _ab_settle(sec: float) -> Optional[Dict[str, Any]]:
+                if is_fast_bench:
+                    return None
+                deadline = time.monotonic() + max(0.0, float(sec))
+                while True:
+                    if self.watchdog:
+                        self.watchdog.ping()
+                    cmd = read_control_command(self.data_root)
+                    if cmd and str(cmd.get("action", "")).lower() in ("pause", "stop", "abort"):
+                        return _pub_ab(0, 0, "")
+                    left = deadline - time.monotonic()
+                    if left <= 0.0:
+                        return None
+                    time.sleep(min(0.5, left))
+
+            stock_peak_sc: Optional[Dict[str, Any]] = None
+            tuned_peak_sc: Optional[Dict[str, Any]] = None
             try:
                 self.backend.platform_tune(vcache_mode="frequency")
                 hw_info = self.backend.info()
@@ -1784,24 +1869,71 @@ class UndervoltyOrchestrator:
                     self.state.setdefault("hardware", {})["platform"] = dict(hw_info["platform"])
                 self._sync_backend_topology()
 
-                # Step 1/4: Stock (CO=0, CS=0) All-Core
-                cancel = _pub_ab(1, 15, "Step 1/4: Benchmarking Stock (CO=0) All-Core...")
+                # Step 1/4: Cool Stock (CO=0, CS=0) Single-Core BEFORE All-Core!
+                pk_hint = f" + C{peak_cand_core}" if peak_cand_core is not None else ""
+                cancel = _pub_ab(
+                    1,
+                    15,
+                    f"Step 1/4: Benchmarking Stock (CO=0) Single-Core (Core {top_core}, CPPC {top_cppc}{pk_hint})...",
+                )
+                if cancel is not None:
+                    return cancel
+                self.backend.reset_co()
+                self.backend.reset_cs()
+                stock_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                stock_sc["core"] = top_core
+                if peak_cand_core is not None:
+                    cancel = _ab_settle(1.0)
+                    if cancel is not None:
+                        return cancel
+                    stock_peak_sc = self.backend.bench(core=peak_cand_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                    stock_peak_sc["core"] = peak_cand_core
+
+                cancel = _ab_settle(1.5)
+                if cancel is not None:
+                    return cancel
+
+                # Step 2/4: Cool Tuned (CO + Zen 5 Curve Shaper) Single-Core BEFORE All-Core!
+                cs_tag = " + CS" if cs_spec else ""
+                cancel = _pub_ab(
+                    2,
+                    40,
+                    f"Step 2/4: Benchmarking Tuned Single-Core (Core {top_core}, CO {co_map[top_core]:+d}{pk_hint}{cs_tag})...",
+                )
+                if cancel is not None:
+                    return cancel
+                self.backend.set_co_map(co_map)
+                if cs_spec:
+                    self.backend.set_cs(cs_spec)
+                else:
+                    self.backend.reset_cs()
+                tuned_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                tuned_sc["core"] = top_core
+                if peak_cand_core is not None:
+                    cancel = _ab_settle(1.0)
+                    if cancel is not None:
+                        return cancel
+                    tuned_peak_sc = self.backend.bench(core=peak_cand_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                    tuned_peak_sc["core"] = peak_cand_core
+
+                cancel = _ab_settle(2.0)
+                if cancel is not None:
+                    return cancel
+
+                # Step 3/4: Stock (CO=0, CS=0) All-Core
+                cancel = _pub_ab(3, 65, "Step 3/4: Benchmarking Stock (CO=0) All-Core...")
                 if cancel is not None:
                     return cancel
                 self.backend.reset_co()
                 self.backend.reset_cs()
                 stock_ac = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
 
-                # Step 2/4: Stock (CO=0, CS=0) Top Single-Core
-                cancel = _pub_ab(2, 40, f"Step 2/4: Benchmarking Stock (CO=0) Single-Core (Core {top_core}, CPPC {top_cppc})...")
+                cancel = _ab_settle(3.0)
                 if cancel is not None:
                     return cancel
-                stock_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
-                stock_sc["core"] = top_core
 
-                # Step 3/4: Tuned (CO + Zen 5 Curve Shaper) All-Core
-                cs_tag = " + CS" if cs_spec else ""
-                cancel = _pub_ab(3, 65, f"Step 3/4: Benchmarking Tuned CO{cs_tag} All-Core...")
+                # Step 4/4: Tuned (CO + Zen 5 Curve Shaper) All-Core
+                cancel = _pub_ab(4, 88, f"Step 4/4: Benchmarking Tuned CO{cs_tag} All-Core...")
                 if cancel is not None:
                     return cancel
                 self.backend.set_co_map(co_map)
@@ -1810,17 +1942,6 @@ class UndervoltyOrchestrator:
                 else:
                     self.backend.reset_cs()
                 tuned_ac = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
-
-                # Step 4/4: Tuned Top Single-Core
-                cancel = _pub_ab(
-                    4,
-                    88,
-                    f"Step 4/4: Benchmarking Tuned Single-Core (Core {top_core}, CO {co_map[top_core]:+d}{cs_tag})...",
-                )
-                if cancel is not None:
-                    return cancel
-                tuned_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
-                tuned_sc["core"] = top_core
             finally:
                 try:
                     self.backend.reset_co()
@@ -1833,10 +1954,20 @@ class UndervoltyOrchestrator:
                 if self.watchdog:
                     self.watchdog.disarm()
 
+            # Refresh tuned core effective clock & stretch telemetry so Web UI & TUI [D] matrix stay current!
+            cores_map = self.state.get("cores") or {}
+            self._update_core_clock_telemetry(cores_map.get(str(top_core)), tuned_sc)
+            if peak_cand_core is not None and tuned_peak_sc is not None:
+                self._update_core_clock_telemetry(cores_map.get(str(peak_cand_core)), tuned_peak_sc)
+
             # Preserve baseline.ramGatePassed and all existing perCoreBench entries (Windows ReportGenerator parity!)
             prev_base = dict(self.state.get("baseline") or {})
             prev_base_pc = dict(prev_base.get("perCoreBench") or {})
             prev_base_pc[str(top_core)] = stock_sc
+            if peak_cand_core is not None and stock_peak_sc is not None:
+                prev_base_pc[str(peak_cand_core)] = stock_peak_sc
+                prev_base["peakBoostCore"] = peak_cand_core
+                prev_base["peakBoostBench"] = stock_peak_sc
             prev_base["allCoreBench"] = stock_ac
             prev_base["singleCoreBench"] = stock_sc
             prev_base["perCoreBench"] = prev_base_pc
@@ -1846,6 +1977,10 @@ class UndervoltyOrchestrator:
             prev_fin = dict(self.state.get("finalBench") or {})
             prev_fin_pc = dict(prev_fin.get("perCoreBench") or {})
             prev_fin_pc[str(top_core)] = tuned_sc
+            if peak_cand_core is not None and tuned_peak_sc is not None:
+                prev_fin_pc[str(peak_cand_core)] = tuned_peak_sc
+                prev_fin["peakBoostCore"] = peak_cand_core
+                prev_fin["peakBoostBench"] = tuned_peak_sc
             prev_fin["allCoreBench"] = tuned_ac
             prev_fin["singleCoreBench"] = tuned_sc
             prev_fin["perCoreBench"] = prev_fin_pc
@@ -1875,15 +2010,21 @@ class UndervoltyOrchestrator:
                     "stageLabel": "A/B Benchmark complete — Stock vs. Tuned comparison updated.",
                     "message": "A/B Benchmark complete — Stock vs. Tuned comparison updated.",
                     "topCore": top_core,
+                    "peakBoostCore": peak_cand_core if peak_cand_core is not None else top_core,
                     "csSpec": cs_spec,
                     "expiresEpoch": time.time() + 20.0,
                 },
+            )
+            pk_log = (
+                f", Peak 1T {(ab_sum or {}).get('peakSingleCoreMhz', 0.0):.1f} MHz (C{(ab_sum or {}).get('peakSingleCoreIndex', top_core)})"
+                if (ab_sum or {}).get("peakSingleCoreMhz", 0.0) > 0.0
+                else ""
             )
             self.log(
                 f"A/B Benchmark complete (topCore=C{top_core}, cs='{cs_spec or 'none'}'): "
                 f"All-Core {(ab_sum or {}).get('allCoreDeltaPct', 0.0):+.2f}%, "
                 f"Clock {(ab_sum or {}).get('effMhzDelta', 0.0):+.0f} MHz, "
-                f"Temp {(ab_sum or {}).get('tempDeltaC', 0.0):+.1f}C"
+                f"Temp {(ab_sum or {}).get('tempDeltaC', 0.0):+.1f}C{pk_log}"
             )
             return {
                 "ok": True,
@@ -2133,12 +2274,17 @@ class UndervoltyOrchestrator:
 
         dur = float(self.prof["benchSec"])
         top_core = select_top_boost_core(self.state)
-        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
+        self._thermal_settle(3.0)
+        # Run cool Single-Core baselines FIRST (starting with top_core) BEFORE All-Core heat soak!
+        core_keys = sorted(self.state["cores"].keys(), key=lambda k: (0 if int(k) == top_core else 1, int(k)))
         per_core: Dict[str, Any] = {}
-        for k in sorted(self.state["cores"].keys(), key=int):
+        for k in core_keys:
             self.check_control_commands()
             pc_dur = dur if int(k) == top_core else max(0.25, dur * 0.5)
             per_core[k] = self.backend.bench(core=int(k), all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
+            per_core[k]["core"] = int(k)
+        self._thermal_settle(1.5)
+        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
 
         single_core = dict(per_core.get(str(top_core)) or {})
         single_core["core"] = top_core
@@ -2182,100 +2328,165 @@ class UndervoltyOrchestrator:
                 f"Phase 2: Binary searching Core {core_idx} (CPPC {c.get('cppcPerfRank', 0)}{pref_tag})",
             )
 
-            # Capture CO=0 baseline stretch & IPC ratio (median of 3x250us samples to ignore single-SMI spikes)
-            self.backend.isolate_co(core_idx, 0)
-            base_ipcs: List[float] = []
-            base_sppms: List[int] = []
-            for _ in range(3):
-                base_st = self.backend.stretch(core_idx, window_us=250)
-                if base_st.get("ok"):
-                    iv = float(base_st.get("ipcMilli") or 0.0)
-                    if iv > 0.0:
-                        base_ipcs.append(iv)
-                    if base_st.get("stretchPpm"):
-                        base_sppms.append(int(base_st["stretchPpm"]))
-            baseline_ipc = sorted(base_ipcs)[len(base_ipcs) // 2] if base_ipcs else 0.0
-            baseline_sppm = sorted(base_sppms)[len(base_sppms) // 2] if base_sppms else 1_000_000
-            if baseline_ipc > 0.0:
-                c["baselineIpcMilli"] = round(baseline_ipc, 2)
-            if base_sppms:
-                c["lastStretchPpm"] = baseline_sppm
+            # Capture or reuse checkpointed CO=0 baseline stretch & IPC ratio (median of 3x250us samples)
+            cached_ipc = c.get("baselineIpcMilli")
+            cached_sppm = c.get("baselineStretchPpm")
+            if cached_ipc is not None and float(cached_ipc) > 0.0 and cached_sppm is not None and int(cached_sppm) > 0:
+                baseline_ipc = float(cached_ipc)
+                baseline_sppm = int(cached_sppm)
+            else:
+                self.backend.isolate_co(core_idx, 0)
+                base_ipcs: List[float] = []
+                base_sppms: List[int] = []
+                for _ in range(3):
+                    base_st = self.backend.stretch(core_idx, window_us=250)
+                    if base_st.get("ok"):
+                        iv = float(base_st.get("ipcMilli") or 0.0)
+                        if iv > 0.0:
+                            base_ipcs.append(iv)
+                        if base_st.get("stretchPpm"):
+                            base_sppms.append(int(base_st["stretchPpm"]))
+                baseline_ipc = sorted(base_ipcs)[len(base_ipcs) // 2] if base_ipcs else 0.0
+                baseline_sppm = sorted(base_sppms)[len(base_sppms) // 2] if base_sppms else 1_000_000
+                if baseline_ipc > 0.0:
+                    c["baselineIpcMilli"] = round(baseline_ipc, 2)
+                if base_sppms:
+                    c["baselineStretchPpm"] = baseline_sppm
+                    c["lastStretchPpm"] = baseline_sppm
+                self.save_state()
 
             # CRITICAL: CO offsets are negative, so the highest (least-negative) failed offset
             # is max(failed_set), NOT min(failed_set) — never re-probe at or below worst_fail!
             failed_set = set(int(x) for x in c.get("failedOffsets", []))
             worst_fail: Optional[int] = max(failed_set) if failed_set else None
-            best_pass: Optional[int] = None
+            crash_ceil_raw = c.get("phase2CrashCeil")
+            crash_ceil: Optional[int] = int(crash_ceil_raw) if crash_ceil_raw is not None else None
+            if crash_ceil is not None and crash_ceil > self.co_max:
+                self._abort_run(
+                    "ABORTED_BASELINE_UNSTABLE",
+                    "CORE_FREQUENCY_CEILING",
+                    f"Core {core_idx} hard-crashed at CO=+{self.co_max} ceiling.",
+                )
 
-            if self.profile_name == "SelfTest":
-                probe = -10 if (is_pref or int(c.get("cppcPerfRank", 0)) >= 200) else -15
-                if worst_fail is not None:
-                    probe = min(self.co_max, max(self.co_min, worst_fail + 4))
-                while probe < 0 and probe >= self.co_min:
+            eff_min = max(self.co_min, crash_ceil) if crash_ceil is not None else self.co_min
+            saved_best_raw = c.get("phase2BestPass")
+            best_pass: Optional[int] = None
+            if saved_best_raw is not None:
+                sb_val = int(saved_best_raw)
+                if (worst_fail is None or sb_val > worst_fail) and (crash_ceil is None or sb_val >= crash_ceil):
+                    best_pass = sb_val
+
+            def _checkpoint_p2_pass(val: int) -> None:
+                c["phase2BestPass"] = int(val)
+                self.save_state()
+
+            # If a hard crash raised phase2CrashCeil above any prior best_pass, probe crash_ceil directly
+            # instead of restarting from CO=0!
+            skip_neg_walk = False
+            thermal_hit = False
+            if best_pass is None and crash_ceil is not None and crash_ceil < 0:
+                if (worst_fail is None or crash_ceil > worst_fail) and crash_ceil not in failed_set:
                     self.check_control_commands()
-                    if worst_fail is not None and probe <= worst_fail:
-                        break
-                    ok, reason = self._probe_isolated_core(
-                        "Phase2_BinarySearch", core_idx, os_cpus, probe, stress_sec, max_t,
+                    ok_cc, reason_cc = self._probe_isolated_core(
+                        "Phase2_BinarySearch", core_idx, os_cpus, crash_ceil, stress_sec, max_t,
                         baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
                     )
-                    if ok:
-                        best_pass = probe
-                        if probe == self.co_min:
-                            break
-                        probe = max(self.co_min, probe - max(step * 2, 10))
+                    if ok_cc:
+                        best_pass = crash_ceil
+                        _checkpoint_p2_pass(best_pass)
+                        skip_neg_walk = True
                     else:
-                        worst_fail = probe if worst_fail is None else max(worst_fail, probe)
-                        if reason == "THERMAL_LIMIT":
+                        worst_fail = crash_ceil if worst_fail is None else max(worst_fail, crash_ceil)
+                        if reason_cc == "THERMAL_LIMIT":
                             best_pass = 0
-                            break
-                        break
-            else:
-                # CPPC-aware decelerating negative schedule (-3/-2 for top-2 preferred per CCD,
-                # -5/-3/-2 for non-preferred) with inline Ring-0 micro-stretch early-stop gate.
-                current_anchor = 0
-                while True:
-                    self.check_control_commands()
-                    next_probe = get_phase2_next_negative_probe(
-                        current_anchor,
-                        is_preferred=is_pref,
-                        co_min=self.co_min,
-                        profile_name=self.profile_name,
-                        bin_step=step,
-                    )
-                    if next_probe is None:
-                        break
-                    if worst_fail is not None and next_probe <= worst_fail:
-                        break
-                    ok, reason = self._probe_isolated_core(
-                        "Phase2_BinarySearch", core_idx, os_cpus, next_probe, stress_sec, max_t,
-                        baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
-                    )
-                    if ok:
-                        best_pass = next_probe
-                        current_anchor = next_probe
+                            thermal_hit = True
+                            skip_neg_walk = True
+
+            if not skip_neg_walk:
+                if self.profile_name == "SelfTest":
+                    if best_pass is not None:
+                        probe = max(eff_min, best_pass - max(step * 2, 10))
+                    elif worst_fail is not None:
+                        probe = min(self.co_max, max(eff_min, worst_fail + 4))
                     else:
-                        worst_fail = next_probe if worst_fail is None else max(worst_fail, next_probe)
-                        if reason == "THERMAL_LIMIT":
-                            best_pass = 0
+                        probe = max(eff_min, -10 if (is_pref or int(c.get("cppcPerfRank", 0)) >= 200) else -15)
+                    while probe < 0 and probe >= eff_min:
+                        self.check_control_commands()
+                        if best_pass is not None and probe >= best_pass:
                             break
-                        break
+                        if worst_fail is not None and probe <= worst_fail:
+                            break
+                        ok, reason = self._probe_isolated_core(
+                            "Phase2_BinarySearch", core_idx, os_cpus, probe, stress_sec, max_t,
+                            baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
+                        )
+                        if ok:
+                            best_pass = probe
+                            _checkpoint_p2_pass(best_pass)
+                            if probe <= eff_min:
+                                break
+                            probe = max(eff_min, probe - max(step * 2, 10))
+                        else:
+                            worst_fail = probe if worst_fail is None else max(worst_fail, probe)
+                            if reason == "THERMAL_LIMIT":
+                                if best_pass is None:
+                                    best_pass = 0
+                                thermal_hit = True
+                                break
+                            break
+                else:
+                    # CPPC-aware decelerating negative schedule (-3/-2 for top-2 preferred per CCD,
+                    # -5/-3/-2 for non-preferred) resuming cleanly from checkpointed phase2BestPass!
+                    current_anchor = best_pass if best_pass is not None else 0
+                    while True:
+                        self.check_control_commands()
+                        next_probe = get_phase2_next_negative_probe(
+                            current_anchor,
+                            is_preferred=is_pref,
+                            co_min=eff_min,
+                            profile_name=self.profile_name,
+                            bin_step=step,
+                        )
+                        if next_probe is None:
+                            break
+                        if worst_fail is not None and next_probe <= worst_fail:
+                            break
+                        if next_probe < eff_min:
+                            break
+                        ok, reason = self._probe_isolated_core(
+                            "Phase2_BinarySearch", core_idx, os_cpus, next_probe, stress_sec, max_t,
+                            baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
+                        )
+                        if ok:
+                            best_pass = next_probe
+                            current_anchor = next_probe
+                            _checkpoint_p2_pass(best_pass)
+                        else:
+                            worst_fail = next_probe if worst_fail is None else max(worst_fail, next_probe)
+                            if reason == "THERMAL_LIMIT":
+                                if best_pass is None:
+                                    best_pass = 0
+                                thermal_hit = True
+                                break
+                            break
 
             # Verify CO=0 if initial negative probe failed (or no negative step could run);
-            # never re-probe 0 or co_max if they already hard-crashed on a prior boot!
+            # never re-probe 0 or co_max if they already hard-crashed on a prior boot or violate crash_ceil!
             if best_pass is None:
                 failed_now = set(int(x) for x in c.get("failedOffsets", []))
                 ok0 = False
-                if 0 not in failed_now:
+                if 0 not in failed_now and (crash_ceil is None or 0 >= crash_ceil):
                     ok0, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, 0, stress_sec, max_t)
                 if ok0:
                     best_pass = 0
+                    _checkpoint_p2_pass(best_pass)
                 else:
                     ok_pos = False
                     if self.co_max not in failed_now and not any(f >= self.co_max for f in failed_now):
                         ok_pos, _ = self._probe_isolated_core("Phase2_BinarySearch", core_idx, os_cpus, self.co_max, stress_sec, max_t)
                     if ok_pos:
                         best_pass = self.co_max
+                        _checkpoint_p2_pass(best_pass)
                     else:
                         self._abort_run(
                             "ABORTED_BASELINE_UNSTABLE",
@@ -2283,30 +2494,36 @@ class UndervoltyOrchestrator:
                             f"Core {core_idx} unstable even at CO=+{self.co_max}.",
                         )
 
-            # Binary refine between worst_fail (exclusive) and best_pass (inclusive)
-            if worst_fail is not None and best_pass > worst_fail + step:
-                lo = worst_fail + 1
+            # Binary refine between max(worst_fail + 1, eff_min) and best_pass (inclusive), honoring phase2CrashCeil!
+            if (not thermal_hit) and worst_fail is not None and best_pass > max(worst_fail + step, eff_min):
+                lo = max(worst_fail + 1, eff_min)
                 hi = best_pass
                 while (hi - lo) >= step:
                     self.check_control_commands()
                     raw_mid = (lo + hi) // 2
                     # Floor-snap to step granularity (avoids Python round-half-to-even snapping onto hi)
                     mid = (raw_mid // step) * step
-                    if mid <= worst_fail:
+                    if mid <= worst_fail or mid < eff_min:
                         mid = raw_mid
-                    if mid >= hi or mid <= worst_fail:
+                    if mid >= hi or mid <= worst_fail or mid < eff_min:
                         break
-                    ok, _ = self._probe_isolated_core(
+                    ok, ref_reason = self._probe_isolated_core(
                         "Phase2_BinarySearch", core_idx, os_cpus, mid, stress_sec, max_t,
                         baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
                     )
                     if ok:
                         best_pass = mid
                         hi = mid
+                        _checkpoint_p2_pass(best_pass)
                     else:
                         worst_fail = mid
-                        lo = mid + 1
+                        if ref_reason == "THERMAL_LIMIT":
+                            break
+                        lo = max(mid + 1, eff_min)
 
+            if crash_ceil is not None and best_pass < crash_ceil:
+                best_pass = min(self.co_max, crash_ceil)
+            c["phase2BestPass"] = best_pass
             c["roughLimit"] = best_pass
             c["phase2Done"] = True
             self.backend.reset_co()
@@ -2627,7 +2844,8 @@ class UndervoltyOrchestrator:
             if not grp:
                 grp = sorted(co_map.keys())
             min_v = min(co_map[k] for k in grp)
-            self.state.setdefault("crashHistory", []).append({
+            grp_fp = format_co_map_fingerprint(co_map)
+            ev_grp: Dict[str, Any] = {
                 "timestampUtc": utc_now_iso(),
                 "type": "SMCA_ERROR" if reason == "SMCA_ERROR" else "SOFT_ERROR",
                 "phase": "Phase5_CombinedValidation",
@@ -2636,9 +2854,13 @@ class UndervoltyOrchestrator:
                 "workload": workload_name,
                 "reason": reason,
                 "subsetCores": list(grp) if len(grp) < len(co_map) else None,
-            })
+            }
+            if grp_fp:
+                ev_grp["coFingerprint"] = grp_fp
+            self.state.setdefault("crashHistory", []).append(ev_grp)
+            # Back off ONLY cores sitting at the deepest min_v tier (never double-penalize already-isolated cores at min_v+2!)
             for k in grp:
-                if co_map[k] <= min_v + 2:
+                if co_map[k] == min_v:
                     co_map[k] = min(self.co_max, co_map[k] + step)
                     cores[str(k)]["combinedLimit"] = co_map[k]
             self.save_state()
@@ -2684,10 +2906,10 @@ class UndervoltyOrchestrator:
             elif narrowed:
                 _backoff_p5_group(narrowed, pb_wl, "HARD_CRASH_BISECT_SUBSET", step=2)
             else:
-                # True all-core shared-rail crash (neither CCD0 nor CCD1 failed alone) -> back off deepest cores +2
+                # True all-core shared-rail crash (neither CCD0 nor CCD1 failed alone) -> back off deepest tier +2
                 min_v = min(co_map.values())
                 for k in co_map:
-                    if co_map[k] <= min_v + 2:
+                    if co_map[k] == min_v:
                         co_map[k] = min(self.co_max, co_map[k] + 2)
                 _sync_p5_limits()
                 self.save_state()
@@ -2872,6 +3094,7 @@ class UndervoltyOrchestrator:
                     max_t=max_t,
                     cs_spec="",
                     narrowed_initial=narrowed_init,
+                    failed_subtest=str(failed_res.get("failedSubtest") or ""),
                 )
                 if bres.get("reason") == "THERMAL_LIMIT":
                     self._abort_run(
@@ -2908,14 +3131,22 @@ class UndervoltyOrchestrator:
 
         # Zen 5 Automated Curve Shaper Polish:
         # Band 0 (Med Freq) + Band 1 (High Freq) + Band 2 (Max Freq), Low Temp always 0.
-        # Enforces per-core failedOffsets ceiling invariant so global High/Max CS never pushes
-        # any weak/preferred core past its safe voltage floor.
+        # Runs strictly on top of buffered finalRecommendedCo (matching Phase 6 & BIOS) so
+        # Dual-CCD -40 Med-Freq headroom is computed against real final COs (e.g. -34, NOT -36)!
         cs = self.state["curveShaper"]
         if cs.get("supported") and not cs.get("done"):
             self._set_progress("Phase5_CombinedValidation", 83.0, "Phase 5b: Zen 5 Curve Shaper (Med/High/Max Freq Polish)")
+            buf_cs = int(self.state.get("safetyBufferCo", self.prof["safetyBufferCo"]))
+            cs_co_map: Dict[int, int] = {}
+            for cid_s in cores:
+                idx_c = int(cid_s)
+                comb_v = int(co_map[idx_c])
+                cs_co_map[idx_c] = min(0, comb_v + buf_cs) if comb_v <= 0 else min(self.co_max, comb_v + buf_cs)
+
             self.backend.reset_cs()
-            self.backend.set_co_map(co_map)
+            self.backend.set_co_map(cs_co_map)
             cs_sec = float(self.prof["csProbeSec"])
+            med_cliff_sec = 0.2 if self.profile_name == "SelfTest" else min(8.0, max(4.0, cs_sec * 0.2))
 
             hw = self.state.get("hardware") or {}
             pbo_env = self.state.get("pboEnvelope") or {}
@@ -2937,8 +3168,8 @@ class UndervoltyOrchestrator:
 
             caps = compute_curve_shaper_caps(
                 cores=cores,
-                co_map=co_map,
-                safety_buffer=int(self.state.get("safetyBufferCo", self.prof["safetyBufferCo"])),
+                co_map=cs_co_map,
+                safety_buffer=buf_cs,
                 ccds=ccds,
                 is_pbo200_dual_ccd=is_pbo200_dual_ccd,
                 preferred_cores=pref_set,
@@ -2948,6 +3179,7 @@ class UndervoltyOrchestrator:
             cap_med = int(caps["headroomCapMed"])
             cap_high = int(caps["headroomCapHigh"])
             cap_max = int(caps["headroomCapMax"])
+            any_band_probed = False
 
             # Pick highest-CPPC boost core (CCD1 on Dual-CCD X3D!) + Core 0 for Max-freq transient probe
             ranked_ids = sorted(cores.keys(), key=lambda k: (-int(cores[k].get("cppcPerfRank", 0)), int(k)))
@@ -2955,17 +3187,25 @@ class UndervoltyOrchestrator:
             if 0 not in max_probe_cores:
                 max_probe_cores.append(0)
 
-            # Band 0: Medium Frequency (safe even when +200 MHz peak boost cores cap High/Max at 0)
+            # Band 0: Medium Frequency (y-cruncher + short cliff_drop transition check)
             med_raw = 0
             if cap_med <= -6:
                 for val in (-3, -6, -9, -12):
                     if val < cap_med:
                         break
                     self.check_control_commands()
+                    any_band_probed = True
                     spec = f"med:0,{val},{val}"
-                    self.write_precommit("Phase5_CombinedValidation", None, val, "curve_shaper_med", {"curveShaperTier": "med"})
+                    self.write_precommit(
+                        "Phase5_CombinedValidation", None, val, "curve_shaper_med",
+                        {"curveShaperTier": "med", "coMap": cs_co_map},
+                    )
                     self.backend.set_cs(spec)
                     r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
+                    if r["passed"]:
+                        r_cliff = self.backend.run_workload("cliff_drop", [], -1, med_cliff_sec, max_t, self.watchdog)
+                        if not r_cliff["passed"]:
+                            r = r_cliff
                     self.clear_precommit()
                     if r["passed"]:
                         med_raw = val
@@ -2989,11 +3229,12 @@ class UndervoltyOrchestrator:
                     if val < cap_high:
                         break
                     self.check_control_commands()
+                    any_band_probed = True
                     parts = ([f"med:0,{med_final},{med_final}"] if med_final < 0 else []) + [f"high:0,{val},{val}"]
                     spec = ";".join(parts)
                     self.write_precommit(
                         "Phase5_CombinedValidation", None, val, "curve_shaper_high",
-                        {"curveShaperTier": "high", "medFreqRaw": med_raw, "medFreqFinal": med_final},
+                        {"curveShaperTier": "high", "coMap": cs_co_map, "medFreqRaw": med_raw, "medFreqFinal": med_final},
                     )
                     self.backend.set_cs(spec)
                     r = self.backend.run_workload("ycruncher_kizuna", [], -1, cs_sec, max_t, self.watchdog)
@@ -3012,6 +3253,7 @@ class UndervoltyOrchestrator:
                     if val < cap_max:
                         break
                     self.check_control_commands()
+                    any_band_probed = True
                     parts = []
                     if med_final < 0:
                         parts.append(f"med:0,{med_final},{med_final}")
@@ -3021,7 +3263,7 @@ class UndervoltyOrchestrator:
                     spec = ";".join(parts)
                     self.write_precommit(
                         "Phase5_CombinedValidation", None, val, "curve_shaper_max",
-                        {"curveShaperTier": "max", "medFreqRaw": med_raw, "medFreqFinal": med_final},
+                        {"curveShaperTier": "max", "coMap": cs_co_map, "medFreqRaw": med_raw, "medFreqFinal": med_final},
                     )
                     self.backend.set_cs(spec)
                     all_max_ok = True
@@ -3046,13 +3288,32 @@ class UndervoltyOrchestrator:
             if mx_final < 0:
                 spec_parts.append(f"max:0,{mx_final},{mx_final}")
             final_spec = ";".join(spec_parts)
+
+            if final_spec:
+                skip_reason = ""
+            elif not any_band_probed:
+                lim_tag = f", limitingCore=C{caps['limitingCore']}" if caps["limitingCore"] is not None else ""
+                skip_reason = (
+                    f"Skipped probing — zero headroom after per-core/floor caps "
+                    f"(Med={cap_med}, High={cap_high}, Max={cap_max}{lim_tag})"
+                )
+            else:
+                skip_reason = (
+                    f"Probed bands yielded 0 after +3 safety backoff "
+                    f"(MedRaw={med_raw}, HighRaw={hi_raw}, MaxRaw={mx_raw})"
+                )
+
             cs.update({
-                "probeVerified": True,
+                "probeVerified": bool(any_band_probed),
                 "done": True,
                 "tuned": bool(final_spec),
+                "skippedReason": skip_reason,
                 "spec": final_spec,
                 "medFreqRaw": med_raw,
                 "medFreqFinal": med_final,
+                "headroomCapMed": cap_med,
+                "headroomCapHigh": cap_high,
+                "headroomCapMax": cap_max,
                 "headroomCapHighMax": int(caps["headroomCapHighMax"]),
                 "limitingCore": caps["limitingCore"],
                 "highFreqRaw": hi_raw,
@@ -3389,6 +3650,7 @@ class UndervoltyOrchestrator:
                         max_t=max_t,
                         cs_spec=cs_spec,
                         narrowed_initial=narrow_init6,
+                        failed_subtest=str(bad_r.get("failedSubtest") or ""),
                     )
                     if bres_s6.get("reason") == "THERMAL_LIMIT":
                         self._abort_run(
@@ -3464,6 +3726,7 @@ class UndervoltyOrchestrator:
         cs_obj = self.state.get("curveShaper") or {}
         cs_spec = normalize_curve_shaper_spec(str(cs_obj.get("spec") or "")) if cs_obj.get("tuned") else ""
         top_core = select_top_boost_core(self.state)
+        peak_cand_core = select_peak_boost_candidate_core(self.state, top_core=top_core)
 
         self.backend.set_co_map(co_map)
         if cs_spec:
@@ -3472,15 +3735,33 @@ class UndervoltyOrchestrator:
             self.backend.reset_cs()
 
         dur = float(self.prof["benchSec"])
-        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
+        self._thermal_settle(3.0)
+
+        # Run cool Single-Core final benchmarks FIRST (top_core & peak_cand_core while coolest) BEFORE All-Core!
+        def _p7_core_order(k: str) -> Tuple[int, int]:
+            ik = int(k)
+            if ik == top_core:
+                return (0, ik)
+            if peak_cand_core is not None and ik == peak_cand_core:
+                return (1, ik)
+            return (2, ik)
+
         per_core: Dict[str, Any] = {}
-        for cid in sorted(cores.keys(), key=int):
-            pc_dur = dur if int(cid) == top_core else max(0.25, dur * 0.5)
-            per_core[cid] = self.backend.bench(core=int(cid), all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
+        for cid in sorted(cores.keys(), key=_p7_core_order):
+            self.check_control_commands()
+            ic = int(cid)
+            pc_dur = dur if (ic == top_core or (peak_cand_core is not None and ic == peak_cand_core)) else max(0.25, dur * 0.5)
+            b_res = self.backend.bench(core=ic, all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
+            b_res["core"] = ic
+            per_core[cid] = b_res
+            self._update_core_clock_telemetry(cores[cid], b_res)
+
+        self._thermal_settle(1.5)
+        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
 
         single_core = dict(per_core.get(str(top_core)) or {})
         single_core["core"] = top_core
-        self.state["finalBench"] = {
+        fin_bench: Dict[str, Any] = {
             "allCoreBench": all_core,
             "singleCoreBench": single_core,
             "perCoreBench": per_core,
@@ -3488,9 +3769,15 @@ class UndervoltyOrchestrator:
             "appliedCurveShaperSpec": cs_spec,
             "benchmarkedUtc": utc_now_iso(),
         }
+        if peak_cand_core is not None and str(peak_cand_core) in per_core:
+            fin_bench["peakBoostCore"] = peak_cand_core
+            fin_bench["peakBoostBench"] = dict(per_core[str(peak_cand_core)])
+        self.state["finalBench"] = fin_bench
         self.state["status"] = "COMPLETED"
         self.state["completedUtc"] = utc_now_iso()
-        self.state["abSummary"] = compute_ab_summary(self.state)
+        ab_sum = compute_ab_summary(self.state)
+        self.state["abSummary"] = ab_sum
+        self.state["phase7AbSummary"] = dict(ab_sum) if isinstance(ab_sum, dict) else None
         final_elapsed = self._current_elapsed_sec()
         self.state["elapsedSeconds"] = final_elapsed
         self.state["progress"] = {
@@ -3509,6 +3796,23 @@ class UndervoltyOrchestrator:
         exports = export_all_usb_artifacts(self.data_root, self.state)
         self.state["exports"] = exports
         self.save_state()
+        if isinstance(ab_sum, dict):
+            pk_part = (
+                f", Peak 1T {ab_sum.get('peakSingleCoreMhz', 0.0):.1f} MHz (C{ab_sum.get('peakSingleCoreIndex', top_core)})"
+                if ab_sum.get("peakSingleCoreMhz", 0.0) > 0.0
+                else ""
+            )
+            sc_part = (
+                f", 1T(C{ab_sum.get('singleCoreIndex', top_core)}) {ab_sum.get('singleCoreDeltaPct', 0.0):+.2f}% "
+                f"({ab_sum.get('singleEffMhzDelta', 0.0):+.0f} MHz)"
+                if ab_sum.get("hasSingleCore")
+                else ""
+            )
+            self.log(
+                f"Phase 7 A/B Summary: All-Core {ab_sum.get('allCoreDeltaPct', 0.0):+.2f}%, "
+                f"Clock {ab_sum.get('effMhzDelta', 0.0):+.0f} MHz, "
+                f"Temp {ab_sum.get('tempDeltaC', 0.0):+.1f}C{sc_part}{pk_part}"
+            )
         self.log(f"COMPLETED tuning run! Profile exported to {exports.get('profilePath', '')}")
 
 

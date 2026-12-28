@@ -29,6 +29,7 @@ from undervolty_platform import (
     pin_to_housekeeping_cpu,
     read_auto_resume_status,
     read_bench_ab_status,
+    read_hwmon_telemetry,
     reboot_to_uefi_bios,
     write_control_command,
 )
@@ -107,7 +108,14 @@ def _format_tui_ab_lines(ab: Optional[Dict[str, Any]]) -> List[str]:
         b_scm = float(ab.get("baseSingleEffMhz") or 0.0)
         f_scm = float(ab.get("finalSingleEffMhz") or 0.0)
         sc_clk = f"  |  Clock: {ANSI_CYAN}{sc_md:+.0f} MHz ({b_scm:.0f}->{f_scm:.0f}){ANSI_RESET}" if (b_scm > 0.0 and f_scm > 0.0) else ""
-        out.append(f"   1-Core (C{sc_idx}): {sc_col}{sc_pct:+.2f}%{ANSI_RESET} gain{sc_clk}")
+        pk_mhz = float(ab.get("peakSingleCoreMhz") or 0.0)
+        pk_idx = int(ab.get("peakSingleCoreIndex") if ab.get("peakSingleCoreIndex") is not None else sc_idx)
+        pk_part = f"  |  Peak: {ANSI_GREEN}{pk_mhz:.0f} MHz{ANSI_RESET} (C{pk_idx})" if pk_mhz > 0.0 else ""
+        out.append(f"   1-Core (C{sc_idx}): {sc_col}{sc_pct:+.2f}%{ANSI_RESET} gain{sc_clk}{pk_part}")
+    elif float(ab.get("peakSingleCoreMhz") or 0.0) > 0.0:
+        pk_mhz = float(ab.get("peakSingleCoreMhz") or 0.0)
+        pk_idx = int(ab.get("peakSingleCoreIndex") or 0)
+        out.append(f"   Peak 1-Core Boost (C{pk_idx}): {ANSI_GREEN}{pk_mhz:.0f} MHz{ANSI_RESET}")
     return out
 
 
@@ -157,7 +165,10 @@ def render_dashboard_frame(
         return "\n".join(lines)
 
     cpu = hw_info.get("cpu") or {}
-    plat = hw_info.get("platform") or {}
+    state_plat = ((state or {}).get("hardware") or {}).get("platform")
+    plat = dict(hw_info.get("platform") or {})
+    if isinstance(state_plat, dict):
+        plat.update({k: v for k, v in state_plat.items() if v is not None and v != ""})
     nvme_cnt = _count_nvme_mounts()
     nvme_badge = f"{ANSI_GREEN}ZERO NVME MOUNTS (SAFE){ANSI_RESET}" if nvme_cnt == 0 else f"{ANSI_RED}{nvme_cnt} NVME MOUNTED{ANSI_RESET}"
 
@@ -393,15 +404,34 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     try:
         if old_tty is not None:
             tty.setcbreak(fd)
+        last_tel: Dict[str, Any] = {}
+        last_tel_ts = 0.0
         while True:
-            tel = backend.telemetry() if backend else {}
+            running_now = _is_running()
+            now_m = time.monotonic()
+            if running_now:
+                hwm_tel = read_hwmon_telemetry(fallback_smca_events=int(last_tel.get("smcaEvents") or 0))
+                if hwm_tel is not None:
+                    tel = hwm_tel
+                    last_tel = tel
+                    last_tel_ts = now_m
+                elif backend and ((now_m - last_tel_ts) >= 2.5 or not last_tel):
+                    tel = backend.telemetry()
+                    last_tel = tel
+                    last_tel_ts = now_m
+                else:
+                    tel = last_tel
+            else:
+                tel = backend.telemetry() if backend else {}
+                last_tel = tel
+                last_tel_ts = now_m
             st = load_state_resilient(data_root, repair=False)
             ar = read_auto_resume_status(data_root)
             bab = read_bench_ab_status(data_root)
             bab_active = bool(bab and bab.get("active"))
             if bab_active:
                 was_bench_ab_active = True
-            elif was_bench_ab_active and not _is_running():
+            elif was_bench_ab_active and not running_now:
                 was_bench_ab_active = False
                 status_msg = str((bab or {}).get("message") or "A/B Benchmark complete — Stock (CO=0) vs. Tuned updated!")
             sys.stdout.write(
@@ -415,7 +445,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             )
             sys.stdout.flush()
 
-            wait_sec = 0.5 if ((ar and ar.get("active")) or bab_active or _is_running()) else 2.0
+            wait_sec = 0.5 if (ar and ar.get("active")) else (1.0 if bab_active else 2.0)
             rlist, _, _ = select.select([sys.stdin], [], [], wait_sec)
             if not rlist:
                 continue

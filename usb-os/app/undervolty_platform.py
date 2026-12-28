@@ -586,13 +586,101 @@ def find_stress_binaries(extra_dirs: Sequence[str] = ()) -> Dict[str, Optional[s
     return found
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+YCRUNCHER_SUBTESTS: Tuple[str, ...] = (
+    "VT3", "N63", "N64", "N32", "BBP", "BKT",
+    "SFTv4", "SFT", "SNT", "SVT", "FFTv4", "FFT", "HNT", "VST", "C17",
+)
+_YCRUNCHER_SUBTEST_CANON: Dict[str, str] = {t.lower(): t for t in YCRUNCHER_SUBTESTS}
+_YCRUNCHER_SUBTEST_ALT = "|".join(re.escape(t) for t in YCRUNCHER_SUBTESTS)
 YCRUNCHER_ERROR_RE = re.compile(
-    r"Coefficient is too large|Hardware Error|Hardware Failure|Logical Error|Computation failed|"
-    r"AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|"
-    r"CORRUPTION|[1-9]\d*\s+error\(s\)\s+(?:detected|encountered)|"
-    r"Total Errors:\s*[1-9]|Stopping test|FATAL ERROR|ROUNDING|ILLEGAL SUMOUT",
+    rf"Coefficient is too large|Hardware Error|Hardware Failure|Logical Error|Computation failed|"
+    rf"AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|"
+    rf"CORRUPTION|[1-9]\d*\s+error\(s\)\s+(?:detected|encountered)|"
+    rf"Total Errors:\s*[1-9]|Stopping test|FATAL ERROR|ROUNDING|ILLEGAL SUMOUT|"
+    rf"Running\s+(?:{_YCRUNCHER_SUBTEST_ALT})\s*:\s*Fail(?:ed)?\b",
     re.I,
 )
+_YCRUNCHER_FAIL_LINE_RE = re.compile(
+    rf"(?:Test\s+Failed|Failed\s+Test|Error\(s\)\s+(?:detected\s+|encountered\s+)?in(?:\s+test)?|Failure\s+in)[:\s-]+\b({_YCRUNCHER_SUBTEST_ALT})\b",
+    re.I,
+)
+_YCRUNCHER_ACTIVE_RE = re.compile(
+    rf"^\s*(?:\[?(?:\d{{4}}-\d{{2}}-\d{{2}}\s+)?\d{{2}}:\d{{2}}:\d{{2}}(?:\.\d+)?\]?\s+)?"
+    rf"(?:Running|Starting|Executing|Test(?:\s+#?\d+)?)\b[^\"\n]*?[:\-\s]\b({_YCRUNCHER_SUBTEST_ALT})\b",
+    re.I,
+)
+_YCRUNCHER_MENU_ROW_RE = re.compile(
+    rf"^\s*\d+\s+({_YCRUNCHER_SUBTEST_ALT})\b",
+    re.I,
+)
+_YCRUNCHER_ROW_RE = re.compile(
+    rf"^\s*({_YCRUNCHER_SUBTEST_ALT})\b\s*(?:\||-\s+[A-Za-z]|\(\d|\s+(?:Running|Starting|Failed|Fail|Pass))",
+    re.I,
+)
+_YCRUNCHER_TOKEN_RE = re.compile(rf"\b({_YCRUNCHER_SUBTEST_ALT})\b", re.I)
+_YCRUNCHER_ZERO_FAIL_RE = re.compile(r"\b(?:0\s+fail(?:ed|ures?)?|fail(?:ed|ures?)?\s*[:=\s]\s*0)\b", re.I)
+
+
+def strip_ansi_escapes(text: str) -> str:
+    """Strip ANSI CSI color/cursor escape sequences emitted by Linux CLI stressers like y-cruncher."""
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def extract_ycruncher_subtest_from_workload(workload: str) -> Optional[str]:
+    """Extract canonical y-cruncher sub-test suffix from workload names like 'bisect_ycruncher_komari:BKT'."""
+    wl = (workload or "").strip()
+    if ":" not in wl:
+        return None
+    suffix = wl.rsplit(":", 1)[1].strip().lower()
+    return _YCRUNCHER_SUBTEST_CANON.get(suffix)
+
+
+def parse_ycruncher_failing_subtest(stdout_text: str) -> Optional[str]:
+    """Parse the active/failing y-cruncher StressTest sub-test (VT3/N63/BBP/BKT/etc.) from stdout."""
+    if not stdout_text:
+        return None
+
+    clean_text = strip_ansi_escapes(stdout_text)
+    active_sub: Optional[str] = None
+    last_seen_active: Optional[str] = None
+    for raw_line in clean_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Ignore quoted StressTest config echo lines (e.g. '"BKT"') and numbered startup menu rows
+        if (line.startswith('"') and line.endswith('"')) or _YCRUNCHER_MENU_ROW_RE.match(line):
+            continue
+
+        mf = _YCRUNCHER_FAIL_LINE_RE.search(line)
+        if mf:
+            return _YCRUNCHER_SUBTEST_CANON.get(mf.group(1).lower())
+
+        ma = _YCRUNCHER_ACTIVE_RE.search(line)
+        if ma:
+            active_sub = _YCRUNCHER_SUBTEST_CANON.get(ma.group(1).lower())
+            last_seen_active = active_sub
+        else:
+            mr = _YCRUNCHER_ROW_RE.search(line)
+            if mr:
+                active_sub = _YCRUNCHER_SUBTEST_CANON.get(mr.group(1).lower())
+                last_seen_active = active_sub
+
+        if YCRUNCHER_ERROR_RE.search(line):
+            mt = _YCRUNCHER_TOKEN_RE.search(line)
+            if mt:
+                return _YCRUNCHER_SUBTEST_CANON.get(mt.group(1).lower())
+            if active_sub:
+                return active_sub
+
+        # Catch tabular/status fail lines ("BKT | 00:05:15 | FAIL", "BKT Pass: 0 Fail: 1", "Running BKT: Failed")
+        # while strictly ignoring zero-fail rows like "VT3 Pass: 1 Fail: 0" or "0 failed"!
+        if active_sub:
+            scrubbed = _YCRUNCHER_ZERO_FAIL_RE.sub("", line)
+            if re.search(r"\bFAIL(?:ED|URE)?\b", scrubbed, re.I):
+                return active_sub
+
+    return last_seen_active
 
 MPRIME_ERROR_RE = re.compile(
     r"FATAL ERROR|ROUNDING|HARDWARE\s+(?:FAILURE|ERROR)|ILLEGAL SUMOUT|Possible hardware (?:failure|error)|"
@@ -758,21 +846,118 @@ def parse_dmesg_mce_events(
     return events
 
 
-def find_k10temp_hwmon_path(hwmon_glob: str = "/sys/class/hwmon/hwmon*") -> Optional[str]:
-    """Locate AMD k10temp/zenpower temp1_input sysfs path for zero-fork 2 Hz thermal polling."""
+_DEFAULT_HWMON_GLOB = "/sys/class/hwmon/hwmon*"
+_HWMON_TELEMETRY_CACHE: Optional[Dict[str, Optional[str]]] = None
+_HWMON_TELEMETRY_NEXT_SCAN: float = 0.0
+
+
+def find_k10temp_hwmon_dir(hwmon_glob: str = _DEFAULT_HWMON_GLOB) -> Optional[str]:
+    """Locate AMD k10temp/zenpower hwmon directory."""
     for hdir in sorted(glob.glob(hwmon_glob)):
         name_path = os.path.join(hdir, "name")
-        temp_path = os.path.join(hdir, "temp1_input")
-        if not os.path.isfile(name_path) or not os.path.isfile(temp_path):
+        if not os.path.isfile(name_path):
             continue
         try:
             with open(name_path, "r", encoding="utf-8") as f:
                 name = f.read(64).strip().lower()
             if name in ("k10temp", "zenpower"):
-                return temp_path
+                return hdir
         except OSError:
             continue
     return None
+
+
+def find_k10temp_hwmon_path(hwmon_glob: str = _DEFAULT_HWMON_GLOB) -> Optional[str]:
+    """Locate AMD k10temp/zenpower temp1_input sysfs path for zero-fork 2 Hz thermal polling."""
+    hdir = find_k10temp_hwmon_dir(hwmon_glob)
+    if not hdir:
+        return None
+    temp_path = os.path.join(hdir, "temp1_input")
+    return temp_path if os.path.isfile(temp_path) else None
+
+
+def _discover_hwmon_temp_paths(hwmon_glob: str = _DEFAULT_HWMON_GLOB) -> Optional[Dict[str, Optional[str]]]:
+    hdir = find_k10temp_hwmon_dir(hwmon_glob)
+    if not hdir:
+        return None
+    tctl_path: Optional[str] = None
+    ccd_entries: List[Tuple[int, str]] = []
+    for ipath in sorted(glob.glob(os.path.join(hdir, "temp*_input"))):
+        base = os.path.basename(ipath)
+        m = re.match(r"^temp(\d+)_input$", base)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        lpath = os.path.join(hdir, f"temp{idx}_label")
+        lbl = ""
+        if os.path.isfile(lpath):
+            try:
+                with open(lpath, "r", encoding="utf-8") as lf:
+                    lbl = lf.read(32).strip().lower()
+            except OSError:
+                lbl = ""
+        if lbl == "tctl" or (not lbl and idx == 1 and tctl_path is None):
+            tctl_path = ipath
+        elif lbl.startswith("tccd"):
+            cm = re.search(r"(\d+)", lbl)
+            ccd_ord = int(cm.group(1)) if cm else idx
+            ccd_entries.append((ccd_ord, ipath))
+    if tctl_path is None:
+        cand1 = os.path.join(hdir, "temp1_input")
+        if os.path.isfile(cand1):
+            tctl_path = cand1
+    if tctl_path is None:
+        return None
+    ccd_entries.sort(key=lambda x: x[0])
+    return {
+        "tctl": tctl_path,
+        "ccd0": ccd_entries[0][1] if len(ccd_entries) >= 1 else None,
+        "ccd1": ccd_entries[1][1] if len(ccd_entries) >= 2 else None,
+    }
+
+
+def read_hwmon_telemetry(
+    hwmon_glob: str = _DEFAULT_HWMON_GLOB,
+    fallback_smca_events: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """Read Tctl/CCD0/CCD1 directly from k10temp/zenpower sysfs with ZERO subprocess forks."""
+    global _HWMON_TELEMETRY_CACHE, _HWMON_TELEMETRY_NEXT_SCAN
+    if hwmon_glob == _DEFAULT_HWMON_GLOB:
+        paths = _HWMON_TELEMETRY_CACHE
+        now_m = time.monotonic()
+        if paths is None and now_m >= _HWMON_TELEMETRY_NEXT_SCAN:
+            paths = _discover_hwmon_temp_paths(hwmon_glob)
+            _HWMON_TELEMETRY_CACHE = paths
+            _HWMON_TELEMETRY_NEXT_SCAN = 0.0 if paths else (now_m + 30.0)
+    else:
+        paths = _discover_hwmon_temp_paths(hwmon_glob)
+    if not paths or not paths.get("tctl"):
+        return None
+
+    def _read_mc(p: Optional[str]) -> Optional[float]:
+        if not p:
+            return None
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                val = int(f.read(32).strip()) / 1000.0
+            if 0.0 < val <= MAX_PLAUSIBLE_TEMP_C:
+                return round(val, 2)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    tctl_c = _read_mc(paths.get("tctl"))
+    if tctl_c is None:
+        return None
+    return {
+        "ok": True,
+        "tctlC": tctl_c,
+        "ccd0C": _read_mc(paths.get("ccd0")),
+        "ccd1C": _read_mc(paths.get("ccd1")),
+        "prochot": False,
+        "smcaEvents": int(fallback_smca_events),
+        "source": "hwmon",
+    }
 
 
 def _parse_hwloc_cpuset_hex(mask_str: str) -> List[int]:
@@ -1032,7 +1217,11 @@ def build_ycruncher_stress_cfg(
     else:
         default_mem_mb = 512
 
-    if "vt3" in wl:
+    explicit_subtest = extract_ycruncher_subtest_from_workload(workload)
+    if explicit_subtest:
+        tests = [explicit_subtest]
+        mem_mb = max(512, default_mem_mb) if (explicit_subtest == "VT3" and avail_mb >= 4096) else default_mem_mb
+    elif "vt3" in wl:
         tests = ["VT3"]
         mem_mb = max(512, default_mem_mb) if avail_mb >= 4096 else 512
     elif "komari" in wl or "kizuna" in wl:
@@ -1658,12 +1847,19 @@ class HardwareBackend:
                 f.write(build_ycruncher_stress_cfg(workload, os_cpus, duration_sec))
             cmd = [binary, "pause:-2", "skip-warnings", "config", cfg_path]
             natural_sec = float(max(5, int(round(duration_sec))))
-            return self._run_external_pinned(
+            res = self._run_external_pinned(
                 cmd, workload, "y-cruncher", os_cpus, duration_sec + 25.0,
                 max_temp_c, pre_events, watchdog, cwd=os.path.dirname(binary) or None,
                 c0_scope=c0_scope, natural_exit_sec=natural_sec,
                 pre_smca_events=pre_smca_events, core_index=core_index,
+                return_stdout=True,
             )
+            stdout_txt = str(res.pop("_stdout", "") or "")
+            if not res["passed"]:
+                sub = parse_ycruncher_failing_subtest(stdout_txt)
+                if sub:
+                    res["failedSubtest"] = sub
+            return res
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -1956,8 +2152,9 @@ class HardwareBackend:
 
         new_smca, smca_attr = self._collect_new_smca(pre_events, pre_smca_events)
         # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
+        # Strip ANSI color sequences first (Linux y-cruncher v0.8.x colors numbers & Failed/Passed!)
         err_re = MPRIME_ERROR_RE if engine == "mprime" else YCRUNCHER_ERROR_RE
-        calc_err = bool(err_re.search(out or ""))
+        calc_err = bool(err_re.search(strip_ansi_escapes(out or "")))
         rc = proc.returncode
         # Continuous stressers (stop_at_duration=True, e.g. mprime -t) must NEVER exit on their
         # own before limit_sec (even with rc==0); self-terminating stressers (y-cruncher) must
@@ -2111,7 +2308,7 @@ class SimHardwareBackend:
             "topology": {"physicalCores": n, "logicalThreads": n * 2, "threadsPerCore": 2, "ccds": self.ccds},
             "platform": {
                 "scalingDriver": "amd-pstate-epp",
-                "governor": "performance",
+                "governor": "powersave",
                 "epp": "performance",
                 "amdPstateMaxMhz": float(fmax),
                 "isolatedCpus": "",
@@ -2229,8 +2426,17 @@ class SimHardwareBackend:
         core_ceil = rep_fmax if (not (self.ccds > 1 and self.is_x3d) or is_ccd1) else (rep_fmax - 400.0)
         sc_base_mhz = core_ceil - 120.0 + min(120.0, max(-120.0, -eff_co * 3.5))
         eff_sc = round(sc_base_mhz * st["stretchRatio"], 1)
+        peak_sc_rep = round(core_ceil, 1)
+        peak_sc_eff = round(max(eff_sc, (core_ceil - 30.0 + min(30.0, max(-40.0, -eff_co * 1.2))) * st["stretchRatio"]), 1)
         sc_temp = round(max(44.0, 62.0 + eff_co * 0.15), 1)
-        return {"ok": True, "passed": True, "core": c, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops, 1), "effectiveMhz": eff_sc, "stretchRatio": st["stretchRatio"], "stretchPpm": st["stretchPpm"], "peakTempC": sc_temp, "checksumOk": True, "smcaNewErrors": 0}
+        return {
+            "ok": True, "passed": True, "core": c,
+            "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops, 1),
+            "effectiveMhz": eff_sc, "reportedMhz": peak_sc_rep,
+            "peakEffectiveMhz": peak_sc_eff, "peakReportedMhz": peak_sc_rep,
+            "stretchRatio": st["stretchRatio"], "stretchPpm": st["stretchPpm"],
+            "peakTempC": sc_temp, "checksumOk": True, "smcaNewErrors": 0,
+        }
 
     def run_workload(
         self, workload: str, os_cpus: List[int], core_index: int,

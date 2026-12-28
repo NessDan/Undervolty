@@ -34,6 +34,7 @@ from undervolty_platform import (
     pin_to_housekeeping_cpu,
     read_auto_resume_status,
     read_bench_ab_status,
+    read_hwmon_telemetry,
     reboot_to_uefi_bios,
     write_control_command,
 )
@@ -88,9 +89,32 @@ class ControlCenterContext:
             except Exception:
                 hw = None
 
+        runner_alive = (
+            (self.runner_proc is not None and self.runner_proc.poll() is None)
+            or is_orchestrator_running(self.data_root)
+        )
+
         tel: Dict[str, Any] = {}
-        if self.backend is not None:
-            now_mono = time.monotonic()
+        now_mono = time.monotonic()
+        if runner_alive:
+            hwm_tel = read_hwmon_telemetry(fallback_smca_events=int(self._tel_cache.get("smcaEvents") or 0))
+            if hwm_tel is not None:
+                tel = hwm_tel
+                self._tel_cache = tel
+                self._tel_cache_ts = now_mono
+            elif self.backend is not None:
+                if (now_mono - self._tel_cache_ts) < 2.0 and self._tel_cache:
+                    tel = self._tel_cache
+                else:
+                    try:
+                        tel = self.backend.telemetry()
+                        self._tel_cache = tel
+                        self._tel_cache_ts = now_mono
+                    except Exception:
+                        tel = self._tel_cache
+            else:
+                tel = self._tel_cache
+        elif self.backend is not None:
             if (now_mono - self._tel_cache_ts) < 1.0 and self._tel_cache:
                 tel = self._tel_cache
             else:
@@ -101,10 +125,15 @@ class ControlCenterContext:
                 except Exception:
                     tel = self._tel_cache
 
-        runner_alive = (
-            (self.runner_proc is not None and self.runner_proc.poll() is None)
-            or is_orchestrator_running(self.data_root)
-        )
+        addrs = list_ipv4_addresses()
+        lan_ip = ""
+        for _iface, _ip in addrs:
+            if not _ip.startswith("169.254."):
+                lan_ip = _ip
+                break
+        if not lan_ip and addrs:
+            lan_ip = addrs[0][1]
+
         auto_resume = read_auto_resume_status(self.data_root)
         bench_ab = read_bench_ab_status(self.data_root)
         can_ab, ab_block_reason = can_run_ab_benchmark(st)
@@ -149,8 +178,8 @@ class ControlCenterContext:
             "timestampUtc": utc_now_iso(),
             "appliance": "Undervolty-USB",
             "csrfToken": self.csrf_token,
-            "lanIp": get_primary_lan_ip() or "",
-            "interfaces": [{"iface": i, "ip": ip} for i, ip in list_ipv4_addresses()],
+            "lanIp": lan_ip,
+            "interfaces": [{"iface": i, "ip": ip} for i, ip in addrs],
             "runnerAlive": runner_alive,
             "autoResume": auto_resume,
             "benchAb": bench_ab,
@@ -616,9 +645,15 @@ function renderAbGrid(gridEl, titleEl, ab) {{
     const bScM = Number(ab.baseSingleEffMhz || 0);
     const fScM = Number(ab.finalSingleEffMhz || 0);
     const scMd = Number(ab.singleEffMhzDelta || 0);
-    const scSub = (bScM > 0 && fScM > 0)
+    const pkM = Number(ab.peakSingleCoreMhz || 0);
+    const pkIdx = Number(ab.peakSingleCoreIndex ?? scIdx);
+    let scSub = (bScM > 0 && fScM > 0)
       ? (Math.round(bScM).toLocaleString() + ' -> ' + Math.round(fScM).toLocaleString() + ' MHz (' + (scMd >= 0 ? '+' : '') + Math.round(scMd) + ')')
       : (fmtOpsCompact(ab.baseSingleCoreOps) + ' -> ' + fmtOpsCompact(ab.finalSingleCoreOps) + ' ops/s');
+    if (pkM > 0) {{
+      const pkCoreTag = (pkIdx !== scIdx) ? (' (C' + pkIdx + ')') : '';
+      scSub += ' • Peak ' + Math.round(pkM).toLocaleString() + ' MHz' + pkCoreTag;
+    }}
     frag.appendChild(makeTile(
       '1-Core (C' + scIdx + ')',
       (scPct >= 0 ? '+' : '') + scPct.toFixed(2) + '%',

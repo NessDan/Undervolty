@@ -11,6 +11,7 @@ Opt-In 8-Char Cloud Transfer Code Uploader, and Offline BIOS Reports.
 from __future__ import annotations
 
 import base64
+import copy
 import ctypes
 import datetime as dt
 import html
@@ -230,6 +231,47 @@ def select_top_boost_core(state: Optional[Dict[str, Any]]) -> int:
     return int(best_key)
 
 
+def select_peak_boost_candidate_core(
+    state: Optional[Dict[str, Any]],
+    top_core: Optional[int] = None,
+) -> Optional[int]:
+    """Return the deepest-tuned high-CPPC core on the top boost CCD (e.g., CCD1 on 9950X3D)
+    when its verified CO is strictly deeper than top_core's CO (otherwise None)."""
+    cores = (state or {}).get("cores") if isinstance(state, dict) else None
+    if not isinstance(cores, dict) or len(cores) <= 1:
+        return None
+    top = select_top_boost_core(state) if top_core is None else int(top_core)
+    top_obj = cores.get(str(top)) or {}
+    top_ccd = int(top_obj.get("ccd", 0))
+
+    def _resolved_co(c_obj: Dict[str, Any]) -> Optional[int]:
+        for key in ("finalRecommendedCo", "discoveredFinalCo", "combinedLimit", "deepIsolatedLimit"):
+            v = c_obj.get(key)
+            if v is not None:
+                return int(v)
+        return None
+
+    top_co = _resolved_co(top_obj)
+    same_ccd_cands: List[Tuple[int, int, int]] = []
+    for k, c_obj in cores.items():
+        if not isinstance(c_obj, dict):
+            continue
+        if int(c_obj.get("ccd", 0)) != top_ccd:
+            continue
+        co_v = _resolved_co(c_obj)
+        if co_v is None:
+            continue
+        same_ccd_cands.append((co_v, -int(c_obj.get("cppcPerfRank") or 0), int(k)))
+
+    if not same_ccd_cands:
+        return None
+    same_ccd_cands.sort()
+    best_co, _neg_cppc, best_idx = same_ccd_cands[0]
+    if best_idx != top and (top_co is None or best_co < top_co):
+        return best_idx
+    return None
+
+
 def can_run_ab_benchmark(state: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
     """Return (True, '') when state has verified/discovered per-core CO values safe to A/B benchmark."""
     if not isinstance(state, dict) or not state.get("cores"):
@@ -344,6 +386,8 @@ def build_uvprofile_object(
     state: Dict[str, Any],
     name: str = "",
     notes: str = "",
+    saved_utc: Optional[str] = None,
+    clean_exports: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a 100% Windows Undervolty .uvprofile.json (schemaVersion 1) object."""
     co_list = extract_final_co_list(state)
@@ -373,6 +417,14 @@ def build_uvprofile_object(
     clean_notes = sanitize_no_paths(notes or state.get("notes") or "Discovered cleanly in Undervolty USB RAM-boot appliance.", 500)
     bclk = round(float(state.get("bclkMhz") or hw.get("bclkMhz") or 100.0), 3)
     slug = sanitize_slug(clean_name)
+    now_iso = saved_utc or utc_now_iso()
+
+    state_snapshot = copy.deepcopy(state)
+    state_snapshot["updatedUtc"] = now_iso
+    if clean_exports is not None:
+        state_snapshot["exports"] = {k: v for k, v in clean_exports.items() if k != "exportError"}
+    elif isinstance(state_snapshot.get("exports"), dict):
+        state_snapshot["exports"].pop("exportError", None)
 
     return {
         "schemaVersion": 1,
@@ -380,7 +432,7 @@ def build_uvprofile_object(
         "name": clean_name,
         "notes": clean_notes,
         "bclkMhz": bclk,
-        "savedUtc": utc_now_iso(),
+        "savedUtc": now_iso,
         "cloudSyncedUtc": None,
         "cpuName": str(hw.get("cpuName") or "AMD Ryzen AM5"),
         "cpuid": str(hw.get("cpuid") or ""),
@@ -403,7 +455,7 @@ def build_uvprofile_object(
         "peakTempC": ac.get("peakTempC"),
         "lotteryTier": (state.get("siliconLottery") or {}).get("tier", ""),
         "lotteryPercentile": (state.get("siliconLottery") or {}).get("percentile"),
-        "state": state,
+        "state": state_snapshot,
     }
 
 
@@ -693,21 +745,24 @@ def export_all_usb_artifacts(
     pbo = state.get("pboEnvelope") or {}
     cs = state.get("curveShaper") or {}
     guide = get_vendor_bios_guide(hw.get("mbVendor", ""), hw.get("mbName", ""))
+    export_now_iso = utc_now_iso()
+    state["updatedUtc"] = export_now_iso
 
     co_list: List[int] = []
     uv1_code = ""
     bios_url = ""
     bios_svg = ""
+    prof_preview: Optional[Dict[str, Any]] = None
+    prof_path = ""
 
     if not status.startswith("ABORTED"):
         try:
             co_list = extract_final_co_list(state)
-            prof = build_uvprofile_object(state)
-            prof_path = os.path.join(prof_dir, f"{prof['id']}.uvprofile.json")
-            save_atomic_fsync(prof_path, json.dumps(prof, indent=2).encode("utf-8"))
+            prof_preview = build_uvprofile_object(state, saved_utc=export_now_iso)
+            prof_path = os.path.join(prof_dir, f"{prof_preview['id']}.uvprofile.json")
             outputs["profilePath"] = prof_path
 
-            uv1_code = encode_uv1_transfer_code(state, name=prof["name"])
+            uv1_code = encode_uv1_transfer_code(state, name=prof_preview["name"])
             uv1_path = os.path.join(exp_dir, "transfer_code.txt")
             save_atomic_fsync(uv1_path, (uv1_code + "\n").encode("utf-8"))
             outputs["transferCodePath"] = uv1_path
@@ -721,7 +776,7 @@ def export_all_usb_artifacts(
                 bclk_mhz=state.get("bclkMhz", 100.0),
                 cpu_name=hw.get("cpuName", ""),
                 curve_shaper_spec=cs.get("spec", ""),
-                profile_label=prof["name"],
+                profile_label=prof_preview["name"],
                 share_code=share_code,
             )
             url_path = os.path.join(exp_dir, "bios_qr_url.txt")
@@ -757,6 +812,7 @@ def export_all_usb_artifacts(
         sc_path = os.path.join(exp_dir, "cloud_transfer_code.txt")
         save_atomic_fsync(sc_path, (share_code + "\n").encode("utf-8"))
         outputs["cloudCodePath"] = sc_path
+        outputs["cloudShareCode"] = share_code
 
     # Markdown report + plain BIOS cheat-sheet + offline HTML dashboard
     md_path = os.path.join(rep_dir, "FINAL_REPORT.md")
@@ -774,10 +830,11 @@ def export_all_usb_artifacts(
         )
     else:
         crash_desc = str(csum["totalHardCrashes"])
+    sec_num = 1
     md_lines = [
         "# Undervolty USB — Layer-0 AM5 Per-Core Undervolt Report",
         "",
-        f"- **Generated (UTC):** {utc_now_iso()}",
+        f"- **Generated (UTC):** {export_now_iso}",
         f"- **Status:** `{status}` | **Profile:** `{state.get('profileName', 'Standard')}` | **Safety Buffer:** `+{state.get('safetyBufferCo', 2)}`",
         f"- **CPU:** {hw.get('cpuName', 'AMD Ryzen AM5')} (`{hw.get('archGeneration', 'AM5')}` / `{hw.get('codeName', '')}`, {hw.get('physicalCores', 0)}C, {hw.get('ccds', 1)} CCD, CPUID `{hw.get('cpuid', '')}`)",
         f"- **Motherboard:** {hw.get('mbVendor', '')} {hw.get('mbName', '')} (BIOS `{hw.get('biosVersion', 'N/A')}` | Guide: **{guide['vendor']}**)",
@@ -792,11 +849,12 @@ def export_all_usb_artifacts(
     md_lines.extend([
         f"- **Hard Crashes Recovered:** {crash_desc}",
         "",
-        "## 1. Per-Core Curve Optimizer Table (Enter in UEFI BIOS)",
+        f"## {sec_num}. Per-Core Curve Optimizer Table (Enter in UEFI BIOS)",
         "",
         "| Core | CCD | Slot | CPPC | Rough | Stretch Knee | Deep | Combined | **Final CO** | BIOS Entry | Crashes |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ])
+    sec_num += 1
     txt_lines = [
         "==============================================================",
         "  UNDERVOLTY USB — AM5 UEFI BIOS POCKET CHEAT SHEET",
@@ -826,18 +884,20 @@ def export_all_usb_artifacts(
         txt_lines.append(f"  Core {i:2d} (CCD {c.get('ccd', 0)}): {bios_entry:<14s}  [CO = {fin}]")
 
     if cs.get("tuned") and cs.get("spec"):
-        md_lines.extend(["", "## 2. Zen 5 Curve Shaper", "", f"- **Spec:** `{cs['spec']}`", f"- **BIOS Path:** {guide['csPath']}"])
+        md_lines.extend(["", f"## {sec_num}. Zen 5 Curve Shaper", "", f"- **Spec:** `{cs['spec']}`", f"- **BIOS Path:** {guide['csPath']}"])
+        sec_num += 1
         txt_lines.extend(["--------------------------------------------------------------", f"Curve Shaper: {cs['spec']}", f"CS Path:      {guide['csPath']}"])
 
     if ab:
         md_lines.extend([
             "",
-            "## 3. A/B Benchmark Summary (Stock CO=0 vs Tuned)",
+            f"## {sec_num}. A/B Benchmark Summary (Stock CO=0 vs Tuned)",
             "",
             f"- **All-Core Throughput:** `{ab['baseAllCoreOps']:.0f}` -> `{ab['finalAllCoreOps']:.0f}` ops/s (**{ab['allCoreDeltaPct']:+.2f}%**)",
             f"- **Avg Effective Clock:** `{ab['baseEffMhz']:.0f} MHz` -> `{ab['finalEffMhz']:.0f} MHz` (**{ab['effMhzDelta']:+.0f} MHz**)",
             f"- **Peak Temperature:** `{ab['baseTempC']:.1f}°C` -> `{ab['finalTempC']:.1f}°C` (**{ab['tempDeltaC']:+.1f}°C**)",
         ])
+        sec_num += 1
         if ab.get("hasSingleCore"):
             sc_mhz_part = (
                 f" | `{ab['baseSingleEffMhz']:.0f} MHz` -> `{ab['finalSingleEffMhz']:.0f} MHz` (**{ab['singleEffMhzDelta']:+.0f} MHz**)"
@@ -848,6 +908,16 @@ def export_all_usb_artifacts(
                 f"- **Single-Core (Core {ab['singleCoreIndex']}, CCD {ab['singleCoreCcd']}):** "
                 f"`{ab['baseSingleCoreOps']:.0f}` -> `{ab['finalSingleCoreOps']:.0f}` ops/s (**{ab['singleCoreDeltaPct']:+.2f}%**){sc_mhz_part}"
             )
+        if ab.get("peakSingleCoreMhz", 0.0) > 0.0:
+            pk_delta = (
+                f" (`{ab['basePeakSingleCoreMhz']:.1f} MHz` -> `{ab['peakSingleCoreMhz']:.1f} MHz`, **{ab['peakSingleCoreDeltaMhz']:+.1f} MHz**)"
+                if ab.get("basePeakSingleCoreMhz", 0.0) > 0.0
+                else ""
+            )
+            md_lines.append(
+                f"- **Peak Single-Core Boost (Core {ab['peakSingleCoreIndex']}, CCD {ab['peakSingleCoreCcd']}):** "
+                f"`{ab['peakSingleCoreMhz']:.1f} MHz`{pk_delta}"
+            )
         if ab.get("curveShaperSpec"):
             md_lines.append(f"- **Curve Shaper Applied:** `{ab['curveShaperSpec']}`")
         txt_lines.extend([
@@ -855,12 +925,18 @@ def export_all_usb_artifacts(
             f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Clock: {ab['effMhzDelta']:+.0f} MHz  |  Temp Delta: {ab['tempDeltaC']:+.1f} C",
         ])
         if ab.get("hasSingleCore"):
+            pk_txt = (
+                f"  |  Peak Boost: {ab['peakSingleCoreMhz']:.0f} MHz (C{ab['peakSingleCoreIndex']})"
+                if ab.get("peakSingleCoreMhz", 0.0) > 0.0
+                else ""
+            )
             txt_lines.append(
-                f"A/B Single-Core (C{ab['singleCoreIndex']}): {ab['singleCoreDeltaPct']:+.2f}%  |  Clock: {ab['singleEffMhzDelta']:+.0f} MHz"
+                f"A/B Single-Core (C{ab['singleCoreIndex']}): {ab['singleCoreDeltaPct']:+.2f}%  |  Clock: {ab['singleEffMhzDelta']:+.0f} MHz{pk_txt}"
             )
 
     if uv1_code:
-        md_lines.extend(["", "## 4. Transfer to Windows Undervolty or Phone", "", f"- **Offline Transfer Code (`UV1`):** `{uv1_code}`", f"- **Phone BIOS Cheat-Sheet URL:** {bios_url}"])
+        md_lines.extend(["", f"## {sec_num}. Transfer to Windows Undervolty or Phone", "", f"- **Offline Transfer Code (`UV1`):** `{uv1_code}`", f"- **Phone BIOS Cheat-Sheet URL:** {bios_url}"])
+        sec_num += 1
         txt_lines.extend(["--------------------------------------------------------------", f"UV1 Code:   {uv1_code}", f"Phone BIOS: {bios_url}"])
     if share_code:
         md_lines.append(f"- **Cloud Transfer Code (8-char):** `{share_code}`")
@@ -895,12 +971,18 @@ def export_all_usb_artifacts(
                 f"<p>Single-Core (Core {ab['singleCoreIndex']}, CCD {ab['singleCoreCcd']}): "
                 f"<b>{ab['singleCoreDeltaPct']:+.2f}%</b>{sc_mhz_html}</p>"
             )
+        pk_html = ""
+        if ab.get("peakSingleCoreMhz", 0.0) > 0.0:
+            pk_html = (
+                f"<p>Peak Single-Core Boost (Core {ab['peakSingleCoreIndex']}, CCD {ab['peakSingleCoreCcd']}): "
+                f"<b>{ab['peakSingleCoreMhz']:.1f} MHz</b></p>"
+            )
         ab_html = (
             f"<div class='card'><h2>A/B Benchmark Summary (Stock CO=0 vs Tuned)</h2>"
             f"<p>All-Core Throughput: <b>{ab['allCoreDeltaPct']:+.2f}%</b> | "
             f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> ({ab['baseEffMhz']:.0f} &rarr; {ab['finalEffMhz']:.0f} MHz) | "
             f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b> ({ab['baseTempC']:.1f} &rarr; {ab['finalTempC']:.1f} &deg;C)</p>"
-            f"{sc_html}</div>"
+            f"{sc_html}{pk_html}</div>"
         )
     ab_reason_html = (
         f"<div class='card' style='border-color:#ef4444;background:#2a1215;'>"
@@ -928,11 +1010,24 @@ code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-
 </div></body></html>"""
     save_atomic_fsync(html_path, doc_html.encode("utf-8"))
     outputs["htmlReportPath"] = html_path
+
+    # Write .uvprofile.json LAST so embedded state carries fresh updatedUtc and complete clean exports metadata!
+    if prof_preview is not None and prof_path and "exportError" not in outputs:
+        try:
+            prof_final = build_uvprofile_object(
+                state,
+                saved_utc=export_now_iso,
+                clean_exports=outputs,
+            )
+            save_atomic_fsync(prof_path, json.dumps(prof_final, indent=2).encode("utf-8"))
+        except Exception as exc:
+            outputs["exportError"] = str(exc)
+
     return outputs
 
 
 def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Compute canonical Stock (CO=0) vs. Tuned all-core + top single-core A/B benchmark deltas."""
+    """Compute canonical Stock (CO=0) vs. Tuned all-core + top single-core + peak boost A/B benchmark deltas."""
     if not isinstance(state, dict):
         return None
     base = state.get("baseline") or {}
@@ -973,7 +1068,48 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
     b_sc_temp = float((b_sc or {}).get("peakTempC") or 0.0)
     f_sc_temp = float((f_sc or {}).get("peakTempC") or 0.0)
 
+    # Scan peak single-core boost across top-CPPC core, peakBoostCore, and all tuned perCoreBench entries
+    peak_candidates: Dict[int, Dict[str, Any]] = {}
+    for k, entry in f_pc.items():
+        if isinstance(entry, dict):
+            try:
+                peak_candidates[int(k)] = entry
+            except (TypeError, ValueError):
+                pass
+    if isinstance(f_sc_direct, dict):
+        peak_candidates[sc_core] = f_sc_direct
+    f_pk_direct = fin.get("peakBoostBench") if isinstance(fin.get("peakBoostBench"), dict) else None
+    if f_pk_direct is not None and f_pk_direct.get("core") is not None:
+        peak_candidates[int(f_pk_direct["core"])] = f_pk_direct
+
+    peak_sc_mhz = 0.0
+    peak_sc_rep = 0.0
+    peak_sc_core = sc_core
+    for cid_p, entry_p in sorted(peak_candidates.items()):
+        p_eff = max(
+            float(entry_p.get("peakEffectiveMhz") or 0.0),
+            float(entry_p.get("effectiveMhz") or 0.0),
+        )
+        p_rep = max(
+            float(entry_p.get("peakReportedMhz") or 0.0),
+            float(entry_p.get("reportedMhz") or 0.0),
+            p_eff,
+        )
+        if p_eff > peak_sc_mhz:
+            peak_sc_mhz = p_eff
+            peak_sc_rep = p_rep
+            peak_sc_core = cid_p
+
+    b_pk_entry = b_pc.get(str(peak_sc_core))
+    if b_pk_entry is None and peak_sc_core == sc_core:
+        b_pk_entry = b_sc
+    base_peak_sc_mhz = max(
+        float((b_pk_entry or {}).get("peakEffectiveMhz") or 0.0),
+        float((b_pk_entry or {}).get("effectiveMhz") or 0.0),
+    )
+
     sc_meta = cores_map.get(str(sc_core)) or {}
+    pk_meta = cores_map.get(str(peak_sc_core)) or {}
     cs_obj = state.get("curveShaper") or {}
     cs_spec = str(
         fin.get("appliedCurveShaperSpec")
@@ -1004,6 +1140,12 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
         "baseSingleTempC": round(b_sc_temp, 1),
         "finalSingleTempC": round(f_sc_temp, 1),
         "singleTempDeltaC": round(f_sc_temp - b_sc_temp, 1) if has_sc else 0.0,
+        "peakSingleCoreMhz": round(peak_sc_mhz, 1),
+        "peakSingleCoreReportedMhz": round(peak_sc_rep, 1),
+        "peakSingleCoreIndex": peak_sc_core,
+        "peakSingleCoreCcd": int(pk_meta.get("ccd", 0)),
+        "basePeakSingleCoreMhz": round(base_peak_sc_mhz, 1),
+        "peakSingleCoreDeltaMhz": round(peak_sc_mhz - base_peak_sc_mhz, 1) if (peak_sc_mhz > 0.0 and base_peak_sc_mhz > 0.0) else 0.0,
         "curveShaperSpec": cs_spec,
         "benchmarkedUtc": str(fin.get("benchmarkedUtc") or state.get("completedUtc") or ""),
     }

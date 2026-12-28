@@ -10,38 +10,62 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
 WIFI_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _CTRL_CRED_CHARS = ("\r", "\n", "\x00")
+_IPV4_CACHE_LOCK = threading.Lock()
+_IPV4_CACHE_VAL: Optional[List[Tuple[str, str]]] = None
+_IPV4_CACHE_TS: float = 0.0
+_IPV4_DEFAULT_TTL_SEC: float = 10.0
+_IPV4_EMPTY_TTL_SEC: float = 2.0
 
 
-def get_interface_ipv4(iface: str) -> Optional[str]:
-    for name, ip in list_ipv4_addresses():
+def invalidate_ipv4_cache() -> None:
+    global _IPV4_CACHE_VAL, _IPV4_CACHE_TS
+    with _IPV4_CACHE_LOCK:
+        _IPV4_CACHE_VAL = None
+        _IPV4_CACHE_TS = 0.0
+
+
+def get_interface_ipv4(iface: str, force_refresh: bool = True) -> Optional[str]:
+    for name, ip in list_ipv4_addresses(force_refresh=force_refresh):
         if name == iface and not ip.startswith("169.254."):
             return ip
     return None
 
 
-def list_ipv4_addresses() -> List[Tuple[str, str]]:
-    """Return list of (iface, ipv4) excluding loopback."""
+def list_ipv4_addresses(ttl_sec: float = _IPV4_DEFAULT_TTL_SEC, force_refresh: bool = False) -> List[Tuple[str, str]]:
+    """Return list of (iface, ipv4) excluding loopback (TTL-cached to avoid waking CPU 0)."""
+    global _IPV4_CACHE_VAL, _IPV4_CACHE_TS
+    now_m = time.monotonic()
+    if not force_refresh:
+        with _IPV4_CACHE_LOCK:
+            if _IPV4_CACHE_VAL is not None:
+                eff_ttl = max(0.0, float(ttl_sec)) if _IPV4_CACHE_VAL else min(max(0.0, float(ttl_sec)), _IPV4_EMPTY_TTL_SEC)
+                if (now_m - _IPV4_CACHE_TS) < eff_ttl:
+                    return list(_IPV4_CACHE_VAL)
+
     out: List[Tuple[str, str]] = []
-    if not shutil.which("ip"):
-        return out
-    try:
-        res = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True, timeout=4, check=False)
-        for line in res.stdout.splitlines():
-            m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line.strip())
-            if m and m.group(1) != "lo":
-                out.append((m.group(1), m.group(2)))
-    except Exception:
-        pass
+    if shutil.which("ip"):
+        try:
+            res = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True, timeout=4, check=False)
+            for line in res.stdout.splitlines():
+                m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line.strip())
+                if m and m.group(1) != "lo":
+                    out.append((m.group(1), m.group(2)))
+        except Exception:
+            pass
+    with _IPV4_CACHE_LOCK:
+        _IPV4_CACHE_VAL = list(out)
+        _IPV4_CACHE_TS = time.monotonic()
     return out
 
 
-def get_primary_lan_ip() -> Optional[str]:
-    addrs = list_ipv4_addresses()
+def get_primary_lan_ip(ttl_sec: float = _IPV4_DEFAULT_TTL_SEC, force_refresh: bool = False) -> Optional[str]:
+    addrs = list_ipv4_addresses(ttl_sec=ttl_sec, force_refresh=force_refresh)
     for iface, ip in addrs:
         if not ip.startswith("169.254."):
             return ip
@@ -198,7 +222,8 @@ def connect_wifi(ssid: str, psk: str, iface: Optional[str] = None, save_conf_pat
         except OSError:
             pass
 
-    ip = get_interface_ipv4(target)
+    invalidate_ipv4_cache()
+    ip = get_interface_ipv4(target, force_refresh=True)
     return {"ok": bool(ip), "iface": target, "ip": ip or ""}
 
 

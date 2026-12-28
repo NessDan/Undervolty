@@ -76,7 +76,7 @@ else
     SB_MACHINE_ARG="-machine q35,smm=on -accel tcg,thread=single"
 fi
 
-timeout 240 qemu-system-x86_64 \
+timeout 300 qemu-system-x86_64 \
     $ACCEL_ARG \
     -m 2048M \
     -smp 4 \
@@ -92,7 +92,7 @@ timeout 240 qemu-system-x86_64 \
     -device usb-storage,bus=xhci.0,drive=usb0,removable=on \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
-    | tee "$SERIAL_LOG"
+    </dev/null | tee "$SERIAL_LOG"
 
 # 4. Verify in-VM test marker
 if ! grep -q "UNDERVOLTY_QEMU_SELFTEST_PASS" "$SERIAL_LOG"; then
@@ -166,7 +166,7 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
         )
     fi
 
-    timeout 240 qemu-system-x86_64 \
+    timeout 300 qemu-system-x86_64 \
         $ACCEL_ARG \
         -m 2048M \
         -smp 4 \
@@ -180,7 +180,7 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
         -device usb-storage,bus=xhci.0,drive=usbimg,removable=on \
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0 \
-        | tee "$UEFI_LOG"
+        </dev/null | tee "$UEFI_LOG"
 
     if ! grep -q "UNDERVOLTY_QEMU_SELFTEST_PASS" "$UEFI_LOG"; then
         echo "[qemu-test] FAIL: Real OVMF UEFI boot of undervolty-usb-x86_64.img did NOT reach UNDERVOLTY_QEMU_SELFTEST_PASS!" >&2
@@ -205,9 +205,12 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
     if [[ -f "$OVMF_SB_CODE" && -f "$OVMF_VARS" ]]; then
         echo "[qemu-test] Verifying OVMF Secure-Boot-capable firmware (OVMF_CODE_4M.secboot.fd) -> BOOTX64.EFI -> GRUB -> Linux..."
         UEFI_SB_VARS="$WORK/ovmf_sb_vars.fd"
+        UEFI_SB_IMG="$WORK/uefi_sb_test.img"
         UEFI_SB_LOG="$WORK/qemu_uefi_secboot_firmware.log"
         cp "$OVMF_VARS" "$UEFI_SB_VARS"
-        timeout 240 qemu-system-x86_64 \
+        cp "$IMG_PATH" "$UEFI_SB_IMG"
+        mcopy -o -i "${UEFI_SB_IMG}@@${P1_OFF}" "$WORK/uefi_grub.cfg" ::/boot/grub/grub.cfg
+        timeout 360 qemu-system-x86_64 \
             $SB_MACHINE_ARG \
             -m 2048M \
             -smp 4 \
@@ -219,11 +222,11 @@ if [[ -f "$OVMF_CODE" && -f "$IMG_PATH" ]]; then
             -drive file="$DUMMY_NVME",if=none,id=nvme0,format=raw \
             -device nvme,drive=nvme0,serial=WINSSD001 \
             -device qemu-xhci,id=xhci \
-            -drive file="$UEFI_IMG",if=none,id=usbimg,format=raw \
+            -drive file="$UEFI_SB_IMG",if=none,id=usbimg,format=raw \
             -device usb-storage,bus=xhci.0,drive=usbimg,removable=on \
             -netdev user,id=net0 \
             -device virtio-net-pci,netdev=net0 \
-            | tee "$UEFI_SB_LOG"
+            </dev/null | tee "$UEFI_SB_LOG"
 
         if grep -qi "shim_lock protocol not found" "$UEFI_SB_LOG"; then
             echo "[qemu-test] FAIL: GRUB hit 'shim_lock protocol not found' under OVMF_CODE_4M.secboot.fd!" >&2

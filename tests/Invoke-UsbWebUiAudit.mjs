@@ -185,11 +185,17 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     finalSingleCoreOps: 123024.0,
     singleCoreDeltaPct: 2.52,
     baseSingleEffMhz: 5810.0,
-    finalSingleEffMhz: 5948.0,
-    singleEffMhzDelta: 138.0,
+    finalSingleEffMhz: 5920.0,
+    singleEffMhzDelta: 110.0,
     baseSingleTempC: 62.0,
     finalSingleTempC: 58.6,
     singleTempDeltaC: -3.4,
+    peakSingleCoreMhz: 5948.4,
+    peakSingleCoreReportedMhz: 5950.0,
+    peakSingleCoreIndex: 12,
+    peakSingleCoreCcd: 1,
+    basePeakSingleCoreMhz: 5810.0,
+    peakSingleCoreDeltaMhz: 138.4,
     curveShaperSpec: 'med:0,-6,-6',
     benchmarkedUtc: '2026-12-27T08:00:00.000000Z',
   } : null;
@@ -241,10 +247,11 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     },
     platform: {
       scalingDriver: 'amd-pstate-epp',
-      governor: 'performance',
+      governor: 'powersave',
       epp: 'performance',
+      cppcBoostUnlocked: true,
       amd3dVcacheMode: 'frequency',
-      nohzFullCpus: '1-63',
+      nohzFullCpus: '1-31',
       isolatedCpus: '',
     },
     physicalCores: 16,
@@ -724,7 +731,7 @@ async function main() {
             }
           }
           if (mode === 'COMPLETED') {
-            if (!vis.heroShown || !vis.heroAbShown || vis.heroAbTiles !== 4 || !vis.heroAbText.includes('+4.62%') || !vis.heroAbText.includes('+158 MHz') || !vis.heroAbText.includes('-5.3°C') || !vis.heroAbText.includes('C8') || vis.tileCount !== 16 || !vis.matrixHidden) {
+            if (!vis.heroShown || !vis.heroAbShown || vis.heroAbTiles !== 4 || !vis.heroAbText.includes('+4.62%') || !vis.heroAbText.includes('+158 MHz') || !vis.heroAbText.includes('-5.3°C') || !vis.heroAbText.includes('C8') || !/Peak 5,?948 MHz \(C12\)/.test(vis.heroAbText) || vis.tileCount !== 16 || !vis.matrixHidden) {
               failures.push(`[${mode}@${vp.name}] Completed hero / 4-tile A/B comparison / 16 tiles / collapsed matrix check failed: ${JSON.stringify(vis)}`);
             }
             // Verify Show/Hide Engineering Details button actually expands matrix cleanly

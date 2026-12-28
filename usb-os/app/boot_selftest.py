@@ -146,16 +146,35 @@ def main() -> int:
     assert_true(bool(smca_buf.get("ok")) and int(smca_buf.get("banksScanned", -1)) == 0,
                 f"Ring-0 SMCA zero-IPI --buffered-only mode passed ({json.dumps(smca_buf)})")
 
-    # Verify Ring-0 CPPC Max_Perf=0xFF boost-unlock ioctl round-trip (query -> unlock -> info readback)
+    # Verify Ring-0 CPPC Max_Perf=0xFF + UV_CPPC_FLAG_RELAX_MIN_PERF boost-unlock ioctl round-trip
     cppc_q = hw.boost_unlock(query=True)
     assert_true(bool(cppc_q.get("ok")) and bool(cppc_q.get("cppcEnabled")),
-                f"Ring-0 CPPC boost query OK (maxPerf={cppc_q.get('maxPerf')})")
+                f"Ring-0 CPPC boost query OK (maxPerf={cppc_q.get('maxPerf')}, minPerf={cppc_q.get('minPerf')})")
     cppc_u = hw.boost_unlock()
-    assert_true(bool(cppc_u.get("ok")) and bool(cppc_u.get("unlocked")) and int(cppc_u.get("maxPerf", 0)) == 255,
-                f"Ring-0 CPPC Max_Perf=0xFF boost unlock OK ({json.dumps(cppc_u)})")
+    assert_true(
+        bool(cppc_u.get("ok"))
+        and bool(cppc_u.get("unlocked"))
+        and int(cppc_u.get("maxPerf", 0)) == 255
+        and int(cppc_u.get("minPerf", 255)) <= 100,
+        f"Ring-0 CPPC Max_Perf=0xFF + Min_Perf relax OK ({json.dumps(cppc_u)})",
+    )
     info_after_unlock = hw.info()
     assert_true(bool((info_after_unlock.get("platform") or {}).get("cppcBoostUnlocked")),
                 "Ring-0 info confirms platform.cppcBoostUnlocked=true after boost-unlock")
+
+    # Verify single-core bench uses local UV_STRETCH_FLAG_SNAPSHOT_ONLY + local peak scalar probe
+    # across both Core 0 and a non-zero tickless nohz_full core (Core 1 while CPU 0 sleeps in pthread_join!)
+    for probe_c in (0, 1):
+        sc_bench = hw.bench(core=probe_c, all_cores=False, duration_sec=0.3)
+        assert_true(
+            bool(sc_bench.get("ok"))
+            and bool(sc_bench.get("stretchValid"))
+            and float(sc_bench.get("effectiveMhz") or 0.0) > 0.0
+            and float(sc_bench.get("reportedMhz") or 0.0) > 0.0
+            and float(sc_bench.get("peakEffectiveMhz") or 0.0) >= float(sc_bench.get("effectiveMhz") or 0.0)
+            and float(sc_bench.get("peakReportedMhz") or 0.0) > 0.0,
+            f"uv-hwctl single-core local bench + peak boost probe (core={probe_c}) passed ({json.dumps(sc_bench)})",
+        )
 
     # Verify native C subset bench (--cpus) mode used by CCD subset / bisect fallback
     sub_bench = hw.bench(core=-1, all_cores=False, duration_sec=0.25, os_cpus=[0, 1])

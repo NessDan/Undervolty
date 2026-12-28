@@ -319,6 +319,19 @@ static bool should_unlock_cppc_boost(int fd, const struct uv_topology_req *topo,
 	return ((long)info.fmax_mhz * 1000L) > (pstate_max_khz + 15000L);
 }
 
+static bool is_amd_pstate_epp_cpu(long cpu)
+{
+	char path[160], buf[64];
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_driver", cpu);
+	if (read_sysfs_str(path, buf, sizeof(buf)) && !strcmp(buf, "amd-pstate-epp"))
+		return true;
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%ld/cpufreq/energy_performance_preference", cpu);
+	return read_sysfs_str(path, buf, sizeof(buf));
+}
+
 static bool unlock_cppc_boost_for_cpu(int fd, uint32_t os_cpu,
 				      uint32_t *readback_out, bool *enabled_out)
 {
@@ -330,12 +343,30 @@ static bool unlock_cppc_boost_for_cpu(int fd, uint32_t os_cpu,
 	memset(&req, 0, sizeof(req));
 	req.cpu = os_cpu;
 	req.max_perf = 0xFFU;
+	req.flags = UV_CPPC_FLAG_RELAX_MIN_PERF;
 	if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &req) < 0)
 		return false;
 
 	if (readback_out) *readback_out = req.readback_max_perf;
 	if (enabled_out) *enabled_out = (req.cppc_enabled != 0U);
 	return (req.cppc_enabled != 0U && req.readback_max_perf == 0xFFU);
+}
+
+static uint32_t relax_cppc_min_perf_all(int fd, uint32_t *min_rb_out)
+{
+	struct uv_cppc_boost_req req;
+
+	if (min_rb_out) *min_rb_out = 0;
+	if (fd < 0)
+		return 0;
+
+	memset(&req, 0, sizeof(req));
+	req.max_perf = 0;
+	req.flags = UV_CPPC_FLAG_ALL_CPUS | UV_CPPC_FLAG_RELAX_MIN_PERF;
+	if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &req) < 0)
+		return 0;
+	if (min_rb_out) *min_rb_out = req.readback_min_perf;
+	return req.updated_count;
 }
 
 static void unlock_cppc_boost_for_core(int fd, const struct uv_core_desc *cd)
@@ -583,9 +614,9 @@ static int cmd_info(int fd)
 	printf(",\"nohzFullCpus\":"); json_print_escaped(nohz);
 	printf(",\"amd3dVcachePath\":"); json_print_escaped(vcache_path);
 	printf(",\"amd3dVcacheMode\":"); json_print_escaped(vcache_mode);
-	printf(",\"cppcEnabled\":%s,\"cppcMaxPerf\":%u,\"cppcBoostUnlocked\":%s",
+	printf(",\"cppcEnabled\":%s,\"cppcMaxPerf\":%u,\"cppcMinPerf\":%u,\"cppcBoostUnlocked\":%s",
 	       cppc_q.cppc_enabled ? "true" : "false", cppc_q.readback_max_perf,
-	       cppc_unlocked ? "true" : "false");
+	       cppc_q.readback_min_perf, cppc_unlocked ? "true" : "false");
 	printf("},\"pbo\":{\"coMin\":%d,\"coMax\":%d,\"hasNonZeroCo\":%s,\"fmaxMhz\":%u,\"pboScalar\":%.2f,\"isExpoActive\":%s},",
 	       info.co_min, info.co_max, has_nonzero_co ? "true" : "false",
 	       info.fmax_mhz, info.pbo_scalar_x100 / 100.0,
@@ -1288,9 +1319,11 @@ static int cmd_platform_tune(int argc, char **argv)
 {
 	const char *vcache_req = NULL;
 	char vcache_path[256] = "", vcache_before[64] = "", vcache_after[64] = "";
+	char gov_after[64] = "", epp_after[64] = "";
 	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
 	long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	int tuned_cpus = 0;
+	bool any_epp = false;
 	long i;
 	int a;
 
@@ -1307,19 +1340,36 @@ static int cmd_platform_tune(int argc, char **argv)
 	for (i = 0; i < ncpu; i++) {
 		char path[160], maxbuf[32];
 		long pstate_max, info_max, target_max;
+		bool is_epp = is_amd_pstate_epp_cpu(i);
 
 		snprintf(path, sizeof(path),
 			 "/sys/devices/system/cpu/cpu%ld/cpufreq/boost", i);
 		write_sysfs_str(path, "1");
 
-		snprintf(path, sizeof(path),
-			 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_governor", i);
-		if (write_sysfs_str(path, "performance"))
-			tuned_cpus++;
+		if (is_epp) {
+			/*
+			 * On Linux amd-pstate-epp, scaling_governor=performance pins
+			 * MSR_AMD_CPPC_REQ.Min_Perf = highest_perf across ALL 32 CPUs,
+			 * preventing idle CCD0/CCD1 cores from entering C6 and capping
+			 * Dual-CCD X3D single-core boost at the 2-CCD ceiling (~5,700 MHz).
+			 * Setting scaling_governor=powersave FIRST and EPP=performance SECOND
+			 * unlocks instant autonomous 1T FMax boost while letting idle cores sleep!
+			 */
+			any_epp = true;
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_governor", i);
+			if (write_sysfs_str(path, "powersave"))
+				tuned_cpus++;
 
-		snprintf(path, sizeof(path),
-			 "/sys/devices/system/cpu/cpu%ld/cpufreq/energy_performance_preference", i);
-		write_sysfs_str(path, "performance");
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/energy_performance_preference", i);
+			write_sysfs_str(path, "performance");
+		} else {
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_governor", i);
+			if (write_sysfs_str(path, "performance"))
+				tuned_cpus++;
+		}
 
 		snprintf(path, sizeof(path),
 			 "/sys/devices/system/cpu/cpu%ld/cpufreq/amd_pstate_max_freq", i);
@@ -1339,6 +1389,9 @@ static int cmd_platform_tune(int argc, char **argv)
 		}
 	}
 
+	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov_after, sizeof(gov_after));
+	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", epp_after, sizeof(epp_after));
+
 	if (find_vcache_sysfs(vcache_path, sizeof(vcache_path))) {
 		read_sysfs_str(vcache_path, vcache_before, sizeof(vcache_before));
 		if (vcache_req && (!strcmp(vcache_req, "frequency") || !strcmp(vcache_req, "cache")))
@@ -1346,15 +1399,18 @@ static int cmd_platform_tune(int argc, char **argv)
 		read_sysfs_str(vcache_path, vcache_after, sizeof(vcache_after));
 	}
 
-	/* Unlock true +200 MHz PBO single-core boost on Linux amd-pstate-epp when fmaxMhz > amdPstateMaxMhz */
+	/* Unlock true +200 MHz PBO single-core boost on Linux amd-pstate-epp when fmaxMhz > amdPstateMaxMhz
+	 * and relax any leftover Min_Perf to lowest_nonlinear_perf so idle cores/CCDs drop to C6 cleanly! */
 	bool cppc_unlocked = false;
 	uint32_t cppc_unlocked_cpus = 0;
 	uint32_t cppc_max_perf = 0;
+	uint32_t cppc_min_perf = 0;
 	uint32_t fmax_mhz = 0;
 	long pstate_max_khz = 0;
 	int smu_fd = open(UV_SMU_DEVICE_PATH, O_RDWR);
 	if (smu_fd >= 0) {
 		struct uv_topology_req topo;
+		struct uv_cppc_boost_req q;
 
 		memset(&topo, 0, sizeof(topo));
 		(void)ioctl(smu_fd, UV_IOC_GET_TOPOLOGY, &topo);
@@ -1363,19 +1419,31 @@ static int cmd_platform_tune(int argc, char **argv)
 
 			cppc_unlocked_cpus = unlock_cppc_boost_all_unclamped(smu_fd, &cppc_max_perf, &cppc_en);
 			cppc_unlocked = (cppc_en && cppc_unlocked_cpus > 0U && cppc_max_perf == 0xFFU);
+		} else if (any_epp) {
+			(void)relax_cppc_min_perf_all(smu_fd, &cppc_min_perf);
+		}
+		memset(&q, 0, sizeof(q));
+		q.cpu = 0;
+		q.max_perf = 0;
+		if (ioctl(smu_fd, UV_IOC_SET_CPPC_BOOST, &q) == 0 && q.cppc_enabled) {
+			if (cppc_max_perf == 0U) cppc_max_perf = q.readback_max_perf;
+			cppc_min_perf = q.readback_min_perf;
 		}
 		close(smu_fd);
 	}
 
-	printf("{\"ok\":true,\"onlineCpus\":%ld,\"tunedCpus\":%d,\"vcacheFound\":%s,"
-	       "\"vcacheBefore\":", online_cpus, tuned_cpus, vcache_path[0] ? "true" : "false");
+	printf("{\"ok\":true,\"onlineCpus\":%ld,\"tunedCpus\":%d,\"governor\":", online_cpus, tuned_cpus);
+	json_print_escaped(gov_after);
+	printf(",\"epp\":");
+	json_print_escaped(epp_after);
+	printf(",\"vcacheFound\":%s,\"vcacheBefore\":", vcache_path[0] ? "true" : "false");
 	json_print_escaped(vcache_before);
 	printf(",\"vcacheAfter\":");
 	json_print_escaped(vcache_after);
 	printf(",\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
-	       "\"cppcBoostUnlocked\":%s,\"cppcBoostCpus\":%u,\"cppcMaxPerf\":%u}\n",
+	       "\"cppcBoostUnlocked\":%s,\"cppcBoostCpus\":%u,\"cppcMaxPerf\":%u,\"cppcMinPerf\":%u}\n",
 	       fmax_mhz, pstate_max_khz / 1000.0,
-	       cppc_unlocked ? "true" : "false", cppc_unlocked_cpus, cppc_max_perf);
+	       cppc_unlocked ? "true" : "false", cppc_unlocked_cpus, cppc_max_perf, cppc_min_perf);
 	return 0;
 }
 
@@ -1416,27 +1484,27 @@ static int cmd_boost_unlock(int fd, int argc, char **argv)
 		}
 		printf("{\"ok\":true,\"mode\":\"query\",\"simMode\":%s,\"needed\":%s,"
 		       "\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
-		       "\"cppcEnabled\":%s,\"maxPerf\":%u,\"boostUnlocked\":%s}\n",
+		       "\"cppcEnabled\":%s,\"maxPerf\":%u,\"minPerf\":%u,\"boostUnlocked\":%s}\n",
 		       sim_mode ? "true" : "false", needed ? "true" : "false",
 		       fmax_mhz, pstate_max_khz / 1000.0,
-		       q.cppc_enabled ? "true" : "false", q.readback_max_perf,
+		       q.cppc_enabled ? "true" : "false", q.readback_max_perf, q.readback_min_perf,
 		       (q.cppc_enabled && q.readback_max_perf == 0xFFU) ? "true" : "false");
 		return 0;
 	}
 
 	if (!needed && !force && !sim_mode) {
 		printf("{\"ok\":true,\"unlocked\":false,\"reason\":\"NOT_NEEDED_AT_STOCK_FMAX\","
-		       "\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,\"updatedCpus\":0,\"maxPerf\":0}\n",
+		       "\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,\"updatedCpus\":0,\"maxPerf\":0,\"minPerf\":0}\n",
 		       fmax_mhz, pstate_max_khz / 1000.0);
 		return 0;
 	}
 
-	uint32_t updated = 0, rb = 0;
+	uint32_t updated = 0, rb = 0, min_rb = 0;
 	bool en = false;
 	if (target_cpu >= 0) {
 		if (is_cpu_soft_clamped((uint32_t)target_cpu)) {
 			printf("{\"ok\":true,\"unlocked\":false,\"reason\":\"CPU_SOFT_CLAMPED\","
-			       "\"cpu\":%d,\"updatedCpus\":0,\"maxPerf\":0}\n", target_cpu);
+			       "\"cpu\":%d,\"updatedCpus\":0,\"maxPerf\":0,\"minPerf\":0}\n", target_cpu);
 			return 0;
 		}
 		struct uv_cppc_boost_req creq;
@@ -1444,12 +1512,14 @@ static int cmd_boost_unlock(int fd, int argc, char **argv)
 		memset(&creq, 0, sizeof(creq));
 		creq.cpu = (uint32_t)target_cpu;
 		creq.max_perf = 0xFFU;
+		creq.flags = UV_CPPC_FLAG_RELAX_MIN_PERF;
 		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &creq) < 0) {
 			printf("{\"ok\":false,\"error\":\"CPPC_UNLOCK_FAILED\",\"cpu\":%d,\"errno\":%d}\n",
 			       target_cpu, errno);
 			return 2;
 		}
 		rb = creq.readback_max_perf;
+		min_rb = creq.readback_min_perf;
 		en = (creq.cppc_enabled != 0U);
 		if (en && rb == 0xFFU)
 			updated = 1U;
@@ -1457,23 +1527,31 @@ static int cmd_boost_unlock(int fd, int argc, char **argv)
 		struct uv_cppc_boost_req req;
 
 		memset(&req, 0, sizeof(req));
-		req.flags = UV_CPPC_FLAG_ALL_CPUS;
+		req.flags = UV_CPPC_FLAG_ALL_CPUS | UV_CPPC_FLAG_RELAX_MIN_PERF;
 		req.max_perf = 0xFFU;
 		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &req) == 0) {
 			updated = req.updated_count;
 			rb = req.readback_max_perf;
+			min_rb = req.readback_min_perf;
 			en = (req.cppc_enabled != 0U);
 		}
 	} else {
+		struct uv_cppc_boost_req qmin;
+
 		updated = unlock_cppc_boost_all_unclamped(fd, &rb, &en);
+		memset(&qmin, 0, sizeof(qmin));
+		qmin.cpu = 0;
+		qmin.max_perf = 0;
+		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &qmin) == 0 && qmin.cppc_enabled)
+			min_rb = qmin.readback_min_perf;
 	}
 
 	bool unlocked = (en && updated > 0U && rb == 0xFFU);
 	printf("{\"ok\":true,\"unlocked\":%s,\"simMode\":%s,\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
-	       "\"cppcEnabled\":%s,\"updatedCpus\":%u,\"maxPerf\":%u}\n",
+	       "\"cppcEnabled\":%s,\"updatedCpus\":%u,\"maxPerf\":%u,\"minPerf\":%u}\n",
 	       unlocked ? "true" : "false", sim_mode ? "true" : "false",
 	       fmax_mhz, pstate_max_khz / 1000.0,
-	       en ? "true" : "false", updated, rb);
+	       en ? "true" : "false", updated, rb, min_rb);
 	return 0;
 }
 
@@ -1507,11 +1585,35 @@ static uint64_t deterministic_work_block(uint64_t seed, uint32_t iters, double *
 	return x ^ (y >> 11) ^ fbits;
 }
 
+static uint64_t scalar_alu_warmup_burst(uint64_t seed, uint32_t iters)
+{
+	uint64_t a = seed ^ 0x9E3779B97F4A7C15ULL;
+	uint64_t b = seed * 0xBF58476D1CE4E5B9ULL + 1ULL;
+	uint32_t i;
+
+	for (i = 0; i < iters; i++) {
+		a = (a ^ (b >> 13)) * 0x2545F4914F6CDD1DULL + (uint64_t)i;
+		b = (b + a) ^ (a << 7);
+	}
+	return a ^ b;
+}
+
 struct bench_worker_arg {
 	uint32_t os_cpu;
 	uint64_t duration_ns;
 	uint64_t ops;
 	bool checksum_ok;
+	bool measure_local;
+	int smu_fd;
+	double elapsed_sec;
+	bool got_stretch;
+	double eff_mhz;
+	double rep_mhz;
+	uint32_t stretch_ppm;
+	bool got_peak;
+	double peak_eff_mhz;
+	double peak_rep_mhz;
+	int32_t max_tctl_mc;
 };
 
 static void *bench_worker_fn(void *arg)
@@ -1520,15 +1622,111 @@ static void *bench_worker_fn(void *arg)
 	uint64_t t0, ops = 0;
 	double sink = 0.0;
 	uint64_t ref_hash;
+	bool do_local = (w->measure_local && w->smu_fd >= 0);
 
 	pin_thread_to_cpu(w->os_cpu);
+
+	if (do_local) {
+		/*
+		 * Phase A: Cool light-scalar peak boost probe directly on w->os_cpu while
+		 * housekeeping CPU 0 sleeps in pthread_join() -> enters C6 on the idle CCD!
+		 */
+		bool long_run = (w->duration_ns >= 1000000000ULL);
+		uint64_t warm_alu_ns = long_run ? 10000000ULL : 3000000ULL;
+		uint64_t gap_alu_ns = long_run ? 12000000ULL : 2000000ULL;
+		int n_probes = long_run ? 3 : 1;
+		volatile uint64_t alu_sink = 0;
+		uint32_t best_peak_eff_khz = 0;
+		uint32_t best_peak_rep_khz = 0;
+		bool best_peak_clean = false;
+
+		sleep_ms(long_run ? 45ULL : 3ULL);
+		uint64_t tw = now_mono_ns();
+		while ((now_mono_ns() - tw) < warm_alu_ns)
+			alu_sink ^= scalar_alu_warmup_burst(0x55AA3311ULL ^ alu_sink, 2048);
+
+		for (int p = 0; p < n_probes; p++) {
+			struct uv_stretch_req pk;
+
+			if (p > 0) {
+				uint64_t tp = now_mono_ns();
+				while ((now_mono_ns() - tp) < gap_alu_ns)
+					alu_sink ^= scalar_alu_warmup_burst(0x11223344ULL ^ alu_sink, 1024);
+			}
+			memset(&pk, 0, sizeof(pk));
+			pk.cpu = w->os_cpu;
+			pk.window_us = 250;
+			pk.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+			if (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &pk) == 0 && pk.status == 0) {
+				if (n_probes == 1 && pk.stretch_ppm < 996500U) {
+					struct uv_stretch_req pk2;
+					uint64_t tp2 = now_mono_ns();
+
+					while ((now_mono_ns() - tp2) < 3000000ULL)
+						alu_sink ^= scalar_alu_warmup_burst(0x778899AAULL ^ alu_sink, 1024);
+					memset(&pk2, 0, sizeof(pk2));
+					pk2.cpu = w->os_cpu;
+					pk2.window_us = 250;
+					pk2.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+					if (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &pk2) == 0 &&
+					    pk2.status == 0 &&
+					    pk2.stretch_ppm > pk.stretch_ppm)
+						pk = pk2;
+				}
+				bool is_clean = (pk.stretch_ppm >= 996500U);
+				if ((!best_peak_clean && is_clean) ||
+				    (is_clean == best_peak_clean && pk.effective_khz > best_peak_eff_khz)) {
+					best_peak_clean = is_clean;
+					best_peak_eff_khz = pk.effective_khz;
+					best_peak_rep_khz = pk.reported_khz;
+				}
+			}
+		}
+		(void)alu_sink;
+		if (best_peak_eff_khz > 0U) {
+			w->got_peak = true;
+			w->peak_eff_mhz = best_peak_eff_khz / 1000.0;
+			w->peak_rep_mhz = best_peak_rep_khz / 1000.0;
+		}
+	}
+
 	ref_hash = deterministic_work_block(0x1337C0DEULL, 2048, &sink);
 	w->checksum_ok = true;
 	t0 = now_mono_ns();
 
-	while ((now_mono_ns() - t0) < w->duration_ns) {
-		uint64_t h = deterministic_work_block(0x1337C0DEULL, 2048, &sink);
+	struct uv_stretch_req snap0, snap1;
+	bool snap0_ok = false, snap1_ok = false;
+	uint64_t warm_ns = w->duration_ns / 4ULL;
+	if (warm_ns > 250000000ULL) warm_ns = 250000000ULL;
+	uint64_t next_thm_ns = warm_ns;
+	int32_t max_tctl_mc = 0;
 
+	memset(&snap0, 0, sizeof(snap0));
+	memset(&snap1, 0, sizeof(snap1));
+
+	for (;;) {
+		uint64_t el_ns = now_mono_ns() - t0;
+		if (el_ns >= w->duration_ns)
+			break;
+
+		if (do_local && !snap0_ok && el_ns >= warm_ns) {
+			snap0.cpu = w->os_cpu;
+			snap0.flags = UV_STRETCH_FLAG_SNAPSHOT_ONLY;
+			if (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &snap0) == 0 && snap0.status == 0)
+				snap0_ok = true;
+		}
+
+		if (do_local && el_ns >= next_thm_ns) {
+			struct uv_thermal_sample thm;
+
+			memset(&thm, 0, sizeof(thm));
+			if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0 &&
+			    thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
+				max_tctl_mc = thm.tctl_mc;
+			next_thm_ns = el_ns + 300000000ULL;
+		}
+
+		uint64_t h = deterministic_work_block(0x1337C0DEULL, 2048, &sink);
 		if (h != ref_hash) {
 			w->checksum_ok = false;
 			break;
@@ -1536,7 +1734,103 @@ static void *bench_worker_fn(void *arg)
 		ops += 2048ULL;
 	}
 
+	uint64_t t_end = now_mono_ns();
 	w->ops = ops;
+	w->elapsed_sec = (t_end > t0) ? ((double)(t_end - t0) / 1e9) : 0.001;
+
+	if (do_local) {
+		struct uv_thermal_sample thm;
+		struct uv_stretch_req st_req;
+		bool st_req_ok = false;
+
+		if (snap0_ok) {
+			snap1.cpu = w->os_cpu;
+			snap1.flags = UV_STRETCH_FLAG_SNAPSHOT_ONLY;
+			if (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &snap1) == 0 && snap1.status == 0)
+				snap1_ok = true;
+		}
+
+		memset(&thm, 0, sizeof(thm));
+		if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0 &&
+		    thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
+			max_tctl_mc = thm.tctl_mc;
+		w->max_tctl_mc = max_tctl_mc;
+
+		/* Immediate local 250us IRQ-disabled stretch sample right after FMA loop (zero PLL-step skew, zero IPI!) */
+		memset(&st_req, 0, sizeof(st_req));
+		st_req.cpu = w->os_cpu;
+		st_req.window_us = 250;
+		st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+		st_req_ok = (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
+		if (st_req_ok && st_req.stretch_ppm < 996500U) {
+			struct uv_stretch_req st_retry;
+			double warm_sink = 0.0;
+			uint64_t tr = now_mono_ns();
+
+			while ((now_mono_ns() - tr) < 3000000ULL)
+				(void)deterministic_work_block(0x1337C0DEULL, 512, &warm_sink);
+			memset(&st_retry, 0, sizeof(st_retry));
+			st_retry.cpu = w->os_cpu;
+			st_retry.window_us = 250;
+			st_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+			if (ioctl(w->smu_fd, UV_IOC_SAMPLE_STRETCH, &st_retry) == 0 &&
+			    st_retry.status == 0 &&
+			    st_retry.stretch_ppm > st_req.stretch_ppm)
+				st_req = st_retry;
+		}
+
+		double snap_eff_mhz = 0.0;
+		double snap_rep_mhz = 0.0;
+		if (snap0_ok && snap1_ok &&
+		    snap1.mperf_delta > snap0.mperf_delta &&
+		    snap1.aperf_delta >= snap0.aperf_delta &&
+		    snap1.base_khz > 0U) {
+			uint64_t da = snap1.aperf_delta - snap0.aperf_delta;
+			uint64_t dm = snap1.mperf_delta - snap0.mperf_delta;
+			snap_eff_mhz = ((double)snap1.base_khz * ((double)da / (double)dm)) / 1000.0;
+			if (snap0.reported_khz > 0U && snap1.reported_khz > 0U)
+				snap_rep_mhz = (((double)snap0.reported_khz + (double)snap1.reported_khz) * 0.5) / 1000.0;
+			else if (snap1.reported_khz > 0U)
+				snap_rep_mhz = snap1.reported_khz / 1000.0;
+			else if (snap0.reported_khz > 0U)
+				snap_rep_mhz = snap0.reported_khz / 1000.0;
+		}
+
+		if (snap_eff_mhz > 0.0 || st_req_ok) {
+			w->got_stretch = true;
+			if (snap_eff_mhz > 0.0) {
+				w->eff_mhz = snap_eff_mhz;
+				w->rep_mhz = (snap_rep_mhz > 0.0)
+					? snap_rep_mhz
+					: ((st_req_ok && st_req.reported_khz > 0U) ? (st_req.reported_khz / 1000.0) : snap_eff_mhz);
+			} else {
+				w->eff_mhz = st_req.effective_khz / 1000.0;
+				w->rep_mhz = (st_req.reported_khz > 0U) ? (st_req.reported_khz / 1000.0) : w->eff_mhz;
+			}
+			if (st_req_ok) {
+				w->stretch_ppm = st_req.stretch_ppm;
+			} else if (w->rep_mhz > 0.0) {
+				double sp = (w->eff_mhz / w->rep_mhz) * 1000000.0;
+				w->stretch_ppm = (sp >= 1000000.0) ? 1000000U : (sp > 0.0 ? (uint32_t)sp : 1000000U);
+			} else {
+				w->stretch_ppm = 1000000U;
+			}
+			if (st_req_ok && st_req.stretch_ppm >= 996500U && st_req.effective_khz > 0U) {
+				double st_eff = st_req.effective_khz / 1000.0;
+				if (!w->got_peak || st_eff > w->peak_eff_mhz) {
+					w->got_peak = true;
+					w->peak_eff_mhz = st_eff;
+					w->peak_rep_mhz = (st_req.reported_khz > 0U) ? (st_req.reported_khz / 1000.0) : st_eff;
+				}
+			}
+			if (!w->got_peak || w->eff_mhz > w->peak_eff_mhz) {
+				w->got_peak = true;
+				w->peak_eff_mhz = w->eff_mhz;
+				w->peak_rep_mhz = w->rep_mhz;
+			}
+		}
+	}
+
 	return NULL;
 }
 
@@ -1565,10 +1859,16 @@ static int cmd_bench(int fd, int argc, char **argv)
 	if (fd >= 0)
 		ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);
 
+	bool subset_mode = (cpus_spec != NULL && cpus_spec[0] != '\0');
+	bool is_single_core = (!all_cores && !subset_mode);
+
 	uint32_t smca_before = 0, smca_after = 0;
 	struct uv_smca_req smca;
 	if (fd >= 0) {
 		memset(&smca, 0, sizeof(smca));
+		/* Single-core bench uses zero-IPI buffered SMCA so idle CCD0/CCD1 cores remain in C6! */
+		if (is_single_core)
+			smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;
 		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0)
 			smca_before = smca.event_count;
 	}
@@ -1576,7 +1876,6 @@ static int cmd_bench(int fd, int argc, char **argv)
 	uint32_t nthreads = 0;
 	uint32_t cpus[128];
 	int core_for_thread[128];
-	bool subset_mode = (cpus_spec != NULL && cpus_spec[0] != '\0');
 	if (subset_mode) {
 		int parsed = parse_cpu_csv_list(cpus_spec, cpus, 128);
 
@@ -1615,60 +1914,77 @@ static int cmd_bench(int fd, int argc, char **argv)
 
 	pthread_t tids[128];
 	struct bench_worker_arg wargs[128];
-	if (fd >= 0 && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL)) {
+	bool unlock_cppc = (fd >= 0 && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL));
+	if (unlock_cppc) {
 		for (uint32_t t = 0; t < nthreads; t++)
 			(void)unlock_cppc_boost_for_cpu(fd, cpus[t], NULL, NULL);
 	}
+
+	/*
+	 * When benchmarking a single core != Core 0, temporarily shift housekeeping CPU 0
+	 * (and its SMT sibling) EPP to power/balance_power so CCD0 drops cleanly into deep C6
+	 * while main thread sleeps inside pthread_join()!
+	 */
+	uint32_t saved_hk_cpus[2];
+	char saved_hk_epp[2][64];
+	int saved_hk_cnt = 0;
+	bool single_core_local = (is_single_core && fd >= 0 && nthreads == 1U);
+
+	if (is_single_core && cpus[0] != 0U) {
+		uint32_t hk_list[2] = { 0U, 0xFFFFFFFFU };
+		int hk_n = 1;
+
+		if (topo.count > 0 && topo.cores[0].os_cpu_primary == 0U &&
+		    topo.cores[0].os_cpu_sibling != 0xFFFFFFFFU &&
+		    topo.cores[0].os_cpu_sibling != cpus[0])
+			hk_list[hk_n++] = topo.cores[0].os_cpu_sibling;
+
+		for (int h = 0; h < hk_n; h++) {
+			char epath[160], cur_epp[64];
+
+			snprintf(epath, sizeof(epath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/energy_performance_preference",
+				 hk_list[h]);
+			if (read_sysfs_str(epath, cur_epp, sizeof(cur_epp)) &&
+			    strcmp(cur_epp, "power") != 0 && strcmp(cur_epp, "balance_power") != 0) {
+				if (write_sysfs_str(epath, "power") || write_sysfs_str(epath, "balance_power")) {
+					saved_hk_cpus[saved_hk_cnt] = hk_list[h];
+					snprintf(saved_hk_epp[saved_hk_cnt], sizeof(saved_hk_epp[saved_hk_cnt]),
+						 "%s", cur_epp);
+					saved_hk_cnt++;
+				}
+			}
+		}
+	}
+
 	uint64_t t_start = now_mono_ns();
 
 	for (uint32_t t = 0; t < nthreads; t++) {
+		memset(&wargs[t], 0, sizeof(wargs[t]));
 		wargs[t].os_cpu = cpus[t];
 		wargs[t].duration_ns = (uint64_t)(dur_sec * 1e9);
-		wargs[t].ops = 0;
 		wargs[t].checksum_ok = true;
+		wargs[t].measure_local = (single_core_local && t == 0U);
+		wargs[t].smu_fd = fd;
 		pthread_create(&tids[t], NULL, bench_worker_fn, &wargs[t]);
 	}
-
-	/* Mid-run Ring-0 IRQ-disabled micro-stretch & multi-poll peak thermal sample */
-	uint64_t warm_ms = (uint64_t)(dur_sec * 350.0);
-	if (warm_ms > 500ULL) warm_ms = 500ULL;
-	sleep_ms(warm_ms);
 
 	bool got_stretch = false;
 	double eff_mhz_out = 0.0;
 	double rep_mhz_out = 0.0;
+	double peak_eff_mhz_out = 0.0;
+	double peak_rep_mhz_out = 0.0;
 	uint32_t sppm_out = 1000000U;
+	int32_t max_tctl_mc = 0;
 
-	if (fd >= 0) {
-		if (!all_cores && !subset_mode) {
-			struct uv_stretch_req st_req;
+	if (!single_core_local) {
+		/* Multi-core / all-core / subset (or no /dev/undervolty_smu): mid-run stretch + thermal poll */
+		uint64_t warm_ms = (uint64_t)(dur_sec * 350.0);
+		if (warm_ms > 500ULL) warm_ms = 500ULL;
+		sleep_ms(warm_ms);
 
-			memset(&st_req, 0, sizeof(st_req));
-			st_req.cpu = cpus[0];
-			st_req.window_us = 250;
-			st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
-			got_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
-			/* Retry once after 20 ms if a transient FID step / SMI caused stretch_ppm < 996500 */
-			if (got_stretch && st_req.stretch_ppm < 996500U) {
-				struct uv_stretch_req st_retry;
-
-				sleep_ms(20);
-				memset(&st_retry, 0, sizeof(st_retry));
-				st_retry.cpu = cpus[0];
-				st_retry.window_us = 250;
-				st_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
-				if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_retry) == 0 && st_retry.status == 0) {
-					if (st_retry.stretch_ppm > st_req.stretch_ppm)
-						st_req = st_retry;
-				}
-			}
-			if (got_stretch) {
-				eff_mhz_out = st_req.effective_khz / 1000.0;
-				rep_mhz_out = st_req.reported_khz / 1000.0;
-				sppm_out = st_req.stretch_ppm;
-			}
-		} else {
-			/* Multi-core / all-core: average effective clock across unique benchmarked cores (both CCD0 & CCD1!) */
+		if (fd >= 0) {
+			/* Average effective clock across unique benchmarked cores (both CCD0 & CCD1!) */
 			uint32_t sample_cpus[64];
 			int seen_cores[64];
 			uint32_t sample_cnt = 0;
@@ -1725,33 +2041,34 @@ static int cmd_bench(int fd, int argc, char **argv)
 				got_stretch = true;
 				eff_mhz_out = ((double)sum_eff_khz / (double)valid_cnt) / 1000.0;
 				rep_mhz_out = ((double)sum_rep_khz / (double)valid_cnt) / 1000.0;
+				peak_eff_mhz_out = eff_mhz_out;
+				peak_rep_mhz_out = rep_mhz_out;
 				sppm_out = (uint32_t)(sum_sppm / (uint64_t)valid_cnt);
 			}
 		}
-	}
 
-	/* Poll thermal across the active load window (up to ~88% of dur_sec) to capture true peakTempC */
-	int32_t max_tctl_mc = 0;
-	uint64_t poll_end_ns = (uint64_t)(dur_sec * 0.88 * 1e9);
-	for (;;) {
-		int32_t raw_mc = 0;
-		if (fd >= 0) {
-			struct uv_thermal_sample thm;
+		/* Poll thermal across the active load window (up to ~88% of dur_sec) to capture true peakTempC */
+		uint64_t poll_end_ns = (uint64_t)(dur_sec * 0.88 * 1e9);
+		for (;;) {
+			int32_t raw_mc = 0;
+			if (fd >= 0) {
+				struct uv_thermal_sample thm;
 
-			memset(&thm, 0, sizeof(thm));
-			if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) == 0)
-				raw_mc = thm.tctl_mc;
+				memset(&thm, 0, sizeof(thm));
+				if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) == 0)
+					raw_mc = thm.tctl_mc;
+			}
+			int32_t cur_mc = resolve_tctl_mc_with_hwmon_fallback(raw_mc);
+			if (cur_mc > 0 && cur_mc <= 135000 && cur_mc > max_tctl_mc)
+				max_tctl_mc = cur_mc;
+
+			uint64_t el_ns = now_mono_ns() - t_start;
+			if (el_ns + 15000000ULL >= poll_end_ns)
+				break;
+			uint64_t rem_ms = (poll_end_ns - el_ns) / 1000000ULL;
+			uint64_t nap_ms = rem_ms > 120ULL ? 120ULL : (rem_ms > 10ULL ? rem_ms - 10ULL : 10ULL);
+			sleep_ms(nap_ms);
 		}
-		int32_t cur_mc = resolve_tctl_mc_with_hwmon_fallback(raw_mc);
-		if (cur_mc > 0 && cur_mc <= 135000 && cur_mc > max_tctl_mc)
-			max_tctl_mc = cur_mc;
-
-		uint64_t el_ns = now_mono_ns() - t_start;
-		if (el_ns + 15000000ULL >= poll_end_ns)
-			break;
-		uint64_t rem_ms = (poll_end_ns - el_ns) / 1000000ULL;
-		uint64_t nap_ms = rem_ms > 120ULL ? 120ULL : (rem_ms > 10ULL ? rem_ms - 10ULL : 10ULL);
-		sleep_ms(nap_ms);
 	}
 
 	uint64_t total_ops = 0;
@@ -1777,11 +2094,37 @@ static int cmd_bench(int fd, int argc, char **argv)
 			}
 		}
 	}
+
+	/* Restore housekeeping CPU 0 EPP & re-assert CPPC boost if we lowered it during single-core bench */
+	for (int h = 0; h < saved_hk_cnt; h++) {
+		char epath[160];
+
+		snprintf(epath, sizeof(epath),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/energy_performance_preference",
+			 saved_hk_cpus[h]);
+		write_sysfs_str(epath, saved_hk_epp[h]);
+		if (unlock_cppc)
+			(void)unlock_cppc_boost_for_cpu(fd, saved_hk_cpus[h], NULL, NULL);
+	}
+
 	double elapsed_sec = (now_mono_ns() - t_start) / 1e9;
+	if (single_core_local) {
+		if (wargs[0].elapsed_sec > 0.001)
+			elapsed_sec = wargs[0].elapsed_sec;
+		got_stretch = wargs[0].got_stretch;
+		eff_mhz_out = wargs[0].eff_mhz;
+		rep_mhz_out = wargs[0].rep_mhz;
+		sppm_out = got_stretch ? wargs[0].stretch_ppm : 1000000U;
+		peak_eff_mhz_out = wargs[0].got_peak ? wargs[0].peak_eff_mhz : eff_mhz_out;
+		peak_rep_mhz_out = wargs[0].got_peak ? wargs[0].peak_rep_mhz : rep_mhz_out;
+		max_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(wargs[0].max_tctl_mc);
+	}
 	if (elapsed_sec <= 0.001) elapsed_sec = 0.001;
 
 	if (fd >= 0) {
 		memset(&smca, 0, sizeof(smca));
+		if (is_single_core)
+			smca.flags = UV_SMCA_FLAG_BUFFERED_ONLY;
 		if (ioctl(fd, UV_IOC_POLL_SMCA, &smca) == 0)
 			smca_after = smca.event_count;
 	}
@@ -1790,7 +2133,8 @@ static int cmd_bench(int fd, int argc, char **argv)
 
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
 	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
-	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
+	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,"
+	       "\"peakEffectiveMhz\":%.1f,\"peakReportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
 	       "\"peakTempC\":%.2f,\"checksumOk\":%s,\"smcaNewErrors\":%u",
 	       passed ? "true" : "false", passed ? "true" : "false",
 	       subset_mode ? "subset" : (all_cores ? "all-cores" : "single-core"),
@@ -1799,6 +2143,8 @@ static int cmd_bench(int fd, int argc, char **argv)
 	       got_stretch ? "true" : "false",
 	       eff_mhz_out,
 	       rep_mhz_out,
+	       peak_eff_mhz_out,
+	       peak_rep_mhz_out,
 	       got_stretch ? (sppm_out / 1000000.0) : 1.0,
 	       got_stretch ? sppm_out : 1000000U,
 	       max_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);

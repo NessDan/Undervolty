@@ -338,7 +338,7 @@ set default=0
 search --no-floppy --file --set=root /boot/.undervolty-usb-boot
 
 menuentry "Undervolty USB — AM5 Layer-0 Tuning Appliance (Full +200 MHz PBO, RAM-Boot)" {
-    linux /boot/vmlinuz amd_pstate=active amd_pstate.shared_mem=1 modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-N rcu_nocbs=1-N quiet loglevel=3
+    linux /boot/vmlinuz amd_pstate=active modprobe.blacklist=nvme irqaffinity=0 nohz_full=1-N rcu_nocbs=1-N quiet loglevel=3
     initrd /boot/initramfs.img
 }
 

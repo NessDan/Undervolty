@@ -44,6 +44,8 @@ from undervolty_net import (
     auto_connect_saved_wifi,
     build_wpa_supplicant_conf,
     connect_wifi,
+    invalidate_ipv4_cache,
+    list_ipv4_addresses,
 )
 from undervolty_orchestrator import (
     PROFILES,
@@ -74,6 +76,7 @@ from undervolty_platform import (
     clear_immutable_flag,
     decode_smca_ipid,
     diff_smca_events,
+    extract_ycruncher_subtest_from_workload,
     find_k10temp_hwmon_path,
     find_stress_binaries,
     get_all_online_cpus,
@@ -85,9 +88,12 @@ from undervolty_platform import (
     parse_dmesg_mce_events,
     parse_mprime_failing_core_hint,
     parse_mprime_failing_cores,
+    parse_ycruncher_failing_subtest,
     read_auto_resume_status,
     read_bench_ab_status,
     read_control_command,
+    read_hwmon_telemetry,
+    strip_ansi_escapes,
     write_bench_ab_status,
     write_control_command,
 )
@@ -105,6 +111,7 @@ from undervolty_transfer import (
     read_precommit_slot,
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    select_peak_boost_candidate_core,
     select_top_boost_core,
     summarize_crash_counts,
 )
@@ -191,16 +198,28 @@ class TestOrchestratorAndExports(unittest.TestCase):
             # Verify SMCA error caught on Core 7
             self.assertGreaterEqual(state["cores"]["7"]["smcaErrors"], 1)
 
-            # Verify Zen 5 Curve Shaper enforces per-core ceiling invariant on High & Max (both 0)
-            # while safely polishing Medium Frequency (Band 0, capped by -40 Dual-CCD Med floor: -30 + -9 -> -6)!
+            # Verify Zen 5 Curve Shaper runs on buffered finalRecommendedCo (min=-28 -> -40-(-28)=-12 -> raw -12, final -9),
+            # caps Max=0 on +200 MHz Dual-CCD, and strictly satisfies the per-core safety floor invariant for every core!
             cs = state["curveShaper"]
             self.assertTrue(cs["tuned"])
-            self.assertEqual(cs["medFreqRaw"], -9)
-            self.assertEqual(cs["medFreqFinal"], -6)
-            self.assertEqual(cs["highFreqFinal"], 0)
+            self.assertTrue(cs["probeVerified"])
+            self.assertEqual(cs["skippedReason"], "")
+            self.assertEqual(cs["medFreqRaw"], -12)
+            self.assertEqual(cs["medFreqFinal"], -9)
             self.assertEqual(cs["maxFreqFinal"], 0)
             self.assertIsNotNone(cs["limitingCore"])
-            self.assertIn("med:0,-6,-6", cs["spec"])
+            self.assertIn("med:0,-9,-9", cs["spec"])
+            buf_co = int(state["safetyBufferCo"])
+            for cid_s, c_obj in state["cores"].items():
+                neg_fails = [int(x) for x in (c_obj.get("failedOffsets") or []) if int(x) < 0]
+                if neg_fails:
+                    max_f = max(neg_fails)
+                    eff_hi = int(c_obj["finalRecommendedCo"]) + int(cs["highFreqFinal"])
+                    self.assertGreaterEqual(
+                        eff_hi,
+                        max_f + buf_co + 1,
+                        f"Core {cid_s} violated CS High safety invariant: {eff_hi} < {max_f + buf_co + 1}",
+                    )
 
             # Verify exports: .uvprofile.json, UV1, BIOS QR URL, SVG, Markdown, HTML
             ex = state["exports"]
@@ -3671,32 +3690,35 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertIn(("platform_tune", "frequency"), trace)
 
             bench_calls = [t for t in trace if t[0] == "bench"]
-            self.assertEqual(len(bench_calls), 4)
-            # Calls 0 & 1 = Stock All-Core & Stock Single-Core (Core 4!) strictly at CO=0 & CS=(0,0,0)!
-            self.assertEqual(bench_calls[0][1], "all")
-            self.assertTrue(all(v == 0 for v in bench_calls[0][2].values()))
-            self.assertEqual(bench_calls[0][3]["Med"], (0, 0, 0))
-            self.assertEqual(bench_calls[1][1], "core:4")
-            self.assertTrue(all(v == 0 for v in bench_calls[1][2].values()))
-            self.assertEqual(bench_calls[1][3]["Med"], (0, 0, 0))
-            # Calls 2 & 3 = Tuned All-Core & Tuned Single-Core (Core 4!) with CO AND Curve Shaper applied!
-            self.assertEqual(bench_calls[2][1], "all")
-            self.assertTrue(any(v < 0 for v in bench_calls[2][2].values()))
-            self.assertLess(bench_calls[2][3]["Med"][2], 0, "Standalone A/B Tuned pass MUST apply Zen 5 Curve Shaper!")
-            self.assertEqual(bench_calls[3][1], "core:4")
-            self.assertLess(bench_calls[3][3]["Med"][2], 0)
+            # Cool Single-Core BEFORE All-Core:
+            # 0,1 = Stock 1T (Core 4 top CPPC + Core 6 deepest CCD1), 2,3 = Tuned 1T (Core 4 + Core 6),
+            # 4 = Stock All-Core, 5 = Tuned All-Core!
+            self.assertEqual(len(bench_calls), 6)
+            self.assertEqual([b[1] for b in bench_calls], ["core:4", "core:6", "core:4", "core:6", "all", "all"])
+            # Stock calls (0, 1, 4) strictly at CO=0 & CS=(0,0,0)!
+            for stock_idx in (0, 1, 4):
+                self.assertTrue(all(v == 0 for v in bench_calls[stock_idx][2].values()))
+                self.assertEqual(bench_calls[stock_idx][3]["Med"], (0, 0, 0))
+            # Tuned calls (2, 3, 5) with CO AND Curve Shaper applied!
+            for tuned_idx in (2, 3, 5):
+                self.assertTrue(any(v < 0 for v in bench_calls[tuned_idx][2].values()))
+                self.assertLess(bench_calls[tuned_idx][3]["Med"][2], 0, "Standalone A/B Tuned pass MUST apply Zen 5 Curve Shaper!")
             # After exit, SMU must be cleanly reset to safe CO=0 and CS=(0,0,0)!
             self.assertTrue(all(v == 0 for v in sim.current_co.values()))
             self.assertEqual(sim.current_cs["Med"], (0, 0, 0))
 
-            # Verify non-clobbering state schema preservation!
+            # Verify non-clobbering state schema preservation (including archived phase7AbSummary & peakSingleCoreMhz)!
             st_after = load_state_resilient(td, repair=False)
             self.assertIsNotNone(st_after)
             self.assertEqual(st_after["status"], "COMPLETED")
+            self.assertIsNotNone(st_after.get("phase7AbSummary"))
+            self.assertEqual(st_after["phase7AbSummary"]["allCoreDeltaPct"], ab_p7["allCoreDeltaPct"])
+            self.assertGreater(st_after["abSummary"]["peakSingleCoreMhz"], 0.0)
             self.assertTrue(st_after["baseline"].get("ramGatePassed"), "run_benchmark_ab_only() clobbered baseline.ramGatePassed!")
             self.assertEqual(len(st_after["baseline"].get("perCoreBench") or {}), 8, "run_benchmark_ab_only() clobbered baseline.perCoreBench!")
             self.assertEqual(len(st_after["finalBench"].get("perCoreBench") or {}), 8, "run_benchmark_ab_only() clobbered finalBench.perCoreBench!")
             self.assertEqual(st_after["finalBench"].get("topBoostCore"), 4)
+            self.assertEqual(st_after["finalBench"].get("peakBoostCore"), 6)
             self.assertEqual((st_after.get("exports") or {}).get("cloudShareCode"), "AB99-50XD")
 
             # Verify terminal bench_ab_status IPC was written cleanly
@@ -3721,6 +3743,548 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 clear_bench_ab_status(td)
+
+    def test_overnight_9950x3d_peak_boost_and_six_abnormalities_regressions(self) -> None:
+        """Shift-left regressions for 5.95 GHz +200 MHz single-core boost unlock, CPU 0 silence,
+        and Abnormalities 1-6 verified from the 2026-12-28 9950X3D Overnight forensic audit."""
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu_uapi.h"), encoding="utf-8") as uf:
+            uapi_h = uf.read()
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu.c"), encoding="utf-8") as kf:
+            smu_c = kf.read()
+        with open(os.path.join(usb_os_root, "tools", "uv-hwctl.c"), encoding="utf-8") as cf:
+            hwctl_c = cf.read()
+        with open(os.path.join(usb_os_root, "build", "build-iso.sh"), encoding="utf-8") as bf:
+            build_sh = bf.read()
+
+        # 0. Kernel/UAPI/C/Boot contracts for 5.95 GHz 1T boost & zero-CPU-0-wakeup single-core bench
+        self.assertIn("UV_CPPC_FLAG_RELAX_MIN_PERF", uapi_h)
+        self.assertIn("UV_STRETCH_FLAG_SNAPSHOT_ONLY", uapi_h)
+        self.assertIn("readback_min_perf", uapi_h)
+        self.assertIn("uv_handle_sample_stretch", smu_c)
+        self.assertIn("cur_cpu = get_cpu();", smu_c)
+        self.assertIn("UV_STRETCH_FLAG_SNAPSHOT_ONLY", smu_c)
+        self.assertIn("UV_CPPC_FLAG_RELAX_MIN_PERF", smu_c)
+        self.assertIn("lowest_nl", smu_c)
+        self.assertIn("is_amd_pstate_epp_cpu", hwctl_c)
+        # On amd-pstate-epp, scaling_governor=powersave MUST be written BEFORE EPP=performance!
+        pt_start = hwctl_c.index("static int cmd_platform_tune(")
+        pt_end = hwctl_c.index("static int cmd_boost_unlock(", pt_start)
+        pt_fn = hwctl_c[pt_start:pt_end]
+        self.assertLess(
+            pt_fn.index('write_sysfs_str(path, "powersave")'),
+            pt_fn.index('write_sysfs_str(path, "performance")'),
+            "cmd_platform_tune must set powersave BEFORE EPP=performance on amd-pstate-epp!",
+        )
+        self.assertIn("UV_STRETCH_FLAG_SNAPSHOT_ONLY", hwctl_c)
+        self.assertIn("peakEffectiveMhz", hwctl_c)
+        self.assertIn("peakReportedMhz", hwctl_c)
+        self.assertIn('"balance_power"', hwctl_c)
+        self.assertNotIn("amd_pstate.shared_mem=1", build_sh, "Obsolete amd_pstate.shared_mem=1 must be removed!")
+
+        # 0b. TTL-cached list_ipv4_addresses() and forkless read_hwmon_telemetry() during active run
+        invalidate_ipv4_cache()
+        fake_ip_out = subprocess.CompletedProcess(["ip"], 0, stdout="2: eth0    inet 192.168.1.50/24 brd 192.168.1.255 scope global eth0\n", stderr="")
+        with mock.patch("undervolty_net.shutil.which", return_value="/sbin/ip"), \
+             mock.patch("undervolty_net.subprocess.run", return_value=fake_ip_out) as ip_run_mock:
+            a1 = list_ipv4_addresses(ttl_sec=10.0)
+            a2 = list_ipv4_addresses(ttl_sec=10.0)
+            self.assertEqual(a1, [("eth0", "192.168.1.50")])
+            self.assertEqual(a2, a1)
+            self.assertEqual(ip_run_mock.call_count, 1, "list_ipv4_addresses must cache within TTL without reforking ip!")
+            a3 = list_ipv4_addresses(ttl_sec=10.0, force_refresh=True)
+            self.assertEqual(a3, a1)
+            self.assertEqual(ip_run_mock.call_count, 2)
+        invalidate_ipv4_cache()
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-hwmon-tel-") as td:
+            hwdir = os.path.join(td, "hwmon0")
+            os.makedirs(hwdir)
+            for fn, val in (
+                ("name", "k10temp\n"),
+                ("temp1_label", "Tctl\n"),
+                ("temp1_input", "68250\n"),
+                ("temp3_label", "Tccd1\n"),
+                ("temp3_input", "64500\n"),
+                ("temp4_label", "Tccd2\n"),
+                ("temp4_input", "66750\n"),
+            ):
+                with open(os.path.join(hwdir, fn), "w", encoding="utf-8") as f:
+                    f.write(val)
+            tel_hw = read_hwmon_telemetry(os.path.join(td, "hwmon*"))
+            self.assertIsNotNone(tel_hw)
+            self.assertAlmostEqual(tel_hw["tctlC"], 68.25, places=2)
+            self.assertAlmostEqual(tel_hw["ccd0C"], 64.5, places=2)
+            self.assertAlmostEqual(tel_hw["ccd1C"], 66.75, places=2)
+            self.assertEqual(tel_hw["source"], "hwmon")
+
+            # Web /api/status must prefer forkless read_hwmon_telemetry() while orchestrator lock is held!
+            srv_hw, ctx_hw = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            try:
+                spy_be = mock.Mock()
+                spy_be.info.return_value = {"ok": True, "cpu": {"name": "AMD Ryzen 9 9950X3D"}, "topology": {"physicalCores": 16}, "platform": {}}
+                spy_be.telemetry.side_effect = AssertionError("backend.telemetry() must NOT fork while runner_alive and hwmon works!")
+                ctx_hw.backend = spy_be
+                with mock.patch("undervolty_web.is_orchestrator_running", return_value=True), \
+                     mock.patch("undervolty_web.read_hwmon_telemetry", return_value=tel_hw):
+                    payload = ctx_hw.get_status_payload()
+                self.assertEqual(payload["telemetry"]["tctlC"], 68.25)
+                self.assertEqual(payload["telemetry"]["ccd1C"], 66.75)
+                spy_be.telemetry.assert_not_called()
+            finally:
+                srv_hw.server_close()
+
+        # 1. Abnormality 1: Phase 5b Curve Shaper uses buffered finalRecommendedCo (-34, NOT -36!),
+        #    runs cliff_drop on Band 0, and reports probeVerified=False + explicit skippedReason when untuned!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn1-cs-") as td:
+            cs_co_seen: list[dict] = []
+            band0_wls: list[str] = []
+
+            class CsSpySim(SimHardwareBackend):
+                def set_co_map(self, co_map):
+                    cs_co_seen.append(dict(co_map))
+                    return super().set_co_map(co_map)
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if self.current_cs["Med"][2] < 0:
+                        band0_wls.append(workload)
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope)
+
+            sim_cs1 = CsSpySim(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1, cs_med_limit=-6)
+            o_cs1 = UndervoltyOrchestrator(data_root=td, backend=sim_cs1, profile_name="SelfTest", use_watchdog=False)
+            st_cs1 = o_cs1._init_fresh_state(sim_cs1.info())
+            st_cs1["baseline"] = {"ramGatePassed": True}
+            st_cs1["currentPhase"] = "Phase5_CombinedValidation"
+            st_cs1["safetyBufferCo"] = 2
+            st_cs1["phase5CombinedDone"] = True
+            for cid in st_cs1["cores"]:
+                i = int(cid)
+                st_cs1["cores"][cid]["combinedLimit"] = -12 if i == 8 else -36
+                st_cs1["cores"][cid]["deepIsolatedLimit"] = -12 if i == 8 else -36
+                st_cs1["cores"][cid]["failedOffsets"] = [-14] if i == 8 else []
+            o_cs1.state = st_cs1
+            o_cs1._phase5_combined_and_curve_shaper()
+
+            # Must have applied buffered finalRecommendedCo (-34, NOT -36!) and probed Med down to -6 -> final -3!
+            self.assertTrue(cs_co_seen and min(cs_co_seen[0].values()) == -34, f"Phase 5b passed unbuffered CO: {cs_co_seen}")
+            self.assertIn("cliff_drop", band0_wls, f"Band 0 (Med Freq) must run cliff_drop transition check: {band0_wls}")
+            cs_out = o_cs1.state["curveShaper"]
+            self.assertTrue(cs_out["probeVerified"])
+            self.assertTrue(cs_out["tuned"])
+            self.assertEqual(cs_out["headroomCapMed"], -6)
+            self.assertEqual(cs_out["medFreqRaw"], -6)
+            self.assertEqual(cs_out["medFreqFinal"], -3)
+            self.assertEqual(cs_out["spec"], "med:0,-3,-3")
+            self.assertEqual(cs_out["skippedReason"], "")
+
+        # Abnormality 1b: Zero-headroom Curve Shaper (all caps 0) -> probeVerified=False & explicit skippedReason!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn1-skip-") as td:
+            sim_cs0 = SimHardwareBackend(true_limits=[-38] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            o_cs0 = UndervoltyOrchestrator(data_root=td, backend=sim_cs0, profile_name="SelfTest", use_watchdog=False)
+            st_cs0 = o_cs0._init_fresh_state(sim_cs0.info())
+            st_cs0["baseline"] = {"ramGatePassed": True}
+            st_cs0["currentPhase"] = "Phase5_CombinedValidation"
+            st_cs0["safetyBufferCo"] = 2
+            st_cs0["phase5CombinedDone"] = True
+            for cid in st_cs0["cores"]:
+                # combinedLimit=-38 + buf=2 => final=-36 => -40-(-36)=-4 => normalized to 0!
+                st_cs0["cores"][cid]["combinedLimit"] = -38
+                st_cs0["cores"][cid]["failedOffsets"] = [-40]
+            o_cs0.state = st_cs0
+            o_cs0._phase5_combined_and_curve_shaper()
+            cs_skip = o_cs0.state["curveShaper"]
+            self.assertTrue(cs_skip["done"])
+            self.assertFalse(cs_skip["tuned"])
+            self.assertFalse(cs_skip["probeVerified"], "Untuned zero-cap Curve Shaper must set probeVerified=False!")
+            self.assertTrue(cs_skip["skippedReason"], "Untuned Curve Shaper must set explicit skippedReason!")
+
+        # 2. Abnormality 2: y-cruncher BKT sub-test parsing + :BKT bisect propagation + _backoff_p5_group min_v-only!
+        yc_bkt_stdout = (
+            'Tests : [\n'
+            '    "VT3"\n'
+            '    "N63"\n'
+            '    "BBP"\n'
+            '    "BKT"\n'
+            ']\n'
+            'Starting: VT3 (00:00:00)\n'
+            'Test Passed!\n'
+            'Starting: N63 (00:01:45)\n'
+            'Test Passed!\n'
+            'Starting: BBP (00:03:30)\n'
+            'Test Passed!\n'
+            'Starting: BKT (00:05:15)\n'
+            'Logical Error!\n'
+            'Coefficient is too large!\n'
+        )
+        self.assertEqual(parse_ycruncher_failing_subtest(yc_bkt_stdout), "BKT")
+        self.assertEqual(extract_ycruncher_subtest_from_workload("bisect_ycruncher_komari:BKT"), "BKT")
+        cfg_bkt = build_ycruncher_stress_cfg("bisect_ycruncher_komari:BKT", [16, 17], 18.0)
+        self.assertIn('"BKT"', cfg_bkt)
+        self.assertNotIn('"VT3"', cfg_bkt, "Explicit :BKT bisect config must run BKT immediately instead of truncating to VT3/N63!")
+
+        # End-to-end mock y-cruncher returning failedSubtest="BKT" and Phase 5 bisect propagating :BKT to catch Core 10!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn2-bkt-") as td:
+            bisect_wls_seen: list[str] = []
+
+            class BktOnlyCore10Sim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload.startswith("bisect_"):
+                        bisect_wls_seen.append(workload)
+                    # Only fail on full ycruncher_kizuna (reporting failedSubtest=BKT) OR explicit :BKT bisect on Core 10!
+                    c10_active = (core_index == 10) or (core_index < 0 and (not os_cpus or 20 in os_cpus or 21 in os_cpus))
+                    if c10_active and self.current_co.get(10, 0) <= -36:
+                        if workload == "ycruncher_kizuna":
+                            return {"passed": False, "workload": workload, "engine": "y-cruncher", "reason": "CALC_ERROR", "failedSubtest": "BKT", "smcaNewErrors": 0, "peakTempC": 74.0}
+                        if ":BKT" in workload:
+                            return {"passed": False, "workload": workload, "engine": "y-cruncher", "reason": "CALC_ERROR", "failedSubtest": "BKT", "smcaNewErrors": 0, "peakTempC": 72.0}
+                    return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 68.0}
+
+            sim_bkt = BktOnlyCore10Sim(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1, unattributed_combined=True)
+            o_bkt = UndervoltyOrchestrator(data_root=td, backend=sim_bkt, profile_name="SelfTest", use_watchdog=False)
+            st_bkt = o_bkt._init_fresh_state(sim_bkt.info())
+            st_bkt["baseline"] = {"ramGatePassed": True}
+            st_bkt["currentPhase"] = "Phase5_CombinedValidation"
+            st_bkt["curveShaper"]["done"] = True
+            for cid in st_bkt["cores"]:
+                st_bkt["cores"][cid]["deepIsolatedLimit"] = -36
+            o_bkt.state = st_bkt
+            o_bkt._phase5_combined_and_curve_shaper()
+            self.assertTrue(bisect_wls_seen and all(w.endswith(":BKT") for w in bisect_wls_seen), f"Bisect dropped :BKT subtest: {bisect_wls_seen}")
+            self.assertEqual(o_bkt.state["cores"]["10"]["combinedLimit"], -34)
+            for other_c in [i for i in range(16) if i != 10]:
+                self.assertEqual(o_bkt.state["cores"][str(other_c)]["combinedLimit"], -36)
+
+        # Abnormality 2b: _backoff_p5_group backs off ONLY min_v tier (-36 -> -34), NEVER double-penalizing Core 6 at -34!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn2-group-") as td:
+            class SharedRailDropSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    # Fail ONLY all-core when any core is <= -36 (bisect subsets pass -> hits _backoff_p5_group!)
+                    if core_index < 0 and (not os_cpus) and min(self.current_co.values()) <= -36:
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 75.0}
+                    return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 70.0}
+
+            sim_grp = SharedRailDropSim(true_limits=[-36] * 8, combined_penalty=[0] * 8, dual_ccd=False, hard_crash_core=-1, unattributed_combined=True)
+            o_grp = UndervoltyOrchestrator(data_root=td, backend=sim_grp, profile_name="SelfTest", use_watchdog=False)
+            st_grp = o_grp._init_fresh_state(sim_grp.info())
+            st_grp["baseline"] = {"ramGatePassed": True}
+            st_grp["currentPhase"] = "Phase5_CombinedValidation"
+            st_grp["curveShaper"]["done"] = True
+            for cid in st_grp["cores"]:
+                # Core 6 already backed off to -34 (min_v + 2); other cores at -36 (min_v)
+                st_grp["cores"][cid]["deepIsolatedLimit"] = -34 if cid == "6" else -36
+            o_grp.state = st_grp
+            o_grp._phase5_combined_and_curve_shaper()
+            self.assertEqual(o_grp.state["cores"]["6"]["combinedLimit"], -34, "Core 6 (already at min_v+2) was double-penalized!")
+            for other_c in (0, 1, 2, 3, 4, 5, 7):
+                self.assertEqual(o_grp.state["cores"][str(other_c)]["combinedLimit"], -34)
+            grp_evs = [e for e in o_grp.state["crashHistory"] if e.get("phase") == "Phase5_CombinedValidation" and e.get("core") is None]
+            self.assertTrue(grp_evs and grp_evs[0].get("coFingerprint"), "_backoff_p5_group must record coFingerprint!")
+
+        # 3. Abnormality 3: Phase 2 crash resume checkpoints phase2BestPass + baseline IPC/stretch
+        #    and honors phase2CrashCeil so roughLimit never overwrites adaptive crash backoff!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn3-p2resume-") as td:
+            probes_after_reboot: list[int] = []
+            restarted = {"flag": False}
+
+            class Phase2CrashCheckSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    if restarted["flag"] and core == 0:
+                        probes_after_reboot.append(offset)
+                    return super().isolate_co(core, offset)
+
+            # Preferred Core 0 steps -3, -6, -9, -12 (passes & checkpoints phase2BestPass=-12), then HARD CRASHES at -14!
+            # Recovery sets phase2CrashCeil = -14 + 3 = -11 -> resume MUST NOT re-probe 0/-3/-6/-9 or commit -12!
+            sim_p2 = Phase2CrashCheckSim(
+                true_limits=[-12, -20],
+                stretch_knees=[-12, -20],
+                hard_crash_core=0,
+                hard_crash_at_or_below=-14,
+            )
+            o_p2a = UndervoltyOrchestrator(data_root=td, backend=sim_p2, profile_name="Standard", use_watchdog=False)
+            o_p2a.prof["binStressSec"] = 0.05
+            st_p2 = o_p2a._init_fresh_state(sim_p2.info())
+            st_p2["baseline"] = {"ramGatePassed": True}
+            st_p2["currentPhase"] = "Phase2_BinarySearch"
+            o_p2a.state = st_p2
+            o_p2a.save_state()
+            with self.assertRaises(SystemError):
+                o_p2a._phase2_binary_search()
+
+            # Checkpointed phase2BestPass & baseline IPC/stretch survived the hard crash on disk!
+            st_disk = load_state_resilient(td, repair=False)
+            self.assertEqual(st_disk["cores"]["0"]["phase2BestPass"], -12)
+            self.assertIsNotNone(st_disk["cores"]["0"]["baselineIpcMilli"])
+            self.assertIsNotNone(st_disk["cores"]["0"]["baselineStretchPpm"])
+
+            # Resume: recovers crash -> phase2CrashCeil = -11 -> probes ONLY -11 (never 0/-3/-6/-9 or -12)!
+            restarted["flag"] = True
+            o_p2b = UndervoltyOrchestrator(data_root=td, backend=sim_p2, profile_name="Standard", use_watchdog=False)
+            o_p2b.prof["binStressSec"] = 0.05
+            o_p2b.state = load_state_resilient(td, repair=True)
+            o_p2b._recover_from_precommit_crash()
+            self.assertEqual(o_p2b.state["cores"]["0"]["phase2CrashCeil"], -11)
+            o_p2b._phase2_binary_search()
+            self.assertEqual(o_p2b.state["cores"]["0"]["roughLimit"], -11, f"roughLimit overwrote phase2CrashCeil=-11!")
+            self.assertEqual(probes_after_reboot, [-11], f"Resume restarted from CO=0 or probed past crash ceiling: {probes_after_reboot}")
+
+        # 3b. Phase 2 crash where phase2BestPass (-10) is ABOVE phase2CrashCeil (-12): resumes from -10 (no re-walk from 0)!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn3-p2resume2-") as td:
+            probes_c1: list[int] = []
+            resumed2 = {"flag": False}
+
+            class Phase2ResumeAnchorSim(SimHardwareBackend):
+                def isolate_co(self, core: int, offset: int):
+                    if resumed2["flag"] and core == 1:
+                        probes_c1.append(offset)
+                    return super().isolate_co(core, offset)
+
+            # Non-preferred Core 1 (1 CCD, 2 cores -> Core 0 pref, Core 1 non-pref) steps -5, -10 (passes), crashes at -15!
+            # Recovery sets phase2CrashCeil = -15 + 3 = -12 while keeping phase2BestPass = -10!
+            sim_p2b = Phase2ResumeAnchorSim(
+                true_limits=[-20, -14],
+                stretch_knees=[-20, -14],
+                hard_crash_core=1,
+                hard_crash_at_or_below=-15,
+            )
+            o_p2c = UndervoltyOrchestrator(data_root=td, backend=sim_p2b, profile_name="Standard", use_watchdog=False)
+            o_p2c.prof["binStressSec"] = 0.05
+            st_p2c = o_p2c._init_fresh_state(sim_p2b.info())
+            st_p2c["baseline"] = {"ramGatePassed": True}
+            st_p2c["currentPhase"] = "Phase2_BinarySearch"
+            st_p2c["cores"]["0"]["phase2Done"] = True
+            st_p2c["cores"]["0"]["roughLimit"] = -18
+            o_p2c.state = st_p2c
+            o_p2c.save_state()
+            with self.assertRaises(SystemError):
+                o_p2c._phase2_binary_search()
+
+            resumed2["flag"] = True
+            o_p2d = UndervoltyOrchestrator(data_root=td, backend=sim_p2b, profile_name="Standard", use_watchdog=False)
+            o_p2d.prof["binStressSec"] = 0.05
+            o_p2d.state = load_state_resilient(td, repair=True)
+            o_p2d._recover_from_precommit_crash()
+            self.assertEqual(o_p2d.state["cores"]["1"]["phase2BestPass"], -10)
+            self.assertEqual(o_p2d.state["cores"]["1"]["phase2CrashCeil"], -12)
+            o_p2d._phase2_binary_search()
+            self.assertEqual(o_p2d.state["cores"]["1"]["roughLimit"], -12)
+            self.assertNotIn(0, probes_c1, f"Should reuse baseline IPC/stretch without re-probing 0: {probes_c1}")
+            self.assertNotIn(-5, probes_c1, f"Should resume from phase2BestPass=-10 without re-probing -5: {probes_c1}")
+            self.assertNotIn(-10, probes_c1, f"Should resume from phase2BestPass=-10 without re-probing -10: {probes_c1}")
+
+        # 4, 5, 6. Phase 0/7 cool 1T-before-MT ordering, Phase 7 log + archive phase7AbSummary,
+        #          stale Phase 3 lastEffectiveMhz refresh, peakSingleCoreMhz across top-CPPC & deepest CCD1,
+        #          dynamic Markdown section numbering, and clean .uvprofile.json updatedUtc & exports!
+        with tempfile.TemporaryDirectory(prefix="uv-test-abn456-") as td:
+            p0_order: list[str] = []
+            p7_order: list[str] = []
+            stage_tag = {"cur": "p0"}
+
+            class OrderAndPeakSim(SimHardwareBackend):
+                def bench(self, core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None, os_cpus=None):
+                    lbl = "all" if all_cores else f"core:{core}"
+                    if stage_tag["cur"] == "p0":
+                        p0_order.append(lbl)
+                    elif stage_tag["cur"] == "p7":
+                        p7_order.append(lbl)
+                    res = super().bench(core=core, all_cores=all_cores, duration_sec=duration_sec, threads_per_core=threads_per_core, watchdog=watchdog, os_cpus=os_cpus)
+                    # Make deepest-tuned CCD1 Core 10 (peak_cand_core) boost to 5948.4 MHz in P7 (and 5945.2 MHz in standalone A/B),
+                    # while other cores cap below 5910 MHz and top-CPPC Core 8 (CO=-10) hits 5880 MHz.
+                    if not all_cores:
+                        if core == 10 and self.current_co.get(10, 0) <= -30:
+                            res["effectiveMhz"] = 5890.0 if stage_tag["cur"] != "ab" else 5885.0
+                            res["peakEffectiveMhz"] = 5948.4 if stage_tag["cur"] != "ab" else 5945.2
+                            res["peakReportedMhz"] = 5950.0
+                        elif core == 8 and self.current_co.get(8, 0) < 0:
+                            res["effectiveMhz"] = 5810.0
+                            res["peakEffectiveMhz"] = 5880.0
+                            res["peakReportedMhz"] = 5900.0
+                        else:
+                            res["effectiveMhz"] = min(float(res.get("effectiveMhz", 5600.0)), 5820.0)
+                            res["peakEffectiveMhz"] = min(float(res.get("peakEffectiveMhz", 5700.0)), 5910.0)
+                    return res
+
+            sim_456 = OrderAndPeakSim(true_limits=[-36] * 8 + [-12, -14] + [-36] * 6, dual_ccd=True, hard_crash_core=-1, cs_med_limit=0, cs_high_limit=0, cs_max_limit=0)
+            o_456 = UndervoltyOrchestrator(data_root=td, backend=sim_456, profile_name="SelfTest", use_watchdog=False)
+            o_456.state = o_456._init_fresh_state(sim_456.info())
+            o_456._phase0_baseline()
+            # Phase 0 MUST run cool Single-Core BEFORE All-Core!
+            self.assertEqual(p0_order[-1], "all", f"Phase 0 must run All-Core LAST after cool Single-Core: {p0_order}")
+            self.assertEqual(p0_order[0], "core:8", f"Phase 0 must run top CPPC core (Core 8) first: {p0_order[:3]}")
+
+            # Populate stale Phase 3 clocks & final COs (Core 8=-10, Core 10..15=-34) and run Phase 7
+            for cid in o_456.state["cores"]:
+                i = int(cid)
+                co_v = -10 if i == 8 else (-12 if i == 9 else -34)
+                o_456.state["cores"][cid]["finalRecommendedCo"] = co_v
+                o_456.state["cores"][cid]["discoveredFinalCo"] = co_v
+                o_456.state["cores"][cid]["lastEffectiveMhz"] = 5100.0
+                o_456.state["cores"][cid]["lastStretchPpm"] = 995000
+            o_456.state["curveShaper"].update({"done": True, "tuned": False, "spec": "", "probeVerified": False, "skippedReason": "Zero cap"})
+            self.assertEqual(select_peak_boost_candidate_core(o_456.state), 10)  # Deepest (-34) highest-CPPC on CCD1!
+
+            stage_tag["cur"] = "p7"
+            o_456._phase7_final_benchmark_and_export()
+            self.assertEqual(p7_order[-1], "all", f"Phase 7 must run All-Core LAST after cool Single-Core: {p7_order}")
+            self.assertEqual(p7_order[:2], ["core:8", "core:10"], f"Phase 7 must benchmark top_core & peak_cand_core first: {p7_order[:3]}")
+
+            # Abnormality 5: Stale Phase 3 lastEffectiveMhz (5100) refreshed to Phase 7 tuned measurement!
+            self.assertEqual(o_456.state["cores"]["10"]["lastEffectiveMhz"], 5890.0)
+            self.assertEqual(o_456.state["cores"]["10"]["lastPeakEffectiveMhz"], 5948.4)
+            self.assertGreater(o_456.state["cores"]["10"]["lastStretchPpm"], 999000)
+
+            # Abnormality 4: Phase 7 logged A/B summary, archived phase7AbSummary, & surfaced peakSingleCoreMhz=5948.4 (C10)!
+            ab7 = o_456.state["abSummary"]
+            self.assertEqual(ab7["peakSingleCoreMhz"], 5948.4)
+            self.assertEqual(ab7["peakSingleCoreIndex"], 10)
+            self.assertEqual(o_456.state["phase7AbSummary"]["peakSingleCoreMhz"], 5948.4)
+            with open(o_456.log_file, encoding="utf-8") as lf:
+                log_txt = lf.read()
+            self.assertIn("Phase 7 A/B Summary:", log_txt)
+            self.assertIn("5948.4 MHz (C10)", log_txt)
+
+            # Abnormality 6: Dynamic Markdown section numbering (no CS -> ## 1., ## 2., ## 3. with ZERO gap!)
+            with open(o_456.state["exports"]["markdownReportPath"], encoding="utf-8") as mf:
+                md_no_cs = mf.read()
+            headings = [ln for ln in md_no_cs.splitlines() if ln.startswith("## ")]
+            self.assertEqual(
+                [h.split(".")[0] for h in headings],
+                ["## 1", "## 2", "## 3"],
+                f"Markdown section numbering skipped a number when CS untuned: {headings}",
+            )
+            self.assertIn("5948.4 MHz", md_no_cs)
+
+            # Abnormality 6b: .uvprofile.json has fresh updatedUtc == savedUtc and clean populated exports metadata!
+            with open(o_456.state["exports"]["profilePath"], encoding="utf-8") as pf:
+                prof_disk = json.load(pf)
+            self.assertEqual(prof_disk["state"]["updatedUtc"], prof_disk["savedUtc"])
+            self.assertTrue(prof_disk["state"]["exports"].get("uv1Code", "").startswith("UV1:"))
+            self.assertTrue(prof_disk["state"]["exports"].get("profilePath"))
+            self.assertNotIn("exportError", prof_disk["state"]["exports"])
+
+            # TUI surfaces Peak Single-Core Boost cleanly
+            tui_pk = render_dashboard_frame(td, sim_456.info(), {}, o_456.state, 8484)
+            self.assertIn("Peak:", tui_pk)
+            self.assertIn("5948 MHz", tui_pk)
+
+            # Standalone A/B updates abSummary & refreshes core clocks while preserving phase7AbSummary!
+            stage_tag["cur"] = "ab"
+            ab_res = o_456.run_benchmark_ab_only()
+            self.assertTrue(ab_res["ok"])
+            st_post_ab = load_state_resilient(td, repair=False)
+            self.assertEqual(st_post_ab["phase7AbSummary"]["peakSingleCoreMhz"], 5948.4)
+            self.assertEqual(st_post_ab["abSummary"]["peakSingleCoreMhz"], 5945.2)
+            self.assertEqual(st_post_ab["abSummary"]["peakSingleCoreIndex"], 10)
+            self.assertEqual(st_post_ab["cores"]["8"]["lastEffectiveMhz"], 5810.0)
+            self.assertEqual(st_post_ab["cores"]["10"]["lastEffectiveMhz"], 5885.0)
+
+    def test_ycruncher_ansi_table_timestamp_p2_thermal_tui_platform_and_hwctl_guards(self) -> None:
+        """Regressions caught during deep adversarial review:
+        - Real y-cruncher v0.8.7 ANSI+CR output, Fail: 0 tables, timestamp prefixes, & numbered startup menus.
+        - _bisect_probe_workload canonicalization (ignores invalid suffixes, normalizes case).
+        - Phase 2 THERMAL_LIMIT preserves already-verified best_pass instead of resetting to 0.
+        - TUI merges updated state.hardware.platform (CPPC 0xFF badge).
+        - uv-hwctl.c guards single_core_local to nthreads == 1U and matches snap_rep_mhz with FMA snap_eff_mhz.
+        """
+        # 1. Real y-cruncher v0.8.7 (24-ZN5 ~ Komari) ANSI + CR stdout with startup menu & colored failure
+        yc_v087_fail_bkt = (
+            " 11  \x1b[01;31mBKT  \x1b[01;37m \x1b[01;36mBasecase + Karatsuba  \x1b[01;32m27.8 KiB\n"
+            " 18  \x1b[01;31mVT3  \x1b[01;37m \x1b[01;36mVector Transform (v3)  \x1b[01;32m126 MiB\n"
+            "\x1b[01;37mIteration: \x1b[01;33m0\x1b[01;37m\n"
+            "\rRunning BKT:     \x1b[39;49m\r\x1b[01;37mRunning BKT: \x1b[01;31mFailed\x1b[01;37m\n"
+            "Total Errors: \x1b[01;31m1\x1b[01;37m\n"
+        )
+        self.assertEqual(parse_ycruncher_failing_subtest(yc_v087_fail_bkt), "BKT")
+        self.assertIsNotNone(YCRUNCHER_ERROR_RE.search(strip_ansi_escapes(yc_v087_fail_bkt)))
+        self.assertIsNone(YCRUNCHER_ERROR_RE.search(strip_ansi_escapes("Total Errors: \x1b[01;32m0\x1b[01;37m\n\x1b[01;37mRunning BKT: \x1b[01;32mPassed\x1b[01;37m")))
+
+        # ANSI between "Test Failed:" and subtest token
+        yc_ansi_fail = "\x1b[1;33mRunning: \x1b[1;36mBKT\x1b[0m\n\x1b[1;31mTest Failed: \x1b[1;33mBKT\x1b[0m\nTotal Errors: 1"
+        self.assertEqual(parse_ycruncher_failing_subtest(yc_ansi_fail), "BKT")
+
+        # Tabular summary with "Fail: 0" on passing tests MUST NOT falsely blame VT3!
+        yc_table = (
+            "VT3    Pass: 1    Fail: 0\n"
+            "N63    Pass: 1    Fail: 0\n"
+            "BKT    Pass: 0    Fail: 1\n"
+            "Total Errors: 1\n"
+        )
+        self.assertEqual(parse_ycruncher_failing_subtest(yc_table), "BKT")
+
+        # Timestamped execution lines after startup banner must override startup banner's last item!
+        yc_ts = (
+            "Running Tests:\n"
+            "    BKT - Basecase Karatsuba\n"
+            "    VT3 - Vector Transform 3\n"
+            "00:00:00  Starting: VT3\n"
+            "00:02:00  Passed: VT3\n"
+            "00:02:00  Starting: BKT\n"
+            "00:02:14  Coefficient mismatch!\n"
+            "Total Errors: 1\n"
+        )
+        self.assertEqual(parse_ycruncher_failing_subtest(yc_ts), "BKT")
+
+        # 2. _bisect_probe_workload canonicalizes valid subtests and drops invalid suffixes
+        with tempfile.TemporaryDirectory(prefix="uv-test-canon-") as td:
+            sim_c = SimHardwareBackend(true_limits=[-20, -20], arch_gen="Zen5", hard_crash_core=-1)
+            orch_c = UndervoltyOrchestrator(data_root=td, backend=sim_c, profile_name="SelfTest", use_watchdog=False)
+            orch_c.state = orch_c._init_fresh_state(sim_c.info())
+            self.assertEqual(orch_c._bisect_probe_workload("ycruncher_kizuna", failed_subtest="bkt"), "bisect_ycruncher_komari:BKT")
+            self.assertEqual(orch_c._bisect_probe_workload("ycruncher_kizuna", failed_subtest="sftv4"), "bisect_ycruncher_komari:SFTv4")
+            self.assertEqual(orch_c._bisect_probe_workload("ycruncher_kizuna", failed_subtest="not_a_real_test"), "bisect_ycruncher_komari")
+
+        # 3. Phase 2 THERMAL_LIMIT after an earlier pass MUST keep best_pass (never clobber to 0!)
+        with tempfile.TemporaryDirectory(prefix="uv-test-p2thm-") as td:
+            probed_thm: list[int] = []
+
+            class ThermalAtDeepSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    off = self.current_co.get(core_index, 0)
+                    if core_index == 0 and "ycruncher" in workload.lower():
+                        probed_thm.append(off)
+                        if off <= -15:
+                            return {"passed": False, "workload": workload, "reason": "THERMAL_LIMIT", "smcaNewErrors": 0, "peakTempC": 99.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope)
+
+            sim_t = ThermalAtDeepSim(true_limits=[-30, -30], hard_crash_core=-1)
+            orch_t = UndervoltyOrchestrator(data_root=td, backend=sim_t, profile_name="Standard", use_watchdog=False)
+            orch_t.prof["binStressSec"] = 0.05
+            st_t = orch_t._init_fresh_state(sim_t.info())
+            st_t["baseline"] = {"ramGatePassed": True}
+            st_t["currentPhase"] = "Phase2_BinarySearch"
+            st_t["cores"]["1"]["phase2Done"] = True
+            st_t["cores"]["1"]["roughLimit"] = -20
+            orch_t.state = st_t
+            orch_t.save_state()
+            orch_t._phase2_binary_search()
+            self.assertLess(
+                orch_t.state["cores"]["0"]["roughLimit"],
+                0,
+                f"Phase 2 THERMAL_LIMIT at -15 must keep prior passing offset, not reset to 0 (probed={probed_thm})",
+            )
+
+        # 4. TUI header merges updated state["hardware"]["platform"] over boot-time hw_info
+        with tempfile.TemporaryDirectory(prefix="uv-test-tuiplat-") as td:
+            hw_stale = {
+                "cpu": {"name": "AMD Ryzen 9 9950X3D", "archGeneration": "Zen5"},
+                "platform": {"scalingDriver": "amd-pstate-epp", "governor": "powersave", "epp": "performance", "cppcBoostUnlocked": False, "nohzFullCpus": "1-31"},
+                "pbo": {"fmaxMhz": 5950},
+                "simMode": True,
+            }
+            st_fresh = {
+                "status": "RUNNING",
+                "profileName": "Overnight",
+                "hardware": {"platform": {"cppcBoostUnlocked": True, "governor": "powersave", "epp": "performance"}},
+                "cores": {},
+                "progress": {"percentComplete": 25.0},
+            }
+            frame = render_dashboard_frame(td, hw_stale, {}, st_fresh, 8484)
+            self.assertIn("CPPC: 0xFF (+PBO)", frame)
+
+        # 5. C guardrails: single_core_local requires nthreads == 1U and uses snap_rep_mhz for FMA clock parity
+        usb_root = os.path.abspath(os.path.join(APP_DIR, ".."))
+        hwctl_c = open(os.path.join(usb_root, "tools", "uv-hwctl.c"), encoding="utf-8").read()
+        self.assertIn("bool single_core_local = (is_single_core && fd >= 0 && nthreads == 1U);", hwctl_c)
+        self.assertIn("double snap_rep_mhz = 0.0;", hwctl_c)
 
 
 if __name__ == "__main__":
