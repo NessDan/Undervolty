@@ -164,7 +164,35 @@ function make16CoreMap(completed) {
 }
 
 function makeUsbFixtureStatus(mode, csrfToken) {
-  const cores = mode === 'IDLE' ? {} : make16CoreMap(mode === 'COMPLETED');
+  const cores = mode === 'IDLE' ? {} : make16CoreMap(mode === 'COMPLETED' || mode === 'BENCH_AB_RUNNING');
+  const isBenchAb = mode === 'BENCH_AB_RUNNING';
+  const hasDiscoveredCo = ['COMPLETED', 'PAUSED', 'BENCH_AB_RUNNING'].includes(mode);
+  const sampleAbSummary = ['COMPLETED', 'PAUSED', 'BENCH_AB_RUNNING'].includes(mode) ? {
+    baseAllCoreOps: 1600000.0,
+    finalAllCoreOps: 1673920.0,
+    allCoreDeltaPct: 4.62,
+    baseTempC: 79.0,
+    finalTempC: 73.7,
+    tempDeltaC: -5.3,
+    baseEffMhz: 5350.0,
+    finalEffMhz: 5508.0,
+    effMhzDelta: 158.0,
+    hasSingleCore: true,
+    singleCoreIndex: 8,
+    singleCoreCcd: 1,
+    singleCoreCppc: 236,
+    baseSingleCoreOps: 120000.0,
+    finalSingleCoreOps: 123024.0,
+    singleCoreDeltaPct: 2.52,
+    baseSingleEffMhz: 5810.0,
+    finalSingleEffMhz: 5948.0,
+    singleEffMhzDelta: 138.0,
+    baseSingleTempC: 62.0,
+    finalSingleTempC: 58.6,
+    singleTempDeltaC: -3.4,
+    curveShaperSpec: 'med:0,-6,-6',
+    benchmarkedUtc: '2026-12-27T08:00:00.000000Z',
+  } : null;
   const base = {
     ok: true,
     timestampUtc: '2026-12-27T08:00:00.000000Z',
@@ -172,7 +200,7 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     csrfToken,
     lanIp: '192.168.1.42',
     interfaces: [{ iface: 'eth0', ip: '192.168.1.42' }],
-    runnerAlive: mode === 'RUNNING',
+    runnerAlive: mode === 'RUNNING' || isBenchAb,
     autoResume: mode === 'AUTO_RESUMING' ? {
       active: true,
       remainingSec: 4.0,
@@ -182,6 +210,21 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       percentComplete: 86.1,
       crashMarkerPresent: true,
     } : null,
+    benchAb: isBenchAb ? {
+      active: true,
+      state: 'running',
+      step: 3,
+      totalSteps: 4,
+      percent: 65,
+      stageLabel: 'Step 3/4: Benchmarking Tuned CO + CS All-Core...',
+      topCore: 8,
+      csSpec: 'med:0,-6,-6',
+    } : null,
+    canRunBenchAb: hasDiscoveredCo && !isBenchAb,
+    benchAbBlockedReason: isBenchAb
+      ? 'A tuning run or benchmark is currently active.'
+      : (hasDiscoveredCo ? '' : 'No verified per-core CO values yet — complete a tuning run first.'),
+    abSummary: sampleAbSummary,
     usbWritable: mode !== 'RO_USB',
     uefiBiosRebootSupported: true,
     nvmeMountedCount: 0,
@@ -245,6 +288,7 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     AUTO_RESUMING: 'RUNNING',
     RO_USB: 'RUNNING',
     COMPLETED: 'COMPLETED',
+    BENCH_AB_RUNNING: 'COMPLETED',
     ABORTED_BOOTLOOP: 'ABORTED_BASELINE_UNSTABLE',
     ABORTED_THERMAL: 'ABORTED_THERMAL_LIMIT',
   };
@@ -262,28 +306,31 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     AUTO_RESUMING: 'Phase 6: Soak (66s / 7200s clean, pulse C6)',
     RO_USB: 'Phase 4: Deep Gauntlet Core 9 @ CO=-24',
     COMPLETED: 'Completed — Verified Profile Exported to USB!',
+    BENCH_AB_RUNNING: 'Completed — Verified Profile Exported to USB!',
     ABORTED_BOOTLOOP: 'Aborted (BOOTLOOP_GUARD) — SMU reset to safe CO=0',
     ABORTED_THERMAL: 'Aborted (THERMAL_LIMIT) — SMU reset to safe CO=0',
   };
 
+  const isCompletedLike = (mode === 'COMPLETED' || mode === 'BENCH_AB_RUNNING');
   base.state = {
     schemaVersion: 2,
     status: statusMap[mode] || 'RUNNING',
     profileName: 'Overnight',
     safetyBufferCo: 2,
-    currentPhase: mode === 'COMPLETED' ? 'Phase7_FinalBenchmarkAndReport' : 'Phase6_LongSoak',
+    currentPhase: isCompletedLike ? 'Phase7_FinalBenchmarkAndReport' : 'Phase6_LongSoak',
     abortCategory: abortCategoryMap[mode] || '',
     abortReason: abortReasonMap[mode] || '',
+    abSummary: sampleAbSummary,
     progress: {
-      phaseIndex: mode === 'COMPLETED' ? 7 : 6,
+      phaseIndex: isCompletedLike ? 7 : 6,
       totalPhases: 8,
-      percentComplete: mode === 'COMPLETED' ? 100.0 : 86.1,
-      estimatedRemainingMin: mode === 'COMPLETED' ? 0.0 : 125.0,
-      etaText: mode === 'COMPLETED' ? 'Completed' : '~2h',
+      percentComplete: isCompletedLike ? 100.0 : 86.1,
+      estimatedRemainingMin: isCompletedLike ? 0.0 : 125.0,
+      etaText: isCompletedLike ? 'Completed' : '~2h',
       elapsedSeconds: 36034.8,
       activeStageLabel: stageMap[mode] || '',
     },
-    curveShaper: mode === 'COMPLETED'
+    curveShaper: isCompletedLike
       ? { supported: true, done: true, tuned: true, spec: 'med:0,-6,-6' }
       : { supported: true, done: false, tuned: false, spec: '' },
     cores,
@@ -291,7 +338,7 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       { type: 'HARD_CRASH', phase: 'Phase6_LongSoak', core: null, offset: -35, workload: 'soak_block', coFingerprint: coMapLong },
       { type: 'HARD_CRASH', phase: 'Phase6_LongSoak', core: null, offset: -35, workload: 'soak_block', coFingerprint: coMapLong },
     ] : [],
-    exports: mode === 'COMPLETED' ? {
+    exports: isCompletedLike ? {
       profilePath: '/mnt/usb/undervolty/profiles/undervolty-usb-overnight.uvprofile.json',
       uv1Code: 'UV1:eJzLSM3JyVcozy_KSVEozy9KycxL1y8uSUxJLEpVyC9KLMpJTM5WAAIAAAA',
       biosQrUrl: 'https://undervolty.org/b?v=A&h=5c5c5c5c5c5c5c5c6868686868686868&t=95&cpu=9950X3D',
@@ -584,14 +631,14 @@ async function main() {
       { name: '412', w: 412, h: 915 },
       { name: '1280', w: 1280, h: 960 },
     ];
-    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL'];
+    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL'];
 
     let checksPassed = 0;
     for (const vp of viewports) {
       await setViewport(cdp, vp.w, vp.h);
       for (const mode of modes) {
-        // Audit all 9 states at 360px & 412px, and key states at 390px & 1280px to stay super fast
-        if ((vp.name === '390' || vp.name === '1280') && !['RUNNING', 'COMPLETED', 'ABORTED_BOOTLOOP'].includes(mode)) {
+        // Audit all 10 states at 360px & 412px, and key states at 390px & 1280px to stay super fast
+        if ((vp.name === '390' || vp.name === '1280') && !['RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP'].includes(mode)) {
           continue;
         }
         control.mode = mode;
@@ -622,6 +669,14 @@ async function main() {
             autoResumeShown: shown('autoResumeBanner'),
             roShown: shown('roWarnBanner'),
             heroShown: shown('completeHeroCard'),
+            heroAbShown: shown('heroAbWrap'),
+            heroAbTiles: document.querySelectorAll('#heroAbGrid .ab-tile').length,
+            heroAbText: (document.getElementById('heroAbGrid')?.textContent || '').trim(),
+            standaloneAbShown: shown('standaloneAbCard'),
+            benchAbLiveShown: shown('benchAbLiveCard'),
+            benchAbLiveTitle: (document.getElementById('benchAbLiveTitle')?.textContent || '').trim(),
+            btnBenchAbGuarded: document.getElementById('btnBenchAb')?.classList?.contains('guarded') || false,
+            btnBenchAbDisabled: Boolean(document.getElementById('btnBenchAb')?.disabled),
             tileCount: document.querySelectorAll('#finalCoGrid .co-tile').length,
             matrixHidden: getComputedStyle(document.getElementById('engMatrixWrap')).display === 'none',
             runTimeText: (document.getElementById('runTimeLine')?.textContent || '').trim(),
@@ -630,8 +685,8 @@ async function main() {
         })()`);
 
         if (mode === 'ABORTED_BOOTLOOP') {
-          if (!vis.abortShown || !vis.abortTitle.includes('BOOTLOOP_GUARD') || !vis.abortReason.includes('coMap=0:-35') || !vis.statusClass.includes('bad') || vis.heroShown || vis.runTimeText.includes('Remaining:')) {
-            failures.push(`[${mode}@${vp.name}] Abort banner/status mismatch: ${JSON.stringify(vis)}`);
+          if (!vis.abortShown || !vis.abortTitle.includes('BOOTLOOP_GUARD') || !vis.abortReason.includes('coMap=0:-35') || !vis.statusClass.includes('bad') || vis.heroShown || vis.runTimeText.includes('Remaining:') || !vis.btnBenchAbGuarded) {
+            failures.push(`[${mode}@${vp.name}] Abort banner/status/AB-guard mismatch: ${JSON.stringify(vis)}`);
           } else {
             checksPassed++;
           }
@@ -648,12 +703,29 @@ async function main() {
           if (mode === 'LOCKDOWN' && !vis.lockdownShown) failures.push(`[${mode}@${vp.name}] #lockdownBanner not visible`);
           if (mode === 'AUTO_RESUMING' && !vis.autoResumeShown) failures.push(`[${mode}@${vp.name}] #autoResumeBanner not visible`);
           if (mode === 'RO_USB' && !vis.roShown) failures.push(`[${mode}@${vp.name}] #roWarnBanner not visible`);
-          if (mode === 'IDLE' && (!vis.profOpt0.includes('16C') || !vis.runTimeText.includes('16 cores'))) {
-            failures.push(`[${mode}@${vp.name}] Missing core-scaled 16C profile estimate: ${JSON.stringify(vis)}`);
+          if (mode === 'IDLE') {
+            if (!vis.profOpt0.includes('16C') || !vis.runTimeText.includes('16 cores') || !vis.btnBenchAbGuarded) {
+              failures.push(`[${mode}@${vp.name}] Missing core-scaled 16C estimate or guarded A/B button: ${JSON.stringify(vis)}`);
+            }
+            if (vp.name === '412') {
+              await cdp.evalJs(`document.getElementById('btnBenchAb').click()`);
+              const guardMsg = await cdp.evalJs(`(document.getElementById('msgLine')?.textContent || '').trim()`);
+              if (!guardMsg.toLowerCase().includes('tuning run') && !guardMsg.toLowerCase().includes('co values')) {
+                failures.push(`[IDLE@412] Clicking guarded #btnBenchAb did not display clear message: ${JSON.stringify(guardMsg)}`);
+              }
+            }
+          }
+          if (mode === 'PAUSED' && !vis.standaloneAbShown) {
+            failures.push(`[${mode}@${vp.name}] #standaloneAbCard must show Stock vs Tuned comparison when paused with abSummary`);
+          }
+          if (mode === 'BENCH_AB_RUNNING') {
+            if (!vis.benchAbLiveShown || !vis.benchAbLiveTitle.includes('Step 3/4') || !vis.btnBenchAbDisabled) {
+              failures.push(`[${mode}@${vp.name}] Live A/B benchmark banner/button mismatch: ${JSON.stringify(vis)}`);
+            }
           }
           if (mode === 'COMPLETED') {
-            if (!vis.heroShown || vis.tileCount !== 16 || !vis.matrixHidden) {
-              failures.push(`[${mode}@${vp.name}] Completed hero / 16 tiles / collapsed matrix check failed: ${JSON.stringify(vis)}`);
+            if (!vis.heroShown || !vis.heroAbShown || vis.heroAbTiles !== 4 || !vis.heroAbText.includes('+4.62%') || !vis.heroAbText.includes('+158 MHz') || !vis.heroAbText.includes('-5.3°C') || !vis.heroAbText.includes('C8') || vis.tileCount !== 16 || !vis.matrixHidden) {
+              failures.push(`[${mode}@${vp.name}] Completed hero / 4-tile A/B comparison / 16 tiles / collapsed matrix check failed: ${JSON.stringify(vis)}`);
             }
             // Verify Show/Hide Engineering Details button actually expands matrix cleanly
             if (vp.name === '412') {
@@ -668,9 +740,9 @@ async function main() {
 
         // Optional screenshots for visual inspection
         if (args.screenshotsDir) {
-          if (vp.name === '360' && mode === 'ABORTED_BOOTLOOP') {
-            await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-aborted-bootloop-360.png'));
-          } else if (vp.name === '412' && ['RUNNING', 'COMPLETED', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
+          if (vp.name === '360' && ['ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING'].includes(mode)) {
+            await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-360.png`));
+          } else if (vp.name === '412' && ['RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
           } else if (vp.name === '1280' && ['ABORTED_BOOTLOOP', 'COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));

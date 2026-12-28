@@ -28,12 +28,15 @@ from undervolty_platform import (
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
     read_auto_resume_status,
+    read_bench_ab_status,
     reboot_to_uefi_bios,
     write_control_command,
 )
 from undervolty_orchestrator import format_estimate_badge, get_all_usb_profile_estimates
 from undervolty_qr import encode_qr, render_ansi_halfblock
 from undervolty_transfer import (
+    can_run_ab_benchmark,
+    compute_ab_summary,
     export_all_usb_artifacts,
     format_elapsed_human,
     get_vendor_bios_guide,
@@ -77,6 +80,37 @@ def _count_nvme_mounts() -> int:
     return cnt
 
 
+def _format_tui_ab_lines(ab: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(ab, dict):
+        return []
+    ac_pct = float(ab.get("allCoreDeltaPct") or 0.0)
+    ac_col = ANSI_GREEN if ac_pct >= 0.0 else ANSI_YELLOW
+    mhz_d = float(ab.get("effMhzDelta") or 0.0)
+    b_mhz = float(ab.get("baseEffMhz") or 0.0)
+    f_mhz = float(ab.get("finalEffMhz") or 0.0)
+    t_d = float(ab.get("tempDeltaC") or 0.0)
+    b_t = float(ab.get("baseTempC") or 0.0)
+    f_t = float(ab.get("finalTempC") or 0.0)
+    t_col = ANSI_GREEN if t_d <= 0.5 else ANSI_YELLOW
+    cs_tag = f"  (CS: {ab['curveShaperSpec']})" if ab.get("curveShaperSpec") else ""
+    clk_str = f"{mhz_d:+.0f} MHz ({b_mhz:.0f}->{f_mhz:.0f})" if (b_mhz > 0.0 and f_mhz > 0.0) else "N/A"
+    tmp_str = f"{t_col}{t_d:+.1f}C{ANSI_RESET} ({b_t:.1f}->{f_t:.1f}C)" if (b_t > 0.0 and f_t > 0.0) else "N/A"
+    out = [
+        f" {ANSI_BOLD}{ANSI_CYAN}Stock (CO=0) vs Tuned A/B:{ANSI_RESET}{ANSI_DIM}{cs_tag}{ANSI_RESET}",
+        f"   All-Core: {ac_col}{ac_pct:+.2f}%{ANSI_RESET} ops/s  |  Clock: {ANSI_CYAN}{clk_str}{ANSI_RESET}  |  Peak: {tmp_str}",
+    ]
+    if ab.get("hasSingleCore"):
+        sc_idx = int(ab.get("singleCoreIndex") or 0)
+        sc_pct = float(ab.get("singleCoreDeltaPct") or 0.0)
+        sc_col = ANSI_GREEN if sc_pct >= 0.0 else ANSI_YELLOW
+        sc_md = float(ab.get("singleEffMhzDelta") or 0.0)
+        b_scm = float(ab.get("baseSingleEffMhz") or 0.0)
+        f_scm = float(ab.get("finalSingleEffMhz") or 0.0)
+        sc_clk = f"  |  Clock: {ANSI_CYAN}{sc_md:+.0f} MHz ({b_scm:.0f}->{f_scm:.0f}){ANSI_RESET}" if (b_scm > 0.0 and f_scm > 0.0) else ""
+        out.append(f"   1-Core (C{sc_idx}): {sc_col}{sc_pct:+.2f}%{ANSI_RESET} gain{sc_clk}")
+    return out
+
+
 def render_dashboard_frame(
     data_root: str,
     hw_info: Dict[str, Any],
@@ -90,6 +124,7 @@ def render_dashboard_frame(
     smu_present: Optional[bool] = None,
     auto_resume: Optional[Dict[str, Any]] = None,
     show_details: bool = False,
+    bench_ab: Optional[Dict[str, Any]] = None,
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -164,6 +199,16 @@ def render_dashboard_frame(
         ar_pct = float(auto_resume.get("percentComplete") or 0.0)
         lines.extend([
             f" {ANSI_BOLD}{ANSI_YELLOW}⚡ AUTO-RESUMING {ar_prof} run ({ar_pct:.1f}%) in {rem_s}s...  Press [P] to cancel & pause at CO=0{ANSI_RESET}",
+            "",
+        ])
+
+    if bench_ab and bench_ab.get("active"):
+        bab_step = int(bench_ab.get("step") or 1)
+        bab_tot = int(bench_ab.get("totalSteps") or 4)
+        bab_pct = float(bench_ab.get("percent") or 15.0)
+        bab_lbl = str(bench_ab.get("stageLabel") or "Benchmarking Stock (CO=0) vs. Tuned...")
+        lines.extend([
+            f" {ANSI_BOLD}{ANSI_CYAN}⚡ RUNNING A/B BENCHMARK ({bab_step}/{bab_tot}, {bab_pct:.0f}%): {bab_lbl}  [Press [P] to cancel]{ANSI_RESET}",
             "",
         ])
 
@@ -262,12 +307,22 @@ def render_dashboard_frame(
             if cs_obj.get("tuned") and cs_obj.get("spec"):
                 lines.append(f" {ANSI_BOLD}Curve Shaper:{ANSI_RESET} {ANSI_CYAN}{cs_obj['spec']}{ANSI_RESET}  ({guide['csPath']})")
 
+            ab_comp = compute_ab_summary(state)
+            if ab_comp:
+                lines.append(" " + "─" * 74)
+                lines.extend(_format_tui_ab_lines(ab_comp))
+
             lines.append(" " + "─" * 74)
             lines.append(f" {ANSI_BOLD}Option 1 (Windows):{ANSI_RESET} Reboot to Windows -> open Undervolty for 1-click Auto-Import.")
             lines.append(f" {ANSI_BOLD}Option 2 ({guide['vendor']} BIOS):{ANSI_RESET} {guide['entryKey']}  |  Save: {guide['saveKey']}")
             lines.append(f"   {ANSI_CYAN}{guide['coPath']}{ANSI_RESET}")
             lines.append(f"   {ANSI_DIM}Press [Q] Phone BIOS QR -> [X] Reboot to BIOS  |  Press [D] for Full Engineering Matrix{ANSI_RESET}")
         else:
+            if not str(st_lbl).startswith("ABORTED"):
+                ab_det = compute_ab_summary(state)
+                if ab_det:
+                    lines.extend(_format_tui_ab_lines(ab_det))
+                    lines.append("")
             lines.append(f" {ANSI_BOLD}{'Core':<6} {'CCD':<5} {'CPPC':<5} {'EffMHz':<7} {'Stretch':<8} {'Rough':<6} {'Knee':<6} {'Deep':<6} {'Final':<6} {'Crash':<5}{ANSI_RESET}")
             lines.append(" " + "─" * 74)
             for k in sorted_keys[:16]:
@@ -305,7 +360,8 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
         tel = backend.telemetry() if backend else {}
         st = load_state_resilient(data_root, repair=False)
         ar = read_auto_resume_status(data_root)
-        print(render_dashboard_frame(data_root, hw_info, tel, st, port, auto_resume=ar))
+        bab = read_bench_ab_status(data_root)
+        print(render_dashboard_frame(data_root, hw_info, tel, st, port, auto_resume=ar, bench_ab=bab))
         return 0
 
     fd = sys.stdin.fileno()
@@ -313,6 +369,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     runner_proc: Optional[subprocess.Popen] = None
     qr_mode = False
     show_details = False
+    was_bench_ab_active = False
     profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
     profile_idx = 1  # Standard
     confirm_bios_until = 0.0
@@ -322,15 +379,16 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     def _is_running() -> bool:
         return (runner_proc is not None and runner_proc.poll() is None) or is_orchestrator_running(data_root)
 
-    def _launch(extra_args: List[str]) -> None:
+    def _launch(extra_args: List[str], launch_msg: str = "") -> bool:
         nonlocal runner_proc, status_msg
         if _is_running():
-            status_msg = "Orchestrator already running!"
-            return
+            status_msg = "Busy: wait for active run/benchmark to finish (or press [P] to pause)."
+            return False
         clear_control_commands(data_root)
         cmd = [sys.executable, orchestrator_script, "--data-root", data_root, "--hwctl", hwctl_bin] + extra_args
         runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        status_msg = f"Launched orchestrator (pid {runner_proc.pid})"
+        status_msg = launch_msg or f"Launched orchestrator (pid {runner_proc.pid})"
+        return True
 
     try:
         if old_tty is not None:
@@ -339,17 +397,25 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             tel = backend.telemetry() if backend else {}
             st = load_state_resilient(data_root, repair=False)
             ar = read_auto_resume_status(data_root)
+            bab = read_bench_ab_status(data_root)
+            bab_active = bool(bab and bab.get("active"))
+            if bab_active:
+                was_bench_ab_active = True
+            elif was_bench_ab_active and not _is_running():
+                was_bench_ab_active = False
+                status_msg = str((bab or {}).get("message") or "A/B Benchmark complete — Stock (CO=0) vs. Tuned updated!")
             sys.stdout.write(
                 render_dashboard_frame(
                     data_root, hw_info, tel, st, port, status_msg, qr_mode,
                     selected_profile=profile_choices[profile_idx],
                     auto_resume=ar,
                     show_details=show_details,
+                    bench_ab=bab,
                 )
             )
             sys.stdout.flush()
 
-            wait_sec = 0.5 if (ar and ar.get("active")) else 2.0
+            wait_sec = 0.5 if ((ar and ar.get("active")) or bab_active or _is_running()) else 2.0
             rlist, _, _ = select.select([sys.stdin], [], [], wait_sec)
             if not rlist:
                 continue
@@ -391,7 +457,21 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             elif ch == "r":
                 _launch(["--ram-gate-only"])
             elif ch == "b":
-                _launch(["--benchmark-ab-only"])
+                if _is_running():
+                    status_msg = "Busy: wait for active run/benchmark to finish (or press [P] to pause)."
+                else:
+                    ok_ab, why_no = can_run_ab_benchmark(st)
+                    if not ok_ab:
+                        status_msg = f"Cannot run A/B Bench yet: {why_no}"
+                    else:
+                        prof_ab = (st or {}).get("profileName")
+                        if prof_ab not in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
+                            prof_ab = profile_choices[profile_idx]
+                        if _launch(
+                            ["--profile", str(prof_ab), "--benchmark-ab-only"],
+                            launch_msg="Running Stock (CO=0) vs. Tuned A/B Benchmark...",
+                        ):
+                            was_bench_ab_active = True
             elif ch == "p":
                 if _is_running() or (ar and ar.get("active")):
                     write_control_command(data_root, "pause")

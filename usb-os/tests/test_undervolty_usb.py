@@ -69,6 +69,7 @@ from undervolty_platform import (
     YCRUNCHER_ERROR_RE,
     attribute_smca_events,
     build_ycruncher_stress_cfg,
+    clear_bench_ab_status,
     clear_control_commands,
     clear_immutable_flag,
     decode_smca_ipid,
@@ -85,13 +86,17 @@ from undervolty_platform import (
     parse_mprime_failing_core_hint,
     parse_mprime_failing_cores,
     read_auto_resume_status,
+    read_bench_ab_status,
     read_control_command,
+    write_bench_ab_status,
     write_control_command,
 )
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_ansi_halfblock, render_svg
 from undervolty_transfer import (
     PRECOMMIT_SLOT_BYTES,
     build_uvprofile_object,
+    can_run_ab_benchmark,
+    compute_ab_summary,
     decode_uv1_transfer_code,
     encode_uv1_transfer_code,
     export_all_usb_artifacts,
@@ -100,6 +105,7 @@ from undervolty_transfer import (
     read_precommit_slot,
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    select_top_boost_core,
     summarize_crash_counts,
 )
 from undervolty_tui import render_dashboard_frame
@@ -3520,6 +3526,201 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertEqual(r_so.get("failingCoreHint"), 8)
             self.assertLess(dt_so, 3.0, f"mprime stdout-only early abort stalled ({dt_so:.2f}s)!")
             hb_s.telemetry.assert_called()
+
+    def test_ab_benchmark_accuracy_cs_parity_schema_preservation_and_ui(self) -> None:
+        """Verify A/B Benchmark guard, Phase 7 & standalone CS/CO parity, top-CPPC core selection,
+        non-clobbering baseline/perCoreBench schema, live RAM IPC progress, Web API, and TUI output."""
+        # 1. Empty/aborted/incomplete guards reject A/B Benchmark cleanly with clear messages
+        ok_none, msg_none = can_run_ab_benchmark(None)
+        self.assertFalse(ok_none)
+        self.assertTrue(msg_none)
+        ok_ab, msg_ab = can_run_ab_benchmark({"status": "ABORTED_THERMAL_LIMIT", "cores": {"0": {"finalRecommendedCo": -20}}})
+        self.assertFalse(ok_ab)
+        self.assertIn("aborted", msg_ab.lower())
+        ok_inc, msg_inc = can_run_ab_benchmark({"status": "PAUSED", "hardware": {"physicalCores": 2}, "cores": {"0": {"roughLimit": -20}, "1": {}}})
+        self.assertFalse(ok_inc)
+        self.assertIn("incomplete", msg_inc.lower())
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-ab-guard-") as td_empty:
+            srv_e, _ctx_e = create_server(data_root=td_empty, host="127.0.0.1", port=0, simulate=True)
+            port_e = srv_e.server_address[1]
+            th_e = threading.Thread(target=srv_e.serve_forever, daemon=True)
+            th_e.start()
+            try:
+                base_e = f"http://127.0.0.1:{port_e}"
+                with urllib.request.urlopen(f"{base_e}/api/status", timeout=5) as r:
+                    st_e = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(st_e["canRunBenchAb"])
+                self.assertTrue(st_e["benchAbBlockedReason"])
+                self.assertIsNone(st_e["abSummary"])
+                req_ab = urllib.request.Request(
+                    f"{base_e}/api/action",
+                    data=b'{"action":"bench_ab"}',
+                    headers={"Content-Type": "application/json", "X-Undervolty-Csrf": st_e["csrfToken"], "Origin": base_e},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_ab, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 400)
+                err_body = json.loads(ctx_err.exception.read().decode("utf-8"))
+                self.assertEqual(err_body.get("error"), "NO_TUNED_OFFSETS")
+            finally:
+                srv_e.shutdown()
+                srv_e.server_close()
+
+        # 2. Full Dual-CCD Zen 5 9950X3D run (8C sim: CCD0=0..3 CPPC 196..184, CCD1=4..7 CPPC 216..204 -> top core = 4!)
+        with tempfile.TemporaryDirectory(prefix="uv-test-ab-full-") as td:
+            sim = SimHardwareBackend(
+                true_limits=[-32, -30, -34, -28, -22, -26, -30, -28],
+                arch_gen="Zen5",
+                is_x3d=True,
+                dual_ccd=True,
+                hard_crash_core=-1,
+                cs_med_limit=-9,
+                cs_high_limit=0,
+                cs_max_limit=0,
+            )
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch.run(fresh=True)
+            self.assertEqual(st["status"], "COMPLETED")
+            self.assertEqual(select_top_boost_core(st), 4)
+            self.assertTrue(st["curveShaper"]["tuned"])
+            cs_spec = st["curveShaper"]["spec"]
+            self.assertTrue(cs_spec.startswith("med:"))
+
+            # Phase 7 must automatically populate abSummary, top singleCoreBench (Core 4), and reports!
+            ab_p7 = st.get("abSummary")
+            self.assertIsNotNone(ab_p7)
+            self.assertGreater(ab_p7["allCoreDeltaPct"], 0.0)
+            self.assertGreater(ab_p7["effMhzDelta"], 0.0)
+            self.assertLess(ab_p7["tempDeltaC"], 0.0)
+            self.assertTrue(ab_p7["hasSingleCore"])
+            self.assertEqual(ab_p7["singleCoreIndex"], 4)
+            self.assertGreater(ab_p7["singleCoreDeltaPct"], 0.0)
+            self.assertEqual(ab_p7["curveShaperSpec"], cs_spec)
+            self.assertTrue(st["baseline"]["ramGatePassed"])
+            self.assertEqual(len(st["baseline"]["perCoreBench"]), 8)
+            self.assertEqual(len(st["finalBench"]["perCoreBench"]), 8)
+
+            # Verify reports include both All-Core & Single-Core (Core 4) A/B metrics
+            with open(st["exports"]["markdownReportPath"], "r", encoding="utf-8") as f:
+                md_txt = f.read()
+            self.assertIn("Single-Core (Core 4, CCD 1)", md_txt)
+            self.assertIn(cs_spec, md_txt)
+            with open(st["exports"]["htmlReportPath"], "r", encoding="utf-8") as f:
+                html_txt = f.read()
+            self.assertIn("Single-Core (Core 4, CCD 1)", html_txt)
+
+            # Verify TUI renders Stock vs. Tuned comparison on 100% completion screen & live running banner
+            tui_done = render_dashboard_frame(td, sim.info(), {}, st, 8484)
+            self.assertIn("Stock (CO=0) vs Tuned A/B:", tui_done)
+            self.assertIn("All-Core:", tui_done)
+            self.assertIn("1-Core (C4):", tui_done)
+            tui_live = render_dashboard_frame(
+                td, sim.info(), {}, st, 8484,
+                bench_ab={"active": True, "step": 2, "totalSteps": 4, "percent": 40, "stageLabel": "Step 2/4: Stock Single-Core (Core 4)"},
+            )
+            self.assertIn("RUNNING A/B BENCHMARK (2/4, 40%)", tui_live)
+
+            # 3. Standalone run_benchmark_ab_only() audit:
+            #    - Dirty SMU with non-zero CO & CS beforehand to prove Stock pass resets BOTH!
+            #    - Inject cloudShareCode into exports to verify preservation!
+            st["exports"]["cloudShareCode"] = "AB99-50XD"
+            orch.state = st
+            orch.save_state()
+
+            sim.set_co_single(4, -15)
+            sim.set_cs("med:0,-12,-12")
+
+            trace: list[tuple] = []
+            orig_pt = sim.platform_tune
+            orig_bench = sim.bench
+            orig_set_cs = sim.set_cs
+            orig_reset_cs = sim.reset_cs
+
+            def _spy_pt(vcache_mode="frequency"):
+                trace.append(("platform_tune", vcache_mode))
+                return orig_pt(vcache_mode=vcache_mode)
+
+            def _spy_bench(core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None, os_cpus=None):
+                trace.append((
+                    "bench",
+                    "all" if all_cores else f"core:{core}",
+                    dict(sim.current_co),
+                    dict(sim.current_cs),
+                ))
+                return orig_bench(core=core, all_cores=all_cores, duration_sec=duration_sec, threads_per_core=threads_per_core, watchdog=watchdog, os_cpus=os_cpus)
+
+            def _spy_set_cs(spec):
+                trace.append(("set_cs", spec))
+                return orig_set_cs(spec)
+
+            def _spy_reset_cs():
+                trace.append(("reset_cs",))
+                return orig_reset_cs()
+
+            sim.platform_tune = _spy_pt
+            sim.bench = _spy_bench
+            sim.set_cs = _spy_set_cs
+            sim.reset_cs = _spy_reset_cs
+
+            res_ab = orch.run_benchmark_ab_only()
+            self.assertTrue(res_ab["ok"], f"Standalone A/B benchmark failed: {res_ab}")
+
+            # Verify platform_tune(frequency) was invoked for +200 MHz CPPC boost unlock
+            self.assertIn(("platform_tune", "frequency"), trace)
+
+            bench_calls = [t for t in trace if t[0] == "bench"]
+            self.assertEqual(len(bench_calls), 4)
+            # Calls 0 & 1 = Stock All-Core & Stock Single-Core (Core 4!) strictly at CO=0 & CS=(0,0,0)!
+            self.assertEqual(bench_calls[0][1], "all")
+            self.assertTrue(all(v == 0 for v in bench_calls[0][2].values()))
+            self.assertEqual(bench_calls[0][3]["Med"], (0, 0, 0))
+            self.assertEqual(bench_calls[1][1], "core:4")
+            self.assertTrue(all(v == 0 for v in bench_calls[1][2].values()))
+            self.assertEqual(bench_calls[1][3]["Med"], (0, 0, 0))
+            # Calls 2 & 3 = Tuned All-Core & Tuned Single-Core (Core 4!) with CO AND Curve Shaper applied!
+            self.assertEqual(bench_calls[2][1], "all")
+            self.assertTrue(any(v < 0 for v in bench_calls[2][2].values()))
+            self.assertLess(bench_calls[2][3]["Med"][2], 0, "Standalone A/B Tuned pass MUST apply Zen 5 Curve Shaper!")
+            self.assertEqual(bench_calls[3][1], "core:4")
+            self.assertLess(bench_calls[3][3]["Med"][2], 0)
+            # After exit, SMU must be cleanly reset to safe CO=0 and CS=(0,0,0)!
+            self.assertTrue(all(v == 0 for v in sim.current_co.values()))
+            self.assertEqual(sim.current_cs["Med"], (0, 0, 0))
+
+            # Verify non-clobbering state schema preservation!
+            st_after = load_state_resilient(td, repair=False)
+            self.assertIsNotNone(st_after)
+            self.assertEqual(st_after["status"], "COMPLETED")
+            self.assertTrue(st_after["baseline"].get("ramGatePassed"), "run_benchmark_ab_only() clobbered baseline.ramGatePassed!")
+            self.assertEqual(len(st_after["baseline"].get("perCoreBench") or {}), 8, "run_benchmark_ab_only() clobbered baseline.perCoreBench!")
+            self.assertEqual(len(st_after["finalBench"].get("perCoreBench") or {}), 8, "run_benchmark_ab_only() clobbered finalBench.perCoreBench!")
+            self.assertEqual(st_after["finalBench"].get("topBoostCore"), 4)
+            self.assertEqual((st_after.get("exports") or {}).get("cloudShareCode"), "AB99-50XD")
+
+            # Verify terminal bench_ab_status IPC was written cleanly
+            bab_done = read_bench_ab_status(td)
+            self.assertIsNotNone(bab_done)
+            self.assertFalse(bab_done.get("active"))
+            self.assertEqual(bab_done.get("state"), "completed")
+
+            # Verify live Web Control Center /api/status exposes abSummary, canRunBenchAb, and benchAb!
+            srv, _ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+                    api_st = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(api_st["canRunBenchAb"])
+                self.assertEqual(api_st["abSummary"]["singleCoreIndex"], 4)
+                self.assertGreater(api_st["abSummary"]["allCoreDeltaPct"], 0.0)
+                self.assertEqual(api_st["benchAb"]["state"], "completed")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                clear_bench_ab_status(td)
 
 
 if __name__ == "__main__":

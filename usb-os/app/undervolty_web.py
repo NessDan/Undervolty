@@ -33,6 +33,7 @@ from undervolty_platform import (
     is_orchestrator_running,
     pin_to_housekeeping_cpu,
     read_auto_resume_status,
+    read_bench_ab_status,
     reboot_to_uefi_bios,
     write_control_command,
 )
@@ -43,6 +44,8 @@ from undervolty_orchestrator import (
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 from undervolty_transfer import (
     build_uvprofile_object,
+    can_run_ab_benchmark,
+    compute_ab_summary,
     export_all_usb_artifacts,
     format_elapsed_human,
     get_vendor_bios_guide,
@@ -103,6 +106,13 @@ class ControlCenterContext:
             or is_orchestrator_running(self.data_root)
         )
         auto_resume = read_auto_resume_status(self.data_root)
+        bench_ab = read_bench_ab_status(self.data_root)
+        can_ab, ab_block_reason = can_run_ab_benchmark(st)
+        ab_summary = (
+            compute_ab_summary(st)
+            if (st and not str(st.get("status", "")).startswith("ABORTED"))
+            else None
+        )
         usb_writable = bool(os.path.isdir(self.data_root) and os.access(self.data_root, os.W_OK))
         exports = (st or {}).get("exports") or {}
         hw_obj = (st or {}).get("hardware") or (hw or {}).get("cpu") or {}
@@ -143,6 +153,10 @@ class ControlCenterContext:
             "interfaces": [{"iface": i, "ip": ip} for i, ip in list_ipv4_addresses()],
             "runnerAlive": runner_alive,
             "autoResume": auto_resume,
+            "benchAb": bench_ab,
+            "canRunBenchAb": bool(can_ab and not runner_alive),
+            "benchAbBlockedReason": ("A tuning run or benchmark is currently active." if runner_alive else ab_block_reason),
+            "abSummary": ab_summary,
             "usbWritable": usb_writable,
             "uefiBiosRebootSupported": check_uefi_bios_reboot_supported(),
             "nvmeMountedCount": self._count_mounted_nvme(),
@@ -240,8 +254,12 @@ class ControlCenterContext:
                 # Clear any stale pause/abort command before launching a new/resumed run
                 clear_control_commands(self.data_root)
                 st_cur = self.read_state()
+                if action == "bench_ab":
+                    ok_ab, ab_why = can_run_ab_benchmark(st_cur)
+                    if not ok_ab:
+                        return {"ok": False, "error": "NO_TUNED_OFFSETS", "message": ab_why}
                 profile = str(body.get("profile") or "Standard")
-                if action == "resume" and st_cur and st_cur.get("profileName") in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
+                if action in ("resume", "bench_ab") and st_cur and st_cur.get("profileName") in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
                     profile = str(st_cur["profileName"])
                 if profile not in ("Express", "Standard", "Overnight", "FullWeek", "SelfTest"):
                     profile = "Standard"
@@ -257,7 +275,8 @@ class ControlCenterContext:
                 elif action == "bench_ab":
                     cmd.append("--benchmark-ab-only")
                 self.runner_proc = subprocess.Popen(cmd)
-                return {"ok": True, "action": action, "pid": self.runner_proc.pid, "profile": profile}
+                msg = "Running Stock (CO=0) vs. Tuned A/B Benchmark..." if action == "bench_ab" else f"Started {action}"
+                return {"ok": True, "action": action, "pid": self.runner_proc.pid, "profile": profile, "message": msg}
 
             if action == "upload_cloud":
                 st = self.read_state()
@@ -311,6 +330,9 @@ header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:
 button,select,a.btn{{background:#1e293b;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:9px 13px;font-weight:600;font-size:14px;cursor:pointer;text-decoration:none;}}
 button.primary{{background:#0284c7;border-color:#38bdf8;color:#fff;}}
 button.danger{{background:#7f1d1d;border-color:#ef4444;color:#fff;}}
+button.guarded{{opacity:.55;border-style:dashed;}}
+button.mini{{padding:5px 9px;font-size:12px;}}
+button:disabled{{opacity:.5;cursor:not-allowed;}}
 table{{width:100%;border-collapse:collapse;font-size:13px;}}
 th,td{{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;}}
 th{{color:var(--mut);font-weight:600;}}
@@ -333,6 +355,17 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 .opt-desc{{font-size:13px;color:var(--mut);line-height:1.4;}}
 .bios-crumb{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#7dd3fc;background:#070b17;border:1px solid var(--line);border-radius:6px;padding:6px 8px;word-break:break-word;}}
 .card-hdr{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;}}
+.ab-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0 4px 0;}}
+@media(max-width:640px){{.ab-grid{{grid-template-columns:repeat(2,minmax(0,1fr));}}}}
+.ab-tile{{background:#0b1224;border:1px solid var(--line);border-radius:9px;padding:9px 10px;display:flex;flex-direction:column;gap:2px;min-width:0;}}
+.ab-tile.pos{{border-color:#166534;}}
+.ab-tile.warn{{border-color:#854d0e;}}
+.ab-lbl{{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;}}
+.ab-val{{font-size:18px;font-weight:700;line-height:1.2;}}
+.ab-tile.pos .ab-val{{color:var(--ok);}}
+.ab-tile.warn .ab-val{{color:var(--warn);}}
+.ab-sub{{font-size:11px;color:var(--mut);line-height:1.3;overflow-wrap:anywhere;}}
+.ab-hdr{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-top:6px;}}
 </style>
 </head>
 <body>
@@ -409,12 +442,24 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
       <button id="btnResume" class="primary" style="display:none;" onclick="act('resume')">Resume Run</button>
       <button id="btnStartFresh" class="primary" onclick="startFreshGuarded()">Start Tuning Run</button>
       <button id="btnPause" style="display:none;" onclick="act('pause')">Pause Run</button>
-      <button onclick="act('ram_gate')">RAM/EXPO Gate</button>
-      <button onclick="act('bench_ab')">A/B Bench</button>
-      <button onclick="act('reset_co')">Reset CO=0</button>
+      <button id="btnRamGate" onclick="act('ram_gate')">RAM/EXPO Gate</button>
+      <button id="btnBenchAb" onclick="runBenchAbGuarded()">A/B Bench</button>
+      <button id="btnResetCo" onclick="act('reset_co')">Reset CO=0</button>
       <button class="danger" onclick="if(confirm('Reboot directly into UEFI BIOS?'))act('reboot_bios')">Reboot to BIOS</button>
     </div>
     <div id="msgLine" style="margin-top:8px;color:var(--acc);font-size:13px;"></div>
+  </div>
+
+  <div class="card" id="benchAbLiveCard" style="display:none;border-color:#0284c7;background:#0c1e33;">
+    <div class="card-hdr" style="margin-bottom:6px;">
+      <div id="benchAbLiveTitle" style="font-weight:700;color:#7dd3fc;">Running A/B Benchmark...</div>
+      <span class="pill" id="benchAbPill">CO=0 vs Tuned</span>
+    </div>
+    <div class="bar"><div id="benchAbBar" style="width:10%"></div></div>
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;">
+      <div id="benchAbLiveStage" style="font-size:13px;color:#cbd5e1;overflow-wrap:anywhere;">Preparing Stock (CO=0) vs. Tuned comparison...</div>
+      <button class="mini" onclick="act('pause')">Cancel A/B</button>
+    </div>
   </div>
 
   <div class="card hero-complete" id="completeHeroCard" style="display:none;">
@@ -424,6 +469,13 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
         <div id="completeSummaryLine" style="color:#cbd5e1;font-size:13px;margin-top:2px;">Final per-core Curve Optimizer offsets verified and saved to USB.</div>
       </div>
       <span class="pill ok" id="completeAvgPill">Avg CO --</span>
+    </div>
+    <div id="heroAbWrap" style="display:none;margin:4px 0 10px 0;">
+      <div class="ab-hdr">
+        <div id="heroAbTitle" style="font-weight:700;font-size:13px;color:#7dd3fc;">Stock (CO=0) vs. Tuned A/B Benchmark</div>
+        <button class="mini" id="btnHeroBenchAb" onclick="runBenchAbGuarded()">Re-run A/B</button>
+      </div>
+      <div class="ab-grid" id="heroAbGrid"></div>
     </div>
     <div class="co-grid" id="finalCoGrid"></div>
     <div id="completeCsWrap" style="display:none;margin-top:8px;">
@@ -449,6 +501,14 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
         </div>
       </div>
     </div>
+  </div>
+
+  <div class="card" id="standaloneAbCard" style="display:none;border-color:#0284c7;">
+    <div class="card-hdr" style="margin-bottom:4px;">
+      <div id="standaloneAbTitle" style="font-weight:700;font-size:15px;color:#7dd3fc;">Stock (CO=0) vs. Tuned A/B Benchmark</div>
+      <button class="mini" id="btnStandaloneBenchAb" onclick="runBenchAbGuarded()">Re-run A/B</button>
+    </div>
+    <div class="ab-grid" id="standaloneAbGrid"></div>
   </div>
 
   <div class="card" id="engMatrixCard">
@@ -489,6 +549,109 @@ let lastPhysCores = 0;
 let userPickedProf = false;
 let matrixExpandedOverride = null;
 let lastCompletedBannerState = false;
+let lastCanRunBenchAb = false;
+let lastBenchAbBlockedReason = 'Complete a tuning run first before running A/B Benchmark.';
+let lastBenchAbActive = false;
+let wasBenchAbActive = false;
+let lastRunnerAlive = false;
+let autoFastPollBusy = false;
+function fmtOpsCompact(ops) {{
+  const v = Number(ops || 0);
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return Math.round(v / 1e3) + 'k';
+  return String(Math.round(v));
+}}
+function renderAbGrid(gridEl, titleEl, ab) {{
+  if (!gridEl || !ab) return;
+  if (titleEl) {{
+    const csNote = ab.curveShaperSpec ? (' • CS ' + ab.curveShaperSpec) : '';
+    titleEl.textContent = 'Stock (CO=0) vs. Tuned A/B' + csNote;
+  }}
+  const frag = document.createDocumentFragment();
+  const makeTile = (lbl, val, sub, tone) => {{
+    const tile = document.createElement('div');
+    tile.className = 'ab-tile' + (tone ? (' ' + tone) : '');
+    const l = document.createElement('div');
+    l.className = 'ab-lbl';
+    l.textContent = lbl;
+    const v = document.createElement('div');
+    v.className = 'ab-val';
+    v.textContent = val;
+    const s = document.createElement('div');
+    s.className = 'ab-sub';
+    s.textContent = sub;
+    tile.appendChild(l);
+    tile.appendChild(v);
+    tile.appendChild(s);
+    return tile;
+  }};
+  const acPct = Number(ab.allCoreDeltaPct || 0);
+  frag.appendChild(makeTile(
+    'All-Core Gain',
+    (acPct >= 0 ? '+' : '') + acPct.toFixed(2) + '%',
+    fmtOpsCompact(ab.baseAllCoreOps) + ' -> ' + fmtOpsCompact(ab.finalAllCoreOps) + ' ops/s',
+    acPct >= 0 ? 'pos' : 'warn'
+  ));
+  const mhzD = Number(ab.effMhzDelta || 0);
+  const bMhz = Number(ab.baseEffMhz || 0);
+  const fMhz = Number(ab.finalEffMhz || 0);
+  frag.appendChild(makeTile(
+    'Sustained Clock',
+    (bMhz > 0 && fMhz > 0) ? ((mhzD >= 0 ? '+' : '') + Math.round(mhzD) + ' MHz') : '--',
+    (bMhz > 0 && fMhz > 0) ? (Math.round(bMhz).toLocaleString() + ' -> ' + Math.round(fMhz).toLocaleString() + ' MHz') : 'Clock telemetry N/A',
+    (bMhz > 0 && fMhz > 0) ? (mhzD >= 0 ? 'pos' : 'warn') : ''
+  ));
+  const tD = Number(ab.tempDeltaC || 0);
+  const bT = Number(ab.baseTempC || 0);
+  const fT = Number(ab.finalTempC || 0);
+  frag.appendChild(makeTile(
+    'Peak Temp',
+    (bT > 0 && fT > 0) ? ((tD > 0 ? '+' : '') + tD.toFixed(1) + '°C') : '--',
+    (bT > 0 && fT > 0) ? (bT.toFixed(1) + '°C -> ' + fT.toFixed(1) + '°C') : 'Thermal telemetry N/A',
+    (bT > 0 && fT > 0) ? (tD <= 0.5 ? 'pos' : 'warn') : ''
+  ));
+  if (ab.hasSingleCore) {{
+    const scIdx = ab.singleCoreIndex ?? 0;
+    const scPct = Number(ab.singleCoreDeltaPct || 0);
+    const bScM = Number(ab.baseSingleEffMhz || 0);
+    const fScM = Number(ab.finalSingleEffMhz || 0);
+    const scMd = Number(ab.singleEffMhzDelta || 0);
+    const scSub = (bScM > 0 && fScM > 0)
+      ? (Math.round(bScM).toLocaleString() + ' -> ' + Math.round(fScM).toLocaleString() + ' MHz (' + (scMd >= 0 ? '+' : '') + Math.round(scMd) + ')')
+      : (fmtOpsCompact(ab.baseSingleCoreOps) + ' -> ' + fmtOpsCompact(ab.finalSingleCoreOps) + ' ops/s');
+    frag.appendChild(makeTile(
+      '1-Core (C' + scIdx + ')',
+      (scPct >= 0 ? '+' : '') + scPct.toFixed(2) + '%',
+      scSub,
+      scPct >= 0 ? 'pos' : 'warn'
+    ));
+  }} else {{
+    frag.appendChild(makeTile('1-Core Boost', '--', 'Tap A/B Bench to measure', ''));
+  }}
+  gridEl.replaceChildren(frag);
+}}
+function runBenchAbGuarded() {{
+  const msgEl = document.getElementById('msgLine');
+  if (lastBenchAbActive || lastRunnerAlive) {{
+    msgEl.style.color = 'var(--warn)';
+    msgEl.textContent = 'Wait for the active run or benchmark to finish first.';
+    return;
+  }}
+  if (!lastCanRunBenchAb) {{
+    msgEl.style.color = 'var(--warn)';
+    msgEl.textContent = lastBenchAbBlockedReason || 'Complete a tuning run first before running A/B Benchmark.';
+    return;
+  }}
+  const liveCard = document.getElementById('benchAbLiveCard');
+  document.getElementById('benchAbLiveTitle').textContent = 'Running A/B Benchmark...';
+  document.getElementById('benchAbBar').style.width = '10%';
+  document.getElementById('benchAbLiveStage').textContent = 'Starting Stock (CO=0) vs. Tuned A/B Benchmark...';
+  liveCard.style.display = 'block';
+  wasBenchAbActive = true;
+  lastBenchAbActive = true;
+  msgEl.style.color = 'var(--acc)';
+  act('bench_ab');
+}}
 function updateIdleEstimateLine() {{
   if (lastState && lastState.status && lastState.status !== 'IDLE') return;
   const rtEl = document.getElementById('runTimeLine');
@@ -573,16 +736,74 @@ function startFreshGuarded() {{
 function updateActionButtons(d) {{
   const st = d.state || null;
   const ar = d.autoResume || null;
+  const bab = d.benchAb || null;
+  const benchActive = Boolean(bab && bab.active);
   const alive = Boolean(d.runnerAlive);
+  lastRunnerAlive = alive;
+  lastBenchAbActive = benchActive;
+  lastCanRunBenchAb = Boolean(d.canRunBenchAb);
+  lastBenchAbBlockedReason = String(d.benchAbBlockedReason || 'Complete a tuning run first before running A/B Benchmark.');
+
   const btnRes = document.getElementById('btnResume');
   const btnStart = document.getElementById('btnStartFresh');
   const btnPause = document.getElementById('btnPause');
+  const btnRam = document.getElementById('btnRamGate');
+  const btnAb = document.getElementById('btnBenchAb');
+  const btnHeroAb = document.getElementById('btnHeroBenchAb');
+  const btnStandAb = document.getElementById('btnStandaloneBenchAb');
   const profSel = document.getElementById('profSel');
   const arBanner = document.getElementById('autoResumeBanner');
   const arTitle = document.getElementById('autoResumeTitle');
   const roBanner = document.getElementById('roWarnBanner');
+  const liveAbCard = document.getElementById('benchAbLiveCard');
+  const msgEl = document.getElementById('msgLine');
 
   roBanner.style.display = (d.usbWritable === false) ? 'block' : 'none';
+
+  if (benchActive) {{
+    wasBenchAbActive = true;
+    const step = Number(bab.step || 1);
+    const totalSteps = Number(bab.totalSteps || 4);
+    const pct = Math.max(5, Math.min(100, Number(bab.percent || 15)));
+    document.getElementById('benchAbLiveTitle').textContent =
+      'Running A/B Benchmark (Step ' + step + '/' + totalSteps + ')...';
+    document.getElementById('benchAbBar').style.width = pct + '%';
+    document.getElementById('benchAbLiveStage').textContent =
+      String(bab.stageLabel || 'Benchmarking Stock (CO=0) vs. Tuned...');
+    liveAbCard.style.display = 'block';
+    arBanner.style.display = 'none';
+    btnRes.style.display = 'none';
+    btnStart.style.display = 'none';
+    btnPause.style.display = '';
+    btnPause.className = 'primary';
+    btnPause.textContent = 'Cancel A/B Bench';
+    profSel.disabled = true;
+    if (btnRam) btnRam.disabled = true;
+    if (btnAb) {{
+      btnAb.disabled = true;
+      btnAb.className = '';
+      btnAb.removeAttribute('aria-disabled');
+      btnAb.textContent = 'Benchmarking...';
+    }}
+    if (btnHeroAb) btnHeroAb.disabled = true;
+    if (btnStandAb) btnStandAb.disabled = true;
+    const sp = document.getElementById('statusPill');
+    sp.textContent = 'A/B BENCH';
+    sp.className = 'pill ok';
+    return;
+  }}
+
+  liveAbCard.style.display = 'none';
+  if (wasBenchAbActive && !alive) {{
+    wasBenchAbActive = false;
+    if (bab && bab.state === 'completed') {{
+      msgEl.style.color = 'var(--ok)';
+      msgEl.textContent = bab.message || 'A/B Benchmark complete — Stock (CO=0) vs. Tuned comparison updated.';
+    }} else if (bab && (bab.state === 'cancelled' || bab.state === 'failed')) {{
+      msgEl.style.color = 'var(--warn)';
+      msgEl.textContent = bab.message || 'A/B Benchmark did not complete.';
+    }}
+  }}
 
   if (ar && ar.active) {{
     const sec = Math.max(1, Math.ceil(Number(ar.remainingSec || 0)));
@@ -595,10 +816,32 @@ function updateActionButtons(d) {{
     btnPause.className = 'primary';
     btnPause.textContent = 'Cancel Auto-Resume';
     profSel.disabled = true;
+    if (btnRam) btnRam.disabled = true;
+    if (btnAb) {{ btnAb.disabled = true; btnAb.className = ''; btnAb.textContent = 'A/B Bench'; }}
     document.getElementById('statusPill').textContent = 'AUTO-RESUMING (' + sec + 's)';
     return;
   }}
   arBanner.style.display = 'none';
+
+  if (btnRam) btnRam.disabled = alive;
+  if (btnHeroAb) btnHeroAb.disabled = alive;
+  if (btnStandAb) btnStandAb.disabled = alive;
+  if (btnAb) {{
+    btnAb.textContent = 'A/B Bench';
+    if (alive) {{
+      btnAb.disabled = true;
+      btnAb.className = '';
+      btnAb.removeAttribute('aria-disabled');
+    }} else if (lastCanRunBenchAb) {{
+      btnAb.disabled = false;
+      btnAb.className = '';
+      btnAb.removeAttribute('aria-disabled');
+    }} else {{
+      btnAb.disabled = false;
+      btnAb.className = 'guarded';
+      btnAb.setAttribute('aria-disabled', 'true');
+    }}
+  }}
 
   if (alive) {{
     btnRes.style.display = 'none';
@@ -638,7 +881,8 @@ function updateActionButtons(d) {{
 }}
 async function act(action, fresh=false) {{
   const el = document.getElementById('msgLine');
-  el.textContent = 'Sending ' + action + '...';
+  el.style.color = 'var(--acc)';
+  el.textContent = action === 'bench_ab' ? 'Running Stock (CO=0) vs. Tuned A/B Benchmark...' : ('Sending ' + action + '...');
   try {{
     const r = await fetch('/api/action', {{
       method: 'POST',
@@ -646,9 +890,18 @@ async function act(action, fresh=false) {{
       body: JSON.stringify({{action, fresh, profile: document.getElementById('profSel').value}})
     }});
     const j = await r.json();
+    el.style.color = j.ok ? 'var(--acc)' : 'var(--warn)';
     el.textContent = j.ok ? ('OK: ' + (j.shareCode ? 'Cloud Code ' + j.shareCode : (j.message || action))) : ('Error: ' + (j.message || j.error));
+    if (!j.ok && action === 'bench_ab') {{
+      wasBenchAbActive = false;
+      lastBenchAbActive = false;
+      document.getElementById('benchAbLiveCard').style.display = 'none';
+    }}
     poll();
-  }} catch (e) {{ el.textContent = 'Request failed: ' + e; }}
+  }} catch (e) {{
+    el.style.color = 'var(--bad)';
+    el.textContent = 'Request failed: ' + e;
+  }}
 }}
 function renderCoreRows(cores) {{
   const tbody = document.getElementById('coreRows');
@@ -813,13 +1066,24 @@ async function poll() {{
       renderCoreRows(st.cores || {{}});
 
       const ex = st.exports || {{}};
+      const ab = d.abSummary || st.abSummary || null;
+      const isAborted = String(st.status || '').startsWith('ABORTED');
       const hasFinalCo = Object.values(st.cores || {{}}).some(c => c && c.finalRecommendedCo != null);
       const isCompleteHero = Boolean(st.status === 'COMPLETED' && hasFinalCo);
       const heroCard = document.getElementById('completeHeroCard');
+      const heroAbWrap = document.getElementById('heroAbWrap');
+      const standaloneAbCard = document.getElementById('standaloneAbCard');
       const matrixWrap = document.getElementById('engMatrixWrap');
       const matrixBtn = document.getElementById('btnToggleMatrix');
       if (isCompleteHero) {{
         heroCard.style.display = 'block';
+        standaloneAbCard.style.display = 'none';
+        if (ab) {{
+          heroAbWrap.style.display = 'block';
+          renderAbGrid(document.getElementById('heroAbGrid'), document.getElementById('heroAbTitle'), ab);
+        }} else {{
+          heroAbWrap.style.display = 'none';
+        }}
         const avgCo = renderFinalCoGrid(st.cores || {{}});
         document.getElementById('completeAvgPill').textContent =
           avgCo != null ? ('Avg CO ' + (avgCo > 0 ? '+' : '') + avgCo.toFixed(1)) : 'Completed';
@@ -855,6 +1119,13 @@ async function poll() {{
         matrixBtn.textContent = showMatrix ? 'Hide Engineering Details' : 'Show Engineering Details';
       }} else {{
         heroCard.style.display = 'none';
+        heroAbWrap.style.display = 'none';
+        if (ab && !isAborted) {{
+          standaloneAbCard.style.display = 'block';
+          renderAbGrid(document.getElementById('standaloneAbGrid'), document.getElementById('standaloneAbTitle'), ab);
+        }} else {{
+          standaloneAbCard.style.display = 'none';
+        }}
         lastCompletedBannerState = false;
         matrixExpandedOverride = null;
         matrixWrap.style.display = '';
@@ -891,6 +1162,8 @@ async function poll() {{
       statusPillEl.className = 'pill';
       abortBannerEl.style.display = 'none';
       document.getElementById('completeHeroCard').style.display = 'none';
+      document.getElementById('heroAbWrap').style.display = 'none';
+      document.getElementById('standaloneAbCard').style.display = 'none';
       document.getElementById('exportCard').style.display = 'none';
       pctSubEl.textContent = '';
       crashSubEl.textContent = '0 crashes';
@@ -908,6 +1181,12 @@ async function poll() {{
 }}
 poll();
 setInterval(poll, 2500);
+setInterval(async () => {{
+  if (lastBenchAbActive && !autoFastPollBusy) {{
+    autoFastPollBusy = true;
+    try {{ await poll(); }} finally {{ autoFastPollBusy = false; }}
+  }}
+}}, 1000);
 </script>
 </body></html>"""
 

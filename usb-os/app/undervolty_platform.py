@@ -204,6 +204,50 @@ def clear_auto_resume_status(data_root: str) -> None:
             pass
 
 
+def _bench_ab_status_path(data_root: str) -> str:
+    return os.path.join(get_runtime_ipc_dir(data_root), "bench_ab_status.json")
+
+
+def write_bench_ab_status(data_root: str, payload: Dict[str, Any]) -> None:
+    """Publish live standalone A/B Benchmark progress in RAM (zero USB flash wear)."""
+    path = _bench_ab_status_path(data_root)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(json.dumps(payload).encode("utf-8"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_bench_ab_status(data_root: str) -> Optional[Dict[str, Any]]:
+    """Read live/recent standalone A/B Benchmark status from RAM if not expired."""
+    path = _bench_ab_status_path(data_root)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if not isinstance(obj, dict):
+            return None
+        expires = float(obj.get("expiresEpoch") or 0.0)
+        if expires > 0.0 and time.time() > (expires + 2.0):
+            return None
+        return obj
+    except Exception:
+        return None
+
+
+def clear_bench_ab_status(data_root: str) -> None:
+    path = _bench_ab_status_path(data_root)
+    if os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class OrchestratorLock:
     """Cross-process exclusive flock preventing Web UI, TUI, and init auto-resume
     from ever launching duplicate concurrent orchestrator instances."""
@@ -2150,11 +2194,17 @@ class SimHardwareBackend:
 
     def bench(self, core: Optional[int] = None, all_cores: bool = False,
               duration_sec: float = 0.5, threads_per_core: int = 1,
-              watchdog: Optional[HardwareWatchdog] = None) -> Dict[str, Any]:
+              watchdog: Optional[HardwareWatchdog] = None,
+              os_cpus: Optional[Sequence[int]] = None) -> Dict[str, Any]:
         n = len(self.true_limits)
-        if all_cores:
-            avg_co = sum(self.current_co.values()) / n
-            gain = 1.0 + max(-0.08, min(0.12, -avg_co * 0.0022))
+        cs_eff = (
+            (self.current_cs["Med"][2] * 0.4)
+            + (self.current_cs["High"][2] * 0.35)
+            + (self.current_cs["Max"][2] * 0.25)
+        ) if self.arch_gen == "Zen5" else 0.0
+        if all_cores or (os_cpus and (core is None or core < 0)):
+            avg_co = (sum(self.current_co.values()) / n) + cs_eff
+            gain = 1.0 + max(-0.08, min(0.15, -avg_co * 0.0022))
             ops = 100000.0 * n * gain
             t = 101.0 if self.thermal_trip else max(52.0, 79.0 + avg_co * 0.25)
             eff = 5350.0 + (-avg_co * 7.5)
@@ -2162,12 +2212,25 @@ class SimHardwareBackend:
         c = int(core or 0)
         st = self.stretch(c)
         co = self.current_co.get(c, 0)
+        cs_sc = (
+            (self.current_cs["High"][2] * 0.5)
+            + (self.current_cs["Max"][2] * 0.5)
+            + (self.current_cs["Med"][2] * 0.25)
+        ) if self.arch_gen == "Zen5" else 0.0
+        eff_co = co + cs_sc
         knee = self.stretch_knees[c]
         if co >= knee:
-            ops = 120000.0 * (1.0 + (-co) * 0.0012)
+            ops = 120000.0 * (1.0 + (-eff_co) * 0.0012)
         else:
             ops = 120000.0 * (1.0 + (-knee) * 0.0012) * (1.0 - (knee - co) * 0.012)
-        return {"ok": True, "passed": True, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops, 1), "effectiveMhz": st["effectiveMhz"], "stretchRatio": st["stretchRatio"], "stretchPpm": st["stretchPpm"], "peakTempC": 62.0, "checksumOk": True, "smcaNewErrors": 0}
+        per_ccd = (n + 1) // 2 if self.ccds > 1 else n
+        is_ccd1 = (self.ccds > 1 and c >= per_ccd)
+        rep_fmax = float(self.fmax_mhz) if self.fmax_mhz is not None else (5950.0 if self.arch_gen == "Zen5" else 5750.0)
+        core_ceil = rep_fmax if (not (self.ccds > 1 and self.is_x3d) or is_ccd1) else (rep_fmax - 400.0)
+        sc_base_mhz = core_ceil - 120.0 + min(120.0, max(-120.0, -eff_co * 3.5))
+        eff_sc = round(sc_base_mhz * st["stretchRatio"], 1)
+        sc_temp = round(max(44.0, 62.0 + eff_co * 0.15), 1)
+        return {"ok": True, "passed": True, "core": c, "totalScoreOpsPerSec": round(ops, 1), "scoreOpsPerSec": round(ops, 1), "effectiveMhz": eff_sc, "stretchRatio": st["stretchRatio"], "stretchPpm": st["stretchPpm"], "peakTempC": sc_temp, "checksumOk": True, "smcaNewErrors": 0}
 
     def run_workload(
         self, workload: str, os_cpus: List[int], core_index: int,

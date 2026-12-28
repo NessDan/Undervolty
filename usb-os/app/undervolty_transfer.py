@@ -214,6 +214,36 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
     }
 
 
+def select_top_boost_core(state: Optional[Dict[str, Any]]) -> int:
+    """Return the logical core index of the top CPPC boost core (tie-breaking toward higher CCD, then lower index)."""
+    cores = (state or {}).get("cores") if isinstance(state, dict) else None
+    if not isinstance(cores, dict) or not cores:
+        return 0
+    best_key = sorted(
+        cores.keys(),
+        key=lambda k: (
+            -int((cores.get(k) or {}).get("cppcPerfRank") or 0),
+            -int((cores.get(k) or {}).get("ccd") or 0),
+            int(k),
+        ),
+    )[0]
+    return int(best_key)
+
+
+def can_run_ab_benchmark(state: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
+    """Return (True, '') when state has verified/discovered per-core CO values safe to A/B benchmark."""
+    if not isinstance(state, dict) or not state.get("cores"):
+        return False, "No tuning data yet — complete a tuning run first."
+    status = str(state.get("status") or "IDLE")
+    if status.startswith("ABORTED"):
+        return False, "Last run aborted — complete a valid tune before running A/B Benchmark."
+    try:
+        extract_final_co_list(state)
+    except ValueError:
+        return False, "Per-core CO discovery is incomplete — finish or pause after all cores are discovered."
+    return True, ""
+
+
 def extract_final_co_list(state: Dict[str, Any]) -> List[int]:
     hw = state.get("hardware") or {}
     cores = state.get("cores") or {}
@@ -805,13 +835,29 @@ def export_all_usb_artifacts(
             "## 3. A/B Benchmark Summary (Stock CO=0 vs Tuned)",
             "",
             f"- **All-Core Throughput:** `{ab['baseAllCoreOps']:.0f}` -> `{ab['finalAllCoreOps']:.0f}` ops/s (**{ab['allCoreDeltaPct']:+.2f}%**)",
-            f"- **Peak Temperature:** `{ab['baseTempC']:.1f}°C` -> `{ab['finalTempC']:.1f}°C` (**{ab['tempDeltaC']:+.1f}°C**)",
             f"- **Avg Effective Clock:** `{ab['baseEffMhz']:.0f} MHz` -> `{ab['finalEffMhz']:.0f} MHz` (**{ab['effMhzDelta']:+.0f} MHz**)",
+            f"- **Peak Temperature:** `{ab['baseTempC']:.1f}°C` -> `{ab['finalTempC']:.1f}°C` (**{ab['tempDeltaC']:+.1f}°C**)",
         ])
+        if ab.get("hasSingleCore"):
+            sc_mhz_part = (
+                f" | `{ab['baseSingleEffMhz']:.0f} MHz` -> `{ab['finalSingleEffMhz']:.0f} MHz` (**{ab['singleEffMhzDelta']:+.0f} MHz**)"
+                if ab.get("baseSingleEffMhz", 0.0) > 0.0 and ab.get("finalSingleEffMhz", 0.0) > 0.0
+                else ""
+            )
+            md_lines.append(
+                f"- **Single-Core (Core {ab['singleCoreIndex']}, CCD {ab['singleCoreCcd']}):** "
+                f"`{ab['baseSingleCoreOps']:.0f}` -> `{ab['finalSingleCoreOps']:.0f}` ops/s (**{ab['singleCoreDeltaPct']:+.2f}%**){sc_mhz_part}"
+            )
+        if ab.get("curveShaperSpec"):
+            md_lines.append(f"- **Curve Shaper Applied:** `{ab['curveShaperSpec']}`")
         txt_lines.extend([
             "--------------------------------------------------------------",
-            f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Temp Delta: {ab['tempDeltaC']:+.1f} C",
+            f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Clock: {ab['effMhzDelta']:+.0f} MHz  |  Temp Delta: {ab['tempDeltaC']:+.1f} C",
         ])
+        if ab.get("hasSingleCore"):
+            txt_lines.append(
+                f"A/B Single-Core (C{ab['singleCoreIndex']}): {ab['singleCoreDeltaPct']:+.2f}%  |  Clock: {ab['singleEffMhzDelta']:+.0f} MHz"
+            )
 
     if uv1_code:
         md_lines.extend(["", "## 4. Transfer to Windows Undervolty or Phone", "", f"- **Offline Transfer Code (`UV1`):** `{uv1_code}`", f"- **Phone BIOS Cheat-Sheet URL:** {bios_url}"])
@@ -838,11 +884,23 @@ def export_all_usb_artifacts(
         )
     ab_html = ""
     if ab:
+        sc_html = ""
+        if ab.get("hasSingleCore"):
+            sc_mhz_html = (
+                f" ({ab['baseSingleEffMhz']:.0f} &rarr; {ab['finalSingleEffMhz']:.0f} MHz, <b>{ab['singleEffMhzDelta']:+.0f} MHz</b>)"
+                if ab.get("baseSingleEffMhz", 0.0) > 0.0 and ab.get("finalSingleEffMhz", 0.0) > 0.0
+                else ""
+            )
+            sc_html = (
+                f"<p>Single-Core (Core {ab['singleCoreIndex']}, CCD {ab['singleCoreCcd']}): "
+                f"<b>{ab['singleCoreDeltaPct']:+.2f}%</b>{sc_mhz_html}</p>"
+            )
         ab_html = (
-            f"<div class='card'><h2>A/B Benchmark Summary</h2>"
+            f"<div class='card'><h2>A/B Benchmark Summary (Stock CO=0 vs Tuned)</h2>"
             f"<p>All-Core Throughput: <b>{ab['allCoreDeltaPct']:+.2f}%</b> | "
-            f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> | "
-            f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b></p></div>"
+            f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> ({ab['baseEffMhz']:.0f} &rarr; {ab['finalEffMhz']:.0f} MHz) | "
+            f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b> ({ab['baseTempC']:.1f} &rarr; {ab['finalTempC']:.1f} &deg;C)</p>"
+            f"{sc_html}</div>"
         )
     ab_reason_html = (
         f"<div class='card' style='border-color:#ef4444;background:#2a1215;'>"
@@ -873,27 +931,83 @@ code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-
     return outputs
 
 
-def _compute_ab_deltas(state: Dict[str, Any]) -> Optional[Dict[str, float]]:
+def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compute canonical Stock (CO=0) vs. Tuned all-core + top single-core A/B benchmark deltas."""
+    if not isinstance(state, dict):
+        return None
     base = state.get("baseline") or {}
     fin = state.get("finalBench") or {}
     b_ac = base.get("allCoreBench") or {}
     f_ac = fin.get("allCoreBench") or {}
-    b_ops = float(b_ac.get("totalScoreOpsPerSec") or 0.0)
-    f_ops = float(f_ac.get("totalScoreOpsPerSec") or 0.0)
-    if b_ops <= 0 or f_ops <= 0:
+    b_ops = float(b_ac.get("totalScoreOpsPerSec") or b_ac.get("scoreOpsPerSec") or 0.0)
+    f_ops = float(f_ac.get("totalScoreOpsPerSec") or f_ac.get("scoreOpsPerSec") or 0.0)
+    if b_ops <= 0.0 or f_ops <= 0.0:
         return None
     b_temp = float(b_ac.get("peakTempC") or 0.0)
     f_temp = float(f_ac.get("peakTempC") or 0.0)
     b_eff = float(b_ac.get("effectiveMhz") or 0.0)
     f_eff = float(f_ac.get("effectiveMhz") or 0.0)
+
+    # Resolve top single-core comparison (preferring explicit singleCoreBench, with legacy perCoreBench fallback)
+    cores_map = state.get("cores") or {}
+    sc_core = fin.get("topBoostCore")
+    if sc_core is None:
+        sc_core = (fin.get("singleCoreBench") or {}).get("core")
+    if sc_core is None:
+        sc_core = select_top_boost_core(state)
+    sc_core = int(sc_core)
+
+    b_sc_direct = base.get("singleCoreBench") if isinstance(base.get("singleCoreBench"), dict) else None
+    f_sc_direct = fin.get("singleCoreBench") if isinstance(fin.get("singleCoreBench"), dict) else None
+    b_pc = base.get("perCoreBench") if isinstance(base.get("perCoreBench"), dict) else {}
+    f_pc = fin.get("perCoreBench") if isinstance(fin.get("perCoreBench"), dict) else {}
+
+    b_sc = b_sc_direct if (b_sc_direct and int(b_sc_direct.get("core", sc_core)) == sc_core) else (b_pc.get(str(sc_core)) or b_sc_direct)
+    f_sc = f_sc_direct if (f_sc_direct and int(f_sc_direct.get("core", sc_core)) == sc_core) else (f_pc.get(str(sc_core)) or f_sc_direct)
+
+    b_sc_ops = float((b_sc or {}).get("totalScoreOpsPerSec") or (b_sc or {}).get("scoreOpsPerSec") or 0.0)
+    f_sc_ops = float((f_sc or {}).get("totalScoreOpsPerSec") or (f_sc or {}).get("scoreOpsPerSec") or 0.0)
+    has_sc = bool(b_sc_ops > 0.0 and f_sc_ops > 0.0)
+    b_sc_eff = float((b_sc or {}).get("effectiveMhz") or 0.0)
+    f_sc_eff = float((f_sc or {}).get("effectiveMhz") or 0.0)
+    b_sc_temp = float((b_sc or {}).get("peakTempC") or 0.0)
+    f_sc_temp = float((f_sc or {}).get("peakTempC") or 0.0)
+
+    sc_meta = cores_map.get(str(sc_core)) or {}
+    cs_obj = state.get("curveShaper") or {}
+    cs_spec = str(
+        fin.get("appliedCurveShaperSpec")
+        or (cs_obj.get("spec") if cs_obj.get("tuned") else "")
+        or ""
+    ).strip()
+
     return {
-        "baseAllCoreOps": b_ops,
-        "finalAllCoreOps": f_ops,
-        "allCoreDeltaPct": ((f_ops - b_ops) / b_ops) * 100.0,
-        "baseTempC": b_temp,
-        "finalTempC": f_temp,
-        "tempDeltaC": f_temp - b_temp,
-        "baseEffMhz": b_eff,
-        "finalEffMhz": f_eff,
-        "effMhzDelta": f_eff - b_eff,
+        "baseAllCoreOps": round(b_ops, 1),
+        "finalAllCoreOps": round(f_ops, 1),
+        "allCoreDeltaPct": round(((f_ops - b_ops) / b_ops) * 100.0, 2),
+        "baseTempC": round(b_temp, 1),
+        "finalTempC": round(f_temp, 1),
+        "tempDeltaC": round(f_temp - b_temp, 1),
+        "baseEffMhz": round(b_eff, 1),
+        "finalEffMhz": round(f_eff, 1),
+        "effMhzDelta": round(f_eff - b_eff, 1),
+        "hasSingleCore": has_sc,
+        "singleCoreIndex": sc_core,
+        "singleCoreCcd": int(sc_meta.get("ccd", 0)),
+        "singleCoreCppc": int(sc_meta.get("cppcPerfRank", 0)),
+        "baseSingleCoreOps": round(b_sc_ops, 1),
+        "finalSingleCoreOps": round(f_sc_ops, 1),
+        "singleCoreDeltaPct": round(((f_sc_ops - b_sc_ops) / b_sc_ops) * 100.0, 2) if has_sc else 0.0,
+        "baseSingleEffMhz": round(b_sc_eff, 1),
+        "finalSingleEffMhz": round(f_sc_eff, 1),
+        "singleEffMhzDelta": round(f_sc_eff - b_sc_eff, 1) if has_sc else 0.0,
+        "baseSingleTempC": round(b_sc_temp, 1),
+        "finalSingleTempC": round(f_sc_temp, 1),
+        "singleTempDeltaC": round(f_sc_temp - b_sc_temp, 1) if has_sc else 0.0,
+        "curveShaperSpec": cs_spec,
+        "benchmarkedUtc": str(fin.get("benchmarkedUtc") or state.get("completedUtc") or ""),
     }
+
+
+def _compute_ab_deltas(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    return compute_ab_summary(state)

@@ -25,24 +25,32 @@ from undervolty_platform import (
     SimHardwareBackend,
     attribute_smca_events,
     clear_auto_resume_status,
+    clear_bench_ab_status,
     clear_control_commands,
     diff_smca_events,
     parse_dmesg_mce_events,
     pin_to_housekeeping_cpu,
+    read_bench_ab_status,
     read_control_command,
     read_pstore_crash_logs,
     write_auto_resume_status,
+    write_bench_ab_status,
 )
 from undervolty_transfer import (
+    can_run_ab_benchmark,
     clear_precommit_slot,
+    compute_ab_summary,
     export_all_usb_artifacts,
+    extract_final_co_list,
     format_elapsed_human,
     load_state_resilient,
+    normalize_curve_shaper_spec,
     parse_iso_utc_timestamp,
     read_precommit_slot,
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
     save_state_dual_fsync,
+    select_top_boost_core,
     summarize_crash_counts,
     utc_now_iso,
     write_precommit_slot,
@@ -1643,6 +1651,7 @@ class UndervoltyOrchestrator:
         if not self.run_lock.acquire():
             raise RuntimeError("Another Undervolty orchestrator instance is already running.")
         try:
+            clear_bench_ab_status(self.data_root)
             self._clear_stale_control_cmd()
             self.backend.platform_tune(vcache_mode="frequency")
             self.backend.reset_co()
@@ -1690,32 +1699,209 @@ class UndervoltyOrchestrator:
             self.run_lock.release()
 
     def run_benchmark_ab_only(self) -> Dict[str, Any]:
-        """Compare stock CO=0 vs currently discovered CO offsets in state.json."""
+        """Compare stock CO=0 (CS=0) vs currently discovered CO (+ Zen 5 CS) offsets in state.json."""
         if not self.run_lock.acquire():
-            raise RuntimeError("Another Undervolty orchestrator instance is already running.")
+            return {
+                "ok": False,
+                "error": "ALREADY_RUNNING",
+                "message": "Another Undervolty orchestrator run or benchmark is already active.",
+            }
         try:
             loaded = self.load_state()
-            if not loaded or not loaded.get("cores"):
-                raise RuntimeError("No completed tune in state.json to A/B benchmark.")
+            ok_can, reason_cannot = can_run_ab_benchmark(loaded)
+            if not ok_can or not isinstance(loaded, dict):
+                write_bench_ab_status(
+                    self.data_root,
+                    {
+                        "active": False,
+                        "state": "failed",
+                        "message": reason_cannot,
+                        "expiresEpoch": time.time() + 15.0,
+                    },
+                )
+                return {"ok": False, "error": "NO_TUNED_OFFSETS", "message": reason_cannot}
+
             self.state = loaded
-            dur = float(self.prof["benchSec"])
+            pin_to_housekeeping_cpu()
+            self._clear_stale_control_cmd()
+            if self.watchdog:
+                self.watchdog.arm()
 
-            self.backend.reset_co()
-            stock_ac = self.backend.bench(all_cores=True, duration_sec=dur)
-            stock_sc = self.backend.bench(core=0, all_cores=False, duration_sec=dur)
+            co_list = extract_final_co_list(self.state)
+            co_map = {i: int(v) for i, v in enumerate(co_list)}
+            cs_obj = self.state.get("curveShaper") or {}
+            cs_spec = (
+                normalize_curve_shaper_spec(str(cs_obj.get("spec") or ""))
+                if (cs_obj.get("tuned") or cs_obj.get("spec"))
+                else ""
+            )
+            top_core = select_top_boost_core(self.state)
+            top_cppc = int(((self.state.get("cores") or {}).get(str(top_core)) or {}).get("cppcPerfRank", 0))
 
-            co_map = {int(k): int(v["finalRecommendedCo"]) for k, v in self.state["cores"].items() if v.get("finalRecommendedCo") is not None}
-            if co_map:
+            saved_prof = str(self.state.get("profileName") or "")
+            if self.profile_name == "SelfTest" or saved_prof == "SelfTest":
+                dur = float(PROFILES["SelfTest"]["benchSec"])
+            else:
+                prof_src = PROFILES.get(saved_prof) or self.prof
+                dur = max(3.0, float(prof_src["benchSec"]))
+
+            def _pub_ab(step: int, pct: int, label: str) -> Optional[Dict[str, Any]]:
+                cmd = read_control_command(self.data_root)
+                if cmd and str(cmd.get("action", "")).lower() in ("pause", "stop", "abort"):
+                    clear_control_commands(self.data_root)
+                    write_bench_ab_status(
+                        self.data_root,
+                        {
+                            "active": False,
+                            "state": "cancelled",
+                            "percent": 0,
+                            "stageLabel": "A/B Benchmark cancelled (SMU reset to CO=0).",
+                            "message": "A/B Benchmark cancelled (SMU reset to CO=0).",
+                            "expiresEpoch": time.time() + 15.0,
+                        },
+                    )
+                    return {"ok": False, "error": "CANCELLED", "message": "A/B Benchmark cancelled."}
+                write_bench_ab_status(
+                    self.data_root,
+                    {
+                        "active": True,
+                        "state": "running",
+                        "step": step,
+                        "totalSteps": 4,
+                        "percent": pct,
+                        "stageLabel": label,
+                        "topCore": top_core,
+                        "csSpec": cs_spec,
+                        "expiresEpoch": time.time() + max(90.0, dur * 4.0),
+                    },
+                )
+                return None
+
+            try:
+                self.backend.platform_tune(vcache_mode="frequency")
+                hw_info = self.backend.info()
+                if isinstance(hw_info, dict) and isinstance(hw_info.get("platform"), dict):
+                    self.state.setdefault("hardware", {})["platform"] = dict(hw_info["platform"])
+                self._sync_backend_topology()
+
+                # Step 1/4: Stock (CO=0, CS=0) All-Core
+                cancel = _pub_ab(1, 15, "Step 1/4: Benchmarking Stock (CO=0) All-Core...")
+                if cancel is not None:
+                    return cancel
+                self.backend.reset_co()
+                self.backend.reset_cs()
+                stock_ac = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
+
+                # Step 2/4: Stock (CO=0, CS=0) Top Single-Core
+                cancel = _pub_ab(2, 40, f"Step 2/4: Benchmarking Stock (CO=0) Single-Core (Core {top_core}, CPPC {top_cppc})...")
+                if cancel is not None:
+                    return cancel
+                stock_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                stock_sc["core"] = top_core
+
+                # Step 3/4: Tuned (CO + Zen 5 Curve Shaper) All-Core
+                cs_tag = " + CS" if cs_spec else ""
+                cancel = _pub_ab(3, 65, f"Step 3/4: Benchmarking Tuned CO{cs_tag} All-Core...")
+                if cancel is not None:
+                    return cancel
                 self.backend.set_co_map(co_map)
-            tuned_ac = self.backend.bench(all_cores=True, duration_sec=dur)
-            tuned_sc = self.backend.bench(core=0, all_cores=False, duration_sec=dur)
-            self.backend.reset_co()
+                if cs_spec:
+                    self.backend.set_cs(cs_spec)
+                else:
+                    self.backend.reset_cs()
+                tuned_ac = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
 
-            self.state["baseline"] = {"allCoreBench": stock_ac, "singleCoreBench": stock_sc}
-            self.state["finalBench"] = {"allCoreBench": tuned_ac, "singleCoreBench": tuned_sc}
-            self.state["exports"] = export_all_usb_artifacts(self.data_root, self.state)
+                # Step 4/4: Tuned Top Single-Core
+                cancel = _pub_ab(
+                    4,
+                    88,
+                    f"Step 4/4: Benchmarking Tuned Single-Core (Core {top_core}, CO {co_map[top_core]:+d}{cs_tag})...",
+                )
+                if cancel is not None:
+                    return cancel
+                tuned_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                tuned_sc["core"] = top_core
+            finally:
+                try:
+                    self.backend.reset_co()
+                except Exception:
+                    pass
+                try:
+                    self.backend.reset_cs()
+                except Exception:
+                    pass
+                if self.watchdog:
+                    self.watchdog.disarm()
+
+            # Preserve baseline.ramGatePassed and all existing perCoreBench entries (Windows ReportGenerator parity!)
+            prev_base = dict(self.state.get("baseline") or {})
+            prev_base_pc = dict(prev_base.get("perCoreBench") or {})
+            prev_base_pc[str(top_core)] = stock_sc
+            prev_base["allCoreBench"] = stock_ac
+            prev_base["singleCoreBench"] = stock_sc
+            prev_base["perCoreBench"] = prev_base_pc
+            prev_base["topBoostCore"] = top_core
+            self.state["baseline"] = prev_base
+
+            prev_fin = dict(self.state.get("finalBench") or {})
+            prev_fin_pc = dict(prev_fin.get("perCoreBench") or {})
+            prev_fin_pc[str(top_core)] = tuned_sc
+            prev_fin["allCoreBench"] = tuned_ac
+            prev_fin["singleCoreBench"] = tuned_sc
+            prev_fin["perCoreBench"] = prev_fin_pc
+            prev_fin["topBoostCore"] = top_core
+            prev_fin["appliedCurveShaperSpec"] = cs_spec
+            prev_fin["benchmarkedUtc"] = utc_now_iso()
+            self.state["finalBench"] = prev_fin
+
+            ab_sum = compute_ab_summary(self.state)
+            self.state["abSummary"] = ab_sum
+
+            prev_cloud = str((self.state.get("exports") or {}).get("cloudShareCode") or "").strip()
+            exports = export_all_usb_artifacts(self.data_root, self.state, share_code=prev_cloud)
+            if prev_cloud:
+                exports["cloudShareCode"] = prev_cloud
+            self.state["exports"] = exports
             self.save_state()
-            return {"ok": True, "stock": self.state["baseline"], "tuned": self.state["finalBench"]}
+
+            write_bench_ab_status(
+                self.data_root,
+                {
+                    "active": False,
+                    "state": "completed",
+                    "step": 4,
+                    "totalSteps": 4,
+                    "percent": 100,
+                    "stageLabel": "A/B Benchmark complete — Stock vs. Tuned comparison updated.",
+                    "message": "A/B Benchmark complete — Stock vs. Tuned comparison updated.",
+                    "topCore": top_core,
+                    "csSpec": cs_spec,
+                    "expiresEpoch": time.time() + 20.0,
+                },
+            )
+            self.log(
+                f"A/B Benchmark complete (topCore=C{top_core}, cs='{cs_spec or 'none'}'): "
+                f"All-Core {(ab_sum or {}).get('allCoreDeltaPct', 0.0):+.2f}%, "
+                f"Clock {(ab_sum or {}).get('effMhzDelta', 0.0):+.0f} MHz, "
+                f"Temp {(ab_sum or {}).get('tempDeltaC', 0.0):+.1f}C"
+            )
+            return {
+                "ok": True,
+                "abSummary": ab_sum,
+                "stock": self.state["baseline"],
+                "tuned": self.state["finalBench"],
+            }
+        except Exception as exc:
+            write_bench_ab_status(
+                self.data_root,
+                {
+                    "active": False,
+                    "state": "failed",
+                    "message": f"A/B Benchmark failed: {exc}",
+                    "expiresEpoch": time.time() + 15.0,
+                },
+            )
+            return {"ok": False, "error": "BENCH_AB_FAILED", "message": str(exc)}
         finally:
             self.run_lock.release()
 
@@ -1813,6 +1999,7 @@ class UndervoltyOrchestrator:
         pin_to_housekeeping_cpu()
         self._clear_stale_control_cmd()
         clear_auto_resume_status(self.data_root)
+        clear_bench_ab_status(self.data_root)
         if self.watchdog:
             self.watchdog.arm()
 
@@ -1945,16 +2132,22 @@ class UndervoltyOrchestrator:
                 )
 
         dur = float(self.prof["benchSec"])
-        all_core = self.backend.bench(all_cores=True, duration_sec=dur)
+        top_core = select_top_boost_core(self.state)
+        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
         per_core: Dict[str, Any] = {}
         for k in sorted(self.state["cores"].keys(), key=int):
             self.check_control_commands()
-            per_core[k] = self.backend.bench(core=int(k), all_cores=False, duration_sec=max(0.25, dur * 0.6))
+            pc_dur = dur if int(k) == top_core else max(0.25, dur * 0.5)
+            per_core[k] = self.backend.bench(core=int(k), all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
 
+        single_core = dict(per_core.get(str(top_core)) or {})
+        single_core["core"] = top_core
         self.state["baseline"] = {
             "ramGatePassed": True,
             "allCoreBench": all_core,
+            "singleCoreBench": single_core,
             "perCoreBench": per_core,
+            "topBoostCore": top_core,
         }
         self._set_progress("Phase1_PboEnvelope", 12.0, "Phase 0 complete; entering PBO Envelope characterization")
 
@@ -3265,26 +3458,39 @@ class UndervoltyOrchestrator:
         self._set_progress("Phase7_FinalBenchmarkAndReport", 96.0, "Phase 7: Final A/B Benchmark & Exporting USB Artifacts")
 
     def _phase7_final_benchmark_and_export(self) -> None:
+        clear_bench_ab_status(self.data_root)
         cores = self.state["cores"]
         co_map = {int(cid): int(c["finalRecommendedCo"]) for cid, c in cores.items()}
-        cs_spec = self.state.get("curveShaper", {}).get("spec", "")
+        cs_obj = self.state.get("curveShaper") or {}
+        cs_spec = normalize_curve_shaper_spec(str(cs_obj.get("spec") or "")) if cs_obj.get("tuned") else ""
+        top_core = select_top_boost_core(self.state)
 
         self.backend.set_co_map(co_map)
         if cs_spec:
             self.backend.set_cs(cs_spec)
+        else:
+            self.backend.reset_cs()
 
         dur = float(self.prof["benchSec"])
-        all_core = self.backend.bench(all_cores=True, duration_sec=dur)
+        all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
         per_core: Dict[str, Any] = {}
         for cid in sorted(cores.keys(), key=int):
-            per_core[cid] = self.backend.bench(core=int(cid), all_cores=False, duration_sec=max(0.25, dur * 0.5))
+            pc_dur = dur if int(cid) == top_core else max(0.25, dur * 0.5)
+            per_core[cid] = self.backend.bench(core=int(cid), all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
 
+        single_core = dict(per_core.get(str(top_core)) or {})
+        single_core["core"] = top_core
         self.state["finalBench"] = {
             "allCoreBench": all_core,
+            "singleCoreBench": single_core,
             "perCoreBench": per_core,
+            "topBoostCore": top_core,
+            "appliedCurveShaperSpec": cs_spec,
+            "benchmarkedUtc": utc_now_iso(),
         }
         self.state["status"] = "COMPLETED"
         self.state["completedUtc"] = utc_now_iso()
+        self.state["abSummary"] = compute_ab_summary(self.state)
         final_elapsed = self._current_elapsed_sec()
         self.state["elapsedSeconds"] = final_elapsed
         self.state["progress"] = {
@@ -3343,7 +3549,7 @@ def main() -> int:
     if args.benchmark_ab_only:
         res = orch.run_benchmark_ab_only()
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if res.get("ok") else 1
 
     if args.boot_auto_resume:
         st_auto = orch.run_boot_auto_resume(delay_sec=args.delay_sec)

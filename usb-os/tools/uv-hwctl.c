@@ -1629,33 +1629,129 @@ static int cmd_bench(int fd, int argc, char **argv)
 		pthread_create(&tids[t], NULL, bench_worker_fn, &wargs[t]);
 	}
 
-	/* Mid-run Ring-0 IRQ-disabled micro-stretch & thermal sample (nanosleep avoids usleep >=1s UB) */
-	sleep_ms((uint64_t)(dur_sec * 400.0));
-	struct uv_stretch_req st_req;
-	struct uv_thermal_sample thm;
-	memset(&st_req, 0, sizeof(st_req));
-	memset(&thm, 0, sizeof(thm));
-	bool got_stretch = false;
-	if (fd >= 0) {
-		st_req.cpu = cpus[0];
-		st_req.window_us = 250;
-		st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
-		got_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
-		/* Retry once after 20 ms if a transient FID step / SMI caused stretch_ppm < 996500 */
-		if (got_stretch && st_req.stretch_ppm < 996500U) {
-			struct uv_stretch_req st_retry;
+	/* Mid-run Ring-0 IRQ-disabled micro-stretch & multi-poll peak thermal sample */
+	uint64_t warm_ms = (uint64_t)(dur_sec * 350.0);
+	if (warm_ms > 500ULL) warm_ms = 500ULL;
+	sleep_ms(warm_ms);
 
-			sleep_ms(20);
-			memset(&st_retry, 0, sizeof(st_retry));
-			st_retry.cpu = cpus[0];
-			st_retry.window_us = 250;
-			st_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
-			if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_retry) == 0 && st_retry.status == 0) {
-				if (st_retry.stretch_ppm > st_req.stretch_ppm)
-					st_req = st_retry;
+	bool got_stretch = false;
+	double eff_mhz_out = 0.0;
+	double rep_mhz_out = 0.0;
+	uint32_t sppm_out = 1000000U;
+
+	if (fd >= 0) {
+		if (!all_cores && !subset_mode) {
+			struct uv_stretch_req st_req;
+
+			memset(&st_req, 0, sizeof(st_req));
+			st_req.cpu = cpus[0];
+			st_req.window_us = 250;
+			st_req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+			got_stretch = (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_req) == 0 && st_req.status == 0);
+			/* Retry once after 20 ms if a transient FID step / SMI caused stretch_ppm < 996500 */
+			if (got_stretch && st_req.stretch_ppm < 996500U) {
+				struct uv_stretch_req st_retry;
+
+				sleep_ms(20);
+				memset(&st_retry, 0, sizeof(st_retry));
+				st_retry.cpu = cpus[0];
+				st_retry.window_us = 250;
+				st_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+				if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &st_retry) == 0 && st_retry.status == 0) {
+					if (st_retry.stretch_ppm > st_req.stretch_ppm)
+						st_req = st_retry;
+				}
+			}
+			if (got_stretch) {
+				eff_mhz_out = st_req.effective_khz / 1000.0;
+				rep_mhz_out = st_req.reported_khz / 1000.0;
+				sppm_out = st_req.stretch_ppm;
+			}
+		} else {
+			/* Multi-core / all-core: average effective clock across unique benchmarked cores (both CCD0 & CCD1!) */
+			uint32_t sample_cpus[64];
+			int seen_cores[64];
+			uint32_t sample_cnt = 0;
+
+			for (uint32_t t = 0; t < nthreads && sample_cnt < 64U; t++) {
+				int cid = core_for_thread[t];
+				bool dup = false;
+
+				for (uint32_t j = 0; j < sample_cnt; j++) {
+					if ((cid >= 0 && seen_cores[j] == cid) || (cid < 0 && sample_cpus[j] == cpus[t])) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					sample_cpus[sample_cnt] = cpus[t];
+					seen_cores[sample_cnt] = cid;
+					sample_cnt++;
+				}
+			}
+
+			uint64_t sum_eff_khz = 0, sum_rep_khz = 0, sum_sppm = 0;
+			uint32_t valid_cnt = 0;
+			uint32_t win_us = (sample_cnt > 1U) ? 120U : 250U;
+
+			for (uint32_t s = 0; s < sample_cnt; s++) {
+				struct uv_stretch_req cur;
+
+				memset(&cur, 0, sizeof(cur));
+				cur.cpu = sample_cpus[s];
+				cur.window_us = win_us;
+				cur.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+				if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &cur) == 0 && cur.status == 0) {
+					if (sample_cnt <= 4U && cur.stretch_ppm < 996500U) {
+						struct uv_stretch_req cur_retry;
+
+						sleep_ms(20);
+						memset(&cur_retry, 0, sizeof(cur_retry));
+						cur_retry.cpu = sample_cpus[s];
+						cur_retry.window_us = win_us;
+						cur_retry.flags = UV_STRETCH_FLAG_IRQ_DISABLED | UV_STRETCH_FLAG_WITH_LOAD;
+						if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &cur_retry) == 0 &&
+						    cur_retry.status == 0 &&
+						    cur_retry.stretch_ppm > cur.stretch_ppm)
+							cur = cur_retry;
+					}
+					sum_eff_khz += (uint64_t)cur.effective_khz;
+					sum_rep_khz += (uint64_t)cur.reported_khz;
+					sum_sppm += (uint64_t)cur.stretch_ppm;
+					valid_cnt++;
+				}
+			}
+			if (valid_cnt > 0U) {
+				got_stretch = true;
+				eff_mhz_out = ((double)sum_eff_khz / (double)valid_cnt) / 1000.0;
+				rep_mhz_out = ((double)sum_rep_khz / (double)valid_cnt) / 1000.0;
+				sppm_out = (uint32_t)(sum_sppm / (uint64_t)valid_cnt);
 			}
 		}
-		ioctl(fd, UV_IOC_READ_THERMAL, &thm);
+	}
+
+	/* Poll thermal across the active load window (up to ~88% of dur_sec) to capture true peakTempC */
+	int32_t max_tctl_mc = 0;
+	uint64_t poll_end_ns = (uint64_t)(dur_sec * 0.88 * 1e9);
+	for (;;) {
+		int32_t raw_mc = 0;
+		if (fd >= 0) {
+			struct uv_thermal_sample thm;
+
+			memset(&thm, 0, sizeof(thm));
+			if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) == 0)
+				raw_mc = thm.tctl_mc;
+		}
+		int32_t cur_mc = resolve_tctl_mc_with_hwmon_fallback(raw_mc);
+		if (cur_mc > 0 && cur_mc <= 135000 && cur_mc > max_tctl_mc)
+			max_tctl_mc = cur_mc;
+
+		uint64_t el_ns = now_mono_ns() - t_start;
+		if (el_ns + 15000000ULL >= poll_end_ns)
+			break;
+		uint64_t rem_ms = (poll_end_ns - el_ns) / 1000000ULL;
+		uint64_t nap_ms = rem_ms > 120ULL ? 120ULL : (rem_ms > 10ULL ? rem_ms - 10ULL : 10ULL);
+		sleep_ms(nap_ms);
 	}
 
 	uint64_t total_ops = 0;
@@ -1692,8 +1788,6 @@ static int cmd_bench(int fd, int argc, char **argv)
 	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
 	bool passed = all_ok && (new_smca == 0U);
 
-	int32_t eff_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(thm.tctl_mc);
-
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
 	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
 	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
@@ -1703,11 +1797,11 @@ static int cmd_bench(int fd, int argc, char **argv)
 	       (all_cores || subset_mode) ? -1 : core, nthreads,
 	       elapsed_sec, total_ops / elapsed_sec, (total_ops / elapsed_sec) / (double)nthreads,
 	       got_stretch ? "true" : "false",
-	       got_stretch ? (st_req.effective_khz / 1000.0) : 0.0,
-	       got_stretch ? (st_req.reported_khz / 1000.0) : 0.0,
-	       got_stretch ? (st_req.stretch_ppm / 1000000.0) : 1.0,
-	       got_stretch ? st_req.stretch_ppm : 1000000U,
-	       eff_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
+	       eff_mhz_out,
+	       rep_mhz_out,
+	       got_stretch ? (sppm_out / 1000000.0) : 1.0,
+	       got_stretch ? sppm_out : 1000000U,
+	       max_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
 	if (failed_core_cnt == 1U)
 		printf(",\"failingCoreHint\":%d", failed_cores[0]);
 	if (failed_core_cnt > 0U) {
