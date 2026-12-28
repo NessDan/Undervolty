@@ -107,8 +107,14 @@ static inline int uv_wrmsr64_safe(u32 msr, u64 val)
 #ifndef MSR_AMD_CPPC_CAP1
 #define MSR_AMD_CPPC_CAP1        0xC00102B0U
 #endif
+#ifndef MSR_AMD_CPPC_ENABLE
+#define MSR_AMD_CPPC_ENABLE      0xC00102B1U
+#endif
+#ifndef MSR_AMD_CPPC_REQ
+#define MSR_AMD_CPPC_REQ         0xC00102B3U
+#endif
 #ifndef MSR_AMD_CPPC_PERF_RANK
-#define MSR_AMD_CPPC_PERF_RANK   0xC00102B3U
+#define MSR_AMD_CPPC_PERF_RANK   MSR_AMD_CPPC_REQ
 #endif
 #ifndef MSR_AMD_HW_PSTATE_STATUS
 #define MSR_AMD_HW_PSTATE_STATUS 0xC0010293U
@@ -218,6 +224,7 @@ struct uv_driver_ctx {
 	u32 sim_tctl_c;
 	u32 sim_scalar_x100;
 	u32 sim_injected_smca_bank;
+	u32 sim_cppc_max_perf;
 };
 
 static struct uv_driver_ctx *g_ctx;
@@ -429,6 +436,7 @@ static void detect_smu_platform(struct uv_driver_ctx *ctx)
 		ctx->sim_edc_a = 225U;
 		ctx->sim_tctl_c = sim_zen4 ? 89U : 95U;
 		ctx->sim_scalar_x100 = 100U;
+		ctx->sim_cppc_max_perf = 236U;
 		return;
 	}
 
@@ -875,10 +883,11 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 
 		/*
 		 * Resolve per-core CPPC HighestPerformance rank across all AM5 firmware modes:
-		 * 1. MSR 0xC00102B3[7:0] (AMD SMU perf rank, matches ZenStates-Core / Windows)
-		 * 2. MSR 0xC00102B0[31:24] (CPPC_CAP1 HighestPerformance)
+		 * 1. MSR_AMD_CPPC_CAP1[31:24] (0xC00102B0 — architectural read-only HighestPerformance;
+		 *    stays accurate even after MSR_AMD_CPPC_REQ.Max_Perf = 0xFF boost unlock!)
+		 * 2. MSR_AMD_CPPC_REQ[7:0] (0xC00102B3 — only if varying and not unlocked to 0xFF)
 		 * 3. RSMU 0x5C GetPerformanceData (args[0] = core index)
-		 * 4. Fallback to per-core max(0xC00102B3, CPPC_CAP1[31:24])
+		 * 4. Fallback to per-core CPPC_CAP1[31:24] (or 0xC00102B3 if CAP1 is zero)
 		 */
 		if (ctx->core_count > 0U) {
 			u32 min_b3 = 0xFFU, max_b3 = 0U;
@@ -896,13 +905,13 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 					max_cap1 = raw_cap1_hi[i];
 			}
 
-			if (ctx->core_count > 1U && max_b3 > min_b3 && min_b3 > 0U) {
-				for (i = 0; i < ctx->core_count; i++)
-					ctx->cores[i].cppc_highest_perf = raw_b3[i];
-				resolved = true;
-			} else if (ctx->core_count > 1U && max_cap1 > min_cap1 && min_cap1 > 0U) {
+			if (ctx->core_count > 1U && max_cap1 > min_cap1 && min_cap1 > 0U) {
 				for (i = 0; i < ctx->core_count; i++)
 					ctx->cores[i].cppc_highest_perf = raw_cap1_hi[i];
+				resolved = true;
+			} else if (ctx->core_count > 1U && max_b3 > min_b3 && min_b3 > 0U && max_b3 < 0xFFU) {
+				for (i = 0; i < ctx->core_count; i++)
+					ctx->cores[i].cppc_highest_perf = raw_b3[i];
 				resolved = true;
 			} else if (ctx->hw_ready && ctx->cfg.msg_get_perf_data) {
 				u32 min_smu = 0xFFU, max_smu = 0U;
@@ -927,7 +936,7 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 				}
 				if (all_ok &&
 				    ((ctx->core_count > 1U && max_smu > min_smu && min_smu > 0U) ||
-				     max_smu > max_t(u32, max_b3, max_cap1))) {
+				     max_smu > max_cap1)) {
 					for (i = 0; i < ctx->core_count; i++)
 						ctx->cores[i].cppc_highest_perf = smu_perf[i];
 					resolved = true;
@@ -937,7 +946,7 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 			if (!resolved) {
 				for (i = 0; i < ctx->core_count; i++)
 					ctx->cores[i].cppc_highest_perf =
-						max_t(u32, raw_b3[i], raw_cap1_hi[i]);
+						raw_cap1_hi[i] ? raw_cap1_hi[i] : raw_b3[i];
 			}
 		}
 
@@ -1538,6 +1547,138 @@ static int poll_all_smca(struct uv_driver_ctx *ctx, struct uv_smca_req *req)
 }
 
 /* --------------------------------------------------------------------------
+ * Ring-0 AMD CPPC Max_Perf Boost Unlock (MSR_AMD_CPPC_REQ[7:0] = 0xFF)
+ *
+ * Linux amd-pstate-epp clamps MSR_AMD_CPPC_REQ.Max_Perf to stock CPPC_CAP1
+ * HighestPerformance (e.g. 236 -> ~5,756 MHz on 9950X3D) instead of 0xFF,
+ * blocking BIOS PBO +200 MHz single-core boost (5,950 MHz on Windows).
+ * Asserting Max_Perf = 0xFF (preserving Min_Perf, Des_Perf, EPP) when
+ * fmaxMhz > amdPstateMaxMhz and CPU is not soft-clamped unlocks true FMax!
+ * -------------------------------------------------------------------------- */
+
+struct uv_cppc_boost_work {
+	u32 target_max_perf; /* 0 = query only; 1..255 = write Max_Perf */
+	u32 enabled;
+	u32 updated;
+	u32 readback_max_perf;
+};
+
+static void cppc_boost_on_cpu(void *info)
+{
+	struct uv_cppc_boost_work *w = info;
+	u64 en = 0, req = 0;
+
+	w->enabled = 0;
+	w->updated = 0;
+	w->readback_max_perf = 0;
+
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD)
+		return;
+	if (uv_rdmsr64_safe(MSR_AMD_CPPC_ENABLE, &en) != 0 || !(en & 1ULL))
+		return;
+	w->enabled = 1;
+
+	if (uv_rdmsr64_safe(MSR_AMD_CPPC_REQ, &req) != 0)
+		return;
+
+	if (w->target_max_perf >= 1U && w->target_max_perf <= 255U) {
+		u64 old_max = req & 0xFFULL;
+		u64 des = (req >> 16) & 0xFFULL;
+		u64 next = (req & ~0xFFULL) | (u64)(w->target_max_perf & 0xFFU);
+
+		/* In passive/guided performance mode where Des_Perf tracks Max_Perf, raise Des_Perf too */
+		if (des != 0ULL && des == old_max)
+			next = (next & ~(0xFFULL << 16)) | ((u64)(w->target_max_perf & 0xFFU) << 16);
+
+		if (next != req)
+			(void)uv_wrmsr64_safe(MSR_AMD_CPPC_REQ, next);
+
+		if (uv_rdmsr64_safe(MSR_AMD_CPPC_REQ, &req) == 0 &&
+		    (req & 0xFFULL) == (u64)(w->target_max_perf & 0xFFU))
+			w->updated = 1;
+	}
+
+	w->readback_max_perf = (u32)(req & 0xFFULL);
+}
+
+static long uv_handle_set_cppc_boost(struct uv_driver_ctx *ctx, void __user *argp)
+{
+	struct uv_cppc_boost_req req;
+	struct uv_cppc_boost_work work;
+	bool first_seen = false;
+	int cpu;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+
+	if (req.max_perf > 255U)
+		return -EINVAL;
+
+	req.updated_count = 0;
+	req.readback_max_perf = 0;
+	req.cppc_enabled = 0;
+	req.status = 0;
+
+	if (ctx->sim_active) {
+		mutex_lock(&ctx->lock);
+		req.cppc_enabled = 1U;
+		if (req.max_perf >= 1U) {
+			ctx->sim_cppc_max_perf = req.max_perf;
+			req.updated_count = (req.flags & UV_CPPC_FLAG_ALL_CPUS)
+				? max_t(u32, 1U, ctx->core_count * ctx->threads_per_core)
+				: 1U;
+		}
+		req.readback_max_perf = ctx->sim_cppc_max_perf;
+		mutex_unlock(&ctx->lock);
+		if (copy_to_user(argp, &req, sizeof(req)))
+			return -EFAULT;
+		return 0;
+	}
+
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD) {
+		req.status = (u32)(-EOPNOTSUPP);
+		if (copy_to_user(argp, &req, sizeof(req)))
+			return -EFAULT;
+		return -EOPNOTSUPP;
+	}
+
+	cpus_read_lock();
+	if (req.flags & UV_CPPC_FLAG_ALL_CPUS) {
+		for_each_online_cpu(cpu) {
+			memset(&work, 0, sizeof(work));
+			work.target_max_perf = req.max_perf;
+			if (smp_call_function_single(cpu, cppc_boost_on_cpu, &work, 1) != 0)
+				continue;
+			if (work.enabled)
+				req.cppc_enabled = 1U;
+			if (work.updated)
+				req.updated_count++;
+			if (!first_seen && work.enabled) {
+				req.readback_max_perf = work.readback_max_perf;
+				first_seen = true;
+			}
+		}
+	} else {
+		if (req.cpu >= nr_cpu_ids || !cpu_online((int)req.cpu)) {
+			cpus_read_unlock();
+			return -EINVAL;
+		}
+		memset(&work, 0, sizeof(work));
+		work.target_max_perf = req.max_perf;
+		if (smp_call_function_single((int)req.cpu, cppc_boost_on_cpu, &work, 1) == 0) {
+			req.cppc_enabled = work.enabled;
+			req.updated_count = work.updated;
+			req.readback_max_perf = work.readback_max_perf;
+		}
+	}
+	cpus_read_unlock();
+
+	if (copy_to_user(argp, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+/* --------------------------------------------------------------------------
  * IOCTL dispatch
  * -------------------------------------------------------------------------- */
 
@@ -2085,6 +2226,9 @@ static long uv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		return 0;
 	}
+
+	case UV_IOC_SET_CPPC_BOOST:
+		return uv_handle_set_cppc_boost(ctx, argp);
 
 	default:
 		return -ENOTTY;

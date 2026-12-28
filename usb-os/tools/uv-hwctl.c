@@ -216,8 +216,154 @@ static bool pin_thread_to_cpu(uint32_t os_cpu)
 }
 
 /* --------------------------------------------------------------------------
+ * AMD CPPC +200 MHz Boost Unlock (MSR_AMD_CPPC_REQ.Max_Perf = 0xFF) &
  * Per-core Soft-Landing Frequency Clamping across SMU CO transitions
  * -------------------------------------------------------------------------- */
+
+static long get_peak_amd_pstate_max_khz(const struct uv_topology_req *topo)
+{
+	long peak_khz = 0;
+
+	if (topo && topo->count > 0) {
+		for (uint32_t i = 0; i < topo->count && i < UV_MAX_CORES; i++) {
+			char fpath[160];
+			long f_pstate, f_info, f_best;
+
+			snprintf(fpath, sizeof(fpath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_max_freq",
+				 topo->cores[i].os_cpu_primary);
+			f_pstate = read_sysfs_long(fpath, 0);
+			snprintf(fpath, sizeof(fpath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
+				 topo->cores[i].os_cpu_primary);
+			f_info = read_sysfs_long(fpath, 0);
+			f_best = f_pstate > f_info ? f_pstate : f_info;
+			if (f_best > peak_khz)
+				peak_khz = f_best;
+		}
+	}
+	if (peak_khz == 0) {
+		long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+		if (ncpu <= 0)
+			ncpu = 1;
+		for (long c = 0; c < ncpu && c < 256; c++) {
+			char fpath[160];
+			long f_pstate, f_info, f_best;
+
+			snprintf(fpath, sizeof(fpath),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/amd_pstate_max_freq", c);
+			f_pstate = read_sysfs_long(fpath, 0);
+			snprintf(fpath, sizeof(fpath),
+				 "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+			f_info = read_sysfs_long(fpath, 0);
+			f_best = f_pstate > f_info ? f_pstate : f_info;
+			if (f_best > peak_khz)
+				peak_khz = f_best;
+		}
+	}
+	return peak_khz;
+}
+
+static bool is_cpu_soft_clamped(uint32_t os_cpu)
+{
+	char path[160];
+	long cur_max, info_max;
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", os_cpu);
+	cur_max = read_sysfs_long(path, -1);
+	if (cur_max <= 0)
+		return false;
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", os_cpu);
+	info_max = read_sysfs_long(path, -1);
+	if (info_max <= 0)
+		return false;
+
+	/* Allow 5 MHz sysfs rounding slack while catching any genuine soft-clamp (e.g. 3800 MHz < 5756 MHz) */
+	return (cur_max + 5000L) < info_max;
+}
+
+static bool should_unlock_cppc_boost(int fd, const struct uv_topology_req *topo,
+				     long *pstate_max_khz_out, uint32_t *fmax_mhz_out,
+				     bool *sim_mode_out)
+{
+	struct uv_hw_info info;
+	long pstate_max_khz;
+
+	if (pstate_max_khz_out) *pstate_max_khz_out = 0;
+	if (fmax_mhz_out) *fmax_mhz_out = 0;
+	if (sim_mode_out) *sim_mode_out = false;
+	if (fd < 0)
+		return false;
+
+	memset(&info, 0, sizeof(info));
+	if (ioctl(fd, UV_IOC_GET_INFO, &info) < 0)
+		return false;
+
+	pstate_max_khz = get_peak_amd_pstate_max_khz(topo);
+	if (pstate_max_khz_out) *pstate_max_khz_out = pstate_max_khz;
+	if (fmax_mhz_out) *fmax_mhz_out = info.fmax_mhz;
+	if (sim_mode_out) *sim_mode_out = (info.sim_mode != 0U);
+
+	if (info.sim_mode || info.fmax_mhz == 0U || pstate_max_khz <= 0L)
+		return false;
+
+	return ((long)info.fmax_mhz * 1000L) > pstate_max_khz;
+}
+
+static bool unlock_cppc_boost_for_cpu(int fd, uint32_t os_cpu,
+				      uint32_t *readback_out, bool *enabled_out)
+{
+	struct uv_cppc_boost_req req;
+
+	if (fd < 0 || is_cpu_soft_clamped(os_cpu))
+		return false;
+
+	memset(&req, 0, sizeof(req));
+	req.cpu = os_cpu;
+	req.max_perf = 0xFFU;
+	if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &req) < 0)
+		return false;
+
+	if (readback_out) *readback_out = req.readback_max_perf;
+	if (enabled_out) *enabled_out = (req.cppc_enabled != 0U);
+	return (req.cppc_enabled != 0U && req.readback_max_perf == 0xFFU);
+}
+
+static uint32_t unlock_cppc_boost_all_unclamped(int fd, uint32_t *readback_out, bool *enabled_out)
+{
+	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+	uint32_t unlocked_cnt = 0;
+	uint32_t last_rb = 0;
+	bool any_en = false;
+
+	if (fd < 0)
+		return 0;
+	if (ncpu <= 0)
+		ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	if (ncpu <= 0)
+		ncpu = 1;
+
+	for (long c = 0; c < ncpu && c < 512; c++) {
+		uint32_t rb = 0;
+		bool en = false;
+
+		if (unlock_cppc_boost_for_cpu(fd, (uint32_t)c, &rb, &en)) {
+			unlocked_cnt++;
+			last_rb = rb;
+		}
+		if (en) {
+			any_en = true;
+			if (last_rb == 0U)
+				last_rb = rb;
+		}
+	}
+	if (readback_out) *readback_out = last_rb;
+	if (enabled_out) *enabled_out = any_en;
+	return unlocked_cnt;
+}
 
 struct soft_clamp_saved {
 	uint32_t cpus[2];
@@ -275,7 +421,7 @@ static void soft_clamp_begin(const struct uv_core_desc *cd, long clamp_khz,
 		usleep(10000); /* 10 ms boost ramp-down */
 }
 
-static void soft_clamp_end(const struct soft_clamp_saved *sv)
+static void soft_clamp_end(int fd, const struct soft_clamp_saved *sv, bool unlock_cppc)
 {
 	char path[160], val[32];
 	int i;
@@ -289,6 +435,13 @@ static void soft_clamp_end(const struct soft_clamp_saved *sv)
 			 "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_max_freq", sv->cpus[i]);
 		snprintf(val, sizeof(val), "%ld", sv->saved_max_khz[i]);
 		write_sysfs_str(path, val);
+		/*
+		 * Writing scaling_max_freq causes amd-pstate-epp to rewrite MSR_AMD_CPPC_REQ.Max_Perf
+		 * back to stock CPPC_CAP1.HighestPerf (e.g. 236). Re-assert 0xFF immediately when
+		 * PBO fmaxMhz > amdPstateMaxMhz and this CPU is no longer soft-clamped!
+		 */
+		if (unlock_cppc && fd >= 0)
+			(void)unlock_cppc_boost_for_cpu(fd, sv->cpus[i], NULL, NULL);
 	}
 }
 
@@ -338,27 +491,7 @@ static int cmd_info(int fd)
 	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov, sizeof(gov));
 	read_sysfs_str("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", epp, sizeof(epp));
 	/* Scan all cores for peak amd_pstate_max_freq so Dual-CCD X3D reports CCD1's true +200 MHz boost */
-	pstate_max_khz = 0;
-	for (i = 0; i < topo.count; i++) {
-		char fpath[160];
-		long f_pstate, f_info, f_best;
-
-		snprintf(fpath, sizeof(fpath),
-			 "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_max_freq",
-			 topo.cores[i].os_cpu_primary);
-		f_pstate = read_sysfs_long(fpath, 0);
-		snprintf(fpath, sizeof(fpath),
-			 "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq",
-			 topo.cores[i].os_cpu_primary);
-		f_info = read_sysfs_long(fpath, 0);
-		f_best = f_pstate > f_info ? f_pstate : f_info;
-		if (f_best > pstate_max_khz)
-			pstate_max_khz = f_best;
-	}
-	if (pstate_max_khz == 0) {
-		pstate_max_khz = read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/amd_pstate_max_freq",
-						 read_sysfs_long("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 0));
-	}
+	pstate_max_khz = get_peak_amd_pstate_max_khz(&topo);
 	read_sysfs_str("/sys/devices/system/cpu/isolated", isol, sizeof(isol));
 	read_sysfs_str("/sys/devices/system/cpu/nohz_full", nohz, sizeof(nohz));
 	if (!strcmp(isol, "(null)") || !strcmp(isol, "none"))
@@ -367,6 +500,22 @@ static int cmd_info(int fd)
 		nohz[0] = '\0';
 	if (find_vcache_sysfs(vcache_path, sizeof(vcache_path)))
 		read_sysfs_str(vcache_path, vcache_mode, sizeof(vcache_mode));
+
+	struct uv_cppc_boost_req cppc_q;
+	uint32_t probe_cpu = 0;
+	uint32_t best_rank = 0;
+
+	memset(&cppc_q, 0, sizeof(cppc_q));
+	for (i = 0; i < topo.count && i < UV_MAX_CORES; i++) {
+		if (topo.cores[i].cppc_highest_perf >= best_rank) {
+			best_rank = topo.cores[i].cppc_highest_perf;
+			probe_cpu = topo.cores[i].os_cpu_primary;
+		}
+	}
+	cppc_q.cpu = probe_cpu;
+	cppc_q.max_perf = 0;
+	(void)ioctl(fd, UV_IOC_SET_CPPC_BOOST, &cppc_q);
+	bool cppc_unlocked = (cppc_q.cppc_enabled != 0U && cppc_q.readback_max_perf == 0xFFU);
 
 	for (i = 0; i < topo.count; i++) {
 		if (topo.cores[i].co_valid && topo.cores[i].co_offset != 0)
@@ -404,6 +553,9 @@ static int cmd_info(int fd)
 	printf(",\"nohzFullCpus\":"); json_print_escaped(nohz);
 	printf(",\"amd3dVcachePath\":"); json_print_escaped(vcache_path);
 	printf(",\"amd3dVcacheMode\":"); json_print_escaped(vcache_mode);
+	printf(",\"cppcEnabled\":%s,\"cppcMaxPerf\":%u,\"cppcBoostUnlocked\":%s",
+	       cppc_q.cppc_enabled ? "true" : "false", cppc_q.readback_max_perf,
+	       cppc_unlocked ? "true" : "false");
 	printf("},\"pbo\":{\"coMin\":%d,\"coMax\":%d,\"hasNonZeroCo\":%s,\"fmaxMhz\":%u,\"pboScalar\":%.2f,\"isExpoActive\":%s},",
 	       info.co_min, info.co_max, has_nonzero_co ? "true" : "false",
 	       info.fmax_mhz, info.pbo_scalar_x100 / 100.0,
@@ -536,7 +688,8 @@ static int cmd_get_co(int fd)
 
 static int apply_single_core_co(int fd, const struct uv_topology_req *topo,
 				uint32_t core_idx, int offset, bool verify,
-				long soft_clamp_khz, int *readback_out, uint32_t *status_out)
+				long soft_clamp_khz, bool unlock_cppc,
+				int *readback_out, uint32_t *status_out)
 {
 	struct uv_co_req req;
 	struct soft_clamp_saved sv;
@@ -558,7 +711,7 @@ static int apply_single_core_co(int fd, const struct uv_topology_req *topo,
 	rc = ioctl(fd, UV_IOC_SET_CO, &req);
 
 	if (sv.count > 0)
-		soft_clamp_end(&sv);
+		soft_clamp_end(fd, &sv, unlock_cppc);
 
 	if (readback_out) *readback_out = req.readback;
 	if (status_out) *status_out = req.smu_status;
@@ -590,6 +743,7 @@ static int cmd_set_co(int fd, int argc, char **argv)
 		printf("{\"ok\":false,\"error\":\"IOCTL_GET_TOPOLOGY\",\"errno\":%d}\n", errno);
 		return 1;
 	}
+	bool unlock_cppc = should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL);
 
 	if (has_all) {
 		struct uv_co_req req;
@@ -613,7 +767,7 @@ static int cmd_set_co(int fd, int argc, char **argv)
 
 		if (clamped_cnt > 0) {
 			for (uint32_t c = 0; c < topo.count && c < UV_MAX_CORES; c++)
-				soft_clamp_end(&clamps[c]);
+				soft_clamp_end(fd, &clamps[c], unlock_cppc);
 		}
 
 		if (rc_all < 0) {
@@ -651,7 +805,7 @@ static int cmd_set_co(int fd, int argc, char **argv)
 				break;
 			}
 			if (apply_single_core_co(fd, &topo, (uint32_t)c_idx, c_off, verify,
-						 soft_clamp_khz, &rb, &st) < 0) {
+						 soft_clamp_khz, unlock_cppc, &rb, &st) < 0) {
 				map_ok = false;
 				fail_core = c_idx;
 				fail_status = st;
@@ -694,7 +848,7 @@ static int cmd_set_co(int fd, int argc, char **argv)
 			return 2;
 		}
 		if (apply_single_core_co(fd, &topo, (uint32_t)core, offset, verify,
-					 soft_clamp_khz, &rb, &st) < 0) {
+					 soft_clamp_khz, unlock_cppc, &rb, &st) < 0) {
 			printf("{\"ok\":false,\"error\":\"SET_CO_FAILED\",\"core\":%d,\"offset\":%d,\"readback\":%d,\"smuStatus\":%u}\n",
 			       core, offset, rb, st);
 			return 2;
@@ -732,7 +886,8 @@ static int cmd_isolate_co(int fd, int argc, char **argv)
 		printf("{\"ok\":false,\"error\":\"INVALID_CORE\",\"core\":%d}\n", core);
 		return 2;
 	}
-	if (apply_single_core_co(fd, &topo, (uint32_t)core, offset, true, soft_clamp_khz, &rb, &st) < 0) {
+	bool unlock_cppc = should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL);
+	if (apply_single_core_co(fd, &topo, (uint32_t)core, offset, true, soft_clamp_khz, unlock_cppc, &rb, &st) < 0) {
 		printf("{\"ok\":false,\"error\":\"ISOLATE_CO_FAILED\",\"core\":%d,\"offset\":%d,\"smuStatus\":%u}\n",
 		       core, offset, st);
 		return 2;
@@ -905,6 +1060,10 @@ static int cmd_stretch(int fd, int argc, char **argv)
 
 	req.window_us = win_us;
 	req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | (with_load ? UV_STRETCH_FLAG_WITH_LOAD : 0U);
+
+	/* Ensure PBO +200 MHz CPPC Max_Perf=0xFF is active on this unclamped CPU before warming/sampling */
+	if (with_load && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL))
+		(void)unlock_cppc_boost_for_cpu(fd, req.cpu, NULL, NULL);
 
 	/*
 	 * Warm the target core in userspace (IRQs enabled) for ~6 ms so amd-pstate-epp,
@@ -1125,12 +1284,122 @@ static int cmd_platform_tune(int argc, char **argv)
 		read_sysfs_str(vcache_path, vcache_after, sizeof(vcache_after));
 	}
 
+	/* Unlock true +200 MHz PBO single-core boost on Linux amd-pstate-epp when fmaxMhz > amdPstateMaxMhz */
+	bool cppc_unlocked = false;
+	uint32_t cppc_unlocked_cpus = 0;
+	uint32_t cppc_max_perf = 0;
+	uint32_t fmax_mhz = 0;
+	long pstate_max_khz = 0;
+	int smu_fd = open(UV_SMU_DEVICE_PATH, O_RDWR);
+	if (smu_fd >= 0) {
+		struct uv_topology_req topo;
+
+		memset(&topo, 0, sizeof(topo));
+		(void)ioctl(smu_fd, UV_IOC_GET_TOPOLOGY, &topo);
+		if (should_unlock_cppc_boost(smu_fd, &topo, &pstate_max_khz, &fmax_mhz, NULL)) {
+			bool cppc_en = false;
+
+			cppc_unlocked_cpus = unlock_cppc_boost_all_unclamped(smu_fd, &cppc_max_perf, &cppc_en);
+			cppc_unlocked = (cppc_en && cppc_unlocked_cpus > 0U && cppc_max_perf == 0xFFU);
+		}
+		close(smu_fd);
+	}
+
 	printf("{\"ok\":true,\"onlineCpus\":%ld,\"tunedCpus\":%d,\"vcacheFound\":%s,"
 	       "\"vcacheBefore\":", online_cpus, tuned_cpus, vcache_path[0] ? "true" : "false");
 	json_print_escaped(vcache_before);
 	printf(",\"vcacheAfter\":");
 	json_print_escaped(vcache_after);
-	printf("}\n");
+	printf(",\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
+	       "\"cppcBoostUnlocked\":%s,\"cppcBoostCpus\":%u,\"cppcMaxPerf\":%u}\n",
+	       fmax_mhz, pstate_max_khz / 1000.0,
+	       cppc_unlocked ? "true" : "false", cppc_unlocked_cpus, cppc_max_perf);
+	return 0;
+}
+
+static int cmd_boost_unlock(int fd, int argc, char **argv)
+{
+	struct uv_topology_req topo;
+	int target_cpu = -1;
+	bool query_only = false;
+	bool force = false;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--cpu") && i + 1 < argc) target_cpu = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--query")) query_only = true;
+		else if (!strcmp(argv[i], "--force")) force = true;
+	}
+
+	memset(&topo, 0, sizeof(topo));
+	(void)ioctl(fd, UV_IOC_GET_TOPOLOGY, &topo);
+
+	long pstate_max_khz = 0;
+	uint32_t fmax_mhz = 0;
+	bool sim_mode = false;
+	bool needed = should_unlock_cppc_boost(fd, &topo, &pstate_max_khz, &fmax_mhz, &sim_mode);
+
+	if (query_only) {
+		struct uv_cppc_boost_req q;
+
+		memset(&q, 0, sizeof(q));
+		if (target_cpu >= 0)
+			q.cpu = (uint32_t)target_cpu;
+		else
+			q.flags = UV_CPPC_FLAG_ALL_CPUS;
+		q.max_perf = 0;
+		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &q) < 0) {
+			printf("{\"ok\":false,\"error\":\"CPPC_QUERY_FAILED\",\"errno\":%d}\n", errno);
+			return 2;
+		}
+		printf("{\"ok\":true,\"mode\":\"query\",\"simMode\":%s,\"needed\":%s,"
+		       "\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
+		       "\"cppcEnabled\":%s,\"maxPerf\":%u,\"boostUnlocked\":%s}\n",
+		       sim_mode ? "true" : "false", needed ? "true" : "false",
+		       fmax_mhz, pstate_max_khz / 1000.0,
+		       q.cppc_enabled ? "true" : "false", q.readback_max_perf,
+		       (q.cppc_enabled && q.readback_max_perf == 0xFFU) ? "true" : "false");
+		return 0;
+	}
+
+	if (!needed && !force && !sim_mode) {
+		printf("{\"ok\":true,\"unlocked\":false,\"reason\":\"NOT_NEEDED_AT_STOCK_FMAX\","
+		       "\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,\"updatedCpus\":0,\"maxPerf\":0}\n",
+		       fmax_mhz, pstate_max_khz / 1000.0);
+		return 0;
+	}
+
+	uint32_t updated = 0, rb = 0;
+	bool en = false;
+	if (target_cpu >= 0) {
+		if (is_cpu_soft_clamped((uint32_t)target_cpu)) {
+			printf("{\"ok\":true,\"unlocked\":false,\"reason\":\"CPU_SOFT_CLAMPED\","
+			       "\"cpu\":%d,\"updatedCpus\":0,\"maxPerf\":0}\n", target_cpu);
+			return 0;
+		}
+		if (unlock_cppc_boost_for_cpu(fd, (uint32_t)target_cpu, &rb, &en))
+			updated = 1U;
+	} else if (sim_mode) {
+		struct uv_cppc_boost_req req;
+
+		memset(&req, 0, sizeof(req));
+		req.flags = UV_CPPC_FLAG_ALL_CPUS;
+		req.max_perf = 0xFFU;
+		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &req) == 0) {
+			updated = req.updated_count;
+			rb = req.readback_max_perf;
+			en = (req.cppc_enabled != 0U);
+		}
+	} else {
+		updated = unlock_cppc_boost_all_unclamped(fd, &rb, &en);
+	}
+
+	bool unlocked = (en && updated > 0U && rb == 0xFFU);
+	printf("{\"ok\":true,\"unlocked\":%s,\"simMode\":%s,\"fmaxMhz\":%u,\"amdPstateMaxMhz\":%.1f,"
+	       "\"cppcEnabled\":%s,\"updatedCpus\":%u,\"maxPerf\":%u}\n",
+	       unlocked ? "true" : "false", sim_mode ? "true" : "false",
+	       fmax_mhz, pstate_max_khz / 1000.0,
+	       en ? "true" : "false", updated, rb);
 	return 0;
 }
 
@@ -1249,6 +1518,10 @@ static int cmd_bench(int fd, int argc, char **argv)
 
 	pthread_t tids[128];
 	struct bench_worker_arg wargs[128];
+	if (fd >= 0 && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL)) {
+		for (uint32_t t = 0; t < nthreads; t++)
+			(void)unlock_cppc_boost_for_cpu(fd, cpus[t], NULL, NULL);
+	}
 	uint64_t t_start = now_mono_ns();
 
 	for (uint32_t t = 0; t < nthreads; t++) {
@@ -1496,7 +1769,7 @@ static int cmd_selftest(int fd, int argc, char **argv)
 		int rb = 0;
 		uint32_t smu_st = 0;
 
-		ok_write = (apply_single_core_co(fd, &topo, 0, orig, true, 0, &rb, &smu_st) == 0 && rb == orig);
+		ok_write = (apply_single_core_co(fd, &topo, 0, orig, true, 0, false, &rb, &smu_st) == 0 && rb == orig);
 	}
 
 	bool all_ok = ok_info && ok_topo && ok_stretch && ok_mwaitx && ok_smca && ok_write;
@@ -1754,7 +2027,7 @@ static void print_usage(void)
 	     "Commands:\n"
 	     "  info | get-co | set-co | isolate-co | reset-co\n"
 	     "  get-cs | set-cs | reset-cs | set-pbo\n"
-	     "  stretch | mwaitx-sweep | smca | telemetry\n"
+	     "  stretch | mwaitx-sweep | smca | telemetry | boost-unlock\n"
 	     "  platform-tune [--vcache-mode frequency|cache]\n"
 	     "  hold-c0 --cpus <csv|all> [--max-sec 0]\n"
 	     "  bench (--core L | --all-cores) [--duration-sec S] [--threads-per-core 1|2]\n"
@@ -1807,6 +2080,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "mwaitx-sweep")) rc = cmd_mwaitx_sweep(fd, argc - 2, argv + 2);
 	else if (!strcmp(argv[1], "smca"))       rc = cmd_smca(fd, argc - 2, argv + 2);
 	else if (!strcmp(argv[1], "telemetry"))  rc = cmd_telemetry(fd);
+	else if (!strcmp(argv[1], "boost-unlock")) rc = cmd_boost_unlock(fd, argc - 2, argv + 2);
 	else if (!strcmp(argv[1], "selftest"))   rc = cmd_selftest(fd, argc - 2, argv + 2);
 	else {
 		printf("{\"ok\":false,\"error\":\"UNKNOWN_COMMAND\",\"command\":");

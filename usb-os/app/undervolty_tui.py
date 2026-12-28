@@ -149,9 +149,10 @@ def render_dashboard_frame(
             f" {ANSI_YELLOW}  MSI/Gigabyte/ASRock: Set Secure Boot = Disabled -> F10 (re-enable after tuning).{ANSI_RESET}",
             "",
         ])
+    boost_tag = "  |  CPPC: 0xFF (+PBO)" if plat.get("cppcBoostUnlocked") else ""
     lines.extend([
         f" {ANSI_BOLD}CPU:{ANSI_RESET} {cpu.get('name', 'AMD Ryzen AM5')}  |  {cpu.get('archGeneration', 'AM5')}  |  FMax: {(hw_info.get('pbo') or {}).get('fmaxMhz', '--')} MHz",
-        f" {ANSI_BOLD}Platform:{ANSI_RESET} {plat.get('scalingDriver', 'amd-pstate')} ({plat.get('epp', 'perf')})  |  V-Cache: {plat.get('amd3dVcacheMode') or 'N/A'}  |  nohz_full: {nohz_disp}",
+        f" {ANSI_BOLD}Platform:{ANSI_RESET} {plat.get('scalingDriver', 'amd-pstate')} ({plat.get('epp', 'perf')})  |  V-Cache: {plat.get('amd3dVcacheMode') or 'N/A'}  |  nohz_full: {nohz_disp}{boost_tag}",
         f" {ANSI_BOLD}Thermal:{ANSI_RESET} Tctl={f'{tctl:.1f}C' if tctl is not None else '--'}  CCD0={f'{ccd0:.1f}C' if ccd0 is not None else '--'}  CCD1={f'{ccd1:.1f}C' if ccd1 is not None else '--'}  |  {ANSI_BOLD}SMCA:{ANSI_RESET} {(ANSI_GREEN + '0 clean' if smca_ev == 0 else ANSI_RED + str(smca_ev) + ' EVENTS')}{ANSI_RESET}",
         f" {ANSI_BOLD}Phone Web UI:{ANSI_RESET} {ANSI_GREEN + control_url + ANSI_RESET if control_url else ANSI_YELLOW + 'Offline (connect Ethernet or press [W] for Wi-Fi)' + ANSI_RESET}",
         "",

@@ -71,6 +71,9 @@
 #define UV_MBOX_RSMU           1U
 #define UV_MBOX_MP1            2U
 
+/* CPPC boost unlock flags */
+#define UV_CPPC_FLAG_ALL_CPUS  (1U << 0)
+
 struct uv_hw_info {
 	__u32 abi_version;
 	__u32 sim_mode;
@@ -250,6 +253,17 @@ struct uv_raw_smu_req {
 	__u32 reserved;
 };
 
+struct uv_cppc_boost_req {
+	__u32 cpu;               /* target OS CPU when UV_CPPC_FLAG_ALL_CPUS not set */
+	__u32 max_perf;          /* 0 = query only; 1..255 = assert Max_Perf (e.g. 0xFF) */
+	__u32 flags;
+	__u32 updated_count;     /* number of CPUs whose Max_Perf matched/updated */
+	__u32 readback_max_perf; /* readback MSR_AMD_CPPC_REQ[7:0] from first probed CPU */
+	__u32 cppc_enabled;      /* 1 if MSR_AMD_CPPC_ENABLE[0] == 1 */
+	__u32 status;
+	__u32 reserved;
+};
+
 #define UV_IOC_MAGIC          'U'
 #define UV_IOC_GET_INFO       _IOR(UV_IOC_MAGIC,  0x01, struct uv_hw_info)
 #define UV_IOC_GET_TOPOLOGY   _IOR(UV_IOC_MAGIC,  0x02, struct uv_topology_req)
@@ -264,5 +278,6 @@ struct uv_raw_smu_req {
 #define UV_IOC_MWAITX_SWEEP   _IOWR(UV_IOC_MAGIC, 0x0B, struct uv_mwaitx_req)
 #define UV_IOC_POLL_SMCA      _IOWR(UV_IOC_MAGIC, 0x0C, struct uv_smca_req)
 #define UV_IOC_RAW_SMU        _IOWR(UV_IOC_MAGIC, 0x0D, struct uv_raw_smu_req)
+#define UV_IOC_SET_CPPC_BOOST _IOWR(UV_IOC_MAGIC, 0x0E, struct uv_cppc_boost_req)
 
 #endif /* _UNDERVOLTY_SMU_UAPI_H */

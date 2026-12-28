@@ -118,6 +118,17 @@ def main() -> int:
     assert_true(int(smca_inj.get("eventCount", 0)) == 1 and smca_inj["events"][0]["bankName"] == "EX",
                 "Ring-0 SMCA #MC bank inspector decoded EX bank error & cleared")
 
+    # Verify Ring-0 CPPC Max_Perf=0xFF boost-unlock ioctl round-trip (query -> unlock -> info readback)
+    cppc_q = hw.boost_unlock(query=True)
+    assert_true(bool(cppc_q.get("ok")) and bool(cppc_q.get("cppcEnabled")),
+                f"Ring-0 CPPC boost query OK (maxPerf={cppc_q.get('maxPerf')})")
+    cppc_u = hw.boost_unlock()
+    assert_true(bool(cppc_u.get("ok")) and bool(cppc_u.get("unlocked")) and int(cppc_u.get("maxPerf", 0)) == 255,
+                f"Ring-0 CPPC Max_Perf=0xFF boost unlock OK ({json.dumps(cppc_u)})")
+    info_after_unlock = hw.info()
+    assert_true(bool((info_after_unlock.get("platform") or {}).get("cppcBoostUnlocked")),
+                "Ring-0 info confirms platform.cppcBoostUnlocked=true after boost-unlock")
+
     # Verify USB HID keyboard modules are present in RAM initramfs (prevents dead keyboards on bare metal!)
     kver = os.uname().release
     hid_found = any(
@@ -140,8 +151,12 @@ def main() -> int:
         assert_true(mp_chk.returncode == 0 and "Prime95" in mp_out,
                     f"Bundled mprime dynamic libs verified in RAM initramfs ({mp_out[:120]})")
     if os.path.isdir("/opt/undervolty/stressers/y-cruncher") and os.listdir("/opt/undervolty/stressers/y-cruncher"):
-        assert_true(bool(bundled_bins.get("ycruncher_kizuna")) and bool(bundled_bins.get("ycruncher_kagari")),
-                    f"Bundled AM5 y-cruncher binaries discovered ({bundled_bins.get('ycruncher_kizuna')}, {bundled_bins.get('ycruncher_kagari')})")
+        assert_true(
+            bool(bundled_bins.get("ycruncher_komari"))
+            and bool(bundled_bins.get("ycruncher_kizuna"))
+            and bool(bundled_bins.get("ycruncher_kagari")),
+            f"Bundled AM5 y-cruncher binaries discovered ({bundled_bins.get('ycruncher_komari')}, {bundled_bins.get('ycruncher_kizuna')}, {bundled_bins.get('ycruncher_kagari')})",
+        )
 
     # Verify uv-hwctl hold-c0 warm-handoff bridge lifecycle with --max-sec 0 (unlimited; no 180s premature death)
     # READY -> SIGUSR1 pause -> SIGUSR2 resume -> SIGTERM exit 0

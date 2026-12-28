@@ -731,6 +731,7 @@ async function poll() {{
     document.getElementById('cpuTitle').textContent = hw.cpuName || hw.name || 'AMD Ryzen AM5';
     document.getElementById('platLine').textContent =
       (pl.scalingDriver || 'amd-pstate') + ' • EPP=' + (pl.epp || 'perf') +
+      (pl.cppcBoostUnlocked ? ' • CPPC=0xFF' : '') +
       (pl.amd3dVcacheMode ? (' • V-Cache=' + pl.amd3dVcacheMode) : '') +
       (nohzStr ? (' • nohz_full=' + nohzStr) : (isolStr ? (' • isolcpus=' + isolStr) : ''));
 

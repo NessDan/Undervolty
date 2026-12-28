@@ -65,15 +65,19 @@ from undervolty_platform import (
     OrchestratorLock,
     SimHardwareBackend,
     YCRUNCHER_ERROR_RE,
+    attribute_smca_events,
     build_ycruncher_stress_cfg,
     clear_control_commands,
     clear_immutable_flag,
+    diff_smca_events,
     find_stress_binaries,
     get_all_online_cpus,
+    get_cpu_family,
     get_cpu_isa_flags,
     get_kernel_lockdown_mode,
     is_orchestrator_running,
     parse_cpulist,
+    parse_mprime_failing_core_hint,
     read_auto_resume_status,
     read_control_command,
     write_control_command,
@@ -2279,6 +2283,451 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                         p.stdout.close()
                     if p.stderr is not None:
                         p.stderr.close()
+
+    def test_cppc_boost_unlock_contracts_and_cap1_priority(self) -> None:
+        """Verify MSR_AMD_CPPC_REQ.Max_Perf=0xFF boost unlock, CAP1 priority over REQ, soft-clamp guard,
+        and TUI/Web telemetry reporting."""
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu_uapi.h"), encoding="utf-8") as uf:
+            uapi_h = uf.read()
+        self.assertIn("UV_IOC_SET_CPPC_BOOST", uapi_h)
+        self.assertIn("struct uv_cppc_boost_req", uapi_h)
+
+        with open(os.path.join(usb_os_root, "kmod", "undervolty_smu.c"), encoding="utf-8") as kf:
+            kmod_c = kf.read()
+        # CAP1[31:24] MUST be checked before REQ[7:0] so Max_Perf=0xFF never corrupts CPPC preferred rankings!
+        cap1_branch = kmod_c.index("max_cap1 > min_cap1 && min_cap1 > 0U")
+        b3_branch = kmod_c.index("max_b3 > min_b3 && min_b3 > 0U && max_b3 < 0xFFU")
+        self.assertLess(cap1_branch, b3_branch, "build_topology_locked must prefer CPPC_CAP1[31:24] over CPPC_REQ[7:0]!")
+        self.assertIn("MSR_AMD_CPPC_ENABLE", kmod_c)
+        self.assertIn("case UV_IOC_SET_CPPC_BOOST:", kmod_c)
+
+        with open(os.path.join(usb_os_root, "tools", "uv-hwctl.c"), encoding="utf-8") as cf:
+            hwctl_c = cf.read()
+        self.assertIn("should_unlock_cppc_boost", hwctl_c)
+        self.assertIn("is_cpu_soft_clamped", hwctl_c)
+        self.assertIn("unlock_cppc_boost_for_cpu(fd, sv->cpus[i]", hwctl_c, "soft_clamp_end must re-assert Max_Perf=0xFF!")
+        self.assertIn("cppcBoostUnlocked", hwctl_c)
+        self.assertIn("cmd_boost_unlock", hwctl_c)
+
+        # Verify TUI displays CPPC 0xFF indicator cleanly when unlocked
+        with tempfile.TemporaryDirectory(prefix="uv-test-cppc-tui-") as td:
+            sim = SimHardwareBackend(true_limits=[-30] * 4, hard_crash_core=-1)
+            info = sim.info()
+            info["platform"]["cppcBoostUnlocked"] = True
+            frame = render_dashboard_frame(td, info, {"tctlC": 55.0, "smcaEvents": 0}, None, 8484)
+            self.assertIn("CPPC: 0xFF", frame)
+
+    def test_phase2_zen5_komari_mprime_affinity_worker_hints_and_smca_attribution(self) -> None:
+        """Verify Zen 5 Komari AVX-512 in Phase 2, VT3-first config, mprime local.txt + EnableSetAffinity +
+        [Worker #k] parsing, SMCA overflow diffing/clearing, and core-private vs L3 vs uncore attribution."""
+        self.assertEqual(get_cpu_family("processor\t: 0\ncpu family\t: 26\n"), 26)
+        self.assertEqual(get_cpu_family("processor\t: 0\ncpu family\t: 25\n"), 25)
+
+        # 1. VT3 must be FIRST in Komari & Kizuna configs so even 6s Express/Phase 2 probes run VT3!
+        cfg_short = build_ycruncher_stress_cfg("ycruncher_komari", [8, 24], 6.0)
+        self.assertIn('"VT3"', cfg_short)
+        self.assertNotIn('"BKT"', cfg_short)
+        cfg_long = build_ycruncher_stress_cfg("ycruncher_kizuna", [8, 24], 40.0)
+        self.assertLess(cfg_long.index('"VT3"'), cfg_long.index('"BKT"'))
+
+        # 2. Phase 2 selects ycruncher_komari on Zen 5 and ycruncher_kizuna on Zen 4
+        seen_p2_zen5: list[str] = []
+        seen_p2_zen4: list[str] = []
+        for arch, log_list in (("Zen5", seen_p2_zen5), ("Zen4", seen_p2_zen4)):
+            with tempfile.TemporaryDirectory(prefix=f"uv-test-p2-{arch}-") as td:
+                class P2TrackSim(SimHardwareBackend):
+                    def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                        if core_index >= 0 and "ycruncher" in workload:
+                            log_list.append(workload)
+                        return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+                sim = P2TrackSim(true_limits=[-20, -20], arch_gen=arch, hard_crash_core=-1)
+                orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+                st = orch._init_fresh_state(sim.info())
+                st["baseline"] = {"ramGatePassed": True}
+                st["currentPhase"] = "Phase2_BinarySearch"
+                orch.state = st
+                orch._phase2_binary_search()
+        self.assertTrue(seen_p2_zen5 and all(w == "ycruncher_komari" for w in seen_p2_zen5), f"Zen 5 Phase 2 must use Komari: {seen_p2_zen5}")
+        self.assertTrue(seen_p2_zen4 and all(w == "ycruncher_kizuna" for w in seen_p2_zen4), f"Zen 4 Phase 2 must use Kizuna: {seen_p2_zen4}")
+
+        # 3. HardwareBackend Zen 5 selects 24-ZN5 ~ Komari for both komari & kizuna; Zen 4 selects 22-ZN4 ~ Kizuna
+        with tempfile.TemporaryDirectory(prefix="uv-test-kmr-sel-") as td:
+            bdir = os.path.join(td, "y-cruncher v0.8.7-static", "Binaries")
+            os.makedirs(bdir, exist_ok=True)
+            for name in ("24-ZN5 ~ Komari", "22-ZN4 ~ Kizuna", "19-ZN2 ~ Kagari"):
+                p = os.path.join(bdir, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+            found = find_stress_binaries(extra_dirs=[td])
+            picked: list[str] = []
+
+            class ArchStubBackend(HardwareBackend):
+                def __init__(self, arch_gen: str | None, flags: set[str]):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.allow_external_stressers = True
+                    self.cpu_flags = flags
+                    self.arch_gen = arch_gen
+                    self._cores_topology = {}
+                    self._os_cpu_to_core = {}
+                    self._threads_per_core = 2
+                    self.stress_bins = found
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0, "events": []}
+
+                def _run_linux_ycruncher(self, binary, *args, **kwargs):
+                    picked.append(os.path.basename(binary))
+                    return {"passed": True, "workload": "yc", "engine": "y-cruncher", "reason": "OK", "smcaNewErrors": 0}
+
+            ArchStubBackend("Zen5", {"avx2", "avx512f"}).run_workload("ycruncher_komari", [8, 24], 8, 1.0)
+            self.assertEqual(picked[-1], "24-ZN5 ~ Komari")
+            ArchStubBackend("Zen5", {"avx2", "avx512f"}).run_workload("ycruncher_kizuna", [8, 24], 8, 1.0)
+            self.assertEqual(picked[-1], "24-ZN5 ~ Komari")
+            ArchStubBackend("Zen4", {"avx2", "avx512f"}).run_workload("ycruncher_kizuna", [8, 24], 8, 1.0)
+            self.assertEqual(picked[-1], "22-ZN4 ~ Kizuna")
+            ArchStubBackend("Zen5", {"avx2"}).run_workload("ycruncher_komari", [8, 24], 8, 1.0)
+            self.assertEqual(picked[-1], "19-ZN2 ~ Kagari")
+
+        # 4. mprime local.txt / prime.txt config (EnableSetAffinity=0 single-core, 1 all-core) + [Worker #k] parsing
+        mp_stdout_all = (
+            "[Main thread Dec 28 03:00] Starting workers.\n"
+            "[Worker #9 Dec 28 03:00] Setting affinity to run worker on CPU core #9\n"
+            "[Worker #9 Dec 28 03:01] FATAL ERROR: Rounding was 0.5, expected less than 0.4\n"
+            "[Worker #9 Dec 28 03:01] Hardware failure detected, consult stress.txt file.\n"
+        )
+        self.assertEqual(
+            parse_mprime_failing_core_hint(mp_stdout_all, "", physical_cores=16, is_all_core=True),
+            8,
+            "Worker #9 mapped to CPU core #9 must attribute to logicalCore 8!",
+        )
+        # Subset run (EnableSetAffinity=0, 4 cores) must NOT guess a single worker index
+        self.assertIsNone(
+            parse_mprime_failing_core_hint(mp_stdout_all, "", physical_cores=16, is_all_core=False, target_cores=[8, 9, 10, 11])
+        )
+        # Single-core pinned run always attributes to that single core
+        self.assertEqual(
+            parse_mprime_failing_core_hint("FATAL ERROR: Rounding was 0.5\n", "", physical_cores=16, is_all_core=False, target_cores=[9]),
+            9,
+        )
+
+        # End-to-end mock mprime verifying local.txt EnableSetAffinity + Worker #k hint extraction + SMCA clear!
+        with tempfile.TemporaryDirectory(prefix="uv-test-mp-attr-") as td:
+            mp = os.path.join(td, "mprime")
+            cfg_dump = os.path.join(td, "cfg_dump.json")
+            with open(mp, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda s, fr: sys.exit(0))\n"
+                    "wdir = [a[2:] for a in sys.argv[1:] if a.startswith('-W')][0]\n"
+                    "data = {\n"
+                    "    'local': open(os.path.join(wdir, 'local.txt')).read(),\n"
+                    "    'prime': open(os.path.join(wdir, 'prime.txt')).read(),\n"
+                    "}\n"
+                    f"open({cfg_dump!r}, 'w').write(json.dumps(data))\n"
+                    "print('[Worker #9 Dec 28 03:00] Setting affinity to run worker on CPU core #9', flush=True)\n"
+                    "if 'EnableSetAffinity=1' in data['local']:\n"
+                    "    print('[Worker #9 Dec 28 03:00] FATAL ERROR: Rounding was 0.5, expected less than 0.4', flush=True)\n"
+                    "    open(os.path.join(wdir, 'results.txt'), 'w').write('FATAL ERROR: Rounding was 0.5\\n')\n"
+                    "    sys.exit(1)\n"
+                    "while True:\n"
+                    "    time.sleep(0.05)\n"
+                )
+            os.chmod(mp, 0o755)
+
+            topo16 = {
+                str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "osThreads": [i, i + 16]}
+                for i in range(16)
+            }
+
+            class MpStubBackend(HardwareBackend):
+                def __init__(self):
+                    self.hwctl_bin = "/bin/true"
+                    self.soft_clamp_khz = 0
+                    self.allow_external_stressers = True
+                    self.cpu_flags = {"avx2", "avx512f"}
+                    self.arch_gen = "Zen5"
+                    self.stress_bins = {"mprime": mp}
+                    self._cores_topology = {}
+                    self._os_cpu_to_core = {}
+                    self._threads_per_core = 2
+                    self.set_topology_cache(topo16, arch_gen="Zen5", threads_per_core=2)
+
+                def poll_smca(self, clear=False):
+                    return {"ok": True, "eventCount": 0, "events": []}
+
+                def telemetry(self):
+                    return {"ok": True, "tctlC": 62.0}
+
+            mb = MpStubBackend()
+            # All-core mprime_blend: EnableSetAffinity=1 -> Worker #9 failure attributes to Core 8!
+            r_all = mb.run_workload("mprime_blend", [], -1, 1.0, 90.0)
+            self.assertFalse(r_all["passed"])
+            self.assertEqual(r_all.get("failingCoreHint"), 8)
+            self.assertEqual(r_all.get("attributionSource"), "mprime_worker")
+            with open(cfg_dump, encoding="utf-8") as df:
+                dumped_all = json.loads(df.read())
+            self.assertIn("EnableSetAffinity=1", dumped_all["local"])
+            self.assertIn("AffinityVerbosityTorture=1", dumped_all["prime"])
+
+            # Single-core mprime_sse_huge: EnableSetAffinity=0, NumCPUs=1, CpuSupportsFMA3=0!
+            r_one = mb.run_workload("mprime_sse_huge", [0], 0, 0.5, 90.0)
+            self.assertTrue(r_one["passed"], f"Single-core mock mprime should pass: {r_one}")
+            with open(cfg_dump, encoding="utf-8") as df:
+                dumped_one = json.loads(df.read())
+            self.assertIn("EnableSetAffinity=0", dumped_one["local"])
+            self.assertIn("MinTortureFFT=4096", dumped_one["local"])
+            self.assertIn("CpuSupportsFMA3=0", dumped_one["local"])
+            self.assertIn("NumCPUs=1", dumped_one["prime"])
+
+        # 5. SMCA diffing (detects overflowing latched bank!), clearing, and core-private vs L3 vs uncore attribution
+        ev_pre = [{"cpu": 24, "bank": 5, "bankName": "EX", "hwid": "0x0B0", "status": "0x9C00400000050135", "addr": "0x0", "synd": "0x1", "uncorrected": False, "deferred": False}]
+        ev_overflow = [{"cpu": 24, "bank": 5, "bankName": "EX", "hwid": "0x0B0", "status": "0xDC00400000050135", "addr": "0x0", "synd": "0x2", "uncorrected": False, "deferred": False}]
+        diffed = diff_smca_events(ev_pre, ev_overflow)
+        self.assertEqual(len(diffed), 1, "Overflowing latched SMCA bank with changed status must be detected!")
+
+        # SMT sibling CPU 24 -> Core 8 (CCD 1)
+        attr_ex = attribute_smca_events(ev_overflow, topo16)
+        self.assertEqual(attr_ex["failingCoreHint"], 8)
+        self.assertEqual(attr_ex["attributedCcd"], 1)
+
+        # L3 bank on CPU 24 -> attributedCcd=1, failingCoreHint=None (never blames single core for shared L3!)
+        ev_l3 = [{"cpu": 24, "bank": 7, "bankName": "L3", "hwid": "0x0B0", "status": "0x9C00400000070108", "uncorrected": False}]
+        attr_l3 = attribute_smca_events(ev_l3, topo16)
+        self.assertIsNone(attr_l3["failingCoreHint"])
+        self.assertEqual(attr_l3["attributedCcd"], 1)
+
+        # Uncore UMC/CS/PIE/SMU bank on CPU 0 -> NEVER falsely blames Core 0!
+        ev_umc = [{"cpu": 0, "bank": 16, "bankName": "UMC", "hwid": "0x096", "status": "0x9C00400000000813", "uncorrected": False}]
+        attr_umc = attribute_smca_events(ev_umc, topo16)
+        self.assertIsNone(attr_umc["failingCoreHint"])
+        self.assertEqual(attr_umc["attributedCores"], [])
+        self.assertIsNone(attr_umc["attributedCcd"])
+
+        # Verify HardwareBackend._collect_new_smca clears SMCA banks after capturing new events
+        clear_calls: list[bool] = []
+        smca_state = {"ev": list(ev_overflow)}
+
+        class SmcaClearBackend(HardwareBackend):
+            def __init__(self):
+                self.hwctl_bin = "/bin/true"
+                self.soft_clamp_khz = 0
+                self._cores_topology = {}
+                self._os_cpu_to_core = {}
+                self._threads_per_core = 2
+                self.set_topology_cache(topo16)
+
+            def poll_smca(self, clear=False):
+                clear_calls.append(bool(clear))
+                out = {"ok": True, "eventCount": len(smca_state["ev"]), "events": list(smca_state["ev"])}
+                if clear:
+                    smca_state["ev"].clear()
+                return out
+
+        sb = SmcaClearBackend()
+        n_new, s_attr = sb._collect_new_smca(1, ev_pre)
+        self.assertEqual(n_new, 1)
+        self.assertEqual(s_attr["failingCoreHint"], 8)
+        self.assertIn(True, clear_calls, "poll_smca(clear=True) must clear latched SMCA banks after capture!")
+        self.assertEqual(smca_state["ev"], [])
+
+    def test_phase5_and_phase6_ccd_subset_rotation_and_bisect_preserves_strong_cores(self) -> None:
+        """Exact 16C Dual-CCD 9950X3D regression: unattributed all-core failures MUST bisect
+        CCD0(0..7) vs CCD1(8..15) -> 4 -> 2 -> 1 culprit core so ONLY weak Core 8 & Core 9 back off
+        while strong Cores 0..7 and 10..15 preserve their full -34..-38 depth!"""
+        # 1. Unattributed soft errors in Phase 5 & Phase 6 on 16-core Dual-CCD (Core 8=-20, Core 9=-24, rest=-38/-36)
+        with tempfile.TemporaryDirectory(prefix="uv-test-16c-bisect-") as td:
+            limits_9950 = [-38] * 8 + [-20, -24] + [-36] * 6
+            sim = SimHardwareBackend(
+                true_limits=limits_9950,
+                combined_penalty=[0] * 16,
+                dual_ccd=True,
+                hard_crash_core=-1,
+                unattributed_combined=True,
+                cs_med_limit=0,
+                cs_high_limit=0,
+                cs_max_limit=0,
+            )
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st = orch._init_fresh_state(sim.info())
+            st["baseline"] = {"ramGatePassed": True}
+            st["currentPhase"] = "Phase5_CombinedValidation"
+            st["safetyBufferCo"] = 2
+            for cid in st["cores"]:
+                st["cores"][cid]["phase2Done"] = True
+                st["cores"][cid]["phase3Done"] = True
+                st["cores"][cid]["phase4Done"] = True
+                st["cores"][cid]["deepIsolatedLimit"] = -36
+            orch.state = st
+            orch.save_state()
+
+            final_st = orch.run(fresh=False)
+            self.assertEqual(final_st["status"], "COMPLETED", f"16C bisect run failed: {final_st.get('abortReason')}")
+            cores_fin = final_st["cores"]
+            # Weak CCD1 cores 8 & 9 backed off precisely to their safe limits
+            self.assertEqual(cores_fin["8"]["combinedLimit"], -20)
+            self.assertEqual(cores_fin["8"]["finalRecommendedCo"], -18)
+            self.assertEqual(cores_fin["9"]["combinedLimit"], -24)
+            self.assertEqual(cores_fin["9"]["finalRecommendedCo"], -22)
+            # ALL 14 strong cores (CCD0 0..7 + CCD1 10..15) MUST keep full -36 combined / -34 final!
+            for strong_c in list(range(0, 8)) + list(range(10, 16)):
+                self.assertEqual(
+                    cores_fin[str(strong_c)]["combinedLimit"],
+                    -36,
+                    f"Strong Core {strong_c} was wrongly dragged off -36 by weak Core 8/9!",
+                )
+                self.assertEqual(cores_fin[str(strong_c)]["finalRecommendedCo"], -34)
+
+        # 2. Unattributed Phase 5 HARD CRASH -> reboot -> pendingBisect -> CCD1 hard crash -> 4 -> 2 -> Core 8 ONLY!
+        with tempfile.TemporaryDirectory(prefix="uv-test-16c-hc-bisect-") as td:
+            class Core8HardCrashBisectSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    # Core 8 hard-crashes whenever it is stressed at CO <= -36 (all-core OR CCD1 subset!),
+                    # and soft-fails at -36 on small <=4-core subsets so bisect finishes cleanly.
+                    c8_in_scope = (
+                        core_index == 8
+                        or (core_index < 0 and (not os_cpus or 16 in os_cpus or 17 in os_cpus))
+                    )
+                    if c8_in_scope and self.current_co.get(8, 0) <= -36:
+                        if core_index < 0 and (not os_cpus or len(os_cpus) >= 16):
+                            raise SystemError(f"SIM_HC_CORE8 wl={workload} ncpus={len(os_cpus)}")
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 72.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_hc = Core8HardCrashBisectSim(
+                true_limits=[-38] * 8 + [-34] + [-38] * 7,
+                combined_penalty=[0] * 16,
+                dual_ccd=True,
+                hard_crash_core=-1,
+                unattributed_combined=True,
+            )
+            o_hc = UndervoltyOrchestrator(data_root=td, backend=sim_hc, profile_name="SelfTest", use_watchdog=False)
+            st_hc = o_hc._init_fresh_state(sim_hc.info())
+            st_hc["baseline"] = {"ramGatePassed": True}
+            st_hc["currentPhase"] = "Phase5_CombinedValidation"
+            st_hc["safetyBufferCo"] = 2
+            st_hc["curveShaper"]["done"] = True
+            for cid in st_hc["cores"]:
+                st_hc["cores"][cid]["phase2Done"] = True
+                st_hc["cores"][cid]["phase3Done"] = True
+                st_hc["cores"][cid]["phase4Done"] = True
+                st_hc["cores"][cid]["deepIsolatedLimit"] = -36
+            o_hc.state = st_hc
+            o_hc.save_state()
+
+            # Boot 1: all-core combined hard-crashes because Core 8 is at -36
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim_hc, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            # Boot 2: arms pendingBisect -> CCD1 [8..15] hard-crashes -> narrows to [8..15] without touching CCD0!
+            with self.assertRaises(SystemError):
+                UndervoltyOrchestrator(data_root=td, backend=sim_hc, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            # Boot 3: narrows [8..15] -> [8..11] -> [8,9] -> [8] -> backs off ONLY Core 8 (-36 -> -34) -> COMPLETES!
+            fin_hc = UndervoltyOrchestrator(data_root=td, backend=sim_hc, profile_name="SelfTest", use_watchdog=False).run(fresh=False)
+            self.assertEqual(fin_hc["status"], "COMPLETED", f"Post-hard-crash bisect failed: {fin_hc.get('abortReason')}")
+            self.assertEqual(fin_hc["cores"]["8"]["combinedLimit"], -34)
+            for other_c in [i for i in range(16) if i != 8]:
+                self.assertEqual(
+                    fin_hc["cores"][str(other_c)]["combinedLimit"],
+                    -36,
+                    f"Innocent Core {other_c} was penalized during Core 8 hard-crash bisect!",
+                )
+
+        # 3. Boot-time SMCA event on SMT sibling CPU 17 (= Core 8 in SimHardwareBackend) blames ONLY Core 8!
+        with tempfile.TemporaryDirectory(prefix="uv-test-boot-smca-") as td:
+            class BootSmcaSim(SimHardwareBackend):
+                def __init__(self):
+                    super().__init__(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+                    self.boot_ev = [{"cpu": 17, "bank": 5, "bankName": "EX", "hwid": "0x0B0", "status": "0xBC00400000050135", "uncorrected": True}]
+
+                def poll_smca(self, clear=False):
+                    ev = list(self.boot_ev)
+                    if clear:
+                        self.boot_ev.clear()
+                    return {"ok": True, "banksScanned": 384, "eventCount": len(ev), "uncorrectedCount": len(ev), "correctedCount": 0, "events": ev}
+
+            sim_bs = BootSmcaSim()
+            o_bs = UndervoltyOrchestrator(data_root=td, backend=sim_bs, profile_name="SelfTest", use_watchdog=False)
+            st_bs = o_bs._init_fresh_state(sim_bs.info())
+            st_bs["baseline"] = {"ramGatePassed": True}
+            st_bs["currentPhase"] = "Phase6_LongSoak"
+            st_bs["safetyBufferCo"] = 2
+            st_bs["curveShaper"]["done"] = True
+            for cid in st_bs["cores"]:
+                st_bs["cores"][cid]["combinedLimit"] = -34
+                st_bs["cores"][cid]["discoveredFinalCo"] = -32
+                st_bs["cores"][cid]["finalRecommendedCo"] = -32
+            o_bs.state = st_bs
+            o_bs.save_state()
+            o_bs.write_precommit("Phase6_LongSoak", None, -32, "soak_block", {"coMap": {i: -32 for i in range(16)}})
+            o_bs._recover_from_precommit_crash()
+            self.assertEqual(o_bs.state["cores"]["8"]["finalRecommendedCo"], -31)
+            for other_c in [i for i in range(16) if i != 8]:
+                self.assertEqual(o_bs.state["cores"][str(other_c)]["finalRecommendedCo"], -32)
+
+        # 4. Phase 6 single-core mwaitx_pulse failure (even without failingCoreHint) blames ONLY pulse_core!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p6-pulse-attr-") as td:
+            pulse_failed_once = {"done": False}
+
+            class PulseCore0FailSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if workload == "mwaitx_pulse" and core_index == 0 and not pulse_failed_once["done"]:
+                        pulse_failed_once["done"] = True
+                        # Deliberately omit failingCoreHint to verify Phase 6 attributes r2 to pulse_core!
+                        return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 62.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_p = PulseCore0FailSim(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1)
+            o_p = UndervoltyOrchestrator(data_root=td, backend=sim_p, profile_name="SelfTest", use_watchdog=False)
+            st_p = o_p._init_fresh_state(sim_p.info())
+            st_p["baseline"] = {"ramGatePassed": True}
+            st_p["currentPhase"] = "Phase6_LongSoak"
+            st_p["safetyBufferCo"] = 2
+            st_p["curveShaper"]["done"] = True
+            for cid in st_p["cores"]:
+                st_p["cores"][cid]["combinedLimit"] = -34
+            o_p.state = st_p
+            o_p.save_state()
+            fin_p = o_p.run(fresh=False)
+            self.assertEqual(fin_p["status"], "COMPLETED")
+            self.assertEqual(fin_p["cores"]["0"]["finalRecommendedCo"], -31)
+            for other_c in range(1, 16):
+                self.assertEqual(fin_p["cores"][str(other_c)]["finalRecommendedCo"], -32)
+
+        # 5. Shared-CCD failure (CCD1 fails as an 8-core group, neither 4-core half fails alone) -> backs off ONLY CCD1!
+        with tempfile.TemporaryDirectory(prefix="uv-test-ccd1-group-") as td:
+            class Ccd1GroupDroopSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if core_index < 0:
+                        ccd1_threads = set(range(16, 32))
+                        all_ccd1_loaded = (not os_cpus) or ccd1_threads.issubset(set(os_cpus))
+                        if all_ccd1_loaded and min(self.current_co[c] for c in range(8, 16)) <= -36:
+                            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 74.0}
+                    return super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope=c0_scope)
+
+            sim_g = Ccd1GroupDroopSim(true_limits=[-38] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1, unattributed_combined=True)
+            o_g = UndervoltyOrchestrator(data_root=td, backend=sim_g, profile_name="SelfTest", use_watchdog=False)
+            st_g = o_g._init_fresh_state(sim_g.info())
+            st_g["baseline"] = {"ramGatePassed": True}
+            st_g["currentPhase"] = "Phase5_CombinedValidation"
+            st_g["safetyBufferCo"] = 2
+            st_g["curveShaper"]["done"] = True
+            for cid in st_g["cores"]:
+                st_g["cores"][cid]["phase2Done"] = True
+                st_g["cores"][cid]["phase3Done"] = True
+                st_g["cores"][cid]["phase4Done"] = True
+                st_g["cores"][cid]["deepIsolatedLimit"] = -36
+            o_g.state = st_g
+            o_g.save_state()
+            fin_g = o_g.run(fresh=False)
+            self.assertEqual(fin_g["status"], "COMPLETED")
+            for ccd0_c in range(0, 8):
+                self.assertEqual(fin_g["cores"][str(ccd0_c)]["combinedLimit"], -36, f"Innocent CCD0 Core {ccd0_c} was backed off!")
+            for ccd1_c in range(8, 16):
+                self.assertEqual(fin_g["cores"][str(ccd1_c)]["combinedLimit"], -34)
 
 
 if __name__ == "__main__":

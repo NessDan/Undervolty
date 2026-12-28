@@ -415,6 +415,24 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
     return {"ok": False, "error": "REBOOT_CMD_NOT_FOUND"}
 
 
+def get_cpu_family(cpuinfo_text: Optional[str] = None) -> int:
+    """Return numeric x86 CPU family from /proc/cpuinfo (e.g. 25 = Zen 4, 26 = Zen 5), or 0."""
+    text = cpuinfo_text
+    if text is None:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(65536)
+        except OSError:
+            return 0
+    for line in (text or "").splitlines():
+        if line.lower().startswith("cpu family") and ":" in line:
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                return int(val)
+            break
+    return 0
+
+
 def get_cpu_isa_flags(cpuinfo_text: Optional[str] = None) -> set[str]:
     """Return lowercase x86 ISA flags (e.g. 'avx2', 'avx512f') parsed from /proc/cpuinfo."""
     text = cpuinfo_text
@@ -532,6 +550,205 @@ YCRUNCHER_ERROR_RE = re.compile(
     re.I,
 )
 
+MPRIME_ERROR_RE = re.compile(
+    r"FATAL ERROR|ROUNDING|HARDWARE FAILURE|ILLEGAL SUMOUT|Possible hardware failure|"
+    r"\b[1-9]\d*\s+errors?\b",
+    re.I,
+)
+MPRIME_WORKER_TAG_RE = re.compile(r"\[Worker\s*#(\d+)\b|\bWorker\s*#(\d+)\b", re.I)
+MPRIME_AFFINITY_RE = re.compile(
+    r"\[Worker\s*#(\d+)[^\]]*\]\s*Setting affinity to run worker on CPU core\s*#(\d+)",
+    re.I,
+)
+SMCA_CORE_PRIVATE_BANKS = frozenset({"LS", "IF", "L2", "DE", "EX", "FP", "CORE"})
+
+
+def _smca_event_sig(ev: Dict[str, Any]) -> Tuple[Any, ...]:
+    return (
+        ev.get("cpu"),
+        ev.get("bank"),
+        str(ev.get("status") or "").upper(),
+        str(ev.get("addr") or "").upper(),
+        str(ev.get("synd") or "").upper(),
+    )
+
+
+def diff_smca_events(
+    pre_events: Sequence[Dict[str, Any]],
+    post_events: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return SMCA events present in post_events that were not already present in pre_events.
+
+    Compares full (cpu, bank, status, addr, synd) signatures so a second error latching
+    into an already-valid bank (flipping OVER or status/synd) is NEVER missed.
+    """
+    pre_counts: Dict[Tuple[Any, ...], int] = {}
+    for ev in pre_events or ():
+        if isinstance(ev, dict):
+            sig = _smca_event_sig(ev)
+            pre_counts[sig] = pre_counts.get(sig, 0) + 1
+    new_events: List[Dict[str, Any]] = []
+    for ev in post_events or ():
+        if not isinstance(ev, dict):
+            continue
+        sig = _smca_event_sig(ev)
+        cnt = pre_counts.get(sig, 0)
+        if cnt > 0:
+            pre_counts[sig] = cnt - 1
+        else:
+            new_events.append(ev)
+    return new_events
+
+
+def attribute_smca_events(
+    events: Sequence[Dict[str, Any]],
+    cores_topology: Any,
+) -> Dict[str, Any]:
+    """Map Ring-0 AMD SMCA bank events to exact culprit logicalCore (core-private banks)
+    and/or CCD (L3 bank), while never falsely blaming Core 0 for uncore banks (UMC/CS/PIE/SMU)."""
+    os_cpu_to_core: Dict[int, int] = {}
+    core_to_ccd: Dict[int, int] = {}
+
+    if isinstance(cores_topology, dict):
+        items = cores_topology.values()
+    elif isinstance(cores_topology, (list, tuple)):
+        items = cores_topology
+    else:
+        items = ()
+
+    for c in items:
+        if not isinstance(c, dict) or "logicalCore" not in c:
+            continue
+        lcore = int(c["logicalCore"])
+        ccd = int(c.get("ccd", 0))
+        core_to_ccd[lcore] = ccd
+        for t in c.get("osThreads") or [lcore]:
+            os_cpu_to_core[int(t)] = lcore
+
+    # Bucket core-private events by severity: 0 = uncorrected, 1 = deferred, 2 = corrected
+    core_severity: Dict[int, int] = {}
+    l3_ccds: set[int] = set()
+    notes: List[str] = []
+
+    for ev in events or ():
+        if not isinstance(ev, dict):
+            continue
+        cpu_raw = ev.get("cpu")
+        if cpu_raw is None:
+            continue
+        cpu_id = int(cpu_raw)
+        bank_name = str(ev.get("bankName") or "").strip().upper()
+        hwid = str(ev.get("hwid") or "").strip().upper()
+        bank_num = int(ev.get("bank") if ev.get("bank") is not None else 99)
+
+        mapped_core = os_cpu_to_core.get(cpu_id)
+        is_core_private = (
+            bank_name in SMCA_CORE_PRIVATE_BANKS
+            or (hwid == "0X0B0" and bank_name != "L3")
+            or (bank_name.startswith("MCA") and bank_num <= 6)
+        )
+        if is_core_private and mapped_core is not None:
+            sev = 0 if ev.get("uncorrected") else (1 if ev.get("deferred") else 2)
+            prev = core_severity.get(mapped_core)
+            if prev is None or sev < prev:
+                core_severity[mapped_core] = sev
+            notes.append(f"C{mapped_core}(cpu{cpu_id}:{bank_name or f'B{bank_num}'})")
+        elif bank_name == "L3" and mapped_core is not None:
+            l3_ccds.add(core_to_ccd.get(mapped_core, 0))
+            notes.append(f"CCD{core_to_ccd.get(mapped_core, 0)}(cpu{cpu_id}:L3)")
+        else:
+            notes.append(f"uncore(cpu{cpu_id}:{bank_name or f'B{bank_num}'})")
+
+    ordered_cores = sorted(core_severity.keys(), key=lambda c: (core_severity[c], c))
+    failing_core_hint: Optional[int] = None
+    if len(ordered_cores) == 1:
+        failing_core_hint = ordered_cores[0]
+    elif len(ordered_cores) > 1:
+        best_sev = core_severity[ordered_cores[0]]
+        top_sev_cores = [c for c in ordered_cores if core_severity[c] == best_sev]
+        if len(top_sev_cores) == 1:
+            failing_core_hint = top_sev_cores[0]
+
+    core_ccds = {core_to_ccd[c] for c in ordered_cores if c in core_to_ccd}
+    all_ccds = core_ccds | l3_ccds
+    attributed_ccd = next(iter(all_ccds)) if len(all_ccds) == 1 else None
+
+    return {
+        "failingCoreHint": failing_core_hint,
+        "attributedCores": ordered_cores,
+        "attributedCcd": attributed_ccd,
+        "summary": ", ".join(notes[:8]),
+    }
+
+
+def parse_mprime_failing_core_hint(
+    stdout_text: str,
+    results_text: str = "",
+    physical_cores: int = 0,
+    is_all_core: bool = False,
+    target_cores: Sequence[int] = (),
+) -> Optional[int]:
+    """Parse mprime stdout / results.txt for [Worker #k] failure attribution.
+
+    - Single-core pinned runs (len(target_cores) == 1) always attribute directly to that core.
+    - All-core runs (EnableSetAffinity=1, AffinityVerbosityTorture=1) map [Worker #k] via
+      observed 'Setting affinity to run worker on CPU core #m' (or 1:1 k-1 fallback).
+    - Multi-core subset runs (EnableSetAffinity=0) return None so bisect narrows cleanly
+      within the subset instead of guessing a floating OS thread.
+    """
+    if len(target_cores) == 1:
+        return int(target_cores[0])
+    if not is_all_core:
+        return None
+
+    worker_to_core: Dict[int, int] = {}
+    for line in (stdout_text or "").splitlines():
+        ma = MPRIME_AFFINITY_RE.search(line)
+        if ma:
+            w_id = int(ma.group(1))
+            c_id = int(ma.group(2)) - 1
+            if c_id >= 0:
+                worker_to_core[w_id] = c_id
+
+    failing_workers: List[int] = []
+    for blob in (stdout_text or "", results_text or ""):
+        recent_worker: Optional[int] = None
+        lines_since_worker = 99
+        for line in blob.splitlines():
+            mw = MPRIME_WORKER_TAG_RE.search(line)
+            line_worker = int(mw.group(1) or mw.group(2)) if mw else None
+            if line_worker is not None:
+                recent_worker = line_worker
+                lines_since_worker = 0
+            else:
+                lines_since_worker += 1
+            if MPRIME_ERROR_RE.search(line):
+                w_cand = line_worker if line_worker is not None else (recent_worker if lines_since_worker <= 2 else None)
+                if w_cand is not None and w_cand >= 1 and w_cand not in failing_workers:
+                    failing_workers.append(w_cand)
+
+    mapped_cores: List[int] = []
+    for w_id in failing_workers:
+        core_idx = worker_to_core.get(w_id, w_id - 1)
+        if core_idx >= 0 and (physical_cores <= 0 or core_idx < physical_cores):
+            if core_idx not in mapped_cores:
+                mapped_cores.append(core_idx)
+
+    return mapped_cores[0] if len(mapped_cores) == 1 else None
+
+
+def _get_available_mem_mb() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
 
 def build_ycruncher_stress_cfg(
     workload: str,
@@ -540,15 +757,25 @@ def build_ycruncher_stress_cfg(
 ) -> str:
     """Generate an official y-cruncher StressTest config file (matching scripts/lib/StressRunners.ps1)."""
     effective_cpus = list(os_cpus) if os_cpus else get_all_online_cpus()
-    if "vt3" in workload:
+    wl = (workload or "").lower()
+    avail_mb = _get_available_mem_mb()
+    if len(effective_cpus) <= 2:
+        default_mem_mb = 256
+    elif len(effective_cpus) >= 16 and avail_mb >= 4096:
+        default_mem_mb = 1024
+    else:
+        default_mem_mb = 512
+
+    if "vt3" in wl:
         tests = ["VT3"]
-        mem_mb = 512
-    elif "kizuna" in workload:
-        tests = ["BKT", "BBP", "VT3"]
-        mem_mb = 512 if len(effective_cpus) > 2 else 256
+        mem_mb = max(512, default_mem_mb) if avail_mb >= 4096 else 512
+    elif "komari" in wl or "kizuna" in wl:
+        # VT3 first so even short Express / Phase 2 / bisect probes always execute AVX-512 VT3!
+        tests = ["VT3", "N63", "BBP", "BKT"]
+        mem_mb = default_mem_mb
     else:
         tests = ["VT3", "BBP", "BKT"]
-        mem_mb = 512 if len(effective_cpus) > 2 else 256
+        mem_mb = default_mem_mb
 
     total_sec = max(5, int(round(duration_sec)))
     max_tests = max(1, total_sec // 8)
@@ -747,9 +974,38 @@ class HardwareBackend:
         self.thermal_abort_margin_c = EMERGENCY_THERMAL_ABORT_MARGIN_C
         self.thermal_abort_polls = THERMAL_ABORT_CONSECUTIVE_POLLS
         self.cpu_flags: Optional[set[str]] = get_cpu_isa_flags()
+        self.cpu_family: int = get_cpu_family()
+        self.arch_gen: Optional[str] = None
+        self._cores_topology: Dict[str, Any] = {}
+        self._os_cpu_to_core: Dict[int, int] = {}
+        self._threads_per_core: int = 2
         self.stress_bins = find_stress_binaries()
         self.watchdog: Optional[HardwareWatchdog] = None
         self._active_c0_scope: Optional[C0WarmHandoffScope] = None
+
+    def set_topology_cache(
+        self,
+        cores_topology: Any,
+        arch_gen: Optional[str] = None,
+        threads_per_core: Optional[int] = None,
+    ) -> None:
+        if arch_gen:
+            self.arch_gen = str(arch_gen)
+        if threads_per_core is not None and int(threads_per_core) >= 1:
+            self._threads_per_core = int(threads_per_core)
+        topo_dict: Dict[str, Any] = {}
+        cpu_map: Dict[int, int] = {}
+        items = cores_topology.values() if isinstance(cores_topology, dict) else (cores_topology or ())
+        for c in items:
+            if not isinstance(c, dict) or "logicalCore" not in c:
+                continue
+            lc = int(c["logicalCore"])
+            topo_dict[str(lc)] = c
+            for t in c.get("osThreads") or [lc]:
+                cpu_map[int(t)] = lc
+        if topo_dict:
+            self._cores_topology = topo_dict
+            self._os_cpu_to_core = cpu_map
 
     def _run(
         self,
@@ -795,7 +1051,31 @@ class HardwareBackend:
         return data
 
     def info(self) -> Dict[str, Any]:
-        return self._run(["info"])
+        res = self._run(["info"])
+        if res.get("ok"):
+            cpu = res.get("cpu") or {}
+            topo = res.get("topology") or {}
+            self.set_topology_cache(
+                res.get("cores") or [],
+                arch_gen=cpu.get("archGeneration"),
+                threads_per_core=topo.get("threadsPerCore"),
+            )
+        return res
+
+    def boost_unlock(
+        self,
+        cpu: Optional[int] = None,
+        query: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        args = ["boost-unlock"]
+        if cpu is not None:
+            args += ["--cpu", str(int(cpu))]
+        if query:
+            args.append("--query")
+        if force:
+            args.append("--force")
+        return self._run(args)
 
     def platform_tune(self, vcache_mode: Optional[str] = "frequency") -> Dict[str, Any]:
         args = ["platform-tune"]
@@ -900,18 +1180,19 @@ class HardwareBackend:
         watchdog: Optional[HardwareWatchdog] = None,
         c0_scope: Optional[C0WarmHandoffScope] = None,
     ) -> Dict[str, Any]:
-        """Run named stress workload (y-cruncher KZN/KGR/VT3, mprime SSE/AVX2/Blend, or native C pulse/bench)."""
+        """Run named stress workload (y-cruncher Komari/Kizuna/Kagari/VT3, mprime SSE/AVX2/Blend, or native C pulse/bench)."""
         smca_pre = self.poll_smca()
         pre_events = int(smca_pre.get("eventCount", 0))
+        pre_smca_list = list(smca_pre.get("events") or [])
         eff_c0 = c0_scope if c0_scope is not None else getattr(self, "_active_c0_scope", None)
 
         if workload in ("mwaitx_pulse", "cstate_pulse"):
             res = self.pulse(core=core_index, duration_sec=duration_sec, mode="mixed", watchdog=watchdog)
-            return self._finalize_workload(workload, res, pre_events)
+            return self._finalize_workload(workload, res, pre_events, pre_smca_list, core_index=core_index)
 
         if workload == "cliff_drop":
             res = self.pulse(core=-1, duration_sec=duration_sec, mode="cliff", watchdog=watchdog)
-            return self._finalize_workload(workload, res, pre_events)
+            return self._finalize_workload(workload, res, pre_events, pre_smca_list, core_index=-1)
 
         if getattr(self, "allow_external_stressers", True):
             yc_bin = self.stress_bins.get("ycruncher")
@@ -920,31 +1201,33 @@ class HardwareBackend:
             yc_kgr = self.stress_bins.get("ycruncher_kagari")
             mp_bin = self.stress_bins.get("mprime")
             cpu_flags = getattr(self, "cpu_flags", None)
+            arch_gen = str(getattr(self, "arch_gen", "") or "")
+            wl_lower = (workload or "").lower()
 
-            if "ycruncher" in workload and (yc_bin or yc_kmr or yc_kzn or yc_kgr):
+            if "ycruncher" in wl_lower and (yc_bin or yc_kmr or yc_kzn or yc_kgr):
                 chosen_yc: Optional[str] = None
-                if cpu_flags is None:
-                    chosen_yc = (
-                        (yc_kzn or yc_kmr or yc_bin or yc_kgr)
-                        if "kizuna" in workload
-                        else (yc_kgr or yc_bin or yc_kzn or yc_kmr)
-                    )
-                elif "avx512f" in cpu_flags:
-                    chosen_yc = (
-                        (yc_kzn or yc_kmr or yc_bin or yc_kgr)
-                        if "kizuna" in workload
-                        else (yc_kgr or yc_bin or yc_kzn or yc_kmr)
-                    )
-                elif "avx2" in cpu_flags:
+                has_avx512 = (cpu_flags is None) or ("avx512f" in cpu_flags)
+                if has_avx512:
+                    if "komari" in wl_lower or ("kizuna" in wl_lower and arch_gen.lower() == "zen5"):
+                        chosen_yc = yc_kmr or yc_kzn or yc_bin or yc_kgr
+                    elif "kizuna" in wl_lower:
+                        chosen_yc = yc_kzn or yc_kmr or yc_bin or yc_kgr
+                    else:
+                        chosen_yc = yc_kgr or yc_bin or yc_kzn or yc_kmr
+                elif cpu_flags is not None and "avx2" in cpu_flags:
                     chosen_yc = yc_kgr
                 if chosen_yc:
                     return self._run_linux_ycruncher(
-                        chosen_yc, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog, c0_scope=eff_c0,
+                        chosen_yc, workload, os_cpus, duration_sec, max_temp_c,
+                        pre_events, watchdog, c0_scope=eff_c0,
+                        pre_smca_events=pre_smca_list, core_index=core_index,
                     )
 
-            if "mprime" in workload and mp_bin:
+            if "mprime" in wl_lower and mp_bin:
                 return self._run_linux_mprime(
-                    mp_bin, workload, os_cpus, duration_sec, max_temp_c, pre_events, watchdog, c0_scope=eff_c0,
+                    mp_bin, workload, os_cpus, duration_sec, max_temp_c,
+                    pre_events, watchdog, c0_scope=eff_c0,
+                    pre_smca_events=pre_smca_list, core_index=core_index,
                 )
 
         # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled.
@@ -959,15 +1242,42 @@ class HardwareBackend:
             if paused_here and eff_c0 is not None:
                 eff_c0.resume(settle_ms=10)
         res["engine"] = "uv-hwctl-native-fallback"
-        return self._finalize_workload(workload, res, pre_events)
+        return self._finalize_workload(workload, res, pre_events, pre_smca_list, core_index=core_index)
 
-    def _finalize_workload(self, workload: str, res: Dict[str, Any], pre_events: int) -> Dict[str, Any]:
+    def _collect_new_smca(
+        self,
+        pre_events: int,
+        pre_smca_events: Sequence[Dict[str, Any]],
+    ) -> Tuple[int, Dict[str, Any]]:
         smca_post = self.poll_smca()
         post_events = int(smca_post.get("eventCount", 0))
-        new_smca = max(0, post_events - pre_events)
+        post_list = list(smca_post.get("events") or [])
+        new_events = diff_smca_events(pre_smca_events, post_list)
+        new_count = max(len(new_events), max(0, post_events - pre_events))
+        attr = attribute_smca_events(new_events, getattr(self, "_cores_topology", {}))
+        # Clear latched SMCA banks once captured so subsequent tests are never blinded by VAL=1!
+        if new_count > 0:
+            try:
+                self.poll_smca(clear=True)
+            except Exception:
+                pass
+        return new_count, attr
+
+    def _finalize_workload(
+        self,
+        workload: str,
+        res: Dict[str, Any],
+        pre_events: int,
+        pre_smca_events: Sequence[Dict[str, Any]] = (),
+        core_index: int = -1,
+    ) -> Dict[str, Any]:
+        new_smca, smca_attr = self._collect_new_smca(pre_events, pre_smca_events)
         passed = bool(res.get("passed", res.get("ok", False))) and (new_smca == 0)
         reason = "OK" if passed else ("SMCA_ERROR" if new_smca > 0 else str(res.get("error") or "CALC_ERROR"))
-        return {
+        hint = smca_attr.get("failingCoreHint")
+        if hint is None and not passed and core_index >= 0:
+            hint = int(core_index)
+        out: Dict[str, Any] = {
             "passed": passed,
             "workload": workload,
             "engine": res.get("engine", "uv-hwctl"),
@@ -978,11 +1288,22 @@ class HardwareBackend:
             "stretchRatio": float(res.get("stretchRatio") or 1.0),
             "scoreOpsPerSec": float(res.get("scoreOpsPerSec") or 0.0),
         }
+        if hint is not None:
+            out["failingCoreHint"] = int(hint)
+        if smca_attr.get("attributedCores"):
+            out["attributedCores"] = list(smca_attr["attributedCores"])
+        if smca_attr.get("attributedCcd") is not None:
+            out["attributedCcd"] = int(smca_attr["attributedCcd"])
+        if smca_attr.get("summary"):
+            out["smcaSummary"] = smca_attr["summary"]
+        return out
 
     def _run_linux_ycruncher(
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
         max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog],
         c0_scope: Optional[C0WarmHandoffScope] = None,
+        pre_smca_events: Sequence[Dict[str, Any]] = (),
+        core_index: int = -1,
     ) -> Dict[str, Any]:
         work_dir = tempfile.mkdtemp(prefix="uv-yc-")
         try:
@@ -995,51 +1316,123 @@ class HardwareBackend:
                 cmd, workload, "y-cruncher", os_cpus, duration_sec + 25.0,
                 max_temp_c, pre_events, watchdog, cwd=os.path.dirname(binary) or None,
                 c0_scope=c0_scope, natural_exit_sec=natural_sec,
+                pre_smca_events=pre_smca_events, core_index=core_index,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _infer_mprime_worker_layout(
+        self,
+        os_cpus: List[int],
+        effective_cpus: List[int],
+        core_index: int,
+    ) -> Tuple[int, int, List[int]]:
+        """Return (num_physical_workers, ht_flag, target_logical_cores) for Linux mprime."""
+        cpu_map = getattr(self, "_os_cpu_to_core", {}) or {}
+        tpc = max(1, int(getattr(self, "_threads_per_core", 2) or 2))
+
+        if core_index >= 0:
+            ht = 1 if len(effective_cpus) >= 2 else 0
+            return 1, ht, [int(core_index)]
+
+        if cpu_map:
+            distinct_cores = sorted({cpu_map[c] for c in effective_cpus if c in cpu_map})
+            if distinct_cores:
+                ht = 1 if len(effective_cpus) > len(distinct_cores) else 0
+                return len(distinct_cores), ht, distinct_cores
+
+        if os_cpus:
+            if tpc >= 2 and len(effective_cpus) >= 2 and (len(effective_cpus) % tpc) == 0:
+                return max(1, len(effective_cpus) // tpc), 1, []
+            return max(1, len(effective_cpus)), 0, []
+
+        # All-core fallback when topology cache wasn't populated yet
+        if tpc >= 2 and len(effective_cpus) >= 2 and (len(effective_cpus) % tpc) == 0:
+            return max(1, len(effective_cpus) // tpc), 1, []
+        return max(1, len(effective_cpus)), 0, []
 
     def _run_linux_mprime(
         self, binary: str, workload: str, os_cpus: List[int], duration_sec: float,
         max_temp_c: float, pre_events: int, watchdog: Optional[HardwareWatchdog],
         c0_scope: Optional[C0WarmHandoffScope] = None,
+        pre_smca_events: Sequence[Dict[str, Any]] = (),
+        core_index: int = -1,
     ) -> Dict[str, Any]:
         work_dir = tempfile.mkdtemp(prefix="uv-mprime-")
+        is_all_core = (not os_cpus) and (core_index < 0)
         effective_cpus = list(os_cpus) if os_cpus else get_all_online_cpus()
+        num_workers, ht_flag, target_cores = self._infer_mprime_worker_layout(os_cpus, effective_cpus, core_index)
         try:
-            if "sse" in workload:
-                min_fft, max_fft, avx, avx2, avx512, mem_mb = 4096, 8192, 0, 0, 0, 512
-            elif "avx2" in workload:
-                min_fft, max_fft, avx, avx2, avx512, mem_mb = 36, 128, 1, 1, 0, 256
+            wl = (workload or "").lower()
+            if "sse" in wl:
+                min_fft, max_fft, avx, avx2, fma3, avx512, mem_mb = 4096, 8192, 0, 0, 0, 0, 512
+            elif "avx2" in wl:
+                min_fft, max_fft, avx, avx2, fma3, avx512, mem_mb = 36, 128, 1, 1, 1, 0, 256
             else:
-                min_fft, max_fft, avx, avx2, avx512, mem_mb = 8, 4096, 1, 1, 0, 512
+                min_fft, max_fft, avx, avx2, fma3, avx512, mem_mb = 8, 4096, 1, 1, 1, 0, 512
 
+            # CRITICAL: Linux mprime reads torture FFT/memory/worker/affinity settings from local.txt,
+            # and NumCPUs / AffinityVerbosityTorture from prime.txt!
+            # For single-core & subset runs, EnableSetAffinity=0 MUST be set so hwloc never overrides
+            # sched_setaffinity() back onto Core 0! For all-core runs, EnableSetAffinity=1 pins
+            # Worker #k cleanly to physical Core k-1 so [Worker #k] identifies the exact culprit core.
+            enable_set_affinity = 1 if is_all_core else 0
             with open(os.path.join(work_dir, "local.txt"), "w", encoding="utf-8") as f:
                 f.write(
+                    "V24OptionsConverted=1\n"
+                    "StressTester=1\n"
+                    "UsePrimenet=0\n"
+                    f"MinTortureFFT={min_fft}\n"
+                    f"MaxTortureFFT={max_fft}\n"
+                    f"TortureMem={mem_mb}\n"
+                    "TortureWeak=0\n"
+                    f"TortureThreads={max(1, num_workers)}\n"
+                    f"TortureHyperthreading={ht_flag}\n"
+                    "TortureTime=1\n"
+                    f"EnableSetAffinity={enable_set_affinity}\n"
                     f"CpuSupportsAVX={avx}\n"
                     f"CpuSupportsAVX2={avx2}\n"
+                    f"CpuSupportsFMA3={fma3}\n"
                     f"CpuSupportsAVX512F={avx512}\n"
                 )
             with open(os.path.join(work_dir, "prime.txt"), "w", encoding="utf-8") as f:
                 f.write(
-                    f"V24OptionsConverted=1\nStressTester=1\nUsePrimenet=0\n"
-                    f"MinTortureFFT={min_fft}\nMaxTortureFFT={max_fft}\n"
-                    f"TortureMem={mem_mb}\nTortureWeak=0\n"
-                    f"TortureThreads={max(1, len(effective_cpus))}\nTortureTime=1\n"
+                    "V24OptionsConverted=1\n"
+                    "StressTester=1\n"
+                    "UsePrimenet=0\n"
+                    f"NumCPUs={max(1, num_workers)}\n"
+                    f"TortureThreads={max(1, len(effective_cpus))}\n"
+                    "AffinityVerbosityTorture=1\n"
                 )
             cmd = [binary, "-t", "-W" + work_dir]
             res = self._run_external_pinned(
                 cmd, workload, "mprime", os_cpus, duration_sec, max_temp_c,
                 pre_events, watchdog, stop_at_duration=True, cwd=work_dir,
-                c0_scope=c0_scope,
+                c0_scope=c0_scope, pre_smca_events=pre_smca_events,
+                core_index=core_index, return_stdout=True,
             )
-            res_txt = os.path.join(work_dir, "results.txt")
-            if os.path.exists(res_txt):
-                with open(res_txt, "r", encoding="utf-8", errors="replace") as f:
-                    txt = f.read()
-                if re.search(r"FATAL ERROR|ROUNDING|HARDWARE FAILURE|ILLEGAL SUMOUT", txt, re.I):
+            stdout_txt = str(res.pop("_stdout", "") or "")
+            res_txt = ""
+            res_txt_path = os.path.join(work_dir, "results.txt")
+            if os.path.exists(res_txt_path):
+                with open(res_txt_path, "r", encoding="utf-8", errors="replace") as f:
+                    res_txt = f.read()
+                if MPRIME_ERROR_RE.search(res_txt):
                     res["passed"] = False
-                    res["reason"] = "CALC_ERROR"
+                    if res.get("reason") == "OK":
+                        res["reason"] = "CALC_ERROR"
+            if not res["passed"] and res.get("failingCoreHint") is None:
+                phys_total = len(getattr(self, "_cores_topology", {}) or {}) or (num_workers if is_all_core else 0)
+                worker_hint = parse_mprime_failing_core_hint(
+                    stdout_txt,
+                    results_text=res_txt,
+                    physical_cores=phys_total,
+                    is_all_core=is_all_core,
+                    target_cores=target_cores,
+                )
+                if worker_hint is not None:
+                    res["failingCoreHint"] = worker_hint
+                    res["attributionSource"] = "mprime_worker"
             return res
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -1051,6 +1444,9 @@ class HardwareBackend:
         cwd: Optional[str] = None,
         c0_scope: Optional[C0WarmHandoffScope] = None,
         natural_exit_sec: Optional[float] = None,
+        pre_smca_events: Sequence[Dict[str, Any]] = (),
+        core_index: int = -1,
+        return_stdout: bool = False,
     ) -> Dict[str, Any]:
         # CRITICAL: Orchestrator is pinned to housekeeping CPU 0; all-core workloads (os_cpus == [])
         # MUST explicitly restore child affinity to ALL online CPUs so stressers aren't trapped on CPU 0!
@@ -1161,8 +1557,7 @@ class HardwareBackend:
             if c0_scope is not None and c0_scope.paused:
                 c0_scope.resume(settle_ms=15)
 
-        smca_post = self.poll_smca()
-        new_smca = max(0, int(smca_post.get("eventCount", 0)) - pre_events)
+        new_smca, smca_attr = self._collect_new_smca(pre_events, pre_smca_events)
         # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
         calc_err = bool(YCRUNCHER_ERROR_RE.search(out or ""))
         rc = proc.returncode
@@ -1184,7 +1579,7 @@ class HardwareBackend:
         else:
             passed, reason = True, "OK"
 
-        return {
+        result: Dict[str, Any] = {
             "passed": passed,
             "workload": workload,
             "engine": engine,
@@ -1195,6 +1590,22 @@ class HardwareBackend:
             "stretchRatio": 1.0,
             "scoreOpsPerSec": 0.0,
         }
+        hint = smca_attr.get("failingCoreHint")
+        if hint is None and not passed and core_index >= 0:
+            hint = int(core_index)
+        if hint is not None:
+            result["failingCoreHint"] = int(hint)
+            if smca_attr.get("failingCoreHint") is not None:
+                result["attributionSource"] = "smca"
+        if smca_attr.get("attributedCores"):
+            result["attributedCores"] = list(smca_attr["attributedCores"])
+        if smca_attr.get("attributedCcd") is not None:
+            result["attributedCcd"] = int(smca_attr["attributedCcd"])
+        if smca_attr.get("summary"):
+            result["smcaSummary"] = smca_attr["summary"]
+        if return_stdout:
+            result["_stdout"] = out
+        return result
 
 
 class SimHardwareBackend:
@@ -1219,6 +1630,7 @@ class SimHardwareBackend:
         cs_max_limit: int = -6,
         fmax_mhz: Optional[int] = None,
         cpu_name: Optional[str] = None,
+        unattributed_combined: bool = False,
     ) -> None:
         self.true_limits = list(true_limits)
         n = len(self.true_limits)
@@ -1238,11 +1650,15 @@ class SimHardwareBackend:
         self.cs_max_limit = cs_max_limit
         self.fmax_mhz = fmax_mhz
         self.cpu_name = cpu_name
+        self.unattributed_combined = bool(unattributed_combined)
         self.current_co: Dict[int, int] = {i: 0 for i in range(n)}
         self.current_cs: Dict[str, Tuple[int, int, int]] = {t: (0, 0, 0) for t in ("Min", "Low", "Med", "High", "Max")}
         self.hard_crash_triggered = False
         self.stress_bins = {"ycruncher": None, "mprime": None}
         self.c0_handoff_events: List[Tuple[str, Any]] = []
+
+    def set_topology_cache(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
     def c0_warm_handoff(self, os_cpus: Sequence[int], max_sec: int = 0) -> C0WarmHandoffScope:
         return C0WarmHandoffScope(
@@ -1426,16 +1842,41 @@ class SimHardwareBackend:
                     self.hard_crash_triggered = True
                     raise SystemError(f"SIMULATED_HARD_CRASH_REBOOT core={core_index} co={co}")
                 if core_index == self.smca_error_core and co <= self.smca_error_at_or_below:
-                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "SMCA_ERROR", "smcaNewErrors": 1, "peakTempC": 66.0}
-                if co < self.true_limits[core_index]:
-                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 68.0}
+                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "SMCA_ERROR", "failingCoreHint": core_index, "smcaNewErrors": 1, "peakTempC": 66.0}
+                # When multiple COs are active simultaneously (Phase 5/6 rotation or single-core bisect), apply combined_penalty
+                other_active = any(k != core_index and v != 0 for k, v in self.current_co.items())
+                eff_lim = self.true_limits[core_index] + (self.combined_penalty[core_index] if other_active else 0)
+                if co < eff_lim:
+                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": core_index, "smcaNewErrors": 0, "peakTempC": 68.0}
                 return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 64.0}
 
-            # Combined all-core check
-            for i, co in self.current_co.items():
+            # Combined all-core OR multi-core subset / bisect check (evaluate ONLY cores in os_cpus when non-empty!)
+            if os_cpus:
+                cpu_set = set(int(x) for x in os_cpus)
+                checked_cores = [
+                    i for i in sorted(self.current_co.keys())
+                    if (i * 2) in cpu_set or (i * 2 + 1) in cpu_set
+                ]
+                if not checked_cores:
+                    checked_cores = sorted(self.current_co.keys())
+            else:
+                checked_cores = sorted(self.current_co.keys())
+
+            for i in checked_cores:
+                co = self.current_co[i]
                 eff_lim = self.true_limits[i] + self.combined_penalty[i]
                 if co < eff_lim:
-                    return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "failingCoreHint": i, "smcaNewErrors": 0, "peakTempC": 76.0}
+                    out_fail: Dict[str, Any] = {
+                        "passed": False,
+                        "workload": workload,
+                        "engine": "sim",
+                        "reason": "CALC_ERROR",
+                        "smcaNewErrors": 0,
+                        "peakTempC": 76.0,
+                    }
+                    if not (self.unattributed_combined and len(checked_cores) > 1):
+                        out_fail["failingCoreHint"] = i
+                    return out_fail
             return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 75.0}
         finally:
             if pause_for_stresser and eff_c0 is not None:
