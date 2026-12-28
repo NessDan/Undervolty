@@ -1583,8 +1583,13 @@ static void cppc_boost_on_cpu(void *info)
 
 	if (w->target_max_perf >= 1U && w->target_max_perf <= 255U) {
 		u64 old_max = req & 0xFFULL;
+		u64 min_perf = (req >> 8) & 0xFFULL;
 		u64 des = (req >> 16) & 0xFFULL;
 		u64 next = (req & ~0xFFULL) | (u64)(w->target_max_perf & 0xFFU);
+
+		/* Never leave Min_Perf > Max_Perf if caller requests a lower ceiling */
+		if (min_perf > (u64)(w->target_max_perf & 0xFFU))
+			next = (next & ~(0xFFULL << 8)) | ((u64)(w->target_max_perf & 0xFFU) << 8);
 
 		/* In passive/guided performance mode where Des_Perf tracks Max_Perf, raise Des_Perf too */
 		if (des != 0ULL && des == old_max)

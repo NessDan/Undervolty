@@ -62,6 +62,7 @@ from undervolty_platform import (
     FS_IOC_GETFLAGS,
     FS_IOC_SETFLAGS,
     HardwareBackend,
+    MPRIME_ERROR_RE,
     OrchestratorLock,
     SimHardwareBackend,
     YCRUNCHER_ERROR_RE,
@@ -78,6 +79,7 @@ from undervolty_platform import (
     is_orchestrator_running,
     parse_cpulist,
     parse_mprime_failing_core_hint,
+    parse_mprime_failing_cores,
     read_auto_resume_status,
     read_control_command,
     write_control_command,
@@ -2728,6 +2730,237 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 self.assertEqual(fin_g["cores"][str(ccd0_c)]["combinedLimit"], -36, f"Innocent CCD0 Core {ccd0_c} was backed off!")
             for ccd1_c in range(8, 16):
                 self.assertEqual(fin_g["cores"][str(ccd1_c)]["combinedLimit"], -34)
+
+    def test_bisect_workload_preservation_co_max_boundaries_cs_folding_pause_and_native_subset(self) -> None:
+        """Regression suite for Bugs 1-8 found in deep review:
+        - mprime stdout MPRIME_ERROR_RE & multi-worker attributedCores
+        - native uv-hwctl bench --cpus subset pinning & cliff/bench failingCoreHint forwarding
+        - Phase 5 mprime_blend-only & Phase 6 kagari-only hard crash preserving bisectWorkload
+        - compute_curve_shaper_caps honoring resolvedByBisectCore & subsetCores
+        - Phase 5 testing co_max (+5) after backoff from +3 & immediate abort when a single core fails at co_max
+        - Pause mid-bisect preserving narrowed candidates & resume refreshing hardware.platform.cppcBoostUnlocked
+        - CPPC 0xFF 15 MHz slack, Min_Perf <= Max_Perf kernel clamp, and cpu_family>=26 Zen 5 fallback
+        """
+        # 1. mprime stdout error detection (1 errors / Possible hardware failure) & multi-worker attributedCores
+        self.assertIsNotNone(MPRIME_ERROR_RE.search("[Worker #9] Possible hardware failure"))
+        self.assertIsNotNone(MPRIME_ERROR_RE.search("[Worker #9] Torture Test completed 0 tests - 1 errors, 0 warnings."))
+        out_2w = (
+            "[Worker #9 Dec 27 23:05] Setting affinity to run worker on CPU core #9\n"
+            "[Worker #10 Dec 27 23:05] Setting affinity to run worker on CPU core #10\n"
+            "[Worker #9 Dec 27 23:05] FATAL ERROR: Rounding was 0.5\n"
+            "[Worker #10 Dec 27 23:05] FATAL ERROR: Rounding was 0.5\n"
+        )
+        self.assertEqual(parse_mprime_failing_cores(out_2w, "", 16, True, []), [8, 9])
+        self.assertIsNone(parse_mprime_failing_core_hint(out_2w, "", 16, True, []))
+
+        # 2. HardwareBackend native fallback passes os_cpus (--cpus) on subset probes, forwards cliff/bench
+        # failingCoreHint/attributedCores, and falls back to cpu_family >= 26 for Zen 5 Komari selection!
+        hb = HardwareBackend(hwctl_bin="/bin/true")
+        hb.allow_external_stressers = False
+        hb.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+        captured_bench_args: List[Dict[str, Any]] = []
+
+        def fake_bench(core=None, all_cores=False, duration_sec=2.0, threads_per_core=1, watchdog=None, os_cpus=None):
+            captured_bench_args.append({"core": core, "all_cores": all_cores, "os_cpus": list(os_cpus or [])})
+            return {"ok": False, "passed": False, "failingCoreHint": 8, "attributedCores": [8], "peakTempC": 70.0}
+
+        hb.bench = fake_bench  # type: ignore[method-assign]
+        res_sub = hb.run_workload("bisect_ycruncher_komari", [16, 17, 18, 19], -1, 1.0, 95.0)
+        self.assertFalse(res_sub["passed"])
+        self.assertEqual(res_sub.get("failingCoreHint"), 8)
+        self.assertEqual(res_sub.get("attributedCores"), [8])
+        self.assertEqual(captured_bench_args[-1]["all_cores"], False)
+        self.assertEqual(captured_bench_args[-1]["os_cpus"], [16, 17, 18, 19])
+
+        # cpu_family=26 (Zen 5) selects Komari even when arch_gen was never cached via info()
+        hb_z5 = HardwareBackend(hwctl_bin="/bin/true")
+        hb_z5.cpu_family = 26
+        hb_z5.arch_gen = None
+        hb_z5.cpu_flags = {"avx2", "avx512f"}
+        hb_z5.stress_bins = {
+            "ycruncher": "/fake/y-cruncher",
+            "ycruncher_komari": "/fake/24-ZN5 ~ Komari",
+            "ycruncher_kizuna": "/fake/22-ZN4 ~ Kizuna",
+            "ycruncher_kagari": "/fake/19-ZN2 ~ Kagari",
+            "mprime": None,
+        }
+        hb_z5.poll_smca = mock.Mock(return_value={"ok": True, "eventCount": 0, "events": []})
+        chosen_bins: List[str] = []
+        hb_z5._run_linux_ycruncher = lambda b, *a, **kw: (chosen_bins.append(b) or {"passed": True, "reason": "OK"})  # type: ignore[method-assign]
+        hb_z5.run_workload("ycruncher_kizuna", [8, 24], 8, 5.0, 95.0)
+        self.assertEqual(chosen_bins, ["/fake/24-ZN5 ~ Komari"])
+
+        # 3. Phase 5 mprime_blend-only hard crash preserves bisectWorkload=mprime_blend -> isolates ONLY Core 8!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5-mprime-hc-") as td:
+            class MprimeOnlyHardCrashSim(SimHardwareBackend):
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    if "mprime" in workload and self.current_co.get(8, 0) <= -30:
+                        if core_index < 0 and (not os_cpus):
+                            raise SystemError("SIM_MPRIME_ONLY_HARD_CRASH")
+                        if core_index == 8 or (os_cpus and (16 in os_cpus or 17 in os_cpus)):
+                            return {"passed": False, "workload": workload, "engine": "sim", "reason": "CALC_ERROR", "smcaNewErrors": 0, "peakTempC": 70.0}
+                    return {"passed": True, "workload": workload, "engine": "sim", "reason": "OK", "smcaNewErrors": 0, "peakTempC": 65.0}
+
+            sim_mp = MprimeOnlyHardCrashSim(true_limits=[-36] * 16, combined_penalty=[0] * 16, dual_ccd=True, hard_crash_core=-1, unattributed_combined=True)
+            o_mp = UndervoltyOrchestrator(data_root=td, backend=sim_mp, profile_name="SelfTest", use_watchdog=False)
+            st_mp = o_mp._init_fresh_state(sim_mp.info())
+            st_mp["baseline"] = {"ramGatePassed": True}
+            st_mp["currentPhase"] = "Phase5_CombinedValidation"
+            st_mp["curveShaper"]["done"] = True
+            for cid in st_mp["cores"]:
+                st_mp["cores"][cid]["phase2Done"] = st_mp["cores"][cid]["phase3Done"] = st_mp["cores"][cid]["phase4Done"] = True
+                st_mp["cores"][cid]["deepIsolatedLimit"] = -36
+            o_mp.state = st_mp
+            o_mp.save_state()
+            with self.assertRaises(SystemError):
+                o_mp.run(fresh=False)
+            fin_mp = None
+            for _ in range(5):
+                o_res = UndervoltyOrchestrator(data_root=td, backend=sim_mp, profile_name="SelfTest", use_watchdog=False)
+                try:
+                    fin_mp = o_res.run(fresh=False)
+                    break
+                except SystemError:
+                    pass
+            self.assertIsNotNone(fin_mp)
+            self.assertEqual(fin_mp["status"], "COMPLETED")
+            self.assertEqual(fin_mp["cores"]["8"]["combinedLimit"], -28)
+            for innocent in [i for i in range(16) if i != 8]:
+                self.assertEqual(fin_mp["cores"][str(innocent)]["combinedLimit"], -36, f"Innocent Core {innocent} penalized on mprime-only hard crash!")
+            # Verify the pre-bisect HARD_CRASH was annotated with resolvedByBisectCore=8
+            hc_ev = [e for e in fin_mp["crashHistory"] if e.get("type") == "HARD_CRASH" and e.get("core") is None]
+            self.assertTrue(hc_ev and all(e.get("resolvedByBisectCore") == 8 for e in hc_ev))
+
+        # 4. compute_curve_shaper_caps honors resolvedByBisectCore & subsetCores without poisoning unrelated CCD0!
+        cores_cs = {str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 236 if i in (8, 9) else 180, "failedOffsets": [-28] if i == 8 else []} for i in range(16)}
+        co_map_cs = {i: (-20 if i == 8 else -30) for i in range(16)}
+        caps_res = compute_curve_shaper_caps(
+            cores=cores_cs,
+            co_map=co_map_cs,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "type": "HARD_CRASH", "core": None, "offset": -30, "workload": "combined_all_core", "resolvedByBisectCore": 8}],
+        )
+        self.assertEqual(caps_res["headroomCapHigh"], -6)
+
+        co_map_sub = {i: (-30 if i < 8 else -20) for i in range(16)}
+        cores_sub = {str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 200, "failedOffsets": []} for i in range(16)}
+        caps_sub = compute_curve_shaper_caps(
+            cores=cores_sub,
+            co_map=co_map_sub,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "type": "SOFT_ERROR", "core": None, "offset": -26, "workload": "subset_ycruncher_kizuna", "subsetCores": list(range(8, 16))}],
+        )
+        self.assertEqual(caps_sub["phase5UnattributedCap"], -5)
+
+        # 5. Phase 5 MUST test co_max (+5) after backing off from +3 -> +5, AND abort immediately if a single core fails at +5!
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5-comax-") as td:
+            sim_cm = SimHardwareBackend(true_limits=[5] * 4, combined_penalty=[0] * 4, dual_ccd=False, hard_crash_core=-1)
+            o_cm = UndervoltyOrchestrator(data_root=td, backend=sim_cm, profile_name="SelfTest", use_watchdog=False)
+            st_cm = o_cm._init_fresh_state(sim_cm.info())
+            st_cm["baseline"] = {"ramGatePassed": True}
+            st_cm["currentPhase"] = "Phase5_CombinedValidation"
+            st_cm["curveShaper"]["done"] = True
+            for cid in st_cm["cores"]:
+                st_cm["cores"][cid]["phase2Done"] = st_cm["cores"][cid]["phase3Done"] = st_cm["cores"][cid]["phase4Done"] = True
+                st_cm["cores"][cid]["deepIsolatedLimit"] = 3
+            o_cm.state = st_cm
+            o_cm.save_state()
+            fin_cm = o_cm.run(fresh=False)
+            self.assertEqual(fin_cm["status"], "COMPLETED")
+            self.assertEqual(fin_cm["cores"]["0"]["combinedLimit"], 5)
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-p5-single-ceiling-") as td:
+            calls_c0 = {"n": 0}
+
+            class CountedDeadC0Sim(SimHardwareBackend):
+                def run_workload(self, *a, **kw):
+                    calls_c0["n"] += 1
+                    return super().run_workload(*a, **kw)
+
+            sim_d0 = CountedDeadC0Sim(true_limits=[10, -30, -30, -30], combined_penalty=[0] * 4, dual_ccd=False, hard_crash_core=-1)
+            o_d0 = UndervoltyOrchestrator(data_root=td, backend=sim_d0, profile_name="SelfTest", use_watchdog=False)
+            st_d0 = o_d0._init_fresh_state(sim_d0.info())
+            st_d0["baseline"] = {"ramGatePassed": True}
+            st_d0["currentPhase"] = "Phase5_CombinedValidation"
+            st_d0["curveShaper"]["done"] = True
+            for i, lim in enumerate([5, -30, -30, -30]):
+                st_d0["cores"][str(i)]["phase2Done"] = st_d0["cores"][str(i)]["phase3Done"] = st_d0["cores"][str(i)]["phase4Done"] = True
+                st_d0["cores"][str(i)]["deepIsolatedLimit"] = lim
+            o_d0.state = st_d0
+            o_d0.save_state()
+            fin_d0 = o_d0.run(fresh=False)
+            self.assertEqual(fin_d0["status"], "ABORTED_BASELINE_UNSTABLE")
+            self.assertEqual(calls_c0["n"], 1, f"Phase 5 wasted {calls_c0['n']} calls retrying Core 0 at co_max!")
+
+        # 6. Pause mid-bisect persists narrowed pendingBisect candidates AND resume refreshes hardware.platform!
+        with tempfile.TemporaryDirectory(prefix="uv-test-pause-bisect-") as td:
+            paused_once = {"done": False}
+
+            class PauseMidBisectSim(SimHardwareBackend):
+                def info(self):
+                    inf = super().info()
+                    inf["platform"]["cppcBoostUnlocked"] = True
+                    return inf
+
+                def run_workload(self, workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                    res = super().run_workload(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope)
+                    # After CCD1 [8..15] fails once, inject user Pause before the 4-core split!
+                    if workload.startswith("bisect_") and os_cpus and len(os_cpus) == 16 and (not res["passed"]) and not paused_once["done"]:
+                        paused_once["done"] = True
+                        write_control_command(td, "pause")
+                    return res
+
+            sim_pb = PauseMidBisectSim(
+                true_limits=[-36] * 16,
+                combined_penalty=[0 if i != 8 else 6 for i in range(16)],
+                dual_ccd=True,
+                hard_crash_core=-1,
+                unattributed_combined=True,
+            )
+            o_pb = UndervoltyOrchestrator(data_root=td, backend=sim_pb, profile_name="SelfTest", use_watchdog=False)
+            st_pb = o_pb._init_fresh_state(sim_pb.info())
+            st_pb["hardware"]["platform"]["cppcBoostUnlocked"] = False  # stale pre-reboot value
+            st_pb["baseline"] = {"ramGatePassed": True}
+            st_pb["currentPhase"] = "Phase5_CombinedValidation"
+            st_pb["curveShaper"]["done"] = True
+            for cid in st_pb["cores"]:
+                st_pb["cores"][cid]["phase2Done"] = st_pb["cores"][cid]["phase3Done"] = st_pb["cores"][cid]["phase4Done"] = True
+                st_pb["cores"][cid]["deepIsolatedLimit"] = -36
+            st_pb["pendingBisect"] = {
+                "phase": "Phase5_CombinedValidation",
+                "candidates": list(range(16)),
+                "coMap": {str(i): -36 for i in range(16)},
+                "csSpec": "",
+                "workload": "combined_all_core",
+                "narrowedFromCrash": False,
+                "fromHardCrash": True,
+            }
+            o_pb.state = st_pb
+            o_pb.save_state()
+
+            st_paused = o_pb.run(fresh=False)
+            self.assertEqual(st_paused["status"], "PAUSED")
+            self.assertTrue(st_paused["hardware"]["platform"].get("cppcBoostUnlocked"))
+            self.assertEqual(st_paused.get("pendingBisect", {}).get("candidates"), list(range(8, 16)))
+
+            # Resume finishes bisect cleanly from [8..15] -> Core 8 ONLY!
+            o_pb2 = UndervoltyOrchestrator(data_root=td, backend=sim_pb, profile_name="SelfTest", use_watchdog=False)
+            fin_pb = o_pb2.run(fresh=False)
+            self.assertEqual(fin_pb["status"], "COMPLETED")
+            self.assertEqual(fin_pb["cores"]["8"]["combinedLimit"], -30)
+            for innocent in [i for i in range(16) if i != 8]:
+                self.assertEqual(fin_pb["cores"][str(innocent)]["combinedLimit"], -36)
+
+        # 7. Static bare-metal C contracts: 15 MHz slack, Min_Perf <= Max_Perf clamp, --cpus bench, pulse/mwaitx unlock
+        smu_c = open(os.path.join(os.path.dirname(__file__), "..", "kmod", "undervolty_smu.c"), "r", encoding="utf-8").read()
+        hwctl_c = open(os.path.join(os.path.dirname(__file__), "..", "tools", "uv-hwctl.c"), "r", encoding="utf-8").read()
+        self.assertIn("min_perf > (u64)(w->target_max_perf & 0xFFU)", smu_c)
+        self.assertIn("pstate_max_khz + 15000L", hwctl_c)
+        self.assertIn("unlock_cppc_boost_for_core", hwctl_c)
+        self.assertIn("\"--cpus\"", hwctl_c)
+        self.assertIn("failingCoreHint", hwctl_c)
 
 
 if __name__ == "__main__":

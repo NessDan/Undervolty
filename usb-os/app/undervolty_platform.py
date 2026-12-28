@@ -681,25 +681,25 @@ def attribute_smca_events(
     }
 
 
-def parse_mprime_failing_core_hint(
+def parse_mprime_failing_cores(
     stdout_text: str,
     results_text: str = "",
     physical_cores: int = 0,
     is_all_core: bool = False,
     target_cores: Sequence[int] = (),
-) -> Optional[int]:
+) -> List[int]:
     """Parse mprime stdout / results.txt for [Worker #k] failure attribution.
 
     - Single-core pinned runs (len(target_cores) == 1) always attribute directly to that core.
-    - All-core runs (EnableSetAffinity=1, AffinityVerbosityTorture=1) map [Worker #k] via
-      observed 'Setting affinity to run worker on CPU core #m' (or 1:1 k-1 fallback).
-    - Multi-core subset runs (EnableSetAffinity=0) return None so bisect narrows cleanly
+    - All-core runs (EnableSetAffinity=1, AffinityVerbosityTorture=1) map all failing [Worker #k]
+      entries via observed 'Setting affinity to run worker on CPU core #m' (or 1:1 k-1 fallback).
+    - Multi-core subset runs (EnableSetAffinity=0) return [] so bisect narrows cleanly
       within the subset instead of guessing a floating OS thread.
     """
     if len(target_cores) == 1:
-        return int(target_cores[0])
+        return [int(target_cores[0])]
     if not is_all_core:
-        return None
+        return []
 
     worker_to_core: Dict[int, int] = {}
     for line in (stdout_text or "").splitlines():
@@ -734,7 +734,25 @@ def parse_mprime_failing_core_hint(
             if core_idx not in mapped_cores:
                 mapped_cores.append(core_idx)
 
-    return mapped_cores[0] if len(mapped_cores) == 1 else None
+    return mapped_cores
+
+
+def parse_mprime_failing_core_hint(
+    stdout_text: str,
+    results_text: str = "",
+    physical_cores: int = 0,
+    is_all_core: bool = False,
+    target_cores: Sequence[int] = (),
+) -> Optional[int]:
+    """Return single failing logical core from mprime output/results, or None if ambiguous."""
+    mapped = parse_mprime_failing_cores(
+        stdout_text,
+        results_text=results_text,
+        physical_cores=physical_cores,
+        is_all_core=is_all_core,
+        target_cores=target_cores,
+    )
+    return mapped[0] if len(mapped) == 1 else None
 
 
 def _get_available_mem_mb() -> int:
@@ -979,6 +997,7 @@ class HardwareBackend:
         self._cores_topology: Dict[str, Any] = {}
         self._os_cpu_to_core: Dict[int, int] = {}
         self._threads_per_core: int = 2
+        self._needs_cppc_boost_unlock: bool = False
         self.stress_bins = find_stress_binaries()
         self.watchdog: Optional[HardwareWatchdog] = None
         self._active_c0_scope: Optional[C0WarmHandoffScope] = None
@@ -1055,10 +1074,20 @@ class HardwareBackend:
         if res.get("ok"):
             cpu = res.get("cpu") or {}
             topo = res.get("topology") or {}
+            pbo = res.get("pbo") or {}
+            plat = res.get("platform") or {}
             self.set_topology_cache(
                 res.get("cores") or [],
                 arch_gen=cpu.get("archGeneration"),
                 threads_per_core=topo.get("threadsPerCore"),
+            )
+            fmax_mhz = float(pbo.get("fmaxMhz") or 0.0)
+            pstate_max_mhz = float(plat.get("amdPstateMaxMhz") or 0.0)
+            self._needs_cppc_boost_unlock = bool(
+                (not res.get("simMode"))
+                and fmax_mhz > 0.0
+                and pstate_max_mhz > 0.0
+                and (fmax_mhz > pstate_max_mhz + 15.0)
             )
         return res
 
@@ -1151,9 +1180,12 @@ class HardwareBackend:
 
     def bench(self, core: Optional[int] = None, all_cores: bool = False,
               duration_sec: float = 2.0, threads_per_core: int = 1,
-              watchdog: Optional[HardwareWatchdog] = None) -> Dict[str, Any]:
+              watchdog: Optional[HardwareWatchdog] = None,
+              os_cpus: Optional[Sequence[int]] = None) -> Dict[str, Any]:
         args = ["bench", "--duration-sec", f"{duration_sec:.2f}", "--threads-per-core", str(threads_per_core)]
-        if all_cores:
+        if os_cpus and (not all_cores) and (core is None or core < 0):
+            args += ["--cpus", ",".join(str(int(c)) for c in os_cpus)]
+        elif all_cores:
             args.append("--all-cores")
         else:
             args += ["--core", str(core or 0)]
@@ -1202,13 +1234,14 @@ class HardwareBackend:
             mp_bin = self.stress_bins.get("mprime")
             cpu_flags = getattr(self, "cpu_flags", None)
             arch_gen = str(getattr(self, "arch_gen", "") or "")
+            is_zen5 = (arch_gen.lower() == "zen5") or (int(getattr(self, "cpu_family", 0) or 0) >= 26)
             wl_lower = (workload or "").lower()
 
             if "ycruncher" in wl_lower and (yc_bin or yc_kmr or yc_kzn or yc_kgr):
                 chosen_yc: Optional[str] = None
                 has_avx512 = (cpu_flags is None) or ("avx512f" in cpu_flags)
                 if has_avx512:
-                    if "komari" in wl_lower or ("kizuna" in wl_lower and arch_gen.lower() == "zen5"):
+                    if "komari" in wl_lower or ("kizuna" in wl_lower and is_zen5):
                         chosen_yc = yc_kmr or yc_kzn or yc_bin or yc_kgr
                     elif "kizuna" in wl_lower:
                         chosen_yc = yc_kzn or yc_kmr or yc_bin or yc_kgr
@@ -1232,12 +1265,27 @@ class HardwareBackend:
 
         # Native C fallback (deterministic FMA/ALU + Ring-0 stretch + SMCA) when external binaries aren't bundled.
         # Pause hold-c0 while bench runs so the native worker gets 100% uncontested execution.
-        all_c = (core_index < 0)
+        use_subset_cpus = (core_index < 0) and bool(os_cpus)
+        all_c = (core_index < 0) and (not use_subset_cpus)
         paused_here = bool(eff_c0 is not None and not eff_c0.paused)
         if paused_here and eff_c0 is not None:
             eff_c0.pause(settle_ms=0)
         try:
-            res = self.bench(core=max(0, core_index), all_cores=all_c, duration_sec=max(0.5, duration_sec), watchdog=watchdog)
+            if use_subset_cpus:
+                res = self.bench(
+                    core=-1,
+                    all_cores=False,
+                    duration_sec=max(0.5, duration_sec),
+                    watchdog=watchdog,
+                    os_cpus=os_cpus,
+                )
+            else:
+                res = self.bench(
+                    core=max(0, core_index),
+                    all_cores=all_c,
+                    duration_sec=max(0.5, duration_sec),
+                    watchdog=watchdog,
+                )
         finally:
             if paused_here and eff_c0 is not None:
                 eff_c0.resume(settle_ms=10)
@@ -1275,6 +1323,8 @@ class HardwareBackend:
         passed = bool(res.get("passed", res.get("ok", False))) and (new_smca == 0)
         reason = "OK" if passed else ("SMCA_ERROR" if new_smca > 0 else str(res.get("error") or "CALC_ERROR"))
         hint = smca_attr.get("failingCoreHint")
+        if hint is None and not passed and res.get("failingCoreHint") is not None:
+            hint = int(res["failingCoreHint"])
         if hint is None and not passed and core_index >= 0:
             hint = int(core_index)
         out: Dict[str, Any] = {
@@ -1290,8 +1340,11 @@ class HardwareBackend:
         }
         if hint is not None:
             out["failingCoreHint"] = int(hint)
-        if smca_attr.get("attributedCores"):
-            out["attributedCores"] = list(smca_attr["attributedCores"])
+        attr_cores = list(smca_attr.get("attributedCores") or [])
+        if not attr_cores and not passed and isinstance(res.get("attributedCores"), list):
+            attr_cores = [int(x) for x in res["attributedCores"] if x is not None]
+        if attr_cores:
+            out["attributedCores"] = attr_cores
         if smca_attr.get("attributedCcd") is not None:
             out["attributedCcd"] = int(smca_attr["attributedCcd"])
         if smca_attr.get("summary"):
@@ -1421,18 +1474,21 @@ class HardwareBackend:
                     res["passed"] = False
                     if res.get("reason") == "OK":
                         res["reason"] = "CALC_ERROR"
-            if not res["passed"] and res.get("failingCoreHint") is None:
+            if not res["passed"]:
                 phys_total = len(getattr(self, "_cores_topology", {}) or {}) or (num_workers if is_all_core else 0)
-                worker_hint = parse_mprime_failing_core_hint(
+                worker_cores = parse_mprime_failing_cores(
                     stdout_txt,
                     results_text=res_txt,
                     physical_cores=phys_total,
                     is_all_core=is_all_core,
                     target_cores=target_cores,
                 )
-                if worker_hint is not None:
-                    res["failingCoreHint"] = worker_hint
-                    res["attributionSource"] = "mprime_worker"
+                if worker_cores:
+                    if res.get("failingCoreHint") is None and len(worker_cores) == 1:
+                        res["failingCoreHint"] = worker_cores[0]
+                        res["attributionSource"] = "mprime_worker"
+                    if not res.get("attributedCores"):
+                        res["attributedCores"] = list(worker_cores)
             return res
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -1458,6 +1514,18 @@ class HardwareBackend:
                     os.sched_setaffinity(0, target_affinity)
                 except OSError:
                     pass
+
+        # Re-assert CPPC Max_Perf=0xFF on PBO-boosted systems right before launching external stressers
+        # so multi-hour back-to-back Phase 4/5/6 runs never silently drift back to stock CPPC ceiling!
+        if getattr(self, "_needs_cppc_boost_unlock", False):
+            try:
+                if os_cpus and len(os_cpus) <= 2:
+                    for c_id in os_cpus:
+                        self.boost_unlock(cpu=int(c_id))
+                else:
+                    self.boost_unlock()
+            except Exception:
+                pass
 
         # Hold C0 warm across stresser process spawn, then pause once running so y-cruncher/mprime
         # gets 100% uncontested execution, and re-arm right before process exit/termination!
@@ -1559,7 +1627,8 @@ class HardwareBackend:
 
         new_smca, smca_attr = self._collect_new_smca(pre_events, pre_smca_events)
         # Never match benign strings like "Total Errors: 0" or "StopOnError: true"
-        calc_err = bool(YCRUNCHER_ERROR_RE.search(out or ""))
+        err_re = MPRIME_ERROR_RE if engine == "mprime" else YCRUNCHER_ERROR_RE
+        calc_err = bool(err_re.search(out or ""))
         rc = proc.returncode
         # Continuous stressers (stop_at_duration=True, e.g. mprime -t) must NEVER exit on their
         # own before limit_sec (even with rc==0); self-terminating stressers (y-cruncher) must

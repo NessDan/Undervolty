@@ -222,7 +222,10 @@ def estimate_usb_phase_seconds(
     p3 = n * p3_per_core
     p4_per_core = (3.75 * deep_sec) + pulse_sec + 5.0
     p4 = n * p4_per_core
-    p5 = ((2.4 * comb_sec) + 10.0) * 1.25 + ((3.0 * cs_sec) if curve_shaper_supported else 0.0)
+    p5_sub_sec = max(10.0, min(35.0, comb_sec * 0.25)) if n >= 4 else 0.0
+    p5_rot_sec = max(8.0, min(30.0, comb_sec * 0.15)) if n > 1 else 0.0
+    p5_extra_stages = (2.0 * p5_sub_sec) + (n * p5_rot_sec)
+    p5 = ((2.4 * comb_sec) + p5_extra_stages + 10.0) * 1.2 + ((3.0 * cs_sec) if curve_shaper_supported else 0.0)
     p6 = soak_sec * 1.08
     p7 = bench_sec + (n * max(0.25, bench_sec * 0.5)) + 8.0
     total = p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
@@ -500,6 +503,7 @@ def compute_curve_shaper_caps(
 
     # Fold non-CurveShaper crashHistory entries into per-core maxNegativeFailed AND unattributed Phase 5 ceiling
     p5_unattr_neg_fails: List[int] = []
+    p5_subset_caps: List[int] = []
     for ce in (crash_history or []):
         if not isinstance(ce, dict):
             continue
@@ -521,10 +525,27 @@ def compute_curve_shaper_caps(
             elif ce_core not in max_neg_failed_by_core or ce_off > max_neg_failed_by_core[ce_core]:
                 max_neg_failed_by_core[ce_core] = ce_off
         elif ce_phase == "Phase5_CombinedValidation":
+            # Skip pre-bisect / intermediate bisect entries already resolved to a single culprit core
+            # (that core's failure offset is strictly folded via max_neg_failed_by_core[culprit]).
+            resolved_c = ce.get("resolvedByBisectCore")
+            if resolved_c is not None and int(resolved_c) in co_map:
+                continue
             if ce_off >= 0:
                 any_non_neg_failed = True
             else:
-                p5_unattr_neg_fails.append(ce_off)
+                raw_sub = ce.get("subsetCores")
+                valid_sub = (
+                    [int(k) for k in raw_sub if int(k) in co_map]
+                    if isinstance(raw_sub, list)
+                    else []
+                )
+                if valid_sub and len(valid_sub) < len(co_map):
+                    sub_min = min(co_map[k] for k in valid_sub)
+                    sub_probe_cap = (ce_off + 1) - sub_min
+                    sub_final_cap = (ce_off + safe_buf + 1 - cs_bk) - sub_min
+                    p5_subset_caps.append(min(0, max(sub_probe_cap, sub_final_cap)))
+                else:
+                    p5_unattr_neg_fails.append(ce_off)
 
     # Dual per-core ceiling invariant across ALL cores with negative failure history maxNegativeFailed[i]:
     #   1. Live probe safety: final_co[i] + cand >= max_failed[i] + 1  => probe_cap = (max_failed + 1) - final_co
@@ -553,13 +574,13 @@ def compute_curve_shaper_caps(
 
     # Combine per-core invariant with unattributed Phase 5 ceiling and absolute effective CO floor
     abs_headroom_high_max = min(0, abs_floor_high_max - min_co)
+    p5_cap_candidates: List[int] = list(p5_subset_caps)
     if p5_unattr_neg_fails:
         p5_max_fail = max(p5_unattr_neg_fails)
         p5_probe_cap = (p5_max_fail + 1) - min_co
         p5_final_cap = (p5_max_fail + safe_buf + 1 - cs_bk) - min_co
-        p5_unattr_cap = min(0, max(p5_probe_cap, p5_final_cap))
-    else:
-        p5_unattr_cap = cfg_deepest_hm
+        p5_cap_candidates.append(min(0, max(p5_probe_cap, p5_final_cap)))
+    p5_unattr_cap = max(p5_cap_candidates) if p5_cap_candidates else cfg_deepest_hm
 
     if any_non_neg or any_non_neg_failed:
         raw_high_max_cap = 0
@@ -1066,11 +1087,33 @@ class UndervoltyOrchestrator:
     def _bisect_probe_workload(self, failed_workload: str) -> str:
         wl = (failed_workload or "").lower()
         arch = str((self.state.get("hardware") or {}).get("archGeneration") or "").lower()
+        if "cliff" in wl:
+            return "bisect_mprime_sse"
         if "mprime" in wl:
-            return "bisect_mprime_blend"
+            return "bisect_mprime_sse" if "sse" in wl else "bisect_mprime_blend"
         if "kagari" in wl:
             return "bisect_ycruncher_kagari"
         return "bisect_ycruncher_komari" if arch == "zen5" else "bisect_ycruncher_kizuna"
+
+    def _mark_bisect_resolved_crashes(self, phase: str, culprit_core: int) -> None:
+        """Annotate unresolved pre-bisect / intermediate bisect HARD_CRASH entries in this phase
+        once binary bisect definitively isolates the single culprit core."""
+        hist = self.state.get("crashHistory") or []
+        for ev in reversed(hist):
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("phase") != phase:
+                break
+            if ev.get("type") != "HARD_CRASH":
+                continue
+            if ev.get("core") is not None:
+                # Stop at a previously attributed single-core crash unless it's this same bisect resolution
+                if int(ev["core"]) != int(culprit_core):
+                    break
+                continue
+            if ev.get("resolvedByBisectCore") is not None:
+                break
+            ev["resolvedByBisectCore"] = int(culprit_core)
 
     def _bisect_probe_duration(self) -> float:
         if self.profile_name == "SelfTest":
@@ -1176,6 +1219,10 @@ class UndervoltyOrchestrator:
                     "res": last_res,
                 }
             current = matched_half
+            pb_live = self.state.get("pendingBisect")
+            if isinstance(pb_live, dict) and pb_live.get("phase") == phase:
+                pb_live["candidates"] = list(current)
+                pb_live["narrowedFromCrash"] = True
 
         return {"culpritCore": current[0], "narrowedCores": current, "reason": last_reason, "res": last_res}
 
@@ -1287,8 +1334,10 @@ class UndervoltyOrchestrator:
                     self._sync_core_combined_floor(c, new_v, buf)
                     c["discoveredFinalCo"] = new_v
                     c["finalRecommendedCo"] = new_v
+                    if workload == "bisect_probe" or isinstance(self.state.get("pendingBisect"), dict):
+                        self._mark_bisect_resolved_crashes("Phase6_LongSoak", int(core))
                     self.state.pop("pendingBisect", None)
-                    if (cur_v >= self.co_max and prev_all_max) or int(soak["adjustments"]) >= max_soak_adj:
+                    if (cur_v >= self.co_max) or int(soak["adjustments"]) >= max_soak_adj:
                         soak["exhausted"] = True
                 elif len(subset_cores) > 1:
                     # Hard crash during Phase 6 CCD subset or bisect probe: narrow directly to subset_cores
@@ -1357,6 +1406,8 @@ class UndervoltyOrchestrator:
                     c["combinedLimit"] = min(self.co_max, max(int(eff_off) + 2, safe_ceil)) if int(eff_off) < self.co_max else (self.co_max + 1)
                     if c["combinedLimit"] > self.co_max:
                         self.state["phase5Exhausted"] = True
+                    if workload == "bisect_probe" or isinstance(self.state.get("pendingBisect"), dict):
+                        self._mark_bisect_resolved_crashes("Phase5_CombinedValidation", int(core))
             self.state.pop("pendingBisect", None)
         elif phase == "Phase5_CombinedValidation" and extra.get("curveShaperTier"):
             self.state["curveShaper"]["done"] = True
@@ -1730,6 +1781,8 @@ class UndervoltyOrchestrator:
                 if saved_prof in PROFILES:
                     self.profile_name = saved_prof
                     self.prof = dict(PROFILES[saved_prof])
+                if isinstance(hw_info.get("platform"), dict):
+                    self.state.setdefault("hardware", {})["platform"] = dict(hw_info["platform"])
                 self.log(f"Resuming existing run (profile={self.profile_name}, phase={self.state.get('currentPhase')})")
                 self._sync_backend_topology()
                 self._recover_from_precommit_crash()
@@ -2346,7 +2399,12 @@ class UndervoltyOrchestrator:
             culprit = bres.get("culpritCore")
             narrowed = bres.get("narrowedCores") or []
             if culprit is not None and int(culprit) in co_map:
-                _backoff_p5_single_core(int(culprit), bres.get("res") or {"workload": pb_wl, "reason": "HARD_CRASH_BISECT"}, step=2)
+                c_idx_pb = int(culprit)
+                pb_failed_off = co_map[c_idx_pb]
+                self._mark_bisect_resolved_crashes("Phase5_CombinedValidation", c_idx_pb)
+                _backoff_p5_single_core(c_idx_pb, bres.get("res") or {"workload": pb_wl, "reason": "HARD_CRASH_BISECT"}, step=2)
+                if pb_failed_off >= self.co_max:
+                    self.state["phase5Exhausted"] = True
             elif narrowed:
                 _backoff_p5_group(narrowed, pb_wl, "HARD_CRASH_BISECT_SUBSET", step=2)
             else:
@@ -2390,8 +2448,6 @@ class UndervoltyOrchestrator:
 
         for _attempt in range(max_comb_attempts):
             self.check_control_commands()
-            if all(v >= self.co_max for v in co_map.values()) and _attempt > 0:
-                break
 
             base_stages = ["all_core"] + (["ccd_subset"] if p5_subsets else []) + (["rotate"] if len(co_map) > 1 else [])
             if killer_stage in base_stages:
@@ -2412,15 +2468,15 @@ class UndervoltyOrchestrator:
                 self.check_control_commands()
                 if stage == "all_core":
                     self._set_progress("Phase5_CombinedValidation", 78.0, "Phase 5: Combined All-Core + Synchronized Cliff-Drop Sweep")
-                    self.write_precommit(
-                        "Phase5_CombinedValidation",
-                        None,
-                        min_co_p5,
-                        "combined_all_core",
-                        {"coMap": co_map, "coFingerprint": p5_fp},
-                    )
                     for wname, wdur in combined_tests:
                         self.check_control_commands()
+                        self.write_precommit(
+                            "Phase5_CombinedValidation",
+                            None,
+                            min_co_p5,
+                            "combined_all_core",
+                            {"coMap": co_map, "coFingerprint": p5_fp, "bisectWorkload": wname},
+                        )
                         res = self.backend.run_workload(wname, [], -1, wdur, max_t, self.watchdog)
                         if not res["passed"]:
                             failed_res = res
@@ -2506,15 +2562,19 @@ class UndervoltyOrchestrator:
                 )
 
             killer_stage = failed_stage_name
+            prev_all_max_p5 = all(v >= self.co_max for v in co_map.values())
+            hit_core_ceiling_p5 = False
             hint = failed_res.get("failingCoreHint")
             if hint is None and failed_direct_core is not None:
                 hint = failed_direct_core
 
             if hint is not None and int(hint) in co_map:
-                killer_core = int(hint)
-                _backoff_p5_single_core(int(hint), failed_res, step=2)
+                h_idx = int(hint)
+                killer_core = h_idx
+                hit_core_ceiling_p5 = (co_map[h_idx] >= self.co_max)
+                _backoff_p5_single_core(h_idx, failed_res, step=2)
             else:
-                # Narrow starting candidate pool using SMCA attributedCores / attributedCcd or failed subset
+                # Narrow starting candidate pool using SMCA/mprime attributedCores / attributedCcd or failed subset
                 init_cands = list(failed_scope_cores)
                 attr_cores = [int(x) for x in (failed_res.get("attributedCores") or []) if int(x) in co_map]
                 attr_ccd = failed_res.get("attributedCcd")
@@ -2546,14 +2606,17 @@ class UndervoltyOrchestrator:
                 culprit = bres.get("culpritCore")
                 narrowed = bres.get("narrowedCores") or []
                 if culprit is not None and int(culprit) in co_map:
-                    killer_core = int(culprit)
-                    _backoff_p5_single_core(int(culprit), failed_res, step=2)
+                    c_idx_p5 = int(culprit)
+                    killer_core = c_idx_p5
+                    hit_core_ceiling_p5 = (co_map[c_idx_p5] >= self.co_max)
+                    _backoff_p5_single_core(c_idx_p5, failed_res, step=2)
                 elif narrowed:
+                    hit_core_ceiling_p5 = all(co_map[int(k)] >= self.co_max for k in narrowed if int(k) in co_map)
                     _backoff_p5_group(narrowed, str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2)
                 else:
                     _backoff_p5_group(sorted(co_map.keys()), str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2)
 
-            if all(v >= self.co_max for v in co_map.values()):
+            if prev_all_max_p5 or hit_core_ceiling_p5:
                 break
 
         if not combined_passed:
@@ -2781,27 +2844,33 @@ class UndervoltyOrchestrator:
                     f"Thermal cap ({max_t:.1f}C) exceeded during Phase 6 bisect.",
                 )
             prev_all_max_pb = all(v >= self.co_max for v in co_map.values())
+            hit_core_ceiling_pb = False
             soak["adjustments"] = int(soak.get("adjustments", 0)) + 1
             culprit6 = bres6.get("culpritCore")
             narrowed6 = bres6.get("narrowedCores") or []
             if culprit6 is not None and int(culprit6) in co_map:
                 c_idx6 = int(culprit6)
                 failed_off6 = co_map[c_idx6]
+                hit_core_ceiling_pb = (failed_off6 >= self.co_max)
+                self._mark_bisect_resolved_crashes("Phase6_LongSoak", c_idx6)
                 self._record_soft_fail(c_idx6, failed_off6, "Phase6_LongSoak", bres6.get("res") or {"workload": pb_wl, "reason": "HARD_CRASH_BISECT"})
                 co_map[c_idx6] = min(self.co_max, failed_off6 + 1)
                 self.log(f"Phase 6 bisect isolated Core {c_idx6} ({failed_off6} -> {co_map[c_idx6]}); other {len(co_map) - 1} cores preserved.")
             elif narrowed6:
+                hit_core_ceiling_pb = all(co_map[int(k)] >= self.co_max for k in narrowed6 if int(k) in co_map)
                 for k in narrowed6:
                     if int(k) in co_map:
                         co_map[int(k)] = min(self.co_max, co_map[int(k)] + 1)
+                self.log(f"Phase 6 bisect narrowed failure to subset {narrowed6}; backed off +1 on subset only.")
             else:
                 for k in co_map:
                     co_map[k] = min(self.co_max, co_map[k] + 1)
+                self.log("Phase 6 bisect did not isolate a single core (shared-rail failure); backed off all cores +1.")
             _sync_p6_map_to_state()
             elapsed = 0.0
             soak["cleanSecondsElapsed"] = 0.0
             self.save_state()
-            if prev_all_max_pb or int(soak["adjustments"]) >= max_soak_adjustments:
+            if prev_all_max_pb or hit_core_ceiling_pb or int(soak["adjustments"]) >= max_soak_adjustments:
                 soak["exhausted"] = True
 
         if soak.get("exhausted"):
@@ -2839,7 +2908,8 @@ class UndervoltyOrchestrator:
             else:
                 self.backend.reset_cs()
 
-            block = min(15.0, max(0.25, target_sec - elapsed))
+            block_cap = 15.0 if target_sec <= 180.0 else 30.0
+            block = min(block_cap, max(0.25, target_sec - elapsed))
             t0 = time.monotonic()
             min_co_p6 = min(co_map.values()) if co_map else None
             p6_fp = format_co_map_fingerprint(co_map, cs_spec=cs_spec)
@@ -2855,7 +2925,7 @@ class UndervoltyOrchestrator:
                     None,
                     min_co_p6,
                     "soak_block",
-                    {"coMap": co_map, "coFingerprint": p6_fp, "csSpec": cs_spec, "pulseCore": pulse_core},
+                    {"coMap": co_map, "coFingerprint": p6_fp, "csSpec": cs_spec, "pulseCore": pulse_core, "bisectWorkload": "ycruncher_kagari"},
                 )
                 r1 = self.backend.run_workload("ycruncher_kagari", [], -1, block * 0.5, max_t, self.watchdog)
                 if r1["passed"]:
@@ -2911,7 +2981,7 @@ class UndervoltyOrchestrator:
                     None,
                     min_co_p6,
                     "soak_mprime_blend",
-                    {"coMap": co_map, "coFingerprint": f"{p6_fp}|mprime", "csSpec": cs_spec, "pulseCore": pulse_core},
+                    {"coMap": co_map, "coFingerprint": f"{p6_fp}|mprime", "csSpec": cs_spec, "pulseCore": pulse_core, "bisectWorkload": "mprime_blend"},
                 )
                 r1 = self.backend.run_workload("mprime_blend", [], -1, block * 0.5, max_t, self.watchdog)
                 if r1["passed"]:
@@ -2946,7 +3016,7 @@ class UndervoltyOrchestrator:
                         None,
                         min_co_p6,
                         "soak_cliff_drop",
-                        {"coMap": co_map, "coFingerprint": f"{p6_fp}|cliff", "csSpec": cs_spec},
+                        {"coMap": co_map, "coFingerprint": f"{p6_fp}|cliff", "csSpec": cs_spec, "bisectWorkload": "cliff_drop"},
                     )
                     r2 = self.backend.run_workload("cliff_drop", [], -1, block * 0.5, max_t, self.watchdog)
             self.clear_precommit()
@@ -2982,10 +3052,12 @@ class UndervoltyOrchestrator:
                 if hint is None and direct_fail_core_p6 is not None:
                     hint = direct_fail_core_p6
                 prev_all_max = all(v >= self.co_max for v in co_map.values())
+                hit_core_ceiling_p6 = False
 
                 if hint is not None and int(hint) in co_map:
                     hint_idx = int(hint)
                     failed_off = co_map[hint_idx]
+                    hit_core_ceiling_p6 = (failed_off >= self.co_max)
                     self._record_soft_fail(hint_idx, failed_off, "Phase6_LongSoak", bad_r)
                     co_map[hint_idx] = min(self.co_max, failed_off + 1)
                     self.log(f"Phase 6 attributed failure to Core {hint_idx} ({failed_off} -> {co_map[hint_idx]}); other {len(co_map) - 1} cores preserved.")
@@ -3024,10 +3096,12 @@ class UndervoltyOrchestrator:
                     if culprit_s6 is not None and int(culprit_s6) in co_map:
                         c_idx_s6 = int(culprit_s6)
                         failed_off_s6 = co_map[c_idx_s6]
+                        hit_core_ceiling_p6 = (failed_off_s6 >= self.co_max)
                         self._record_soft_fail(c_idx_s6, failed_off_s6, "Phase6_LongSoak", bad_r)
                         co_map[c_idx_s6] = min(self.co_max, failed_off_s6 + 1)
                         self.log(f"Phase 6 bisect isolated Core {c_idx_s6} ({failed_off_s6} -> {co_map[c_idx_s6]}); other {len(co_map) - 1} cores preserved.")
                     elif narrowed_s6:
+                        hit_core_ceiling_p6 = all(co_map[int(k)] >= self.co_max for k in narrowed_s6 if int(k) in co_map)
                         ev_sub6: Dict[str, Any] = {
                             "timestampUtc": utc_now_iso(),
                             "type": "SMCA_ERROR" if bad_reason == "SMCA_ERROR" else "SOFT_ERROR",
@@ -3066,7 +3140,7 @@ class UndervoltyOrchestrator:
                 soak["cleanSecondsElapsed"] = 0.0
                 self.save_state()
 
-                if prev_all_max or int(soak["adjustments"]) >= max_soak_adjustments:
+                if prev_all_max or hit_core_ceiling_p6 or int(soak["adjustments"]) >= max_soak_adjustments:
                     self._abort_run(
                         "ABORTED_BASELINE_UNSTABLE",
                         "SOAK_INSTABILITY",

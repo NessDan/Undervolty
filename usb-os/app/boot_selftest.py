@@ -129,6 +129,11 @@ def main() -> int:
     assert_true(bool((info_after_unlock.get("platform") or {}).get("cppcBoostUnlocked")),
                 "Ring-0 info confirms platform.cppcBoostUnlocked=true after boost-unlock")
 
+    # Verify native C subset bench (--cpus) mode used by CCD subset / bisect fallback
+    sub_bench = hw.bench(core=-1, all_cores=False, duration_sec=0.25, os_cpus=[0, 1])
+    assert_true(bool(sub_bench.get("ok")) and sub_bench.get("mode") == "subset" and int(sub_bench.get("threads", 0)) == 2,
+                f"uv-hwctl bench --cpus subset mode passed ({json.dumps(sub_bench)})")
+
     # Verify USB HID keyboard modules are present in RAM initramfs (prevents dead keyboards on bare metal!)
     kver = os.uname().release
     hid_found = any(

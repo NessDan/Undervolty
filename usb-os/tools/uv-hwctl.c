@@ -310,7 +310,9 @@ static bool should_unlock_cppc_boost(int fd, const struct uv_topology_req *topo,
 	if (info.sim_mode || info.fmax_mhz == 0U || pstate_max_khz <= 0L)
 		return false;
 
-	return ((long)info.fmax_mhz * 1000L) > pstate_max_khz;
+	/* Require > 15 MHz gap so 0.2-5 MHz ACPI/sysfs rounding at stock FMax never falsely triggers,
+	 * while the smallest AM5 BIOS PBO Boost Override step (+25 MHz) always unlocks cleanly. */
+	return ((long)info.fmax_mhz * 1000L) > (pstate_max_khz + 15000L);
 }
 
 static bool unlock_cppc_boost_for_cpu(int fd, uint32_t os_cpu,
@@ -330,6 +332,30 @@ static bool unlock_cppc_boost_for_cpu(int fd, uint32_t os_cpu,
 	if (readback_out) *readback_out = req.readback_max_perf;
 	if (enabled_out) *enabled_out = (req.cppc_enabled != 0U);
 	return (req.cppc_enabled != 0U && req.readback_max_perf == 0xFFU);
+}
+
+static void unlock_cppc_boost_for_core(int fd, const struct uv_core_desc *cd)
+{
+	if (fd < 0 || !cd)
+		return;
+	(void)unlock_cppc_boost_for_cpu(fd, cd->os_cpu_primary, NULL, NULL);
+	if (cd->os_cpu_sibling != 0xFFFFFFFFU && cd->os_cpu_sibling != cd->os_cpu_primary)
+		(void)unlock_cppc_boost_for_cpu(fd, cd->os_cpu_sibling, NULL, NULL);
+}
+
+static int parse_cpu_csv_list(const char *spec, uint32_t *out, uint32_t max_out);
+
+static int resolve_logical_core_for_os_cpu(const struct uv_topology_req *topo, uint32_t os_cpu)
+{
+	if (!topo)
+		return -1;
+	for (uint32_t i = 0; i < topo->count && i < UV_MAX_CORES; i++) {
+		if (topo->cores[i].os_cpu_primary == os_cpu ||
+		    (topo->cores[i].os_cpu_sibling != 0xFFFFFFFFU &&
+		     topo->cores[i].os_cpu_sibling == os_cpu))
+			return (int)topo->cores[i].logical_core;
+	}
+	return -1;
 }
 
 static uint32_t unlock_cppc_boost_all_unclamped(int fd, uint32_t *readback_out, bool *enabled_out)
@@ -712,6 +738,8 @@ static int apply_single_core_co(int fd, const struct uv_topology_req *topo,
 
 	if (sv.count > 0)
 		soft_clamp_end(fd, &sv, unlock_cppc);
+	else if (unlock_cppc && fd >= 0)
+		unlock_cppc_boost_for_core(fd, &topo->cores[core_idx]);
 
 	if (readback_out) *readback_out = req.readback;
 	if (status_out) *status_out = req.smu_status;
@@ -768,6 +796,8 @@ static int cmd_set_co(int fd, int argc, char **argv)
 		if (clamped_cnt > 0) {
 			for (uint32_t c = 0; c < topo.count && c < UV_MAX_CORES; c++)
 				soft_clamp_end(fd, &clamps[c], unlock_cppc);
+		} else if (unlock_cppc) {
+			(void)unlock_cppc_boost_all_unclamped(fd, NULL, NULL);
 		}
 
 		if (rc_all < 0) {
@@ -1061,9 +1091,13 @@ static int cmd_stretch(int fd, int argc, char **argv)
 	req.window_us = win_us;
 	req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | (with_load ? UV_STRETCH_FLAG_WITH_LOAD : 0U);
 
-	/* Ensure PBO +200 MHz CPPC Max_Perf=0xFF is active on this unclamped CPU before warming/sampling */
-	if (with_load && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL))
-		(void)unlock_cppc_boost_for_cpu(fd, req.cpu, NULL, NULL);
+	/* Ensure PBO +200 MHz CPPC Max_Perf=0xFF is active on this unclamped core before warming/sampling */
+	if (with_load && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL)) {
+		if (core >= 0 && (uint32_t)core < topo.count)
+			unlock_cppc_boost_for_core(fd, &topo.cores[core]);
+		else
+			(void)unlock_cppc_boost_for_cpu(fd, req.cpu, NULL, NULL);
+	}
 
 	/*
 	 * Warm the target core in userspace (IRQs enabled) for ~6 ms so amd-pstate-epp,
@@ -1142,6 +1176,13 @@ static int cmd_mwaitx_sweep(int fd, int argc, char **argv)
 		req.cpu = topo.cores[core].os_cpu_primary;
 	else
 		req.cpu = (uint32_t)(core > 0 ? core : 0);
+
+	if (should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL)) {
+		if (core >= 0 && (uint32_t)core < topo.count)
+			unlock_cppc_boost_for_core(fd, &topo.cores[core]);
+		else
+			(void)unlock_cppc_boost_for_cpu(fd, req.cpu, NULL, NULL);
+	}
 
 	if (ioctl(fd, UV_IOC_MWAITX_SWEEP, &req) < 0) {
 		printf("{\"ok\":false,\"error\":\"MWAITX_IOCTL_FAILED\",\"errno\":%d}\n", errno);
@@ -1377,7 +1418,19 @@ static int cmd_boost_unlock(int fd, int argc, char **argv)
 			       "\"cpu\":%d,\"updatedCpus\":0,\"maxPerf\":0}\n", target_cpu);
 			return 0;
 		}
-		if (unlock_cppc_boost_for_cpu(fd, (uint32_t)target_cpu, &rb, &en))
+		struct uv_cppc_boost_req creq;
+
+		memset(&creq, 0, sizeof(creq));
+		creq.cpu = (uint32_t)target_cpu;
+		creq.max_perf = 0xFFU;
+		if (ioctl(fd, UV_IOC_SET_CPPC_BOOST, &creq) < 0) {
+			printf("{\"ok\":false,\"error\":\"CPPC_UNLOCK_FAILED\",\"cpu\":%d,\"errno\":%d}\n",
+			       target_cpu, errno);
+			return 2;
+		}
+		rb = creq.readback_max_perf;
+		en = (creq.cppc_enabled != 0U);
+		if (en && rb == 0xFFU)
 			updated = 1U;
 	} else if (sim_mode) {
 		struct uv_cppc_boost_req req;
@@ -1470,6 +1523,7 @@ static int cmd_bench(int fd, int argc, char **argv)
 {
 	struct uv_topology_req topo;
 	bool all_cores = false;
+	const char *cpus_spec = NULL;
 	int core = 0;
 	double dur_sec = 2.0;
 	int tpc = 1, i;
@@ -1477,6 +1531,7 @@ static int cmd_bench(int fd, int argc, char **argv)
 	for (i = 0; i < argc; i++) {
 		if (!strcmp(argv[i], "--all-cores")) all_cores = true;
 		else if (!strcmp(argv[i], "--core") && i + 1 < argc) core = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--cpus") && i + 1 < argc) cpus_spec = argv[++i];
 		else if (!strcmp(argv[i], "--duration-sec") && i + 1 < argc) dur_sec = atof(argv[++i]);
 		else if (!strcmp(argv[i], "--threads-per-core") && i + 1 < argc) tpc = atoi(argv[++i]);
 	}
@@ -1499,20 +1554,41 @@ static int cmd_bench(int fd, int argc, char **argv)
 
 	uint32_t nthreads = 0;
 	uint32_t cpus[128];
-	if (all_cores) {
+	int core_for_thread[128];
+	bool subset_mode = (cpus_spec != NULL && cpus_spec[0] != '\0');
+	if (subset_mode) {
+		int parsed = parse_cpu_csv_list(cpus_spec, cpus, 128);
+
+		if (parsed <= 0) {
+			printf("{\"ok\":false,\"error\":\"INVALID_CPUS\",\"cpus\":");
+			json_print_escaped(cpus_spec);
+			printf("}\n");
+			return 2;
+		}
+		nthreads = (uint32_t)parsed;
+		for (uint32_t t = 0; t < nthreads; t++)
+			core_for_thread[t] = resolve_logical_core_for_os_cpu(&topo, cpus[t]);
+	} else if (all_cores) {
 		uint32_t n = topo.count > 0 ? topo.count : (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
 		for (uint32_t c = 0; c < n && nthreads < 128; c++) {
-			cpus[nthreads++] = topo.count ? topo.cores[c].os_cpu_primary : c;
-			if (tpc == 2 && topo.count && topo.cores[c].os_cpu_sibling != 0xFFFFFFFFU && nthreads < 128)
-				cpus[nthreads++] = topo.cores[c].os_cpu_sibling;
+			cpus[nthreads] = topo.count ? topo.cores[c].os_cpu_primary : c;
+			core_for_thread[nthreads++] = (int)c;
+			if (tpc == 2 && topo.count && topo.cores[c].os_cpu_sibling != 0xFFFFFFFFU && nthreads < 128) {
+				cpus[nthreads] = topo.cores[c].os_cpu_sibling;
+				core_for_thread[nthreads++] = (int)c;
+			}
 		}
 	} else {
 		if (topo.count > 0 && core >= 0 && (uint32_t)core < topo.count) {
-			cpus[nthreads++] = topo.cores[core].os_cpu_primary;
-			if (tpc == 2 && topo.cores[core].os_cpu_sibling != 0xFFFFFFFFU)
-				cpus[nthreads++] = topo.cores[core].os_cpu_sibling;
+			cpus[nthreads] = topo.cores[core].os_cpu_primary;
+			core_for_thread[nthreads++] = core;
+			if (tpc == 2 && topo.cores[core].os_cpu_sibling != 0xFFFFFFFFU) {
+				cpus[nthreads] = topo.cores[core].os_cpu_sibling;
+				core_for_thread[nthreads++] = core;
+			}
 		} else {
-			cpus[nthreads++] = (uint32_t)(core > 0 ? core : 0);
+			cpus[nthreads] = (uint32_t)(core > 0 ? core : 0);
+			core_for_thread[nthreads++] = core >= 0 ? core : 0;
 		}
 	}
 
@@ -1549,11 +1625,26 @@ static int cmd_bench(int fd, int argc, char **argv)
 
 	uint64_t total_ops = 0;
 	bool all_ok = true;
+	int failed_cores[UV_MAX_CORES];
+	uint32_t failed_core_cnt = 0;
 	for (uint32_t t = 0; t < nthreads; t++) {
 		pthread_join(tids[t], NULL);
 		total_ops += wargs[t].ops;
-		if (!wargs[t].checksum_ok)
+		if (!wargs[t].checksum_ok) {
 			all_ok = false;
+			int fc = core_for_thread[t];
+			if (fc >= 0 && failed_core_cnt < UV_MAX_CORES) {
+				bool dup = false;
+				for (uint32_t j = 0; j < failed_core_cnt; j++) {
+					if (failed_cores[j] == fc) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup)
+					failed_cores[failed_core_cnt++] = fc;
+			}
+		}
 	}
 	double elapsed_sec = (now_mono_ns() - t_start) / 1e9;
 	if (elapsed_sec <= 0.001) elapsed_sec = 0.001;
@@ -1571,9 +1662,10 @@ static int cmd_bench(int fd, int argc, char **argv)
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
 	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
 	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
-	       "\"peakTempC\":%.2f,\"checksumOk\":%s,\"smcaNewErrors\":%u}\n",
+	       "\"peakTempC\":%.2f,\"checksumOk\":%s,\"smcaNewErrors\":%u",
 	       passed ? "true" : "false", passed ? "true" : "false",
-	       all_cores ? "all-cores" : "single-core", all_cores ? -1 : core, nthreads,
+	       subset_mode ? "subset" : (all_cores ? "all-cores" : "single-core"),
+	       (all_cores || subset_mode) ? -1 : core, nthreads,
 	       elapsed_sec, total_ops / elapsed_sec, (total_ops / elapsed_sec) / (double)nthreads,
 	       got_stretch ? "true" : "false",
 	       got_stretch ? (st_req.effective_khz / 1000.0) : 0.0,
@@ -1581,6 +1673,15 @@ static int cmd_bench(int fd, int argc, char **argv)
 	       got_stretch ? (st_req.stretch_ppm / 1000000.0) : 1.0,
 	       got_stretch ? st_req.stretch_ppm : 1000000U,
 	       eff_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
+	if (failed_core_cnt == 1U)
+		printf(",\"failingCoreHint\":%d", failed_cores[0]);
+	if (failed_core_cnt > 0U) {
+		printf(",\"attributedCores\":[");
+		for (uint32_t j = 0; j < failed_core_cnt; j++)
+			printf("%s%d", j ? "," : "", failed_cores[j]);
+		printf("]");
+	}
+	printf("}\n");
 	return passed ? 0 : 4;
 }
 
@@ -1648,10 +1749,15 @@ static int cmd_pulse(int fd, int argc, char **argv)
 	bool checksum_ok = true;
 	uint64_t bursts = 0;
 	bool used_mwaitx = false;
+	int failed_cores[UV_MAX_CORES];
+	uint32_t failed_core_cnt = 0;
+	bool unlock_cppc = (fd >= 0 && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL));
 
 	if (!strcmp(mode, "cliff") || core < 0) {
 		uint32_t n = topo.count > 0 ? topo.count : (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
 		if (n > 64) n = 64;
+		if (unlock_cppc)
+			(void)unlock_cppc_boost_all_unclamped(fd, NULL, NULL);
 		pthread_barrier_t bar;
 		atomic_bool any_failed = false;
 		pthread_t tids[64];
@@ -1671,7 +1777,11 @@ static int cmd_pulse(int fd, int argc, char **argv)
 		}
 		for (uint32_t c = 0; c < n; c++) {
 			pthread_join(tids[c], NULL);
-			if (!wargs[c].ok) checksum_ok = false;
+			if (!wargs[c].ok) {
+				checksum_ok = false;
+				if (failed_core_cnt < UV_MAX_CORES)
+					failed_cores[failed_core_cnt++] = (int)(topo.count ? topo.cores[c].logical_core : c);
+			}
 		}
 		pthread_barrier_destroy(&bar);
 		bursts = (uint64_t)rounds * n;
@@ -1681,6 +1791,13 @@ static int cmd_pulse(int fd, int argc, char **argv)
 			: (uint32_t)core;
 		double sink = 0.0;
 		uint64_t ref = deterministic_work_block(0x55AA1234ULL, 1024, &sink);
+
+		if (unlock_cppc) {
+			if (core >= 0 && (uint32_t)core < topo.count)
+				unlock_cppc_boost_for_core(fd, &topo.cores[core]);
+			else
+				(void)unlock_cppc_boost_for_cpu(fd, target_cpu, NULL, NULL);
+		}
 
 		pin_thread_to_cpu(target_cpu);
 		while ((now_mono_ns() - t0) < dur_ns) {
@@ -1710,6 +1827,8 @@ static int cmd_pulse(int fd, int argc, char **argv)
 			bursts++;
 			usleep(500);
 		}
+		if (!checksum_ok && core >= 0)
+			failed_cores[failed_core_cnt++] = core;
 	}
 
 	if (fd >= 0) {
@@ -1720,11 +1839,20 @@ static int cmd_pulse(int fd, int argc, char **argv)
 	bool passed = checksum_ok && (new_smca == 0U);
 
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"bursts\":%" PRIu64 ","
-	       "\"usedMwaitx\":%s,\"checksumOk\":%s,\"smcaNewErrors\":%u,\"elapsedSec\":%.3f}\n",
+	       "\"usedMwaitx\":%s,\"checksumOk\":%s,\"smcaNewErrors\":%u,\"elapsedSec\":%.3f",
 	       passed ? "true" : "false", passed ? "true" : "false", mode, core,
 	       bursts, used_mwaitx ? "true" : "false",
 	       checksum_ok ? "true" : "false", new_smca,
 	       (now_mono_ns() - t0) / 1e9);
+	if (failed_core_cnt == 1U)
+		printf(",\"failingCoreHint\":%d", failed_cores[0]);
+	if (failed_core_cnt > 0U) {
+		printf(",\"attributedCores\":[");
+		for (uint32_t j = 0; j < failed_core_cnt; j++)
+			printf("%s%d", j ? "," : "", failed_cores[j]);
+		printf("]");
+	}
+	printf("}\n");
 	return passed ? 0 : 4;
 }
 
@@ -2030,7 +2158,7 @@ static void print_usage(void)
 	     "  stretch | mwaitx-sweep | smca | telemetry | boost-unlock\n"
 	     "  platform-tune [--vcache-mode frequency|cache]\n"
 	     "  hold-c0 --cpus <csv|all> [--max-sec 0]\n"
-	     "  bench (--core L | --all-cores) [--duration-sec S] [--threads-per-core 1|2]\n"
+	     "  bench (--core L | --all-cores | --cpus <csv>) [--duration-sec S] [--threads-per-core 1|2]\n"
 	     "  pulse (--core L|-1) [--duration-sec S] [--mode mixed|cliff]\n"
 	     "  selftest [--safe-write]");
 }
