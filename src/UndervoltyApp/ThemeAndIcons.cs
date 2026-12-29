@@ -358,11 +358,43 @@ namespace Undervolty.App
 
     public class DoubleBufferedPanel : Panel
     {
+        internal int PaintCount { get; private set; }
+        internal Rectangle PaintedClipUnion { get; private set; }
+
         public DoubleBufferedPanel()
         {
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             BackColor = DarkTheme.BgCanvas;
+        }
+
+        internal void ResetPaintTracking()
+        {
+            PaintCount = 0;
+            PaintedClipUnion = Rectangle.Empty;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            PaintCount++;
+            PaintedClipUnion = PaintedClipUnion.IsEmpty
+                ? e.ClipRectangle
+                : Rectangle.Union(PaintedClipUnion, e.ClipRectangle);
+            base.OnPaint(e);
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            if (IsHandleCreated)
+            {
+                Invalidate(true);
+                if (Parent != null && Parent.IsHandleCreated)
+                {
+                    Parent.Invalidate(false);
+                }
+                NativeMethods.ForceRedrawTree(Handle, false);
+            }
         }
     }
 

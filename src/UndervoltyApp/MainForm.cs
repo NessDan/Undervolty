@@ -255,6 +255,26 @@ namespace Undervolty.App
             get { return _btnRunAbBench != null ? _btnRunAbBench.Text : string.Empty; }
         }
 
+        public string HeroCoAvgSubText
+        {
+            get { return _heroCoAvg != null ? _heroCoAvg.SubText : string.Empty; }
+        }
+
+        internal int Tab0PaintCountForTest
+        {
+            get { return _tab0Panel != null ? _tab0Panel.PaintCount : 0; }
+        }
+
+        internal Rectangle Tab0PaintedClipUnionForTest
+        {
+            get { return _tab0Panel != null ? _tab0Panel.PaintedClipUnion : Rectangle.Empty; }
+        }
+
+        internal void ResetTab0PaintTrackingForTest()
+        {
+            if (_tab0Panel != null) _tab0Panel.ResetPaintTracking();
+        }
+
         public string HeroProfileSubText
         {
             get { return _heroProfile != null ? _heroProfile.SubText : string.Empty; }
@@ -3639,6 +3659,10 @@ namespace Undervolty.App
                 _coreMatrix.Location = new Point(0, expert ? 178 : 166);
                 _coreMatrix.Size = new Size(1040, expert ? 340 : 352);
             }
+            if (_tab0Panel != null)
+            {
+                _tab0Panel.Invalidate(true);
+            }
 
             // Tab 1 (Tune): Calm Simple Mode (Idle 4-card picker + CTA + Phone QR; Running Live dedicated focus) vs Full Expert Mode
             ApplyTab1ExperienceLayout(expert);
@@ -6558,7 +6582,10 @@ namespace Undervolty.App
                 }
                 else if (expert)
                 {
-                    _heroCoAvg.SubText = string.Format(CultureInfo.InvariantCulture, "Base {0:F1} • Safety +{1} • {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
+                    bool hasCsSub = st.CurveShaperTuned && !string.IsNullOrEmpty(st.CurveShaperSpec);
+                    _heroCoAvg.SubText = hasCsSub
+                        ? string.Format(CultureInfo.InvariantCulture, "Base {0:F1} • +{1} • {2}C • +CS", baseAvg, _pendingSafetyAddCo, st.Cores.Count)
+                        : string.Format(CultureInfo.InvariantCulture, "Base {0:F1} • Safety +{1} • {2}C", baseAvg, _pendingSafetyAddCo, st.Cores.Count);
                 }
                 else
                 {
@@ -7084,6 +7111,7 @@ namespace Undervolty.App
                             {
                                 _appliedInCurrentSession = true;
                                 RefreshData(true);
+                                if (_tab0Panel != null) _tab0Panel.Invalidate(true);
                                 bool startupOn = _snapshot != null && _snapshot.StartupAutoApplyEffective;
                                 SetStatusMessage(
                                     startupOn
@@ -7890,6 +7918,10 @@ namespace Undervolty.App
                 }
             }
             _dialCard.Visible = (!showFresh && !showUpgradeBanner && !showAborted);
+            if (_tab0Panel != null)
+            {
+                _tab0Panel.Invalidate(true);
+            }
 
             if (showFresh && !showUpgradeBanner && !_portableScanStarted)
             {
@@ -9111,11 +9143,22 @@ namespace Undervolty.App
             if (_transientInstallBanner == null || _snapshot == null) return;
             if (_isGuidedSetupVisible)
             {
+                bool hidAny = _transientInstallBanner.Visible || (_usbImportBanner != null && _usbImportBanner.Visible);
                 _transientInstallBanner.Visible = false;
                 if (_usbImportBanner != null) _usbImportBanner.Visible = false;
                 _usbBannerActive = false;
+                if (hidAny && _rootPanel != null)
+                {
+                    _rootPanel.Invalidate(true);
+                    if (_rootPanel.IsHandleCreated)
+                    {
+                        NativeMethods.ForceRedrawTree(_rootPanel.Handle, Visible);
+                    }
+                }
                 return;
             }
+            bool prevTransient = _transientInstallBanner.Visible;
+            bool prevUsb = _usbImportBanner != null && _usbImportBanner.Visible;
             bool showTransient = _snapshot.IsRunningFromTransientFolder && !_allowSampleFallback;
             bool showUsb = _detectedUsbTune != null &&
                 _detectedUsbTune.MatchesLiveCpu &&
@@ -9158,17 +9201,27 @@ namespace Undervolty.App
             int visibleCount = (showTransient ? 1 : 0) + (showUsb ? 1 : 0);
             int tabY = 122 + (visibleCount * 48);
             int targetH = 720 + (visibleCount * 48);
-            if (_tab0Panel.Top != tabY)
+            bool tabMoved = (_tab0Panel.Top != tabY);
+            bool sizeChanged = (_rootPanel.Height != targetH || ClientSize.Height != targetH);
+            if (tabMoved)
             {
                 _tab0Panel.Location = new Point(20, tabY);
                 _tab1Panel.Location = new Point(20, tabY);
                 _tab2Panel.Location = new Point(20, tabY);
                 _tab3Panel.Location = new Point(20, tabY);
             }
-            if (_rootPanel.Height != targetH || ClientSize.Height != targetH)
+            if (sizeChanged)
             {
                 _rootPanel.Size = new Size(1080, targetH);
                 ClientSize = new Size(1080, targetH);
+            }
+            if (tabMoved || sizeChanged || (prevTransient != showTransient) || (prevUsb != showUsb))
+            {
+                _rootPanel.Invalidate(true);
+                if (_rootPanel.IsHandleCreated)
+                {
+                    NativeMethods.ForceRedrawTree(_rootPanel.Handle, Visible);
+                }
             }
         }
 
@@ -9285,6 +9338,10 @@ namespace Undervolty.App
             SelectTab(0);
             UpdateTransientBannerLayout();
             SetStatusMessage("Imported Undervolty USB tune — applying to live CPU...", DarkTheme.AccentGreen);
+            if (IsHandleCreated && Visible)
+            {
+                NativeMethods.ForceRedrawTree(Handle, true);
+            }
             OnApplyCurveClicked(this, EventArgs.Empty);
         }
 

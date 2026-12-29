@@ -3996,25 +3996,117 @@ namespace Undervolty.App
                 bool usbWrongOk = detectedWrong.Count == 1 && !detectedWrong[0].MatchesLiveCpu;
 
                 bool usbBannerOk = false;
+                bool usbGapCleanOk = false;
+                bool usbCsHeroOk = false;
                 if (detectedMatch.Count == 1)
                 {
+                    uint gdiUsbBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
                     using (MainForm usbForm = new MainForm(tempRoot, usbTestStateDir, true, true))
                     {
+                        usbForm.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                        usbForm.SelectTab(0);
                         bool beforeHidden = !usbForm.IsUsbImportBannerVisible && usbForm.ClientSize.Height == 720;
+
                         usbForm.SetDetectedUsbTuneForTest(detectedMatch[0]);
-                        bool shownOk = usbForm.IsUsbImportBannerVisible &&
-                            usbForm.ClientSize.Height == 768 &&
-                            usbForm.UsbBannerText.IndexOf("9950X3D", StringComparison.Ordinal) >= 0 &&
-                            usbForm.UsbBannerText.IndexOf("-28.0", StringComparison.Ordinal) >= 0;
+                        bool shownOk = false;
+                        using (Bitmap shotShown = usbForm.RenderFullScreenshotBitmap())
+                        {
+                            shownOk = usbForm.IsUsbImportBannerVisible &&
+                                usbForm.ClientSize.Height == 768 &&
+                                shotShown.Width == 1080 &&
+                                shotShown.Height == 768 &&
+                                usbForm.UsbBannerText.IndexOf("9950X3D", StringComparison.Ordinal) >= 0 &&
+                                usbForm.UsbBannerText.IndexOf("-28.0", StringComparison.Ordinal) >= 0;
+                        }
+
+                        // Show offscreen at Opacity=0 so Win32 executes real synchronous RedrawWindow(RDW_UPDATENOW)
+                        // on _tab0Panel when collapsing the USB banner (170 -> 122), proving WM_PAINT covers the y=84..95 gap!
+                        usbForm.StartPosition = FormStartPosition.Manual;
+                        usbForm.Location = new Point(-32000, -32000);
+                        usbForm.ShowInTaskbar = false;
+                        usbForm.Opacity = 0.0;
+                        usbForm.Show();
+                        Application.DoEvents();
+                        usbForm.ResetTab0PaintTrackingForTest();
                         usbForm.SetDetectedUsbTuneForTest(null);
                         bool afterHidden = !usbForm.IsUsbImportBannerVisible && usbForm.ClientSize.Height == 720;
+                        int tab0PaintsAfter = usbForm.Tab0PaintCountForTest;
+                        Rectangle tab0Clip = usbForm.Tab0PaintedClipUnionForTest;
+                        bool win32RepaintOk = (tab0PaintsAfter > 0) &&
+                            tab0Clip.Top <= 84 &&
+                            tab0Clip.Bottom >= 96;
+                        usbForm.Hide();
+
+                        using (Bitmap shotAfter = usbForm.RenderFullScreenshotBitmap())
+                        {
+                            Color bg = DarkTheme.BgCanvas;
+                            Color cardPx = shotAfter.GetPixel(50, 150);
+                            bool nonBlank = (shotAfter.Width == 1080 && shotAfter.Height == 720) &&
+                                (cardPx.R != 0 || cardPx.G != 0 || cardPx.B != 0);
+                            bool gapAllBg = true;
+                            for (int gy = 208; gy <= 215 && gapAllBg; gy++)
+                            {
+                                for (int gx = 40; gx <= 1020; gx += 12)
+                                {
+                                    Color p = shotAfter.GetPixel(gx, gy);
+                                    if (Math.Abs(p.R - bg.R) > 3 || Math.Abs(p.G - bg.G) > 3 || Math.Abs(p.B - bg.B) > 3)
+                                    {
+                                        gapAllBg = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            usbGapCleanOk = win32RepaintOk && nonBlank && gapAllBg;
+                        }
+
                         usbBannerOk = beforeHidden && shownOk && afterHidden;
+                    }
+
+                    // Verify completed state with Zen 5 Curve Shaper surfaces +CS in Hero Card 1 SubText on any host CPU
+                    string csTestDir = Path.Combine(tempRoot, "v340_cs_hero_state");
+                    Directory.CreateDirectory(csTestDir);
+                    CpuIdentity hostCpuNow = StateService.GetLiveCpuIdentity();
+                    int hostCores = Math.Max(1, hostCpuNow.PhysicalCores > 0 ? hostCpuNow.PhysicalCores : 6);
+                    StringBuilder csCoresJson = new StringBuilder();
+                    for (int ci = 0; ci < hostCores; ci++)
+                    {
+                        if (ci > 0) csCoresJson.Append(',');
+                        csCoresJson.AppendFormat(
+                            CultureInfo.InvariantCulture,
+                            "\"{0}\":{{\"logicalCore\":{0},\"ccd\":{1},\"discoveredFinalCo\":-30,\"finalRecommendedCo\":-30,\"userAdjustCo\":0}}",
+                            ci,
+                            ci / 8);
+                    }
+                    string csHostStateJson = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"completedUtc\":\"2026-12-28T22:23:15Z\"," +
+                        "\"hardware\":{{\"cpuName\":\"{0}\",\"cpuid\":\"{1}\",\"physicalCores\":{2},\"ccds\":{3},\"archGeneration\":\"Zen5\",\"isX3d\":true,\"effectiveMaxTempC\":95.0}}," +
+                        "\"curveShaper\":{{\"supported\":true,\"tuned\":true,\"spec\":\"med:0,-3,-3\"}}," +
+                        "\"cores\":{{{4}}}}}",
+                        (hostCpuNow.CpuName ?? "AMD Ryzen").Replace("\\", "\\\\").Replace("\"", "\\\""),
+                        (hostCpuNow.Cpuid ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\""),
+                        hostCores,
+                        hostCores > 8 ? 2 : 1,
+                        csCoresJson.ToString());
+                    File.WriteAllText(Path.Combine(csTestDir, "state.json"), csHostStateJson, Encoding.UTF8);
+                    using (MainForm csHeroForm = new MainForm(tempRoot, csTestDir, false, true))
+                    {
+                        csHeroForm.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                        csHeroForm.SelectTab(0);
+                        usbCsHeroOk = (csHeroForm.HeroCoAvgSubText ?? string.Empty).IndexOf("+CS", StringComparison.Ordinal) >= 0;
+                    }
+
+                    NativeMethods.TrimWorkingSet();
+                    uint gdiUsbAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                    if (((int)gdiUsbAfter - (int)gdiUsbBefore) > 4)
+                    {
+                        usbGapCleanOk = false;
                     }
 
                     StateService.MarkUsbTuneHandled(usbTestStateDir, detectedMatch[0].FingerprintKey);
                 }
                 List<UsbTuneCandidate> detectedAfterDedup = StateService.DetectCompletedUsbTunes(cpu9950Match, usbTestStateDir, null, usbRoots);
-                check(usbMatchOk && usbWrongOk && usbBannerOk && detectedAfterDedup.Count == 0, "usb_tune_auto_detect_dedup_and_banner");
+                check(usbMatchOk && usbWrongOk && usbBannerOk && usbGapCleanOk && usbCsHeroOk && detectedAfterDedup.Count == 0, "usb_tune_auto_detect_dedup_and_banner");
 
                 // 35. Core-count-aware Windows profile estimates, Deepen skip discount, & elapsed/all-core crash parsing
                 double winExp6 = StateService.EstimateWindowsProfileMinutes("Express", 6, false, false);

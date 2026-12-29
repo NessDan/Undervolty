@@ -16,6 +16,11 @@ namespace Undervolty.App
         internal const int ATTACH_PARENT_PROCESS = -1;
         internal const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
         internal const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
+        internal const uint RDW_INVALIDATE = 0x0001;
+        internal const uint RDW_ERASE = 0x0004;
+        internal const uint RDW_ALLCHILDREN = 0x0080;
+        internal const uint RDW_UPDATENOW = 0x0100;
+        internal const uint RDW_FRAME = 0x0400;
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -35,6 +40,24 @@ namespace Undervolty.App
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+        internal static void ForceRedrawTree(IntPtr hWnd, bool updateNow)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            uint flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN;
+            if (updateNow) flags |= RDW_UPDATENOW;
+            try
+            {
+                RedrawWindow(hWnd, IntPtr.Zero, IntPtr.Zero, flags);
+            }
+            catch
+            {
+            }
+        }
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
