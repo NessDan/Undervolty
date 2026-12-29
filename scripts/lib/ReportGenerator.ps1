@@ -817,7 +817,11 @@ if (`$null -ne `$csExit -and [int]`$csExit -ne 0) { Write-Warning "set-cs return
         ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot):$($_.CppcRank)" }) -join ','
     } else { '' }
     $expSiliconVecEsc = $expSiliconVec.Replace("'", "''")
-    $slotMapSpec = ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$(if ($null -ne $_.FinalCo) { $_.FinalCo } else { 0 })" }) -join ','
+    # Gate physical slot map on real hardware topology metadata ($hasCppcRanks) just like $expSiliconVec
+    # so compact UV1:/history profiles without wafer-harvesting slot maps never false-trip exit 42 on 6C/12C CPUs!
+    $slotMapSpec = if ($hasCppcRanks) {
+        ($coreRows | ForEach-Object { "$($_.Ccd):$($_.PhysicalSlot)=$(if ($null -ne $_.FinalCo) { $_.FinalCo } else { 0 })" }) -join ','
+    } else { '' }
     $slotMapSpecEsc = $slotMapSpec.Replace("'", "''")
 
     $escapedFallbackSmu = ([string]$Config.Paths.SmuCtlExe).Replace("'", "''")
@@ -1086,8 +1090,12 @@ startValues = $ccValues
         try {
             $coArr = [int[]]@($coreRows | ForEach-Object { [int]$_.FinalCo })
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            $qrCsSpec = if ($csTuned -and (-not [string]::IsNullOrWhiteSpace($csSpec))) { $csSpec } else { '' }
+            $qrProfName = [string](Get-Prop $State 'profileName' 'Custom')
+            $qrAvgCoVal = if ($coArr.Count -gt 0) { ($coArr | Measure-Object -Average).Average } else { 0.0 }
+            $qrAvgCoStr = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', [double]$qrAvgCoVal)
             $cheatQrUrl = if (Get-Command Get-BiosCheatSheetQrUrl -ErrorAction SilentlyContinue) {
-                Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+                Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pbo 'ppt' $null) -ThermalCapC ([int]$effMaxTemp) -CurveShaperSpec $qrCsSpec -CpuName $cpuName -BclkMhz $bclkMhz -ProfileLabel "$qrProfName (Avg CO $qrAvgCoStr)"
             } else { $cheatText }
             $cheatQrSvg = Get-QrCodeSvg -Text $cheatQrUrl -QuietZone 2
         } catch {}
@@ -1575,10 +1583,33 @@ if (cbBase > 0 && cbFin > 0) {
     { label: 'Cinebench 2024 Single', val: cb1Fin ? cb1Fin.toFixed(0) + ' pts' : (cb1Base ? cb1Base.toFixed(0) + ' (base)' : 'Deferred (Session 0)'), sub: (cb1Base > 0 && cb1Fin > 0) ? ('Delta vs CO=0: ' + pct(cb1Base, cb1Fin, false)) : "Run 'A/B Bench' on desktop" }
   );
 } else {
+  const abSum = STATE.abSummary || null;
+  const scBase = STATE.baseline?.singleCoreBench?.totalScoreOpsPerSec || STATE.baseline?.singleCoreBench?.scoreOpsPerSec || 0;
+  const scFin = STATE.finalBench?.singleCoreBench?.totalScoreOpsPerSec || STATE.finalBench?.singleCoreBench?.scoreOpsPerSec || 0;
+  const peakScMhz = Number(abSum?.peakSingleCoreMhz || STATE.finalBench?.peakBoostBench?.peakEffectiveMhz || STATE.finalBench?.singleCoreBench?.peakEffectiveMhz || 0);
+  const acSubExtra = (abSum && abSum.effMhzDelta)
+    ? (` • ${abSum.effMhzDelta >= 0 ? '+' : ''}${Math.round(abSum.effMhzDelta)} MHz` + (abSum.tempDeltaC != null ? `, ${abSum.tempDeltaC > 0 ? '+' : ''}${Number(abSum.tempDeltaC).toFixed(1)}°C` : ''))
+    : '';
   kpiData.push(
-    { label: 'All-Core MicroBench', val: acFin ? Math.round(acFin).toLocaleString() : (acBase ? Math.round(acBase).toLocaleString() + ' (base)' : 'Pending'), sub: 'ops/s Delta vs CO=0: ' + pct(acBase, acFin, false) },
-    { label: 'y-cruncher 250m Multi', val: ycFin ? ycFin.toFixed(2) + 's' : (ycBase ? ycBase.toFixed(2) + 's (base)' : 'Pending'), sub: 'Speedup vs CO=0: ' + pct(ycBase, ycFin, true) }
+    { label: 'All-Core MicroBench', val: acFin ? Math.round(acFin).toLocaleString() : (acBase ? Math.round(acBase).toLocaleString() + ' (base)' : 'Pending'), sub: 'Delta vs CO=0: ' + pct(acBase, acFin, false) + acSubExtra }
   );
+  if (ycBase > 0 || ycFin > 0) {
+    kpiData.push(
+      { label: 'y-cruncher 250m Multi', val: ycFin ? ycFin.toFixed(2) + 's' : (ycBase ? ycBase.toFixed(2) + 's (base)' : 'Pending'), sub: 'Speedup vs CO=0: ' + pct(ycBase, ycFin, true) }
+    );
+  } else if (peakScMhz > 0 || scFin > 0) {
+    const pkCore = abSum?.peakSingleCoreIndex ?? STATE.finalBench?.peakBoostCore ?? STATE.finalBench?.topBoostCore ?? 0;
+    const scSub = (scBase > 0 && scFin > 0)
+      ? (`1T Gain: ${pct(scBase, scFin, false)}` + (abSum?.peakSingleCoreDeltaMhz ? ` • Peak ${abSum.peakSingleCoreDeltaMhz >= 0 ? '+' : ''}${Number(abSum.peakSingleCoreDeltaMhz).toFixed(0)} MHz (C${pkCore})` : ` (C${pkCore})`))
+      : (`Core ${pkCore} Peak Boost`);
+    kpiData.push(
+      { label: peakScMhz > 0 ? 'Peak 1T Boost' : 'Single-Core MicroBench', val: peakScMhz > 0 ? (peakScMhz.toFixed(1) + ' MHz') : Math.round(scFin).toLocaleString(), sub: scSub }
+    );
+  } else {
+    kpiData.push(
+      { label: 'y-cruncher 250m Multi', val: 'Pending', sub: 'Speedup vs CO=0: —' }
+    );
+  }
 }
 
 kpiData.push(
@@ -1646,7 +1677,15 @@ function renderStretch(coreIdx) {
   }
   const W = 500, H = 260, padL = 52, padR = 46, padT = 18, padB = 34;
   const plotW = W - padL - padR, plotH = H - padT - padB;
-  const scores = pts.map(p => p.scoreOpsPerSec);
+  const ptScore = p => {
+    const v = Number(p.scoreOpsPerSec ?? p.opsPerSec ?? 0);
+    return Number.isFinite(v) ? v : 0;
+  };
+  const ptRatio = p => {
+    const v = Number(p.stretchRatio ?? (p.stretchPpm != null ? (Number(p.stretchPpm) / 1000000) : 1));
+    return Number.isFinite(v) ? v : 1;
+  };
+  const scores = pts.map(ptScore);
   const minS = Math.min(...scores) * 0.97, maxS = Math.max(...scores) * 1.02;
   const xAt = i => padL + (pts.length === 1 ? plotW/2 : (i / (pts.length - 1)) * plotW);
   const yScore = v => padT + plotH - ((v - minS) / Math.max(1, maxS - minS)) * plotH;
@@ -1657,15 +1696,17 @@ function renderStretch(coreIdx) {
   svg += `<line x1="${padL}" y1="${yThresh}" x2="${W-padR}" y2="${yThresh}" stroke="#f87171" stroke-dasharray="4,4" opacity="0.6"/>`;
   svg += `<text x="${W-padR+4}" y="${yThresh+4}" fill="#f87171" font-size="10">0.965</text>`;
 
-  const scorePath = pts.map((p, i) => `${i===0?'M':'L'}${xAt(i).toFixed(1)},${yScore(p.scoreOpsPerSec).toFixed(1)}`).join(' ');
-  const ratioPath = pts.map((p, i) => `${i===0?'M':'L'}${xAt(i).toFixed(1)},${yRatio(p.stretchRatio ?? 1).toFixed(1)}`).join(' ');
+  const scorePath = pts.map((p, i) => `${i===0?'M':'L'}${xAt(i).toFixed(1)},${yScore(ptScore(p)).toFixed(1)}`).join(' ');
+  const ratioPath = pts.map((p, i) => `${i===0?'M':'L'}${xAt(i).toFixed(1)},${yRatio(ptRatio(p)).toFixed(1)}`).join(' ');
   svg += `<path d="${scorePath}" fill="none" stroke="#38bdf8" stroke-width="2.5"/>`;
   svg += `<path d="${ratioPath}" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5,3"/>`;
 
   pts.forEach((p, i) => {
     const x = xAt(i);
-    svg += `<circle cx="${x}" cy="${yScore(p.scoreOpsPerSec)}" r="4" fill="#38bdf8"><title>CO ${fmtCo(p.co)}: ${p.scoreOpsPerSec} ops/s</title></circle>`;
-    svg += `<circle cx="${x}" cy="${yRatio(p.stretchRatio ?? 1)}" r="3.5" fill="#a78bfa"><title>CO ${fmtCo(p.co)}: Stretch Ratio ${(p.stretchRatio ?? 1).toFixed(3)}</title></circle>`;
+    const sc = ptScore(p);
+    const sr = ptRatio(p);
+    svg += `<circle cx="${x}" cy="${yScore(sc)}" r="4" fill="#38bdf8"><title>CO ${fmtCo(p.co)}: ${Math.round(sc).toLocaleString()} ops/s</title></circle>`;
+    svg += `<circle cx="${x}" cy="${yRatio(sr)}" r="3.5" fill="#a78bfa"><title>CO ${fmtCo(p.co)}: Stretch Ratio ${sr.toFixed(3)}</title></circle>`;
     svg += `<text x="${x}" y="${H-10}" text-anchor="middle" fill="#8fa3bf" font-size="11">${fmtCo(p.co)}</text>`;
   });
   svg += `<text x="${padL-6}" y="${padT+8}" text-anchor="end" fill="#38bdf8" font-size="10">${maxS.toFixed(0)}</text>`;
@@ -1697,10 +1738,25 @@ document.querySelector('#coreTable tbody').innerHTML = ROWS.map(r => {
   </tr>`;
 }).join('');
 
-// 5. Benchmarks Table (omits Cinebench when neither >0; clearly labels Session 0 deferred Cinebench!)
+// 5. Benchmarks Table (omits Cinebench/y-cruncher when absent; surfaces USB Single-Core & Peak Boost!)
 const bRows = [];
 if (acBase > 0 || acFin > 0) {
   bRows.push(['Built-in All-Core MicroBench (ops/s)', acBase, acFin, false, true, false]);
+}
+const scBenchBase = STATE.baseline?.singleCoreBench?.totalScoreOpsPerSec || STATE.baseline?.singleCoreBench?.scoreOpsPerSec || 0;
+const scBenchFin = STATE.finalBench?.singleCoreBench?.totalScoreOpsPerSec || STATE.finalBench?.singleCoreBench?.scoreOpsPerSec || 0;
+if (scBenchBase > 0 || scBenchFin > 0) {
+  bRows.push(['Built-in Single-Core MicroBench (ops/s)', scBenchBase, scBenchFin, false, true, false]);
+}
+const abPeakBase = Number(STATE.abSummary?.basePeakSingleCoreMhz || 0);
+const abPeakFin = Number(STATE.abSummary?.peakSingleCoreMhz || 0);
+if (abPeakBase > 0 || abPeakFin > 0) {
+  bRows.push(['Peak Single-Core Boost (MHz)', abPeakBase, abPeakFin, false, false, false]);
+}
+const abEffBase = Number(STATE.abSummary?.baseEffMhz || STATE.baseline?.allCoreBench?.effectiveMhz || 0);
+const abEffFin = Number(STATE.abSummary?.finalEffMhz || STATE.finalBench?.allCoreBench?.effectiveMhz || 0);
+if (abEffBase > 0 && abEffFin > 0) {
+  bRows.push(['All-Core Avg Effective Clock (MHz)', abEffBase, abEffFin, false, false, false]);
 }
 if (cbBase > 0 || cbFin > 0) {
   bRows.push(['Cinebench 2024 Multi-Core (pts)', cbBase, cbFin, false, false, true]);
@@ -1708,8 +1764,17 @@ if (cbBase > 0 || cbFin > 0) {
 if (cb1Base > 0 || cb1Fin > 0) {
   bRows.push(['Cinebench 2024 Single-Core (pts)', cb1Base, cb1Fin, false, false, true]);
 }
-bRows.push(['y-cruncher 250m Multi (s)', ycBase, ycFin, true, false, false]);
-bRows.push(['y-cruncher 50m Single (s)', STATE.baseline?.ycruncherSingle?.computeTimeSec || 0, STATE.finalBench?.ycruncherSingle?.computeTimeSec || 0, true, false, false]);
+const yc1Base = STATE.baseline?.ycruncherSingle?.computeTimeSec || 0;
+const yc1Fin = STATE.finalBench?.ycruncherSingle?.computeTimeSec || 0;
+if (ycBase > 0 || ycFin > 0) {
+  bRows.push(['y-cruncher 250m Multi (s)', ycBase, ycFin, true, false, false]);
+}
+if (yc1Base > 0 || yc1Fin > 0) {
+  bRows.push(['y-cruncher 50m Single (s)', yc1Base, yc1Fin, true, false, false]);
+}
+if (bRows.length === 0) {
+  bRows.push(['y-cruncher 250m Multi (s)', 0, 0, true, false, false]);
+}
 
 document.querySelector('#benchTable tbody').innerHTML = bRows.map(([name, b, f, low, isInt, isCb]) => {
   const fmtVal = v => v > 0 ? (isInt ? Math.round(v).toLocaleString() : Number(v).toFixed(2)) : '—';
@@ -1781,11 +1846,13 @@ if (csData && csData.tuned && csData.spec) {
     if ((csData.medFreqFinal ?? 0) !== 0 || (csData.medFreqRaw ?? 0) !== 0) {
       csCards.push({ label: 'Medium Frequency (Med / High Temp)', val: fmtCo(csData.medFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.medFreqRaw ?? 0)} • Low Temp: 0` });
     }
-    csCards.push(
-      { label: 'High Frequency (Med / High Temp)', val: fmtCo(csData.highFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.highFreqRaw ?? 0)} • Low Temp: 0` },
-      { label: 'Max Frequency (Med / High Temp)', val: fmtCo(csData.maxFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.maxFreqRaw ?? 0)} • Low Temp: 0` },
-      { label: 'CLI Apply Spec', val: csData.spec, sub: 'Auto-applied via Apply-FinalOverclock.ps1' }
-    );
+    if ((csData.highFreqFinal ?? 0) !== 0 || (csData.highFreqRaw ?? 0) !== 0 || (csData.medFreqFinal ?? 0) === 0) {
+      csCards.push({ label: 'High Frequency (Med / High Temp)', val: fmtCo(csData.highFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.highFreqRaw ?? 0)} • Low Temp: 0` });
+    }
+    if ((csData.maxFreqFinal ?? 0) !== 0 || (csData.maxFreqRaw ?? 0) !== 0 || (csData.medFreqFinal ?? 0) === 0) {
+      csCards.push({ label: 'Max Frequency (Med / High Temp)', val: fmtCo(csData.maxFreqFinal ?? 0), sub: `Raw verified: ${fmtCo(csData.maxFreqRaw ?? 0)} • Low Temp: 0` });
+    }
+    csCards.push({ label: 'CLI Apply Spec', val: csData.spec, sub: 'Auto-applied via Apply-FinalOverclock.ps1' });
     csKpisEl.innerHTML = csCards.map(k => `<div class="card" style="background:#0f172a;"><div class="kpi-label">${esc(k.label)}</div><div class="kpi-val" style="font-size:20px;">${esc(k.val)}</div><div class="kpi-sub">${esc(k.sub)}</div></div>`).join('');
   }
 }
@@ -1826,6 +1893,9 @@ const isThermalStepped = typeof pbo.selectedName === 'string' && pbo.selectedNam
 const pboLimitLine = (pbo.ppt !== null && pbo.ppt !== undefined && Number(pbo.ppt) > 0)
   ? `Set <strong>PBO Limits</strong> = <code>Manual</code> (PPT: <code>${pbo.ppt}W</code>, TDC: <code>${fmtLim(pbo.tdc, 'A')}</code>, EDC: <code>${fmtLim(pbo.edc, 'A')}</code>)` + (isThermalStepped ? ` <em>(Prime95 small-FFT thermal cap &mdash; can leave on <code>Auto / Motherboard</code> in BIOS if daily temps stay &lt;90&deg;C)</em>` : '')
   : `Set <strong>PBO Limits</strong> = <code>Motherboard</code>`;
+const csBiosStep = (META.curveShaper && META.curveShaper.tuned && META.curveShaper.spec)
+  ? `<li>Open <code>Curve Shaper</code> &rarr; apply <code>${esc(META.curveShaper.spec)}</code> <em>(Low Temp = 0)</em>.</li>`
+  : '';
 document.getElementById('biosGuideBox').innerHTML = `
   <div><strong>Detected Board Guide:</strong> <code>${esc(bg.vendor || 'Generic AM5')}</code> &mdash; ${esc(bg.menuNote || '')}</div>
   <ol>
@@ -1833,6 +1903,7 @@ document.getElementById('biosGuideBox').innerHTML = `
     <li>Set <strong>Precision Boost Overdrive</strong> = <code>Advanced / Manual</code>. ${pboLimitLine}.</li>
     <li>Set <strong>Platform Thermal Throttle Ctrl</strong> = <code>${Math.round(META.effectiveMaxTempC)}&deg;C</code>${META.isX3d ? ' <em>(X3D V-Cache protection)</em>' : ''}.</li>
     <li>Open <code>${esc(bg.curveOptimizerPath || 'Curve Optimizer')}</code> &rarr; set <strong>Per Core</strong> and enter each core's Sign &amp; Magnitude from the table above.</li>
+    ${csBiosStep}
     <li>Press <strong>${esc(bg.saveKey || 'F10')}</strong> to Save &amp; Reset. <em>Locked A620/OEM board? Run <code>scripts\\Install-BootOverclock.ps1 -Install</code> for safe boot-time auto-apply.</em></li>
   </ol>`;
 </script>

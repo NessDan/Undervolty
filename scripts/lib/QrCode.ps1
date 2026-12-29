@@ -9,14 +9,32 @@ using System.Text;
 
 namespace Undervolty {
     public static class QrEncoder {
-        // Single-block ISO/IEC 18004 Byte-mode specs: (version, dataCodewords, eccCodewords, eccFormatBits, alignCenter)
+        // ISO/IEC 18004 Byte-mode specs (Versions 1..10, matching usb-os/app/undervolty_qr.py verbatim):
+        // { version, totalDataCw, eccPerBlock, blocksG1, dataG1, blocksG2, dataG2, eccFormatBits }
         // eccFormatBits: M = 0 (00), L = 1 (01)
         private static readonly int[][] Specs = new int[][] {
-            new[] { 1, 16, 10, 0,  0 }, // V1-M (21x21, max 14 bytes)
-            new[] { 2, 28, 16, 0, 18 }, // V2-M (25x25, max 26 bytes)
-            new[] { 3, 44, 26, 0, 22 }, // V3-M (29x29, max 42 bytes)
-            new[] { 4, 80, 20, 1, 26 }, // V4-L (33x33, max 78 bytes)
-            new[] { 5, 108, 26, 1, 30 } // V5-L (37x37, max 106 bytes)
+            new[] {  1,  16, 10, 1,  16, 0,  0, 0 }, // V1-M  (21x21, max  14 bytes)
+            new[] {  2,  28, 16, 1,  28, 0,  0, 0 }, // V2-M  (25x25, max  26 bytes)
+            new[] {  3,  44, 26, 1,  44, 0,  0, 0 }, // V3-M  (29x29, max  42 bytes)
+            new[] {  4,  80, 20, 1,  80, 0,  0, 1 }, // V4-L  (33x33, max  78 bytes)
+            new[] {  5, 108, 26, 1, 108, 0,  0, 1 }, // V5-L  (37x37, max 106 bytes)
+            new[] {  6, 136, 18, 2,  68, 0,  0, 1 }, // V6-L  (41x41, max 134 bytes)
+            new[] {  7, 156, 20, 2,  78, 0,  0, 1 }, // V7-L  (45x45, max 154 bytes)
+            new[] {  8, 194, 24, 2,  97, 0,  0, 1 }, // V8-L  (49x49, max 192 bytes)
+            new[] {  9, 232, 30, 2, 116, 0,  0, 1 }, // V9-L  (53x53, max 230 bytes)
+            new[] { 10, 274, 18, 2,  68, 2, 69, 1 }  // V10-L (57x57, max 271 bytes)
+        };
+        private static readonly int[][] AlignCoords = new int[][] {
+            new int[0],
+            new[] { 6, 18 },
+            new[] { 6, 22 },
+            new[] { 6, 26 },
+            new[] { 6, 30 },
+            new[] { 6, 34 },
+            new[] { 6, 22, 38 },
+            new[] { 6, 24, 42 },
+            new[] { 6, 26, 46 },
+            new[] { 6, 28, 50 }
         };
 
         private static byte GfMul(int x, int y) {
@@ -28,7 +46,7 @@ namespace Undervolty {
             return (byte)r;
         }
 
-        private static byte[] ComputeRsEcc(byte[] data, int eccLen) {
+        private static byte[] ComputeRsEcc(byte[] data, int offset, int length, int eccLen) {
             byte[] gen = new byte[eccLen];
             gen[eccLen - 1] = 1;
             int root = 1;
@@ -41,8 +59,8 @@ namespace Undervolty {
             }
 
             byte[] rem = new byte[eccLen];
-            foreach (byte b in data) {
-                byte factor = (byte)(b ^ rem[0]);
+            for (int i = 0; i < length; i++) {
+                byte factor = (byte)(data[offset + i] ^ rem[0]);
                 Array.Copy(rem, 1, rem, 0, eccLen - 1);
                 rem[eccLen - 1] = 0;
                 for (int j = 0; j < eccLen; j++) {
@@ -81,6 +99,22 @@ namespace Undervolty {
                     int dist = Math.Max(Math.Abs(dr), Math.Abs(dc));
                     SetFunc(mod, isFunc, cr + dr, cc + dc, dist != 1);
                 }
+            }
+        }
+
+        private static void DrawVersionBits(bool[,] mod, bool[,] isFunc, int ver, int n) {
+            if (ver < 7) return;
+            int rem = ver;
+            for (int i = 0; i < 12; i++) {
+                rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+            }
+            int bits = (ver << 12) | rem;
+            for (int i = 0; i < 18; i++) {
+                bool bit = ((bits >> i) & 1) != 0;
+                int a = n - 11 + (i % 3);
+                int b = i / 3;
+                SetFunc(mod, isFunc, a, b, bit);
+                SetFunc(mod, isFunc, b, a, bit);
             }
         }
 
@@ -163,28 +197,35 @@ namespace Undervolty {
         public static bool[][] Encode(string text) {
             byte[] payload = Encoding.UTF8.GetBytes(text ?? string.Empty);
             int[] spec = null;
-            foreach (var s in Specs) {
-                // Byte mode overhead: 4-bit mode + 8-bit length = 12 bits; total <= dataCodewords * 8
-                if ((12 + payload.Length * 8) <= s[1] * 8) {
+            int specIdx = -1;
+            for (int si = 0; si < Specs.Length; si++) {
+                var s = Specs[si];
+                int ccBitsCand = (s[0] <= 9) ? 8 : 16;
+                if ((4 + ccBitsCand + payload.Length * 8) <= s[1] * 8) {
                     spec = s;
+                    specIdx = si;
                     break;
                 }
             }
             if (spec == null) {
-                throw new ArgumentException("QR payload too long for Versions 1-5 (" + payload.Length + " bytes).");
+                throw new ArgumentException("QR payload too long for Versions 1-10 (" + payload.Length + " bytes).");
             }
 
             int ver = spec[0];
             int dataCw = spec[1];
-            int eccCw = spec[2];
-            int eccFmt = spec[3];
-            int alignPos = spec[4];
+            int eccPerBlock = spec[2];
+            int b1 = spec[3];
+            int d1 = spec[4];
+            int b2 = spec[5];
+            int d2 = spec[6];
+            int eccFmt = spec[7];
+            int ccBits = (ver <= 9) ? 8 : 16;
             int n = 17 + 4 * ver;
 
             // 1. Build data codewords
             var bits = new List<bool>(dataCw * 8);
             AppendBits(bits, 0x4, 4);               // Byte mode
-            AppendBits(bits, payload.Length, 8);    // Char count (V1-V9)
+            AppendBits(bits, payload.Length, ccBits);
             foreach (byte b in payload) AppendBits(bits, b, 8);
             int termLen = Math.Min(4, dataCw * 8 - bits.Count);
             AppendBits(bits, 0, termLen);
@@ -201,11 +242,42 @@ namespace Undervolty {
                 dataBytes[i] = ((i - byteCount) % 2 == 0) ? (byte)0xEC : (byte)0x11;
             }
 
-            // 2. Compute Reed-Solomon ECC codewords & assemble final bitstream
-            byte[] eccBytes = ComputeRsEcc(dataBytes, eccCw);
-            byte[] allCw = new byte[dataCw + eccCw];
-            Array.Copy(dataBytes, 0, allCw, 0, dataCw);
-            Array.Copy(eccBytes, 0, allCw, dataCw, eccCw);
+            // 2. Split into RS blocks & interleave data + ECC codewords (supports V1..V10 multi-group!)
+            int totalBlocks = b1 + b2;
+            byte[][] dataBlocks = new byte[totalBlocks][];
+            byte[][] eccBlocks = new byte[totalBlocks][];
+            int offset = 0;
+            int blkIdx = 0;
+            for (int i = 0; i < b1; i++) {
+                byte[] blk = new byte[d1];
+                Array.Copy(dataBytes, offset, blk, 0, d1);
+                offset += d1;
+                dataBlocks[blkIdx] = blk;
+                eccBlocks[blkIdx] = ComputeRsEcc(blk, 0, d1, eccPerBlock);
+                blkIdx++;
+            }
+            for (int i = 0; i < b2; i++) {
+                byte[] blk = new byte[d2];
+                Array.Copy(dataBytes, offset, blk, 0, d2);
+                offset += d2;
+                dataBlocks[blkIdx] = blk;
+                eccBlocks[blkIdx] = ComputeRsEcc(blk, 0, d2, eccPerBlock);
+                blkIdx++;
+            }
+
+            byte[] allCw = new byte[dataCw + (totalBlocks * eccPerBlock)];
+            int outPos = 0;
+            int maxDataLen = Math.Max(d1, d2);
+            for (int i = 0; i < maxDataLen; i++) {
+                for (int b = 0; b < totalBlocks; b++) {
+                    if (i < dataBlocks[b].Length) allCw[outPos++] = dataBlocks[b][i];
+                }
+            }
+            for (int i = 0; i < eccPerBlock; i++) {
+                for (int b = 0; b < totalBlocks; b++) {
+                    allCw[outPos++] = eccBlocks[b][i];
+                }
+            }
 
             // 3. Draw function patterns
             bool[,] baseMod = new bool[n, n];
@@ -220,12 +292,18 @@ namespace Undervolty {
             DrawFinder(baseMod, isFunc, n, 0, 0);
             DrawFinder(baseMod, isFunc, n, 0, n - 7);
             DrawFinder(baseMod, isFunc, n, n - 7, 0);
-            // Alignment pattern (V2..V5 have single alignment at (alignPos, alignPos))
-            if (alignPos > 0) {
-                DrawAlignment(baseMod, isFunc, alignPos, alignPos);
+            // Alignment patterns (V2..V10 grid, skipping finder corners)
+            int[] alignPts = AlignCoords[specIdx];
+            for (int ai = 0; ai < alignPts.Length; ai++) {
+                for (int aj = 0; aj < alignPts.Length; aj++) {
+                    int ar = alignPts[ai], ac = alignPts[aj];
+                    if ((ar == 6 && ac == 6) || (ar == 6 && ac == n - 7) || (ar == n - 7 && ac == 6)) continue;
+                    DrawAlignment(baseMod, isFunc, ar, ac);
+                }
             }
-            // Reserve format areas with dummy pattern
+            // Reserve format areas & draw 18-bit version info (V7..V10)
             DrawFormat(baseMod, isFunc, n, eccFmt, 0);
+            DrawVersionBits(baseMod, isFunc, ver, n);
 
             // 4. Place data + ECC bits in zig-zag order
             int bitIdx = 0;
@@ -416,7 +494,12 @@ function Get-BiosCheatSheetQrUrl {
         [Parameter(Mandatory)][int[]]$CoreOffsets,
         $PboPpt = $null,
         [int]$ThermalCapC = 92,
-        [string]$BaseUrl = 'https://undervolty-api.undervolty.workers.dev/b'
+        [string]$BaseUrl = 'https://undervolty-api.undervolty.workers.dev/b',
+        [string]$CurveShaperSpec = '',
+        [string]$CpuName = '',
+        [double]$BclkMhz = 100.0,
+        [string]$ProfileLabel = '',
+        [string]$ShareCode = ''
     )
     $vCode = switch -Regex ($Vendor) {
         'ASUS'     { 'A'; break }
@@ -438,7 +521,39 @@ function Get-BiosCheatSheetQrUrl {
     }
     $pPart = if ($null -ne $PboPpt -and [int]$PboPpt -gt 0) { "&p=$([int]$PboPpt)" } else { '' }
     $url = "${BaseUrl}?v=${vCode}&t=${ThermalCapC}${pPart}&${coParam}"
-    if ([System.Text.Encoding]::UTF8.GetByteCount($url) -le 104) {
+    $maxQrBytes = 260
+
+    $tryAppend = {
+        param([string]$cur, [string]$suffix)
+        if ([string]::IsNullOrWhiteSpace($suffix)) { return $cur }
+        $cand = $cur + $suffix
+        if ([System.Text.Encoding]::UTF8.GetByteCount($cand) -le $maxQrBytes) { return $cand }
+        return $cur
+    }
+
+    if ($BclkMhz -ge 95.0 -and $BclkMhz -le 120.0 -and [Math]::Abs($BclkMhz - 100.0) -ge 0.25) {
+        $bStr = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', $BclkMhz)
+        $url = & $tryAppend $url "&b=$bStr"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CpuName)) {
+        $cpuTag = $CpuName.Trim()
+        if ($cpuTag -match 'Ryzen\s+\d+\s+([A-Za-z0-9\-]+)') { $cpuTag = $Matches[1] }
+        elseif ($cpuTag.Length -gt 24) { $cpuTag = $cpuTag.Substring(0, 24).Trim() }
+        $url = & $tryAppend $url ("&cpu=" + [Uri]::EscapeDataString($cpuTag))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CurveShaperSpec)) {
+        $url = & $tryAppend $url ("&cs=" + [Uri]::EscapeDataString($CurveShaperSpec.Trim()))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ShareCode)) {
+        $url = & $tryAppend $url ("&code=" + [Uri]::EscapeDataString($ShareCode.Trim()))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ProfileLabel)) {
+        $lbl = $ProfileLabel.Trim()
+        if ($lbl.Length -gt 48) { $lbl = $lbl.Substring(0, 48).Trim() }
+        $url = & $tryAppend $url ("&n=" + [Uri]::EscapeDataString($lbl))
+    }
+
+    if ([System.Text.Encoding]::UTF8.GetByteCount($url) -le 271) {
         return $url
     }
     return (Get-BiosCheatSheetQrPayload -Vendor $Vendor -CoreOffsets $CoreOffsets -PboPpt $PboPpt -ThermalCapC $ThermalCapC)

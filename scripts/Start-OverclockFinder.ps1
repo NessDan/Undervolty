@@ -4491,7 +4491,9 @@ function Invoke-Phase3ClockStretchMap {
 
         $runningPeak = 0.0
         foreach ($ep in $curve) {
-            $eSc = [double](Get-Prop $ep 'scoreOpsPerSec' 0)
+            $eScRaw = Get-Prop $ep 'scoreOpsPerSec' $null
+            if ($null -eq $eScRaw) { $eScRaw = Get-Prop $ep 'opsPerSec' 0 }
+            $eSc = [double]$eScRaw
             if ($eSc -gt $runningPeak) { $runningPeak = $eSc }
         }
 

@@ -1127,11 +1127,44 @@ static int cmd_stretch(int fd, int argc, char **argv)
 	req.flags = UV_STRETCH_FLAG_IRQ_DISABLED | (with_load ? UV_STRETCH_FLAG_WITH_LOAD : 0U);
 
 	/* Ensure PBO +200 MHz CPPC Max_Perf=0xFF is active on this unclamped core before warming/sampling */
-	if (with_load && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL)) {
+	bool unlock_cppc = (with_load && should_unlock_cppc_boost(fd, &topo, NULL, NULL, NULL));
+	if (unlock_cppc) {
 		if (core >= 0 && (uint32_t)core < topo.count)
 			unlock_cppc_boost_for_core(fd, &topo.cores[core]);
 		else
 			(void)unlock_cppc_boost_for_cpu(fd, req.cpu, NULL, NULL);
+	}
+
+	/* Temporarily shift housekeeping CPU 0 (+ sibling) EPP to power when sampling core != 0
+	 * so idle CCD0 drops into C6 and never clamps CCD1 to the 2-CCD 5,700 MHz ceiling! */
+	uint32_t saved_hk_cpus[2];
+	char saved_hk_epp[2][64];
+	int saved_hk_cnt = 0;
+	if (with_load && req.cpu != 0U) {
+		uint32_t hk_list[2] = { 0U, 0xFFFFFFFFU };
+		int hk_n = 1;
+
+		if (topo.count > 0 && topo.cores[0].os_cpu_primary == 0U &&
+		    topo.cores[0].os_cpu_sibling != 0xFFFFFFFFU &&
+		    topo.cores[0].os_cpu_sibling != req.cpu)
+			hk_list[hk_n++] = topo.cores[0].os_cpu_sibling;
+
+		for (int h = 0; h < hk_n; h++) {
+			char epath[160], cur_epp[64];
+
+			snprintf(epath, sizeof(epath),
+				 "/sys/devices/system/cpu/cpu%u/cpufreq/energy_performance_preference",
+				 hk_list[h]);
+			if (read_sysfs_str(epath, cur_epp, sizeof(cur_epp)) &&
+			    strcmp(cur_epp, "power") != 0 && strcmp(cur_epp, "balance_power") != 0) {
+				if (write_sysfs_str(epath, "power") || write_sysfs_str(epath, "balance_power")) {
+					saved_hk_cpus[saved_hk_cnt] = hk_list[h];
+					snprintf(saved_hk_epp[saved_hk_cnt], sizeof(saved_hk_epp[saved_hk_cnt]),
+						 "%s", cur_epp);
+					saved_hk_cnt++;
+				}
+			}
+		}
 	}
 
 	/*
@@ -1148,13 +1181,11 @@ static int cmd_stretch(int fd, int argc, char **argv)
 			(void)deterministic_work_block(0x55AA7733ULL, 1024, &warm_sink);
 	}
 
-	if (ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req) < 0) {
-		printf("{\"ok\":false,\"error\":\"STRETCH_IOCTL_FAILED\",\"errno\":%d}\n", errno);
-		return 2;
-	}
+	int ioctl_rc = ioctl(fd, UV_IOC_SAMPLE_STRETCH, &req);
+	int ioctl_err = errno;
 
 	/* If a transient mid-FID step / SMI caused stretch_ppm < 996500, spin 4 ms more and re-sample once */
-	if (with_load && req.status == 0 && req.stretch_ppm < 996500U) {
+	if (ioctl_rc == 0 && with_load && req.status == 0 && req.stretch_ppm < 996500U) {
 		struct uv_stretch_req retry_req;
 		double warm_sink = 0.0;
 		uint64_t t_warm = now_mono_ns();
@@ -1169,6 +1200,22 @@ static int cmd_stretch(int fd, int argc, char **argv)
 		    retry_req.status == 0 &&
 		    retry_req.stretch_ppm > req.stretch_ppm)
 			req = retry_req;
+	}
+
+	for (int h = 0; h < saved_hk_cnt; h++) {
+		char epath[160];
+
+		snprintf(epath, sizeof(epath),
+			 "/sys/devices/system/cpu/cpu%u/cpufreq/energy_performance_preference",
+			 saved_hk_cpus[h]);
+		write_sysfs_str(epath, saved_hk_epp[h]);
+		if (unlock_cppc)
+			(void)unlock_cppc_boost_for_cpu(fd, saved_hk_cpus[h], NULL, NULL);
+	}
+
+	if (ioctl_rc < 0) {
+		printf("{\"ok\":false,\"error\":\"STRETCH_IOCTL_FAILED\",\"errno\":%d}\n", ioctl_err);
+		return 2;
 	}
 
 	double stretch_ratio = req.stretch_ppm / 1000000.0;
@@ -1614,6 +1661,11 @@ struct bench_worker_arg {
 	double peak_eff_mhz;
 	double peak_rep_mhz;
 	int32_t max_tctl_mc;
+	int32_t max_ccd0_mc;
+	int32_t max_ccd1_mc;
+	bool ccd0_valid;
+	bool ccd1_valid;
+	uint32_t load_vid_raw;
 };
 
 static void *bench_worker_fn(void *arg)
@@ -1698,8 +1750,17 @@ static void *bench_worker_fn(void *arg)
 	bool snap0_ok = false, snap1_ok = false;
 	uint64_t warm_ns = w->duration_ns / 4ULL;
 	if (warm_ns > 250000000ULL) warm_ns = 250000000ULL;
-	uint64_t next_thm_ns = warm_ns;
+	/* For <= 10s single-core local benches, skip 300ms mid-loop SMN thermal reads so PCI 00:00.0
+	 * reads never perturb sustained 1T FMA clocks or touch idle CCD0 sensors; sample right at exit! */
+	uint64_t next_thm_ns = (do_local && w->duration_ns <= 10000000000ULL)
+		? (w->duration_ns + 1000000000ULL)
+		: warm_ns;
 	int32_t max_tctl_mc = 0;
+	int32_t max_ccd0_mc = 0;
+	int32_t max_ccd1_mc = 0;
+	bool ccd0_valid = false;
+	bool ccd1_valid = false;
+	uint32_t load_vid_raw = 0;
 
 	memset(&snap0, 0, sizeof(snap0));
 	memset(&snap1, 0, sizeof(snap1));
@@ -1720,9 +1781,20 @@ static void *bench_worker_fn(void *arg)
 			struct uv_thermal_sample thm;
 
 			memset(&thm, 0, sizeof(thm));
-			if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0 &&
-			    thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
-				max_tctl_mc = thm.tctl_mc;
+			if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0) {
+				if (thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
+					max_tctl_mc = thm.tctl_mc;
+				if (thm.ccd0_valid && thm.ccd0_mc > -20000 && thm.ccd0_mc <= 135000 && (!ccd0_valid || thm.ccd0_mc > max_ccd0_mc)) {
+					max_ccd0_mc = thm.ccd0_mc;
+					ccd0_valid = true;
+				}
+				if (thm.ccd1_valid && thm.ccd1_mc > -20000 && thm.ccd1_mc <= 135000 && (!ccd1_valid || thm.ccd1_mc > max_ccd1_mc)) {
+					max_ccd1_mc = thm.ccd1_mc;
+					ccd1_valid = true;
+				}
+				if (thm.hw_vid_raw >= 51U && thm.hw_vid_raw <= 281U)
+					load_vid_raw = thm.hw_vid_raw;
+			}
 			next_thm_ns = el_ns + 300000000ULL;
 		}
 
@@ -1751,10 +1823,26 @@ static void *bench_worker_fn(void *arg)
 		}
 
 		memset(&thm, 0, sizeof(thm));
-		if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0 &&
-		    thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
-			max_tctl_mc = thm.tctl_mc;
+		if (ioctl(w->smu_fd, UV_IOC_READ_THERMAL, &thm) == 0) {
+			if (thm.tctl_mc > 0 && thm.tctl_mc <= 135000 && thm.tctl_mc > max_tctl_mc)
+				max_tctl_mc = thm.tctl_mc;
+			if (thm.ccd0_valid && thm.ccd0_mc > -20000 && thm.ccd0_mc <= 135000 && (!ccd0_valid || thm.ccd0_mc > max_ccd0_mc)) {
+				max_ccd0_mc = thm.ccd0_mc;
+				ccd0_valid = true;
+			}
+			if (thm.ccd1_valid && thm.ccd1_mc > -20000 && thm.ccd1_mc <= 135000 && (!ccd1_valid || thm.ccd1_mc > max_ccd1_mc)) {
+				max_ccd1_mc = thm.ccd1_mc;
+				ccd1_valid = true;
+			}
+			if (thm.hw_vid_raw >= 51U && thm.hw_vid_raw <= 281U)
+				load_vid_raw = thm.hw_vid_raw;
+		}
 		w->max_tctl_mc = max_tctl_mc;
+		w->max_ccd0_mc = max_ccd0_mc;
+		w->max_ccd1_mc = max_ccd1_mc;
+		w->ccd0_valid = ccd0_valid;
+		w->ccd1_valid = ccd1_valid;
+		w->load_vid_raw = load_vid_raw;
 
 		/* Immediate local 250us IRQ-disabled stretch sample right after FMA loop (zero PLL-step skew, zero IPI!) */
 		memset(&st_req, 0, sizeof(st_req));
@@ -1976,6 +2064,11 @@ static int cmd_bench(int fd, int argc, char **argv)
 	double peak_rep_mhz_out = 0.0;
 	uint32_t sppm_out = 1000000U;
 	int32_t max_tctl_mc = 0;
+	int32_t max_ccd0_mc = 0;
+	int32_t max_ccd1_mc = 0;
+	bool ccd0_valid_out = false;
+	bool ccd1_valid_out = false;
+	uint32_t load_vid_raw_out = 0;
 
 	if (!single_core_local) {
 		/* Multi-core / all-core / subset (or no /dev/undervolty_smu): mid-run stretch + thermal poll */
@@ -2055,8 +2148,19 @@ static int cmd_bench(int fd, int argc, char **argv)
 				struct uv_thermal_sample thm;
 
 				memset(&thm, 0, sizeof(thm));
-				if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) == 0)
+				if (ioctl(fd, UV_IOC_READ_THERMAL, &thm) == 0) {
 					raw_mc = thm.tctl_mc;
+					if (thm.ccd0_valid && thm.ccd0_mc > -20000 && thm.ccd0_mc <= 135000 && (!ccd0_valid_out || thm.ccd0_mc > max_ccd0_mc)) {
+						max_ccd0_mc = thm.ccd0_mc;
+						ccd0_valid_out = true;
+					}
+					if (thm.ccd1_valid && thm.ccd1_mc > -20000 && thm.ccd1_mc <= 135000 && (!ccd1_valid_out || thm.ccd1_mc > max_ccd1_mc)) {
+						max_ccd1_mc = thm.ccd1_mc;
+						ccd1_valid_out = true;
+					}
+					if (thm.hw_vid_raw >= 51U && thm.hw_vid_raw <= 281U)
+						load_vid_raw_out = thm.hw_vid_raw;
+				}
 			}
 			int32_t cur_mc = resolve_tctl_mc_with_hwmon_fallback(raw_mc);
 			if (cur_mc > 0 && cur_mc <= 135000 && cur_mc > max_tctl_mc)
@@ -2118,6 +2222,11 @@ static int cmd_bench(int fd, int argc, char **argv)
 		peak_eff_mhz_out = wargs[0].got_peak ? wargs[0].peak_eff_mhz : eff_mhz_out;
 		peak_rep_mhz_out = wargs[0].got_peak ? wargs[0].peak_rep_mhz : rep_mhz_out;
 		max_tctl_mc = resolve_tctl_mc_with_hwmon_fallback(wargs[0].max_tctl_mc);
+		max_ccd0_mc = wargs[0].max_ccd0_mc;
+		max_ccd1_mc = wargs[0].max_ccd1_mc;
+		ccd0_valid_out = wargs[0].ccd0_valid;
+		ccd1_valid_out = wargs[0].ccd1_valid;
+		load_vid_raw_out = wargs[0].load_vid_raw;
 	}
 	if (elapsed_sec <= 0.001) elapsed_sec = 0.001;
 
@@ -2130,12 +2239,14 @@ static int cmd_bench(int fd, int argc, char **argv)
 	}
 	uint32_t new_smca = (smca_after > smca_before) ? (smca_after - smca_before) : 0U;
 	bool passed = all_ok && (new_smca == 0U);
+	bool vid_valid = (load_vid_raw_out >= 51U && load_vid_raw_out <= 281U);
+	double load_vid_v = vid_valid ? (0.245 + ((double)load_vid_raw_out * 0.005)) : 0.0;
 
 	printf("{\"ok\":%s,\"passed\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%u,"
 	       "\"elapsedSec\":%.3f,\"totalScoreOpsPerSec\":%.1f,\"scoreOpsPerSec\":%.1f,"
 	       "\"stretchValid\":%s,\"effectiveMhz\":%.1f,\"reportedMhz\":%.1f,"
 	       "\"peakEffectiveMhz\":%.1f,\"peakReportedMhz\":%.1f,\"stretchRatio\":%.6f,\"stretchPpm\":%u,"
-	       "\"peakTempC\":%.2f,\"checksumOk\":%s,\"smcaNewErrors\":%u",
+	       "\"peakTempC\":%.2f,\"ccd0TempC\":",
 	       passed ? "true" : "false", passed ? "true" : "false",
 	       subset_mode ? "subset" : (all_cores ? "all-cores" : "single-core"),
 	       (all_cores || subset_mode) ? -1 : core, nthreads,
@@ -2147,7 +2258,13 @@ static int cmd_bench(int fd, int argc, char **argv)
 	       peak_rep_mhz_out,
 	       got_stretch ? (sppm_out / 1000000.0) : 1.0,
 	       got_stretch ? sppm_out : 1000000U,
-	       max_tctl_mc / 1000.0, all_ok ? "true" : "false", new_smca);
+	       max_tctl_mc / 1000.0);
+	if (ccd0_valid_out) printf("%.2f", max_ccd0_mc / 1000.0); else printf("null");
+	printf(",\"ccd1TempC\":");
+	if (ccd1_valid_out) printf("%.2f", max_ccd1_mc / 1000.0); else printf("null");
+	printf(",\"hwVidRaw\":%u,\"loadVidV\":", load_vid_raw_out);
+	if (vid_valid) printf("%.3f", load_vid_v); else printf("null");
+	printf(",\"checksumOk\":%s,\"smcaNewErrors\":%u", all_ok ? "true" : "false", new_smca);
 	if (failed_core_cnt == 1U)
 		printf(",\"failingCoreHint\":%d", failed_cores[0]);
 	if (failed_core_cnt > 0U) {

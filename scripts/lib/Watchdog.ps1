@@ -773,8 +773,15 @@ function Select-ClockStretchKnee {
 
     for ($idx = 0; $idx -lt $sorted.Count; $idx++) {
         $pt = $sorted[$idx]
-        $sc = [double](Get-Prop $pt 'scoreOpsPerSec' 0)
-        $sr = [double](Get-Prop $pt 'stretchRatio' 1.0)
+        $scRaw = Get-Prop $pt 'scoreOpsPerSec' $null
+        if ($null -eq $scRaw) { $scRaw = Get-Prop $pt 'opsPerSec' 0 }
+        $sc = [double]$scRaw
+        $srRaw = Get-Prop $pt 'stretchRatio' $null
+        if ($null -eq $srRaw) {
+            $sppmVal = Get-Prop $pt 'stretchPpm' $null
+            $srRaw = if ($null -ne $sppmVal) { [double]$sppmVal / 1000000.0 } else { 1.0 }
+        }
+        $sr = [double]$srRaw
         $dropFromPeakPct = if ($bestScore -gt 0) { (($bestScore - $sc) / $bestScore) * 100.0 } else { 0.0 }
 
         # 1. Hardware APERF/MPERF clock stretching (< 0.965), OR mild ratio sag (< 0.980) paired with throughput drop (> 1.5%)
@@ -788,8 +795,15 @@ function Select-ClockStretchKnee {
                 $isConfirmedThroughputCollapse = $true
             } else {
                 $nextPt = $sorted[$idx + 1]
-                $nextSc = [double](Get-Prop $nextPt 'scoreOpsPerSec' 0)
-                $nextSr = [double](Get-Prop $nextPt 'stretchRatio' 1.0)
+                $nextScRaw = Get-Prop $nextPt 'scoreOpsPerSec' $null
+                if ($null -eq $nextScRaw) { $nextScRaw = Get-Prop $nextPt 'opsPerSec' 0 }
+                $nextSc = [double]$nextScRaw
+                $nextSrRaw = Get-Prop $nextPt 'stretchRatio' $null
+                if ($null -eq $nextSrRaw) {
+                    $nextSppm = Get-Prop $nextPt 'stretchPpm' $null
+                    $nextSrRaw = if ($null -ne $nextSppm) { [double]$nextSppm / 1000000.0 } else { 1.0 }
+                }
+                $nextSr = [double]$nextSrRaw
                 $nextDrop = if ($bestScore -gt 0) { (($bestScore - $nextSc) / $bestScore) * 100.0 } else { 0.0 }
                 if (($nextSr -gt 0 -and $nextSr -lt 0.980) -or ($nextDrop -gt $unstretchedDropThresh)) {
                     $isConfirmedThroughputCollapse = $true

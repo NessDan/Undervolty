@@ -16,6 +16,7 @@ import ctypes
 import datetime as dt
 import html
 import json
+import math
 import os
 import re
 import time
@@ -231,18 +232,21 @@ def select_top_boost_core(state: Optional[Dict[str, Any]]) -> int:
     return int(best_key)
 
 
-def select_peak_boost_candidate_core(
+def select_peak_boost_candidate_cores(
     state: Optional[Dict[str, Any]],
     top_core: Optional[int] = None,
-) -> Optional[int]:
-    """Return the deepest-tuned high-CPPC core on the top boost CCD (e.g., CCD1 on 9950X3D)
-    when its verified CO is strictly deeper than top_core's CO (otherwise None)."""
+) -> List[int]:
+    """Return up to 2 secondary single-core boost candidates on the top boost CCD:
+      1. Any tied-#1 (or within 2 CPPC points) core on top_ccd whose verified CO is strictly deeper
+         than top_core's CO (e.g. C9 tied at CPPC 236 with C8 on 9950X3D).
+      2. The deepest-tuned core on top_ccd (breaking ties by highest CPPC rank, e.g. C10/C12)."""
     cores = (state or {}).get("cores") if isinstance(state, dict) else None
     if not isinstance(cores, dict) or len(cores) <= 1:
-        return None
+        return []
     top = select_top_boost_core(state) if top_core is None else int(top_core)
     top_obj = cores.get(str(top)) or {}
     top_ccd = int(top_obj.get("ccd", 0))
+    top_cppc = int(top_obj.get("cppcPerfRank") or 0)
 
     def _resolved_co(c_obj: Dict[str, Any]) -> Optional[int]:
         for key in ("finalRecommendedCo", "discoveredFinalCo", "combinedLimit", "deepIsolatedLimit"):
@@ -252,24 +256,90 @@ def select_peak_boost_candidate_core(
         return None
 
     top_co = _resolved_co(top_obj)
-    same_ccd_cands: List[Tuple[int, int, int]] = []
+    tied_cands: List[Tuple[int, int, int]] = []
+    deep_cands: List[Tuple[int, int, int]] = []
     for k, c_obj in cores.items():
         if not isinstance(c_obj, dict):
             continue
-        if int(c_obj.get("ccd", 0)) != top_ccd:
+        ik = int(k)
+        if ik == top or int(c_obj.get("ccd", 0)) != top_ccd:
             continue
         co_v = _resolved_co(c_obj)
         if co_v is None:
             continue
-        same_ccd_cands.append((co_v, -int(c_obj.get("cppcPerfRank") or 0), int(k)))
+        cppc_v = int(c_obj.get("cppcPerfRank") or 0)
+        if top_cppc > 0 and cppc_v >= max(1, top_cppc - 2) and (top_co is None or co_v < top_co):
+            tied_cands.append((-cppc_v, co_v, ik))
+        if top_co is None or co_v < top_co:
+            deep_cands.append((co_v, -cppc_v, ik))
 
-    if not same_ccd_cands:
+    chosen: List[int] = []
+    if tied_cands:
+        tied_cands.sort()
+        chosen.append(tied_cands[0][2])
+    if deep_cands:
+        deep_cands.sort()
+        best_deep = deep_cands[0][2]
+        if best_deep not in chosen:
+            chosen.append(best_deep)
+    return chosen[:2]
+
+
+def select_peak_boost_candidate_core(
+    state: Optional[Dict[str, Any]],
+    top_core: Optional[int] = None,
+) -> Optional[int]:
+    """Return the primary secondary high-CPPC/deep-CO boost candidate on top_ccd (or None)."""
+    cands = select_peak_boost_candidate_cores(state, top_core=top_core)
+    return cands[0] if cands else None
+
+
+def compute_silicon_lottery_estimate(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compute deterministic AM5 Silicon Lottery percentile & tier using the exact reference cohort
+    priors and normal CDF from cloud/undervolty-telemetry/src/index.mjs."""
+    if not isinstance(state, dict):
         return None
-    same_ccd_cands.sort()
-    best_co, _neg_cppc, best_idx = same_ccd_cands[0]
-    if best_idx != top and (top_co is None or best_co < top_co):
-        return best_idx
-    return None
+    try:
+        co_list = extract_final_co_list(state)
+    except Exception:
+        return None
+    if not co_list:
+        return None
+    hw = state.get("hardware") or {}
+    arch_gen = str(hw.get("archGeneration") or "")
+    is_zen5 = "zen5" in arch_gen.lower()
+    is_x3d = bool(hw.get("isX3d", False)) or ("x3d" in str(hw.get("cpuName") or "").lower())
+    if is_zen5 and is_x3d:
+        prior_mean, prior_sd, cohort_label = -21.5, 6.0, "Zen 5 X3D Reference Cohort"
+    elif is_zen5:
+        prior_mean, prior_sd, cohort_label = -23.5, 6.5, "Zen 5 AM5 Reference Cohort"
+    elif is_x3d:
+        prior_mean, prior_sd, cohort_label = -22.0, 6.0, "Zen 4 X3D Reference Cohort"
+    else:
+        prior_mean, prior_sd, cohort_label = -24.5, 6.5, "Zen 4 AM5 Reference Cohort"
+
+    avg_co = round(sum(co_list) / len(co_list), 1)
+    # More negative CO = stronger silicon => positive z-score
+    z = (prior_mean - avg_co) / prior_sd
+    cdf = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    pct = max(1, min(99, int(round(cdf * 100.0))))
+    if pct >= 92:
+        tier = "Diamond Silicon"
+    elif pct >= 75:
+        tier = "Gold Silicon"
+    elif pct >= 45:
+        tier = "Silver Silicon"
+    else:
+        tier = "Bronze Silicon"
+
+    return {
+        "source": "offline-am5-prior",
+        "cohort": cohort_label,
+        "avgCo": avg_co,
+        "percentile": pct,
+        "topPercent": max(1, 100 - pct),
+        "tier": tier,
+    }
 
 
 def can_run_ab_benchmark(state: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
@@ -339,8 +409,10 @@ def encode_uv1_transfer_code(
         int(hw["initialFmaxMhz"]) if hw.get("initialFmaxMhz") and int(hw["initialFmaxMhz"]) > 0 else None
     )
     cs_spec = normalize_curve_shaper_spec(cs.get("spec") or "")
+    tc_val = hw.get("effectiveMaxTempC")
+    tc_int = int(round(float(tc_val))) if (tc_val is not None and 60.0 <= float(tc_val) <= 105.0) else None
 
-    payload = {
+    payload: Dict[str, Any] = {
         "v": 1,
         "n": clean_name,
         "cpu": cpu_name,
@@ -356,6 +428,8 @@ def encode_uv1_transfer_code(
         "cs": cs_spec,
         "co": co_list,
     }
+    if tc_int is not None:
+        payload["tc"] = tc_int
     compact_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     # Raw DEFLATE (wbits=-15) matches .NET System.IO.Compression.DeflateStream!
@@ -421,6 +495,12 @@ def build_uvprofile_object(
 
     state_snapshot = copy.deepcopy(state)
     state_snapshot["updatedUtc"] = now_iso
+    lottery_obj = state_snapshot.get("siliconLottery")
+    if not isinstance(lottery_obj, dict) or not lottery_obj.get("tier"):
+        est_lot = compute_silicon_lottery_estimate(state_snapshot)
+        if est_lot:
+            state_snapshot["siliconLottery"] = est_lot
+            lottery_obj = est_lot
     if clean_exports is not None:
         state_snapshot["exports"] = {k: v for k, v in clean_exports.items() if k != "exportError"}
     elif isinstance(state_snapshot.get("exports"), dict):
@@ -453,8 +533,8 @@ def build_uvprofile_object(
         "allCoreOpsPerSec": ac.get("totalScoreOpsPerSec"),
         "ycMultiSec": (fin_bench.get("ycruncherMulti") or {}).get("computeTimeSec"),
         "peakTempC": ac.get("peakTempC"),
-        "lotteryTier": (state.get("siliconLottery") or {}).get("tier", ""),
-        "lotteryPercentile": (state.get("siliconLottery") or {}).get("percentile"),
+        "lotteryTier": (lottery_obj or {}).get("tier", ""),
+        "lotteryPercentile": (lottery_obj or {}).get("percentile"),
         "state": state_snapshot,
     }
 
@@ -758,8 +838,33 @@ def export_all_usb_artifacts(
     if not status.startswith("ABORTED"):
         try:
             co_list = extract_final_co_list(state)
+            # Hydrate deterministic offline Silicon Lottery estimate (never overwriting a live cloud response)
+            cur_lot = state.get("siliconLottery")
+            if not isinstance(cur_lot, dict) or not cur_lot.get("tier"):
+                est_lot = compute_silicon_lottery_estimate(state)
+                if est_lot:
+                    state["siliconLottery"] = est_lot
             prof_preview = build_uvprofile_object(state, saved_utc=export_now_iso)
-            prof_path = os.path.join(prof_dir, f"{prof_preview['id']}.uvprofile.json")
+            base_slug = prof_preview["id"]
+            cand_path = os.path.join(prof_dir, f"{base_slug}.uvprofile.json")
+            # Avoid silently overwriting a different historical run that shares the same profile + Avg CO
+            if os.path.isfile(cand_path):
+                try:
+                    with open(cand_path, "r", encoding="utf-8") as ef:
+                        existing_prof = json.load(ef)
+                    ex_co = str((existing_prof or {}).get("coSummary") or "")
+                    ex_comp = str((((existing_prof or {}).get("state") or {}).get("completedUtc")) or "")
+                    cur_comp = str(state.get("completedUtc") or "")
+                    same_run = (ex_co == prof_preview["coSummary"]) and ((not cur_comp) or (not ex_comp) or ex_comp == cur_comp)
+                    if not same_run:
+                        ts_dt = parse_iso_utc_timestamp(cur_comp) or dt.datetime.now(dt.timezone.utc)
+                        ts_tag = ts_dt.strftime("%Y%m%d-%H%M")
+                        slug_ts = f"{base_slug}-{ts_tag}"
+                        cand_path = os.path.join(prof_dir, f"{slug_ts}.uvprofile.json")
+                        prof_preview["id"] = slug_ts
+                except Exception:
+                    pass
+            prof_path = cand_path
             outputs["profilePath"] = prof_path
 
             uv1_code = encode_uv1_transfer_code(state, name=prof_preview["name"])
@@ -842,6 +947,11 @@ def export_all_usb_artifacts(
     ]
     if run_time_str:
         md_lines.append(f"- **Total Run Time:** `{run_time_str}`")
+    lot_rep = state.get("siliconLottery") if isinstance(state.get("siliconLottery"), dict) else None
+    if lot_rep and lot_rep.get("tier") and lot_rep.get("percentile") is not None:
+        md_lines.append(
+            f"- **Silicon Lottery Rank:** **{lot_rep['tier']}** (`{lot_rep['percentile']}th` percentile, Top `{max(1, 100 - int(lot_rep['percentile']))}%` — {lot_rep.get('cohort', 'AM5 Reference Cohort')})"
+        )
     ab_reason_rep = str(state.get("abortReason") or "").strip()
     ab_cat_rep = str(state.get("abortCategory") or "").strip()
     if status.startswith("ABORTED") and ab_reason_rep:
@@ -920,9 +1030,14 @@ def export_all_usb_artifacts(
             )
         if ab.get("curveShaperSpec"):
             md_lines.append(f"- **Curve Shaper Applied:** `{ab['curveShaperSpec']}`")
+        if ab.get("loadVidDeltaMv") is not None and ab.get("baseLoadVidV") and ab.get("finalLoadVidV"):
+            md_lines.append(
+                f"- **All-Core Load VID:** `{ab['baseLoadVidV']:.3f} V` -> `{ab['finalLoadVidV']:.3f} V` (**{ab['loadVidDeltaMv']:+.0f} mV**)"
+            )
         txt_lines.extend([
             "--------------------------------------------------------------",
-            f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Clock: {ab['effMhzDelta']:+.0f} MHz  |  Temp Delta: {ab['tempDeltaC']:+.1f} C",
+            f"A/B All-Core Gain: {ab['allCoreDeltaPct']:+.2f}%  |  Clock: {ab['effMhzDelta']:+.0f} MHz  |  Temp Delta: {ab['tempDeltaC']:+.1f} C"
+            + (f"  |  VID: {ab['loadVidDeltaMv']:+.0f} mV" if ab.get("loadVidDeltaMv") is not None else ""),
         ])
         if ab.get("hasSingleCore"):
             pk_txt = (
@@ -977,13 +1092,28 @@ def export_all_usb_artifacts(
                 f"<p>Peak Single-Core Boost (Core {ab['peakSingleCoreIndex']}, CCD {ab['peakSingleCoreCcd']}): "
                 f"<b>{ab['peakSingleCoreMhz']:.1f} MHz</b></p>"
             )
+        vid_html = (
+            f" | Load VID: <b>{ab['loadVidDeltaMv']:+.0f} mV</b> ({ab['baseLoadVidV']:.3f} &rarr; {ab['finalLoadVidV']:.3f} V)"
+            if ab.get("loadVidDeltaMv") is not None and ab.get("baseLoadVidV") and ab.get("finalLoadVidV")
+            else ""
+        )
         ab_html = (
             f"<div class='card'><h2>A/B Benchmark Summary (Stock CO=0 vs Tuned)</h2>"
             f"<p>All-Core Throughput: <b>{ab['allCoreDeltaPct']:+.2f}%</b> | "
             f"Effective Clock: <b>{ab['effMhzDelta']:+.0f} MHz</b> ({ab['baseEffMhz']:.0f} &rarr; {ab['finalEffMhz']:.0f} MHz) | "
-            f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b> ({ab['baseTempC']:.1f} &rarr; {ab['finalTempC']:.1f} &deg;C)</p>"
+            f"Peak Temp: <b>{ab['tempDeltaC']:+.1f} &deg;C</b> ({ab['baseTempC']:.1f} &rarr; {ab['finalTempC']:.1f} &deg;C){vid_html}</p>"
             f"{sc_html}{pk_html}</div>"
         )
+    cs_html = (
+        f"<div class='card'><h2>Zen 5 Curve Shaper</h2>"
+        f"<p><b>Spec:</b> <code>{html.escape(str(cs['spec']))}</code></p>"
+        f"<p><b>BIOS Path:</b> {html.escape(guide['csPath'])}</p></div>"
+    ) if (cs.get("tuned") and cs.get("spec") and not status.startswith("ABORTED")) else ""
+    lot_html = (
+        f" | <b>Silicon Lottery:</b> {html.escape(str(lot_rep['tier']))} ({int(lot_rep['percentile'])}th pct)"
+        if (lot_rep and lot_rep.get("tier") and lot_rep.get("percentile") is not None and not status.startswith("ABORTED"))
+        else ""
+    )
     ab_reason_html = (
         f"<div class='card' style='border-color:#ef4444;background:#2a1215;'>"
         f"<h2 style='color:#fca5a5;'>Run Aborted ({html.escape(ab_cat_rep or status)}) — SMU Reset to Safe CO=0</h2>"
@@ -1001,9 +1131,9 @@ h1,h2{{margin-top:0;color:#7dd3fc;}} table{{width:100%;border-collapse:collapse;
 code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-radius:8px;color:#86efac;}}
 </style></head><body><div class="wrap">
 <div class="card"><h1>Undervolty USB — AM5 Report</h1>
-<p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}{f" | <b>Run Time:</b> {html.escape(run_time_str)}" if run_time_str else ""} | <b>Crashes:</b> {html.escape(crash_desc)}</p>
+<p><b>CPU:</b> {html.escape(str(hw.get('cpuName','')))} | <b>Status:</b> {html.escape(status)} | <b>Board:</b> {html.escape(guide['vendor'])} {html.escape(str(hw.get('mbName','')))}{f" | <b>Run Time:</b> {html.escape(run_time_str)}" if run_time_str else ""} | <b>Crashes:</b> {html.escape(crash_desc)}{lot_html}</p>
 <p><b>BIOS CO Path:</b> {html.escape(guide['coPath'])}</p></div>
-{ab_reason_html}{ab_html}
+{ab_reason_html}{ab_html}{cs_html}
 <div class="card"><h2>Per-Core Curve Optimizer</h2><table><thead><tr><th>Core</th><th>CCD</th><th>CPPC</th><th>Final CO</th><th>BIOS Entry</th><th>Crashes</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody></table></div>
 {qr_html}{uv1_html}
@@ -1019,7 +1149,67 @@ code{{display:block;word-break:break-all;background:#090d1a;padding:10px;border-
                 saved_utc=export_now_iso,
                 clean_exports=outputs,
             )
+            prof_final["id"] = prof_preview["id"]
             save_atomic_fsync(prof_path, json.dumps(prof_final, indent=2).encode("utf-8"))
+
+            # Upsert into non-overwriting USB campaign history (UVDATA/undervolty/state/run_history.json)
+            if status == "COMPLETED":
+                hist_dir = os.path.join(data_root, "state")
+                os.makedirs(hist_dir, exist_ok=True)
+                hist_path = os.path.join(hist_dir, "run_history.json")
+                hist_list: List[Dict[str, Any]] = []
+                if os.path.isfile(hist_path):
+                    try:
+                        with open(hist_path, "r", encoding="utf-8") as hf:
+                            raw_h = json.load(hf)
+                        if isinstance(raw_h, list):
+                            hist_list = [x for x in raw_h if isinstance(x, dict)]
+                    except Exception:
+                        hist_list = []
+                entry_key = (
+                    str(prof_final.get("cpuid") or ""),
+                    str(state.get("completedUtc") or ""),
+                    str(prof_final.get("tuningProfile") or ""),
+                    str(prof_final.get("coSummary") or ""),
+                )
+                hist_entry = {
+                    "id": prof_final["id"],
+                    "name": prof_final["name"],
+                    "completedUtc": str(state.get("completedUtc") or export_now_iso),
+                    "updatedUtc": export_now_iso,
+                    "cpuName": prof_final["cpuName"],
+                    "cpuid": prof_final["cpuid"],
+                    "physicalCores": prof_final["physicalCores"],
+                    "profileName": prof_final["tuningProfile"],
+                    "avgCo": prof_final["avgCo"],
+                    "minCo": prof_final["minCo"],
+                    "maxCo": prof_final["maxCo"],
+                    "coSummary": prof_final["coSummary"],
+                    "curveShaperSpec": str(cs.get("spec") or "") if cs.get("tuned") else "",
+                    "lotteryTier": prof_final.get("lotteryTier") or "",
+                    "lotteryPercentile": prof_final.get("lotteryPercentile"),
+                    "allCoreDeltaPct": ab.get("allCoreDeltaPct") if isinstance(ab, dict) else None,
+                    "effMhzDelta": ab.get("effMhzDelta") if isinstance(ab, dict) else None,
+                    "tempDeltaC": ab.get("tempDeltaC") if isinstance(ab, dict) else None,
+                    "peakSingleCoreMhz": ab.get("peakSingleCoreMhz") if isinstance(ab, dict) else None,
+                    "profilePath": prof_path,
+                }
+                replaced = False
+                for idx_h, old_h in enumerate(hist_list):
+                    old_key = (
+                        str(old_h.get("cpuid") or ""),
+                        str(old_h.get("completedUtc") or ""),
+                        str(old_h.get("profileName") or ""),
+                        str(old_h.get("coSummary") or ""),
+                    )
+                    if old_key == entry_key:
+                        hist_list[idx_h] = hist_entry
+                        replaced = True
+                        break
+                if not replaced:
+                    hist_list.append(hist_entry)
+                save_atomic_fsync(hist_path, json.dumps(hist_list[-100:], indent=2).encode("utf-8"))
+                outputs["runHistoryPath"] = hist_path
         except Exception as exc:
             outputs["exportError"] = str(exc)
 
@@ -1090,11 +1280,11 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
             float(entry_p.get("peakEffectiveMhz") or 0.0),
             float(entry_p.get("effectiveMhz") or 0.0),
         )
-        p_rep = max(
+        raw_rep = max(
             float(entry_p.get("peakReportedMhz") or 0.0),
             float(entry_p.get("reportedMhz") or 0.0),
-            p_eff,
         )
+        p_rep = raw_rep if raw_rep > 0.0 else p_eff
         if p_eff > peak_sc_mhz:
             peak_sc_mhz = p_eff
             peak_sc_rep = p_rep
@@ -1108,6 +1298,33 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
         float((b_pk_entry or {}).get("effectiveMhz") or 0.0),
     )
 
+    def _valid_vid(obj: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not isinstance(obj, dict):
+            return None
+        v = obj.get("loadVidV")
+        if v is None:
+            raw_v = obj.get("hwVidRaw")
+            if raw_v is not None and 51 <= int(raw_v) <= 281:
+                v = 0.245 + int(raw_v) * 0.005
+        if v is None:
+            return None
+        vf = float(v)
+        return round(vf, 3) if (0.50 <= vf <= 1.65) else None
+
+    def _valid_temp(obj: Optional[Dict[str, Any]], key: str) -> Optional[float]:
+        if not isinstance(obj, dict) or obj.get(key) is None:
+            return None
+        tf = float(obj[key])
+        return round(tf, 1) if (-10.0 <= tf <= 135.0) else None
+
+    b_vid = _valid_vid(b_ac)
+    f_vid = _valid_vid(f_ac)
+    vid_delta_mv = round((f_vid - b_vid) * 1000.0, 1) if (b_vid is not None and f_vid is not None) else None
+    b_ccd0 = _valid_temp(b_ac, "ccd0TempC")
+    f_ccd0 = _valid_temp(f_ac, "ccd0TempC")
+    b_ccd1 = _valid_temp(b_ac, "ccd1TempC")
+    f_ccd1 = _valid_temp(f_ac, "ccd1TempC")
+
     sc_meta = cores_map.get(str(sc_core)) or {}
     pk_meta = cores_map.get(str(peak_sc_core)) or {}
     cs_obj = state.get("curveShaper") or {}
@@ -1117,7 +1334,7 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
         or ""
     ).strip()
 
-    return {
+    res_ab: Dict[str, Any] = {
         "baseAllCoreOps": round(b_ops, 1),
         "finalAllCoreOps": round(f_ops, 1),
         "allCoreDeltaPct": round(((f_ops - b_ops) / b_ops) * 100.0, 2),
@@ -1149,6 +1366,21 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
         "curveShaperSpec": cs_spec,
         "benchmarkedUtc": str(fin.get("benchmarkedUtc") or state.get("completedUtc") or ""),
     }
+    if b_vid is not None:
+        res_ab["baseLoadVidV"] = b_vid
+    if f_vid is not None:
+        res_ab["finalLoadVidV"] = f_vid
+    if vid_delta_mv is not None:
+        res_ab["loadVidDeltaMv"] = vid_delta_mv
+    if b_ccd0 is not None:
+        res_ab["baseCcd0TempC"] = b_ccd0
+    if f_ccd0 is not None:
+        res_ab["finalCcd0TempC"] = f_ccd0
+    if b_ccd1 is not None:
+        res_ab["baseCcd1TempC"] = b_ccd1
+    if f_ccd1 is not None:
+        res_ab["finalCcd1TempC"] = f_ccd1
+    return res_ab
 
 
 def _compute_ab_deltas(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:

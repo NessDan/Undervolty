@@ -2386,6 +2386,13 @@ namespace Undervolty.App
                 st.PboEnvelope.FmaxSteppedDown = GetBool(pbo, "fmaxSteppedDown", false);
             }
 
+            IDictionary<string, object> csDict = GetDict(root, "curveShaper");
+            if (csDict != null)
+            {
+                st.CurveShaperTuned = GetBool(csDict, "tuned", false);
+                st.CurveShaperSpec = GetString(csDict, "spec", string.Empty).Trim();
+            }
+
             IDictionary<string, object> soak = GetDict(root, "soak");
             if (soak != null)
             {
@@ -6309,6 +6316,10 @@ namespace Undervolty.App
             if (coresDict.Count == 0 && !string.IsNullOrEmpty(cp.CoSummary))
             {
                 string[] parts = cp.CoSummary.Split(',');
+                int estCoresPerCcd = (cp.Ccds > 1)
+                    ? (int)Math.Ceiling((cp.PhysicalCores > 0 ? cp.PhysicalCores : parts.Length) / (double)cp.Ccds)
+                    : (cp.PhysicalCores > 0 ? cp.PhysicalCores : parts.Length);
+                if (estCoresPerCcd <= 0) estCoresPerCcd = 8;
                 for (int i = 0; i < parts.Length; i++)
                 {
                     string[] kv = parts[i].Trim().Split(':');
@@ -6318,10 +6329,12 @@ namespace Undervolty.App
                     if (int.TryParse(kv[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out lc) &&
                         int.TryParse(kv[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out co))
                     {
+                        int ccdIdx = (cp.Ccds > 1 && lc >= estCoresPerCcd) ? 1 : 0;
+                        int slotInCcd = (ccdIdx == 0) ? lc : (lc - estCoresPerCcd);
                         Dictionary<string, object> cMap = new Dictionary<string, object>();
                         cMap["logicalCore"] = lc;
-                        cMap["physicalSlot"] = lc;
-                        cMap["ccd"] = (cp.Ccds > 1 && cp.PhysicalCores > 0 && lc >= (cp.PhysicalCores / cp.Ccds)) ? 1 : 0;
+                        cMap["physicalSlot"] = Math.Max(0, slotInCcd);
+                        cMap["ccd"] = ccdIdx;
                         cMap["cppcPerfRank"] = 0;
                         cMap["discoveredFinalCo"] = co;
                         cMap["userAdjustCo"] = 0;
@@ -6954,16 +6967,19 @@ namespace Undervolty.App
                 : DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
 
             int maxCo = offsets[0];
+            int coresPerCcdEntry = (ccds > 1) ? (int)Math.Ceiling(offsets.Length / (double)ccds) : offsets.Length;
+            if (coresPerCcdEntry <= 0) coresPerCcdEntry = 8;
             Dictionary<string, object> coresDict = new Dictionary<string, object>();
             for (int i = 0; i < offsets.Length; i++)
             {
                 int co = offsets[i];
                 if (co > maxCo) maxCo = co;
 
-                int ccdIdx = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                int ccdIdx = (ccds > 1 && i >= coresPerCcdEntry) ? 1 : 0;
+                int slotInCcd = (ccdIdx == 0) ? i : (i - coresPerCcdEntry);
                 Dictionary<string, object> cm = new Dictionary<string, object>();
                 cm["logicalCore"] = i;
-                cm["physicalSlot"] = i;
+                cm["physicalSlot"] = Math.Max(0, slotInCcd);
                 cm["ccd"] = ccdIdx;
                 cm["cppcPerfRank"] = 0;
                 cm["discoveredFinalCo"] = co;
@@ -7106,15 +7122,19 @@ namespace Undervolty.App
             int ccds = Math.Max(1, profile.Ccds > 0 ? profile.Ccds : (physCores >= 12 ? 2 : 1));
             double bclk = (profile.BclkMhz >= 95.0 && profile.BclkMhz <= 120.0) ? Math.Round(profile.BclkMhz, 2) : 100.0;
             int maxCo = offsets[0];
+            int coresPerCcdProf = (ccds > 1) ? (int)Math.Ceiling(offsets.Length / (double)ccds) : offsets.Length;
+            if (coresPerCcdProf <= 0) coresPerCcdProf = 8;
             Dictionary<string, object> coresDict = new Dictionary<string, object>();
             for (int i = 0; i < offsets.Length; i++)
             {
                 int co = offsets[i];
                 if (co > maxCo) maxCo = co;
+                int ccdIdx = (ccds > 1 && i >= coresPerCcdProf) ? 1 : 0;
+                int slotInCcd = (ccdIdx == 0) ? i : (i - coresPerCcdProf);
                 Dictionary<string, object> cm = new Dictionary<string, object>();
                 cm["logicalCore"] = i;
-                cm["physicalSlot"] = i;
-                cm["ccd"] = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                cm["physicalSlot"] = Math.Max(0, slotInCcd);
+                cm["ccd"] = ccdIdx;
                 cm["cppcPerfRank"] = 0;
                 cm["discoveredFinalCo"] = co;
                 cm["userAdjustCo"] = 0;
@@ -7364,7 +7384,7 @@ namespace Undervolty.App
                 return url;
             }
 
-            // Optional params added greedily while staying strictly <= 130 UTF-8 bytes for QrMatrix V1-V6
+            // Optional params added greedily while staying compact (<= 130 UTF-8 bytes; QrMatrix supports V1-V10 up to 271B)
             double bclk = (profile.BclkMhz >= 95.0 && profile.BclkMhz <= 120.0) ? Math.Round(profile.BclkMhz, 2) : 100.0;
             string bclkStr = Math.Abs(bclk - Math.Round(bclk)) < 0.01
                 ? ((int)Math.Round(bclk)).ToString(CultureInfo.InvariantCulture)
@@ -7451,6 +7471,18 @@ namespace Undervolty.App
             compact["nt"] = notes;
             compact["cs"] = csSpec;
             compact["co"] = offsets;
+            if (profile.RawState != null)
+            {
+                IDictionary<string, object> hwEnc = GetDict(profile.RawState, "hardware");
+                if (hwEnc != null)
+                {
+                    double tcVal = GetDouble(hwEnc, "effectiveMaxTempC", 0.0);
+                    if (tcVal >= 60.0 && tcVal <= 105.0)
+                    {
+                        compact["tc"] = (int)Math.Round(tcVal);
+                    }
+                }
+            }
 
             string json = CreateSerializer().Serialize(compact);
             byte[] utf8 = new UTF8Encoding(false).GetBytes(json);
@@ -7634,15 +7666,31 @@ namespace Undervolty.App
             string csSpec = StripLocalPathsForCloud(GetString(doc, "cs", string.Empty));
 
             int maxCo = offsets[0];
+            int coresPerCcdUv1 = (ccds > 1) ? (int)Math.Ceiling(offsets.Length / (double)ccds) : offsets.Length;
+            if (coresPerCcdUv1 <= 0) coresPerCcdUv1 = 8;
+            bool isZen5Uv1 = !string.IsNullOrEmpty(csSpec)
+                || cpuid.StartsWith("0x00B", StringComparison.OrdinalIgnoreCase)
+                || Regex.IsMatch(cpuName, @"\b9\d{3}\b");
+            bool isUsbUv1 = notes.IndexOf("Undervolty USB", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("USB", StringComparison.OrdinalIgnoreCase) >= 0;
+            int? rawTcUv1 = GetNullableInt(doc, "tc");
+            double effTempUv1 = (rawTcUv1.HasValue && rawTcUv1.Value >= 60 && rawTcUv1.Value <= 105)
+                ? (double)rawTcUv1.Value
+                : (isUsbUv1
+                    ? ((isX3d && !isZen5Uv1) ? 89.0 : 95.0)
+                    : (isX3d ? (isZen5Uv1 ? 90.0 : 87.0) : 92.0));
+
             Dictionary<string, object> coresDict = new Dictionary<string, object>();
             for (int i = 0; i < offsets.Length; i++)
             {
                 int co = offsets[i];
                 if (co > maxCo) maxCo = co;
+                int ccdIdx = (ccds > 1 && i >= coresPerCcdUv1) ? 1 : 0;
+                int slotInCcd = (ccdIdx == 0) ? i : (i - coresPerCcdUv1);
                 Dictionary<string, object> cm = new Dictionary<string, object>();
                 cm["logicalCore"] = i;
-                cm["physicalSlot"] = i;
-                cm["ccd"] = (ccds > 1 && i >= (offsets.Length / ccds)) ? 1 : 0;
+                cm["physicalSlot"] = Math.Max(0, slotInCcd);
+                cm["ccd"] = ccdIdx;
                 cm["cppcPerfRank"] = 0;
                 cm["discoveredFinalCo"] = co;
                 cm["userAdjustCo"] = 0;
@@ -7657,10 +7705,11 @@ namespace Undervolty.App
             hw["logicalThreads"] = physCores * 2;
             hw["ccds"] = ccds;
             hw["isX3d"] = isX3d;
+            hw["archGeneration"] = isZen5Uv1 ? "Zen5" : "Zen4";
             hw["bclkMhz"] = bclk;
             hw["mbVendor"] = string.Empty;
             hw["mbName"] = "AM5 Motherboard";
-            hw["effectiveMaxTempC"] = 92.0;
+            hw["effectiveMaxTempC"] = effTempUv1;
             hw["coMax"] = (bclk > 100.5 || maxCo > 5) ? Math.Min(30, Math.Max(15, maxCo)) : 5;
             if (fmax.HasValue)
             {
@@ -8669,13 +8718,17 @@ namespace Undervolty.App
                 driveDisplay = driveDisplay.Substring(0, 2).ToUpperInvariant() + "\\";
             }
 
+            IDictionary<string, object> abDict = GetDict(rawState, "abSummary");
+            string abUtc = abDict != null ? GetString(abDict, "benchmarkedUtc", string.Empty) : string.Empty;
             string fp = string.Format(
                 CultureInfo.InvariantCulture,
-                "{0}|{1}|{2}|{3}",
+                "{0}|{1}|{2}|{3}|{4}|{5}",
                 NormalizeCpuid8(cpuid),
                 completedUtc,
                 profName,
-                coSumSb.ToString());
+                coSumSb.ToString(),
+                csSpec,
+                abUtc);
 
             UsbTuneCandidate cand = new UsbTuneCandidate();
             cand.DriveRoot = driveDisplay;

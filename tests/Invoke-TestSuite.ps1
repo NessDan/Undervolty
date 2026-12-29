@@ -4245,7 +4245,7 @@ return [PSCustomObject]@{
         $imp16['state']['hardware']['archGeneration'] -eq 'Zen5' -and
         [bool]$imp16['state']['curveShaper']['tuned'] -and
         $imp16['state']['curveShaper']['spec'] -eq 'high:0,-6,-6;max:0,-3,-3' -and
-        [int]$imp16['state']['cores']['8']['ccd'] -eq 1 -and [int]$imp16['state']['cores']['8']['physicalSlot'] -eq 8 -and
+        [int]$imp16['state']['cores']['8']['ccd'] -eq 1 -and [int]$imp16['state']['cores']['8']['physicalSlot'] -eq 0 -and
         $dec16Check.CurveShaperSpec -eq 'high:0,-6,-6;max:0,-3,-3' -and (($dec16Check.CoOffsets -join ',') -eq ($cos16Expected -join ','))
     ) "UV1:... codec roundtrips 16C Dual-CCD 9950X3D profile with Zen 5 Curve Shaper ('high:0,-6,-6;max:0,-3,-3') and 2-CCD topology intact"
 

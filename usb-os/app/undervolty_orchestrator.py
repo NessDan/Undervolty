@@ -52,6 +52,7 @@ from undervolty_transfer import (
     save_atomic_fsync,
     save_state_dual_fsync,
     select_peak_boost_candidate_core,
+    select_peak_boost_candidate_cores,
     select_top_boost_core,
     summarize_crash_counts,
     utc_now_iso,
@@ -1149,9 +1150,9 @@ class UndervoltyOrchestrator:
         if self.profile_name == "SelfTest":
             return 0.2
         if self.profile_name == "Express":
-            return 8.0
-        if self.profile_name == "Standard":
             return 12.0
+        if self.profile_name == "Standard":
+            return 18.0
         if self.profile_name == "Overnight":
             return 18.0
         return 25.0
@@ -1497,6 +1498,15 @@ class UndervoltyOrchestrator:
                         c["phase2BestPass"] = None
                 elif phase == "Phase5_CombinedValidation":
                     self.state["phase5CombinedDone"] = False
+                    if workload == "combined_rotate" or ("|rot=" in co_fp):
+                        self.state["phase5KillerStage"] = "rotate"
+                        self.state["phase5KillerCore"] = int(core)
+                    elif workload == "subset_ycruncher_kizuna" or subset_cores:
+                        self.state["phase5KillerStage"] = "ccd_subset"
+                        if subset_cores:
+                            self.state["phase5KillerSubset"] = list(subset_cores)
+                    else:
+                        self.state["phase5KillerStage"] = "all_core"
                     c["combinedLimit"] = min(self.co_max, max(int(eff_off) + 2, safe_ceil)) if int(eff_off) < self.co_max else (self.co_max + 1)
                     if c["combinedLimit"] > self.co_max:
                         self.state["phase5Exhausted"] = True
@@ -1505,6 +1515,12 @@ class UndervoltyOrchestrator:
             self.state.pop("pendingBisect", None)
         elif phase == "Phase5_CombinedValidation":
             self.state["phase5CombinedDone"] = False
+            if workload == "subset_ycruncher_kizuna" or subset_cores:
+                self.state["phase5KillerStage"] = "ccd_subset"
+                if subset_cores:
+                    self.state["phase5KillerSubset"] = list(subset_cores)
+            else:
+                self.state["phase5KillerStage"] = "all_core"
             # Phase 5 multi-core hard crash (all-core, CCD subset, or bisect subset):
             # narrow via pendingBisect so ONLY the culprit core/CCD backs off!
             co_map_src = raw_co_map or {}
@@ -1792,7 +1808,8 @@ class UndervoltyOrchestrator:
             )
             top_core = select_top_boost_core(self.state)
             top_cppc = int(((self.state.get("cores") or {}).get(str(top_core)) or {}).get("cppcPerfRank", 0))
-            peak_cand_core = select_peak_boost_candidate_core(self.state, top_core=top_core)
+            peak_cand_cores = select_peak_boost_candidate_cores(self.state, top_core=top_core)
+            peak_cand_core = peak_cand_cores[0] if peak_cand_cores else None
 
             # Archive original Phase 7 A/B summary before standalone A/B overwrites baseline/finalBench
             if not self.state.get("phase7AbSummary"):
@@ -1860,8 +1877,8 @@ class UndervoltyOrchestrator:
                         return None
                     time.sleep(min(0.5, left))
 
-            stock_peak_sc: Optional[Dict[str, Any]] = None
-            tuned_peak_sc: Optional[Dict[str, Any]] = None
+            stock_peak_scs: Dict[int, Dict[str, Any]] = {}
+            tuned_peak_scs: Dict[int, Dict[str, Any]] = {}
             try:
                 self.backend.platform_tune(vcache_mode="frequency")
                 hw_info = self.backend.info()
@@ -1870,7 +1887,7 @@ class UndervoltyOrchestrator:
                 self._sync_backend_topology()
 
                 # Step 1/4: Cool Stock (CO=0, CS=0) Single-Core BEFORE All-Core!
-                pk_hint = f" + C{peak_cand_core}" if peak_cand_core is not None else ""
+                pk_hint = (" + " + "+".join(f"C{c}" for c in peak_cand_cores)) if peak_cand_cores else ""
                 cancel = _pub_ab(
                     1,
                     15,
@@ -1882,12 +1899,13 @@ class UndervoltyOrchestrator:
                 self.backend.reset_cs()
                 stock_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
                 stock_sc["core"] = top_core
-                if peak_cand_core is not None:
+                for pc_idx in peak_cand_cores:
                     cancel = _ab_settle(1.0)
                     if cancel is not None:
                         return cancel
-                    stock_peak_sc = self.backend.bench(core=peak_cand_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
-                    stock_peak_sc["core"] = peak_cand_core
+                    sc_pk = self.backend.bench(core=pc_idx, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                    sc_pk["core"] = pc_idx
+                    stock_peak_scs[pc_idx] = sc_pk
 
                 cancel = _ab_settle(1.5)
                 if cancel is not None:
@@ -1909,12 +1927,13 @@ class UndervoltyOrchestrator:
                     self.backend.reset_cs()
                 tuned_sc = self.backend.bench(core=top_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
                 tuned_sc["core"] = top_core
-                if peak_cand_core is not None:
+                for pc_idx in peak_cand_cores:
                     cancel = _ab_settle(1.0)
                     if cancel is not None:
                         return cancel
-                    tuned_peak_sc = self.backend.bench(core=peak_cand_core, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
-                    tuned_peak_sc["core"] = peak_cand_core
+                    tn_pk = self.backend.bench(core=pc_idx, all_cores=False, duration_sec=dur, watchdog=self.watchdog)
+                    tn_pk["core"] = pc_idx
+                    tuned_peak_scs[pc_idx] = tn_pk
 
                 cancel = _ab_settle(2.0)
                 if cancel is not None:
@@ -1957,17 +1976,27 @@ class UndervoltyOrchestrator:
             # Refresh tuned core effective clock & stretch telemetry so Web UI & TUI [D] matrix stay current!
             cores_map = self.state.get("cores") or {}
             self._update_core_clock_telemetry(cores_map.get(str(top_core)), tuned_sc)
-            if peak_cand_core is not None and tuned_peak_sc is not None:
-                self._update_core_clock_telemetry(cores_map.get(str(peak_cand_core)), tuned_peak_sc)
+            for pc_idx, tn_pk in tuned_peak_scs.items():
+                self._update_core_clock_telemetry(cores_map.get(str(pc_idx)), tn_pk)
+
+            # Pick best peak-boost candidate among probed secondary cores
+            best_pk_core: Optional[int] = None
+            best_pk_mhz = -1.0
+            for pc_idx, tn_pk in tuned_peak_scs.items():
+                m_pk = max(float(tn_pk.get("peakEffectiveMhz") or 0.0), float(tn_pk.get("effectiveMhz") or 0.0))
+                if m_pk > best_pk_mhz:
+                    best_pk_mhz = m_pk
+                    best_pk_core = pc_idx
 
             # Preserve baseline.ramGatePassed and all existing perCoreBench entries (Windows ReportGenerator parity!)
             prev_base = dict(self.state.get("baseline") or {})
             prev_base_pc = dict(prev_base.get("perCoreBench") or {})
             prev_base_pc[str(top_core)] = stock_sc
-            if peak_cand_core is not None and stock_peak_sc is not None:
-                prev_base_pc[str(peak_cand_core)] = stock_peak_sc
-                prev_base["peakBoostCore"] = peak_cand_core
-                prev_base["peakBoostBench"] = stock_peak_sc
+            for pc_idx, sc_pk in stock_peak_scs.items():
+                prev_base_pc[str(pc_idx)] = sc_pk
+            if best_pk_core is not None and best_pk_core in stock_peak_scs:
+                prev_base["peakBoostCore"] = best_pk_core
+                prev_base["peakBoostBench"] = stock_peak_scs[best_pk_core]
             prev_base["allCoreBench"] = stock_ac
             prev_base["singleCoreBench"] = stock_sc
             prev_base["perCoreBench"] = prev_base_pc
@@ -1977,10 +2006,11 @@ class UndervoltyOrchestrator:
             prev_fin = dict(self.state.get("finalBench") or {})
             prev_fin_pc = dict(prev_fin.get("perCoreBench") or {})
             prev_fin_pc[str(top_core)] = tuned_sc
-            if peak_cand_core is not None and tuned_peak_sc is not None:
-                prev_fin_pc[str(peak_cand_core)] = tuned_peak_sc
-                prev_fin["peakBoostCore"] = peak_cand_core
-                prev_fin["peakBoostBench"] = tuned_peak_sc
+            for pc_idx, tn_pk in tuned_peak_scs.items():
+                prev_fin_pc[str(pc_idx)] = tn_pk
+            if best_pk_core is not None and best_pk_core in tuned_peak_scs:
+                prev_fin["peakBoostCore"] = best_pk_core
+                prev_fin["peakBoostBench"] = tuned_peak_scs[best_pk_core]
             prev_fin["allCoreBench"] = tuned_ac
             prev_fin["singleCoreBench"] = tuned_sc
             prev_fin["perCoreBench"] = prev_fin_pc
@@ -2274,15 +2304,27 @@ class UndervoltyOrchestrator:
 
         dur = float(self.prof["benchSec"])
         top_core = select_top_boost_core(self.state)
+        top_cppc_b0 = int(((self.state.get("cores") or {}).get(str(top_core)) or {}).get("cppcPerfRank", 0))
+        top_ccd_b0 = int(((self.state.get("cores") or {}).get(str(top_core)) or {}).get("ccd", 0))
+        tied_top_b0 = {
+            int(k) for k, co_obj in (self.state.get("cores") or {}).items()
+            if int(k) != top_core
+            and int((co_obj or {}).get("ccd", 0)) == top_ccd_b0
+            and int((co_obj or {}).get("cppcPerfRank", 0)) >= max(1, top_cppc_b0 - 2)
+        }
         self._thermal_settle(3.0)
-        # Run cool Single-Core baselines FIRST (starting with top_core) BEFORE All-Core heat soak!
-        core_keys = sorted(self.state["cores"].keys(), key=lambda k: (0 if int(k) == top_core else 1, int(k)))
+        # Run cool Single-Core baselines FIRST (starting with top_core and any tied-#1 CPPC sibling) BEFORE All-Core heat soak!
+        core_keys = sorted(
+            self.state["cores"].keys(),
+            key=lambda k: (0 if int(k) == top_core else (1 if int(k) in tied_top_b0 else 2), int(k)),
+        )
         per_core: Dict[str, Any] = {}
         for k in core_keys:
             self.check_control_commands()
-            pc_dur = dur if int(k) == top_core else max(0.25, dur * 0.5)
-            per_core[k] = self.backend.bench(core=int(k), all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
-            per_core[k]["core"] = int(k)
+            ik = int(k)
+            pc_dur = dur if (ik == top_core or ik in tied_top_b0) else max(0.25, dur * 0.5)
+            per_core[k] = self.backend.bench(core=ik, all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
+            per_core[k]["core"] = ik
         self._thermal_settle(1.5)
         all_core = self.backend.bench(all_cores=True, duration_sec=dur, watchdog=self.watchdog)
 
@@ -2618,7 +2660,7 @@ class UndervoltyOrchestrator:
             c["smcaErrors"] = int(c.get("smcaErrors", 0)) + int(res["smcaNewErrors"])
         if offset not in c.get("failedOffsets", []):
             c.setdefault("failedOffsets", []).append(offset)
-        self.state.setdefault("crashHistory", []).append({
+        ev_sf: Dict[str, Any] = {
             "timestampUtc": utc_now_iso(),
             "type": "SMCA_ERROR" if res.get("reason") == "SMCA_ERROR" else "SOFT_ERROR",
             "phase": phase,
@@ -2626,7 +2668,11 @@ class UndervoltyOrchestrator:
             "offset": offset,
             "workload": res.get("workload", ""),
             "reason": res.get("reason", "ERROR"),
-        })
+        }
+        f_sub = str(res.get("failedSubtest") or "").strip()
+        if f_sub:
+            ev_sf["failedSubtest"] = f_sub
+        self.state.setdefault("crashHistory", []).append(ev_sf)
 
     def _phase3_clock_stretch(self) -> None:
         cores = self.state["cores"]
@@ -2666,15 +2712,19 @@ class UndervoltyOrchestrator:
                     c0_scope.pause()
                     try:
                         b = self.backend.bench(core=core_idx, all_cores=False, duration_sec=bench_sec)
-                        # Prefer mid-benchmark in-flight Ring-0 stretch sample (measured at 100% steady-state boost);
-                        # only fall back to standalone stretch() if bench did not return a valid sample.
+                        # Prefer sustained FMA benchmark clock & stretch sample; only fall back to
+                        # standalone stretch() if bench did not return a valid sample.
                         if b.get("stretchValid") or b.get("stretchPpm") is not None:
                             sppm = int(b.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
                             eff_mhz = float(b.get("effectiveMhz") or 0.0)
+                            rep_mhz = float(b.get("reportedMhz") or 0.0)
+                            pk_eff_mhz = float(b.get("peakEffectiveMhz") or eff_mhz)
                         else:
                             st = self.backend.stretch(core=core_idx, window_us=250)
                             sppm = int(st.get("stretchPpm") or int(float(b.get("stretchRatio") or 1.0) * 1_000_000))
                             eff_mhz = float(st.get("effectiveMhz") or b.get("effectiveMhz") or 0.0)
+                            rep_mhz = float(st.get("reportedMhz") or b.get("reportedMhz") or 0.0)
+                            pk_eff_mhz = eff_mhz
                         ops = float(b.get("scoreOpsPerSec") or 0.0)
                         if ops > peak_ops:
                             peak_ops = ops
@@ -2687,28 +2737,32 @@ class UndervoltyOrchestrator:
                             ops_drop_pct = ((peak_ops - ops) / peak_ops * 100.0) if peak_ops > 0 else 0.0
                             eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
                             rel_floor_ppm = min(self.stretch_min_ppm, max(0, base_sppm - 3500))
-                            # Confirm transient stretch/effectiveMhz dip once when full benchmark throughput (ops) is healthy;
-                            # both sppm and eff_mhz come from the SAME 250us snapshot so eff_drop_pct >= 1.0% MUST still retry!
+                            # Confirm transient stretch or effectiveMhz dip via Ring-0 stretch():
+                            # - Always improve sppm if st_conf is cleaner;
+                            # - Recover eff_mhz ONLY upward (never clamp eff_mhz downward to a 2-CCD 5700 MHz ceiling)
+                            #   and cap at peak_eff_mhz so a short 250us burst NEVER ratchets peak_eff_mhz above FMA!
                             if ops_drop_pct < 1.5 and (sppm < rel_floor_ppm or eff_drop_pct >= 1.0):
                                 st_conf = self.backend.stretch(core=core_idx, window_us=250)
                                 if st_conf.get("ok") and st_conf.get("stretchPpm") is not None:
                                     sppm_conf = int(st_conf["stretchPpm"])
                                     eff_conf = float(st_conf.get("effectiveMhz") or 0.0)
-                                    if sppm_conf > sppm or (sppm_conf >= sppm and eff_conf > eff_mhz):
+                                    if sppm_conf > sppm:
                                         sppm = sppm_conf
-                                        if eff_conf > 0.0:
-                                            eff_mhz = eff_conf
-                                            if eff_mhz > peak_eff_mhz:
-                                                peak_eff_mhz = eff_mhz
-                                            eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
+                                    if eff_conf > eff_mhz and sppm_conf >= sppm:
+                                        eff_mhz = min(peak_eff_mhz, eff_conf) if peak_eff_mhz > 0.0 else eff_conf
+                                        eff_drop_pct = ((peak_eff_mhz - eff_mhz) / peak_eff_mhz * 100.0) if (peak_eff_mhz > 0 and eff_mhz > 0) else 0.0
                             stretched = (sppm < rel_floor_ppm) or (ops_drop_pct >= 1.5) or (eff_drop_pct >= 1.0)
                     finally:
                         c0_scope.resume()
                     curve.append({
                         "co": co,
                         "opsPerSec": round(ops, 1),
+                        "scoreOpsPerSec": round(ops, 1),
                         "effectiveMhz": round(eff_mhz, 1),
+                        "reportedMhz": round(rep_mhz, 1),
+                        "peakEffectiveMhz": round(pk_eff_mhz, 1),
                         "stretchPpm": sppm,
+                        "stretchRatio": round(sppm / 1_000_000.0, 6),
                         "stretched": stretched,
                     })
                     if stretched:
@@ -2839,7 +2893,7 @@ class UndervoltyOrchestrator:
             )
             self.save_state()
 
-        def _backoff_p5_group(target_cores: Sequence[int], workload_name: str, reason: str, step: int = 2) -> None:
+        def _backoff_p5_group(target_cores: Sequence[int], workload_name: str, reason: str, step: int = 2, failed_subtest: str = "") -> None:
             grp = [int(k) for k in target_cores if int(k) in co_map]
             if not grp:
                 grp = sorted(co_map.keys())
@@ -2855,6 +2909,8 @@ class UndervoltyOrchestrator:
                 "reason": reason,
                 "subsetCores": list(grp) if len(grp) < len(co_map) else None,
             }
+            if failed_subtest:
+                ev_grp["failedSubtest"] = failed_subtest
             if grp_fp:
                 ev_grp["coFingerprint"] = grp_fp
             self.state.setdefault("crashHistory", []).append(ev_grp)
@@ -2940,9 +2996,16 @@ class UndervoltyOrchestrator:
         combined_passed = bool(self.state.get("phase5CombinedDone")) and (not self.state.get("phase5Exhausted"))
         last_comb_reason = "HARD_CRASH_AT_CO_MAX" if self.state.get("phase5Exhausted") else "ERROR"
         max_comb_attempts = 0 if (combined_passed or self.state.get("phase5Exhausted")) else max(24, len(cores) * 3)
-        killer_stage: Optional[str] = None
-        killer_core: Optional[int] = None
-        killer_subset: Optional[List[int]] = None
+        raw_ks = self.state.get("phase5KillerStage")
+        killer_stage: Optional[str] = str(raw_ks) if raw_ks in ("all_core", "ccd_subset", "rotate") else None
+        raw_kc = self.state.get("phase5KillerCore")
+        killer_core: Optional[int] = int(raw_kc) if (raw_kc is not None and int(raw_kc) in co_map) else None
+        raw_ksub = self.state.get("phase5KillerSubset")
+        killer_subset: Optional[List[int]] = (
+            [int(x) for x in raw_ksub if int(x) in co_map]
+            if isinstance(raw_ksub, list) and raw_ksub
+            else None
+        )
 
         for _attempt in range(max_comb_attempts):
             self.check_control_commands()
@@ -3060,6 +3123,9 @@ class UndervoltyOrchestrator:
                 )
 
             killer_stage = failed_stage_name
+            self.state["phase5KillerStage"] = killer_stage
+            if killer_subset is not None:
+                self.state["phase5KillerSubset"] = list(killer_subset)
             prev_all_max_p5 = all(v >= self.co_max for v in co_map.values())
             hit_core_ceiling_p5 = False
             hint = failed_res.get("failingCoreHint")
@@ -3069,6 +3135,7 @@ class UndervoltyOrchestrator:
             if hint is not None and int(hint) in co_map:
                 h_idx = int(hint)
                 killer_core = h_idx
+                self.state["phase5KillerCore"] = h_idx
                 hit_core_ceiling_p5 = (co_map[h_idx] >= self.co_max)
                 _backoff_p5_single_core(h_idx, failed_res, step=2)
             else:
@@ -3086,6 +3153,7 @@ class UndervoltyOrchestrator:
                         init_cands = ccd_cands
                         narrowed_init = True
 
+                f_sub_p5 = str(failed_res.get("failedSubtest") or "").strip()
                 bres = self._bisect_failing_core(
                     phase="Phase5_CombinedValidation",
                     candidates=init_cands,
@@ -3094,7 +3162,7 @@ class UndervoltyOrchestrator:
                     max_t=max_t,
                     cs_spec="",
                     narrowed_initial=narrowed_init,
-                    failed_subtest=str(failed_res.get("failedSubtest") or ""),
+                    failed_subtest=f_sub_p5,
                 )
                 if bres.get("reason") == "THERMAL_LIMIT":
                     self._abort_run(
@@ -3107,13 +3175,14 @@ class UndervoltyOrchestrator:
                 if culprit is not None and int(culprit) in co_map:
                     c_idx_p5 = int(culprit)
                     killer_core = c_idx_p5
+                    self.state["phase5KillerCore"] = c_idx_p5
                     hit_core_ceiling_p5 = (co_map[c_idx_p5] >= self.co_max)
                     _backoff_p5_single_core(c_idx_p5, failed_res, step=2)
                 elif narrowed:
                     hit_core_ceiling_p5 = all(co_map[int(k)] >= self.co_max for k in narrowed if int(k) in co_map)
-                    _backoff_p5_group(narrowed, str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2)
+                    _backoff_p5_group(narrowed, str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2, failed_subtest=f_sub_p5)
                 else:
-                    _backoff_p5_group(sorted(co_map.keys()), str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2)
+                    _backoff_p5_group(sorted(co_map.keys()), str(failed_res.get("workload") or "combined_all_core"), last_comb_reason, step=2, failed_subtest=f_sub_p5)
 
             if prev_all_max_p5 or hit_core_ceiling_p5:
                 break
@@ -3126,6 +3195,9 @@ class UndervoltyOrchestrator:
             )
 
         self.state["phase5CombinedDone"] = True
+        self.state.pop("phase5KillerStage", None)
+        self.state.pop("phase5KillerCore", None)
+        self.state.pop("phase5KillerSubset", None)
         _sync_p5_limits()
         self.save_state()
 
@@ -3679,6 +3751,8 @@ class UndervoltyOrchestrator:
                             "reason": bad_reason,
                             "subsetCores": list(narrowed_s6),
                         }
+                        if str(bad_r.get("failedSubtest") or "").strip():
+                            ev_sub6["failedSubtest"] = str(bad_r["failedSubtest"]).strip()
                         if p6_fp:
                             ev_sub6["coFingerprint"] = p6_fp
                         self.state.setdefault("crashHistory", []).append(ev_sub6)
@@ -3694,6 +3768,8 @@ class UndervoltyOrchestrator:
                             "workload": str(bad_r.get("workload") or "soak_block"),
                             "reason": bad_reason,
                         }
+                        if str(bad_r.get("failedSubtest") or "").strip():
+                            ev_soft["failedSubtest"] = str(bad_r["failedSubtest"]).strip()
                         if p6_fp:
                             ev_soft["coFingerprint"] = p6_fp
                         self.state.setdefault("crashHistory", []).append(ev_soft)
@@ -3726,7 +3802,8 @@ class UndervoltyOrchestrator:
         cs_obj = self.state.get("curveShaper") or {}
         cs_spec = normalize_curve_shaper_spec(str(cs_obj.get("spec") or "")) if cs_obj.get("tuned") else ""
         top_core = select_top_boost_core(self.state)
-        peak_cand_core = select_peak_boost_candidate_core(self.state, top_core=top_core)
+        peak_cand_cores = select_peak_boost_candidate_cores(self.state, top_core=top_core)
+        peak_cand_set = set(peak_cand_cores)
 
         self.backend.set_co_map(co_map)
         if cs_spec:
@@ -3737,20 +3814,20 @@ class UndervoltyOrchestrator:
         dur = float(self.prof["benchSec"])
         self._thermal_settle(3.0)
 
-        # Run cool Single-Core final benchmarks FIRST (top_core & peak_cand_core while coolest) BEFORE All-Core!
+        # Run cool Single-Core final benchmarks FIRST (top_core + tied-#1 CPPC & deepest-CO candidates while coolest) BEFORE All-Core!
         def _p7_core_order(k: str) -> Tuple[int, int]:
             ik = int(k)
             if ik == top_core:
                 return (0, ik)
-            if peak_cand_core is not None and ik == peak_cand_core:
-                return (1, ik)
+            if ik in peak_cand_set:
+                return (1, peak_cand_cores.index(ik))
             return (2, ik)
 
         per_core: Dict[str, Any] = {}
         for cid in sorted(cores.keys(), key=_p7_core_order):
             self.check_control_commands()
             ic = int(cid)
-            pc_dur = dur if (ic == top_core or (peak_cand_core is not None and ic == peak_cand_core)) else max(0.25, dur * 0.5)
+            pc_dur = dur if (ic == top_core or ic in peak_cand_set) else max(0.25, dur * 0.5)
             b_res = self.backend.bench(core=ic, all_cores=False, duration_sec=pc_dur, watchdog=self.watchdog)
             b_res["core"] = ic
             per_core[cid] = b_res
@@ -3769,9 +3846,18 @@ class UndervoltyOrchestrator:
             "appliedCurveShaperSpec": cs_spec,
             "benchmarkedUtc": utc_now_iso(),
         }
-        if peak_cand_core is not None and str(peak_cand_core) in per_core:
-            fin_bench["peakBoostCore"] = peak_cand_core
-            fin_bench["peakBoostBench"] = dict(per_core[str(peak_cand_core)])
+        best_p7_pk_core: Optional[int] = None
+        best_p7_pk_mhz = -1.0
+        for pc_idx in peak_cand_cores:
+            entry_pc = per_core.get(str(pc_idx))
+            if isinstance(entry_pc, dict):
+                m_pc = max(float(entry_pc.get("peakEffectiveMhz") or 0.0), float(entry_pc.get("effectiveMhz") or 0.0))
+                if m_pc > best_p7_pk_mhz:
+                    best_p7_pk_mhz = m_pc
+                    best_p7_pk_core = pc_idx
+        if best_p7_pk_core is not None and str(best_p7_pk_core) in per_core:
+            fin_bench["peakBoostCore"] = best_p7_pk_core
+            fin_bench["peakBoostBench"] = dict(per_core[str(best_p7_pk_core)])
         self.state["finalBench"] = fin_bench
         self.state["status"] = "COMPLETED"
         self.state["completedUtc"] = utc_now_iso()

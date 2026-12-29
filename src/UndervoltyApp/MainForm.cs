@@ -165,6 +165,7 @@ namespace Undervolty.App
         private PillButton _btnVaultView;
         private PillButton _btnVaultImport;
         private PillButton _btnVaultExport;
+        private PillButton _btnVaultUsb;
         private PillButton _btnVaultRefresh;
         private ProfileVaultControl _profileVaultControl;
         private DoubleBufferedPanel _cloudVaultCard;
@@ -3965,27 +3966,34 @@ namespace Undervolty.App
                 if (_btnVaultSaveCurrent != null)
                 {
                     _btnVaultSaveCurrent.Text = "Save Current...";
-                    _btnVaultSaveCurrent.Location = new Point(382, 14);
-                    _btnVaultSaveCurrent.Size = new Size(136, 36);
+                    _btnVaultSaveCurrent.Location = new Point(276, 14);
+                    _btnVaultSaveCurrent.Size = new Size(120, 36);
                 }
                 if (_btnVaultView != null)
                 {
                     _btnVaultView.Visible = true;
-                    _btnVaultView.Location = new Point(526, 14);
-                    _btnVaultView.Size = new Size(114, 36);
+                    _btnVaultView.Location = new Point(402, 14);
+                    _btnVaultView.Size = new Size(100, 36);
                 }
                 if (_btnVaultImport != null)
                 {
                     _btnVaultImport.Visible = true;
                     _btnVaultImport.Text = "Import / Code...";
-                    _btnVaultImport.Location = new Point(648, 14);
-                    _btnVaultImport.Size = new Size(138, 36);
+                    _btnVaultImport.Location = new Point(508, 14);
+                    _btnVaultImport.Size = new Size(120, 36);
                 }
                 if (_btnVaultExport != null)
                 {
                     _btnVaultExport.Visible = true;
-                    _btnVaultExport.Location = new Point(794, 14);
-                    _btnVaultExport.Size = new Size(148, 36);
+                    _btnVaultExport.Location = new Point(634, 14);
+                    _btnVaultExport.Size = new Size(126, 36);
+                }
+                if (_btnVaultUsb != null)
+                {
+                    _btnVaultUsb.Visible = true;
+                    _btnVaultUsb.Text = "Create / Update USB...";
+                    _btnVaultUsb.Location = new Point(766, 14);
+                    _btnVaultUsb.Size = new Size(176, 36);
                 }
                 if (_btnVaultRefresh != null) _btnVaultRefresh.Visible = true;
 
@@ -4029,6 +4037,13 @@ namespace Undervolty.App
                     _vaultActionCard.Location = new Point(0, 0);
                     _vaultActionCard.Size = new Size(1040, 58);
                     _vaultActionCard.Invalidate();
+                }
+                if (_btnVaultUsb != null)
+                {
+                    _btnVaultUsb.Visible = true;
+                    _btnVaultUsb.Text = "Create / Update USB";
+                    _btnVaultUsb.Location = new Point(502, 11);
+                    _btnVaultUsb.Size = new Size(166, 36);
                 }
                 if (_btnVaultImport != null)
                 {
@@ -5673,10 +5688,19 @@ namespace Undervolty.App
             _btnVaultExport.Text = "Export Selected...";
             _btnVaultExport.Font = _btnFont;
             _btnVaultExport.AccentColor = DarkTheme.AccentPurple;
-            _btnVaultExport.Location = new Point(794, 14);
-            _btnVaultExport.Size = new Size(148, 36);
+            _btnVaultExport.Location = new Point(634, 14);
+            _btnVaultExport.Size = new Size(126, 36);
             _btnVaultExport.Click += OnExportSelectedProfileClicked;
             _vaultActionCard.Controls.Add(_btnVaultExport);
+
+            _btnVaultUsb = new PillButton();
+            _btnVaultUsb.Text = "Create / Update USB...";
+            _btnVaultUsb.Font = _btnFont;
+            _btnVaultUsb.AccentColor = DarkTheme.AccentAmber;
+            _btnVaultUsb.Location = new Point(766, 14);
+            _btnVaultUsb.Size = new Size(176, 36);
+            _btnVaultUsb.Click += OnCreateOrUpdateUsbClicked;
+            _vaultActionCard.Controls.Add(_btnVaultUsb);
 
             _btnVaultRefresh = new PillButton();
             _btnVaultRefresh.Text = "Refresh";
@@ -5801,7 +5825,7 @@ namespace Undervolty.App
                     g,
                     subText,
                     _bodyFont,
-                    new Rectangle(2, 32, 662, 20),
+                    new Rectangle(2, 32, 492, 20),
                     subColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 return;
@@ -5815,20 +5839,20 @@ namespace Undervolty.App
                 DarkTheme.DrawRoundedRect(g, bp, r, 10);
             }
 
-            TextRenderer.DrawText(g, "Profile Vault & Cross-PC Transfer", _sectionTitleFont, new Rectangle(16, 10, 356, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Profile Vault & USB", _sectionTitleFont, new Rectangle(16, 10, 254, 22), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             SiliconVfModel vf = (_snapshot != null) ? _snapshot.SiliconModel : null;
             if (vf != null && vf.HasHistory)
             {
                 string sweetSub = string.Format(
                     CultureInfo.InvariantCulture,
-                    "Zero-CO Sweet Spot: ~{0:F1} MHz • Mean 0 CO: ~{1:F1} MHz",
+                    "Zero-CO: ~{0:F1} MHz • Mean: ~{1:F1} MHz",
                     vf.SweetSpotZeroWeakestBclk,
                     vf.SweetSpotZeroMeanBclk);
-                TextRenderer.DrawText(g, sweetSub, _smallFont, new Rectangle(16, 34, 356, 18), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, sweetSub, _smallFont, new Rectangle(16, 34, 254, 18), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             else
             {
-                TextRenderer.DrawText(g, "Inspect BIOS / QR, share 8-char PC codes, or import tunes", _smallFont, new Rectangle(16, 34, 356, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "BIOS QR, 8-char codes, or USB appliance", _smallFont, new Rectangle(16, 34, 254, 18), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -8048,6 +8072,58 @@ namespace Undervolty.App
             }
         }
 
+        private void OnCreateOrUpdateUsbClicked(object sender, EventArgs e)
+        {
+            if (_snapshot == null) return;
+            string scriptPath = Path.Combine(_snapshot.RepoRoot, "scripts", "New-UndervoltyUsb.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                SetVaultStatus("New-UndervoltyUsb.ps1 not found in installation folder.", DarkTheme.AccentAmber);
+                return;
+            }
+
+            string localVmlinuz = Path.Combine(_snapshot.RepoRoot, "usb-os", "dist", "usb-boot-files", "boot", "vmlinuz");
+            bool hasLocalStage = File.Exists(localVmlinuz);
+            string dlHint = hasLocalStage
+                ? "Using local usb-os\\dist\\usb-boot-files payload."
+                : "No WSL2 required: pass -DownloadRelease to fetch the signed GitHub Release boot payload automatically.";
+
+            string guideMsg =
+                "Undervolty USB — Layer-0 RAM-Boot AM5 Appliance Creator\n\n" +
+                dlHint + "\n\n" +
+                "• Internal NVMe/SATA drives (Disk 0) are strictly blocked.\n" +
+                "• To update an existing Undervolty USB while preserving UVDATA profiles/logs, use -UpdateBootOnly.\n\n" +
+                "Open an elevated PowerShell 7 window listing eligible removable USB drives right now?";
+
+            if (MessageBox.Show(this, guideMsg, "Create / Update Undervolty USB", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+            {
+                return;
+            }
+
+            try
+            {
+                string dlFlag = hasLocalStage ? string.Empty : " -DownloadRelease";
+                string cmdText = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "& '{0}' -ListDrives; Write-Host ''; Write-Host 'To create a new USB (erases USB drive):' -ForegroundColor Cyan; Write-Host \"  .\\scripts\\New-UndervoltyUsb.ps1 -DiskNumber <N>{1}\" -ForegroundColor White; Write-Host 'To update ONLY UVBOOT (preserves UVDATA):' -ForegroundColor Green; Write-Host \"  .\\scripts\\New-UndervoltyUsb.ps1 -DiskNumber <N> -UpdateBootOnly{1}\" -ForegroundColor White",
+                    scriptPath.Replace("'", "''"),
+                    dlFlag);
+
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = "pwsh.exe";
+                psi.Arguments = "-NoExit -NoProfile -ExecutionPolicy Bypass -Command \"" + cmdText.Replace("\"", "\\\"") + "\"";
+                psi.WorkingDirectory = _snapshot.RepoRoot;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                System.Diagnostics.Process.Start(psi);
+                SetVaultStatus("Opened elevated Undervolty USB Creator console.", DarkTheme.AccentGreen);
+            }
+            catch (Exception ex)
+            {
+                SetVaultStatus("Could not launch USB Creator: " + ex.Message, DarkTheme.AccentAmber);
+            }
+        }
+
         private void OnImportProfileClicked(object sender, EventArgs e)
         {
             if (_snapshot == null) return;
@@ -8923,12 +8999,49 @@ namespace Undervolty.App
                 {
                     pboSummaryText = "PBO: " + (string.IsNullOrEmpty(st.PboEnvelope.Mode) ? "Motherboard / Auto" : st.PboEnvelope.Mode);
                 }
+                if (st.CurveShaperTuned && !string.IsNullOrEmpty(st.CurveShaperSpec))
+                {
+                    pboSummaryText += "  •  CS: " + st.CurveShaperSpec;
+                }
 
-                _currentQrPayload = QrMatrix.BuildBiosCheatSheetUrl(
-                    guide.Vendor,
-                    offsets,
-                    st.PboEnvelope.Ppt,
-                    (int)Math.Round(st.Hardware.EffectiveMaxTempC));
+                Dictionary<string, object> qrRawState = new Dictionary<string, object>();
+                Dictionary<string, object> qrHw = new Dictionary<string, object>();
+                qrHw["effectiveMaxTempC"] = st.Hardware.EffectiveMaxTempC;
+                qrRawState["hardware"] = qrHw;
+                if (st.CurveShaperTuned && !string.IsNullOrEmpty(st.CurveShaperSpec))
+                {
+                    Dictionary<string, object> qrCs = new Dictionary<string, object>();
+                    qrCs["tuned"] = true;
+                    qrCs["spec"] = st.CurveShaperSpec;
+                    qrRawState["curveShaper"] = qrCs;
+                }
+                SavedProfileEntry qrProf = new SavedProfileEntry
+                {
+                    Name = !string.IsNullOrEmpty(st.ActiveProfileName)
+                        ? st.ActiveProfileName
+                        : (!string.IsNullOrEmpty(st.ProfileName) ? st.ProfileName : "Active Tune"),
+                    CpuName = st.Hardware.CpuName,
+                    BclkMhz = st.Hardware.BclkMhz,
+                    PhysicalCores = st.Cores.Count,
+                    Ccds = st.Hardware.Ccds,
+                    PboPpt = st.PboEnvelope.Ppt,
+                    CoSummary = st.CoSummary,
+                    RawState = qrRawState
+                };
+                if (string.IsNullOrEmpty(qrProf.CoSummary))
+                {
+                    StringBuilder qrCoSb = new StringBuilder();
+                    for (int i = 0; i < offsets.Length; i++)
+                    {
+                        if (i > 0) qrCoSb.Append(',');
+                        qrCoSb.AppendFormat(CultureInfo.InvariantCulture, "{0}:{1}", i, offsets[i]);
+                    }
+                    qrProf.CoSummary = qrCoSb.ToString();
+                }
+                _currentQrPayload = StateService.BuildAnywhereBiosQrUrl(
+                    qrProf,
+                    StateService.NormalizeBiosVendorCode(guide.Vendor),
+                    string.Empty);
                 _qrDisplay.SetPayload(_currentQrPayload);
                 _lblQrCaption.Text = IsExpertMode()
                     ? "Scan for BIOS steps & final CO values"

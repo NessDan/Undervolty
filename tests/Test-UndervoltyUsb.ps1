@@ -97,6 +97,93 @@ try {
     $uv1Imported = Import-UndervoltyTransferCode -Config $cfgIso -TransferCode $uv1Code -Name 'UV1 Direct Import Test'
     Assert-Check ($uv1Imported['id'] -eq 'uv1-direct-import-test') "Direct UV1 import saved cleanly to Windows Profile Vault"
 
+    # 3b. CRITICAL Dual-CCD 16C 9950X3D UV1 import -> CCD 1 physicalSlot MUST be 0..7 (never 8..15)
+    #     AND Apply-FinalOverclock.ps1 MUST exit 0 (never exit 42 CPU_SWAP_DETECTED) on 16C Dual-CCD & harvested 12C!
+    Write-Host "[3b/6] Verifying 16C Dual-CCD & harvested 12C UV1 -> Apply-FinalOverclock.ps1 (no exit 42) + USB dashboard SVG + QR V8 parity..." -ForegroundColor Cyan
+    $mock16State = [ordered]@{
+        schemaVersion = 2; status = 'COMPLETED'; profileName = 'Standard'; safetyBufferCo = 3; bclkMhz = 100.0
+        notes = 'Discovered cleanly in Undervolty USB RAM-boot appliance.'
+        hardware = [ordered]@{
+            cpuName = 'AMD Ryzen 9 9950X3D 16-Core Processor'; codeName = 'GraniteRidge'; cpuid = '0x00B40F40'
+            archGeneration = 'Zen5'; isX3d = $true; physicalCores = 16; logicalThreads = 32; ccds = 2
+            mbVendor = 'ASUSTeK COMPUTER INC.'; mbName = 'ROG STRIX X870E-E GAMING WIFI'; effectiveMaxTempC = 95.0; initialFmaxMhz = 5950
+        }
+        pboEnvelope = [ordered]@{ selectedName = 'BIOS_Current'; ppt = $null; tdc = $null; edc = $null; fmaxMhz = 5950 }
+        curveShaper = [ordered]@{ supported = $true; tuned = $true; spec = 'med:0,-3,-3'; medFreqRaw = -6; medFreqFinal = -3; highFreqRaw = 0; highFreqFinal = 0; maxFreqRaw = 0; maxFreqFinal = 0 }
+        cores = [ordered]@{}
+        baseline = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 2634605947.5; effectiveMhz = 5352.9; peakTempC = 76.1 }
+            singleCoreBench = [ordered]@{ core = 8; totalScoreOpsPerSec = 178115685.0; effectiveMhz = 5707.1; peakEffectiveMhz = 5846.3 }
+        }
+        finalBench = [ordered]@{
+            allCoreBench = [ordered]@{ totalScoreOpsPerSec = 2723175758.0; effectiveMhz = 5511.6; peakTempC = 66.0 }
+            singleCoreBench = [ordered]@{ core = 8; totalScoreOpsPerSec = 179839598.0; effectiveMhz = 5759.7; peakEffectiveMhz = 5921.3 }
+            peakBoostCore = 13
+            peakBoostBench = [ordered]@{ core = 13; peakEffectiveMhz = 5934.8; peakReportedMhz = 5925.0 }
+        }
+        abSummary = [ordered]@{
+            allCoreDeltaPct = 3.36; effMhzDelta = 158.7; tempDeltaC = -10.1; baseEffMhz = 5352.9; finalEffMhz = 5511.6
+            peakSingleCoreMhz = 5934.8; basePeakSingleCoreMhz = 5764.7; peakSingleCoreDeltaMhz = 170.1; peakSingleCoreIndex = 13
+        }
+        soak = [ordered]@{ cleanSecondsElapsed = 900.0 }
+        crashHistory = @()
+    }
+    $co16Vals = @(-34,-33,-33,-33,-33,-33,-33,-33,-13,-20,-34,-33,-30,-30,-33,-33)
+    for ($ci = 0; $ci -lt 16; $ci++) {
+        $mock16State.cores["$ci"] = [ordered]@{
+            logicalCore = $ci; ccd = $(if ($ci -ge 8) { 1 } else { 0 }); physicalSlot = ($ci % 8); cppcPerfRank = $(if ($ci -in 8,9) { 236 } else { 190 })
+            roughLimit = -36; perfKnee = -36; deepIsolatedLimit = -36; combinedLimit = ($co16Vals[$ci] - 3); finalRecommendedCo = $co16Vals[$ci]
+            hardCrashes = 0; softErrors = 0
+            perfCurve = @(
+                [ordered]@{ co = 0; opsPerSec = 178000000.0; effectiveMhz = 5700.0; stretchPpm = 999800; stretched = $false },
+                [ordered]@{ co = -30; opsPerSec = 181000000.0; effectiveMhz = 5880.0; stretchPpm = 999500; stretched = $false }
+            )
+        }
+    }
+    $uv1Dual16 = ConvertTo-UndervoltyTransferCode -State $mock16State -Name '9950X3D Standard'
+    $decDual16 = ConvertFrom-UndervoltyTransferCode -TransferCode $uv1Dual16
+    Assert-Check ($decDual16.PhysicalCores -eq 16 -and $decDual16.State.hardware.effectiveMaxTempC -eq 95.0) "16C Dual-CCD UV1 preserved 16 cores and 95C USB TjMax"
+    Assert-Check ([int]$decDual16.State.cores.'8'.ccd -eq 1 -and [int]$decDual16.State.cores.'8'.physicalSlot -eq 0 -and [int]$decDual16.State.cores.'15'.physicalSlot -eq 7) "16C Dual-CCD UV1 mapped CCD 1 physicalSlot to 0..7 (NOT 8..15!)"
+
+    # Export Apply-FinalOverclock.ps1 from decoded UV1 and execute against a mock SmuCtl reporting real 0..7 / 0..7 slots
+    $dualWinRoot = Join-Path $tempRoot 'dual16_apply'
+    $cfgDual16 = Get-UndervoltConfig -RuntimeRootOverride $dualWinRoot
+    Initialize-WorkingDirectories -Config $cfgDual16
+    $artDual16 = Export-FinalArtifacts -Config $cfgDual16 -State $decDual16.State
+    $mockSmuJson16 = [ordered]@{
+        ok = $true; cpu = [ordered]@{ name = 'AMD Ryzen 9 9950X3D 16-Core Processor'; cpuid = '0x00B40F40'; bclkMhz = 100.0 }
+        topology = [ordered]@{ physicalCores = 16; ccds = 2 }
+        cores = @(for ($ci = 0; $ci -lt 16; $ci++) { [ordered]@{ logicalCore = $ci; ccd = $(if ($ci -ge 8) { 1 } else { 0 }); physicalSlot = ($ci % 8); cppcPerfRank = 200 } })
+    } | ConvertTo-Json -Depth 5 -Compress
+    $mockSmuInfoPath = Join-Path $dualWinRoot 'mock_smu_info.json'
+    Set-Content -Path $mockSmuInfoPath -Value $mockSmuJson16 -Encoding utf8NoBOM
+    $mockSmuCmd = Join-Path $dualWinRoot 'SmuCtl.cmd'
+    Set-Content -Path $mockSmuCmd -Value "@echo off`r`nif `"%~1`"==`"info`" (type `"$mockSmuInfoPath`"& exit /b 0)`r`nexit /b 0`r`n" -Encoding ascii
+    # Strip #Requires -RunAsAdministrator in an isolated temp copy so non-elevated test runners can execute the 5-layer guard verbatim!
+    $applyTestCopy = Join-Path $dualWinRoot 'Apply-TestCopy.ps1'
+    $applyRaw = (Get-Content -Path $artDual16.ApplyScript -Raw) -replace '(?m)^#Requires\s+-RunAsAdministrator\r?\n', ''
+    Set-Content -Path $applyTestCopy -Value $applyRaw -Encoding utf8NoBOM
+    & pwsh -NoProfile -ExecutionPolicy Bypass -File $applyTestCopy -SmuCtlPath $mockSmuCmd | Out-Null
+    Assert-Check ($LASTEXITCODE -eq 0) "16C Dual-CCD UV1 Apply-FinalOverclock.ps1 passed 5-layer silicon guard with exit 0 (no exit 42!)"
+
+    # Also verify USB perfCurve + Curve Shaper renders cleanly in Windows dashboard.html (zero NaN / zero Pending y-cruncher)
+    $usbDashRoot = Join-Path $tempRoot 'usb_dash_check'
+    $cfgUsbDash = Get-UndervoltConfig -RuntimeRootOverride $usbDashRoot
+    Initialize-WorkingDirectories -Config $cfgUsbDash
+    $artUsbDash = Export-FinalArtifacts -Config $cfgUsbDash -State $mock16State
+    $usbDashHtml = Get-Content -Path $artUsbDash.HtmlDashboard -Raw
+    Assert-Check ($usbDashHtml -match 'p\.scoreOpsPerSec\s*\?\?\s*p\.opsPerSec' -and $usbDashHtml -match 'p\.stretchPpm' -and $usbDashHtml -match 'Peak 1T Boost' -and $usbDashHtml -match 'med:0,-3,-3') "Windows ReportGenerator.ps1 handles USB perfCurve (opsPerSec/stretchPpm), Peak 1T Boost, and Curve Shaper"
+
+    # Cross-ecosystem QR V8 bit-for-bit matrix parity: PowerShell QrCode.ps1 == Python undervolty_qr.py on 172-byte 16C URL!
+    $qrUrl172 = 'https://undervolty-api.undervolty.workers.dev/b?v=A&h=5e5f5f5f5f5f5f5f736c5e5f62625f5f&t=95&cpu=9950X3D&cs=med%3A0%2C-3%2C-3&n=Undervolty+USB%3A+Standard+%28Avg+CO+-30.7%29'
+    $psMat = Get-QrCodeMatrix -Text $qrUrl172
+    Assert-Check ($psMat.Length -eq 49) "PowerShell QrCode.ps1 encoded 172-byte URL into QR V8 (49x49, actual=$($psMat.Length))"
+    $psBitsStr = ($psMat | ForEach-Object { ($_ | ForEach-Object { if ($_) { '1' } else { '0' } }) -join '' }) -join "`n"
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        $pyBitsStr = (& wsl.exe -d $WslDistro -u root -- bash -lc "python3 -c `"import sys; sys.path.insert(0, '$wslPath/usb-os/app'); from undervolty_qr import encode_qr; m=encode_qr('$qrUrl172'); print('\n'.join(''.join('1' if c else '0' for c in r) for r in m))`"") -join "`n"
+        Assert-Check ($psBitsStr.Trim() -eq $pyBitsStr.Trim()) "PowerShell QrCode.ps1 V8 (49x49) matrix matches Python undervolty_qr.py 100% module-for-module"
+    }
+
     # 4. Cross-ecosystem Phone BIOS URL check against Cloudflare worker biosPage.mjs!
     Write-Host "[4/6] Verifying USB /b?... Phone BIOS URL renders cleanly via cloud/src/biosPage.mjs..." -ForegroundColor Cyan
     $biosUrlPath = Join-Path $usbMockRoot 'exports\bios_qr_url.txt'

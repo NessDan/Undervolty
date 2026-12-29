@@ -93,7 +93,8 @@ function Initialize-SmuSimulation {
             $physSlots[$i] = $defaultSixSlots[$i]
         }
         else {
-            $physSlots[$i] = ($ccdIdx * 8) + $slotInCcd
+            # Per-CCD physical core slot (0..7 on CCD 0 and 0..7 on CCD 1), matching real SmuCtl.exe info!
+            $physSlots[$i] = $slotInCcd
         }
 
         if ($tpc -ge 2) {

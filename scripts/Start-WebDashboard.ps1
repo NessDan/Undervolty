@@ -1894,6 +1894,23 @@ function Format-BiosPocketHtml {
         }
     }
 
+    $pboMetaHtml = ''
+    if ($hasFinalCores) {
+        $pboSsr = Get-Prop $StatusPayload 'pboEnvelope' $null
+        $effTempSsr = [int][Math]::Round([double](Get-Prop $hw 'effectiveMaxTempC' 92))
+        $pptSsr = Get-Prop $pboSsr 'ppt' $null
+        $pboMetaHtml = if ($null -ne $pptSsr -and [int]$pptSsr -gt 0) {
+            "Power Limit: <strong>$([int]$pptSsr)W</strong> &bull; Thermal Limit: <strong>${effTempSsr}&deg;C</strong>"
+        } else {
+            "Thermal Limit: <strong>${effTempSsr}&deg;C</strong> &bull; Leave PBO Limits on <strong>Motherboard / Auto</strong>"
+        }
+        $csSsr = Get-Prop $StatusPayload 'curveShaper' $null
+        $csSpecSsr = if ($null -ne $csSsr -and [bool](Get-Prop $csSsr 'tuned' $false)) { [string](Get-Prop $csSsr 'spec' '') } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($csSpecSsr)) {
+            $pboMetaHtml += "<br>Zen 5 Curve Shaper: <strong>$(& $enc $csSpecSsr)</strong> (Low Temp = 0)"
+        }
+    }
+
     $prepCounterTxt = "0 of $($steps.Count) Done"
     $finalCounterTxt = if ($hasFinalCores) { "0 of $($verCores.Count) Cores Entered" } else { '0 of 0 Cores Entered' }
     $saveKeyEnc = & $enc $saveKey
@@ -1916,6 +1933,9 @@ function Format-BiosPocketHtml {
     $out = $out.Replace('<!--BIOS_POCKET_STEPS_SLOT-->', $sbSteps.ToString())
     $out = $out.Replace('<!--BIOS_POCKET_PREP_FINISH_SLOT-->', $finishCalmHtml)
     $out = $out.Replace('<!--BIOS_POCKET_CO_PATH_SLOT-->', $coPathHtml)
+    if ($hasFinalCores -and (-not [string]::IsNullOrWhiteSpace($pboMetaHtml))) {
+        $out = $out.Replace('<div class="bp-path-meta" id="bpPboLine" style="display:none;"></div>', "<div class=`"bp-path-meta`" id=`"bpPboLine`" style=`"display:block;`">$pboMetaHtml</div>")
+    }
     $out = $out.Replace('<!--BIOS_POCKET_FINAL_COUNTER_SLOT-->', $finalCounterTxt)
     $out = $out.Replace('<!--BIOS_POCKET_CO_SLOT-->', $sbCo.ToString())
     $out = $out.Replace('<!--BIOS_POCKET_FINAL_FINISH_SLOT-->', $finishCalmHtml)
@@ -2334,8 +2354,10 @@ function Get-StatusApiPayload {
     if ($stCodeNow -eq 'COMPLETED' -and $allCoresVerifiedWeb) {
         try {
             $coArr = [int[]]@($coreList | ForEach-Object { [int]$_['finalCo'] })
+            $csNowWeb = Get-Prop $state 'curveShaper' $null
+            $csQrWeb = if ($null -ne $csNowWeb -and [bool](Get-Prop $csNowWeb 'tuned' $false)) { [string](Get-Prop $csNowWeb 'spec' '') } else { '' }
             $cheatText = Get-BiosCheatSheetQrPayload -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
-            $cheatQrUrl = Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp)
+            $cheatQrUrl = Get-BiosCheatSheetQrUrl -Vendor $biosGuide.Vendor -CoreOffsets $coArr -PboPpt (Get-Prop $pboNow 'ppt' $null) -ThermalCapC ([int]$effMaxTemp) -CurveShaperSpec $csQrWeb -CpuName $cpuName -BclkMhz $bclkMhzNow
             $cheatQrSvg = Get-QrCodeSvg -Text $cheatQrUrl -QuietZone 2
         } catch {}
     }
@@ -2436,6 +2458,8 @@ function Get-StatusApiPayload {
         softErrors                = $totalSoftErrors
         totalStabilityEvents      = [Math]::Max(($totalHardCrashes + $totalSoftErrors), $crashesAll.Count)
         pboEnvelope               = Get-Prop $state 'pboEnvelope' $null
+        curveShaper               = Get-Prop $state 'curveShaper' $null
+        abSummary                 = Get-Prop $state 'abSummary' $null
         soak                      = Get-Prop $state 'soak' $null
         baseline                  = Get-Prop $state 'baseline' $null
         finalBench                = Get-Prop $state 'finalBench' $null
@@ -5306,12 +5330,15 @@ function renderBiosPocket(d) {
   if (coGrid && pboLine) {
     if (hasFinalCores) {
       const pbo = d.pboEnvelope || {};
+      const cs = d.curveShaper || {};
       const thermTxt = Math.round(hw.effectiveMaxTempC || effectiveMaxTempC || 92);
       const hasCustomPpt = (pbo.ppt !== null && pbo.ppt !== undefined && Number(pbo.ppt) > 0);
+      const csSpec = (cs && cs.tuned && cs.spec) ? String(cs.spec).trim() : '';
       pboLine.style.display = 'block';
-      pboLine.innerHTML = hasCustomPpt
+      pboLine.innerHTML = (hasCustomPpt
         ? `Power Limit: <strong>${esc(pbo.ppt)}W</strong> &bull; Thermal Limit: <strong>${thermTxt}&deg;C</strong>`
-        : `Thermal Limit: <strong>${thermTxt}&deg;C</strong> &bull; Leave PBO Limits on <strong>Motherboard / Auto</strong>`;
+        : `Thermal Limit: <strong>${thermTxt}&deg;C</strong> &bull; Leave PBO Limits on <strong>Motherboard / Auto</strong>`)
+        + (csSpec ? `<br>Zen 5 Curve Shaper: <strong>${esc(csSpec)}</strong> (Low Temp = 0)` : '');
       if (copyBtn) copyBtn.style.display = latestBiosCheatSheet ? 'inline-flex' : 'none';
       coGrid.innerHTML = verifiedCores.map(c => {
         const cKey = 'core-' + c.logicalCore;
@@ -5785,6 +5812,10 @@ async function loadStatus() {
   if (benchCard) {
     const bAcBase = Number(d.baseline?.allCoreBench?.totalScoreOpsPerSec || d.baseline?.allCoreBench?.scoreOpsPerSec || 0);
     const bAcFin = Number(d.finalBench?.allCoreBench?.totalScoreOpsPerSec || d.finalBench?.allCoreBench?.scoreOpsPerSec || 0);
+    const bScBase = Number(d.baseline?.singleCoreBench?.totalScoreOpsPerSec || d.baseline?.singleCoreBench?.scoreOpsPerSec || 0);
+    const bScFin = Number(d.finalBench?.singleCoreBench?.totalScoreOpsPerSec || d.finalBench?.singleCoreBench?.scoreOpsPerSec || 0);
+    const bPkBase = Number(d.abSummary?.basePeakSingleCoreMhz || 0);
+    const bPkFin = Number(d.abSummary?.peakSingleCoreMhz || 0);
     const bCbBase = Number(d.baseline?.cinebenchMulti?.avgScore || 0);
     const bCbFin = Number(d.finalBench?.cinebenchMulti?.avgScore || 0);
     const bCb1Base = Number(d.baseline?.cinebenchSingle?.avgScore || 0);
@@ -5795,6 +5826,8 @@ async function loadStatus() {
     const bYc1Fin = Number(d.finalBench?.ycruncherSingle?.computeTimeSec || 0);
     const bRows = [];
     if (bAcBase > 0 || bAcFin > 0) bRows.push(['Built-in All-Core MicroBench (ops/s)', bAcBase, bAcFin, false, true, false]);
+    if (bScBase > 0 || bScFin > 0) bRows.push(['Built-in Single-Core MicroBench (ops/s)', bScBase, bScFin, false, true, false]);
+    if (bPkBase > 0 || bPkFin > 0) bRows.push(['Peak Single-Core Boost (MHz)', bPkBase, bPkFin, false, false, false]);
     if (bCbBase > 0 || bCbFin > 0) bRows.push(['Cinebench 2024 Multi-Core (pts)', bCbBase, bCbFin, false, false, true]);
     if (bCb1Base > 0 || bCb1Fin > 0) bRows.push(['Cinebench 2024 Single-Core (pts)', bCb1Base, bCb1Fin, false, false, true]);
     if (bYcBase > 0 || bYcFin > 0) bRows.push(['y-cruncher 250m Multi (s)', bYcBase, bYcFin, true, false, false]);

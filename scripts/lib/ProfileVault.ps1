@@ -213,6 +213,38 @@ function Get-SavedProfiles {
     return $sorted
 }
 
+function Get-Am5SiliconLotteryEstimate {
+    param(
+        [double]$AvgCo,
+        [string]$ArchGeneration = 'Zen5',
+        [bool]$IsX3d = $false
+    )
+    $isZen5 = ($ArchGeneration -imatch 'Zen5')
+    if ($isZen5 -and $IsX3d) { $mean = -21.5; $sd = 6.0; $cohort = 'Zen 5 X3D Reference Cohort' }
+    elseif ($isZen5)         { $mean = -23.5; $sd = 6.5; $cohort = 'Zen 5 AM5 Reference Cohort' }
+    elseif ($IsX3d)          { $mean = -22.0; $sd = 6.0; $cohort = 'Zen 4 X3D Reference Cohort' }
+    else                     { $mean = -24.5; $sd = 6.5; $cohort = 'Zen 4 AM5 Reference Cohort' }
+
+    $z = ($mean - $AvgCo) / $sd
+    # Abramowitz & Stegun 7.1.26 erf approximation (matches cloud/undervolty-telemetry/src/index.mjs)
+    $x = $z / [Math]::Sqrt(2.0)
+    $sign = if ($x -lt 0) { -1.0 } else { 1.0 }
+    $ax = [Math]::Abs($x)
+    $t = 1.0 / (1.0 + 0.3275911 * $ax)
+    $erf = $sign * (1.0 - (((((1.061405429 * $t - 1.453152027) * $t) + 1.421413741) * $t - 0.284496736) * $t + 0.254829592) * $t * [Math]::Exp(-$ax * $ax))
+    $cdf = 0.5 * (1.0 + $erf)
+    $pct = [Math]::Max(1, [Math]::Min(99, [int][Math]::Round($cdf * 100.0)))
+    $tier = if ($pct -ge 92) { 'Diamond Silicon' } elseif ($pct -ge 75) { 'Gold Silicon' } elseif ($pct -ge 45) { 'Silver Silicon' } else { 'Bronze Silicon' }
+    return [ordered]@{
+        source     = 'offline-am5-prior'
+        cohort     = $cohort
+        avgCo      = [Math]::Round($AvgCo, 1)
+        percentile = $pct
+        topPercent = [Math]::Max(1, 100 - $pct)
+        tier       = $tier
+    }
+}
+
 function Get-SavedProfileById {
     param(
         [Parameter(Mandatory)]$Config,
@@ -288,6 +320,22 @@ function Save-NamedProfile {
         $prevCloudSync
     }
 
+    $lotTierOut = $metrics.lotteryTier
+    $lotPctOut = $metrics.lotteryPercentile
+    if ([string]::IsNullOrWhiteSpace([string]$lotTierOut) -and $null -ne $metrics.avgCo) {
+        $hwSave = Get-Prop $stateCopy 'hardware' $null
+        $archSave = [string](Get-Prop $hwSave 'archGeneration' '')
+        if ([string]::IsNullOrWhiteSpace($archSave)) {
+            $archSave = if ($metrics.cpuName -imatch '\b9\d{3}') { 'Zen5' } else { 'Zen4' }
+        }
+        $estLotSave = Get-Am5SiliconLotteryEstimate -AvgCo ([double]$metrics.avgCo) -ArchGeneration $archSave -IsX3d ([bool]$metrics.isX3d)
+        $lotTierOut = $estLotSave['tier']
+        $lotPctOut = $estLotSave['percentile']
+        if ($null -eq (Get-Prop $stateCopy 'siliconLottery' $null)) {
+            $stateCopy['siliconLottery'] = $estLotSave
+        }
+    }
+
     $nowIso = [DateTime]::UtcNow.ToString('O')
     $profileObj = [ordered]@{
         schemaVersion     = 1
@@ -316,8 +364,8 @@ function Save-NamedProfile {
         allCoreOpsPerSec  = $metrics.allCoreOpsPerSec
         ycMultiSec        = $metrics.ycMultiSec
         peakTempC         = $metrics.peakTempC
-        lotteryTier       = $metrics.lotteryTier
-        lotteryPercentile = $metrics.lotteryPercentile
+        lotteryTier       = $lotTierOut
+        lotteryPercentile = $lotPctOut
         state             = $stateCopy
     }
 
@@ -697,6 +745,18 @@ function Find-ImportablePortableTunes {
         }
     }
 
+    # Also auto-discover mounted Undervolty USB (UVDATA:\undervolty) drives so Windows Vault sees USB runs automatically!
+    try {
+        foreach ($drv in @([System.IO.DriveInfo]::GetDrives())) {
+            if (-not $drv.IsReady) { continue }
+            if ($drv.DriveType -notin @([System.IO.DriveType]::Removable, [System.IO.DriveType]::Fixed)) { continue }
+            $uvSub = Join-Path $drv.RootDirectory.FullName 'undervolty'
+            if ((Test-Path -Path (Join-Path $uvSub 'state\state.json') -PathType Leaf)) {
+                $candidates.Add($uvSub)
+            }
+        }
+    } catch {}
+
     $live = $LiveIdentity
     if ($null -eq $live) {
         try { $live = Get-LiveProcessorIdentity } catch { $live = $null }
@@ -965,6 +1025,8 @@ function ConvertTo-UndervoltyTransferCode {
     }
     $cleanCs = ConvertTo-NormalizedCurveShaperSpec -Spec $csRaw
 
+    $hwEnc = Get-Prop $State 'hardware' $null
+    $tcEncRaw = Get-Prop $hwEnc 'effectiveMaxTempC' $null
     $payload = [ordered]@{
         v   = 1
         n   = $cleanName
@@ -980,6 +1042,9 @@ function ConvertTo-UndervoltyTransferCode {
         nt  = $cleanNotes
         cs  = $cleanCs
         co  = [int[]]$coList.ToArray()
+    }
+    if ($null -ne $tcEncRaw -and [double]$tcEncRaw -ge 60.0 -and [double]$tcEncRaw -le 105.0) {
+        $payload['tc'] = [int][Math]::Round([double]$tcEncRaw)
     }
 
     $compactJson = ConvertTo-Json -InputObject $payload -Depth 4 -Compress
@@ -1146,7 +1211,17 @@ function ConvertFrom-UndervoltyTransferCode {
     $archGen = if ($isZen5) { 'Zen5' } else { 'Zen4' }
     $ccds = if ($physCores -gt 8) { 2 } else { 1 }
     $coresPerCcd = if ($ccds -gt 1) { [int][Math]::Ceiling($physCores / 2.0) } else { $physCores }
-    $effMaxTemp = if ($isX3d) { if ($archGen -eq 'Zen5') { 90.0 } else { 87.0 } } else { 92.0 }
+    $isUsbOrigin = ($cleanNotes -imatch 'Undervolty USB') -or ($cleanName -imatch '\bUSB\b')
+    $rawTc = Get-Prop $doc 'tc' $null
+    $effMaxTemp = if ($null -ne $rawTc -and [double]$rawTc -ge 60.0 -and [double]$rawTc -le 105.0) {
+        [double][int][Math]::Round([double]$rawTc)
+    } elseif ($isUsbOrigin) {
+        if ($isX3d -and $archGen -ne 'Zen5') { 89.0 } else { 95.0 }
+    } elseif ($isX3d) {
+        if ($archGen -eq 'Zen5') { 90.0 } else { 87.0 }
+    } else {
+        92.0
+    }
 
     $maxCoSeen = [int](($coVals | Measure-Object -Maximum).Maximum)
     $coMaxState = if ($cleanBclk -gt 100.5 -or $maxCoSeen -gt 5) { [Math]::Min(30, [Math]::Max(15, $maxCoSeen)) } else { 5 }
@@ -1155,7 +1230,8 @@ function ConvertFrom-UndervoltyTransferCode {
     for ($i = 0; $i -lt $physCores; $i++) {
         $ccdIdx = if ($ccds -gt 1 -and $i -ge $coresPerCcd) { 1 } else { 0 }
         $slotInCcd = if ($ccdIdx -eq 0) { $i } else { $i - $coresPerCcd }
-        $physSlot = if ($ccds -gt 1) { ($ccdIdx * 8) + $slotInCcd } else { $i }
+        # Physical core slot is per-CCD (0..7 on CCD 0 and 0..7 on CCD 1), matching SmuCtl.exe & undervolty_smu.ko!
+        $physSlot = $slotInCcd
         $finCoVal = [int]$coVals[$i]
         $combVal = [Math]::Max(-50, $finCoVal - $cleanSb)
         $coresDict["$i"] = [ordered]@{

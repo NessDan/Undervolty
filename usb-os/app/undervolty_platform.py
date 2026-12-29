@@ -100,6 +100,70 @@ def get_runtime_ipc_dir(data_root: str) -> str:
     return os.path.join(base, key)
 
 
+def get_quiet_bench_lease_path() -> str:
+    """Return RAM-backed lease file path used to silence housekeeping TUI polling during 1T benches."""
+    base = "/run/undervolty" if (os.path.isdir("/run") and os.access("/run", os.W_OK)) else os.path.join(tempfile.gettempdir(), "undervolty-ipc")
+    return os.path.join(base, "quiet_bench.json")
+
+
+def acquire_quiet_bench_lease(duration_sec: float, path: Optional[str] = None) -> str:
+    """Write an ephemeral RAM lease signaling housekeeping pollers to stay idle during 1T benchmarks."""
+    lease_path = path or get_quiet_bench_lease_path()
+    try:
+        os.makedirs(os.path.dirname(lease_path), exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "expiresMono": time.monotonic() + max(0.5, float(duration_sec)) + 1.5,
+            "expiresEpoch": time.time() + max(0.5, float(duration_sec)) + 1.5,
+        }
+        tmp = f"{lease_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, lease_path)
+    except OSError:
+        pass
+    return lease_path
+
+
+def release_quiet_bench_lease(path: Optional[str] = None) -> None:
+    """Release an active quiet-bench RAM lease."""
+    lease_path = path or get_quiet_bench_lease_path()
+    try:
+        if os.path.exists(lease_path):
+            os.unlink(lease_path)
+    except OSError:
+        pass
+
+
+def is_quiet_bench_active(path: Optional[str] = None) -> bool:
+    """Return True if a single-core benchmark currently holds an unexpired quiet-bench lease."""
+    lease_path = path or get_quiet_bench_lease_path()
+    if not os.path.isfile(lease_path):
+        return False
+    try:
+        with open(lease_path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict):
+            return False
+        now_m = time.monotonic()
+        exp_m = doc.get("expiresMono")
+        exp_e = doc.get("expiresEpoch")
+        if exp_m is not None:
+            if now_m >= float(exp_m):
+                return False
+        elif exp_e is not None:
+            if time.time() >= float(exp_e):
+                return False
+        else:
+            return False
+        pid = int(doc.get("pid") or 0)
+        if pid > 0 and os.path.isdir("/proc") and not os.path.exists(f"/proc/{pid}"):
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def get_control_cmd_paths(data_root: str) -> List[str]:
     """Return [primary USB path, fallback RAM IPC path] for ephemeral control commands."""
     primary = os.path.join(os.path.abspath(data_root), "control", "command.json")
@@ -418,6 +482,55 @@ def clear_immutable_flag(path: str) -> bool:
         os.close(fd)
 
 
+def quiesce_usb_mounts_readonly(mounts_text: Optional[str] = None) -> List[str]:
+    """Flush caches and remount writable USB FAT32/exFAT partitions read-only so Linux vfat
+    clears the FAT_STATE_DIRTY bit before reboot -f (prevents Windows Explorer dirty-drive warnings)."""
+    subprocess.run(["sync"], check=False)
+    targets: List[str] = []
+    if mounts_text is None:
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+                mounts_text = f.read()
+        except OSError:
+            mounts_text = ""
+
+    for line in (mounts_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dev, mnt, fstype, opts = parts[0], parts[1], parts[2].lower(), parts[3].split(",")
+        if "rw" not in opts:
+            continue
+        is_usb_mnt = (mnt == "/mnt/usb" or mnt.startswith("/mnt/usb/"))
+        is_usb_fat = (dev.startswith("/dev/sd") and fstype in ("vfat", "exfat", "msdos", "fat32"))
+        if (is_usb_mnt or is_usb_fat) and mnt not in targets:
+            targets.append(mnt)
+
+    remounted: List[str] = []
+    for mnt in targets:
+        rc = subprocess.run(["mount", "-o", "remount,ro", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc != 0:
+            time.sleep(0.15)
+            subprocess.run(["sync"], check=False)
+            rc = subprocess.run(["mount", "-o", "remount,ro", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc == 0:
+            remounted.append(mnt)
+    subprocess.run(["sync"], check=False)
+    return remounted
+
+
+def reboot_system(dry_run: bool = False) -> Dict[str, Any]:
+    """Flush caches, remount USB FAT32 partitions read-only, and perform a clean normal reboot."""
+    if dry_run:
+        return {"ok": True, "dryRun": True, "rebootMode": "normal"}
+    remounted = quiesce_usb_mounts_readonly()
+    for cmd in (["reboot", "-f"], ["busybox", "reboot", "-f"]):
+        if shutil.which(cmd[0]):
+            subprocess.Popen(cmd)
+            return {"ok": True, "rebootMode": "normal", "remountedRo": remounted}
+    return {"ok": False, "error": "REBOOT_CMD_NOT_FOUND"}
+
+
 def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
     """Set EFI OsIndications bit 0 (BOOT_TO_FW_UI) and reboot directly into UEFI BIOS."""
     supported = check_uefi_bios_reboot_supported()
@@ -451,11 +564,11 @@ def reboot_to_uefi_bios(dry_run: bool = False) -> Dict[str, Any]:
         except OSError as e:
             return {"ok": False, "error": "EFIVAR_WRITE_FAILED", "detail": str(e)}
 
-    subprocess.run(["sync"], check=False)
+    remounted = quiesce_usb_mounts_readonly()
     for cmd in (["reboot", "-f"], ["busybox", "reboot", "-f"]):
         if shutil.which(cmd[0]):
             subprocess.Popen(cmd)
-            return {"ok": True, "uefiFwSetupRequested": supported}
+            return {"ok": True, "uefiFwSetupRequested": supported, "remountedRo": remounted}
     return {"ok": False, "error": "REBOOT_CMD_NOT_FOUND"}
 
 
@@ -1225,17 +1338,17 @@ def build_ycruncher_stress_cfg(
         tests = ["VT3"]
         mem_mb = max(512, default_mem_mb) if avail_mb >= 4096 else 512
     elif "komari" in wl or "kizuna" in wl:
-        # VT3 first so even short Express / Phase 2 / bisect probes always execute AVX-512 VT3!
-        tests = ["VT3", "N63", "BBP", "BKT"]
+        # VT3 and BKT first so even short Express / bisect / 30s CCD-subset probes always hit AVX-512 VT3 + BKT!
+        tests = ["VT3", "BKT", "N63", "BBP"]
         mem_mb = default_mem_mb
     else:
-        tests = ["VT3", "BBP", "BKT"]
+        tests = ["VT3", "BKT", "BBP"]
         mem_mb = default_mem_mb
 
     total_sec = max(5, int(round(duration_sec)))
-    max_tests = max(1, total_sec // 8)
+    max_tests = max(1, total_sec // 4)
     tests = tests[:max_tests]
-    per_test_sec = max(5, total_sec // max(1, len(tests)))
+    per_test_sec = max(4, total_sec // max(1, len(tests)))
     total_mem_bytes = int(mem_mb) * 1024 * 1024
     tests_block = "\n".join(f'            "{t}"' for t in tests)
     cores_block = " ".join(str(int(c)) for c in effective_cpus)
@@ -1533,7 +1646,9 @@ class HardwareBackend:
                     pass
                 raise subprocess.TimeoutExpired([self.hwctl_bin] + args, timeout_sec, output=out, stderr=err)
             try:
-                out, err = proc.communicate(timeout=min(0.5, rem))
+                # 10s slice keeps 6x safety margin below 60s sp5100_tco watchdog while preventing
+                # housekeeping CPU 0 (CCD 0) from waking every 0.5s during 2s-8s single-core benches!
+                out, err = proc.communicate(timeout=min(10.0, rem))
                 break
             except subprocess.TimeoutExpired:
                 continue
@@ -1640,7 +1755,11 @@ class HardwareBackend:
         return self._run(["telemetry"])
 
     def stretch(self, core: int, window_us: int = 250) -> Dict[str, Any]:
-        return self._run(["stretch", "--core", str(core), "--window-us", str(window_us)])
+        lease = acquire_quiet_bench_lease(0.5)
+        try:
+            return self._run(["stretch", "--core", str(core), "--window-us", str(window_us)])
+        finally:
+            release_quiet_bench_lease(lease)
 
     def mwaitx_sweep(self, core: int, min_us: int = 20, max_us: int = 200,
                      step_us: int = 10, iterations: int = 8) -> Dict[str, Any]:
@@ -1661,12 +1780,19 @@ class HardwareBackend:
               watchdog: Optional[HardwareWatchdog] = None,
               os_cpus: Optional[Sequence[int]] = None) -> Dict[str, Any]:
         args = ["bench", "--duration-sec", f"{duration_sec:.2f}", "--threads-per-core", str(threads_per_core)]
+        is_single_core = (not all_cores) and (not os_cpus)
         if os_cpus and (not all_cores) and (core is None or core < 0):
             args += ["--cpus", ",".join(str(int(c)) for c in os_cpus)]
         elif all_cores:
             args.append("--all-cores")
         else:
             args += ["--core", str(core or 0)]
+        if is_single_core:
+            lease = acquire_quiet_bench_lease(duration_sec)
+            try:
+                return self._run(args, timeout_sec=max(45, int(duration_sec) + 45), watchdog=watchdog)
+            finally:
+                release_quiet_bench_lease(lease)
         return self._run(args, timeout_sec=max(45, int(duration_sec) + 45), watchdog=watchdog)
 
     def pulse(self, core: int = 0, duration_sec: float = 4.0, mode: str = "mixed",

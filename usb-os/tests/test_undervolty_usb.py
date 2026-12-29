@@ -4286,6 +4286,178 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
         self.assertIn("bool single_core_local = (is_single_core && fd >= 0 && nthreads == 1U);", hwctl_c)
         self.assertIn("double snap_rep_mhz = 0.0;", hwctl_c)
 
+    def test_v340_stretch_isolation_killer_resume_bkt_tied_cppc_history_and_lottery(self) -> None:
+        """v3.4.0 bare-metal & cross-ecosystem regression gates."""
+        from undervolty_platform import (
+            acquire_quiet_bench_lease,
+            is_quiet_bench_active,
+            reboot_system,
+            release_quiet_bench_lease,
+        )
+        from undervolty_transfer import (
+            compute_silicon_lottery_estimate,
+            select_peak_boost_candidate_cores,
+        )
+
+        # 1. Phase 3: st_conf NEVER clamps eff_mhz down to 5700 MHz 2-CCD ceiling AND NEVER ratchets peak_eff_mhz above FMA!
+        with tempfile.TemporaryDirectory(prefix="uv-test-v340-p3-") as td:
+            class DualCcdStretchGuardSim(SimHardwareBackend):
+                def bench(self, core=None, all_cores=False, duration_sec=0.5, threads_per_core=1, watchdog=None):
+                    co = self.current_co.get(int(core or 0), 0)
+                    if core == 0:
+                        # 5800 MHz FMA steady-state; mild sppm dip at -5 triggers st_conf returning 5700 MHz 2-CCD!
+                        if co == -5:
+                            return {"ok": True, "passed": True, "scoreOpsPerSec": 180000.0, "effectiveMhz": 5800.0, "reportedMhz": 5800.0, "peakEffectiveMhz": 5925.0, "stretchValid": True, "stretchPpm": 995000, "stretchRatio": 0.995}
+                        return {"ok": True, "passed": True, "scoreOpsPerSec": 180000.0, "effectiveMhz": 5800.0, "reportedMhz": 5800.0, "peakEffectiveMhz": 5925.0, "stretchValid": True, "stretchPpm": 999800, "stretchRatio": 0.9998}
+                    else:
+                        # Core 1: slight 1.1% FMA dip at -5 triggers st_conf returning 5950 MHz scalar burst -> MUST NOT ratchet peak_eff_mhz to 5950!
+                        if co == -5:
+                            return {"ok": True, "passed": True, "scoreOpsPerSec": 180000.0, "effectiveMhz": 5735.0, "reportedMhz": 5800.0, "peakEffectiveMhz": 5930.0, "stretchValid": True, "stretchPpm": 995000, "stretchRatio": 0.995}
+                        return {"ok": True, "passed": True, "scoreOpsPerSec": 180000.0, "effectiveMhz": 5800.0, "reportedMhz": 5800.0, "peakEffectiveMhz": 5930.0, "stretchValid": True, "stretchPpm": 999800, "stretchRatio": 0.9998}
+
+                def stretch(self, core: int, window_us: int = 250):
+                    if core == 0:
+                        return {"ok": True, "core": core, "reportedMhz": 5700.0, "effectiveMhz": 5700.0, "stretchPpm": 1000000, "stretchRatio": 1.0}
+                    return {"ok": True, "core": core, "reportedMhz": 5950.0, "effectiveMhz": 5950.0, "stretchPpm": 1000000, "stretchRatio": 1.0}
+
+            sim_g = DualCcdStretchGuardSim(true_limits=[-30, -30], hard_crash_core=-1)
+            orch_g = UndervoltyOrchestrator(data_root=td, backend=sim_g, profile_name="SelfTest", use_watchdog=False)
+            st_g = orch_g._init_fresh_state(sim_g.info())
+            st_g["cores"]["0"]["roughLimit"] = -15
+            st_g["cores"]["1"]["roughLimit"] = -15
+            orch_g.state = st_g
+            orch_g._phase3_clock_stretch()
+            self.assertEqual(orch_g.state["cores"]["0"]["perfKnee"], -15, "5700 MHz 2-CCD st_conf must NOT falsely clamp Core 0 perfKnee!")
+            self.assertEqual(orch_g.state["cores"]["1"]["perfKnee"], -15, "5950 MHz scalar st_conf must NOT ratchet peak_eff_mhz above 5800 MHz FMA!")
+            pt0 = orch_g.state["cores"]["0"]["perfCurve"][-1]
+            self.assertIn("scoreOpsPerSec", pt0)
+            self.assertIn("stretchRatio", pt0)
+            self.assertIn("peakEffectiveMhz", pt0)
+
+        # 2. Phase 5 combined_rotate hard crash persists phase5KillerStage='rotate' & phase5KillerCore=13 across reboot
+        with tempfile.TemporaryDirectory(prefix="uv-test-v340-p5kill-") as td:
+            sim_k = SimHardwareBackend(true_limits=[-35] * 16, dual_ccd=True, hard_crash_core=-1)
+            orch_k = UndervoltyOrchestrator(data_root=td, backend=sim_k, profile_name="Standard", use_watchdog=False)
+            self.assertEqual(orch_k._bisect_probe_duration(), 18.0)
+            st_k = orch_k._init_fresh_state(sim_k.info())
+            st_k["currentPhase"] = "Phase5_CombinedValidation"
+            co_map_16 = {i: -35 for i in range(16)}
+            for cid_s in st_k["cores"]:
+                st_k["cores"][cid_s]["deepIsolatedLimit"] = -35
+                st_k["cores"][cid_s]["combinedLimit"] = -35
+            orch_k.state = st_k
+            orch_k.write_precommit(
+                "Phase5_CombinedValidation",
+                13,
+                -35,
+                "combined_rotate",
+                {"coMap": co_map_16, "coFingerprint": format_co_map_fingerprint(co_map_16) + "|rot=13"},
+            )
+            orch_k._recover_from_precommit_crash()
+            self.assertEqual(orch_k.state.get("phase5KillerStage"), "rotate")
+            self.assertEqual(orch_k.state.get("phase5KillerCore"), 13)
+
+            # Verify next Phase 5 run tests rotate on Core 13 FIRST before all_core!
+            first_wl: list[tuple[str, int]] = []
+            orig_rw = sim_k.run_workload
+
+            def _spy_rw(workload, os_cpus, core_index, duration_sec, max_temp_c=92.0, watchdog=None, c0_scope=None):
+                first_wl.append((workload, int(core_index)))
+                return orig_rw(workload, os_cpus, core_index, duration_sec, max_temp_c, watchdog, c0_scope)
+
+            sim_k.run_workload = _spy_rw  # type: ignore[method-assign]
+            orch_k.prof["combinedSec"] = 0.05
+            orch_k.profile_name = "SelfTest"
+            orch_k.state["curveShaper"]["done"] = True
+            orch_k._phase5_combined_and_curve_shaper()
+            self.assertEqual(first_wl[0], ("mprime_sse_huge", 13), f"Expected rotate Core 13 first, got {first_wl[:3]}")
+            self.assertNotIn("phase5KillerStage", orch_k.state)
+
+        # 3. 30s Phase 5/6 subset_ycruncher_kizuna config includes BOTH VT3 and BKT!
+        cfg_30 = build_ycruncher_stress_cfg("subset_ycruncher_kizuna", [0, 1], 30.0)
+        self.assertIn('"VT3"', cfg_30)
+        self.assertIn('"BKT"', cfg_30)
+        self.assertIn('"N63"', cfg_30)
+        self.assertIn('"BBP"', cfg_30)
+
+        # 4. Tied-#1 CPPC C9 + deepest-CO C10 selection, PLL preservation (5925.0 != 5934.8), & SVI3 VID delta
+        st_9950 = {
+            "status": "COMPLETED",
+            "profileName": "Standard",
+            "completedUtc": "2026-12-28T22:23:15.072058Z",
+            "hardware": {"cpuName": "AMD Ryzen 9 9950X3D 16-Core Processor", "cpuid": "0x00B40F40", "archGeneration": "Zen5", "isX3d": True, "physicalCores": 16, "ccds": 2, "effectiveMaxTempC": 95.0, "mbVendor": "ASUSTeK", "mbName": "ROG STRIX X870E-E"},
+            "curveShaper": {"supported": True, "tuned": True, "spec": "med:0,-3,-3"},
+            "cores": {
+                str(i): {
+                    "logicalCore": i, "ccd": 0 if i < 8 else 1, "physicalSlot": i % 8,
+                    "cppcPerfRank": 236 if i in (8, 9) else (216 if i == 10 else 190),
+                    "finalRecommendedCo": -13 if i == 8 else (-20 if i == 9 else (-34 if i == 10 else -33)),
+                }
+                for i in range(16)
+            },
+            "baseline": {
+                "allCoreBench": {"totalScoreOpsPerSec": 2634605947.5, "effectiveMhz": 5352.9, "peakTempC": 76.1, "loadVidV": 1.215},
+                "singleCoreBench": {"core": 8, "totalScoreOpsPerSec": 178115685.0, "effectiveMhz": 5707.1, "peakEffectiveMhz": 5846.3, "peakReportedMhz": 5850.0, "peakTempC": 62.0},
+                "perCoreBench": {"10": {"core": 10, "effectiveMhz": 5645.7, "peakEffectiveMhz": 5751.3, "peakReportedMhz": 5750.0}},
+            },
+            "finalBench": {
+                "topBoostCore": 8,
+                "allCoreBench": {"totalScoreOpsPerSec": 2723175758.0, "effectiveMhz": 5511.6, "peakTempC": 66.0, "loadVidV": 1.150},
+                "singleCoreBench": {"core": 8, "totalScoreOpsPerSec": 179839598.0, "effectiveMhz": 5759.7, "peakEffectiveMhz": 5921.3, "peakReportedMhz": 5925.0, "peakTempC": 54.6},
+                "peakBoostCore": 10,
+                "peakBoostBench": {"core": 10, "effectiveMhz": 5817.2, "peakEffectiveMhz": 5934.8, "peakReportedMhz": 5925.0},
+                "perCoreBench": {"10": {"core": 10, "effectiveMhz": 5817.2, "peakEffectiveMhz": 5934.8, "peakReportedMhz": 5925.0}},
+            },
+        }
+        cands = select_peak_boost_candidate_cores(st_9950, top_core=8)
+        self.assertEqual(cands, [9, 10], f"Expected tied-#1 C9 and deepest C10, got {cands}")
+        ab_9950 = compute_ab_summary(st_9950)
+        self.assertIsNotNone(ab_9950)
+        self.assertEqual(ab_9950["peakSingleCoreMhz"], 5934.8)
+        self.assertEqual(ab_9950["peakSingleCoreReportedMhz"], 5925.0, "peakReportedMhz must stay 5925.0 PLL, not be overwritten by 5934.8 eff!")
+        self.assertEqual(ab_9950["loadVidDeltaMv"], -65.0)
+
+        # 5. Deterministic Silicon Lottery rank, non-overwriting run_history.json, collision-safe slugs, Curve Shaper HTML & live nohz_full=""
+        lot = compute_silicon_lottery_estimate(st_9950)
+        self.assertIsNotNone(lot)
+        self.assertEqual(lot["tier"], "Diamond Silicon")
+        self.assertGreaterEqual(lot["percentile"], 92)
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-v340-hist-") as td:
+            ex1 = export_all_usb_artifacts(td, st_9950)
+            html_txt = open(ex1["htmlReportPath"], encoding="utf-8").read()
+            self.assertIn("Zen 5 Curve Shaper", html_txt)
+            self.assertIn("med:0,-3,-3", html_txt)
+            self.assertIn("Diamond Silicon", html_txt)
+            self.assertIn("-65 mV", html_txt)
+            hist_path = os.path.join(td, "state", "run_history.json")
+            self.assertTrue(os.path.isfile(hist_path))
+            # Second distinct run with same profile & same Avg CO gets a timestamped slug without overwriting the first!
+            st_run2 = json.loads(json.dumps(st_9950))
+            st_run2["completedUtc"] = "2026-12-29T04:00:00.000000Z"
+            st_run2["cores"]["8"]["finalRecommendedCo"] = -14
+            st_run2["cores"]["9"]["finalRecommendedCo"] = -19
+            ex2 = export_all_usb_artifacts(td, st_run2)
+            self.assertNotEqual(ex1["profilePath"], ex2["profilePath"])
+            self.assertTrue(os.path.isfile(ex1["profilePath"]) and os.path.isfile(ex2["profilePath"]))
+            hist_arr = json.loads(open(hist_path, encoding="utf-8").read())
+            self.assertEqual(len(hist_arr), 2)
+
+            # Live nohzFullCpus="" (GRUB Entry #2) MUST NOT be overwritten by stale state.json nohzFullCpus="1-31"!
+            hw_e2 = {"cpu": {"name": "AMD Ryzen 9 9950X3D", "archGeneration": "Zen5"}, "platform": {"scalingDriver": "amd-pstate-epp", "governor": "powersave", "epp": "performance", "nohzFullCpus": ""}, "simMode": True}
+            st_old_e1 = {"status": "COMPLETED", "hardware": {"platform": {"nohzFullCpus": "1-31", "cppcBoostUnlocked": True}}, "cores": {}}
+            frame_e2 = render_dashboard_frame(td, hw_e2, {}, st_old_e1, 8484)
+            self.assertIn("nohz_full: none", frame_e2)
+            self.assertNotIn("nohz_full: 1-31", frame_e2)
+
+            # Quiet-bench lease lifecycle & dry-run clean reboot
+            lease_p = acquire_quiet_bench_lease(2.0, path=os.path.join(td, "qb.json"))
+            self.assertTrue(is_quiet_bench_active(lease_p))
+            release_quiet_bench_lease(lease_p)
+            self.assertFalse(is_quiet_bench_active(lease_p))
+            rb = reboot_system(dry_run=True)
+            self.assertTrue(rb["ok"] and rb["dryRun"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

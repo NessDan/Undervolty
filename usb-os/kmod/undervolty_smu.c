@@ -99,6 +99,15 @@ static inline int uv_wrmsr64_safe(u32 msr, u64 val)
 #define THM_CCD_VALID_MASK       BIT(11)
 #define THM_CCD_TEMP_MASK        0x7FFU
 
+/* Hardware die-harvesting SMN fuse registers (ZenStates-Core / SmuCtl parity) */
+#define SMN_CCD_FUSE1_ZEN4       0x0005D3BCU
+#define SMN_CCD_FUSE2_ZEN4       0x0005D3C0U
+#define SMN_CORE_FUSE_RAPHAEL    0x30081CD0U
+#define SMN_CORE_FUSE_GRANITE    0x304A03DCU
+#define SMN_CORE_FUSE_CCD_STRIDE (1U << 25)
+#define SMN_CORE_FUSE_PHOENIX    0x0005D528U
+#define SMN_CORE_FUSE_PHX_SHIFT  7U
+
 /* AMD MSRs */
 #ifndef MSR_IA32_APERF
 #define MSR_IA32_APERF           0x000000E8U
@@ -968,26 +977,109 @@ static void build_topology_locked(struct uv_driver_ctx *ctx)
 		ctx->threads_per_core = (ctx->core_count > 0 &&
 					 ctx->cores[0].os_cpu_sibling != 0xFFFFFFFFU) ? 2U : 1U;
 
-		/* Probe hardware SMU slots to skip factory-fused disabled cores accurately */
-		if (ctx->hw_ready && ctx->cfg.msg_get_co) {
-			u32 ccd, slot;
-			u32 max_ccds = 2U;
+		/*
+		 * Step 3a: Read hardware SMN die-harvesting fuses (ccdEnableMap + coreDisableMap)
+		 * matching ZenStates-Core / SmuCtl so 6C/12C harvested AM5 SKUs map 1:1 to exact
+		 * physical wafer slots even if firmware RSMU GetPsmMargin behaves inconsistently.
+		 */
+		if (ctx->hw_ready) {
+			u32 fuse_ccd_enable_map = 0;
+			u32 fuse_cnt = 0;
+			u32 fuse_ccd_mask = 0;
+			u32 phys_ccd, slot;
 
-			if (ctx->core_count > 16U)
-				max_ccds = 8U;
-			else if (ctx->cfg.is_apu && ctx->core_count <= 8U)
-				max_ccds = 1U;
+			if (!ctx->cfg.is_apu &&
+			    (ctx->cfg.arch_gen == 4U || ctx->cfg.arch_gen == 5U)) {
+				u32 ccds_present = 0, ccds_down = 0;
+				u32 core_fuse_base = (ctx->cfg.arch_gen == 5U)
+					? SMN_CORE_FUSE_GRANITE
+					: SMN_CORE_FUSE_RAPHAEL;
 
-			for (ccd = 0; ccd < max_ccds && probed_cnt < UV_MAX_CORES; ccd++) {
-				for (slot = 0; slot < 8U && probed_cnt < UV_MAX_CORES; slot++) {
-					s32 dummy_co = 0;
-					u32 st = 0;
+				if (smn_read_locked(ctx, SMN_CCD_FUSE1_ZEN4, &ccds_present) == 0 &&
+				    smn_read_locked(ctx, SMN_CCD_FUSE2_ZEN4, &ccds_down) == 0 &&
+				    ccds_present != 0U && ccds_present != 0xFFFFFFFFU) {
+					u32 down = ((ccds_present >> 30) & 0x3U) |
+						   ((ccds_down & 0x3FU) << 2);
+					fuse_ccd_enable_map = ((ccds_present >> 22) & 0x3U) & ~down;
+				}
 
-					if (smu_read_co_locked(ctx, ccd, 0, slot, &dummy_co, &st) == 0) {
-						probed_ccd[probed_cnt] = ccd;
-						probed_slot[probed_cnt] = slot;
-						probed_cnt++;
-						distinct_ccd_mask |= BIT(ccd);
+				if (fuse_ccd_enable_map != 0U) {
+					bool read_ok = true;
+
+					for (phys_ccd = 0; phys_ccd < 8U && fuse_cnt < UV_MAX_CORES; phys_ccd++) {
+						u32 fuse_val = 0, dis_mask;
+
+						if (!(fuse_ccd_enable_map & BIT(phys_ccd)))
+							continue;
+						if (smn_read_locked(ctx,
+								    core_fuse_base + (phys_ccd * SMN_CORE_FUSE_CCD_STRIDE),
+								    &fuse_val) != 0 ||
+						    fuse_val == 0xFFFFFFFFU) {
+							read_ok = false;
+							break;
+						}
+						dis_mask = fuse_val & 0xFFU;
+						for (slot = 0; slot < 8U && fuse_cnt < UV_MAX_CORES; slot++) {
+							if (((~dis_mask) >> slot) & 1U) {
+								probed_ccd[fuse_cnt] = phys_ccd;
+								probed_slot[fuse_cnt] = slot;
+								fuse_cnt++;
+								fuse_ccd_mask |= BIT(phys_ccd);
+							}
+						}
+					}
+					if (read_ok && fuse_cnt == ctx->core_count) {
+						probed_cnt = fuse_cnt;
+						distinct_ccd_mask = fuse_ccd_mask;
+					}
+				}
+			} else if (ctx->cfg.is_apu && ctx->cfg.arch_gen == 4U && ctx->core_count <= 8U) {
+				u32 fuse_val = 0;
+
+				if (smn_read_locked(ctx, SMN_CORE_FUSE_PHOENIX, &fuse_val) == 0 &&
+				    fuse_val != 0xFFFFFFFFU) {
+					u32 dis_mask = (fuse_val >> SMN_CORE_FUSE_PHX_SHIFT) & 0xFFU;
+
+					for (slot = 0; slot < 8U && fuse_cnt < UV_MAX_CORES; slot++) {
+						if (((~dis_mask) >> slot) & 1U) {
+							probed_ccd[fuse_cnt] = 0U;
+							probed_slot[fuse_cnt] = slot;
+							fuse_cnt++;
+							fuse_ccd_mask |= BIT(0);
+						}
+					}
+					if (fuse_cnt == ctx->core_count) {
+						probed_cnt = fuse_cnt;
+						distinct_ccd_mask = fuse_ccd_mask;
+					}
+				}
+			}
+
+			/* Step 3b: Fallback hardware SMU slot probe when SMN fuses unavailable or mismatched */
+			if (probed_cnt != ctx->core_count && ctx->cfg.msg_get_co) {
+				u32 ccd;
+				u32 max_ccds = 2U;
+
+				probed_cnt = 0;
+				distinct_ccd_mask = 0;
+				if (ctx->core_count > 16U)
+					max_ccds = 8U;
+				else if (ctx->cfg.is_apu && ctx->core_count <= 8U)
+					max_ccds = 1U;
+
+				for (ccd = 0; ccd < max_ccds && probed_cnt < UV_MAX_CORES; ccd++) {
+					if (fuse_ccd_enable_map != 0U && !(fuse_ccd_enable_map & BIT(ccd)))
+						continue;
+					for (slot = 0; slot < 8U && probed_cnt < UV_MAX_CORES; slot++) {
+						s32 dummy_co = 0;
+						u32 st = 0;
+
+						if (smu_read_co_locked(ctx, ccd, 0, slot, &dummy_co, &st) == 0) {
+							probed_ccd[probed_cnt] = ccd;
+							probed_slot[probed_cnt] = slot;
+							probed_cnt++;
+							distinct_ccd_mask |= BIT(ccd);
+						}
 					}
 				}
 			}
@@ -1055,7 +1147,8 @@ static int read_thermal_locked(struct uv_driver_ctx *ctx, struct uv_thermal_samp
 			out->ccd1_valid = 1;
 		}
 		out->prochot = 0;
-		out->hw_vid_raw = 0x48;
+		/* Realistic SVI3 VID modulation: ~1.200V (191) at CO=0 -> ~1.050V (161) at Avg CO -30 */
+		out->hw_vid_raw = (u32)clamp_t(s32, 191 + sum_co, 90, 250);
 		return 0;
 	}
 

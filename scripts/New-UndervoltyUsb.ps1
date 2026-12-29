@@ -22,6 +22,9 @@ param(
     [int]$DiskNumber = -1,
     [switch]$UpdateBootOnly,
     [string]$DistDir = '',
+    [string]$BootFilesZip = '',
+    [switch]$DownloadRelease,
+    [string]$ReleaseTag = 'latest',
     [string]$WifiSsid = '',
     [string]$WifiPassword = '',
     [string]$ToolsDir = ''
@@ -68,16 +71,104 @@ if ($targetDisk.Size -lt 512MB) {
 }
 
 $bootStage = Join-Path $DistDir 'usb-boot-files'
-$reqFiles = @(
-    (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI'),
-    (Join-Path $bootStage 'boot\vmlinuz'),
-    (Join-Path $bootStage 'boot\initramfs.img'),
-    (Join-Path $bootStage 'boot\.undervolty-usb-boot'),
-    (Join-Path $bootStage 'boot\grub\grub.cfg')
+$reqRelFiles = @(
+    'EFI\BOOT\BOOTX64.EFI',
+    'boot\vmlinuz',
+    'boot\initramfs.img',
+    'boot\.undervolty-usb-boot',
+    'boot\grub\grub.cfg'
 )
+
+function Copy-FileFlushed {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath
+    )
+    $dstDir = Split-Path -Path $DestinationPath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($dstDir)) {
+        [System.IO.Directory]::CreateDirectory($dstDir) | Out-Null
+    }
+    $srcStream = [System.IO.File]::OpenRead($SourcePath)
+    try {
+        # FileOptions.WriteThrough + Flush($true) pushes writes through Windows fastfat.sys page cache to physical USB NAND!
+        $dstStream = [System.IO.FileStream]::new(
+            $DestinationPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None,
+            65536,
+            [System.IO.FileOptions]::WriteThrough
+        )
+        try {
+            $srcStream.CopyTo($dstStream)
+            $dstStream.Flush($true)
+        } finally {
+            $dstStream.Dispose()
+        }
+    } finally {
+        $srcStream.Dispose()
+    }
+}
+
+$tempExtractedStage = ''
+if (-not [string]::IsNullOrWhiteSpace($BootFilesZip)) {
+    if (-not (Test-Path -Path $BootFilesZip -PathType Leaf)) {
+        throw "Specified -BootFilesZip not found: '$BootFilesZip'"
+    }
+    $tempExtractedStage = Join-Path ([System.IO.Path]::GetTempPath()) ("undervolty-usb-stage-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $tempExtractedStage | Out-Null
+    Expand-Archive -Path $BootFilesZip -DestinationPath $tempExtractedStage -Force
+    $bootStage = if (Test-Path -Path (Join-Path $tempExtractedStage 'usb-boot-files\boot\vmlinuz')) {
+        Join-Path $tempExtractedStage 'usb-boot-files'
+    } else {
+        $tempExtractedStage
+    }
+} elseif ($DownloadRelease -or (-not (Test-Path -Path (Join-Path $bootStage 'boot\vmlinuz') -PathType Leaf))) {
+    if ($DownloadRelease) {
+        Write-Host "Downloading official Undervolty USB boot payload from GitHub Releases ($ReleaseTag)..." -ForegroundColor Cyan
+        $relApi = if ($ReleaseTag -eq 'latest') {
+            'https://api.github.com/repos/NessDan/undervolt-finder/releases/latest'
+        } else {
+            "https://api.github.com/repos/NessDan/undervolt-finder/releases/tags/$ReleaseTag"
+        }
+        $relHeaders = @{ 'User-Agent' = 'Undervolty-USB-Creator'; 'Accept' = 'application/vnd.github+json' }
+        $relObj = Invoke-RestMethod -Uri $relApi -Headers $relHeaders -ErrorAction Stop
+        $zipAsset = @($relObj.assets | Where-Object { $_.name -ieq 'Undervolty-USB-BootFiles-x86_64.zip' }) | Select-Object -First 1
+        if (-not $zipAsset) {
+            throw "Release '$($relObj.tag_name)' does not contain 'Undervolty-USB-BootFiles-x86_64.zip'."
+        }
+        $tempExtractedStage = Join-Path ([System.IO.Path]::GetTempPath()) ("undervolty-usb-dl-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force -Path $tempExtractedStage | Out-Null
+        $dlZip = Join-Path $tempExtractedStage 'Undervolty-USB-BootFiles-x86_64.zip'
+        Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $dlZip -UseBasicParsing -ErrorAction Stop
+        $shaAsset = @($relObj.assets | Where-Object { $_.name -ieq 'SHA256SUMS.txt' }) | Select-Object -First 1
+        if ($shaAsset) {
+            $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing -ErrorAction Stop).Content
+            foreach ($line in ($shaText -split "`r?`n")) {
+                if ($line -match '^([0-9a-fA-F]{64})\s+\*?Undervolty-USB-BootFiles-x86_64\.zip\s*$') {
+                    $expSha = $Matches[1].ToUpperInvariant()
+                    $actSha = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToUpperInvariant()
+                    if ($actSha -ne $expSha) {
+                        throw "Downloaded Undervolty-USB-BootFiles-x86_64.zip SHA-256 mismatch ($actSha != $expSha)!"
+                    }
+                    Write-Host "  [OK] Verified release ZIP SHA-256 ($($actSha.Substring(0, 12))...)" -ForegroundColor Green
+                }
+            }
+        }
+        $extDir = Join-Path $tempExtractedStage 'extracted'
+        Expand-Archive -Path $dlZip -DestinationPath $extDir -Force
+        $bootStage = if (Test-Path -Path (Join-Path $extDir 'usb-boot-files\boot\vmlinuz')) {
+            Join-Path $extDir 'usb-boot-files'
+        } else {
+            $extDir
+        }
+    }
+}
+
+$reqFiles = @($reqRelFiles | ForEach-Object { Join-Path $bootStage $_ })
 foreach ($rf in $reqFiles) {
     if (-not (Test-Path -Path $rf -PathType Leaf)) {
-        throw "Required boot file missing: '$rf'. Run .\scripts\Build-UndervoltyUsb.ps1 first!"
+        throw "Required boot file missing: '$rf'. Run .\scripts\Build-UndervoltyUsb.ps1 first (or pass -DownloadRelease / -BootFilesZip)!"
     }
 }
 
@@ -159,7 +250,7 @@ if ($UpdateBootOnly) {
             foreach ($rel in $relFiles) {
                 $src = Join-Path $bootStage $rel
                 $dst = Join-Path $bootVolPath $rel
-                [System.IO.File]::Copy($src, $dst, $true)
+                Copy-FileFlushed -SourcePath $src -DestinationPath $dst
             }
             $copiedViaGuid = $true
         } catch {
@@ -193,8 +284,9 @@ if ($UpdateBootOnly) {
             $bootRoot = "${tempLetter}:\"
             New-Item -ItemType Directory -Force -Path (Join-Path $bootRoot 'EFI\BOOT'), (Join-Path $bootRoot 'boot\grub') | Out-Null
             foreach ($rel in $relFiles) {
-                Copy-Item -Path (Join-Path $bootStage $rel) -Destination (Join-Path $bootRoot $rel) -Force
+                Copy-FileFlushed -SourcePath (Join-Path $bootStage $rel) -DestinationPath (Join-Path $bootRoot $rel)
             }
+            try { Write-VolumeCache -DriveLetter $tempLetter -ErrorAction SilentlyContinue } catch {}
             Write-Host "[3/3] Verifying SHA-256 checksums of all 5 updated UVBOOT files..." -ForegroundColor Cyan
             Assert-UvBootSha256 -SourceRoot $bootStage -TargetRoot $bootRoot -RelativeFiles $relFiles
             $verified = $true
@@ -278,11 +370,17 @@ $dataRoot = "$($pData.DriveLetter):\"
 
 Write-Host "[3/4] Copying UEFI bootloader, Linux 7.0 kernel, and RAM initramfs to $bootRoot..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path (Join-Path $bootRoot 'EFI\BOOT'), (Join-Path $bootRoot 'boot\grub') | Out-Null
-Copy-Item -Path (Join-Path $bootStage 'EFI\BOOT\BOOTX64.EFI') -Destination (Join-Path $bootRoot 'EFI\BOOT\BOOTX64.EFI') -Force
-Copy-Item -Path (Join-Path $bootStage 'boot\vmlinuz')          -Destination (Join-Path $bootRoot 'boot\vmlinuz') -Force
-Copy-Item -Path (Join-Path $bootStage 'boot\initramfs.img')    -Destination (Join-Path $bootRoot 'boot\initramfs.img') -Force
-Copy-Item -Path (Join-Path $bootStage 'boot\.undervolty-usb-boot') -Destination (Join-Path $bootRoot 'boot\.undervolty-usb-boot') -Force
-Copy-Item -Path (Join-Path $bootStage 'boot\grub\grub.cfg')    -Destination (Join-Path $bootRoot 'boot\grub\grub.cfg') -Force
+foreach ($rel in $reqRelFiles) {
+    Copy-FileFlushed -SourcePath (Join-Path $bootStage $rel) -DestinationPath (Join-Path $bootRoot $rel)
+}
+try { Write-VolumeCache -DriveLetter "$($pBoot.DriveLetter)" -ErrorAction SilentlyContinue } catch {}
+foreach ($rel in $reqRelFiles) {
+    $hSrc = (Get-FileHash -Path (Join-Path $bootStage $rel) -Algorithm SHA256).Hash
+    $hDst = (Get-FileHash -Path (Join-Path $bootRoot $rel) -Algorithm SHA256).Hash
+    if ($hSrc -ne $hDst) {
+        throw "SHA-256 verification FAILED for UVBOOT:\$rel ($hSrc != $hDst)!"
+    }
+}
 
 Write-Host "[4/4] Initializing writable persistence folders on $dataRoot..." -ForegroundColor Cyan
 $uvDir = Join-Path $dataRoot 'undervolty'
@@ -302,9 +400,14 @@ if (-not [string]::IsNullOrWhiteSpace($ToolsDir) -and (Test-Path -Path $ToolsDir
     Write-Host "  Copied external Linux stress tools from '$ToolsDir'." -ForegroundColor Green
 }
 
+try { Write-VolumeCache -DriveLetter "$($pData.DriveLetter)" -ErrorAction SilentlyContinue } catch {}
+
 # Flip Partition 1 GPT type to true UEFI EFI System Partition (ESP) & hide its drive letter from Explorer
 try { Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber -AccessPath "$($pBoot.DriveLetter):\" -ErrorAction SilentlyContinue } catch {}
 try { Set-Partition -DiskNumber $DiskNumber -PartitionNumber $pBoot.PartitionNumber -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -ErrorAction SilentlyContinue } catch {}
+if (-not [string]::IsNullOrWhiteSpace($tempExtractedStage) -and (Test-Path -Path $tempExtractedStage)) {
+    Remove-Item -Path $tempExtractedStage -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ""
 Write-Host "[OK] Undervolty USB is READY!" -ForegroundColor Green

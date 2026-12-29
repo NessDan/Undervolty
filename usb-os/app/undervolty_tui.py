@@ -26,10 +26,12 @@ from undervolty_platform import (
     clear_control_commands,
     get_kernel_lockdown_mode,
     is_orchestrator_running,
+    is_quiet_bench_active,
     pin_to_housekeeping_cpu,
     read_auto_resume_status,
     read_bench_ab_status,
     read_hwmon_telemetry,
+    reboot_system,
     reboot_to_uefi_bios,
     write_control_command,
 )
@@ -96,9 +98,11 @@ def _format_tui_ab_lines(ab: Optional[Dict[str, Any]]) -> List[str]:
     cs_tag = f"  (CS: {ab['curveShaperSpec']})" if ab.get("curveShaperSpec") else ""
     clk_str = f"{mhz_d:+.0f} MHz ({b_mhz:.0f}->{f_mhz:.0f})" if (b_mhz > 0.0 and f_mhz > 0.0) else "N/A"
     tmp_str = f"{t_col}{t_d:+.1f}C{ANSI_RESET} ({b_t:.1f}->{f_t:.1f}C)" if (b_t > 0.0 and f_t > 0.0) else "N/A"
+    vid_d = ab.get("loadVidDeltaMv")
+    vid_part = f"  |  VID: {ANSI_GREEN if float(vid_d) <= 0 else ANSI_YELLOW}{float(vid_d):+.0f} mV{ANSI_RESET}" if vid_d is not None else ""
     out = [
         f" {ANSI_BOLD}{ANSI_CYAN}Stock (CO=0) vs Tuned A/B:{ANSI_RESET}{ANSI_DIM}{cs_tag}{ANSI_RESET}",
-        f"   All-Core: {ac_col}{ac_pct:+.2f}%{ANSI_RESET} ops/s  |  Clock: {ANSI_CYAN}{clk_str}{ANSI_RESET}  |  Peak: {tmp_str}",
+        f"   All-Core: {ac_col}{ac_pct:+.2f}%{ANSI_RESET} ops/s  |  Clock: {ANSI_CYAN}{clk_str}{ANSI_RESET}  |  Peak: {tmp_str}{vid_part}",
     ]
     if ab.get("hasSingleCore"):
         sc_idx = int(ab.get("singleCoreIndex") or 0)
@@ -166,9 +170,24 @@ def render_dashboard_frame(
 
     cpu = hw_info.get("cpu") or {}
     state_plat = ((state or {}).get("hardware") or {}).get("platform")
-    plat = dict(hw_info.get("platform") or {})
+    live_plat = hw_info.get("platform")
+    plat = dict(live_plat) if isinstance(live_plat, dict) else {}
     if isinstance(state_plat, dict):
-        plat.update({k: v for k, v in state_plat.items() if v is not None and v != ""})
+        st_status_plat = str((state or {}).get("status") or "")
+        boot_immutable = {"nohzFullCpus", "isolatedCpus", "scalingDriver"}
+        for k, v in state_plat.items():
+            if k in boot_immutable:
+                if (not isinstance(live_plat, dict)) or (k not in live_plat):
+                    if v is not None:
+                        plat[k] = v
+                continue
+            if v is None or v == "":
+                continue
+            if k == "cppcBoostUnlocked":
+                if bool(v) and st_status_plat in ("RUNNING", "PAUSED", "COMPLETED"):
+                    plat[k] = True
+            elif st_status_plat in ("RUNNING", "PAUSED") or not plat.get(k):
+                plat[k] = v
     nvme_cnt = _count_nvme_mounts()
     nvme_badge = f"{ANSI_GREEN}ZERO NVME MOUNTS (SAFE){ANSI_RESET}" if nvme_cnt == 0 else f"{ANSI_RED}{nvme_cnt} NVME MOUNTED{ANSI_RESET}"
 
@@ -357,7 +376,7 @@ def render_dashboard_frame(
     lines.extend([
         "",
         f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({sel_prof_disp})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}",
-        f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
+        f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[O]{ANSI_RESET} Reboot PC   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
     ])
     return "\n".join(lines)
 
@@ -384,6 +403,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
     profile_idx = 1  # Standard
     confirm_bios_until = 0.0
+    confirm_reboot_until = 0.0
     confirm_fresh_until = 0.0
     status_msg = "USB persistence ready at " + data_root
 
@@ -409,46 +429,55 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
         while True:
             running_now = _is_running()
             now_m = time.monotonic()
-            if running_now:
-                hwm_tel = read_hwmon_telemetry(fallback_smca_events=int(last_tel.get("smcaEvents") or 0))
-                if hwm_tel is not None:
-                    tel = hwm_tel
-                    last_tel = tel
-                    last_tel_ts = now_m
-                elif backend and ((now_m - last_tel_ts) >= 2.5 or not last_tel):
-                    tel = backend.telemetry()
-                    last_tel = tel
-                    last_tel_ts = now_m
-                else:
-                    tel = last_tel
+            # During active single-core boost probes, defer all CPU 0 SMN/USB/tty1 activity
+            # so the idle CCD remains in deep C6 (while still honoring keypresses immediately).
+            if running_now and is_quiet_bench_active():
+                rlist_q, _, _ = select.select([sys.stdin], [], [], 0.5)
+                if not rlist_q:
+                    continue
+                st = load_state_resilient(data_root, repair=False)
+                ar = read_auto_resume_status(data_root)
             else:
-                tel = backend.telemetry() if backend else {}
-                last_tel = tel
-                last_tel_ts = now_m
-            st = load_state_resilient(data_root, repair=False)
-            ar = read_auto_resume_status(data_root)
-            bab = read_bench_ab_status(data_root)
-            bab_active = bool(bab and bab.get("active"))
-            if bab_active:
-                was_bench_ab_active = True
-            elif was_bench_ab_active and not running_now:
-                was_bench_ab_active = False
-                status_msg = str((bab or {}).get("message") or "A/B Benchmark complete — Stock (CO=0) vs. Tuned updated!")
-            sys.stdout.write(
-                render_dashboard_frame(
-                    data_root, hw_info, tel, st, port, status_msg, qr_mode,
-                    selected_profile=profile_choices[profile_idx],
-                    auto_resume=ar,
-                    show_details=show_details,
-                    bench_ab=bab,
+                if running_now:
+                    hwm_tel = read_hwmon_telemetry(fallback_smca_events=int(last_tel.get("smcaEvents") or 0))
+                    if hwm_tel is not None:
+                        tel = hwm_tel
+                        last_tel = tel
+                        last_tel_ts = now_m
+                    elif backend and ((now_m - last_tel_ts) >= 2.5 or not last_tel):
+                        tel = backend.telemetry()
+                        last_tel = tel
+                        last_tel_ts = now_m
+                    else:
+                        tel = last_tel
+                else:
+                    tel = backend.telemetry() if backend else {}
+                    last_tel = tel
+                    last_tel_ts = now_m
+                st = load_state_resilient(data_root, repair=False)
+                ar = read_auto_resume_status(data_root)
+                bab = read_bench_ab_status(data_root)
+                bab_active = bool(bab and bab.get("active"))
+                if bab_active:
+                    was_bench_ab_active = True
+                elif was_bench_ab_active and not running_now:
+                    was_bench_ab_active = False
+                    status_msg = str((bab or {}).get("message") or "A/B Benchmark complete — Stock (CO=0) vs. Tuned updated!")
+                sys.stdout.write(
+                    render_dashboard_frame(
+                        data_root, hw_info, tel, st, port, status_msg, qr_mode,
+                        selected_profile=profile_choices[profile_idx],
+                        auto_resume=ar,
+                        show_details=show_details,
+                        bench_ab=bab,
+                    )
                 )
-            )
-            sys.stdout.flush()
+                sys.stdout.flush()
 
-            wait_sec = 0.5 if (ar and ar.get("active")) else (1.0 if bab_active else 2.0)
-            rlist, _, _ = select.select([sys.stdin], [], [], wait_sec)
-            if not rlist:
-                continue
+                wait_sec = 0.5 if (ar and ar.get("active")) else (1.0 if bab_active else 2.0)
+                rlist, _, _ = select.select([sys.stdin], [], [], wait_sec)
+                if not rlist:
+                    continue
             ch = sys.stdin.read(1).lower()
             if ch == "y" and time.monotonic() < confirm_bios_until:
                 if backend:
@@ -457,11 +486,23 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                         backend.reset_cs()
                     except Exception:
                         pass
-                status_msg = "Rebooting directly into UEFI BIOS..."
+                status_msg = "Rebooting directly into UEFI BIOS (remounting UVDATA read-only)..."
                 reboot_to_uefi_bios(dry_run=False)
                 time.sleep(2.0)
                 continue
+            if ch == "y" and time.monotonic() < confirm_reboot_until:
+                if backend:
+                    backend.reset_co()
+                    try:
+                        backend.reset_cs()
+                    except Exception:
+                        pass
+                status_msg = "Rebooting PC cleanly (remounting UVDATA read-only)..."
+                reboot_system(dry_run=False)
+                time.sleep(2.0)
+                continue
             confirm_bios_until = 0.0
+            confirm_reboot_until = 0.0
             if ch != "s":
                 confirm_fresh_until = 0.0
 
@@ -553,6 +594,9 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                     status_msg = f"Wi-Fi connected: {res.get('ip')}" if res.get("ok") else f"Wi-Fi failed: {res.get('error')}"
                 if old_tty is not None:
                     tty.setcbreak(fd)
+            elif ch == "o":
+                confirm_reboot_until = time.monotonic() + 8.0
+                status_msg = "Press [Y] within 8s to confirm Clean Reboot -> Windows / PC (any other key cancels)."
             elif ch == "x":
                 confirm_bios_until = time.monotonic() + 8.0
                 status_msg = "Press [Y] within 8s to confirm Reboot -> UEFI BIOS (any other key cancels)."

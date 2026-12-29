@@ -35,6 +35,7 @@ from undervolty_platform import (
     read_auto_resume_status,
     read_bench_ab_status,
     read_hwmon_telemetry,
+    reboot_system,
     reboot_to_uefi_bios,
     write_control_command,
 )
@@ -173,6 +174,25 @@ class ControlCenterContext:
             eta_txt = "Aborted"
         elif not eta_txt and rem_min is not None and float(rem_min) > 0.0:
             eta_txt = format_estimate_badge(float(rem_min))
+        live_plat = (hw or {}).get("platform")
+        state_plat = ((st or {}).get("hardware") or {}).get("platform")
+        plat_merged = dict(live_plat) if isinstance(live_plat, dict) else {}
+        if isinstance(state_plat, dict):
+            st_status_p = str((st or {}).get("status") or "")
+            boot_immutable = {"nohzFullCpus", "isolatedCpus", "scalingDriver"}
+            for k, v in state_plat.items():
+                if k in boot_immutable:
+                    if (not isinstance(live_plat, dict)) or (k not in live_plat):
+                        if v is not None:
+                            plat_merged[k] = v
+                    continue
+                if v is None or v == "":
+                    continue
+                if k == "cppcBoostUnlocked":
+                    if bool(v) and st_status_p in ("RUNNING", "PAUSED", "COMPLETED"):
+                        plat_merged[k] = True
+                elif st_status_p in ("RUNNING", "PAUSED") or not plat_merged.get(k):
+                    plat_merged[k] = v
         return {
             "ok": True,
             "timestampUtc": utc_now_iso(),
@@ -193,7 +213,7 @@ class ControlCenterContext:
             "smuDevicePresent": bool(os.path.exists("/dev/undervolty_smu") or self.simulate),
             "telemetry": tel,
             "hardware": hw_obj,
-            "platform": ((st or {}).get("hardware") or {}).get("platform") or (hw or {}).get("platform") or {},
+            "platform": plat_merged,
             "physicalCores": phys_cores,
             "profileEstimates": prof_estimates,
             "crashSummary": crash_summary,
@@ -328,6 +348,15 @@ class ControlCenterContext:
                         pass
                 return reboot_to_uefi_bios(dry_run=bool(body.get("dryRun", self.simulate)))
 
+            if action == "reboot_system":
+                if self.backend:
+                    self.backend.reset_co()
+                    try:
+                        self.backend.reset_cs()
+                    except Exception:
+                        pass
+                return reboot_system(dry_run=bool(body.get("dryRun", self.simulate)))
+
             return {"ok": False, "error": "UNKNOWN_ACTION", "action": action}
 
 
@@ -357,6 +386,7 @@ header{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:
 .bar>div{{height:100%;background:linear-gradient(90deg,#0284c7,#38bdf8,#4ade80);transition:width .3s ease;}}
 .btns{{display:flex;flex-wrap:wrap;gap:8px;}}
 button,select,a.btn{{background:#1e293b;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:9px 13px;font-weight:600;font-size:14px;cursor:pointer;text-decoration:none;}}
+button,a.btn{{white-space:nowrap;}}
 button.primary{{background:#0284c7;border-color:#38bdf8;color:#fff;}}
 button.danger{{background:#7f1d1d;border-color:#ef4444;color:#fff;}}
 button.guarded{{opacity:.55;border-style:dashed;}}
@@ -474,6 +504,7 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
       <button id="btnRamGate" onclick="act('ram_gate')">RAM/EXPO Gate</button>
       <button id="btnBenchAb" onclick="runBenchAbGuarded()">A/B Bench</button>
       <button id="btnResetCo" onclick="act('reset_co')">Reset CO=0</button>
+      <button id="btnRebootPc" onclick="if(confirm('Cleanly flush USB & reboot back to Windows/PC?'))act('reboot_system')">Reboot PC</button>
       <button class="danger" onclick="if(confirm('Reboot directly into UEFI BIOS?'))act('reboot_bios')">Reboot to BIOS</button>
     </div>
     <div id="msgLine" style="margin-top:8px;color:var(--acc);font-size:13px;"></div>
@@ -633,10 +664,15 @@ function renderAbGrid(gridEl, titleEl, ab) {{
   const tD = Number(ab.tempDeltaC || 0);
   const bT = Number(ab.baseTempC || 0);
   const fT = Number(ab.finalTempC || 0);
+  const vidD = ab.loadVidDeltaMv;
+  let tSub = (bT > 0 && fT > 0) ? (bT.toFixed(1) + '°C -> ' + fT.toFixed(1) + '°C') : 'Thermal telemetry N/A';
+  if (vidD != null && Number.isFinite(Number(vidD))) {{
+    tSub += ' • VID ' + (Number(vidD) > 0 ? '+' : '') + Math.round(Number(vidD)) + ' mV';
+  }}
   frag.appendChild(makeTile(
     'Peak Temp',
     (bT > 0 && fT > 0) ? ((tD > 0 ? '+' : '') + tD.toFixed(1) + '°C') : '--',
-    (bT > 0 && fT > 0) ? (bT.toFixed(1) + '°C -> ' + fT.toFixed(1) + '°C') : 'Thermal telemetry N/A',
+    tSub,
     (bT > 0 && fT > 0) ? (tD <= 0.5 ? 'pos' : 'warn') : ''
   ));
   if (ab.hasSingleCore) {{
@@ -1380,7 +1416,7 @@ def make_handler(ctx: ControlCenterContext):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path != "/api/action":
+            if parsed.path not in ("/api/action", "/api/reboot-system"):
                 self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
                 return
 
@@ -1414,14 +1450,20 @@ def make_handler(ctx: ControlCenterContext):
                 return
 
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0 or length > 16384:
+            if length < 0 or length > 16384 or (parsed.path == "/api/action" and length <= 0):
                 self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"BAD_BODY_LENGTH"}')
                 return
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except Exception:
-                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"INVALID_JSON"}')
-                return
+            if length > 0:
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                except Exception:
+                    self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"INVALID_JSON"}')
+                    return
+            else:
+                body = {}
+            if parsed.path == "/api/reboot-system":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "reboot_system"
 
             try:
                 res = ctx.handle_action(body if isinstance(body, dict) else {})

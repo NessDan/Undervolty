@@ -7,21 +7,39 @@ using System.Text;
 namespace Undervolty.App
 {
     /// <summary>
-    /// Zero-dependency ISO/IEC 18004 Byte-Mode ECC-L QR Code encoder (Versions 1-6, up to 134 UTF-8 bytes)
-    /// plus BIOS cheat-sheet URL builder matching scripts/lib/QrCode.ps1 verbatim.
+    /// Zero-dependency ISO/IEC 18004 Byte-Mode ECC-L QR Code encoder (Versions 1-10, up to 271 UTF-8 bytes)
+    /// plus BIOS cheat-sheet URL builder matching scripts/lib/QrCode.ps1 and usb-os/app/undervolty_qr.py.
     /// </summary>
     public static class QrMatrix
     {
-        // ISO/IEC 18004 Level-L (eccFormatBits = 1, binary 01) specs for Versions 1..6:
-        // { version, totalDataCw, eccCwPerBlock, blockCount, alignCenter }
+        // ISO/IEC 18004 Level-L (eccFormatBits = 1, binary 01) specs for Versions 1..10:
+        // { version, totalDataCw, eccPerBlock, blocksG1, dataG1, blocksG2, dataG2 }
         private static readonly int[][] LevelLSpecs = new int[][]
         {
-            new int[] { 1,  19,  7, 1,  0 }, // V1-L (21x21, max  17 bytes)
-            new int[] { 2,  34, 10, 1, 18 }, // V2-L (25x25, max  32 bytes)
-            new int[] { 3,  55, 15, 1, 22 }, // V3-L (29x29, max  53 bytes)
-            new int[] { 4,  80, 20, 1, 26 }, // V4-L (33x33, max  78 bytes)
-            new int[] { 5, 108, 26, 1, 30 }, // V5-L (37x37, max 106 bytes)
-            new int[] { 6, 136, 18, 2, 34 }  // V6-L (41x41, max 134 bytes, 2 RS blocks of 68+18)
+            new int[] {  1,  19,  7, 1,  19, 0,  0 }, // V1-L  (21x21, max  17 bytes)
+            new int[] {  2,  34, 10, 1,  34, 0,  0 }, // V2-L  (25x25, max  32 bytes)
+            new int[] {  3,  55, 15, 1,  55, 0,  0 }, // V3-L  (29x29, max  53 bytes)
+            new int[] {  4,  80, 20, 1,  80, 0,  0 }, // V4-L  (33x33, max  78 bytes)
+            new int[] {  5, 108, 26, 1, 108, 0,  0 }, // V5-L  (37x37, max 106 bytes)
+            new int[] {  6, 136, 18, 2,  68, 0,  0 }, // V6-L  (41x41, max 134 bytes)
+            new int[] {  7, 156, 20, 2,  78, 0,  0 }, // V7-L  (45x45, max 154 bytes)
+            new int[] {  8, 194, 24, 2,  97, 0,  0 }, // V8-L  (49x49, max 192 bytes)
+            new int[] {  9, 232, 30, 2, 116, 0,  0 }, // V9-L  (53x53, max 230 bytes)
+            new int[] { 10, 274, 18, 2,  68, 2, 69 }  // V10-L (57x57, max 271 bytes)
+        };
+
+        private static readonly int[][] AlignCoords = new int[][]
+        {
+            new int[0],
+            new int[] { 6, 18 },
+            new int[] { 6, 22 },
+            new int[] { 6, 26 },
+            new int[] { 6, 30 },
+            new int[] { 6, 34 },
+            new int[] { 6, 22, 38 },
+            new int[] { 6, 24, 42 },
+            new int[] { 6, 26, 46 },
+            new int[] { 6, 28, 50 }
         };
 
         private static byte GfMul(int x, int y)
@@ -109,6 +127,25 @@ namespace Undervolty.App
                     int dist = Math.Max(Math.Abs(dr), Math.Abs(dc));
                     SetFunc(mod, isFunc, cr + dr, cc + dc, dist != 1);
                 }
+            }
+        }
+
+        private static void DrawVersionBits(bool[,] mod, bool[,] isFunc, int ver, int n)
+        {
+            if (ver < 7) return;
+            int rem = ver;
+            for (int i = 0; i < 12; i++)
+            {
+                rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+            }
+            int bits = (ver << 12) | rem;
+            for (int i = 0; i < 18; i++)
+            {
+                bool bit = ((bits >> i) & 1) != 0;
+                int a = n - 11 + (i % 3);
+                int b = i / 3;
+                SetFunc(mod, isFunc, a, b, bit);
+                SetFunc(mod, isFunc, b, a, bit);
             }
         }
 
@@ -214,12 +251,15 @@ namespace Undervolty.App
         {
             byte[] payload = Encoding.UTF8.GetBytes(text ?? string.Empty);
             int[] spec = null;
+            int specIdx = -1;
             for (int i = 0; i < LevelLSpecs.Length; i++)
             {
                 int[] cand = LevelLSpecs[i];
-                if ((12 + payload.Length * 8) <= cand[1] * 8)
+                int ccBitsCand = (cand[0] <= 9) ? 8 : 16;
+                if ((4 + ccBitsCand + payload.Length * 8) <= cand[1] * 8)
                 {
                     spec = cand;
+                    specIdx = i;
                     break;
                 }
             }
@@ -227,22 +267,25 @@ namespace Undervolty.App
             {
                 throw new ArgumentException(string.Format(
                     CultureInfo.InvariantCulture,
-                    "QR payload too long for Versions 1-6 ECC-L ({0} bytes).",
+                    "QR payload too long for Versions 1-10 ECC-L ({0} bytes).",
                     payload.Length));
             }
 
             int ver = spec[0];
             int totalDataCw = spec[1];
             int eccPerBlock = spec[2];
-            int blockCount = spec[3];
-            int alignPos = spec[4];
+            int b1 = spec[3];
+            int d1 = spec[4];
+            int b2 = spec[5];
+            int d2 = spec[6];
+            int ccBits = (ver <= 9) ? 8 : 16;
             int eccFmt = 1; // Level L = 01
             int n = 17 + 4 * ver;
 
             // 1. Build data codewords
             List<bool> bits = new List<bool>(totalDataCw * 8);
-            AppendBits(bits, 0x4, 4);            // Byte mode
-            AppendBits(bits, payload.Length, 8); // Character count (V1-V9)
+            AppendBits(bits, 0x4, 4);                // Byte mode
+            AppendBits(bits, payload.Length, ccBits);
             for (int i = 0; i < payload.Length; i++)
             {
                 AppendBits(bits, payload[i], 8);
@@ -270,26 +313,47 @@ namespace Undervolty.App
                 dataBytes[i] = ((i - byteCount) % 2 == 0) ? (byte)0xEC : (byte)0x11;
             }
 
-            // 2. Compute RS ECC blocks and interleave (supports 1-block V1..V5 and 2-block V6-L)
-            int dataPerBlock = totalDataCw / blockCount;
-            byte[][] eccBlocks = new byte[blockCount][];
-            for (int b = 0; b < blockCount; b++)
+            // 2. Compute RS ECC blocks and interleave (supports 1/2/4-block V1..V10-L)
+            int totalBlocks = b1 + b2;
+            byte[][] dataBlocks = new byte[totalBlocks][];
+            byte[][] eccBlocks = new byte[totalBlocks][];
+            int srcPos = 0;
+            int blkIdx = 0;
+            for (int b = 0; b < b1; b++)
             {
-                eccBlocks[b] = ComputeRsEcc(dataBytes, b * dataPerBlock, dataPerBlock, eccPerBlock);
+                byte[] blk = new byte[d1];
+                Array.Copy(dataBytes, srcPos, blk, 0, d1);
+                srcPos += d1;
+                dataBlocks[blkIdx] = blk;
+                eccBlocks[blkIdx] = ComputeRsEcc(blk, 0, d1, eccPerBlock);
+                blkIdx++;
+            }
+            for (int b = 0; b < b2; b++)
+            {
+                byte[] blk = new byte[d2];
+                Array.Copy(dataBytes, srcPos, blk, 0, d2);
+                srcPos += d2;
+                dataBlocks[blkIdx] = blk;
+                eccBlocks[blkIdx] = ComputeRsEcc(blk, 0, d2, eccPerBlock);
+                blkIdx++;
             }
 
-            byte[] allCw = new byte[totalDataCw + (blockCount * eccPerBlock)];
+            byte[] allCw = new byte[totalDataCw + (totalBlocks * eccPerBlock)];
             int pos = 0;
-            for (int i = 0; i < dataPerBlock; i++)
+            int maxDataLen = Math.Max(d1, d2);
+            for (int i = 0; i < maxDataLen; i++)
             {
-                for (int b = 0; b < blockCount; b++)
+                for (int b = 0; b < totalBlocks; b++)
                 {
-                    allCw[pos++] = dataBytes[b * dataPerBlock + i];
+                    if (i < dataBlocks[b].Length)
+                    {
+                        allCw[pos++] = dataBlocks[b][i];
+                    }
                 }
             }
             for (int i = 0; i < eccPerBlock; i++)
             {
-                for (int b = 0; b < blockCount; b++)
+                for (int b = 0; b < totalBlocks; b++)
                 {
                     allCw[pos++] = eccBlocks[b][i];
                 }
@@ -306,11 +370,22 @@ namespace Undervolty.App
             DrawFinder(baseMod, isFunc, n, 0, 0);
             DrawFinder(baseMod, isFunc, n, 0, n - 7);
             DrawFinder(baseMod, isFunc, n, n - 7, 0);
-            if (alignPos > 0)
+            int[] alignPts = AlignCoords[specIdx];
+            for (int ai = 0; ai < alignPts.Length; ai++)
             {
-                DrawAlignment(baseMod, isFunc, alignPos, alignPos);
+                for (int aj = 0; aj < alignPts.Length; aj++)
+                {
+                    int ar = alignPts[ai];
+                    int ac = alignPts[aj];
+                    if ((ar == 6 && ac == 6) || (ar == 6 && ac == n - 7) || (ar == n - 7 && ac == 6))
+                    {
+                        continue;
+                    }
+                    DrawAlignment(baseMod, isFunc, ar, ac);
+                }
             }
             DrawFormat(baseMod, isFunc, n, eccFmt, 0);
+            DrawVersionBits(baseMod, isFunc, ver, n);
 
             // 4. Zig-zag data + ECC placement
             int bitIdx = 0;

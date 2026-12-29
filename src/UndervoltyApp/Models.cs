@@ -193,6 +193,8 @@ namespace Undervolty.App
         public string CoSummary { get; set; }
         public string ActiveProfileId { get; set; }
         public string ActiveProfileName { get; set; }
+        public bool CurveShaperTuned { get; set; }
+        public string CurveShaperSpec { get; set; }
         public HardwareInfo Hardware { get; set; }
         public PboEnvelopeInfo PboEnvelope { get; set; }
         public RunProgressInfo Progress { get; set; }
@@ -220,6 +222,8 @@ namespace Undervolty.App
             CoSummary = string.Empty;
             ActiveProfileId = string.Empty;
             ActiveProfileName = string.Empty;
+            CurveShaperTuned = false;
+            CurveShaperSpec = string.Empty;
             Hardware = new HardwareInfo();
             PboEnvelope = new PboEnvelopeInfo();
             Progress = new RunProgressInfo();
