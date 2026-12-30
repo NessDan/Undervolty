@@ -106,8 +106,9 @@ namespace Undervolty.App
             bool isStartupInstall = HasFlag(args, "--gpu-startup-install");
             bool isStartupUninstall = HasFlag(args, "--gpu-startup-uninstall");
             bool isStressCheck = HasFlag(args, "--gpu-stress-selfcheck");
+            bool isStressWorker = HasFlag(args, "--gpu-stress-worker");
 
-            if (!isProbe && !isApply && !isReset && !isFinder && !isBootApply && !isStartupInstall && !isStartupUninstall && !isStressCheck)
+            if (!isProbe && !isApply && !isReset && !isFinder && !isBootApply && !isStartupInstall && !isStartupUninstall && !isStressCheck && !isStressWorker)
             {
                 return false;
             }
@@ -117,6 +118,14 @@ namespace Undervolty.App
             ResolveDataDirs(repoRoot, args, out stateDir, out profilesDir, out logsDir);
             int deviceIndex = ParseIntArg(args, "--device", 0);
             bool simulate = HasFlag(args, "--simulate");
+
+            if (isStressWorker)
+            {
+                // Keep Console.In / Console.Out strictly bound to parent-redirected pipes (do NOT attach console!)
+                int parentPid = ParseIntArg(args, "--parent-pid", 0);
+                exitCode = GpuStressWorkerServer.RunLoop(deviceIndex, stateDir, parentPid, simulate);
+                return true;
+            }
 
             JavaScriptSerializer ser = new JavaScriptSerializer();
             ser.MaxJsonLength = 8 * 1024 * 1024;
@@ -270,8 +279,9 @@ namespace Undervolty.App
             if (isStressCheck)
             {
                 NativeMethods.AttachToParentConsoleIfInteractive();
+                string selfExe = ResolveCurrentExePath(repoRoot);
                 IGpuHardwareBackend hw = simulate ? (IGpuHardwareBackend)new SimulatedGpuBackend() : new LiveNvidiaGpuBackend(deviceIndex);
-                using (IGpuStressBackend stress = simulate ? (IGpuStressBackend)new SimulatedGpuStressBackend((SimulatedGpuBackend)hw) : new LiveGpuStressBackend(deviceIndex))
+                using (OutOfProcessGpuStressBackend stress = new OutOfProcessGpuStressBackend(selfExe, deviceIndex, stateDir, simulate))
                 {
                     string initErr;
                     if (!stress.Initialize(out initErr))
@@ -280,14 +290,33 @@ namespace Undervolty.App
                         exitCode = 1;
                         return true;
                     }
+                    int pidBefore = stress.CurrentWorkerPid;
                     GpuStressRunResult comb = stress.RunCombinedStress(hw, simulate ? 10 : 1200, 0.0, true, null);
-                    GpuStressRunResult vram = comb.Passed ? stress.RunVramBandwidthCheck(hw, simulate ? 4 : 6, true, null) : new GpuStressRunResult();
+
+                    // Exercise real out-of-process TDR worker kill & fresh process respawn while verifying
+                    // Phase 0 64-bit FMA reference hash continuity across worker PIDs!
+                    stress.ResetContextsAfterTdr();
+                    string reinitErr = string.Empty;
+                    bool reinitOk = comb.Passed && stress.Initialize(out reinitErr);
+                    int pidAfter = stress.CurrentWorkerPid;
+                    GpuStressRunResult combAfterRespawn = reinitOk
+                        ? stress.RunCombinedStress(hw, simulate ? 10 : 600, 0.0, false, null)
+                        : new GpuStressRunResult { Passed = false, FailureReason = reinitErr };
+                    GpuStressRunResult vram = (reinitOk && combAfterRespawn.Passed)
+                        ? stress.RunVramBandwidthCheck(hw, simulate ? 4 : 6, true, null)
+                        : new GpuStressRunResult();
+
+                    bool respawnOk = reinitOk && pidBefore > 0 && pidAfter > 0 && pidAfter != pidBefore && combAfterRespawn.Passed;
+                    bool allOk = comb.Passed && respawnOk && vram.Passed;
                     Console.WriteLine(ser.Serialize(new Dictionary<string, object>
                     {
-                        { "ok", comb.Passed && vram.Passed },
+                        { "ok", allOk },
                         { "combinedPassed", comb.Passed },
+                        { "respawnPassed", respawnOk },
+                        { "workerPidBefore", pidBefore },
+                        { "workerPidAfter", pidAfter },
                         { "vramPassed", vram.Passed },
-                        { "failureReason", !comb.Passed ? comb.FailureReason : vram.FailureReason },
+                        { "failureReason", !comb.Passed ? comb.FailureReason : (!respawnOk ? (string.IsNullOrEmpty(combAfterRespawn.FailureReason) ? reinitErr : combAfterRespawn.FailureReason) : vram.FailureReason) },
                         { "coreClockMhz", comb.Metrics.CoreClockMhz },
                         { "voltageMv", comb.Metrics.VoltageMv },
                         { "powerWatts", comb.Metrics.PowerWatts },
@@ -296,7 +325,7 @@ namespace Undervolty.App
                         { "renderScoreFps", comb.Metrics.RenderScoreFps },
                         { "vramBandwidthGbs", vram.Metrics.VramBandwidthGbs }
                     }));
-                    exitCode = (comb.Passed && vram.Passed) ? 0 : 1;
+                    exitCode = allOk ? 0 : 1;
                     return true;
                 }
             }
@@ -331,8 +360,9 @@ namespace Undervolty.App
                 }
                 else
                 {
+                    string selfExe = ResolveCurrentExePath(repoRoot);
                     LiveNvidiaGpuBackend liveHw = new LiveNvidiaGpuBackend(deviceIndex);
-                    using (LiveGpuStressBackend liveStress = new LiveGpuStressBackend(deviceIndex))
+                    using (OutOfProcessGpuStressBackend liveStress = new OutOfProcessGpuStressBackend(selfExe, deviceIndex, stateDir, false))
                     {
                         GpuDiscoveryEngine eng = new GpuDiscoveryEngine(liveHw, liveStress, cfg);
                         st = eng.Run();
@@ -362,6 +392,22 @@ namespace Undervolty.App
             }
 
             return false;
+        }
+
+        private static string ResolveCurrentExePath(string repoRoot)
+        {
+            try
+            {
+                string procPath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                if (!string.IsNullOrEmpty(procPath) && File.Exists(procPath))
+                {
+                    return procPath;
+                }
+            }
+            catch
+            {
+            }
+            return StateService.ResolveExePath(repoRoot);
         }
     }
 }

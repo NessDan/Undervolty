@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Undervolty.App
 {
@@ -29,7 +30,7 @@ namespace Undervolty.App
             DeviceIndex = 0;
             SafetyMarginCoreMhz = -15;
             SafetyMarginMemMhz = -250;
-            MaxCoreSweepOffsetMhz = 495;
+            MaxCoreSweepOffsetMhz = 660;
             MaxMemSweepOffsetMhz = 3000;
         }
     }
@@ -209,11 +210,44 @@ namespace Undervolty.App
                 GpuStateService.ClearPreCommitGuard(_cfg.StateDir, "Reset to stock during zero-reboot TDR recovery: " + reason);
             }
 
-            string recDetail;
-            bool recovered = _hw.WaitForDriverRecovery(12000, out recDetail);
+            // Kill poisoned CUDA/D3D11 stress worker process immediately before waiting for WDDM recovery
+            // so the display driver can release all old KMD context handles cleanly.
             _stress.ResetContextsAfterTdr();
+
+            string recDetail;
+            bool recovered = _hw.WaitForDriverRecovery(15000, out recDetail);
             LogEvent(recovered ? "INFO" : "ERROR", phaseName, recDetail);
-            return recovered;
+            if (!recovered)
+            {
+                return false;
+            }
+
+            // Verify a fresh CUDA + D3D11 context initializes cleanly at Stock (0 / 0) BEFORE probing
+            // the next offset — retries briefly while WDDM finishes rebuilding the compute adapter after NVML
+            // wakes up, and aborts cleanly instead of cascading fake -15 MHz backoffs if init stays broken.
+            string reinitErr = string.Empty;
+            int maxAttempts = _hw.IsSimulated ? 1 : 4;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                if (IsStopped()) return false;
+                if (_stress.Initialize(out reinitErr))
+                {
+                    if (attempt > 1)
+                    {
+                        LogEvent("INFO", phaseName, "Fresh GPU stress worker re-initialized cleanly at stock on attempt " + attempt.ToString(CultureInfo.InvariantCulture) + ".");
+                    }
+                    return true;
+                }
+                _stress.ResetContextsAfterTdr();
+                if (attempt < maxAttempts)
+                {
+                    LogEvent("WARN", phaseName, "Post-TDR stress worker init attempt " + attempt.ToString(CultureInfo.InvariantCulture) + " waiting on WDDM (" + reinitErr + ")...");
+                    Thread.Sleep(1000);
+                }
+            }
+
+            LogEvent("ERROR", phaseName, "Post-TDR CUDA/D3D11 re-initialization failed at stock (0/0): " + reinitErr);
+            return false;
         }
 
         private GpuDiscoveryState HandleUserStop()

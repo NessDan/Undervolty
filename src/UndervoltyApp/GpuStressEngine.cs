@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Web.Script.Serialization;
 
 namespace Undervolty.App
 {
@@ -408,8 +410,24 @@ namespace Undervolty.App
         private bool _hasVramRefHash;
         private ulong _vramRefHash;
 
+        public bool HasFmaRefHash { get { return _hasFmaRefHash; } }
         public ulong LastFmaRefHash { get { return _fmaRefHash; } }
+        public bool HasVramRefHash { get { return _hasVramRefHash; } }
         public ulong LastVramRefHash { get { return _vramRefHash; } }
+
+        public void SetReferenceHashes(bool hasFma, ulong fma, bool hasVram, ulong vram)
+        {
+            if (hasFma)
+            {
+                _hasFmaRefHash = true;
+                _fmaRefHash = fma;
+            }
+            if (hasVram)
+            {
+                _hasVramRefHash = true;
+                _vramRefHash = vram;
+            }
+        }
 
         private const uint FmaBlocks = 1024u;
         private const uint FmaThreads = 256u;
@@ -1442,7 +1460,9 @@ namespace Undervolty.App
     public sealed class SimulatedGpuStressBackend : IGpuStressBackend
     {
         private readonly SimulatedGpuBackend _sim;
+        private bool _tdrResetOccurred;
         public Action OnCombinedStressCalled { get; set; }
+        public bool FailInitializeAfterReset { get; set; }
 
         public SimulatedGpuStressBackend(SimulatedGpuBackend sim)
         {
@@ -1451,12 +1471,18 @@ namespace Undervolty.App
 
         public bool Initialize(out string error)
         {
+            if (FailInitializeAfterReset && _tdrResetOccurred)
+            {
+                error = "CUDA PTX initialization failed: cuCtxCreate_v2 rc=999";
+                return false;
+            }
             error = string.Empty;
             return true;
         }
 
         public void ResetContextsAfterTdr()
         {
+            _tdrResetOccurred = true;
         }
 
         public GpuStressRunResult RunCombinedStress(
@@ -1584,6 +1610,700 @@ namespace Undervolty.App
 
         public void Dispose()
         {
+        }
+    }
+
+    internal static class GpuStressWorkerCodec
+    {
+        public static string FormatHashHex(bool hasHash, ulong hash)
+        {
+            return hasHash ? ("0x" + hash.ToString("X16", CultureInfo.InvariantCulture)) : string.Empty;
+        }
+
+        public static bool TryParseHashHex(string hex, out ulong hash)
+        {
+            hash = 0UL;
+            if (string.IsNullOrWhiteSpace(hex)) return false;
+            string s = hex.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(2);
+            }
+            return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out hash);
+        }
+
+        public static Dictionary<string, object> SerializeStressResult(GpuStressRunResult res)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            if (res == null) res = new GpuStressRunResult();
+            GpuMetricsSnapshot m = res.Metrics ?? new GpuMetricsSnapshot();
+
+            d["passed"] = res.Passed;
+            d["tdrDetected"] = res.TdrDetected;
+            d["mathMismatchDetected"] = res.MathMismatchDetected;
+            d["clockStretchDetected"] = res.ClockStretchDetected;
+            d["displayEvent4101Detected"] = res.DisplayEvent4101Detected;
+            d["deviceRemovedHresult"] = res.DeviceRemovedHresult;
+            d["failureReason"] = res.FailureReason ?? string.Empty;
+            d["samplesCollected"] = res.SamplesCollected;
+
+            Dictionary<string, object> md = new Dictionary<string, object>();
+            md["coreClockMhz"] = m.CoreClockMhz;
+            md["memClockMhz"] = m.MemClockMhz;
+            md["voltageMv"] = m.VoltageMv;
+            md["powerWatts"] = m.PowerWatts;
+            md["tempC"] = m.TempC;
+            md["fanPct"] = m.FanPct;
+            md["pstate"] = m.Pstate;
+            md["computeGflops"] = m.ComputeGflops;
+            md["renderScoreFps"] = m.RenderScoreFps;
+            md["vramBandwidthGbs"] = m.VramBandwidthGbs;
+            md["throughputPerMhz"] = m.ThroughputPerMhz;
+            md["clockStretchPct"] = m.ClockStretchPct;
+            d["metrics"] = md;
+            return d;
+        }
+
+        public static GpuStressRunResult DeserializeStressResult(IDictionary<string, object> d)
+        {
+            GpuStressRunResult res = new GpuStressRunResult();
+            if (d == null) return res;
+            res.Passed = GetBool(d, "passed", false);
+            res.TdrDetected = GetBool(d, "tdrDetected", false);
+            res.MathMismatchDetected = GetBool(d, "mathMismatchDetected", false);
+            res.ClockStretchDetected = GetBool(d, "clockStretchDetected", false);
+            res.DisplayEvent4101Detected = GetBool(d, "displayEvent4101Detected", false);
+            res.DeviceRemovedHresult = GetInt(d, "deviceRemovedHresult", 0);
+            res.FailureReason = GetStr(d, "failureReason", string.Empty);
+            res.SamplesCollected = GetInt(d, "samplesCollected", 0);
+
+            IDictionary<string, object> md = d.ContainsKey("metrics") ? (d["metrics"] as IDictionary<string, object>) : null;
+            if (md != null)
+            {
+                GpuMetricsSnapshot m = new GpuMetricsSnapshot();
+                m.CoreClockMhz = GetInt(md, "coreClockMhz", 0);
+                m.MemClockMhz = GetInt(md, "memClockMhz", 0);
+                m.VoltageMv = GetDouble(md, "voltageMv", 0.0);
+                m.PowerWatts = GetDouble(md, "powerWatts", 0.0);
+                m.TempC = GetDouble(md, "tempC", 0.0);
+                m.FanPct = GetInt(md, "fanPct", 0);
+                m.Pstate = GetInt(md, "pstate", 0);
+                m.ComputeGflops = GetDouble(md, "computeGflops", 0.0);
+                m.RenderScoreFps = GetDouble(md, "renderScoreFps", 0.0);
+                m.VramBandwidthGbs = GetDouble(md, "vramBandwidthGbs", 0.0);
+                m.ThroughputPerMhz = GetDouble(md, "throughputPerMhz", 0.0);
+                m.ClockStretchPct = GetDouble(md, "clockStretchPct", 0.0);
+                res.Metrics = m;
+            }
+            return res;
+        }
+
+        public static string GetStr(IDictionary<string, object> d, string key, string fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            return Convert.ToString(d[key], CultureInfo.InvariantCulture) ?? fallback;
+        }
+
+        public static bool GetBool(IDictionary<string, object> d, string key, bool fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToBoolean(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        public static int GetInt(IDictionary<string, object> d, string key, int fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt32(Math.Round(Convert.ToDouble(d[key], CultureInfo.InvariantCulture))); }
+            catch { return fallback; }
+        }
+
+        public static double GetDouble(IDictionary<string, object> d, string key, double fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToDouble(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+    }
+
+    /// <summary>
+    /// Isolated child-process worker loop (--gpu-stress-worker) that hosts nvcuda.dll + D3D11.
+    /// On Windows WDDM, a GPU TDR permanently poisons nvcuda.dll inside the OS process that saw the TDR
+    /// (cuCtxCreate_v2 returns rc=999 forever in that PID). Isolating CUDA/D3D11 here lets the parent
+    /// GpuDiscoveryEngine kill the poisoned worker PID and spawn a clean process after TDR recovery.
+    /// </summary>
+    internal static class GpuStressWorkerServer
+    {
+        public static int RunLoop(int deviceIndex, string stateDir, int parentPid, bool simulate)
+        {
+            try
+            {
+                Console.InputEncoding = new UTF8Encoding(false);
+                Console.OutputEncoding = new UTF8Encoding(false);
+            }
+            catch
+            {
+            }
+
+            if (parentPid > 0)
+            {
+                Thread parentWatch = new Thread(delegate()
+                {
+                    while (true)
+                    {
+                        Thread.Sleep(1000);
+                        try
+                        {
+                            using (Process p = Process.GetProcessById(parentPid))
+                            {
+                                if (p.HasExited)
+                                {
+                                    Environment.Exit(0);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            Environment.Exit(0);
+                        }
+                    }
+                });
+                parentWatch.IsBackground = true;
+                parentWatch.Start();
+            }
+
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 8 * 1024 * 1024;
+            int myPid = Process.GetCurrentProcess().Id;
+
+            IGpuHardwareBackend hw = simulate
+                ? (IGpuHardwareBackend)new SimulatedGpuBackend()
+                : new LiveNvidiaGpuBackend(deviceIndex);
+            IGpuStressBackend inner = simulate
+                ? (IGpuStressBackend)new SimulatedGpuStressBackend((SimulatedGpuBackend)hw)
+                : new LiveGpuStressBackend(deviceIndex);
+
+            Func<bool> stopFn = delegate()
+            {
+                return !string.IsNullOrEmpty(stateDir) && GpuStateService.IsStopRequested(stateDir);
+            };
+
+            try
+            {
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    IDictionary<string, object> req;
+                    try
+                    {
+                        req = ser.DeserializeObject(line) as IDictionary<string, object>;
+                    }
+                    catch
+                    {
+                        Dictionary<string, object> bad = new Dictionary<string, object>();
+                        bad["ok"] = false;
+                        bad["workerPid"] = myPid;
+                        bad["error"] = "Invalid JSON request.";
+                        Console.Out.WriteLine(ser.Serialize(bad));
+                        Console.Out.Flush();
+                        continue;
+                    }
+
+                    string op = GpuStressWorkerCodec.GetStr(req, "op", string.Empty);
+                    if (string.Equals(op, "quit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Dictionary<string, object> bye = new Dictionary<string, object>();
+                        bye["ok"] = true;
+                        bye["workerPid"] = myPid;
+                        Console.Out.WriteLine(ser.Serialize(bye));
+                        Console.Out.Flush();
+                        break;
+                    }
+
+                    LiveGpuStressBackend liveInner = inner as LiveGpuStressBackend;
+                    if (liveInner != null)
+                    {
+                        ulong reqFma, reqVram;
+                        bool hasReqFma = GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(req, "fmaRefHex", string.Empty), out reqFma);
+                        bool hasReqVram = GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(req, "vramRefHex", string.Empty), out reqVram);
+                        if (hasReqFma || hasReqVram)
+                        {
+                            liveInner.SetReferenceHashes(hasReqFma, reqFma, hasReqVram, reqVram);
+                        }
+                    }
+
+                    Dictionary<string, object> resp = new Dictionary<string, object>();
+                    resp["workerPid"] = myPid;
+
+                    if (string.Equals(op, "init", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string initErr;
+                        bool okInit = inner.Initialize(out initErr);
+                        resp["ok"] = okInit;
+                        resp["error"] = initErr ?? string.Empty;
+                    }
+                    else if (string.Equals(op, "combined", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int durationMs = GpuStressWorkerCodec.GetInt(req, "durationMs", 1000);
+                        double baseTp = GpuStressWorkerCodec.GetDouble(req, "baselineTpPerMhz", 0.0);
+                        bool captureRef = GpuStressWorkerCodec.GetBool(req, "captureRef", false);
+                        GpuStressRunResult r = inner.RunCombinedStress(hw, durationMs, baseTp, captureRef, stopFn);
+                        resp["ok"] = true;
+                        resp["result"] = GpuStressWorkerCodec.SerializeStressResult(r);
+                    }
+                    else if (string.Equals(op, "transient", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int pulses = GpuStressWorkerCodec.GetInt(req, "pulses", 6);
+                        double baseTp = GpuStressWorkerCodec.GetDouble(req, "baselineTpPerMhz", 0.0);
+                        GpuStressRunResult r = inner.RunTransientCliffGate(hw, pulses, baseTp, stopFn);
+                        resp["ok"] = true;
+                        resp["result"] = GpuStressWorkerCodec.SerializeStressResult(r);
+                    }
+                    else if (string.Equals(op, "vram", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int passes = GpuStressWorkerCodec.GetInt(req, "passes", 12);
+                        bool captureRef = GpuStressWorkerCodec.GetBool(req, "captureRef", false);
+                        GpuStressRunResult r = inner.RunVramBandwidthCheck(hw, passes, captureRef, stopFn);
+                        resp["ok"] = true;
+                        resp["result"] = GpuStressWorkerCodec.SerializeStressResult(r);
+                    }
+                    else
+                    {
+                        resp["ok"] = false;
+                        resp["error"] = "Unknown worker op: " + op;
+                    }
+
+                    if (liveInner != null)
+                    {
+                        resp["fmaRefHex"] = GpuStressWorkerCodec.FormatHashHex(liveInner.HasFmaRefHash, liveInner.LastFmaRefHash);
+                        resp["vramRefHex"] = GpuStressWorkerCodec.FormatHashHex(liveInner.HasVramRefHash, liveInner.LastVramRefHash);
+                    }
+
+                    Console.Out.WriteLine(ser.Serialize(resp));
+                    Console.Out.Flush();
+                }
+            }
+            finally
+            {
+                try { inner.Dispose(); } catch { }
+            }
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Parent-side IGpuStressBackend proxy that runs CUDA PTX + D3D11 inside a warm child worker process
+    /// (Undervolty.exe --gpu-stress-worker). Survives WDDM TDR poisoning cleanly by killing the poisoned
+    /// worker PID on ResetContextsAfterTdr() and spawning a fresh OS process while carrying Phase 0's
+    /// 64-bit deterministic FMA & VRAM reference hashes across respawns.
+    /// </summary>
+    public sealed class OutOfProcessGpuStressBackend : IGpuStressBackend
+    {
+        private readonly string _exePath;
+        private readonly int _deviceIndex;
+        private readonly string _stateDir;
+        private readonly bool _simulate;
+        private readonly JavaScriptSerializer _ser;
+
+        private Process _worker;
+        private StreamWriter _workerIn;
+        private StreamReader _workerOut;
+        private int _currentWorkerPid;
+        private bool _hasFmaRefHash;
+        private ulong _fmaRefHash;
+        private bool _hasVramRefHash;
+        private ulong _vramRefHash;
+
+        public int CurrentWorkerPid { get { return _currentWorkerPid; } }
+        public bool HasFmaRefHash { get { return _hasFmaRefHash; } }
+        public ulong LastFmaRefHash { get { return _fmaRefHash; } }
+        public bool HasVramRefHash { get { return _hasVramRefHash; } }
+        public ulong LastVramRefHash { get { return _vramRefHash; } }
+
+        public OutOfProcessGpuStressBackend(string exePath, int deviceIndex, string stateDir, bool simulate)
+        {
+            _exePath = exePath ?? string.Empty;
+            _deviceIndex = Math.Max(0, deviceIndex);
+            _stateDir = stateDir ?? string.Empty;
+            _simulate = simulate;
+            _ser = new JavaScriptSerializer();
+            _ser.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        private bool EnsureWorkerStarted(out string error)
+        {
+            error = string.Empty;
+            if (_worker != null)
+            {
+                try
+                {
+                    if (!_worker.HasExited && _workerIn != null && _workerOut != null)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                }
+                KillWorkerProcess();
+            }
+
+            if (string.IsNullOrEmpty(_exePath) || !File.Exists(_exePath))
+            {
+                error = "Undervolty.exe executable not found for GPU stress worker.";
+                return false;
+            }
+
+            try
+            {
+                string cleanStateDir = (_stateDir ?? string.Empty).TrimEnd('\\', '/');
+                StringBuilder argSb = new StringBuilder();
+                argSb.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "--gpu-stress-worker --device {0} --parent-pid {1}",
+                    _deviceIndex,
+                    Process.GetCurrentProcess().Id);
+                if (!string.IsNullOrEmpty(cleanStateDir))
+                {
+                    argSb.AppendFormat(CultureInfo.InvariantCulture, " --state-dir \"{0}\"", cleanStateDir);
+                }
+                if (_simulate)
+                {
+                    argSb.Append(" --simulate");
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = _exePath;
+                psi.Arguments = argSb.ToString();
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = new UTF8Encoding(false);
+                psi.StandardErrorEncoding = new UTF8Encoding(false);
+
+                Process p = new Process();
+                p.StartInfo = psi;
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) { };
+                if (!p.Start())
+                {
+                    p.Dispose();
+                    error = "Failed to spawn Undervolty GPU stress worker process.";
+                    return false;
+                }
+                p.BeginErrorReadLine();
+
+                _worker = p;
+                _workerIn = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false));
+                _workerIn.AutoFlush = true;
+                _workerOut = p.StandardOutput;
+                _currentWorkerPid = p.Id;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                KillWorkerProcess();
+                error = "Could not start GPU stress worker: " + ex.Message;
+                return false;
+            }
+        }
+
+        private void KillWorkerProcess()
+        {
+            try
+            {
+                if (_workerIn != null)
+                {
+                    try { _workerIn.Dispose(); } catch { }
+                    _workerIn = null;
+                }
+                _workerOut = null;
+                if (_worker != null)
+                {
+                    try
+                    {
+                        if (!_worker.HasExited)
+                        {
+                            _worker.Kill();
+                            _worker.WaitForExit(3000);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    try { _worker.Dispose(); } catch { }
+                    _worker = null;
+                }
+            }
+            catch
+            {
+                _worker = null;
+                _workerIn = null;
+                _workerOut = null;
+            }
+            _currentWorkerPid = 0;
+        }
+
+        private IDictionary<string, object> SendCommand(
+            Dictionary<string, object> payload,
+            int timeoutMs,
+            Func<bool> stopRequested,
+            out bool timedOut,
+            out bool workerCrashed,
+            out bool stoppedByUser,
+            out string transportError)
+        {
+            timedOut = false;
+            workerCrashed = false;
+            stoppedByUser = false;
+            transportError = string.Empty;
+
+            if (!EnsureWorkerStarted(out transportError))
+            {
+                workerCrashed = true;
+                return null;
+            }
+
+            if (_hasFmaRefHash)
+            {
+                payload["fmaRefHex"] = GpuStressWorkerCodec.FormatHashHex(true, _fmaRefHash);
+            }
+            if (_hasVramRefHash)
+            {
+                payload["vramRefHex"] = GpuStressWorkerCodec.FormatHashHex(true, _vramRefHash);
+            }
+
+            try
+            {
+                _workerIn.WriteLine(_ser.Serialize(payload));
+                _workerIn.Flush();
+            }
+            catch (Exception ex)
+            {
+                transportError = "GPU stress worker stdin write failed: " + ex.Message;
+                workerCrashed = true;
+                KillWorkerProcess();
+                return null;
+            }
+
+            StreamReader readerRef = _workerOut;
+            string replyLine = null;
+            Exception readEx = null;
+            ManualResetEventSlim readDone = new ManualResetEventSlim(false);
+
+            Thread readerThread = new Thread(delegate()
+            {
+                try
+                {
+                    replyLine = readerRef.ReadLine();
+                }
+                catch (Exception ex)
+                {
+                    readEx = ex;
+                }
+                finally
+                {
+                    readDone.Set();
+                }
+            });
+            readerThread.IsBackground = true;
+            readerThread.Start();
+
+            Stopwatch sw = Stopwatch.StartNew();
+            int deadlineMs = Math.Max(5000, timeoutMs);
+            while (!readDone.Wait(100))
+            {
+                if (stopRequested != null && stopRequested())
+                {
+                    stoppedByUser = true;
+                    KillWorkerProcess();
+                    readDone.Wait(500);
+                    readDone.Dispose();
+                    return null;
+                }
+                if (sw.ElapsedMilliseconds >= deadlineMs)
+                {
+                    timedOut = true;
+                    transportError = "GPU stress worker timed out (" + deadlineMs.ToString(CultureInfo.InvariantCulture) + " ms) — hung CUDA/D3D11 call terminated.";
+                    KillWorkerProcess();
+                    readDone.Wait(500);
+                    readDone.Dispose();
+                    return null;
+                }
+            }
+            readDone.Dispose();
+
+            if (readEx != null || replyLine == null)
+            {
+                workerCrashed = true;
+                transportError = readEx != null
+                    ? ("GPU stress worker read failed: " + readEx.Message)
+                    : "GPU stress worker exited unexpectedly (possible hard TDR/driver reset).";
+                KillWorkerProcess();
+                return null;
+            }
+
+            try
+            {
+                IDictionary<string, object> resp = _ser.DeserializeObject(replyLine) as IDictionary<string, object>;
+                if (resp == null)
+                {
+                    workerCrashed = true;
+                    transportError = "Malformed JSON response from GPU stress worker.";
+                    KillWorkerProcess();
+                    return null;
+                }
+
+                int wPid = GpuStressWorkerCodec.GetInt(resp, "workerPid", 0);
+                if (wPid > 0) _currentWorkerPid = wPid;
+
+                ulong fmaH;
+                if (GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(resp, "fmaRefHex", string.Empty), out fmaH))
+                {
+                    _hasFmaRefHash = true;
+                    _fmaRefHash = fmaH;
+                }
+                ulong vramH;
+                if (GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(resp, "vramRefHex", string.Empty), out vramH))
+                {
+                    _hasVramRefHash = true;
+                    _vramRefHash = vramH;
+                }
+                return resp;
+            }
+            catch (Exception ex)
+            {
+                workerCrashed = true;
+                transportError = "Failed parsing GPU stress worker response: " + ex.Message;
+                KillWorkerProcess();
+                return null;
+            }
+        }
+
+        public bool Initialize(out string error)
+        {
+            error = string.Empty;
+            Dictionary<string, object> req = new Dictionary<string, object>();
+            req["op"] = "init";
+            bool timedOut, crashed, stopped;
+            string txErr;
+            IDictionary<string, object> resp = SendCommand(req, 20000, null, out timedOut, out crashed, out stopped, out txErr);
+            if (resp == null)
+            {
+                error = !string.IsNullOrEmpty(txErr) ? txErr : "GPU stress worker failed during init.";
+                return false;
+            }
+            bool ok = GpuStressWorkerCodec.GetBool(resp, "ok", false);
+            if (!ok)
+            {
+                error = GpuStressWorkerCodec.GetStr(resp, "error", "GPU stress worker init returned false.");
+                KillWorkerProcess();
+            }
+            return ok;
+        }
+
+        public void ResetContextsAfterTdr()
+        {
+            // Terminate the poisoned child OS process so the next Initialize()/stress call spawns
+            // a brand-new process with clean nvcuda.dll + D3D11 KMD handles.
+            KillWorkerProcess();
+        }
+
+        private GpuStressRunResult ExecuteStressOp(Dictionary<string, object> req, int timeoutMs, Func<bool> stopRequested)
+        {
+            bool timedOut, crashed, stopped;
+            string txErr;
+            IDictionary<string, object> resp = SendCommand(req, timeoutMs, stopRequested, out timedOut, out crashed, out stopped, out txErr);
+            if (stopped)
+            {
+                GpuStressRunResult stopRes = new GpuStressRunResult();
+                stopRes.Passed = false;
+                stopRes.FailureReason = "STOP_REQUESTED";
+                return stopRes;
+            }
+            if (resp == null)
+            {
+                GpuStressRunResult failRes = new GpuStressRunResult();
+                failRes.Passed = false;
+                failRes.TdrDetected = true;
+                failRes.FailureReason = !string.IsNullOrEmpty(txErr) ? txErr : "GPU stress worker crashed during execution.";
+                return failRes;
+            }
+
+            IDictionary<string, object> resDict = resp.ContainsKey("result") ? (resp["result"] as IDictionary<string, object>) : null;
+            if (resDict == null)
+            {
+                GpuStressRunResult badRes = new GpuStressRunResult();
+                badRes.Passed = false;
+                badRes.TdrDetected = true;
+                badRes.FailureReason = GpuStressWorkerCodec.GetStr(resp, "error", "Missing stress result payload from worker.");
+                return badRes;
+            }
+            return GpuStressWorkerCodec.DeserializeStressResult(resDict);
+        }
+
+        public GpuStressRunResult RunCombinedStress(
+            IGpuHardwareBackend hw,
+            int durationMs,
+            double baselineThroughputPerMhz,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            Dictionary<string, object> req = new Dictionary<string, object>();
+            req["op"] = "combined";
+            req["durationMs"] = durationMs;
+            req["baselineTpPerMhz"] = baselineThroughputPerMhz;
+            req["captureRef"] = captureReferenceHash;
+            return ExecuteStressOp(req, Math.Max(30000, durationMs + 30000), stopRequested);
+        }
+
+        public GpuStressRunResult RunTransientCliffGate(
+            IGpuHardwareBackend hw,
+            int pulseCount,
+            double baselineThroughputPerMhz,
+            Func<bool> stopRequested)
+        {
+            Dictionary<string, object> req = new Dictionary<string, object>();
+            req["op"] = "transient";
+            req["pulses"] = pulseCount;
+            req["baselineTpPerMhz"] = baselineThroughputPerMhz;
+            int estMs = Math.Max(4, pulseCount) * 2600;
+            return ExecuteStressOp(req, Math.Max(45000, estMs + 30000), stopRequested);
+        }
+
+        public GpuStressRunResult RunVramBandwidthCheck(
+            IGpuHardwareBackend hw,
+            int passes,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            Dictionary<string, object> req = new Dictionary<string, object>();
+            req["op"] = "vram";
+            req["passes"] = passes;
+            req["captureRef"] = captureReferenceHash;
+            return ExecuteStressOp(req, 45000, stopRequested);
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (_worker != null && !_worker.HasExited && _workerIn != null)
+                {
+                    Dictionary<string, object> bye = new Dictionary<string, object>();
+                    bye["op"] = "quit";
+                    _workerIn.WriteLine(_ser.Serialize(bye));
+                    _workerIn.Flush();
+                    _worker.WaitForExit(1500);
+                }
+            }
+            catch
+            {
+            }
+            KillWorkerProcess();
         }
     }
 }

@@ -5042,6 +5042,55 @@ namespace Undervolty.App
                 check(
                     szOffGuardsOk && szPauseAndResetGuardOk && szOnAllowsDisableOk && szReenableOk && simpleModeGpuNavOk && expertModeGpuNavOk,
                     "gpu_stock_zero_save_startup_guard_and_simple_mode_nav");
+
+                // 39i. Out-of-process --gpu-stress-worker respawn across ResetContextsAfterTdr() + post-TDR stock re-init abort guard
+                string oopStateDir = Path.Combine(tempRoot, "gpu_oop_worker");
+                Directory.CreateDirectory(oopStateDir);
+                string selfExePath = Process.GetCurrentProcess().MainModule.FileName;
+                bool oopRespawnOk = false;
+                using (OutOfProcessGpuStressBackend oop = new OutOfProcessGpuStressBackend(selfExePath, 0, oopStateDir, true))
+                {
+                    SimulatedGpuBackend oopDummyHw = new SimulatedGpuBackend();
+                    string oopInitErr;
+                    bool init1 = oop.Initialize(out oopInitErr);
+                    int pid1 = oop.CurrentWorkerPid;
+                    GpuStressRunResult r1 = oop.RunCombinedStress(oopDummyHw, 10, 0.0, true, null);
+                    oop.ResetContextsAfterTdr();
+                    int pidAfterKill = oop.CurrentWorkerPid;
+                    bool init2 = oop.Initialize(out oopInitErr);
+                    int pid2 = oop.CurrentWorkerPid;
+                    GpuStressRunResult r2 = oop.RunCombinedStress(oopDummyHw, 10, 0.0, false, null);
+                    GpuStressRunResult v2 = oop.RunVramBandwidthCheck(oopDummyHw, 4, true, null);
+                    oopRespawnOk = init1 && init2 && pid1 > 0 && pidAfterKill == 0 && pid2 > 0 && pid2 != pid1 && r1.Passed && r2.Passed && v2.Passed;
+                }
+
+                // Persistent post-TDR CUDA init failure at Stock (0/0) must abort cleanly after 1st TDR instead of cascading -15 MHz backoffs
+                string postTdrFailDir = Path.Combine(tempRoot, "gpu_post_tdr_reinit_fail");
+                SimulatedGpuBackend simPostTdrHw = new SimulatedGpuBackend();
+                simPostTdrHw.CoreSteadyFailOffsetMhz = 135;
+                bool postTdrAbortCleanOk = false;
+                using (SimulatedGpuStressBackend simPostTdrStress = new SimulatedGpuStressBackend(simPostTdrHw))
+                {
+                    simPostTdrStress.FailInitializeAfterReset = true;
+                    GpuDiscoveryConfig ptCfg = new GpuDiscoveryConfig();
+                    ptCfg.StateDir = Path.Combine(postTdrFailDir, "state");
+                    ptCfg.ProfilesDir = Path.Combine(postTdrFailDir, "profiles");
+                    ptCfg.LogsDir = Path.Combine(postTdrFailDir, "logs");
+                    ptCfg.GoalPreset = GpuGoalPreset.MaxFps;
+                    ptCfg.TuneProfile = GpuTuneProfile.Quick;
+                    GpuDiscoveryEngine ptEng = new GpuDiscoveryEngine(simPostTdrHw, simPostTdrStress, ptCfg);
+                    GpuDiscoveryState ptSt = ptEng.Run();
+                    postTdrAbortCleanOk =
+                        ptSt != null &&
+                        string.Equals(ptSt.Status, "ABORTED", StringComparison.OrdinalIgnoreCase) &&
+                        ptSt.TdrRecoveryCount == 1 &&
+                        ptCfg.MaxCoreSweepOffsetMhz == 660 &&
+                        simPostTdrHw.CurrentCoreOffsetMhz == 0;
+                }
+
+                check(
+                    oopRespawnOk && postTdrAbortCleanOk,
+                    "gpu_out_of_process_worker_tdr_respawn_and_stock_reinit_abort");
             }
             catch (Exception ex)
             {
