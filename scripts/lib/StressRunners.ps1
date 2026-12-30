@@ -243,14 +243,132 @@ function Invoke-SimulatedStressOutcome {
     }
 }
 
+function Remove-AnsiEscapeCodes {
+    param([AllowNull()][AllowEmptyString()][string]$Text = '')
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    return [regex]::Replace($Text, '\x1B\[[0-9;?]*[ -/]*[@-~]', '')
+}
+
+function Get-YCruncherFailingSubtest {
+    param([AllowNull()][AllowEmptyString()][string]$Text = '')
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+
+    $clean = Remove-AnsiEscapeCodes -Text $Text
+    $subtests = @('VT3', 'BKT', 'N63', 'BBP', 'VST', 'C17', 'SFTv4', 'SFT', 'SNT', 'SVT', 'N64', 'N32', 'HNT', 'FFTv4', 'FFT')
+    $canon = @{}
+    foreach ($st in $subtests) { $canon[$st.ToLowerInvariant()] = $st }
+    $alt = ($subtests | ForEach-Object { [regex]::Escape($_) }) -join '|'
+
+    $failLineRe = "(?i)(?:Test\s+Failed|Failed\s+Test|Error\(s\)\s+(?:detected\s+|encountered\s+)?in(?:\s+test)?|Failure\s+in)[:\s-]+\b($alt)\b"
+    $activeRe   = "(?i)^\s*(?:\[?(?:\d{4}-\d{2}-\d{2}\s+)?\d{2}:\d{2}:\d{2}(?:\.\d+)?\]?\s+)?(?:Running|Starting|Executing|Test(?:\s+#?\d+)?)\b[^`"\n]*?[:\-\s]\b($alt)\b"
+    $menuRowRe  = "(?i)^\s*\d+\s+($alt)\b"
+    $rowRe      = "(?i)^\s*($alt)\b\s*(?:\||-\s+[A-Za-z]|\(\d|\s+(?:Running|Starting|Failed|Fail|Pass))"
+    $tokenRe    = "(?i)\b($alt)\b"
+    $zeroFailRe = '(?i)\b(?:0\s+fail(?:ed|ures?)?|fail(?:ed|ures?)?\s*[:=\s]\s*0)\b'
+    $errRe      = '(?i)Coefficient is too large|Hardware Error|Hardware Failure|Logical Error|Computation failed|AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|Exception|Mismatch|CORRUPTION|Error\(s\) Detected|Error\(s\) encountered|Stopping test'
+
+    $activeSub = ''
+    $lastSeenActive = ''
+    foreach ($rawLine in ($clean -split "`r?`n")) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if (($line.StartsWith('"') -and $line.EndsWith('"')) -or ($line -match $menuRowRe)) { continue }
+
+        if ($line -match $failLineRe) {
+            $k = $Matches[1].ToLowerInvariant()
+            if ($canon.ContainsKey($k)) { return $canon[$k] }
+        }
+
+        if ($line -match $activeRe) {
+            $k = $Matches[1].ToLowerInvariant()
+            if ($canon.ContainsKey($k)) {
+                $activeSub = $canon[$k]
+                $lastSeenActive = $activeSub
+            }
+        }
+        elseif ($line -match $rowRe) {
+            $k = $Matches[1].ToLowerInvariant()
+            if ($canon.ContainsKey($k)) {
+                $activeSub = $canon[$k]
+                $lastSeenActive = $activeSub
+            }
+        }
+
+        if ($line -match $errRe) {
+            if ($line -match $tokenRe) {
+                $k = $Matches[1].ToLowerInvariant()
+                if ($canon.ContainsKey($k)) { return $canon[$k] }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($activeSub)) { return $activeSub }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($activeSub)) {
+            $scrubbed = [regex]::Replace($line, $zeroFailRe, '')
+            if ($scrubbed -match '(?i)\bFAIL(?:ED|URE)?\b') {
+                return $activeSub
+            }
+        }
+    }
+
+    return $lastSeenActive
+}
+
+function Resolve-YCruncherBinaryPath {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [ValidateSet('Kagari', 'Kizuna', 'Komari', 'Auto')]
+        [string]$BinaryProfile = 'Auto',
+        [string]$ArchGeneration = ''
+    )
+    $pathsObj = Get-Prop $Config 'Paths' $null
+    $binDir = [string](Get-Prop $pathsObj 'YCruncherBin' '')
+    $fallbackExe = [string](Get-Prop $pathsObj 'YCruncherExe' '')
+    $komariExe = if (-not [string]::IsNullOrWhiteSpace($binDir)) { Join-Path $binDir '24-ZN5 ~ Komari.exe' } else { '' }
+    $kizunaExe = if (-not [string]::IsNullOrWhiteSpace($binDir)) { Join-Path $binDir '22-ZN4 ~ Kizuna.exe' } else { '' }
+    $kagariExe = if (-not [string]::IsNullOrWhiteSpace($binDir)) { Join-Path $binDir '19-ZN2 ~ Kagari.exe' } else { '' }
+
+    $effArch = $ArchGeneration
+    if ([string]::IsNullOrWhiteSpace($effArch)) {
+        $effArch = [string](Get-Prop $Config 'ArchGeneration' (Get-Prop (Get-Prop $Config 'Hardware' $null) 'archGeneration' ''))
+    }
+
+    switch ($BinaryProfile) {
+        'Kagari' {
+            if (-not [string]::IsNullOrWhiteSpace($kagariExe) -and (Test-Path -Path $kagariExe)) { return $kagariExe }
+            return $fallbackExe
+        }
+        'Kizuna' {
+            if (-not [string]::IsNullOrWhiteSpace($kizunaExe) -and (Test-Path -Path $kizunaExe)) { return $kizunaExe }
+            return $fallbackExe
+        }
+        'Komari' {
+            if (-not [string]::IsNullOrWhiteSpace($komariExe) -and (Test-Path -Path $komariExe)) { return $komariExe }
+            if (-not [string]::IsNullOrWhiteSpace($kizunaExe) -and (Test-Path -Path $kizunaExe)) { return $kizunaExe }
+            return $fallbackExe
+        }
+        default {
+            # 'Auto': Prefer 24-ZN5 ~ Komari.exe on Zen 5 (or when ArchGeneration is unspecified and Komari exists),
+            # falling back to 22-ZN4 ~ Kizuna.exe -> y-cruncher.exe.
+            $preferKomari = ([string]::IsNullOrWhiteSpace($effArch) -or ($effArch -ieq 'Zen5'))
+            if ($preferKomari -and (-not [string]::IsNullOrWhiteSpace($komariExe)) -and (Test-Path -Path $komariExe)) {
+                return $komariExe
+            }
+            if (-not [string]::IsNullOrWhiteSpace($kizunaExe) -and (Test-Path -Path $kizunaExe)) {
+                return $kizunaExe
+            }
+            return $fallbackExe
+        }
+    }
+}
+
 function Invoke-YCruncherStress {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][int[]]$TargetCores,
         [Parameter(Mandatory)][int]$DurationSec,
-        [ValidateSet('Kagari', 'Kizuna', 'Auto')]
-        [string]$BinaryProfile = 'Kizuna',
-        [string[]]$Tests = @('BKT', 'BBP', 'VT3'),
+        [ValidateSet('Kagari', 'Kizuna', 'Komari', 'Auto')]
+        [string]$BinaryProfile = 'Auto',
+        [string[]]$Tests = @('VT3', 'BKT', 'N63', 'BBP'),
         [int]$MemoryMB = 512,
         [bool]$UseSmt = $true,
         [int]$ThreadsPerCore = 2,
@@ -262,7 +380,9 @@ function Invoke-YCruncherStress {
         [bool]$IsCombined = $false,
         [switch]$UseFmaxSoftLanding,
         [scriptblock]$BeforeProcessTerminate = $null,
-        $C0HandoffScope = $null
+        $C0HandoffScope = $null,
+        [string]$ArchGeneration = '',
+        [switch]$ShortBisectFloor
     )
     if (Test-SmuSimulationActive) {
         if ($null -ne $C0HandoffScope) {
@@ -272,6 +392,9 @@ function Invoke-YCruncherStress {
         $simOut = Invoke-SimulatedStressOutcome -Config $Config -TestName "yCruncher-$BinaryProfile" `
             -TargetCores $TargetCores -IsCombined $IsCombined -SensitivityBias $bias `
             -EffectiveMaxTempC $EffectiveMaxTempC -Phase $Phase
+        if ($null -eq $simOut.PSObject.Properties['FailedSubtest']) {
+            $simOut | Add-Member -NotePropertyName 'FailedSubtest' -NotePropertyValue '' -Force
+        }
         if ($null -ne $C0HandoffScope) {
             Resume-C0WarmHandoffScope -Scope $C0HandoffScope -SettleMs 0
         }
@@ -281,14 +404,7 @@ function Invoke-YCruncherStress {
         return $simOut
     }
 
-    $exePath = switch ($BinaryProfile) {
-        'Kagari' { Join-Path $Config.Paths.YCruncherBin '19-ZN2 ~ Kagari.exe' }
-        'Kizuna' { Join-Path $Config.Paths.YCruncherBin '22-ZN4 ~ Kizuna.exe' }
-        default  { $Config.Paths.YCruncherExe }
-    }
-    if (-not (Test-Path $exePath)) {
-        $exePath = $Config.Paths.YCruncherExe
-    }
+    $exePath = Resolve-YCruncherBinaryPath -Config $Config -BinaryProfile $BinaryProfile -ArchGeneration $ArchGeneration
     if (-not (Test-Path $exePath)) {
         throw "y-cruncher executable not found at '$exePath'. Run Setup-Environment.ps1 first."
     }
@@ -302,11 +418,20 @@ function Invoke-YCruncherStress {
 
     [int[]]$logicalThreads = Get-LogicalThreadsForCores -Cores $TargetCores -ThreadsPerCore $ThreadsPerCore -UseSmt $UseSmt
     $effectiveTests = @($Tests)
-    $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 8))
-    if ($effectiveTests.Count -gt $maxTestsForDuration) {
-        $effectiveTests = @($effectiveTests | Select-Object -First $maxTestsForDuration)
+    if ($ShortBisectFloor) {
+        $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 4))
+        if ($effectiveTests.Count -gt $maxTestsForDuration) {
+            $effectiveTests = @($effectiveTests | Select-Object -First $maxTestsForDuration)
+        }
+        $perTestSec = [Math]::Max(4, [int][Math]::Floor($DurationSec / [Math]::Max(1, $effectiveTests.Count)))
     }
-    $perTestSec = [Math]::Max(8, [int][Math]::Floor($DurationSec / [Math]::Max(1, $effectiveTests.Count)))
+    else {
+        $maxTestsForDuration = [Math]::Max(1, [int][Math]::Floor($DurationSec / 8))
+        if ($effectiveTests.Count -gt $maxTestsForDuration) {
+            $effectiveTests = @($effectiveTests | Select-Object -First $maxTestsForDuration)
+        }
+        $perTestSec = [Math]::Max(8, [int][Math]::Floor($DurationSec / [Math]::Max(1, $effectiveTests.Count)))
+    }
     $totalMemBytes = [int64]$MemoryMB * 1024L * 1024L
     $testsBlock = ($effectiveTests | ForEach-Object { "            `"$_`"" }) -join "`n"
     $coresBlock = ($logicalThreads -join ' ')
@@ -370,11 +495,16 @@ $testsBlock
         catch { return '' }
     }
 
-    $errorPatterns = 'Coefficient is too large|Hardware Error|Logical Error|Computation failed|AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|Exception|Mismatch|CORRUPTION|Error\(s\) Detected|Error\(s\) encountered|Stopping test'
+    $errorPatterns = 'Coefficient is too large|Hardware Error|Hardware Failure|Logical Error|Computation failed|AlgorithmFailedException|StressTestFailedException|Checksum Mismatch|Exception|Mismatch|CORRUPTION|Error\(s\) Detected|Error\(s\) encountered|Stopping test'
     $liveCheck = {
-        $txt = (& $readSharedText $stdoutLog) + "`n" + (& $readSharedText $stderrLog)
+        $rawTxt = (& $readSharedText $stdoutLog) + "`n" + (& $readSharedText $stderrLog)
+        $txt = Remove-AnsiEscapeCodes -Text $rawTxt
         if ($txt -match $errorPatterns) {
             $m = ($txt -split "`r?`n" | Where-Object { $_ -match $errorPatterns } | Select-Object -First 1)
+            $detSub = Get-YCruncherFailingSubtest -Text $txt
+            if (-not [string]::IsNullOrWhiteSpace($detSub)) {
+                return "y-cruncher [$detSub] reported error: $m"
+            }
             return "y-cruncher reported error: $m"
         }
         return $null
@@ -417,6 +547,25 @@ $testsBlock
         }
         Stop-ProcessTreeSafe -Process $proc
         $proc.Dispose()
+    }
+
+    $failedSubtest = ''
+    if ($null -ne $result -and (-not $result.Passed)) {
+        $finalOutTxt = (& $readSharedText $stdoutLog) + "`n" + (& $readSharedText $stderrLog)
+        $failedSubtest = Get-YCruncherFailingSubtest -Text $finalOutTxt
+        if (-not [string]::IsNullOrWhiteSpace($failedSubtest)) {
+            $curReason = [string](Get-Prop $result 'Reason' '')
+            if ($curReason -notmatch "\b$([regex]::Escape($failedSubtest))\b") {
+                $result.Reason = if ([string]::IsNullOrWhiteSpace($curReason)) {
+                    "y-cruncher [$failedSubtest] failed"
+                } else {
+                    "$curReason [subtest: $failedSubtest]"
+                }
+            }
+        }
+    }
+    if ($null -ne $result) {
+        $result | Add-Member -NotePropertyName 'FailedSubtest' -NotePropertyValue $failedSubtest -Force
     }
 
     return $result
@@ -1136,14 +1285,16 @@ function Invoke-PerCoreMicroBench {
             $stretchPenalty = if ($co -lt $knee) { ($knee - $co) * 95.0 } else { 0.0 }
             $score = [Math]::Round(4300.0 + $gain - $stretchPenalty + ($Core * 12.0), 2)
             return [PSCustomObject]@{
-                Ok             = $true
-                Core           = $Core
-                CoOffset       = $co
-                ScoreOpsPerSec = $score
-                ReportedMhz    = $cTel.reportedClockMhz
-                EffectiveMhz   = $cTel.activeClockMhz
-                StretchRatio   = $cTel.stretchRatio
-                TctlC          = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+                Ok               = $true
+                Core             = $Core
+                CoOffset         = $co
+                ScoreOpsPerSec   = $score
+                ReportedMhz      = $cTel.reportedClockMhz
+                EffectiveMhz     = $cTel.activeClockMhz
+                PeakEffectiveMhz = [Math]::Round([Math]::Max([double]$cTel.activeClockMhz, [double]$cTel.reportedClockMhz), 1)
+                StretchRatio     = $cTel.stretchRatio
+                TctlC            = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+                LoadVidV         = [double](Get-Prop $tel.latest 'vcoreVidApproxV' 0.0)
             }
         }
         finally {
@@ -1179,6 +1330,7 @@ function Invoke-PerCoreMicroBench {
     $effVals = [System.Collections.Generic.List[double]]::new()
     $srVals = [System.Collections.Generic.List[double]]::new()
     $tempVals = [System.Collections.Generic.List[double]]::new()
+    $vidVals = [System.Collections.Generic.List[double]]::new()
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $timeoutSec = [Math]::Max(45, $DurationSec + 30)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1210,6 +1362,8 @@ function Invoke-PerCoreMicroBench {
                 if ($null -ne $lat) {
                     $tVal = Get-MaxDieTempC -TelemetryLatest $lat
                     if ($null -ne $tVal) { $tempVals.Add([double]$tVal) }
+                    $vValPc = Get-Prop $lat 'vcoreVidApproxV' $null
+                    if ($null -ne $vValPc -and [double]$vValPc -ge 0.50 -and [double]$vValPc -le 1.65) { $vidVals.Add([double]$vValPc) }
                     $cTel = @(Get-Prop $lat 'cores' @()) | Where-Object { [int](Get-Prop $_ 'logicalCore' -1) -eq $Core } | Select-Object -First 1
                     if ($null -ne $cTel) {
                         $repVal = Get-Prop $cTel 'reportedClockMhz'
@@ -1245,14 +1399,28 @@ function Invoke-PerCoreMicroBench {
     try { $j = $outText | ConvertFrom-Json } catch {}
     $ok = ($exitCode -eq 0 -and $null -ne $j -and [bool](Get-Prop $j 'ok' $false))
 
+    $effAvgPc = if ($effVals.Count -gt 0) { [Math]::Round(($effVals | Measure-Object -Average).Average, 1) } else { [double](Get-Prop $j 'aperfClockMhz' 0.0) }
+    $jPeakEff = if ($j) { [double](Get-Prop $j 'peakEffectiveMhz' 0.0) } else { 0.0 }
+    $peakEffPc = [Math]::Round([Math]::Max($jPeakEff, $effAvgPc), 1)
+    $jLoadVid = if ($j) { Get-Prop $j 'loadVidV' $null } else { $null }
+    $loadVidPc = if ($null -ne $jLoadVid -and [double]$jLoadVid -ge 0.50 -and [double]$jLoadVid -le 1.65) {
+        [Math]::Round([double]$jLoadVid, 3)
+    } elseif ($vidVals.Count -gt 0) {
+        [Math]::Round(($vidVals | Measure-Object -Average).Average, 3)
+    } else {
+        $null
+    }
+
     return [PSCustomObject]@{
-        Ok             = $ok
-        Core           = $Core
-        ScoreOpsPerSec = if ($j) { [double](Get-Prop $j 'scoreOpsPerSec' 0.0) } else { 0.0 }
-        ReportedMhz    = if ($repVals.Count -gt 0) { [Math]::Round(($repVals | Measure-Object -Average).Average, 1) } else { 0.0 }
-        EffectiveMhz   = if ($effVals.Count -gt 0) { [Math]::Round(($effVals | Measure-Object -Average).Average, 1) } else { 0.0 }
-        StretchRatio   = if ($srVals.Count -gt 0) { [Math]::Round(($srVals | Measure-Object -Average).Average, 4) } else { 1.0 }
-        TctlC          = if ($tempVals.Count -gt 0) { [Math]::Round(($tempVals | Measure-Object -Maximum).Maximum, 2) } else { 0.0 }
+        Ok               = $ok
+        Core             = $Core
+        ScoreOpsPerSec   = if ($j) { [double](Get-Prop $j 'scoreOpsPerSec' 0.0) } else { 0.0 }
+        ReportedMhz      = if ($repVals.Count -gt 0) { [Math]::Round(($repVals | Measure-Object -Average).Average, 1) } else { 0.0 }
+        EffectiveMhz     = $effAvgPc
+        PeakEffectiveMhz = $peakEffPc
+        StretchRatio     = if ($srVals.Count -gt 0) { [Math]::Round(($srVals | Measure-Object -Average).Average, 4) } else { 1.0 }
+        TctlC            = if ($tempVals.Count -gt 0) { [Math]::Round(($tempVals | Measure-Object -Maximum).Maximum, 2) } else { 0.0 }
+        LoadVidV         = $loadVidPc
     }
 }
 
@@ -1276,6 +1444,7 @@ function Invoke-AllCoreMicroBench {
                 PerCoreOpsPerSec    = @(Get-Prop $res 'perCoreOpsPerSec' @())
                 ChecksumValid       = [bool](Get-Prop $res 'checksumValid' $false)
                 PeakTempC           = [Math]::Round([double]($maxDieT ?? $tel.latest.tctlC), 2)
+                LoadVidV            = [double](Get-Prop $tel.latest 'vcoreVidApproxV' 0.0)
             }
         }
         finally {
@@ -1307,6 +1476,7 @@ function Invoke-AllCoreMicroBench {
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
+    $acVidVals = [System.Collections.Generic.List[double]]::new()
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $timeoutSec = [Math]::Max(45, $DurationSec + 30)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1337,6 +1507,10 @@ function Invoke-AllCoreMicroBench {
                 if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
                     $peakTemp = [double]$tVal
                 }
+                $vValAc = Get-Prop $lat 'vcoreVidApproxV' $null
+                if ($null -ne $vValAc -and [double]$vValAc -ge 0.50 -and [double]$vValAc -le 1.65) {
+                    $acVidVals.Add([double]$vValAc)
+                }
             }
             catch { <# best-effort telemetry during all-core microbench #> }
             Start-Sleep -Milliseconds 250
@@ -1362,6 +1536,15 @@ function Invoke-AllCoreMicroBench {
     try { $j = $outText | ConvertFrom-Json } catch {}
     $ok = ($exitCode -eq 0 -and $null -ne $j -and [bool](Get-Prop $j 'ok' $false) -and [bool](Get-Prop $j 'checksumValid' $true))
 
+    $jLoadVidAc = if ($j) { Get-Prop $j 'loadVidV' $null } else { $null }
+    $loadVidAc = if ($null -ne $jLoadVidAc -and [double]$jLoadVidAc -ge 0.50 -and [double]$jLoadVidAc -le 1.65) {
+        [Math]::Round([double]$jLoadVidAc, 3)
+    } elseif ($acVidVals.Count -gt 0) {
+        [Math]::Round(($acVidVals | Measure-Object -Average).Average, 3)
+    } else {
+        $null
+    }
+
     return [PSCustomObject]@{
         Ok                  = $ok
         CoreCount           = [int](Get-Prop $j 'coreCount' 0)
@@ -1370,6 +1553,7 @@ function Invoke-AllCoreMicroBench {
         PerCoreOpsPerSec    = @(Get-Prop $j 'perCoreOpsPerSec' @())
         ChecksumValid       = [bool](Get-Prop $j 'checksumValid' $false)
         PeakTempC           = [Math]::Round($peakTemp, 2)
+        LoadVidV            = $loadVidAc
     }
 }
 
@@ -1436,6 +1620,7 @@ function Invoke-YCruncherBench {
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
+    $acVidVals = [System.Collections.Generic.List[double]]::new()
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $timeoutSec = 300
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1454,6 +1639,10 @@ function Invoke-YCruncherBench {
                 $tVal = Get-MaxDieTempC -TelemetryLatest $lat
                 if ($null -ne $tVal -and [double]$tVal -gt $peakTemp) {
                     $peakTemp = [double]$tVal
+                }
+                $vValAc = Get-Prop $lat 'vcoreVidApproxV' $null
+                if ($null -ne $vValAc -and [double]$vValAc -ge 0.50 -and [double]$vValAc -le 1.65) {
+                    $acVidVals.Add([double]$vValAc)
                 }
             } catch {}
             Start-Sleep -Milliseconds 300
@@ -1590,6 +1779,7 @@ function Invoke-Cinebench2024 {
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
     $peakTemp = 0.0
+    $acVidVals = [System.Collections.Generic.List[double]]::new()
     $stopSentinel = Join-Path $Config.Paths.StateDir 'stop.requested'
     $cpuActivityVerified = $false
     $stuckNoCpu = $false

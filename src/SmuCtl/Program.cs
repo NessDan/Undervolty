@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -16,6 +17,7 @@ using ZenStates.Core.Drivers;
 using ZenStates.Core.Hardware;
 using ZenStates.Core.Hardware.Apob;
 using ZenStates.Core.OHWM;
+using ZenStates.Core.PawnIo;
 
 namespace Undervolty.SmuCtl;
 
@@ -309,9 +311,9 @@ Commands (no Administrator required):
                                          Deterministic per-core micro-benchmark with PDH ops_per_APERF clock-stretch checks
   bench --all-cores [--duration-sec <S>] [--threads-per-core <1|2>] [--hold-event <name>]
                                          Simultaneous multi-core deterministic benchmark across all physical cores
-  hold-c0 --cores <0|0,1,...|all> --event <name> [--exit-event <name>] [--ready-event <name>]
-          [--parent-pid <pid>] [--max-sec <1..180>] [--threads-per-core <1|2>]
-                                         Pinned user-mode C0 warm-handoff bridge preventing C6 VRM cliffs across transitions
+  hold-c0 --cores <0|0,1,...|all> [--event <name>] [--stop-file <path>] [--exit-event <name>] [--ready-event <name>]
+          [--parent-pid <pid>] [--max-sec <0|1..600>] [--threads-per-core <1|2>]
+                                         Pinned user-mode C0 warm-handoff bridge preventing C6 VRM cliffs across transitions (0 = unlimited)
   run-pinned --mask <decOrHex> --exe <path> [--cwd <dir>] [-- <child args...>]
                                          Launch child process inheriting exact CPU affinity from instruction 0
 """);
@@ -709,6 +711,138 @@ Commands (no Administrator required):
         }
     }
 
+    // AMD SMN die-harvesting fuse registers (Zen 4 Raphael, Zen 5 Granite Ridge, Phoenix monolithic APU)
+    private const uint SmnCcdFuse1Zen45 = 0x0005D3BCu;
+    private const uint SmnCcdFuse2Zen45 = 0x0005D3C0u;
+    private const uint SmnCoreFuseZen4 = 0x30081CD0u;
+    private const uint SmnCoreFuseZen4Stride = 1u << 23;
+    private const uint SmnCoreFuseZen5 = 0x304A03DCu;
+    private const uint SmnCoreFuseZen5Stride = 1u << 25;
+    private const uint SmnCoreFusePhoenix = 0x0005D528u;
+    private const int SmnCoreFusePhoenixShift = 7;
+
+    /// <summary>
+    /// Reads AMD SMN die-harvesting fuses (0x5D3BC/0x5D3C0 CCD present/down masks, 0x30081CD0 Zen 4 core disable
+    /// with 1&lt;&lt;23 stride [with 1&lt;&lt;25 fallback], 0x304A03DC Zen 5 core disable with 1&lt;&lt;25 stride, and 0x5D528 Phoenix
+    /// monolithic core disable) via PawnIO/WinRing0 SMN reads to supplement x2APIC topology with exact physical wafer slots.
+    /// Falls back cleanly when SMN reads fail or do not match OS enabled core count.
+    /// </summary>
+    private static bool TryReadSmnFuseTopology(
+        Cpu cpu,
+        int expectedEnabled,
+        int coresPerCcx,
+        out List<(int ccd, int ccx, int slot)> slotsOut,
+        out uint[]? coreDisableMapOut)
+    {
+        slotsOut = new List<(int ccd, int ccx, int slot)>();
+        coreDisableMapOut = null;
+        if (expectedEnabled <= 0)
+            return false;
+
+        try
+        {
+            string archGen = GetArchGeneration(cpu);
+            bool isApu = IsApuType(cpu.smu);
+            bool isPhoenixMonolithic = isApu && (
+                cpu.info.codeName is Cpu.CodeName.Phoenix or Cpu.CodeName.HawkPoint ||
+                (string.Equals(archGen, "Zen4", StringComparison.OrdinalIgnoreCase) && expectedEnabled <= 8));
+
+            if (isPhoenixMonolithic)
+            {
+                uint fuseVal = 0;
+                if (!cpu.ReadDwordEx(SmnCoreFusePhoenix, ref fuseVal) || fuseVal == 0xFFFFFFFFu)
+                    return false;
+
+                uint disMask = (fuseVal >> SmnCoreFusePhoenixShift) & 0xFFu;
+                var probed = new List<(int ccd, int ccx, int slot)>();
+                for (int slot = 0; slot < 8; slot++)
+                {
+                    if ((((~disMask) >> slot) & 1u) == 1u)
+                    {
+                        int ccx = coresPerCcx > 0 ? slot / coresPerCcx : 0;
+                        probed.Add((0, ccx, slot));
+                    }
+                }
+                if (probed.Count == expectedEnabled)
+                {
+                    slotsOut = probed;
+                    coreDisableMapOut = new[] { disMask };
+                    return true;
+                }
+                return false;
+            }
+
+            if (!isApu && (string.Equals(archGen, "Zen4", StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(archGen, "Zen5", StringComparison.OrdinalIgnoreCase)))
+            {
+                uint ccdsPresent = 0;
+                uint ccdsDown = 0;
+                if (!cpu.ReadDwordEx(SmnCcdFuse1Zen45, ref ccdsPresent) ||
+                    !cpu.ReadDwordEx(SmnCcdFuse2Zen45, ref ccdsDown) ||
+                    ccdsPresent == 0u || ccdsPresent == 0xFFFFFFFFu)
+                {
+                    return false;
+                }
+
+                uint down = ((ccdsPresent >> 30) & 0x3u) | ((ccdsDown & 0x3Fu) << 2);
+                uint ccdEnableMap = ((ccdsPresent >> 22) & 0x3u) & ~down;
+                if (ccdEnableMap == 0u)
+                    return false;
+
+                bool isZen5 = string.Equals(archGen, "Zen5", StringComparison.OrdinalIgnoreCase);
+                uint coreFuseBase = isZen5 ? SmnCoreFuseZen5 : SmnCoreFuseZen4;
+                uint[] candidateStrides = isZen5
+                    ? new[] { SmnCoreFuseZen5Stride }
+                    : new[] { SmnCoreFuseZen4Stride, SmnCoreFuseZen5Stride };
+
+                foreach (uint stride in candidateStrides)
+                {
+                    var probed = new List<(int ccd, int ccx, int slot)>();
+                    var masks = new List<uint>();
+                    bool readOk = true;
+
+                    for (int physCcd = 0; physCcd < 8; physCcd++)
+                    {
+                        if ((ccdEnableMap & (1u << physCcd)) == 0u)
+                            continue;
+
+                        uint fuseAddr = unchecked(coreFuseBase + ((uint)physCcd * stride));
+                        uint fuseVal = 0;
+                        if (!cpu.ReadDwordEx(fuseAddr, ref fuseVal) || fuseVal == 0xFFFFFFFFu)
+                        {
+                            readOk = false;
+                            break;
+                        }
+
+                        uint disMask = fuseVal & 0xFFu;
+                        masks.Add(disMask);
+                        for (int slot = 0; slot < 8; slot++)
+                        {
+                            if ((((~disMask) >> slot) & 1u) == 1u)
+                            {
+                                int ccx = coresPerCcx > 0 ? slot / coresPerCcx : 0;
+                                probed.Add((physCcd, ccx, slot));
+                            }
+                        }
+                    }
+
+                    if (readOk && probed.Count == expectedEnabled)
+                    {
+                        slotsOut = probed;
+                        coreDisableMapOut = masks.ToArray();
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Graceful fallback to APOB / x2APIC when SMN reads aren't available
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Maps OS logical physical cores (0..PhysicalCoreCount-1) to hardware CCD/CCX/PhysicalSlot,
     /// skipping factory-fused disabled cores (verified on 6-core Phoenix 8400F where e.g. slots 4 and 6 are fused off)
@@ -716,6 +850,17 @@ Commands (no Administrator required):
     /// </summary>
     private static List<CoreDescriptor> GetActiveCores(Cpu cpu, bool queryApicIds = false)
     {
+        return GetActiveCores(cpu, queryApicIds, out _, out _);
+    }
+
+    private static List<CoreDescriptor> GetActiveCores(
+        Cpu cpu,
+        bool queryApicIds,
+        out string topologySource,
+        out uint[]? smnCoreDisableMap)
+    {
+        topologySource = "x2apic";
+        smnCoreDisableMap = null;
         var topo = cpu.info.topology;
         var (osCoreMap, osTpc) = GetOsPhysicalCoreMap(null);
         int threadsPerCore = topo.threadsPerCore > 0 ? (int)topo.threadsPerCore : osTpc;
@@ -731,17 +876,30 @@ Commands (no Administrator required):
 
         var enabledSlots = new List<(int ccd, int ccx, int slot)>();
 
-        // 1. Prefer firmware-authoritative APOB core map (when populated & matches enabled core count)
-        var apobCores = cpu.info.apob?.CoreMap?.Cores;
-        if (apobCores != null && apobCores.Count == expectedEnabled)
+        // 0. Direct AMD SMN die-harvesting fuses (0x5D3BC/0x5D3C0 + 0x30081CD0/0x304A03DC/0x5D528)
+        if (TryReadSmnFuseTopology(cpu, expectedEnabled, coresPerCcx, out var smnSlots, out var smnMasks))
         {
-            foreach (var ac in apobCores.OrderBy(x => x.LogicalIndex))
+            enabledSlots = smnSlots;
+            smnCoreDisableMap = smnMasks;
+            topologySource = "smn_fuses+x2apic";
+        }
+
+        // 1. Firmware-authoritative APOB core map (when populated & matches enabled core count)
+        if (enabledSlots.Count != expectedEnabled)
+        {
+            var apobCores = cpu.info.apob?.CoreMap?.Cores;
+            if (apobCores != null && apobCores.Count == expectedEnabled)
             {
-                enabledSlots.Add((ac.PhysicalCcd, ac.PhysicalCcx, ac.PhysicalCore));
+                foreach (var ac in apobCores.OrderBy(x => x.LogicalIndex))
+                {
+                    enabledSlots.Add((ac.PhysicalCcd, ac.PhysicalCcx, ac.PhysicalCore));
+                }
+                if (topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
+                    topologySource = "smn_fuses+x2apic";
             }
         }
 
-        // 2. Fallback to hardware coreDisableMap fuse bitmask (indexed by logical CCD, mapped to physical CCD via ccdEnableMap)
+        // 2. Fallback to ZenStates-Core coreDisableMap fuse bitmask (indexed by logical CCD, mapped to physical CCD via ccdEnableMap)
         if (enabledSlots.Count != expectedEnabled && topo.coreDisableMap != null && topo.coreDisableMap.Length > 0)
         {
             enabledSlots.Clear();
@@ -769,6 +927,8 @@ Commands (no Administrator required):
                 }
                 logicalCcd++;
             }
+            if (enabledSlots.Count == expectedEnabled)
+                topologySource = "smn_fuses+x2apic";
         }
 
         // 3. Hardware SMU probe: GetPsmMarginSingleCore returns non-null ONLY for physically active cores
@@ -952,7 +1112,7 @@ Commands (no Administrator required):
 
     private static int RunInfo(Cpu cpu)
     {
-        var cores = GetActiveCores(cpu, queryApicIds: true);
+        var cores = GetActiveCores(cpu, queryApicIds: true, out string topologySource, out uint[]? smnCoreDisableMap);
         var (coMin, coMax) = GetCoRange(cpu);
         var bclk = GetBclkSafe(cpu);
         var fmax = SafeCall(() => cpu.GetFMax());
@@ -1084,7 +1244,8 @@ Commands (no Administrator required):
                 ccds = ccdsCount,
                 ccxs = (int)Math.Max(1, cpu.info.topology.ccxs),
                 coresPerCcx = (int)Math.Max(1, cpu.info.topology.coresPerCcx),
-                coreDisableMap = cpu.info.topology.coreDisableMap?.Select(m => $"0x{m:X2}").ToArray()
+                topologySource,
+                coreDisableMap = (smnCoreDisableMap ?? cpu.info.topology.coreDisableMap)?.Select(m => $"0x{m:X2}").ToArray()
             },
             pbo = new
             {
@@ -2573,9 +2734,96 @@ Commands (no Administrator required):
         return ok ? 0 : 42;
     }
 
+    private static uint GetAmdSvi3VidSmnAddress()
+    {
+        if (!X86Base.IsSupported || !IsAmdCpu())
+            return 0u;
+        try
+        {
+            var (eax, _, _, _) = X86Base.CpuId(0x00000001, 0);
+            uint u = unchecked((uint)eax);
+            uint baseFam = (u >> 8) & 0xFu;
+            uint extFam = (u >> 20) & 0xFFu;
+            uint family = baseFam == 0xFu ? (baseFam + extFam) : baseFam;
+            uint baseMod = (u >> 4) & 0xFu;
+            uint extMod = (u >> 16) & 0xFu;
+            uint model = (baseFam == 0x6u || baseFam == 0xFu) ? ((extMod << 4) | baseMod) : baseMod;
+
+            if (family == 0x19u && (model is 0x74u or 0x75u or 0x78u or 0x7Cu))
+                return 0x6F05Cu; // Phoenix / Hawk Point APU
+            if (family == 0x1Au && (model is 0x20u or 0x24u or 0x60u or 0x68u or 0x70u))
+                return 0x6F05Cu; // Strix Point / Krackan / Strix Halo APU
+            if (family >= 0x19u)
+                return 0x73014u; // Zen 4 / Zen 5 desktop/HEDT/EPYC SVI3 telemetry register
+        }
+        catch { /* ignore */ }
+        return 0u;
+    }
+
+    private static RyzenSmu? TryOpenLightweightSvi3Reader(out uint vidSmnAddr)
+    {
+        vidSmnAddr = 0u;
+        if (!IsAdministrator())
+            return null;
+        uint addr = GetAmdSvi3VidSmnAddress();
+        if (addr == 0u)
+            return null;
+        try
+        {
+            if (!PawnIo.IsInstalled)
+                return null;
+            var smu = new RyzenSmu();
+            if (!smu.IsLoaded)
+            {
+                smu.Dispose();
+                return null;
+            }
+            vidSmnAddr = addr;
+            return smu;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static double? TrySampleSvi3LoadVidV(RyzenSmu? smu, uint vidSmnAddr)
+    {
+        if (smu == null || vidSmnAddr == 0u)
+            return null;
+        try
+        {
+            if (!smu.SmuReadReg(vidSmnAddr, out uint rawReg) || rawReg == 0xFFFFFFFFu)
+                return null;
+            uint vidRaw = (rawReg >> 6) & 0x1FFu;
+            if (vidRaw < 51u || vidRaw > 281u)
+                return null;
+            double v = Utils.VidToVoltageSVI3(vidRaw);
+            return (v >= 0.50 && v <= 1.65) ? Math.Round(v, 3) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.NoInlining)]
+    private static ulong ComputeScalarPeakBurst(ulong seed, int iters)
+    {
+        ulong a = seed ^ 0x9E3779B97F4A7C15UL;
+        ulong b = unchecked(seed * 0xBF58476D1CE4E5B9UL + 1UL);
+        for (int i = 0; i < iters; i++)
+        {
+            a = unchecked((a ^ (b >> 13)) * 0x2545F4914F6CDD1DUL + (ulong)i);
+            b = unchecked((b + a) ^ (a << 7));
+        }
+        return a ^ b;
+    }
+
     /// <summary>
     /// Deterministic single-core or simultaneous all-core SIMD + FP64 + Int64 micro-benchmark.
-    /// Single-core (--core L) detects per-core clock stretching; --all-cores benchmarks full multi-core throughput in seconds.
+    /// Single-core (--core L) detects per-core clock stretching, captures cool 3x20ms scalar peakEffectiveMhz,
+    /// and samples SVI3 loadVidV; --all-cores benchmarks full multi-core throughput in seconds.
     /// </summary>
     private static int RunMicroBench(Dictionary<string, string> opts)
     {
@@ -2645,6 +2893,7 @@ Commands (no Administrator required):
 
         using EventWaitHandle? holdEvent = TryOpenOptionalEvent(opts, "hold-event");
         bool holdSuspended = false;
+        using RyzenSmu? svi3Smu = TryOpenLightweightSvi3Reader(out uint vidSmnAddr);
 
         Stopwatch sw;
         bool valid = true;
@@ -2655,6 +2904,8 @@ Commands (no Administrator required):
         var allAperfMhzList = new List<double>(windowCount);
         var allOpsPerAperfList = new List<double>(windowCount);
         int contendedWindows = 0;
+        double peakEffectiveMhz = 0.0;
+        double? loadVidV = null;
 
         Thread.BeginThreadAffinity();
         GROUP_AFFINITY? previousAffinity = null;
@@ -2671,6 +2922,34 @@ Commands (no Administrator required):
                 while (handoffSw.ElapsedMilliseconds < 25)
                     _ = ComputeDeterministicKernel(262144, 4242);
                 try { holdEvent.Reset(); holdSuspended = true; } catch { /* best-effort */ }
+            }
+
+            // Cool 3-probe scalar peakEffectiveMhz burst (3 x 20ms BEFORE the hot FMA loop so 1T boost hits true cool FMax)
+            if (pdhReady)
+            {
+                ulong scalarSink = 0x55AA3311UL;
+                for (int p = 0; p < 3; p++)
+                {
+                    if (p > 0)
+                        Thread.Sleep(5);
+                    if (PdhCollectQueryData(hPdhQuery) != ERROR_SUCCESS)
+                        break;
+                    var pkSw = Stopwatch.StartNew();
+                    while (pkSw.ElapsedMilliseconds < 20)
+                        scalarSink ^= ComputeScalarPeakBurst(scalarSink ^ (ulong)(p + 1), 2048);
+                    if (PdhCollectQueryData(hPdhQuery) == ERROR_SUCCESS &&
+                        TryReadPdhDouble(hPerfCounter, out double pkPerfPct) && pkPerfPct > 0.0)
+                    {
+                        double pkBaseMhz = TryReadPdhDouble(hFreqCounter, out double pkFreqVal) && pkFreqVal >= 500.0
+                            ? pkFreqVal
+                            : 4200.0;
+                        double pkEffMhz = Math.Round(pkBaseMhz * (pkPerfPct / 100.0), 1);
+                        if (pkEffMhz > peakEffectiveMhz)
+                            peakEffectiveMhz = pkEffMhz;
+                    }
+                }
+                if (scalarSink == 0xFFFFFFFFFFFFFFFFUL)
+                    GC.KeepAlive(scalarSink);
             }
 
             // Clean post-handoff warmup so core ramps to steady peak boost and JIT is completely hot with hold-c0 sleeping at 0% CPU
@@ -2799,6 +3078,12 @@ Commands (no Administrator required):
                     opsPerAperf = winOpsPerAperf
                 });
             }
+            // Sample SVI3 loadVidV while core is still actively hot under load before exiting FMA path
+            if (svi3Smu != null)
+            {
+                _ = ComputeDeterministicKernel(32768, 4242);
+                loadVidV = TrySampleSvi3LoadVidV(svi3Smu, vidSmnAddr);
+            }
             sw.Stop();
         }
         finally
@@ -2834,6 +3119,8 @@ Commands (no Administrator required):
         var opaSummaryList = validOpsPerAperfList.Count > 0 ? validOpsPerAperfList : allOpsPerAperfList;
         double opsPerSec = sw.Elapsed.TotalSeconds > 0 ? completed / sw.Elapsed.TotalSeconds : 0;
         double medianAperfMhz = Math.Round(ComputeMedian(aperfSummaryList), 1);
+        double maxSustainedAperfMhz = aperfSummaryList.Count > 0 ? aperfSummaryList.Max() : 0.0;
+        peakEffectiveMhz = Math.Round(Math.Max(peakEffectiveMhz, Math.Max(medianAperfMhz, maxSustainedAperfMhz)), 1);
         double medianOpsPerAperf = Math.Round(ComputeMedian(opaSummaryList), 4);
         EmitJson(new
         {
@@ -2847,6 +3134,8 @@ Commands (no Administrator required):
             elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 4),
             scoreOpsPerSec = Math.Round(opsPerSec, 3),
             aperfClockMhz = medianAperfMhz,
+            peakEffectiveMhz,
+            loadVidV,
             opsPerAperf = medianOpsPerAperf,
             windowCount,
             contendedWindows,
@@ -2864,6 +3153,8 @@ Commands (no Administrator required):
         int coreCount = coreMap.Count;
         int warmupMs = Math.Min(350, durationSec * 150);
         using EventWaitHandle? holdEvent = TryOpenOptionalEvent(opts, "hold-event");
+        using RyzenSmu? svi3Smu = TryOpenLightweightSvi3Reader(out uint vidSmnAddr);
+        double? loadVidV = null;
         int holdSuspendedFlag = 0;
         int holdReArmedFlag = 0;
 
@@ -2982,6 +3273,13 @@ Commands (no Administrator required):
             sw.Start();
             startGate.Set();
 
+            if (svi3Smu != null)
+            {
+                int vidDelayMs = Math.Clamp(durationSec * 400, 150, 1200);
+                Thread.Sleep(vidDelayMs);
+                loadVidV = TrySampleSvi3LoadVidV(svi3Smu, vidSmnAddr);
+            }
+
             for (int i = 0; i < coreCount; i++)
                 threads[i].Join();
         }
@@ -3016,6 +3314,7 @@ Commands (no Administrator required):
             elapsedSec = Math.Round(elapsedSec, 4),
             totalScoreOpsPerSec,
             perCoreOpsPerSec,
+            loadVidV,
             holdEventHandedOff = (Volatile.Read(ref holdSuspendedFlag) == 1),
             checksumValid
         });
@@ -3085,9 +3384,13 @@ Commands (no Administrator required):
             EmitError("INVALID_ARG", "hold-c0 requires --cores <0|0,1,...|all>.");
             return 3;
         }
-        if (!opts.TryGetValue("event", out string? eventName) || string.IsNullOrWhiteSpace(eventName))
+        opts.TryGetValue("event", out string? eventName);
+        opts.TryGetValue("stop-file", out string? stopFilePath);
+        string? trimmedEventName = string.IsNullOrWhiteSpace(eventName) ? null : eventName.Trim();
+        string? trimmedStopFile = string.IsNullOrWhiteSpace(stopFilePath) ? null : stopFilePath.Trim();
+        if (trimmedEventName == null && trimmedStopFile == null)
         {
-            EmitError("INVALID_ARG", "hold-c0 requires --event <name>.");
+            EmitError("INVALID_ARG", "hold-c0 requires --event <name> (or --stop-file <path>).");
             return 3;
         }
 
@@ -3126,11 +3429,13 @@ Commands (no Administrator required):
             return 3;
         }
 
-        int maxSec = 120;
+        // --max-sec 0 means unlimited duration until --stop-file, --exit-event, or --parent-pid exits;
+        // positive values remain clamped to [1..600] seconds.
+        int maxSec = 0;
         if (opts.TryGetValue("max-sec", out string? maxStr) &&
             int.TryParse(maxStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMax))
         {
-            maxSec = Math.Clamp(parsedMax, 1, 180);
+            maxSec = parsedMax <= 0 ? 0 : Math.Clamp(parsedMax, 1, 600);
         }
 
         int parentPid = 0;
@@ -3143,15 +3448,18 @@ Commands (no Administrator required):
             }
         }
 
-        EventWaitHandle holdEvent;
-        try
+        EventWaitHandle? holdEvent = null;
+        if (trimmedEventName != null)
         {
-            holdEvent = EventWaitHandle.OpenExisting(eventName.Trim());
-        }
-        catch (Exception ex)
-        {
-            EmitError("EVENT_OPEN_FAILED", $"Could not open --event '{eventName}': {ex.Message}");
-            return 5;
+            try
+            {
+                holdEvent = EventWaitHandle.OpenExisting(trimmedEventName);
+            }
+            catch (Exception ex)
+            {
+                EmitError("EVENT_OPEN_FAILED", $"Could not open --event '{trimmedEventName}': {ex.Message}");
+                return 5;
+            }
         }
 
         EventWaitHandle? exitEvent = null;
@@ -3185,6 +3493,21 @@ Commands (no Administrator required):
                     EmitError("EVENT_OPEN_FAILED", $"Could not open --ready-event '{readyEvName}': {ex.Message}");
                     return 5;
                 }
+            }
+
+            if (trimmedStopFile != null && File.Exists(trimmedStopFile))
+            {
+                EmitJson(new
+                {
+                    ok = true,
+                    command = "hold-c0",
+                    cores = targetCores,
+                    threadsPerCore = detectedTpc,
+                    maxSec,
+                    exitReason = "stop_file",
+                    elapsedSec = 0.0
+                });
+                return 0;
             }
 
             if (parentPid > 0)
@@ -3239,7 +3562,8 @@ Commands (no Administrator required):
                 parentHandleIdx = waitList.Count;
                 waitList.Add(parentWaitHandle);
             }
-            waitList.Add(holdEvent);
+            if (holdEvent != null)
+                waitList.Add(holdEvent);
             WaitHandle[] waitHandles = waitList.ToArray();
 
             int workerCount = targetCores.Count;
@@ -3288,6 +3612,11 @@ Commands (no Administrator required):
 
                         while (Volatile.Read(ref stopAll) == 0)
                         {
+                            if (trimmedStopFile != null && File.Exists(trimmedStopFile))
+                            {
+                                SignalStop("stop_file");
+                                break;
+                            }
                             if (exitEvent != null && exitEvent.WaitOne(0))
                             {
                                 SignalStop("exit_event");
@@ -3298,13 +3627,13 @@ Commands (no Administrator required):
                                 SignalStop("parent_exited");
                                 break;
                             }
-                            if (totalSw.Elapsed.TotalSeconds >= maxSec)
+                            if (maxSec > 0 && totalSw.Elapsed.TotalSeconds >= maxSec)
                             {
                                 SignalStop("max_sec");
                                 break;
                             }
 
-                            if (holdEvent.WaitOne(0))
+                            if (holdEvent == null || holdEvent.WaitOne(0))
                             {
                                 long nextCheck = Stopwatch.GetTimestamp() + checkIntervalTicks;
                                 while (Volatile.Read(ref stopAll) == 0)
@@ -3321,6 +3650,11 @@ Commands (no Administrator required):
 
                                     if (Stopwatch.GetTimestamp() >= nextCheck)
                                     {
+                                        if (trimmedStopFile != null && File.Exists(trimmedStopFile))
+                                        {
+                                            SignalStop("stop_file");
+                                            break;
+                                        }
                                         if (exitEvent != null && exitEvent.WaitOne(0))
                                         {
                                             SignalStop("exit_event");
@@ -3331,12 +3665,12 @@ Commands (no Administrator required):
                                             SignalStop("parent_exited");
                                             break;
                                         }
-                                        if (totalSw.Elapsed.TotalSeconds >= maxSec)
+                                        if (maxSec > 0 && totalSw.Elapsed.TotalSeconds >= maxSec)
                                         {
                                             SignalStop("max_sec");
                                             break;
                                         }
-                                        if (!holdEvent.WaitOne(0))
+                                        if (holdEvent != null && !holdEvent.WaitOne(0))
                                             break;
                                         nextCheck = Stopwatch.GetTimestamp() + checkIntervalTicks;
                                     }
@@ -3354,6 +3688,11 @@ Commands (no Administrator required):
                                 if (signaled == parentHandleIdx && parentHandleIdx >= 0)
                                 {
                                     SignalStop("parent_exited");
+                                    break;
+                                }
+                                if (trimmedStopFile != null && File.Exists(trimmedStopFile))
+                                {
+                                    SignalStop("stop_file");
                                     break;
                                 }
                             }
@@ -3399,6 +3738,7 @@ Commands (no Administrator required):
                 cores = targetCores,
                 osThreads,
                 threadsPerCore = detectedTpc,
+                maxSec,
                 exitReason,
                 elapsedSec = Math.Round(totalSw.Elapsed.TotalSeconds, 4),
                 sinkNonZero = (combinedSink != 0UL)
@@ -3414,7 +3754,7 @@ Commands (no Administrator required):
             }
             try { readyEvent?.Dispose(); } catch { /* ignore */ }
             try { exitEvent?.Dispose(); } catch { /* ignore */ }
-            try { holdEvent.Dispose(); } catch { /* ignore */ }
+            try { holdEvent?.Dispose(); } catch { /* ignore */ }
         }
     }
 

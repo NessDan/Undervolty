@@ -3888,6 +3888,7 @@ function Invoke-VerificationBenchmarkSuite { param(`$State, `$CbRepeats, `$Micro
 function Get-ScheduledTask { param([string]`$TaskName, `$ErrorAction) if (`$TaskName -eq 'Undervolty-Resume') { return [PSCustomObject]@{ TaskName = `$TaskName; State = 'Ready' } }; return `$null }
 function Disable-ScheduledTask { param([string]`$TaskName, `$ErrorAction) `$script:DisabledTasks.Add(`$TaskName) }
 function Resume-BootProfileTaskAfterRun { param(`$State) `$script:BootResumedFlag = `$true }
+function Repair-UndervoltyUiTaskOnCompletion { param([string]`$Phase = '') }
 function Ensure-BackgroundWebDashboard { param([int]`$Port = 8484) }
 function Open-CompletedResultsInBrowser { param(`$Config, `$State, [int]`$Port = 8484) return `$false }
 function Get-TelemetryConsent { param(`$Config) return [PSCustomObject]@{ HasDecision = `$true; OptedIn = `$true } }
@@ -5359,6 +5360,265 @@ return [PSCustomObject]@{
         ($g3WrapSourceTxt -match 'fmaxClampUpperBoundMhz') -and
         ($g3WrapSourceTxt -match 'StartPending') -and ($g3WrapSourceTxt -match 'Resume-Service')
     ) "v3.3.0 Guardrails #3/#4: unattributed Phase 5 offset=0 crash clamps High/Max CS to 0, tuning_service_guard.json persists custom fmaxClampUpperBoundMhz=4200, and generated Invoke-BootProfileSafe.ps1 reads fmaxClampUpperBoundMhz and handles StartPending/Paused SCM states"
+
+    # 18. USB Parity Port: Zen 5 Komari binary resolution, BKT #2 default, ANSI stripping, FailedSubtest extraction, & -ShortBisectFloor
+    $komariDir = Join-Path $simV330Root 'fake_ycruncher'
+    $komariBin = Join-Path $komariDir 'Binaries'
+    New-Item -ItemType Directory -Force -Path $komariBin | Out-Null
+    $fKomari = Join-Path $komariBin '24-ZN5 ~ Komari.exe'
+    $fKizuna = Join-Path $komariBin '22-ZN4 ~ Kizuna.exe'
+    $fKagari = Join-Path $komariBin '19-ZN2 ~ Kagari.exe'
+    $fYcMain = Join-Path $komariDir 'y-cruncher.exe'
+    Set-Content -Path $fKomari -Value 'stub' -Encoding ascii
+    Set-Content -Path $fKizuna -Value 'stub' -Encoding ascii
+    Set-Content -Path $fKagari -Value 'stub' -Encoding ascii
+    Set-Content -Path $fYcMain -Value 'stub' -Encoding ascii
+    $fakeYcCfg = [PSCustomObject]@{ Paths = [PSCustomObject]@{ YCruncherBin = $komariBin; YCruncherExe = $fYcMain } }
+
+    $resKomariExplicit = Resolve-YCruncherBinaryPath -Config $fakeYcCfg -BinaryProfile Komari
+    $resAutoZen5       = Resolve-YCruncherBinaryPath -Config $fakeYcCfg -BinaryProfile Auto -ArchGeneration 'Zen5'
+    $resAutoZen4       = Resolve-YCruncherBinaryPath -Config $fakeYcCfg -BinaryProfile Auto -ArchGeneration 'Zen4'
+    $resAutoUnset      = Resolve-YCruncherBinaryPath -Config $fakeYcCfg -BinaryProfile Auto
+    Remove-Item -Path $fKomari -Force
+    $resKomariFallback = Resolve-YCruncherBinaryPath -Config $fakeYcCfg -BinaryProfile Komari
+
+    $ycCmdMeta = Get-Command Invoke-YCruncherStress
+    $ycValidateAttr = @($ycCmdMeta.Parameters['BinaryProfile'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } | Select-Object -First 1)
+    $hasKomariSet = ($null -ne $ycValidateAttr) -and ($ycValidateAttr.ValidValues -contains 'Komari') -and ($ycValidateAttr.ValidValues -contains 'Auto')
+    $hasShortBisectParam = $ycCmdMeta.Parameters.ContainsKey('ShortBisectFloor')
+    $ycDefaultTestsOk = ($ycRunnerSrc -match "\`$Tests\s*=\s*@\('VT3',\s*'BKT',\s*'N63',\s*'BBP'\)")
+    $ycBothFloorsOk = ($ycRunnerSrc -match '\[Math\]::Max\(4,\s*\[int\]\[Math\]::Floor\(\$DurationSec') -and ($ycRunnerSrc -match '\[Math\]::Max\(8,\s*\[int\]\[Math\]::Floor\(\$DurationSec')
+
+    $esc = [char]27
+    $ansiSample = "${esc}[36mVT3 Pass: 1 Fail: 0${esc}[0m`n${esc}[1;33mRunning BKT${esc}[0m`n${esc}[1;31mAlgorithmFailedException: Checksum Mismatch${esc}[0m"
+    $strippedAnsi = Remove-AnsiEscapeCodes -Text $ansiSample
+    $detSubBkt = Get-YCruncherFailingSubtest -Text $ansiSample
+    $detSubN63 = Get-YCruncherFailingSubtest -Text "${esc}[31mError(s) encountered in test: N63${esc}[0m"
+    $detSubVst = Get-YCruncherFailingSubtest -Text "Starting VST`nHardware Error detected"
+
+    Assert-True (
+        $resKomariExplicit -eq $fKomari -and $resAutoZen5 -eq $fKomari -and $resAutoZen4 -eq $fKizuna -and
+        $resAutoUnset -eq $fKomari -and $resKomariFallback -eq $fKizuna -and
+        $hasKomariSet -and $hasShortBisectParam -and $ycDefaultTestsOk -and $ycBothFloorsOk -and
+        ($strippedAnsi -notmatch '\x1B\[') -and ($strippedAnsi -match 'AlgorithmFailedException') -and
+        $detSubBkt -eq 'BKT' -and $detSubN63 -eq 'N63' -and $detSubVst -eq 'VST'
+    ) "USB Parity #1: Komari/Auto binary selection (Zen5->Komari, Zen4->Kizuna, fallback->Kizuna), BKT #2 default, ANSI CSI stripping, FailedSubtest extraction (BKT/N63/VST), & opt-in -ShortBisectFloor (4s/8s) verified"
+
+    # 19. USB Parity Port: SmuCtl hold-c0 --max-sec 0 (unlimited until --stop-file), Start-C0WarmHandoffScope MaxSec=0 default, SmuCtl bench peakEffectiveMhz/loadVidV & SMN fuse topology markers
+    $stopFlag19 = Join-Path $simV330Root "holdc0_stop_$PID.flag"
+    Remove-Item -Path $stopFlag19 -Force -ErrorAction SilentlyContinue
+    $psi19 = [System.Diagnostics.ProcessStartInfo]::new($cfg.Paths.SmuCtlExe)
+    $psi19.UseShellExecute = $false
+    $psi19.CreateNoWindow = $true
+    $psi19.RedirectStandardOutput = $true
+    foreach ($tok in @('hold-c0', '--cores', '0', '--max-sec', '0', '--stop-file', $stopFlag19, '--parent-pid', "$PID")) {
+        $psi19.ArgumentList.Add($tok)
+    }
+    $proc19 = [System.Diagnostics.Process]::Start($psi19)
+    $outTask19 = $proc19.StandardOutput.ReadToEndAsync()
+    $aliveAt350ms = $false
+    $exitedOnStop = $false
+    $json19 = $null
+    try {
+        Start-Sleep -Milliseconds 350
+        $aliveAt350ms = (-not $proc19.HasExited)
+        Set-Content -Path $stopFlag19 -Value 'stop' -Encoding ascii
+        $exitedOnStop = $proc19.WaitForExit(1500)
+        if ($exitedOnStop -and $outTask19.Wait(1000)) {
+            $json19 = ($outTask19.Result | ConvertFrom-Json)
+        }
+    }
+    finally {
+        if (-not $proc19.HasExited) { try { $proc19.Kill($true) } catch {} }
+        $proc19.Dispose()
+        Remove-Item -Path $stopFlag19 -Force -ErrorAction SilentlyContinue
+    }
+    $c0ScopeDefMax = [int](Get-Command Start-C0WarmHandoffScope).Parameters['MaxSec'].Aliases.Contains('MaxSeconds')
+    $simScopeDef0 = $null
+    try {
+        Initialize-SmuSimulation -ArchGeneration Zen5
+        $simScopeDef0 = Start-C0WarmHandoffScope -Config $cfgV330 -Cores @(0)
+        $simScopeMax0 = ($null -ne $simScopeDef0) -and ([int]$simScopeDef0.MaxSec -eq 0)
+        Stop-C0WarmHandoffScope -Scope $simScopeDef0
+    }
+    finally {
+        Disable-SmuSimulation
+    }
+    $bench19 = ((& $cfg.Paths.SmuCtlExe bench --core 0 --duration-sec 1 2>$null | Out-String) | ConvertFrom-Json)
+    $smuProgSrc = Get-Content -Path (Join-Path $repoRoot 'src\SmuCtl\Program.cs') -Raw
+    $smnFuseMarkersOk = ($smuProgSrc -match '0x0005D3BC') -and ($smuProgSrc -match '0x30081CD0') -and ($smuProgSrc -match '0x304A03DC') -and ($smuProgSrc -match '0x0005D528') -and ($smuProgSrc -match 'smn_fuses\+x2apic') -and ($smuProgSrc -match 'topologySource')
+    Assert-True (
+        $aliveAt350ms -and $exitedOnStop -and $null -ne $json19 -and $json19.ok -and ([int]$json19.maxSec -eq 0) -and ([string]$json19.exitReason -eq 'stop_file') -and
+        $c0ScopeDefMax -and $simScopeMax0 -and
+        $null -ne $bench19 -and $bench19.ok -and ($null -ne $bench19.PSObject.Properties['peakEffectiveMhz']) -and ([double]$bench19.peakEffectiveMhz -gt 0.0) -and ($null -ne $bench19.PSObject.Properties['loadVidV']) -and
+        $smnFuseMarkersOk
+    ) "USB Parity #2: SmuCtl hold-c0 --max-sec 0 (unlimited until --stop-file), Start-C0WarmHandoffScope MaxSec=0 default, SmuCtl bench peakEffectiveMhz/loadVidV, and SMN die-harvesting fuse topology helper verified"
+
+    # 20. USB Parity Port: Phase 7 Cool-First 1T top-CPPC core selection, tied-#1/deepest secondary candidates, and 1T-before-AllCore ordering
+    $selTopAst = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Select-TopBoostCore' }, $true)
+    $selPkAst  = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Select-PeakBoostCandidateCores' }, $true)
+    $benchSuiteAst = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-VerificationBenchmarkSuite' }, $true)
+    $p7SelScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$Simulate = `$true
+`$IncludeCinebench = `$false
+`$script:BenchCallOrder = [System.Collections.Generic.List[string]]::new()
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) }
+function Invoke-PerCoreMicroBench {
+    param(`$Config, [int]`$Core, [int]`$DurationSec = 5)
+    `$script:BenchCallOrder.Add("1T:C`$Core")
+    `$pk = if (`$Core -eq 9) { 5945.2 } elseif (`$Core -eq 8) { 5912.0 } else { 5710.0 }
+    return [PSCustomObject]@{ Ok = `$true; Core = `$Core; ScoreOpsPerSec = 5100.0; ReportedMhz = `$pk; EffectiveMhz = (`$pk - 15.0); PeakEffectiveMhz = `$pk; StretchRatio = 0.997; TctlC = 58.0; LoadVidV = 1.245 }
+}
+function Invoke-AllCoreMicroBench {
+    param(`$Config, [int]`$DurationSec = 8)
+    `$script:BenchCallOrder.Add('ALL_CORE')
+    return [PSCustomObject]@{ Ok = `$true; TotalScoreOpsPerSec = 76200.0; PeakTempC = 76.0; PerCoreOpsPerSec = @(4762.5); ChecksumValid = `$true; LoadVidV = 1.185 }
+}
+function Invoke-YCruncherBench {
+    param(`$Config, [string]`$Digits = '250m', [switch]`$SingleCore, [int]`$Core = 0, [int]`$ThreadsPerCore = 2)
+    if (`$SingleCore) { `$script:BenchCallOrder.Add("YC1T:C`$Core") } else { `$script:BenchCallOrder.Add('YCMC') }
+    return [PSCustomObject]@{ Ok = `$true; Digits = `$Digits; SingleCore = [bool]`$SingleCore; ComputeTimeSec = 3.12; WallTimeSec = 3.20; PeakTempC = 64.0 }
+}
+$($selTopAst.Extent.Text)
+$($selPkAst.Extent.Text)
+$($benchSuiteAst.Extent.Text)
+
+`$dualCores = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) {
+    `$ccd = if (`$i -lt 8) { 0 } else { 1 }
+    `$rk = if (`$i -eq 8 -or `$i -eq 9) { 236 } elseif (`$i -eq 12) { 220 } elseif (`$i -eq 0) { 216 } else { 190 - `$i }
+    `$fco = if (`$i -eq 8) { -24 } elseif (`$i -eq 9) { -31 } elseif (`$i -eq 12) { -36 } else { -28 }
+    `$dualCores["`$i"] = @{ logicalCore = `$i; ccd = `$ccd; cppcPerfRank = `$rk; finalRecommendedCo = `$fco }
+}
+`$stDual = @{
+    currentPhase = 'Phase7_FinalBenchmarkAndReport'
+    hardware = @{ physicalCores = 16; threadsPerCore = 2 }
+    baseline = @{ loadVidV = 1.245 }
+    cores = `$dualCores
+}
+`$topC = Select-TopBoostCore -State `$stDual
+`$candC = @(Select-PeakBoostCandidateCores -State `$stDual -TopCore `$topC)
+
+# Tie across CCDs (Core 0 ccd=0 cppc=236 vs Core 8 ccd=1 cppc=236) -> must tie-break to higher CCD (Core 8)!
+`$stTieCcd = @{ cores = [ordered]@{ '0' = @{ logicalCore = 0; ccd = 0; cppcPerfRank = 236 }; '8' = @{ logicalCore = 8; ccd = 1; cppcPerfRank = 236 } } }
+`$tieTop = Select-TopBoostCore -State `$stTieCcd
+
+`$suiteOut = Invoke-VerificationBenchmarkSuite -State `$stDual -MicroBenchSec 2 -AllCoreBenchSec 2 -Label 'Final'
+return [PSCustomObject]@{ Top = `$topC; Cands = `$candC; TieTop = `$tieTop; Order = `$script:BenchCallOrder.ToArray(); Suite = `$suiteOut }
+"@
+    $p7SelRes = & ([scriptblock]::Create($p7SelScript)) $cfgExpress
+    $idx1tFirst = [Array]::IndexOf($p7SelRes.Order, '1T:C8')
+    $idxYc1t    = [Array]::IndexOf($p7SelRes.Order, 'YC1T:C8')
+    $idxAllCore = [Array]::IndexOf($p7SelRes.Order, 'ALL_CORE')
+    Assert-True (
+        $p7SelRes.Top -eq 8 -and $p7SelRes.TieTop -eq 8 -and
+        $p7SelRes.Cands.Count -eq 2 -and $p7SelRes.Cands[0] -eq 9 -and $p7SelRes.Cands[1] -eq 12 -and
+        $idx1tFirst -eq 0 -and $p7SelRes.Order[1] -eq '1T:C9' -and $p7SelRes.Order[2] -eq '1T:C12' -and
+        $idxYc1t -gt $idx1tFirst -and $idxAllCore -gt $idxYc1t -and
+        [int]$p7SelRes.Suite['topBoostCore'] -eq 8 -and
+        [double]$p7SelRes.Suite['peakSingleCoreMhz'] -eq 5945.2 -and
+        [int]$p7SelRes.Suite['peakSingleCoreIndex'] -eq 9 -and
+        [double]$p7SelRes.Suite['loadVidV'] -eq 1.185 -and
+        [double]$p7SelRes.Suite['loadVidDeltaMv'] -eq -60.0
+    ) "USB Parity #3: Phase 7 Cool-First 1T selects top-CPPC core C8 (tie-break higher CCD), probes secondary candidates [C9,C12] before hot All-Core, fixes yC-1T to C8, and records peakSingleCoreMhz=5945.2, loadVidV=1.185, loadVidDeltaMv=-60.0 mV"
+
+    # 21. USB Parity Port: Phase 5 Dual-CCD bisect (16 -> 8 -> 4 -> 2 -> 1), FailedSubtest BKT replay first with -ShortBisectFloor, single-core isolation
+    $ccdGrpAst  = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-CcdCoreGroups' }, $true)
+    $splitBisAst = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Split-Phase5BisectHalves' }, $true)
+    $resHistAst = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-Phase5BisectResolvedCrashHistory' }, $true)
+    $bisectAst  = $orchAst330.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Phase5BinaryBisect' }, $true)
+    $bisectTestScript = @"
+Set-StrictMode -Version Latest
+`$cfg = `$args[0]
+`$Simulate = `$true
+`$script:BisectProbes = [System.Collections.Generic.List[object]]::new()
+`$script:BackoffCalls = [System.Collections.Generic.List[object]]::new()
+function Test-StopRequested { return `$false }
+function Save-State { param(`$State) }
+function Update-RunProgress { param(`$State, `$ActiveStageLabel) }
+function Begin-GuardedTest { param(`$State, `$Phase, `$TestName, `$TargetCore = `$null, `$CandidateOffset = `$null, `$OffsetMap = `$null, `$StageCanonicalIdx = -1) }
+function End-GuardedTest { param(`$State) }
+function Get-ApicToCoreMap { param(`$State) return @{} }
+function Get-EffectiveMaxTempC { param(`$State) return 90.0 }
+function Get-FmaxHandoffConfig { param(`$State = `$null) return [PSCustomObject]@{ Enabled = `$false; ClampMhz = 0; OriginalFmaxMhz = 0 } }
+function New-FmaxSoftLandingHook { param(`$State) return `$null }
+function Release-FmaxHandoffClampSafe { param(`$State = `$null) }
+function Start-C0WarmHandoffScope { param(`$Config, [int[]]`$Cores = @(), [switch]`$AllCores, [int]`$MaxSec = 0) return `$null }
+function Stop-C0WarmHandoffScope { param(`$Scope) }
+function Format-CoMapString { param(`$Map) return 'bisect' }
+function Write-RunEvent { param(`$Config, `$Phase, `$EventType, `$Level = 'INFO', `$Message = '', `$Data = `$null) }
+function Set-SmuCoMap { param(`$Config, `$OffsetMap, [int]`$ClampFmaxMhz = 0) return @{ ok = `$true } }
+function Reset-SmuCo { param(`$Config, [int]`$ClampFmaxMhz = 0, [int]`$RestoreFmaxMhz = 0) return @{ ok = `$true } }
+function Invoke-YCruncherStress {
+    param(`$Config, [int[]]`$TargetCores, [int]`$DurationSec, `$BinaryProfile, [string[]]`$Tests, `$MemoryMB, `$ThreadsPerCore, `$PhysicalCores, `$ApicToCoreMap, `$EffectiveMaxTempC, `$Phase, `$CoMapStr, `$IsCombined, [switch]`$UseFmaxSoftLanding, `$BeforeProcessTerminate = `$null, `$C0HandoffScope = `$null, [switch]`$ShortBisectFloor)
+    `$script:BisectProbes.Add([PSCustomObject]@{ Cores = @(`$TargetCores); FirstTest = `$Tests[0]; ShortFloor = [bool]`$ShortBisectFloor; Bin = `$BinaryProfile })
+    `$hasCulprit = (`$TargetCores -contains 11)
+    return [PSCustomObject]@{ Passed = (-not `$hasCulprit); Status = if (`$hasCulprit) { 'CALC_ERROR' } else { 'PASS' }; Reason = if (`$hasCulprit) { 'BKT error' } else { '' }; OffendingCore = -1; FailedSubtest = if (`$hasCulprit) { 'BKT' } else { '' } }
+}
+function Record-FailureAndBackoff {
+    param(`$State, `$Phase, `$Reason, `$ErrorType, `$TargetCore = `$null, `$CandidateOffset = `$null, `$AttributedCore = -1, `$FailedStageIdx = -1, `$TestName = '', `$CandidateCores = @())
+    `$script:BackoffCalls.Add([PSCustomObject]@{ TargetCore = `$TargetCore; AttributedCore = `$AttributedCore; ErrorType = `$ErrorType })
+}
+$($ccdGrpAst.Extent.Text)
+$($splitBisAst.Extent.Text)
+$($resHistAst.Extent.Text)
+$($bisectAst.Extent.Text)
+
+`$cMap16 = [ordered]@{}
+`$coMap16 = [ordered]@{}
+for (`$i = 0; `$i -lt 16; `$i++) {
+    `$ccd = if (`$i -lt 8) { 0 } else { 1 }
+    `$rk = if (`$ccd -eq 1) { 236 - (`$i - 8) } else { 200 - `$i }
+    `$cMap16["`$i"] = @{ logicalCore = `$i; ccd = `$ccd; cppcPerfRank = `$rk; combinedCandidate = -30 }
+    `$coMap16["`$i"] = -30
+}
+`$stBis = @{
+    hardware = @{ physicalCores = 16; threadsPerCore = 2 }
+    cores = `$cMap16
+    crashHistory = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = `$null; offset = -30; reason = 'Unattributed all-core crash' } )
+    combined = @{
+        bisect = [ordered]@{
+            active = `$true; candidates = @(0..15); workloadKind = 'YC'; binaryProfile = 'Auto'; p95Preset = 'Blend_AllCore'
+            failedSubtest = 'BKT'; sourceTestName = 'Combined-AllCore-yCruncher'; sourceStageIdx = 0
+            fromHardCrash = `$true; narrowedFromPool = `$false; coMap = `$coMap16; stepsCompleted = 0
+        }
+    }
+}
+`$resBis = Invoke-Phase5BinaryBisect -State `$stBis
+return [PSCustomObject]@{ Res = `$resBis; Probes = `$script:BisectProbes.ToArray(); Backoffs = `$script:BackoffCalls.ToArray(); BisectCleared = (`$null -eq `$stBis.combined['bisect']); ResolvedCore = `$stBis.crashHistory[0]['resolvedByBisectCore'] }
+"@
+    $bisOut = & ([scriptblock]::Create($bisectTestScript)) $cfgExpress
+    $allShortFloor = (@($bisOut.Probes | Where-Object { -not $_.ShortFloor }).Count -eq 0)
+    $allBktFirst = (@($bisOut.Probes | Where-Object { $_.FirstTest -ne 'BKT' }).Count -eq 0)
+    $firstHalfWasCcd1 = ($bisOut.Probes.Count -gt 0 -and $bisOut.Probes[0].Cores.Count -eq 8 -and $bisOut.Probes[0].Cores[0] -eq 8 -and $bisOut.Probes[0].Cores[7] -eq 15)
+    Assert-True (
+        $bisOut.Res.Handled -and $bisOut.Res.CulpritCore -eq 11 -and $bisOut.BisectCleared -and
+        $firstHalfWasCcd1 -and $allShortFloor -and $allBktFirst -and
+        $bisOut.Backoffs.Count -eq 1 -and [int]$bisOut.Backoffs[0].TargetCore -eq 11 -and
+        [int]$bisOut.ResolvedCore -eq 11
+    ) "USB Parity #4: Phase 5 binary bisect splits Dual-CCD on CCD1 boundary first (16->8->4->2->1), replays FailedSubtest 'BKT' first with -ShortBisectFloor, isolates Core 11 cleanly, and annotates resolvedByBisectCore=11"
+
+    # 22. USB Parity Port: Get-CurveShaperPerCoreCeilingCap folds phase5UnattributedFailCeiling into EffectiveMaxNegMed while preserving attributed rotation cap_9950x3d
+    $medCores30 = [ordered]@{}
+    for ($ci = 0; $ci -lt 16; $ci++) { $medCores30["$ci"] = @{ finalRecommendedCo = -30; failedOffsets = @() } }
+    $medUnattrMinus37 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = -37; reason = 'Unattributed all-core crash' } )
+    $medUnattrMinus32 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = -32; reason = 'Tight unattributed all-core crash' } )
+    $medResolvedBisect = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = $null; offset = -32; resolvedByBisectCore = 8; reason = 'Resolved by bisect' } )
+    $medAttrCore8 = @( @{ phase = 'Phase5_CombinedValidation'; type = 'HARD_CRASH'; core = 8; offset = -31; reason = 'Combined-Rotate-Core8' } )
+
+    $capMed37 = Get-CurveShaperPerCoreCeilingCap -Cores $medCores30 -SafetyBufferCo 3 -Ccds 2 -CrashHistory $medUnattrMinus37 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+    $capMed32 = Get-CurveShaperPerCoreCeilingCap -Cores $medCores30 -SafetyBufferCo 3 -Ccds 2 -CrashHistory $medUnattrMinus32 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+    $capMedRes = Get-CurveShaperPerCoreCeilingCap -Cores $medCores30 -SafetyBufferCo 3 -Ccds 2 -CrashHistory $medResolvedBisect -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+    $capMedAttr = Get-CurveShaperPerCoreCeilingCap -Cores $medCores30 -SafetyBufferCo 3 -Ccds 2 -CrashHistory $medAttrCore8 -CurveShaperSafetyBackoff 3 -CurveShaperStepSize 3
+
+    Assert-True (
+        [int]$capMed37.Phase5UnattributedFailCeiling -eq -37 -and $capMed37.EffectiveMaxNegMed -eq -6 -and
+        [int]$capMed32.Phase5UnattributedFailCeiling -eq -32 -and $capMed32.EffectiveMaxNegMed -eq 0 -and
+        ($null -eq $capMedRes.Phase5UnattributedFailCeiling) -and $capMedRes.EffectiveMaxNegMed -eq -10 -and
+        ($null -eq $capMedAttr.Phase5UnattributedFailCeiling) -and $capMedAttr.EffectiveMaxNegMed -eq -10
+    ) "USB Parity #5: Get-CurveShaperPerCoreCeilingCap folds unattributed Phase 5 ceiling into EffectiveMaxNegMed (-37->-6, -32->0) while keeping attributed/bisect-resolved crashes governed by absEffectiveCoCapMed (-10)"
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue

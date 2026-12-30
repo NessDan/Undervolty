@@ -259,7 +259,8 @@ function Start-HoldC0WorkerProcess {
         [Parameter(Mandatory)][string]$ExitEventName,
         [Parameter(Mandatory)][string]$ReadyEventName,
         [Parameter(Mandatory)][System.Threading.EventWaitHandle]$ReadyEvent,
-        [int]$MaxSec = 180,
+        [Alias('MaxSeconds')]
+        [int]$MaxSec = 0,
         [int]$ReadyTimeoutMs = 800
     )
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -308,7 +309,8 @@ function Start-C0WarmHandoffScope {
         [Parameter(Mandatory)]$Config,
         [int[]]$Cores = @(),
         [switch]$AllCores,
-        [int]$MaxSec = 180
+        [Alias('MaxSeconds')]
+        [int]$MaxSec = 0
     )
     $cfgSafety = Get-Prop $Config 'Safety' $null
     $enabled = [bool](Get-Prop $cfgSafety 'c0WarmHandoffEnabled' $true)
@@ -319,7 +321,7 @@ function Start-C0WarmHandoffScope {
     } else {
         (@($Cores | ForEach-Object { [int]$_ } | Select-Object -Unique | Sort-Object) -join ',')
     }
-    $effMaxSec = [Math]::Max(1, [Math]::Min(180, $MaxSec))
+    $effMaxSec = if ($MaxSec -le 0) { 0 } else { [Math]::Max(1, [Math]::Min(600, $MaxSec)) }
     $guid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 
     if (Test-SmuSimulationActive) {
@@ -685,6 +687,7 @@ function Get-SmuInfo {
                 ccds           = $s.Ccds
                 ccxs           = $s.Ccds
                 coresPerCcx    = 8
+                topologySource = 'smn_fuses+x2apic'
                 coreDisableMap = @('0x50')
             }
             pbo = [PSCustomObject]@{

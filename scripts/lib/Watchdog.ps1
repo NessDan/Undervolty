@@ -1217,16 +1217,27 @@ function Get-CurveShaperPerCoreCeilingCap {
     $p5NegFailOffsets = [System.Collections.Generic.List[int]]::new()
     $p5UnattributedNegFailOffsets = [System.Collections.Generic.List[int]]::new()
     $p5AllCoreNegFailOffsets = [System.Collections.Generic.List[int]]::new()
+    $anyNonNegativeUnattrP5Fail = $false
     if ($hadP5Failure) {
         foreach ($ce in $p5CrashEntries) {
+            $ceCoreRawP5 = Get-Prop $ce 'core' $null
+            $hasKnownCoreP5 = ($null -ne $ceCoreRawP5) -and $finalCoByCore.ContainsKey([int]$ceCoreRawP5)
+            if (-not $hasKnownCoreP5) {
+                # Skip pre-bisect / intermediate bisect Phase 5 entries already resolved to a single culprit core
+                $resolvedBisectCore = Get-Prop $ce 'resolvedByBisectCore' $null
+                if ($null -ne $resolvedBisectCore -and $finalCoByCore.ContainsKey([int]$resolvedBisectCore)) {
+                    continue
+                }
+            }
             $ceOff = Get-Prop $ce 'offset' $null
             if ($null -ne $ceOff -and [int]$ceOff -ge 0) {
                 $anyNonNegativeFailedOffset = $true
+                if (-not $hasKnownCoreP5) {
+                    $anyNonNegativeUnattrP5Fail = $true
+                }
             }
             elseif ($null -ne $ceOff -and [int]$ceOff -lt 0) {
                 $p5NegFailOffsets.Add([int]$ceOff)
-                $ceCoreRawP5 = Get-Prop $ce 'core' $null
-                $hasKnownCoreP5 = ($null -ne $ceCoreRawP5) -and $finalCoByCore.ContainsKey([int]$ceCoreRawP5)
                 if (-not $hasKnownCoreP5) {
                     $p5UnattributedNegFailOffsets.Add([int]$ceOff)
                 }
@@ -1354,32 +1365,42 @@ function Get-CurveShaperPerCoreCeilingCap {
 
     # Medium Frequency (Med / High Temp, Low Temp = 0) polish ceiling:
     # Mid-frequency operates well below single-core +200 MHz peak boost walls and high-frequency all-core peaks,
-    # so it stays available even when High/Max are capped to 0 by the per-core ceiling invariant.
-    # Bounded by absEffectiveCoCapMed (-40 Dual-CCD / -42 Single-CCD) and validated live by Band 0 stress + sync cliff;
-    # disabled when any core requires non-negative CO (>= 0, e.g. aggressive eCLK).
-    $effectiveMaxNegMed = if ($anyNonNegativeFinalCo -or (-not $hasAnyCore)) {
+    # so attributed single-core rotation crashes (core != null) remain governed by absEffectiveCoCapMed.
+    # When Phase 5 had an UNATTRIBUTED all-core failure (core == null), fold phase5UnattributedFailCeiling into
+    # effectiveMaxNegMed so Med-Freq never over-drives an unattributed shared-rail ceiling!
+    # Disabled when any core requires non-negative CO (>= 0) or an unattributed Phase 5 failure occurred at >= 0.
+    $p5MedHeadroom = if ($null -ne $phase5UnattributedFailCeiling) {
+        $p5MedProbeCap = ([int]$phase5UnattributedFailCeiling + 1) - $minFinalCo
+        $p5MedFinalCap = ([int]$phase5UnattributedFailCeiling + $safeBuf + 1 - $csBackoff) - $minFinalCo
+        [Math]::Min(0, [Math]::Max($p5MedProbeCap, $p5MedFinalCap))
+    } else {
+        $ConfigMaxNegMed
+    }
+    $effectiveMaxNegMed = if ($anyNonNegativeFinalCo -or (-not $hasAnyCore) -or $anyNonNegativeUnattrP5Fail) {
         0
     } else {
         $absMedHeadroom = [Math]::Min(0, $absEffectiveCoCapMed - $minFinalCo)
-        $medCap = [Math]::Min(0, [Math]::Max($ConfigMaxNegMed, $absMedHeadroom))
+        $tightMedCap = [Math]::Min(0, [Math]::Max($absMedHeadroom, $p5MedHeadroom))
+        $medCap = [Math]::Min(0, [Math]::Max($ConfigMaxNegMed, $tightMedCap))
         & $normalizeZeroYield $medCap
     }
 
     return [PSCustomObject]@{
-        MinFinalCo               = [int]$minFinalCo
-        AbsEffectiveCoCapHighMax = [int]$absEffectiveCoCapHighMax
-        AbsEffectiveCoCapMed     = [int]$absEffectiveCoCapMed
-        Phase5FailCeiling        = $phase5FailCeiling
-        Phase5AllCoreFailCeiling = $phase5AllCoreFailCeiling
-        LimitingCore             = $limitingCore
-        LimitingMaxFailed        = $limitingMaxFailed
-        LimitingFinalCo          = $limitingFinalCo
-        LimitingSafeFloor        = $limitingSafeFloor
-        PerCoreHighMaxCap        = [int]$perCoreHighMaxCap
-        MaxBoostWallCapped       = [bool]$maxBoostWallCapped
-        EffectiveMaxNegMed       = [int]$effectiveMaxNegMed
-        EffectiveMaxNegHigh      = [int]$effectiveMaxNegHigh
-        EffectiveMaxNegMax       = [int]$effectiveMaxNegMax
+        MinFinalCo                    = [int]$minFinalCo
+        AbsEffectiveCoCapHighMax      = [int]$absEffectiveCoCapHighMax
+        AbsEffectiveCoCapMed          = [int]$absEffectiveCoCapMed
+        Phase5FailCeiling             = $phase5FailCeiling
+        Phase5UnattributedFailCeiling = $phase5UnattributedFailCeiling
+        Phase5AllCoreFailCeiling      = $phase5AllCoreFailCeiling
+        LimitingCore                  = $limitingCore
+        LimitingMaxFailed             = $limitingMaxFailed
+        LimitingFinalCo               = $limitingFinalCo
+        LimitingSafeFloor             = $limitingSafeFloor
+        PerCoreHighMaxCap             = [int]$perCoreHighMaxCap
+        MaxBoostWallCapped            = [bool]$maxBoostWallCapped
+        EffectiveMaxNegMed            = [int]$effectiveMaxNegMed
+        EffectiveMaxNegHigh           = [int]$effectiveMaxNegHigh
+        EffectiveMaxNegMax            = [int]$effectiveMaxNegMax
     }
 }
 

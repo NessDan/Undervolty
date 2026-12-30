@@ -2158,6 +2158,7 @@ function New-InitialState {
             lastFailedStageIdx      = -1
             priorityPartialKey      = ''
             multiCrashReliefApplied = $false
+            bisect                  = $null
         }
         curveShaper        = [ordered]@{
             supported               = [bool]$curveShaperObj['supported']
@@ -3518,14 +3519,146 @@ function Resolve-InterruptedTest {
         if ($actTestName -match '^Combined-Partial-([\d_]+)$') {
             $partialSubset = [int[]]@($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
         }
-        Record-FailureAndBackoff -State $State -Phase $act.phase -Reason $reason -ErrorType 'HARD_CRASH' `
-            -TargetCore (Get-Prop $act 'targetCore' $null) `
-            -CandidateOffset (Get-Prop $act 'candidateOffset' $null) `
-            -AttributedCore $forensics.AttributedCore `
-            -FailedStageIdx $failedStageIdx `
-            -TestName $actTestName `
-            -CandidateCores $partialSubset `
-            -PreserveStageOrder:$isCanaryTest
+        $bisectSubset = [int[]]@()
+        if ($actTestName -match '^Combined-Bisect-([\d_]+)$') {
+            $bisectSubset = [int[]]@($Matches[1] -split '_' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+        }
+
+        # Reboot-persistent Phase 5 binary bisect crash recovery (16 -> 8 -> 4 -> 2 -> 1 without penalizing innocent cores!)
+        $handledByBisect = $false
+        if (([string](Get-Prop $act 'phase' '')) -eq 'Phase5_CombinedValidation') {
+            $physP5Rec = [int]$State.hardware.physicalCores
+            $combP5Rec = Get-Prop $State 'combined' $null
+            if ($null -eq $combP5Rec -or (-not ($combP5Rec -is [System.Collections.IDictionary]))) {
+                $combP5Rec = [ordered]@{ stageIdx = 0; rotateCoreIdx = 0; rounds = 0; done = $false; bisect = $null }
+                $State['combined'] = $combP5Rec
+            }
+            $existingBisect = Get-Prop $combP5Rec 'bisect' $null
+            $actOffMap = Get-Prop $act 'offsetMap' $null
+            $coMapRec = [ordered]@{}
+            for ($ciBr = 0; $ciBr -lt $physP5Rec; $ciBr++) {
+                $mvRaw = if ($null -ne $actOffMap) { Get-Prop $actOffMap "$ciBr" $null } else { $null }
+                $coMapRec["$ciBr"] = if ($null -ne $mvRaw) { [int]$mvRaw } else { [int](Get-Prop $State.cores["$ciBr"] 'combinedCandidate' 0) }
+            }
+
+            if (@($bisectSubset).Count -gt 0) {
+                if ($forensics.AttributedCore -ge 0 -or @($bisectSubset).Count -eq 1) {
+                    $isoCore = if ($forensics.AttributedCore -ge 0) { [int]$forensics.AttributedCore } else { [int]$bisectSubset[0] }
+                    $isoOff = if ($coMapRec.Contains("$isoCore")) { [int]$coMapRec["$isoCore"] } else { $null }
+                    $combP5Rec['bisect'] = $null
+                    Set-Phase5BisectResolvedCrashHistory -State $State -CulpritCore $isoCore
+                    Record-FailureAndBackoff -State $State -Phase $act.phase -Reason "$reason [bisect isolated Core $isoCore]" -ErrorType 'HARD_CRASH' `
+                        -TargetCore $isoCore -CandidateOffset $isoOff -AttributedCore $isoCore `
+                        -FailedStageIdx $failedStageIdx -TestName $actTestName -CandidateCores @($isoCore)
+                    $handledByBisect = $true
+                }
+                else {
+                    # Intermediate bisect hard crash on subset ($bisectSubset.Count > 1): check anti-bootloop before narrowing
+                    $prevSameBisectCrash = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
+                        $null -ne $_ -and
+                        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
+                        ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' -and
+                        ([string](Get-Prop $_ 'reason' '')) -match ([regex]::Escape($actTestName))
+                    }).Count
+                    if ($prevSameBisectCrash -lt 1) {
+                        $minSubCo = [int](($bisectSubset | ForEach-Object { [int]$coMapRec["$_"] } | Measure-Object -Minimum).Minimum)
+                        $histBis = [System.Collections.Generic.List[object]]::new()
+                        foreach ($hi in @(Get-Prop $State 'crashHistory' @())) { $histBis.Add($hi) }
+                        $histBis.Add([ordered]@{
+                            timestampUtc = [DateTime]::UtcNow.ToString('O')
+                            phase        = 'Phase5_CombinedValidation'
+                            type         = 'HARD_CRASH'
+                            core         = $null
+                            offset       = $minSubCo
+                            reason       = $reason
+                            subsetCores  = @($bisectSubset)
+                        })
+                        $State['crashHistory'] = $histBis.ToArray()
+                        $combP5Rec['hardCrashes'] = [int](Get-Prop $combP5Rec 'hardCrashes' 0) + 1
+                        $combP5Rec['bisect'] = [ordered]@{
+                            active           = $true
+                            candidates       = [int[]]@($bisectSubset)
+                            workloadKind     = [string](Get-Prop $existingBisect 'workloadKind' 'YC')
+                            binaryProfile    = [string](Get-Prop $existingBisect 'binaryProfile' 'Auto')
+                            p95Preset        = [string](Get-Prop $existingBisect 'p95Preset' 'Blend_AllCore')
+                            failedSubtest    = [string](Get-Prop $existingBisect 'failedSubtest' '')
+                            sourceTestName   = [string](Get-Prop $existingBisect 'sourceTestName' $actTestName)
+                            sourceStageIdx   = [int](Get-Prop $existingBisect 'sourceStageIdx' $failedStageIdx)
+                            fromHardCrash    = $true
+                            narrowedFromPool = $true
+                            coMap            = $coMapRec
+                            stepsCompleted   = [int](Get-Prop $existingBisect 'stepsCompleted' 0) + 1
+                        }
+                        Save-State -State $State
+                        Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BISECT_CRASH_NARROW' -Level 'WARN' `
+                            -Message "Hard crash during $actTestName -> narrowed reboot-persistent Phase 5 bisect to [$($bisectSubset -join ',')] ($($bisectSubset.Count) cores) without penalizing innocent cores."
+                        $handledByBisect = $true
+                    }
+                    else {
+                        $combP5Rec['bisect'] = $null
+                        $partialSubset = $bisectSubset
+                    }
+                }
+            }
+            elseif ($forensics.AttributedCore -lt 0 -and ($actTestName -match '^Combined-(AllCore-(yCruncher|Prime95)|Partial-([\d_]+))$')) {
+                $initScope = if (@($partialSubset).Count -gt 0) { [int[]]@($partialSubset) } else { [int[]]@(0..($physP5Rec - 1)) }
+                if (@($initScope).Count -ge 4) {
+                    $prevSameInitCrash = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
+                        $null -ne $_ -and
+                        ([string](Get-Prop $_ 'phase' '')) -eq 'Phase5_CombinedValidation' -and
+                        ([string](Get-Prop $_ 'type' '')) -ieq 'HARD_CRASH' -and
+                        ([string](Get-Prop $_ 'reason' '')) -match ([regex]::Escape($actTestName))
+                    }).Count
+                    if ($prevSameInitCrash -lt 1) {
+                        $minInitCo = [int](($initScope | ForEach-Object { [int]$coMapRec["$_"] } | Measure-Object -Minimum).Minimum)
+                        $histBis0 = [System.Collections.Generic.List[object]]::new()
+                        foreach ($hi in @(Get-Prop $State 'crashHistory' @())) { $histBis0.Add($hi) }
+                        $histBis0.Add([ordered]@{
+                            timestampUtc = [DateTime]::UtcNow.ToString('O')
+                            phase        = 'Phase5_CombinedValidation'
+                            type         = 'HARD_CRASH'
+                            core         = $null
+                            offset       = $minInitCo
+                            reason       = $reason
+                            subsetCores  = @($initScope)
+                        })
+                        $State['crashHistory'] = $histBis0.ToArray()
+                        $combP5Rec['hardCrashes'] = [int](Get-Prop $combP5Rec 'hardCrashes' 0) + 1
+                        $wlKindInit = if ($actTestName -match 'Prime95') { 'P95' } else { 'YC' }
+                        $binProfInit = if ($actTestName -match '^Combined-Partial-' -and $initScope.Count -lt ([int][Math]::Floor($physP5Rec / 2.0))) { 'Kagari' } else { 'Auto' }
+                        $combP5Rec['bisect'] = [ordered]@{
+                            active           = $true
+                            candidates       = [int[]]@($initScope)
+                            workloadKind     = $wlKindInit
+                            binaryProfile    = $binProfInit
+                            p95Preset        = 'Blend_AllCore'
+                            failedSubtest    = ''
+                            sourceTestName   = $actTestName
+                            sourceStageIdx   = $failedStageIdx
+                            fromHardCrash    = $true
+                            narrowedFromPool = (@($partialSubset).Count -gt 0)
+                            coMap            = $coMapRec
+                            stepsCompleted   = 0
+                        }
+                        Save-State -State $State
+                        Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BISECT_ARMED' -Level 'WARN' `
+                            -Message "Unattributed hard crash during $actTestName -> armed reboot-persistent Phase 5 binary bisect across [$($initScope -join ',')] ($($initScope.Count) cores)."
+                        $handledByBisect = $true
+                    }
+                }
+            }
+        }
+
+        if (-not $handledByBisect) {
+            Record-FailureAndBackoff -State $State -Phase $act.phase -Reason $reason -ErrorType 'HARD_CRASH' `
+                -TargetCore (Get-Prop $act 'targetCore' $null) `
+                -CandidateOffset (Get-Prop $act 'candidateOffset' $null) `
+                -AttributedCore $forensics.AttributedCore `
+                -FailedStageIdx $failedStageIdx `
+                -TestName $actTestName `
+                -CandidateCores $partialSubset `
+                -PreserveStageOrder:$isCanaryTest
+        }
     }
     else {
         Write-RunEvent -Config $cfg -Phase $act.phase -EventType 'RESUME_INTERRUPTED' -Level 'INFO' `
@@ -3671,6 +3804,109 @@ function Wait-BootGraceCountdown {
 # PHASE IMPLEMENTATIONS
 # ==============================================================================
 
+function Select-TopBoostCore {
+    param([Parameter(Mandatory)]$State)
+    $coresObj = Get-Prop $State 'cores' $null
+    if ($null -eq $coresObj) { return 0 }
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    if ($coresObj -is [System.Collections.IDictionary]) {
+        foreach ($ck in $coresObj.Keys) {
+            $cObj = $coresObj[$ck]
+            if ($null -eq $cObj) { continue }
+            $items.Add([PSCustomObject]@{
+                LogicalCore  = [int](Get-Prop $cObj 'logicalCore' ([int]$ck))
+                Ccd          = [int](Get-Prop $cObj 'ccd' 0)
+                CppcPerfRank = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+            })
+        }
+    }
+    else {
+        foreach ($cObj in @($coresObj)) {
+            if ($null -eq $cObj) { continue }
+            $items.Add([PSCustomObject]@{
+                LogicalCore  = [int](Get-Prop $cObj 'logicalCore' 0)
+                Ccd          = [int](Get-Prop $cObj 'ccd' 0)
+                CppcPerfRank = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+            })
+        }
+    }
+    if ($items.Count -eq 0) { return 0 }
+
+    # Highest cppcPerfRank, tie-break higher CCD (frequency die over V-Cache die), then lower core index
+    $best = @($items | Sort-Object `
+        @{ Expression = { $_.CppcPerfRank }; Descending = $true }, `
+        @{ Expression = { $_.Ccd }; Descending = $true }, `
+        @{ Expression = { $_.LogicalCore }; Descending = $false })[0]
+    return [int]$best.LogicalCore
+}
+
+function Select-PeakBoostCandidateCores {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Nullable[int]]$TopCore = $null
+    )
+    $coresObj = Get-Prop $State 'cores' $null
+    if ($null -eq $coresObj -or (-not ($coresObj -is [System.Collections.IDictionary])) -or $coresObj.Count -le 1) {
+        return [int[]]@()
+    }
+
+    $top = if ($null -ne $TopCore) { [int]$TopCore } else { Select-TopBoostCore -State $State }
+    $topObj = Get-Prop $coresObj "$top" $null
+    if ($null -eq $topObj) { return [int[]]@() }
+
+    $topCcd = [int](Get-Prop $topObj 'ccd' 0)
+    $topCppc = [int](Get-Prop $topObj 'cppcPerfRank' 0)
+
+    $resolveCo = {
+        param($cItem)
+        foreach ($k in @('finalRecommendedCo', 'discoveredFinalCo', 'combinedLimit', 'deepIsolatedLimit')) {
+            $v = Get-Prop $cItem $k $null
+            if ($null -ne $v) { return [int]$v }
+        }
+        return $null
+    }
+
+    $topCo = & $resolveCo $topObj
+    $tiedCands = [System.Collections.Generic.List[object]]::new()
+    $deepCands = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($ck in $coresObj.Keys) {
+        $cObj = $coresObj[$ck]
+        if ($null -eq $cObj) { continue }
+        $ik = [int](Get-Prop $cObj 'logicalCore' ([int]$ck))
+        if ($ik -eq $top -or [int](Get-Prop $cObj 'ccd' 0) -ne $topCcd) { continue }
+        $coVal = & $resolveCo $cObj
+        if ($null -eq $coVal) { continue }
+        $cppcVal = [int](Get-Prop $cObj 'cppcPerfRank' 0)
+        if ($topCppc -gt 0 -and $cppcVal -ge [Math]::Max(1, $topCppc - 2) -and ($null -eq $topCo -or [int]$coVal -lt [int]$topCo)) {
+            $tiedCands.Add([PSCustomObject]@{ Core = $ik; Cppc = $cppcVal; Co = [int]$coVal })
+        }
+        if ($null -eq $topCo -or [int]$coVal -lt [int]$topCo) {
+            $deepCands.Add([PSCustomObject]@{ Core = $ik; Cppc = $cppcVal; Co = [int]$coVal })
+        }
+    }
+
+    $chosen = [System.Collections.Generic.List[int]]::new()
+    if ($tiedCands.Count -gt 0) {
+        $bestTied = @($tiedCands | Sort-Object `
+            @{ Expression = { $_.Cppc }; Descending = $true }, `
+            @{ Expression = { $_.Co }; Descending = $false }, `
+            @{ Expression = { $_.Core }; Descending = $false })[0]
+        $chosen.Add([int]$bestTied.Core)
+    }
+    if ($deepCands.Count -gt 0) {
+        $bestDeep = @($deepCands | Sort-Object `
+            @{ Expression = { $_.Co }; Descending = $false }, `
+            @{ Expression = { $_.Cppc }; Descending = $true }, `
+            @{ Expression = { $_.Core }; Descending = $false })[0]
+        if (-not $chosen.Contains([int]$bestDeep.Core)) {
+            $chosen.Add([int]$bestDeep.Core)
+        }
+    }
+    return [int[]]@($chosen | Select-Object -First 2)
+}
+
 function Invoke-VerificationBenchmarkSuite {
     param(
         [Parameter(Mandatory)][hashtable]$State,
@@ -3684,6 +3920,8 @@ function Invoke-VerificationBenchmarkSuite {
     $physCores = [int]$State.hardware.physicalCores
     $tpc = [int](Get-Prop $State.hardware 'threadsPerCore' 2)
     $benchPhase = [string](Get-Prop $State 'currentPhase' 'Phase7_FinalBenchmarkAndReport')
+    $topCore = Select-TopBoostCore -State $State
+    $peakCandCores = @(Select-PeakBoostCandidateCores -State $State -TopCore $topCore)
 
     $curSessionId = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 1 }
     $isInteractiveDesktop = ($curSessionId -gt 0) -and [Environment]::UserInteractive
@@ -3699,10 +3937,11 @@ function Invoke-VerificationBenchmarkSuite {
     }
     $runCinebench = ($wantCinebench -and $cbInstalled -and $effCbRepeats -gt 0)
 
+    $pkNote = if ($peakCandCores.Count -gt 0) { " + candidates [$($peakCandCores -join ',')]" } else { '' }
     $suiteDesc = if ($runCinebench -and ($Simulate -or $isInteractiveDesktop)) {
-        "All-Core MicroBench (${AllCoreBenchSec}s), y-cruncher MC/1T, per-core MicroBench, + Cinebench 2024 x$effCbRepeats"
+        "Cool-First 1T (Core $topCore$pkNote) -> All-Core MicroBench (${AllCoreBenchSec}s), y-cruncher 1T/MC, + Cinebench 2024 x$effCbRepeats"
     } else {
-        "All-Core MicroBench (${AllCoreBenchSec}s), y-cruncher MC/1T, + per-core MicroBench (fast built-in suite)"
+        "Cool-First 1T (Core $topCore$pkNote) -> All-Core MicroBench (${AllCoreBenchSec}s) & y-cruncher 1T/MC (fast built-in suite)"
     }
     Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_START' `
         -Message "Running $Label benchmark suite ($suiteDesc)..."
@@ -3712,66 +3951,83 @@ function Invoke-VerificationBenchmarkSuite {
             -Message "Cinebench 2024 not found at '$cbExePath'; skipping Cinebench cleanly and using built-in benchmark suite."
     }
 
-    # 1. Fast Built-In All-Core Multi-Core Benchmark (SmuCtl bench --all-cores)
-    $allCore = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $AllCoreBenchSec
-    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
-        -Message "$Label All-Core MicroBench = $($allCore.TotalScoreOpsPerSec) ops/s (peak $($allCore.PeakTempC)C, checksum=$($allCore.ChecksumValid))"
+    # 1. COOL-FIRST 1T Single-Core MicroBench & y-cruncher 50m (BEFORE hot All-Core loads!)
+    #    Probe top-CPPC boost core first while die is coldest, then tied-#1 / deepest-CO secondary candidates on top_ccd, then remaining cores.
+    if (-not $Simulate) {
+        Start-Sleep -Seconds 3
+    }
+    $coreBenchOrder = [System.Collections.Generic.List[int]]::new()
+    $coreBenchOrder.Add($topCore)
+    foreach ($pcCand in $peakCandCores) {
+        if (-not $coreBenchOrder.Contains([int]$pcCand)) { $coreBenchOrder.Add([int]$pcCand) }
+    }
+    for ($c = 0; $c -lt $physCores; $c++) {
+        if (-not $coreBenchOrder.Contains($c)) { $coreBenchOrder.Add($c) }
+    }
 
-    # 2. Optional Cinebench 2024 Multi & Single (ONLY when enabled AND installed/simulated; immediately skips Session 0 / idle stalls with zero retries)
+    $perCore = [ordered]@{}
+    $peakSingleCoreMhz = 0.0
+    $peakSingleCoreIndex = $topCore
+    foreach ($c in $coreBenchOrder) {
+        $mb = Invoke-PerCoreMicroBench -Config $cfg -Core $c -DurationSec $MicroBenchSec
+        $mbPeakEff = [Math]::Round([Math]::Max([double](Get-Prop $mb 'PeakEffectiveMhz' 0.0), [double](Get-Prop $mb 'EffectiveMhz' 0.0)), 1)
+        $mbLoadVid = Get-Prop $mb 'LoadVidV' $null
+        $perCore["$c"] = [ordered]@{
+            core             = $c
+            scoreOpsPerSec   = $mb.ScoreOpsPerSec
+            reportedMhz      = $mb.ReportedMhz
+            effectiveMhz     = $mb.EffectiveMhz
+            peakEffectiveMhz = $mbPeakEff
+            stretchRatio     = $mb.StretchRatio
+            tctlC            = $mb.TctlC
+            loadVidV         = $mbLoadVid
+        }
+        if ($mbPeakEff -gt $peakSingleCoreMhz) {
+            $peakSingleCoreMhz = $mbPeakEff
+            $peakSingleCoreIndex = $c
+        }
+    }
+
+    $ycSc = Invoke-YCruncherBench -Config $cfg -Digits 50m -SingleCore -Core $topCore -ThreadsPerCore $tpc
+    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
+        -Message "$Label Cool-First 1T (Core $topCore) = $($perCore["$topCore"].scoreOpsPerSec) ops/s | Peak 1T=${peakSingleCoreMhz} MHz (Core $peakSingleCoreIndex) | yC-50m-1T=$($ycSc.ComputeTimeSec)s"
+
+    # Brief thermal settle before hot All-Core loads
+    if (-not $Simulate) {
+        Start-Sleep -Milliseconds 1500
+    }
+
+    # 2. Fast Built-In All-Core Multi-Core Benchmark (SmuCtl bench --all-cores) + y-cruncher 250m Multi
+    $allCore = Invoke-AllCoreMicroBench -Config $cfg -DurationSec $AllCoreBenchSec
+    $allCoreLoadVid = Get-Prop $allCore 'LoadVidV' $null
+    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
+        -Message "$Label All-Core MicroBench = $($allCore.TotalScoreOpsPerSec) ops/s (peak $($allCore.PeakTempC)C, loadVid=$(if ($null -ne $allCoreLoadVid) { "${allCoreLoadVid}V" } else { 'n/a' }), checksum=$($allCore.ChecksumValid))"
+    $ycMc = Invoke-YCruncherBench -Config $cfg -Digits 250m -ThreadsPerCore $tpc
+
+    # 3. Optional Cinebench 2024 Single & Multi (ONLY when enabled AND installed/simulated; immediately skips Session 0 / idle stalls with zero retries)
     $cbMultiObj = $null
     $cbSingleObj = $null
     if ($runCinebench) {
         $cbAbortedSuite = $false
-        $mcScores = [System.Collections.Generic.List[double]]::new()
-        $mcPeak = 0.0
-        for ($r = 1; $r -le $effCbRepeats; $r++) {
-            $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
-            if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
-                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
-                    -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
-                $cbAbortedSuite = $true
-                break
-            }
-            if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
-                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
-                    -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
-                $cbAbortedSuite = $true
-                break
-            }
-            if (-not $cb.Ok) {
-                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                    -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
-                $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
-                if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
-                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
-                        -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
-                    $cbAbortedSuite = $true
-                    break
-                }
-                if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
-                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
-                        -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
-                    $cbAbortedSuite = $true
-                    break
-                }
-            }
-            if ($cb.Ok) {
-                $mcScores.Add([double]$cb.Score)
-                if ([double]$cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
-                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
-                    -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
-            }
-            else {
-                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                    -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats retry failed ($(Get-Prop $cb 'Reason' 'no score')); skipping pass."
-            }
-        }
-        $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
-
         $scScores = [System.Collections.Generic.List[double]]::new()
         $scPeak = 0.0
-        if (-not $cbAbortedSuite) {
-            for ($r = 1; $r -le $effCbRepeats; $r++) {
+        for ($r = 1; $r -le $effCbRepeats; $r++) {
+            $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
+            if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                    -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                $cbAbortedSuite = $true
+                break
+            }
+            if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                    -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                $cbAbortedSuite = $true
+                break
+            }
+            if (-not $cb1.Ok) {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
                 $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
                 if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
                     Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
@@ -3785,36 +4041,67 @@ function Invoke-VerificationBenchmarkSuite {
                     $cbAbortedSuite = $true
                     break
                 }
-                if (-not $cb1.Ok) {
-                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats failed ($(Get-Prop $cb1 'Reason' 'no score')); retrying once..."
-                    $cb1 = Invoke-Cinebench2024 -Config $cfg -Mode Single
-                    if ([bool](Get-Prop $cb1 'SkippedSession0' $false)) {
-                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
-                            -Message ([string](Get-Prop $cb1 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
-                        $cbAbortedSuite = $true
-                        break
-                    }
-                    if ([bool](Get-Prop $cb1 'StuckNoCpu' $false)) {
-                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
-                            -Message ([string](Get-Prop $cb1 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
-                        $cbAbortedSuite = $true
-                        break
-                    }
-                }
-                if ($cb1.Ok) {
-                    $scScores.Add([double]$cb1.Score)
-                    if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
-                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
-                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
-                }
-                else {
-                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
-                        -Message "$Label Cinebench 2024 Single $r/$effCbRepeats retry failed ($(Get-Prop $cb1 'Reason' 'no score')); skipping pass."
-                }
+            }
+            if ($cb1.Ok) {
+                $scScores.Add([double]$cb1.Score)
+                if ([double]$cb1.PeakTempC -gt $scPeak) { $scPeak = [double]$cb1.PeakTempC }
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
+                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats = $($cb1.Score) pts (peak $($cb1.PeakTempC)C)"
+            }
+            else {
+                Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                    -Message "$Label Cinebench 2024 Single $r/$effCbRepeats retry failed ($(Get-Prop $cb1 'Reason' 'no score')); skipping pass."
             }
         }
         $scAvg = if ($scScores.Count -gt 0) { [Math]::Round(($scScores | Measure-Object -Average).Average, 1) } else { 0.0 }
+
+        $mcScores = [System.Collections.Generic.List[double]]::new()
+        $mcPeak = 0.0
+        if (-not $cbAbortedSuite) {
+            for ($r = 1; $r -le $effCbRepeats; $r++) {
+                $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
+                if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                        -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                    $cbAbortedSuite = $true
+                    break
+                }
+                if (-not $cb.Ok) {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats failed ($(Get-Prop $cb 'Reason' 'no score')); retrying once..."
+                    $cb = Invoke-Cinebench2024 -Config $cfg -Mode Multi
+                    if ([bool](Get-Prop $cb 'SkippedSession0' $false)) {
+                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_HEADLESS' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb 'Reason' 'Skipped Cinebench 2024 in headless Windows Session 0.'))
+                        $cbAbortedSuite = $true
+                        break
+                    }
+                    if ([bool](Get-Prop $cb 'StuckNoCpu' $false)) {
+                        Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_SKIPPED_IDLE' -Level 'INFO' `
+                            -Message ([string](Get-Prop $cb 'Reason' 'Cinebench 2024 stalled with <2s CPU activity after 45s; skipped without retry.'))
+                        $cbAbortedSuite = $true
+                        break
+                    }
+                }
+                if ($cb.Ok) {
+                    $mcScores.Add([double]$cb.Score)
+                    if ([double]$cb.PeakTempC -gt $mcPeak) { $mcPeak = [double]$cb.PeakTempC }
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_STEP' `
+                        -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats = $($cb.Score) pts (peak $($cb.PeakTempC)C)"
+                }
+                else {
+                    Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_FAIL' -Level 'WARN' `
+                        -Message "$Label Cinebench 2024 Multi $r/$effCbRepeats retry failed ($(Get-Prop $cb 'Reason' 'no score')); skipping pass."
+                }
+            }
+        }
+        $mcAvg = if ($mcScores.Count -gt 0) { [Math]::Round(($mcScores | Measure-Object -Average).Average, 1) } else { 0.0 }
 
         if ($mcAvg -gt 0) {
             $cbMultiObj = [ordered]@{ avgScore = $mcAvg; runs = $mcScores.ToArray(); peakTempC = $mcPeak }
@@ -3824,41 +4111,53 @@ function Invoke-VerificationBenchmarkSuite {
         }
     }
 
-    # 3. y-cruncher Multi (250m sustained ~7s) & Single (50m ~5s)
-    $ycMc = Invoke-YCruncherBench -Config $cfg -Digits 250m -ThreadsPerCore $tpc
-    $ycSc = Invoke-YCruncherBench -Config $cfg -Digits 50m -SingleCore -Core 0 -ThreadsPerCore $tpc
-
-    # 4. Per-Core MicroBench + Effective Clock / Stretch telemetry
-    $perCore = [ordered]@{}
-    for ($c = 0; $c -lt $physCores; $c++) {
-        $mb = Invoke-PerCoreMicroBench -Config $cfg -Core $c -DurationSec $MicroBenchSec
-        $perCore["$c"] = [ordered]@{
-            scoreOpsPerSec = $mb.ScoreOpsPerSec
-            reportedMhz    = $mb.ReportedMhz
-            effectiveMhz   = $mb.EffectiveMhz
-            stretchRatio   = $mb.StretchRatio
-            tctlC          = $mb.TctlC
-        }
+    $curLoadVidV = if ($null -ne $allCoreLoadVid -and [double]$allCoreLoadVid -ge 0.50 -and [double]$allCoreLoadVid -le 1.65) {
+        [Math]::Round([double]$allCoreLoadVid, 3)
+    } else {
+        $topVidRaw = Get-Prop $perCore["$topCore"] 'loadVidV' $null
+        if ($null -ne $topVidRaw -and [double]$topVidRaw -ge 0.50 -and [double]$topVidRaw -le 1.65) { [Math]::Round([double]$topVidRaw, 3) } else { $null }
+    }
+    $baseBenchObj = Get-Prop $State 'baseline' $null
+    $baseLoadVidRaw = if ($null -ne $baseBenchObj) {
+        $bv = Get-Prop $baseBenchObj 'loadVidV' $null
+        if ($null -eq $bv) { $bv = Get-Prop (Get-Prop $baseBenchObj 'allCoreBench' $null) 'loadVidV' $null }
+        $bv
+    } else { $null }
+    $loadVidDeltaMv = if ($null -ne $curLoadVidV -and $null -ne $baseLoadVidRaw -and [double]$baseLoadVidRaw -ge 0.50 -and [double]$baseLoadVidRaw -le 1.65) {
+        [Math]::Round(([double]$curLoadVidV - [double]$baseLoadVidRaw) * 1000.0, 1)
+    } else {
+        $null
     }
 
     $cbSummary = if ($null -ne $cbMultiObj -or $null -ne $cbSingleObj) {
         " | CB24 Multi=$(Get-Prop $cbMultiObj 'avgScore' 0) pts, Single=$(Get-Prop $cbSingleObj 'avgScore' 0) pts"
     } else { '' }
+    $vidSummary = if ($null -ne $curLoadVidV) {
+        if ($null -ne $loadVidDeltaMv) { " | VID=${curLoadVidV}V ($("{0:+0.0;-0.0;0.0}" -f $loadVidDeltaMv) mV)" } else { " | VID=${curLoadVidV}V" }
+    } else { '' }
     Write-RunEvent -Config $cfg -Phase $benchPhase -EventType 'BENCH_DONE' -Level 'SUCCESS' `
-        -Message "$Label results: AllCoreBench=$($allCore.TotalScoreOpsPerSec) ops/s | yC-250m=$($ycMc.ComputeTimeSec)s, yC-50m-1T=$($ycSc.ComputeTimeSec)s$cbSummary"
+        -Message "$Label results: AllCoreBench=$($allCore.TotalScoreOpsPerSec) ops/s | Peak 1T=${peakSingleCoreMhz} MHz (C${peakSingleCoreIndex}) | yC-250m=$($ycMc.ComputeTimeSec)s, yC-50m-1T(C${topCore})=$($ycSc.ComputeTimeSec)s${vidSummary}${cbSummary}"
 
     return [ordered]@{
-        timestampUtc    = [DateTime]::UtcNow.ToString('O')
-        allCoreBench    = [ordered]@{
+        timestampUtc            = [DateTime]::UtcNow.ToString('O')
+        topBoostCore            = $topCore
+        peakBoostCandidateCores = @($peakCandCores)
+        peakSingleCoreMhz       = [Math]::Round($peakSingleCoreMhz, 1)
+        peakSingleCoreIndex     = $peakSingleCoreIndex
+        loadVidV                = $curLoadVidV
+        loadVidDeltaMv          = $loadVidDeltaMv
+        singleCoreBench         = $perCore["$topCore"]
+        allCoreBench            = [ordered]@{
             totalScoreOpsPerSec = [double](Get-Prop $allCore 'TotalScoreOpsPerSec' 0.0)
             peakTempC           = [double](Get-Prop $allCore 'PeakTempC' 0.0)
             perCoreOpsPerSec    = @(Get-Prop $allCore 'PerCoreOpsPerSec' @())
+            loadVidV            = $allCoreLoadVid
         }
-        cinebenchMulti  = $cbMultiObj
-        cinebenchSingle = $cbSingleObj
-        ycruncherMulti  = [ordered]@{ computeTimeSec = ($ycMc.ComputeTimeSec ?? 0); peakTempC = ($ycMc.PeakTempC ?? 0) }
-        ycruncherSingle = [ordered]@{ computeTimeSec = ($ycSc.ComputeTimeSec ?? 0); peakTempC = ($ycSc.PeakTempC ?? 0) }
-        perCoreBench    = $perCore
+        cinebenchMulti          = $cbMultiObj
+        cinebenchSingle         = $cbSingleObj
+        ycruncherMulti          = [ordered]@{ computeTimeSec = ($ycMc.ComputeTimeSec ?? 0); peakTempC = ($ycMc.PeakTempC ?? 0) }
+        ycruncherSingle         = [ordered]@{ core = $topCore; computeTimeSec = ($ycSc.ComputeTimeSec ?? 0); peakTempC = ($ycSc.PeakTempC ?? 0) }
+        perCoreBench            = $perCore
     }
 }
 
@@ -3907,7 +4206,7 @@ function Invoke-Phase0Baseline {
         if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase0_Baseline' }
         Begin-GuardedTest -State $State -Phase 'Phase0_Baseline' -TestName 'Baseline-RamGate-yCruncher' -CandidateOffset 0
         $r1 = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $ycGateSec `
-            -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 2048 `
+            -BinaryProfile Auto -Tests @('VT3', 'N63') -MemoryMB 2048 `
             -ThreadsPerCore $tpc -PhysicalCores $physCores `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
             -Phase 'Phase0_Baseline' -CoMapStr $MapTag -IsCombined $true
@@ -4034,7 +4333,7 @@ function Invoke-Phase1PboEnvelope {
         }
 
         $soak = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $sweepSec `
-            -BinaryProfile Kizuna -Tests @('VT3', 'BKT') -MemoryMB 512 `
+            -BinaryProfile Auto -Tests @('VT3', 'BKT') -MemoryMB 512 `
             -ThreadsPerCore $tpc -PhysicalCores $physCores `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $hardTemp `
             -Phase 'Phase1_PboEnvelope' -CoMapStr 'all:0'
@@ -4185,7 +4484,7 @@ function Invoke-FastSensitivityBattery {
     $bsKagSec = if ($null -ne $bsKagRaw) { [Math]::Max(0, [int]$bsKagRaw) } else { [Math]::Max(8, [int][Math]::Floor($bsKizSec * 0.4)) }
     if ($bsKagSec -gt 0) {
         Release-FmaxHandoffClampSafe -State $State
-        $bsKagTests = if ($bsKagSec -lt 16) { @('VT3') } elseif ($bsKagSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'N63') }
+        $bsKagTests = if ($bsKagSec -lt 16) { @('VT3') } elseif ($bsKagSec -lt 24) { @('VT3', 'BKT') } else { @('VT3', 'BKT', 'BBP') }
         $rKag = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
             -DurationSec $bsKagSec `
             -BinaryProfile Kagari -Tests $bsKagTests -MemoryMB 384 `
@@ -4197,13 +4496,13 @@ function Invoke-FastSensitivityBattery {
         if (-not $rKag.Passed) { return $rKag }
     }
 
-    # 3. y-cruncher Kizuna (AVX-512 — VT3 first so short Express probes never starve VT3!) with C0 warm-handoff & soft-landing teardown
+    # 3. y-cruncher Auto (Komari on Zen 5 / Kizuna on Zen 4 — VT3 & BKT first!) with C0 warm-handoff & soft-landing teardown
     if ($bsKizSec -gt 0) {
         Release-FmaxHandoffClampSafe -State $State
-        $bsKizTests = if ($bsKizSec -lt 16) { @('VT3') } elseif ($bsKizSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
+        $bsKizTests = if ($bsKizSec -lt 16) { @('VT3') } elseif ($bsKizSec -lt 24) { @('VT3', 'BKT') } else { @('VT3', 'BKT', 'N63', 'BBP') }
         $r1 = Invoke-YCruncherStress -Config $cfg -TargetCores @($Core) `
             -DurationSec $bsKizSec `
-            -BinaryProfile Kizuna -Tests $bsKizTests -MemoryMB 384 `
+            -BinaryProfile Auto -Tests $bsKizTests -MemoryMB 384 `
             -ThreadsPerCore $tpc -PhysicalCores $pc `
             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
             -Phase 'Phase2_BinarySearch' -CoMapStr $coStr `
@@ -4704,11 +5003,11 @@ function Invoke-Phase4DeepIsolated {
 
     $kagSec = [int]$cfg.Profile.deepYcruncherKagariSec
     $kizSec = [int]$cfg.Profile.deepYcruncherKizunaSec
-    $kagTests = if ($kagSec -lt 32) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'N63', 'BKT') }
-    $kizTests = if ($kizSec -lt 40) { @('VT3', 'SFTv4') } else { @('VT3', 'SFTv4', 'SNT', 'SVT', 'BKT') }
+    $kagTests = if ($kagSec -lt 32) { @('VT3', 'BKT') } else { @('VT3', 'BKT', 'BBP', 'N63') }
+    $kizTests = if ($kizSec -lt 40) { @('VT3', 'BKT', 'BBP') } else { @('VT3', 'BKT', 'N63', 'BBP', 'SFTv4', 'SNT', 'SVT') }
     $stages = @(
         @{ Idx = 0; Name = 'yCruncher-Kagari-AVX2';   Kind = 'YC';    Bin = 'Kagari'; Tests = $kagTests;  Sec = $kagSec },
-        @{ Idx = 1; Name = 'yCruncher-Kizuna-AVX512'; Kind = 'YC';    Bin = 'Kizuna'; Tests = $kizTests;  Sec = $kizSec },
+        @{ Idx = 1; Name = 'yCruncher-Kizuna-AVX512'; Kind = 'YC';    Bin = 'Auto';   Tests = $kizTests;  Sec = $kizSec },
         @{ Idx = 2; Name = 'Prime95-SSE-Huge';        Kind = 'P95';   Preset = 'SSE_Huge';               Sec = [int]$cfg.Profile.deepPrime95SseSec },
         @{ Idx = 3; Name = 'Prime95-AVX2-Small';      Kind = 'P95';   Preset = 'AVX2_Small';             Sec = [int]$cfg.Profile.deepPrime95Avx2Sec },
         @{ Idx = 4; Name = 'Transient-CState-Pulse';  Kind = 'Pulse';                                    Sec = [int]$cfg.Profile.deepPulseSec }
@@ -4900,7 +5199,7 @@ function Invoke-Phase4DeepIsolated {
                         Set-SmuCoIsolate -Config $cfg -Core $k -Offset $cand -ClampFmaxMhz $fCfg4.ClampMhz | Out-Null
                         $fpRes = switch ($fpSt.Kind) {
                             'YC' {
-                                $fpTests = if ($fpSt.Bin -eq 'Kagari') { @('VT3', 'BBP', 'N63') } else { @('VT3', 'BKT') }
+                                $fpTests = if ($fpSt.Bin -eq 'Kagari') { @('VT3', 'BKT', 'BBP') } else { @('VT3', 'BKT', 'N63', 'BBP') }
                                 Invoke-YCruncherStress -Config $cfg -TargetCores @($k) -DurationSec $fpSec `
                                     -BinaryProfile $fpSt.Bin -Tests $fpTests -MemoryMB 512 `
                                     -ThreadsPerCore $tpc -PhysicalCores $physCores `
@@ -5062,6 +5361,286 @@ function Get-CombinedOffsetMap {
     return $map
 }
 
+function Get-CcdCoreGroups {
+    param(
+        [Parameter(Mandatory)]$State,
+        [int[]]$CoreIds = $null
+    )
+    $coresObj = Get-Prop $State 'cores' $null
+    if ($null -eq $coresObj -or (-not ($coresObj -is [System.Collections.IDictionary]))) { return ,@() }
+    $ids = if ($null -ne $CoreIds -and @($CoreIds).Count -gt 0) {
+        [int[]]@($CoreIds | Where-Object { $coresObj.Contains("$_") } | Select-Object -Unique | Sort-Object)
+    } else {
+        [int[]]@($coresObj.Keys | ForEach-Object { [int]$_ } | Sort-Object)
+    }
+    $byCcd = @{}
+    foreach ($cid in $ids) {
+        $ccdVal = [int](Get-Prop $coresObj["$cid"] 'ccd' 0)
+        if (-not $byCcd.ContainsKey($ccdVal)) { $byCcd[$ccdVal] = [System.Collections.Generic.List[int]]::new() }
+        $byCcd[$ccdVal].Add($cid)
+    }
+    $groups = [System.Collections.Generic.List[object]]::new()
+    foreach ($ccdK in ($byCcd.Keys | Sort-Object)) {
+        $groups.Add([int[]]@($byCcd[$ccdK].ToArray() | Sort-Object))
+    }
+    return ,$groups.ToArray()
+}
+
+function Split-Phase5BisectHalves {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][int[]]$Candidates,
+        [System.Collections.IDictionary]$CoMap = $null
+    )
+    $coresObj = Get-Prop $State 'cores' $null
+    $cands = [int[]]@($Candidates | Where-Object { $null -ne $_ -and ($null -eq $coresObj -or $coresObj.Contains("$_")) } | Select-Object -Unique | Sort-Object)
+    if (@($cands).Count -le 1) {
+        return [PSCustomObject]@{ First = $cands; Second = [int[]]@() }
+    }
+
+    $ccdGroups = Get-CcdCoreGroups -State $State -CoreIds $cands
+    if (@($ccdGroups).Count -ge 2) {
+        $midG = [int][Math]::Floor(@($ccdGroups).Count / 2.0)
+        $leftList = [System.Collections.Generic.List[int]]::new()
+        $rightList = [System.Collections.Generic.List[int]]::new()
+        for ($gi = 0; $gi -lt @($ccdGroups).Count; $gi++) {
+            foreach ($ci in $ccdGroups[$gi]) {
+                if ($gi -lt $midG) { $leftList.Add([int]$ci) } else { $rightList.Add([int]$ci) }
+            }
+        }
+        $left = [int[]]$leftList.ToArray()
+        $right = [int[]]$rightList.ToArray()
+    }
+    else {
+        $mid = [int][Math]::Floor(@($cands).Count / 2.0)
+        $left = [int[]]@($cands[0..($mid - 1)])
+        $right = [int[]]@($cands[$mid..(@($cands).Count - 1)])
+    }
+
+    # Order higher-risk half FIRST: highest max CPPC rank -> deepest CO -> lower first core index
+    $scoreHalf = {
+        param([int[]]$Grp)
+        $maxCppc = 0
+        $minCo = 0
+        $hasCo = $false
+        foreach ($c in $Grp) {
+            if ($null -ne $coresObj -and $coresObj.Contains("$c")) {
+                $rk = [int](Get-Prop $coresObj["$c"] 'cppcPerfRank' 0)
+                if ($rk -gt $maxCppc) { $maxCppc = $rk }
+            }
+            if ($null -ne $CoMap -and $CoMap.Contains("$c")) {
+                $cv = [int]$CoMap["$c"]
+                if ((-not $hasCo) -or $cv -lt $minCo) { $minCo = $cv; $hasCo = $true }
+            }
+        }
+        $firstIdx = if ($Grp.Count -gt 0) { [int]$Grp[0] } else { 999 }
+        return [PSCustomObject]@{ Half = $Grp; NegCppc = -$maxCppc; MinCo = $minCo; FirstIdx = $firstIdx }
+    }
+
+    $ordered = @((& $scoreHalf $left), (& $scoreHalf $right) | Sort-Object NegCppc, MinCo, FirstIdx)
+    return [PSCustomObject]@{
+        First  = [int[]]$ordered[0].Half
+        Second = [int[]]$ordered[1].Half
+    }
+}
+
+function Set-Phase5BisectResolvedCrashHistory {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][int]$CulpritCore
+    )
+    $hist = @(Get-Prop $State 'crashHistory' @())
+    for ($hi = $hist.Count - 1; $hi -ge 0; $hi--) {
+        $ev = $hist[$hi]
+        if ($null -eq $ev) { continue }
+        if (([string](Get-Prop $ev 'phase' '')) -ne 'Phase5_CombinedValidation') { break }
+        if (([string](Get-Prop $ev 'type' '')) -ine 'HARD_CRASH') { continue }
+        $evCore = Get-Prop $ev 'core' $null
+        if ($null -ne $evCore) {
+            if ([int]$evCore -ne $CulpritCore) { break }
+            continue
+        }
+        if ($null -ne (Get-Prop $ev 'resolvedByBisectCore' $null)) { break }
+        if ($ev -is [System.Collections.IDictionary]) {
+            $ev['resolvedByBisectCore'] = $CulpritCore
+        }
+        else {
+            $ev | Add-Member -NotePropertyName 'resolvedByBisectCore' -NotePropertyValue $CulpritCore -Force
+        }
+    }
+}
+
+function Invoke-Phase5BinaryBisect {
+    param([Parameter(Mandatory)][hashtable]$State)
+    $comb = Get-Prop $State 'combined' $null
+    $bisect = if ($null -ne $comb) { Get-Prop $comb 'bisect' $null } else { $null }
+    if ($null -eq $bisect -or (-not [bool](Get-Prop $bisect 'active' $false))) {
+        return [PSCustomObject]@{ Handled = $false; CulpritCore = -1; NarrowedCores = [int[]]@(); Reason = '' }
+    }
+
+    $physCores = [int]$State.hardware.physicalCores
+    $tpc = [int]$State.hardware.threadsPerCore
+    $apicMap = Get-ApicToCoreMap -State $State
+    $effMaxTemp = Get-EffectiveMaxTempC -State $State
+    $fCfgB = Get-FmaxHandoffConfig -State $State
+    $softLandHookB = New-FmaxSoftLandingHook -State $State
+
+    $rawMapB = Get-Prop $bisect 'coMap' $null
+    $bisectMap = @{}
+    for ($ci = 0; $ci -lt $physCores; $ci++) {
+        $vRaw = if ($null -ne $rawMapB) { Get-Prop $rawMapB "$ci" $null } else { $null }
+        $bisectMap["$ci"] = if ($null -ne $vRaw) { [int]$vRaw } else { [int](Get-Prop $State.cores["$ci"] 'combinedCandidate' 0) }
+    }
+    $coStrB = Format-CoMapString -Map $bisectMap
+
+    $current = [int[]]@(@(Get-Prop $bisect 'candidates' @()) | Where-Object { $null -ne $_ -and [int]$_ -ge 0 -and [int]$_ -lt $physCores } | ForEach-Object { [int]$_ } | Select-Object -Unique | Sort-Object)
+    if ($current.Count -eq 0) {
+        $State.combined['bisect'] = $null
+        Save-State -State $State
+        return [PSCustomObject]@{ Handled = $false; CulpritCore = -1; NarrowedCores = [int[]]@(); Reason = 'NO_CANDIDATES' }
+    }
+
+    $wlKind = [string](Get-Prop $bisect 'workloadKind' 'YC')
+    $binProf = [string](Get-Prop $bisect 'binaryProfile' 'Auto')
+    $p95Preset = [string](Get-Prop $bisect 'p95Preset' 'Blend_AllCore')
+    $failedSub = [string](Get-Prop $bisect 'failedSubtest' '')
+    $srcTestName = [string](Get-Prop $bisect 'sourceTestName' 'Combined-AllCore-yCruncher')
+    $srcStageIdx = [int](Get-Prop $bisect 'sourceStageIdx' 0)
+    $fromHard = [bool](Get-Prop $bisect 'fromHardCrash' $false)
+    $narrowedEver = [bool](Get-Prop $bisect 'narrowedFromPool' $false)
+    $probeSec = if ($Simulate) { 8 } elseif ($cfg.ProfileName -eq 'Express') { 12 } elseif ($cfg.ProfileName -eq 'FullWeek') { 24 } else { 18 }
+
+    $culprit = -1
+    $lastFailStatus = if ($fromHard) { 'HARD_CRASH' } else { 'CALC_ERROR' }
+    $lastFailReason = "Phase 5 binary bisect ($srcTestName)"
+
+    while ($current.Count -gt 1) {
+        if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+        $halves = Split-Phase5BisectHalves -State $State -Candidates $current -CoMap $bisectMap
+        $matchedHalf = $null
+
+        foreach ($half in @($halves.First, $halves.Second)) {
+            if ($null -eq $half -or $half.Count -eq 0) { continue }
+            if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
+
+            $halfKey = $half -join '_'
+            $bisectTestName = "Combined-Bisect-$halfKey"
+            $minHalfCo = [int](($half | ForEach-Object { [int]$bisectMap["$_"] } | Measure-Object -Minimum).Minimum)
+            $subTagLog = if (-not [string]::IsNullOrWhiteSpace($failedSub)) { " [$failedSub first]" } else { '' }
+
+            Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Bisecting culprit core [$($half -join ',')] ($($half.Count)C)$subTagLog"
+            Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BISECT_PROBE' `
+                -Message "Phase 5 binary bisect ($wlKind$subTagLog): probing $($half.Count) core(s) [$($half -join ',')] (${probeSec}s, CO=[$coStrB])..."
+
+            Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $bisectTestName `
+                -TargetCore $(if ($half.Count -eq 1) { $half[0] } else { $null }) `
+                -CandidateOffset $minHalfCo -OffsetMap $bisectMap -StageCanonicalIdx $srcStageIdx
+            $c0Bis = Start-C0WarmHandoffScope -Config $cfg -Cores $half
+            $probeRes = $null
+            try {
+                Set-SmuCoMap -Config $cfg -OffsetMap $bisectMap -ClampFmaxMhz $fCfgB.ClampMhz | Out-Null
+                if ($wlKind -eq 'P95') {
+                    $effP95Preset = if ($half.Count -eq 1) { 'SSE_Huge' } else { $p95Preset }
+                    $probeRes = Invoke-Prime95Stress -Config $cfg -TargetCores $half -DurationSec $probeSec `
+                        -Preset $effP95Preset -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $coStrB -IsCombined $true `
+                        -BeforeProcessTerminate $softLandHookB -C0HandoffScope $c0Bis
+                }
+                else {
+                    $bisectTests = if (-not [string]::IsNullOrWhiteSpace($failedSub)) {
+                        @($failedSub) + @(@('VT3', 'BKT', 'N63', 'BBP') | Where-Object { $_ -ine $failedSub })
+                    } else {
+                        @('VT3', 'BKT', 'N63', 'BBP')
+                    }
+                    $probeRes = Invoke-YCruncherStress -Config $cfg -TargetCores $half -DurationSec $probeSec `
+                        -BinaryProfile $binProf -Tests $bisectTests -MemoryMB 768 `
+                        -ThreadsPerCore $tpc -PhysicalCores $physCores `
+                        -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
+                        -Phase 'Phase5_CombinedValidation' -CoMapStr $coStrB -IsCombined $true `
+                        -UseFmaxSoftLanding:($fCfgB.Enabled) -BeforeProcessTerminate $softLandHookB `
+                        -C0HandoffScope $c0Bis -ShortBisectFloor
+                }
+                Reset-SmuCo -Config $cfg -ClampFmaxMhz $fCfgB.ClampMhz -RestoreFmaxMhz $fCfgB.OriginalFmaxMhz | Out-Null
+                Release-FmaxHandoffClampSafe -State $State
+            }
+            finally {
+                Stop-C0WarmHandoffScope -Scope $c0Bis
+            }
+            End-GuardedTest -State $State
+
+            if ($probeRes.Status -eq 'DESKTOP_YIELD') {
+                Invoke-Session0DesktopYieldPause -State $State -Phase 'Phase5_CombinedValidation' -Reason $probeRes.Reason
+            }
+            if ($probeRes.Status -eq 'USER_STOP' -or (Test-StopRequested)) {
+                Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation'
+            }
+            if ($probeRes.Status -eq 'THERMAL_LIMIT') {
+                [void](Invoke-ThermalLimitMitigation -State $State -Phase 'Phase5_CombinedValidation' -Reason $probeRes.Reason)
+                return [PSCustomObject]@{ Handled = $true; CulpritCore = -1; NarrowedCores = [int[]]@(); Reason = 'THERMAL_LIMIT' }
+            }
+
+            if (-not $probeRes.Passed) {
+                $lastFailStatus = [string]$probeRes.Status
+                $lastFailReason = [string]$probeRes.Reason
+                $detSubNew = [string](Get-Prop $probeRes 'FailedSubtest' '')
+                if (-not [string]::IsNullOrWhiteSpace($detSubNew)) {
+                    $failedSub = $detSubNew
+                    $bisect['failedSubtest'] = $failedSub
+                }
+                if ($probeRes.OffendingCore -ge 0 -and ($half -contains [int]$probeRes.OffendingCore)) {
+                    $culprit = [int]$probeRes.OffendingCore
+                    break
+                }
+                if ($half.Count -eq 1) {
+                    $culprit = [int]$half[0]
+                    break
+                }
+                $matchedHalf = [int[]]$half
+                $narrowedEver = $true
+                break
+            }
+        }
+
+        if ($culprit -ge 0) { break }
+        if ($null -eq $matchedHalf) { break }
+
+        $current = $matchedHalf
+        $bisect['candidates'] = [int[]]@($current)
+        $bisect['narrowedFromPool'] = $true
+        $bisect['stepsCompleted'] = [int](Get-Prop $bisect 'stepsCompleted' 0) + 1
+        Save-State -State $State
+    }
+
+    if ($culprit -lt 0 -and $current.Count -eq 1) {
+        $culprit = [int]$current[0]
+    }
+
+    $State.combined['bisect'] = $null
+    Save-State -State $State
+
+    if ($culprit -ge 0) {
+        Set-Phase5BisectResolvedCrashHistory -State $State -CulpritCore $culprit
+        $culpritOff = if ($bisectMap.ContainsKey("$culprit")) { [int]$bisectMap["$culprit"] } else { $null }
+        Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BISECT_ISOLATED' -Level 'WARN' `
+            -Message "Phase 5 binary bisect isolated single culprit Core $culprit (CO=$culpritOff) from $srcTestName ($lastFailReason) — backing off ONLY Core $culprit while preserving other $($physCores - 1) cores."
+        Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
+            -Reason "Bisect isolated Core $culprit ($lastFailReason)" -ErrorType $(if ($fromHard) { 'HARD_CRASH' } else { $lastFailStatus }) `
+            -TargetCore $culprit -CandidateOffset $culpritOff -AttributedCore $culprit `
+            -FailedStageIdx $srcStageIdx -TestName $srcTestName -CandidateCores @($culprit)
+        return [PSCustomObject]@{ Handled = $true; CulpritCore = $culprit; NarrowedCores = [int[]]@($culprit); Reason = $lastFailReason }
+    }
+
+    $fallbackScope = if ($narrowedEver) { [int[]]$current } else { [int[]]@() }
+    Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_BISECT_FALLBACK' -Level 'WARN' `
+        -Message "Phase 5 binary bisect did not reproduce on an isolated half (shared-rail multi-core interaction) -> backing off $(if ($fallbackScope.Count -gt 0) { "narrowed subset [$($fallbackScope -join ',')]" } else { 'deepest all-core tier' })."
+    Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
+        -Reason $lastFailReason -ErrorType $(if ($fromHard) { 'HARD_CRASH' } else { $lastFailStatus }) `
+        -TargetCore $null -CandidateOffset $null -AttributedCore -1 `
+        -FailedStageIdx $srcStageIdx -TestName $srcTestName -CandidateCores $fallbackScope
+    return [PSCustomObject]@{ Handled = $true; CulpritCore = -1; NarrowedCores = $fallbackScope; Reason = $lastFailReason }
+}
+
 function Invoke-Phase5CombinedValidation {
     param([Parameter(Mandatory)][hashtable]$State)
     Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'PHASE_START' `
@@ -5131,6 +5710,7 @@ function Invoke-Phase5CombinedValidation {
     if (-not $State.combined.Contains('rampCurrentPct')) { $State.combined['rampCurrentPct'] = 0 }
     if (-not $State.combined.Contains('rampLastCleanPct')) { $State.combined['rampLastCleanPct'] = 0 }
     if (-not $State.combined.Contains('rampLastCleanMap')) { $State.combined['rampLastCleanMap'] = $null }
+    if (-not $State.combined.Contains('bisect')) { $State.combined['bisect'] = $null }
 
     $p5HardHist = @(@(Get-Prop $State 'crashHistory' @()) | Where-Object {
         $null -ne $_ -and
@@ -5265,7 +5845,7 @@ function Invoke-Phase5CombinedValidation {
                     }
                     else {
                         $rampRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec 6 `
-                            -BinaryProfile Kizuna -Tests @('VT3') -MemoryMB 1024 `
+                            -BinaryProfile Auto -Tests @('VT3') -MemoryMB 1024 `
                             -ThreadsPerCore $tpc -PhysicalCores $physCores `
                             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                             -Phase 'Phase5_CombinedValidation' -CoMapStr $rungStr -IsCombined $true `
@@ -5423,6 +6003,13 @@ function Invoke-Phase5CombinedValidation {
     }
 
     while (-not [bool](Get-Prop $State.combined 'done' $false)) {
+        # Complete any pending reboot-persistent Phase 5 binary bisect before restarting combined stages
+        $pendingBis = Get-Prop $State.combined 'bisect' $null
+        if ($null -ne $pendingBis -and [bool](Get-Prop $pendingBis 'active' $false)) {
+            [void](Invoke-Phase5BinaryBisect -State $State)
+            continue
+        }
+
         $floorRaisedP5 = $false
         for ($ci5 = 0; $ci5 -lt $physCores; $ci5++) {
             $cs5 = $State.cores["$ci5"]
@@ -5460,16 +6047,16 @@ function Invoke-Phase5CombinedValidation {
             $inProcTestName = 'Combined-AllCore-yCruncher'
             Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl All-Core y-cruncher$killerTagP5"
             $combYcSec = [int]$cfg.Profile.combinedAllCoreYcruncherSec
-            $combYcTests = if ($combYcSec -lt 32) { @('VT3', 'N63', 'SNT') } else { @('VT3', 'N63', 'SNT', 'BKT') }
+            $combYcTests = if ($combYcSec -lt 32) { @('VT3', 'BKT', 'BBP') } else { @('VT3', 'BKT', 'N63', 'BBP') }
             Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_STAGE' `
-                -Message "Stage ${stagePosLbl}: All-Core y-cruncher Kizuna$killerTagP5 [$coStr] (${combYcSec}s)..."
+                -Message "Stage ${stagePosLbl}: All-Core y-cruncher Auto$killerTagP5 [$coStr] (${combYcSec}s)..."
             Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 0
             $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -AllCores
             try {
                 Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
                 $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores `
                     -DurationSec $combYcSec `
-                    -BinaryProfile Kizuna -Tests $combYcTests -MemoryMB 1536 `
+                    -BinaryProfile Auto -Tests $combYcTests -MemoryMB 1536 `
                     -ThreadsPerCore $tpc -PhysicalCores $physCores `
                     -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                     -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
@@ -5508,8 +6095,21 @@ function Invoke-Phase5CombinedValidation {
             End-GuardedTest -State $State
         }
         elseif ($stage -eq 2) {
-            # Partial-load V/F mid-curve sweeps (covering both CCDs on 12C/16C Dual-CCD CPUs + killer-first subset priority)
+            # Dual-CCD per-CCD solo sweeps (CCD 1 solo + CCD 0 solo, highest-CPPC CCD first!) + Partial-load V/F mid-curve sweeps
             $rawSubsets = [System.Collections.Generic.List[object]]::new()
+            $ccdSoloKeySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $ccdGroupsP5 = Get-CcdCoreGroups -State $State
+            if (@($ccdGroupsP5).Count -ge 2) {
+                $rankedCcdGrps = @($ccdGroupsP5 | ForEach-Object {
+                    $g = $_
+                    $maxRk = ($g | ForEach-Object { [int](Get-Prop $State.cores["$_"] 'cppcPerfRank' 0) } | Measure-Object -Maximum).Maximum
+                    [PSCustomObject]@{ Cores = [int[]]$g; NegRank = -[int]$maxRk; First = [int]$g[0] }
+                } | Sort-Object NegRank, First)
+                foreach ($cg in $rankedCcdGrps) {
+                    $rawSubsets.Add([int[]]$cg.Cores)
+                    [void]$ccdSoloKeySet.Add(($cg.Cores -join '_'))
+                }
+            }
             $rawSubsets.Add(@(0, 1))
             $rawSubsets.Add(@(0, 2, 4))
             $rawSubsets.Add(@(1, 3, 5))
@@ -5544,24 +6144,29 @@ function Invoke-Phase5CombinedValidation {
             $subsets = $dedupSubsets.ToArray()
 
             $partSec = [int]$cfg.Profile.combinedPartialLoadSecEach
-            $partTests = if ($partSec -lt 24) { @('VT3', 'BBP') } else { @('VT3', 'BBP', 'BKT') }
+            $partTests = if ($partSec -lt 24) { @('VT3', 'BKT') } else { @('VT3', 'BKT', 'BBP') }
             $res = [PSCustomObject]@{ Passed = $true; Status = 'PASS'; Reason = ''; OffendingCore = -1 }
             $failedPartialSubset = @()
             foreach ($sub in $subsets) {
                 if ($sub.Count -eq 0) { continue }
                 if (Test-StopRequested) { Invoke-GracefulUserStop -State $State -Phase 'Phase5_CombinedValidation' }
                 $subKeyNow = $sub -join '_'
+                $isCcdSolo = $ccdSoloKeySet.Contains($subKeyNow)
+                $ccdSoloIdx = if ($isCcdSolo) { [int](Get-Prop $State.cores["$($sub[0])"] 'ccd' 0) } else { -1 }
+                $subBinProf = if ($isCcdSolo) { 'Auto' } else { 'Kagari' }
+                $subTestsNow = if ($isCcdSolo -and $partSec -ge 32) { @('VT3', 'BKT', 'N63', 'BBP') } else { $partTests }
+                $subLabel = if ($isCcdSolo) { "CCD$ccdSoloIdx Solo ($($sub.Count) cores: $($sub -join ','))" } else { "Partial-load ($($sub.Count) cores: $($sub -join ','))" }
                 $inProcTestName = "Combined-Partial-$subKeyNow"
-                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl Partial Load ($($sub -join ','))$killerTagP5"
+                Update-RunProgress -State $State -ActiveStageLabel "Phase 5: Stage $stagePosLbl $subLabel$killerTagP5"
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'COMBINED_PARTIAL' `
-                    -Message "Stage ${stagePosLbl}: Partial-load ($($sub.Count) cores: $($sub -join ',')) y-cruncher Kagari$killerTagP5 [$coStr]..."
+                    -Message "Stage ${stagePosLbl}: $subLabel y-cruncher ${subBinProf}$killerTagP5 [$coStr]..."
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName $inProcTestName -OffsetMap $map -StageCanonicalIdx 2
                 $c0Scope5 = Start-C0WarmHandoffScope -Config $cfg -Cores $sub
                 try {
                     Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg5.ClampMhz | Out-Null
                     $res = Invoke-YCruncherStress -Config $cfg -TargetCores $sub `
                         -DurationSec $partSec `
-                        -BinaryProfile Kagari -Tests $partTests -MemoryMB 768 `
+                        -BinaryProfile $subBinProf -Tests $subTestsNow -MemoryMB 768 `
                         -ThreadsPerCore $tpc -PhysicalCores $physCores `
                         -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                         -Phase 'Phase5_CombinedValidation' -CoMapStr $coStr -IsCombined $true `
@@ -5702,9 +6307,38 @@ function Invoke-Phase5CombinedValidation {
             } else {
                 [int[]]@()
             }
-            Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
-                -Reason $res.Reason -ErrorType $res.Status -TargetCore $(if ($attr -ge 0) { $attr } else { $null }) `
-                -CandidateOffset $candOff -AttributedCore $attr -FailedStageIdx $stage -TestName $inProcTestName -CandidateCores $subsetScope
+            $subsetCount = @($subsetScope).Count
+
+            # Unattributed multi-core y-cruncher/Prime95 failure -> binary bisect (16 -> 8 -> 4 -> 2 -> 1), replaying FailedSubtest FIRST with -ShortBisectFloor!
+            $bisectPool = if ($subsetCount -gt 0) { [int[]]@($subsetScope) } else { [int[]]@($allCores) }
+            if ($attr -lt 0 -and ($stage -in @(0, 1, 2)) -and @($bisectPool).Count -ge 2) {
+                $bisCoCopy = [ordered]@{}
+                foreach ($bk in $map.Keys) { $bisCoCopy["$bk"] = [int]$map[$bk] }
+                $bisWlKind = if ($stage -eq 1) { 'P95' } else { 'YC' }
+                $bisBinProf = if ($stage -eq 2 -and $subsetCount -gt 0 -and $subsetCount -lt ([int][Math]::Floor($physCores / 2.0))) { 'Kagari' } else { 'Auto' }
+                $detFailedSub = [string](Get-Prop $res 'FailedSubtest' '')
+                $State.combined['bisect'] = [ordered]@{
+                    active           = $true
+                    candidates       = [int[]]@($bisectPool)
+                    workloadKind     = $bisWlKind
+                    binaryProfile    = $bisBinProf
+                    p95Preset        = 'Blend_AllCore'
+                    failedSubtest    = $detFailedSub
+                    sourceTestName   = $inProcTestName
+                    sourceStageIdx   = $stage
+                    fromHardCrash    = $false
+                    narrowedFromPool = ($subsetCount -gt 0)
+                    coMap            = $bisCoCopy
+                    stepsCompleted   = 0
+                }
+                Save-State -State $State
+                [void](Invoke-Phase5BinaryBisect -State $State)
+            }
+            else {
+                Record-FailureAndBackoff -State $State -Phase 'Phase5_CombinedValidation' `
+                    -Reason $res.Reason -ErrorType $res.Status -TargetCore $(if ($attr -ge 0) { $attr } else { $null }) `
+                    -CandidateOffset $candOff -AttributedCore $attr -FailedStageIdx $stage -TestName $inProcTestName -CandidateCores ([int[]]@($subsetScope))
+            }
         }
     }
 
@@ -5918,7 +6552,7 @@ function Invoke-Zen5CurveShaperPass {
                 $csSt['activeCandidate'] = $cand
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper Med-Freq ($specCand)"
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
-                    -Message "Zen 5 Curve Shaper Band 0 (Med Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${medIdleCliffSec}s Sync Idle Cliff-Drop)..."
+                    -Message "Zen 5 Curve Shaper Band 0 (Med Freq): probing $specCand (all-core y-cruncher Auto VT3+BKT+N63+BBP ${probeSec}s + MicroBench + ${medIdleCliffSec}s Sync Idle Cliff-Drop)..."
 
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-Med-M$cand" `
                     -CandidateOffset $cand -OffsetMap $finalCoMap
@@ -5940,7 +6574,7 @@ function Invoke-Zen5CurveShaperPass {
                     }
                     else {
                         $ycRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $probeSec `
-                            -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 1536 `
+                            -BinaryProfile Auto -Tests @('VT3', 'BKT', 'N63', 'BBP') -MemoryMB 1536 `
                             -ThreadsPerCore $tpc -PhysicalCores $physCores `
                             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                             -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true `
@@ -6067,7 +6701,7 @@ function Invoke-Zen5CurveShaperPass {
                 $csSt['activeCandidate'] = $cand
                 Update-RunProgress -State $State -ActiveStageLabel "Phase 5b: Zen 5 Curve Shaper High-Freq ($specCand)"
                 Write-RunEvent -Config $cfg -Phase 'Phase5_CombinedValidation' -EventType 'CURVE_SHAPER_PROBE' `
-                    -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Kizuna VT3+N63 ${probeSec}s + MicroBench + ${highIdleCliffSec}s Sync Idle Cliff-Drop)..."
+                    -Message "Zen 5 Curve Shaper Band 1 (High Freq): probing $specCand (all-core y-cruncher Auto VT3+BKT+N63+BBP ${probeSec}s + MicroBench + ${highIdleCliffSec}s Sync Idle Cliff-Drop)..."
 
                 Begin-GuardedTest -State $State -Phase 'Phase5_CombinedValidation' -TestName "CurveShaper-High-M$cand" `
                     -CandidateOffset $cand -OffsetMap $finalCoMap
@@ -6089,7 +6723,7 @@ function Invoke-Zen5CurveShaperPass {
                     }
                     else {
                         $ycRes = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $probeSec `
-                            -BinaryProfile Kizuna -Tests @('VT3', 'N63') -MemoryMB 1536 `
+                            -BinaryProfile Auto -Tests @('VT3', 'BKT', 'N63', 'BBP') -MemoryMB 1536 `
                             -ThreadsPerCore $tpc -PhysicalCores $physCores `
                             -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                             -Phase 'Phase5_CombinedValidation' -CoMapStr "$finalCoStr|CS:$specCand" -IsCombined $true `
@@ -6493,7 +7127,7 @@ function Invoke-Phase6LongSoak {
                 Set-SmuCoMap -Config $cfg -OffsetMap $map -ClampFmaxMhz $fCfg6.ClampMhz | Out-Null
                 Apply-ActiveCurveShaper -State $State
                 $res = Invoke-YCruncherStress -Config $cfg -TargetCores $allCores -DurationSec $hotSec `
-                    -BinaryProfile Kizuna -Tests @('VT3', 'N63', 'BKT') -MemoryMB 1536 `
+                    -BinaryProfile Auto -Tests @('VT3', 'BKT', 'N63', 'BBP') -MemoryMB 1536 `
                     -ThreadsPerCore $tpc -PhysicalCores $physCores `
                     -ApicToCoreMap $apicMap -EffectiveMaxTempC $effMaxTemp `
                     -Phase 'Phase6_LongSoak' -CoMapStr $coStr -IsCombined $true `
@@ -6902,6 +7536,11 @@ function Invoke-InteractiveAbBenchmarkRun {
     }
 
     # Commit paired A/B benchmark results while preserving discoveredFinalCo, finalRecommendedCo & COMPLETED status; keep tuned CO active on silicon!
+    $abBaseVid = Get-Prop $newBaseline 'loadVidV' $null
+    $abFinVid = Get-Prop $newFinalBench 'loadVidV' $null
+    if ($null -ne $abBaseVid -and $null -ne $abFinVid -and [double]$abBaseVid -ge 0.50 -and [double]$abFinVid -ge 0.50) {
+        $newFinalBench['loadVidDeltaMv'] = [Math]::Round(([double]$abFinVid - [double]$abBaseVid) * 1000.0, 1)
+    }
     $abState['baseline'] = $newBaseline
     $abState['finalBench'] = $newFinalBench
     Save-State -State $abState
@@ -7375,6 +8014,13 @@ try {
         Write-RunEvent -Config $cfg -EventType 'STATE_CREATED' -Level 'SUCCESS' `
             -Message "Initialized new run for $($hwInfo.cpu.name) ($($hwInfo.topology.physicalCores)C/$($hwInfo.topology.logicalThreads)T, Profile=$($cfg.ProfileName), Cap=$($init.hardware.effectiveMaxTempC)C)"
         $init
+    }
+
+    if ($null -ne $state -and $null -ne (Get-Prop $state 'hardware' $null)) {
+        $archGenRun = [string](Get-Prop $state.hardware 'archGeneration' '')
+        if (-not [string]::IsNullOrWhiteSpace($archGenRun)) {
+            $cfg | Add-Member -NotePropertyName 'ArchGeneration' -NotePropertyValue $archGenRun -Force
+        }
     }
 
     if ($state.status -eq 'COMPLETED') {

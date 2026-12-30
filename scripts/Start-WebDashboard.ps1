@@ -1783,6 +1783,26 @@ function Get-WebHardwareAdvisor {
         elseif ($stS -ieq 'ActionNeeded') { $actionCount++ }
     }
 
+    $wdGuidance = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'watchdogTimerGuidance' $null } else { $null }
+    if ($null -eq $wdGuidance) {
+        $wdPathFallback = if (Get-Command Resolve-Am5WatchdogTimerBiosPath -ErrorAction SilentlyContinue) {
+            Resolve-Am5WatchdogTimerBiosPath -Vendor $resolvedVendor
+        } else {
+            switch ($resolvedVendor) {
+                'ASUS'     { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable & NBIO / DF Watchdog Timer' }
+                'MSI'      { 'Settings -> Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+                'Gigabyte' { 'Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+                'ASRock'   { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+                default    { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+            }
+        }
+        $wdGuidance = [ordered]@{
+            recommendedSetting = 'Core Watchdog Timer = 2.68s (Enabled) & DF Watchdog Timer = Auto/Short'
+            biosPath           = $wdPathFallback
+            summary            = 'Optional unattended crash-recovery tip: setting Core Watchdog Timer = 2.68s turns silent hard-hangs into automatic hardware resets so Undervolty recovers unattended (zero performance overhead).'
+        }
+    }
+
     return [ordered]@{
         vendor                = $resolvedVendor
         mbName                = $mbName
@@ -1809,6 +1829,7 @@ function Get-WebHardwareAdvisor {
         x3dDualCcdParking     = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'x3dDualCcdParking' $null } else { $null }
         zen5CurveShaper       = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'zen5CurveShaper' $null } else { $null }
         pboAndPower           = if ($null -ne $rawAdv) { Get-Prop $rawAdv 'pboAndPower' $null } else { $null }
+        watchdogTimerGuidance = $wdGuidance
         unlocks               = $unlocksOut
         biosChecklist         = $checklist
     }
@@ -1929,8 +1950,22 @@ function Format-BiosPocketHtml {
     $out = $out.Replace('<!--BIOS_POCKET_HW_SLOT-->', $hwBarHtml)
     $out = $out.Replace('<!--BIOS_POCKET_VENDOR_SLOT-->', (& $enc $vendor))
     $out = $out.Replace('<!--BIOS_POCKET_ENTER_SLOT-->', $sbEnter.ToString())
+    $wdObjSsr = Get-Prop $adv 'watchdogTimerGuidance' $null
+    $wdPathSsr = [string](Get-Prop $wdObjSsr 'biosPath' '')
+    if ([string]::IsNullOrWhiteSpace($wdPathSsr)) {
+        $wdPathSsr = switch ($vendor) {
+            'ASUS'     { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable & NBIO / DF Watchdog Timer' }
+            'MSI'      { 'Settings -> Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+            'Gigabyte' { 'Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+            'ASRock'   { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+            default    { 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable' }
+        }
+    }
+    $wdHtmlSsr = "<div class=`"bp-tip-hdr`"><span class=`"bp-tip-title`">Core Watchdog Timer = 2.68s</span><span class=`"bp-tip-pill`">Optional Safety Tip</span></div><div class=`"bp-tip-path`">$(& $enc $wdPathSsr)</div><div class=`"bp-tip-desc`">Turns silent hard-hangs into automatic resets for unattended crash recovery; zero performance overhead.</div>"
+
     $out = $out.Replace('<!--BIOS_POCKET_PREP_COUNTER_SLOT-->', $prepCounterTxt)
     $out = $out.Replace('<!--BIOS_POCKET_STEPS_SLOT-->', $sbSteps.ToString())
+    $out = $out.Replace('<!--BIOS_POCKET_WATCHDOG_SLOT-->', $wdHtmlSsr)
     $out = $out.Replace('<!--BIOS_POCKET_PREP_FINISH_SLOT-->', $finishCalmHtml)
     $out = $out.Replace('<!--BIOS_POCKET_CO_PATH_SLOT-->', $coPathHtml)
     if ($hasFinalCores -and (-not [string]::IsNullOrWhiteSpace($pboMetaHtml))) {
@@ -3422,6 +3457,12 @@ $script:SpaHtml = @'
   .bp-co-val { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 16px; font-weight: 800; color: var(--green); line-height: 1.2; }
   .bp-co-val.pos { color: var(--amber); }
   .bp-empty-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 16px; text-align: left; }
+  .bp-tip-banner { margin-top: 10px; padding: 11px 13px; border-radius: 12px; background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.32); color: #cbd5e1; font-size: 12.5px; line-height: 1.45; min-width: 0; max-width: 100%; overflow-wrap: break-word; }
+  .bp-tip-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+  .bp-tip-title { font-size: 13px; font-weight: 800; color: #e0f2fe; line-height: 1.3; }
+  .bp-tip-pill { display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(56,189,248,.16); border: 1px solid rgba(56,189,248,.42); color: #7dd3fc; }
+  .bp-tip-path { font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11.5px; color: #bae6fd; background: rgba(11,18,32,.75); border: 1px solid rgba(51,65,85,.8); border-radius: 8px; padding: 5px 8px; margin: 5px 0; overflow-wrap: anywhere; word-break: normal; }
+  .bp-tip-desc { font-size: 12px; color: var(--muted); line-height: 1.42; }
   .bp-finish-bar { margin-top: 14px; padding: 14px 16px; border-radius: 14px; background: var(--surface); border: 1.5px solid var(--border); color: #cbd5e1; transition: background-color .18s ease-out, border-color .18s ease-out; }
   .bp-finish-title { font-size: 14.5px; font-weight: 800; color: #f1f5f9; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; line-height: 1.35; }
   .bp-finish-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
@@ -3539,6 +3580,7 @@ $script:SpaHtml = @'
         <button class="btn" type="button" style="padding:5px 11px;font-size:12px;" onclick="resetPocketModeChecks('prep')">Reset</button>
       </div>
       <div id="biosPocketChecklist"><!--BIOS_POCKET_STEPS_SLOT--></div>
+      <div class="bp-tip-banner" id="bpWatchdogTip"><!--BIOS_POCKET_WATCHDOG_SLOT--></div>
       <div class="bp-finish-bar" id="bpPrepFinishBar">
         <div class="bp-finish-title" id="bpPrepFinishTitle"><!--BIOS_POCKET_PREP_FINISH_SLOT--></div>
         <div class="bp-finish-sub" id="bpPrepFinishSub">Tap each card above as you set it in BIOS.</div>
@@ -5313,6 +5355,22 @@ function renderBiosPocket(d) {
     }).join('');
   }
 
+  const wdTipEl = document.getElementById('bpWatchdogTip');
+  if (wdTipEl) {
+    const wd = (adv && adv.watchdogTimerGuidance) ? adv.watchdogTimerGuidance : null;
+    const defaultWdPath = (vendor === 'ASUS')
+      ? 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable & NBIO / DF Watchdog Timer'
+      : (vendor === 'MSI')
+        ? 'Settings -> Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable'
+        : (vendor === 'Gigabyte')
+          ? 'Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable'
+          : 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable';
+    const wdPath = (wd && wd.biosPath) ? String(wd.biosPath) : defaultWdPath;
+    wdTipEl.innerHTML = `<div class="bp-tip-hdr"><span class="bp-tip-title">Core Watchdog Timer = 2.68s</span><span class="bp-tip-pill">Optional Safety Tip</span></div>`
+      + `<div class="bp-tip-path">${esc(wdPath)}</div>`
+      + `<div class="bp-tip-desc">Turns silent hard-hangs into automatic resets for unattended crash recovery; zero performance overhead.</div>`;
+  }
+
   const crumbsEl = document.getElementById('bpFinalBreadcrumbs');
   if (crumbsEl) {
     const rawPath = String(bg.curveOptimizerPath || 'Precision Boost Overdrive -> Curve Optimizer');
@@ -6351,7 +6409,7 @@ if ($SelfTest) {
         if ($rBiosView.StatusCode -ne 200) {
             throw "SelfTest GET /?view=bios failed (HTTP $($rBiosView.StatusCode), body=$($rBiosView.Body))"
         }
-        foreach ($biosMarker in @('view-bios', 'biosPocketView', 'bpHowToEnterCard', 'bpModeSwitch', 'bpPrepPanel', 'bpFinalPanel', 'bpPrepCounter', 'bpPrepFinishBar', 'bpFinalFinishBar', 'biosPocketChecklist', 'bp-step', 'bp-crumb', 'bp-target', 'BIOS Pocket Guide', 'How to Open BIOS', '1. Before Tuning', '2. Enter Final Undervolt')) {
+        foreach ($biosMarker in @('view-bios', 'biosPocketView', 'bpHowToEnterCard', 'bpModeSwitch', 'bpPrepPanel', 'bpFinalPanel', 'bpPrepCounter', 'bpWatchdogTip', 'Core Watchdog Timer = 2.68s', 'bpPrepFinishBar', 'bpFinalFinishBar', 'biosPocketChecklist', 'bp-step', 'bp-crumb', 'bp-target', 'BIOS Pocket Guide', 'How to Open BIOS', '1. Before Tuning', '2. Enter Final Undervolt')) {
             if ($rBiosView.Body -notmatch [regex]::Escape($biosMarker)) {
                 throw "SelfTest GET /?view=bios missing upgraded BIOS Pocket Guide marker '$biosMarker'"
             }
