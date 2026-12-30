@@ -239,12 +239,13 @@ if [ -f "$DATA_ROOT/wifi.conf" ]; then
 fi
 
 # Start Mobile LAN/Wi-Fi Control Center (pinned to housekeeping core 0)
+# Keep stdout/stderr strictly in RAM (/tmp) so no open write FD ever blocks vfat remount,ro / umount on reboot.
 python3 /opt/undervolty/app/undervolty_web.py \
     --data-root "$DATA_ROOT" \
     --port 8484 \
     --hwctl /usr/local/bin/uv-hwctl \
     --orchestrator /opt/undervolty/app/undervolty_orchestrator.py \
-    >"$DATA_ROOT/logs/web.log" 2>&1 &
+    >/tmp/undervolty-web.log 2>&1 &
 
 # Crash-reboot recovery banner if an active uncommitted pre-commit marker survived a hard reboot
 if [ -f "$DATA_ROOT/state/precommit_marker.json" ] && \
@@ -267,7 +268,7 @@ python3 /opt/undervolty/app/undervolty_orchestrator.py \
     --hwctl /usr/local/bin/uv-hwctl \
     --boot-auto-resume \
     --delay-sec 5 \
-    >>"$DATA_ROOT/logs/boot_resume.log" 2>&1 &
+    >>/tmp/undervolty-boot-resume.log 2>&1 &
 
 # Launch interactive Monitor TUI on main console, with shell fallback on exit
 while true; do

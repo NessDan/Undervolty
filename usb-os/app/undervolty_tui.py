@@ -343,10 +343,13 @@ def render_dashboard_frame(
                 lines.extend(_format_tui_ab_lines(ab_comp))
 
             lines.append(" " + "─" * 74)
-            lines.append(f" {ANSI_BOLD}Option 1 (Windows):{ANSI_RESET} Reboot to Windows -> open Undervolty for 1-click Auto-Import.")
-            lines.append(f" {ANSI_BOLD}Option 2 ({guide['vendor']} BIOS):{ANSI_RESET} {guide['entryKey']}  |  Save: {guide['saveKey']}")
-            lines.append(f"   {ANSI_CYAN}{guide['coPath']}{ANSI_RESET}")
-            lines.append(f"   {ANSI_DIM}Press [Q] Phone BIOS QR -> [X] Reboot to BIOS  |  Press [D] for Full Engineering Matrix{ANSI_RESET}")
+            lines.append(f" {ANSI_BOLD}{ANSI_GREEN}Option 1 — Permanent {guide['vendor']} UEFI BIOS (No Windows App Needed — Works on Any OS):{ANSI_RESET}")
+            lines.append(f"   {ANSI_CYAN}{guide['coPath']}{ANSI_RESET}  ({guide['entryKey']} | Save: {guide['saveKey']})")
+            lines.append(f"   Press [Q] Phone BIOS QR (or note values above) -> [X] Reboot to BIOS once.")
+            lines.append(f" {ANSI_BOLD}Option 2 — Windows Undervolty App (1-Click Software Apply & Cloud Lottery):{ANSI_RESET}")
+            lines.append(f"   Leave USB plugged in & press [O] Reboot PC to Windows for 1-click Auto-Import")
+            lines.append(f"   (or transfer via .uvprofile.json / UV1: / [U] 8-Char Cloud Code).")
+            lines.append(f"   {ANSI_DIM}Press [D] for Full Engineering Matrix{ANSI_RESET}")
         else:
             if not str(st_lbl).startswith("ABORTED"):
                 ab_det = compute_ab_summary(state)

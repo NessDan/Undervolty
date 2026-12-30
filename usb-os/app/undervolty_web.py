@@ -409,9 +409,9 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 .co-tile.pos .co-tile-val{{color:var(--warn);}}
 .co-tile-sub{{font-size:11px;color:var(--mut);}}
 .two-col{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:12px;}}
-.opt-box{{background:#0b1224;border:1px solid var(--line);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:6px;}}
-.opt-title{{font-weight:700;font-size:14px;color:#e2e8f0;}}
-.opt-desc{{font-size:13px;color:var(--mut);line-height:1.4;}}
+.opt-box{{background:#0b1224;border:1px solid var(--line);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:6px;min-width:0;}}
+.opt-title{{font-weight:700;font-size:14px;color:#e2e8f0;overflow-wrap:break-word;}}
+.opt-desc{{font-size:13px;color:var(--mut);line-height:1.4;overflow-wrap:break-word;}}
 .bios-crumb{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#7dd3fc;background:#070b17;border:1px solid var(--line);border-radius:6px;padding:6px 8px;word-break:break-word;}}
 .card-hdr{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;}}
 .ab-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0 4px 0;}}
@@ -545,19 +545,19 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     </div>
     <div class="two-col">
       <div class="opt-box">
-        <div class="opt-title">Option 1 — Windows 1-Click (Easiest)</div>
-        <div class="opt-desc">Leave this USB plugged in, reboot into Windows, and open Undervolty. It auto-detects this completed tune for 1-click import &amp; apply.</div>
-        <div class="btns" style="margin-top:4px;">
-          <a class="btn" href="/api/export/profile.uvprofile.json" download="undervolty-usb.uvprofile.json">Download .uvprofile.json</a>
-        </div>
-      </div>
-      <div class="opt-box">
-        <div class="opt-title" id="biosVendorTitle">Option 2 — Permanent UEFI BIOS</div>
-        <div class="opt-desc" id="biosEntryLine">Enter BIOS and type the per-core values above:</div>
+        <div class="opt-title" id="biosVendorTitle">Option 1 — Permanent UEFI BIOS (No Windows App Needed — Works on Any OS)</div>
+        <div class="opt-desc" id="biosEntryLine">Works on Linux, SteamOS, or BIOS-only Windows. Scan the Phone BIOS QR / open Phone BIOS Guide (or copy the values above), tap Reboot to BIOS, and enter them once in UEFI firmware:</div>
         <div class="bios-crumb" id="biosPathLine">Precision Boost Overdrive -&gt; Curve Optimizer</div>
         <div class="btns" style="margin-top:4px;">
           <a class="btn" id="heroBiosGuideBtn" href="/?view=bios" target="_blank">Phone BIOS Guide</a>
           <button class="primary" onclick="if(confirm('Reboot directly into UEFI BIOS?'))act('reboot_bios')">Reboot to BIOS</button>
+        </div>
+      </div>
+      <div class="opt-box">
+        <div class="opt-title">Option 2 — Windows Undervolty App (1-Click Software Apply &amp; Cloud Lottery)</div>
+        <div class="opt-desc">Leave this USB plugged in and boot into Windows for 1-click auto-import, or transfer via .uvprofile.json / UV1: / 8-char Cloud Code below.</div>
+        <div class="btns" style="margin-top:4px;">
+          <a class="btn" href="/api/export/profile.uvprofile.json" download="undervolty-usb.uvprofile.json">Download .uvprofile.json</a>
         </div>
       </div>
     </div>
@@ -1164,9 +1164,9 @@ async function poll() {{
           (st.profileName || 'Standard') + ' tune verified' + bufCo + durTag + ' • Saved to USB';
         const bg = d.biosGuide || {{}};
         document.getElementById('biosVendorTitle').textContent =
-          'Option 2 — Permanent ' + (bg.vendor || 'AM5') + ' UEFI BIOS';
+          'Option 1 — Permanent ' + (bg.vendor || 'AM5') + ' UEFI BIOS (No Windows App Needed — Works on Any OS)';
         document.getElementById('biosEntryLine').textContent =
-          'Enter BIOS (' + (bg.entryKey || 'Del / F2') + '), set Per-Core Curve Optimizer, press ' + (bg.saveKey || 'F10') + ':';
+          'Works on Linux, SteamOS, or BIOS-only Windows. Scan the Phone BIOS QR / open Phone BIOS Guide (or copy the values above), tap Reboot to BIOS (' + (bg.entryKey || 'Del / F2') + '), enter Per-Core Curve Optimizer once in UEFI firmware, and save (' + (bg.saveKey || 'F10') + '):';
         document.getElementById('biosPathLine').textContent =
           bg.coPath || 'Precision Boost Overdrive -> Curve Optimizer';
         document.getElementById('heroBiosGuideBtn').href = ex.biosQrUrl || '/?view=bios';
@@ -1478,6 +1478,12 @@ def make_handler(ctx: ControlCenterContext):
 class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc_val, _ = sys.exc_info()
+        if isinstance(exc_val, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def create_server(data_root: str, host: str = "0.0.0.0", port: int = 8484,

@@ -20,6 +20,8 @@ Tests:
 from __future__ import annotations
 
 import errno
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -83,12 +85,14 @@ from undervolty_platform import (
     get_cpu_family,
     get_cpu_isa_flags,
     get_kernel_lockdown_mode,
+    get_orchestrator_lock_path,
     is_orchestrator_running,
     parse_cpulist,
     parse_dmesg_mce_events,
     parse_mprime_failing_core_hint,
     parse_mprime_failing_cores,
     parse_ycruncher_failing_subtest,
+    quiesce_usb_mounts_readonly,
     read_auto_resume_status,
     read_bench_ab_status,
     read_control_command,
@@ -116,7 +120,7 @@ from undervolty_transfer import (
     summarize_crash_counts,
 )
 from undervolty_tui import render_dashboard_frame
-from undervolty_web import create_server
+from undervolty_web import create_server, render_spa_html
 
 
 class TestQrAndBiosUrl(unittest.TestCase):
@@ -4457,6 +4461,236 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertFalse(is_quiet_bench_active(lease_p))
             rb = reboot_system(dry_run=True)
             self.assertTrue(rb["ok"] and rb["dryRun"])
+
+    def test_usb_dirty_bit_root_cause_ram_lock_quiesce_and_init_tmp_logs(self) -> None:
+        """Verify FAT32 dirty-bit root-cause fixes:
+        1. init redirects undervolty_web.py & --boot-auto-resume logs to /tmp (zero persistent FDs on /mnt/usb).
+        2. OrchestratorLock places runtime PID lockfile in /tmp keyed by sha1(realpath(data_root))[:12],
+           keeping parallel data_roots isolated and falling back to state_dir if /tmp is unwritable.
+        3. quiesce_usb_mounts_readonly() redirects self fd 1/2 off /mnt/usb, SIGTERMs other holders
+           (excluding self and PID 1), syncs before & after, and tries umount + remount,ro (+ busybox).
+        """
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        init_path = os.path.join(usb_os_root, "init", "init")
+        with open(init_path, "rb") as rf:
+            init_raw = rf.read()
+        self.assertNotIn(b"\r", init_raw, "usb-os/init/init must remain strictly LF-only!")
+        init_txt = init_raw.decode("utf-8")
+        self.assertIn(">/tmp/undervolty-web.log 2>&1 &", init_txt)
+        self.assertIn(">>/tmp/undervolty-boot-resume.log 2>&1 &", init_txt)
+        self.assertNotIn('>"$DATA_ROOT/logs/web.log"', init_txt)
+        self.assertNotIn('>>"$DATA_ROOT/logs/boot_resume.log"', init_txt)
+
+        # RAM-backed lockfile isolation, realpath canonicalization, and fallback when /tmp unwritable
+        with tempfile.TemporaryDirectory(prefix="uv-test-ramlock-a-") as td1, \
+             tempfile.TemporaryDirectory(prefix="uv-test-ramlock-b-") as td2:
+            expected_hash1 = hashlib.sha1(os.path.realpath(td1).encode("utf-8")).hexdigest()[:12]
+            expected_lock1 = os.path.join("/tmp", f"undervolty-orch-{expected_hash1}.lock")
+            lock1 = OrchestratorLock(td1)
+            lock2 = OrchestratorLock(td2)
+            self.assertEqual(lock1.lock_path, expected_lock1)
+            self.assertNotEqual(lock1.lock_path, lock2.lock_path)
+            self.assertTrue(lock1.lock_path.startswith("/tmp/undervolty-orch-"))
+
+            # Symlink to td1 must resolve to the exact same lockfile path via realpath()
+            sym_td1 = os.path.join(td2, "link_to_td1")
+            os.symlink(td1, sym_td1)
+            self.assertEqual(get_orchestrator_lock_path(sym_td1), expected_lock1)
+
+            # UndervoltyOrchestrator uses the exact same RAM lockfile
+            sim_l = SimHardwareBackend(true_limits=[-20, -20], hard_crash_core=-1)
+            orch_l = UndervoltyOrchestrator(data_root=td1, backend=sim_l, profile_name="SelfTest", use_watchdog=False)
+            self.assertEqual(orch_l.run_lock.lock_path, expected_lock1)
+
+            self.assertTrue(lock1.acquire())
+            try:
+                # Zero orchestrator.lock file ever created inside $DATA_ROOT/state!
+                self.assertFalse(os.path.exists(os.path.join(td1, "state", "orchestrator.lock")))
+                self.assertTrue(os.path.isfile(expected_lock1))
+                self.assertTrue(is_orchestrator_running(td1))
+                self.assertTrue(is_orchestrator_running(sym_td1))
+                self.assertFalse(is_orchestrator_running(td2))
+                self.assertFalse(OrchestratorLock(td1).acquire())
+                # Parallel data_root acquires cleanly without interfering
+                self.assertTrue(lock2.acquire())
+                try:
+                    self.assertTrue(is_orchestrator_running(td2))
+                finally:
+                    lock2.release()
+            finally:
+                lock1.release()
+            self.assertFalse(is_orchestrator_running(td1))
+            if os.path.exists(expected_lock1):
+                os.unlink(expected_lock1)
+            if os.path.exists(lock2.lock_path):
+                os.unlink(lock2.lock_path)
+
+            # Fallback to state_dir when /tmp is unavailable/unwritable
+            no_tmp = os.path.join(td1, "missing_tmp")
+            fb_path = get_orchestrator_lock_path(td1, tmp_dir=no_tmp)
+            self.assertEqual(fb_path, os.path.join(os.path.abspath(td1), "state", "orchestrator.lock"))
+            fb_lock = OrchestratorLock(td1, tmp_dir=no_tmp)
+            self.assertTrue(fb_lock.acquire())
+            try:
+                self.assertTrue(os.path.isfile(fb_path))
+                self.assertTrue(is_orchestrator_running(td1, tmp_dir=no_tmp))
+            finally:
+                fb_lock.release()
+            self.assertFalse(is_orchestrator_running(td1, tmp_dir=no_tmp))
+
+        # quiesce_usb_mounts_readonly() self fd 1/2 redirect, /proc/[0-9]*/fd/* SIGTERM, sync & fallback chain
+        with tempfile.TemporaryDirectory(prefix="uv-test-quiesce-") as td_proc:
+            self_pid = os.getpid()
+            for rel_dir in (
+                "self/fd",
+                "1/fd",
+                f"{self_pid}/fd",
+                "4242/fd",
+                "5151/fd",
+                "6000/fd",
+            ):
+                os.makedirs(os.path.join(td_proc, rel_dir), exist_ok=True)
+            os.symlink("/mnt/usb/undervolty/logs/web.log", os.path.join(td_proc, "self/fd/1"))
+            os.symlink("/dev/tty1", os.path.join(td_proc, "self/fd/2"))
+            os.symlink("/mnt/usb/undervolty/state/state.json", os.path.join(td_proc, "1/fd/3"))
+            os.symlink("/mnt/usb/undervolty/state/state.json", os.path.join(td_proc, f"{self_pid}/fd/4"))
+            os.symlink("/mnt/usb/undervolty/logs/rogue.log", os.path.join(td_proc, "4242/fd/5"))
+            os.symlink("/mnt/usb/undervolty/state/orphan.tmp (deleted)", os.path.join(td_proc, "5151/fd/6"))
+            os.symlink("/tmp/undervolty-web.log", os.path.join(td_proc, "6000/fd/7"))
+
+            mounts_sample = (
+                "tmpfs /tmp tmpfs rw,relatime 0 0\n"
+                "/dev/sdb2 /mnt/usb vfat rw,noatime,flush,umask=0000 0 0\n"
+            )
+            events: list[tuple] = []
+            duped_fds: list[int] = []
+            killed_pids: list[tuple[int, int]] = []
+            cmds_seen: list[list[str]] = []
+
+            def fake_dup2(src_fd: int, dst_fd: int) -> None:
+                duped_fds.append(dst_fd)
+                events.append(("dup2", dst_fd))
+
+            def fake_kill(pid: int, sig: int) -> None:
+                killed_pids.append((pid, sig))
+                events.append(("kill", pid, sig))
+                pdir = os.path.join(td_proc, str(pid))
+                if os.path.isdir(pdir):
+                    shutil.rmtree(pdir)
+
+            def fake_sync() -> None:
+                events.append(("sync",))
+
+            def fake_run(cmd, **kwargs):
+                cmds_seen.append(list(cmd))
+                events.append(("cmd", list(cmd)))
+                # Fail umount / busybox umount / mount, succeed on busybox mount -o remount,ro!
+                if cmd == ["busybox", "mount", "-o", "remount,ro", "/mnt/usb"]:
+                    return subprocess.CompletedProcess(cmd, 0)
+                return subprocess.CompletedProcess(cmd, 1)
+
+            with mock.patch("undervolty_platform.os.dup2", side_effect=fake_dup2), \
+                 mock.patch("undervolty_platform.os.kill", side_effect=fake_kill), \
+                 mock.patch("undervolty_platform.os.sync", side_effect=fake_sync), \
+                 mock.patch("undervolty_platform.subprocess.run", side_effect=fake_run):
+                rem = quiesce_usb_mounts_readonly(mounts_text=mounts_sample, proc_root=td_proc, term_wait_sec=0.2)
+
+            self.assertEqual(rem, ["/mnt/usb"])
+            # Redirected ONLY fd 1 (under /mnt/usb), NOT fd 2 (/dev/tty1)!
+            self.assertEqual(duped_fds, [1])
+            # Sent SIGTERM ONLY to 4242 & 5151 (never PID 1, never self_pid, never 6000 in /tmp)!
+            self.assertEqual(killed_pids, [(4242, signal.SIGTERM), (5151, signal.SIGTERM)])
+            self.assertEqual(
+                cmds_seen,
+                [
+                    ["umount", "/mnt/usb"],
+                    ["busybox", "umount", "/mnt/usb"],
+                    ["mount", "-o", "remount,ro", "/mnt/usb"],
+                    ["busybox", "mount", "-o", "remount,ro", "/mnt/usb"],
+                ],
+            )
+            # Order invariant: dup2 & kill happen BEFORE first sync, which happens BEFORE mount cmds, followed by final sync!
+            sync_indices = [i for i, e in enumerate(events) if e == ("sync",)]
+            cmd_indices = [i for i, e in enumerate(events) if e[0] == "cmd"]
+            self.assertGreaterEqual(len(sync_indices), 2)
+            self.assertLess(events.index(("dup2", 1)), sync_indices[0])
+            self.assertLess(events.index(("kill", 4242, signal.SIGTERM)), sync_indices[0])
+            self.assertLess(sync_indices[0], cmd_indices[0])
+            self.assertGreater(sync_indices[-1], cmd_indices[-1])
+
+    def test_web_handle_error_suppresses_benign_disconnects_and_completed_bios_first_guidance(self) -> None:
+        """Verify ReusableThreadingHTTPServer.handle_error silences benign client disconnects while
+        delegating unexpected errors, and verify COMPLETED BIOS-only guidance in Web SPA & TUI."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-web-ux-") as td:
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            try:
+                # 1. Benign disconnects (ConnectionResetError, BrokenPipeError, TimeoutError) produce ZERO traceback
+                for benign_exc in (
+                    ConnectionResetError(104, "Connection reset by peer"),
+                    BrokenPipeError(32, "Broken pipe"),
+                    TimeoutError("timed out"),
+                ):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        try:
+                            raise benign_exc
+                        except Exception:
+                            srv.handle_error(None, ("127.0.0.1", 55555))
+                    self.assertEqual(
+                        err_buf.getvalue(),
+                        "",
+                        f"Benign {type(benign_exc).__name__} must be silently suppressed, got: {err_buf.getvalue()!r}",
+                    )
+
+                # 2. Unexpected runtime errors still delegate to super().handle_error()
+                err_buf_real = io.StringIO()
+                with mock.patch("sys.stderr", err_buf_real):
+                    try:
+                        raise RuntimeError("unexpected_server_bug")
+                    except Exception:
+                        srv.handle_error(None, ("127.0.0.1", 55556))
+                self.assertIn("unexpected_server_bug", err_buf_real.getvalue())
+
+                # 3. Web SPA COMPLETED BIOS-only Option 1 vs Windows App Option 2 + zero innerHTML
+                spa_html = render_spa_html(ctx)
+                self.assertNotIn("innerHTML", spa_html)
+                with open(os.path.join(APP_DIR, "undervolty_web.py"), encoding="utf-8") as wf:
+                    web_src = wf.read()
+                self.assertNotIn("innerHTML", web_src)
+                self.assertIn("Option 1 — Permanent UEFI BIOS (No Windows App Needed — Works on Any OS)", spa_html)
+                self.assertIn("Option 2 — Windows Undervolty App (1-Click Software Apply &amp; Cloud Lottery)", spa_html)
+                self.assertIn("Phone BIOS Guide", spa_html)
+                self.assertIn("Reboot to BIOS", spa_html)
+                self.assertIn(".uvprofile.json", spa_html)
+                self.assertIn("UV1:", spa_html)
+                self.assertIn("8-char Cloud Code", spa_html)
+                self.assertLess(
+                    spa_html.index("Option 1 — Permanent UEFI BIOS"),
+                    spa_html.index("Option 2 — Windows Undervolty App"),
+                    "BIOS-only Option 1 must appear before Windows App Option 2!",
+                )
+            finally:
+                srv.server_close()
+
+            # 4. Monitor TUI COMPLETED screen Option 1 (BIOS-only, Any OS) vs Option 2 (Windows App)
+            sim = SimHardwareBackend(true_limits=[-24, -22, -26, -20], hard_crash_core=-1)
+            orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+            st_done = orch.run(fresh=True)
+            self.assertEqual(st_done["status"], "COMPLETED")
+            tui_done = render_dashboard_frame(td, sim.info(), {}, st_done, 8484)
+            self.assertIn("Option 1 — Permanent ASUS UEFI BIOS (No Windows App Needed — Works on Any OS)", tui_done)
+            self.assertIn("Phone BIOS QR", tui_done)
+            self.assertIn("Reboot to BIOS", tui_done)
+            self.assertIn("Option 2 — Windows Undervolty App (1-Click Software Apply & Cloud Lottery)", tui_done)
+            self.assertIn("1-click Auto-Import", tui_done)
+            self.assertIn(".uvprofile.json", tui_done)
+            self.assertIn("UV1:", tui_done)
+            self.assertIn("8-Char Cloud Code", tui_done)
+            self.assertLess(
+                tui_done.index("Option 1 — Permanent ASUS UEFI BIOS"),
+                tui_done.index("Option 2 — Windows Undervolty App"),
+                "TUI BIOS-only Option 1 must appear before Windows App Option 2!",
+            )
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -312,17 +313,31 @@ def clear_bench_ab_status(data_root: str) -> None:
             pass
 
 
+def get_orchestrator_lock_path(data_root: str, tmp_dir: str = "/tmp") -> str:
+    """Return a RAM-backed PID lockfile path in /tmp keyed by sha1(realpath(data_root))[:12]
+    so no active flock/write FD ever sits on /mnt/usb, falling back to state_dir if /tmp is unwritable."""
+    abs_root = os.path.abspath(data_root)
+    real_root = os.path.realpath(abs_root)
+    if tmp_dir and os.path.isdir(tmp_dir) and os.access(tmp_dir, os.W_OK):
+        digest = hashlib.sha1(real_root.encode("utf-8")).hexdigest()[:12]
+        return os.path.join(tmp_dir, f"undervolty-orch-{digest}.lock")
+    return os.path.join(abs_root, "state", "orchestrator.lock")
+
+
 class OrchestratorLock:
     """Cross-process exclusive flock preventing Web UI, TUI, and init auto-resume
     from ever launching duplicate concurrent orchestrator instances."""
 
-    def __init__(self, data_root: str) -> None:
-        self.state_dir = os.path.join(os.path.abspath(data_root), "state")
-        self.lock_path = os.path.join(self.state_dir, "orchestrator.lock")
+    def __init__(self, data_root: str, tmp_dir: str = "/tmp") -> None:
+        self.data_root = os.path.abspath(data_root)
+        self.state_dir = os.path.join(self.data_root, "state")
+        self.lock_path = get_orchestrator_lock_path(self.data_root, tmp_dir=tmp_dir)
         self._fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        os.makedirs(self.state_dir, exist_ok=True)
+        lock_dir = os.path.dirname(self.lock_path)
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -348,9 +363,9 @@ class OrchestratorLock:
         self._fd = None
 
 
-def is_orchestrator_running(data_root: str) -> bool:
+def is_orchestrator_running(data_root: str, tmp_dir: str = "/tmp") -> bool:
     """Return True if any process currently holds the exclusive orchestrator flock."""
-    lock_path = os.path.join(os.path.abspath(data_root), "state", "orchestrator.lock")
+    lock_path = get_orchestrator_lock_path(data_root, tmp_dir=tmp_dir)
     if not os.path.exists(lock_path):
         return False
     fd = None
@@ -482,14 +497,134 @@ def clear_immutable_flag(path: str) -> bool:
         os.close(fd)
 
 
-def quiesce_usb_mounts_readonly(mounts_text: Optional[str] = None) -> List[str]:
-    """Flush caches and remount writable USB FAT32/exFAT partitions read-only so Linux vfat
-    clears the FAT_STATE_DIRTY bit before reboot -f (prevents Windows Explorer dirty-drive warnings)."""
-    subprocess.run(["sync"], check=False)
+def _path_under_mounts(link_target: str, mounts: Sequence[str]) -> bool:
+    if not link_target:
+        return False
+    clean = link_target[:-10] if link_target.endswith(" (deleted)") else link_target
+    for mnt in mounts:
+        norm = mnt.rstrip("/") or "/"
+        if norm == "/":
+            continue
+        if clean == norm or clean.startswith(norm + "/"):
+            return True
+    return False
+
+
+def _sync_filesystems() -> None:
+    sync_fn = getattr(os, "sync", None)
+    if callable(sync_fn):
+        try:
+            sync_fn()
+            return
+        except OSError:
+            pass
+    try:
+        subprocess.run(["sync"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def _redirect_self_stdio_off_mounts(mounts: Sequence[str], proc_root: str = "/proc") -> List[int]:
+    """Redirect current process fd 1 / fd 2 to /dev/null if /proc/self/fd/{1,2} points under a target USB mount."""
+    redirected: List[int] = []
+    if not mounts:
+        return redirected
+    for fd_num, stream in ((1, sys.stdout), (2, sys.stderr)):
+        fd_link = os.path.join(proc_root, "self", "fd", str(fd_num))
+        try:
+            target = os.readlink(fd_link)
+        except OSError:
+            continue
+        if _path_under_mounts(target, mounts):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+            try:
+                devnull_fd = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull_fd, fd_num)
+                finally:
+                    os.close(devnull_fd)
+                redirected.append(fd_num)
+            except OSError:
+                pass
+    return redirected
+
+
+def _terminate_mount_holders(
+    mounts: Sequence[str],
+    proc_root: str = "/proc",
+    wait_sec: float = 0.4,
+) -> List[int]:
+    """Send SIGTERM (and wait briefly) to other processes holding open FDs under target USB mounts.
+    Never signals os.getpid() or PID 1."""
+    if not mounts or not os.path.isdir(proc_root):
+        return []
+    self_pid = os.getpid()
+    pids: set[int] = set()
+    for fd_path in glob.glob(os.path.join(proc_root, "[0-9]*", "fd", "*")):
+        rel = os.path.relpath(fd_path, proc_root)
+        parts = rel.split(os.sep)
+        if not parts or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid <= 1 or pid == self_pid or pid in pids:
+            continue
+        try:
+            target = os.readlink(fd_path)
+        except OSError:
+            continue
+        if _path_under_mounts(target, mounts):
+            pids.add(pid)
+
+    signaled: List[int] = []
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signaled.append(pid)
+        except OSError:
+            continue
+
+    if signaled and wait_sec > 0.0:
+        deadline = time.monotonic() + float(wait_sec)
+        remaining = set(signaled)
+        while remaining and time.monotonic() < deadline:
+            still_open: set[int] = set()
+            for pid in remaining:
+                pdir = os.path.join(proc_root, str(pid), "fd")
+                if not os.path.isdir(pdir):
+                    continue
+                try:
+                    for fd_name in os.listdir(pdir):
+                        try:
+                            t = os.readlink(os.path.join(pdir, fd_name))
+                        except OSError:
+                            continue
+                        if _path_under_mounts(t, mounts):
+                            still_open.add(pid)
+                            break
+                except OSError:
+                    continue
+            remaining = still_open
+            if remaining:
+                time.sleep(0.05)
+    return signaled
+
+
+def quiesce_usb_mounts_readonly(
+    mounts_text: Optional[str] = None,
+    proc_root: str = "/proc",
+    term_wait_sec: float = 0.4,
+) -> List[str]:
+    """Release open USB FDs, flush caches, and unmount or remount writable USB FAT32/exFAT
+    partitions read-only so Linux vfat clears FAT_STATE_DIRTY before reboot -f (prevents
+    Windows Explorer dirty-drive warnings)."""
     targets: List[str] = []
     if mounts_text is None:
         try:
-            with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(proc_root, "mounts"), "r", encoding="utf-8", errors="replace") as f:
                 mounts_text = f.read()
         except OSError:
             mounts_text = ""
@@ -506,16 +641,49 @@ def quiesce_usb_mounts_readonly(mounts_text: Optional[str] = None) -> List[str]:
         if (is_usb_mnt or is_usb_fat) and mnt not in targets:
             targets.append(mnt)
 
+    if targets:
+        try:
+            if _path_under_mounts(os.getcwd(), targets):
+                os.chdir("/")
+        except OSError:
+            pass
+        _redirect_self_stdio_off_mounts(targets, proc_root=proc_root)
+        _terminate_mount_holders(targets, proc_root=proc_root, wait_sec=term_wait_sec)
+
+    _sync_filesystems()
+
     remounted: List[str] = []
     for mnt in targets:
-        rc = subprocess.run(["mount", "-o", "remount,ro", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        if rc != 0:
-            time.sleep(0.15)
-            subprocess.run(["sync"], check=False)
-            rc = subprocess.run(["mount", "-o", "remount,ro", mnt], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        if rc == 0:
+        quiesced = False
+        cmds = (
+            ["umount", mnt],
+            ["busybox", "umount", mnt],
+            ["mount", "-o", "remount,ro", mnt],
+            ["busybox", "mount", "-o", "remount,ro", mnt],
+        )
+        for attempt in range(2):
+            for cmd in cmds:
+                try:
+                    rc = subprocess.run(
+                        cmd,
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    ).returncode
+                except OSError:
+                    continue
+                if rc == 0:
+                    quiesced = True
+                    break
+            if quiesced:
+                break
+            if attempt == 0:
+                time.sleep(0.15)
+                _sync_filesystems()
+        if quiesced:
             remounted.append(mnt)
-    subprocess.run(["sync"], check=False)
+
+    _sync_filesystems()
     return remounted
 
 
