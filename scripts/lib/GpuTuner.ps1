@@ -1458,7 +1458,7 @@ function Get-GpuDiscoveryState {
     }
     $path = Join-Path $stateDir 'gpu_state.json'
     $st = Read-GpuJsonShared -Path $path
-    if ($null -eq $st) {
+    if ($null -eq $st -or (-not ($st -is [System.Collections.IDictionary]))) {
         return [ordered]@{
             schemaVersion       = 1
             status              = 'IDLE'
@@ -1484,15 +1484,16 @@ function Get-GpuDiscoveryState {
     # Reconcile dead/reused worker PID cleanly (verify process name == Undervolty to avoid Windows PID reuse false positives)
     if (([string]$st['status']) -ieq 'RUNNING' -and (-not [bool]$st['isSimulated'])) {
         $alive = $false
-        if ($null -ne $st['workerPid'] -and ([int]$st['workerPid'] -gt 0)) {
-            $proc = Get-Process -Id ([int]$st['workerPid']) -ErrorAction SilentlyContinue
+        [int]$wpid = 0
+        if ($null -ne $st['workerPid'] -and [int]::TryParse([string]$st['workerPid'], [ref]$wpid) -and ($wpid -gt 0)) {
+            $proc = Get-Process -Id $wpid -ErrorAction SilentlyContinue
             if ($null -ne $proc -and ($proc.ProcessName -ieq 'Undervolty')) {
                 $alive = $true
             }
         }
         if (-not $alive) {
             $guard = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_precommit_guard.json')
-            if ($null -ne $guard -and ([string]$guard['status']) -ieq 'ARMED') {
+            if ($null -ne $guard -and ($guard -is [System.Collections.IDictionary]) -and ([string]$guard['status']) -ieq 'ARMED') {
                 $st['status'] = 'ABORTED'
                 $st['abortReason'] = 'Previous GPU discovery ended abruptly while a V/F commit guard was armed — GPU safe at stock.'
                 $st['stageLabel'] = $st['abortReason']
@@ -1520,7 +1521,8 @@ function Get-GpuBootAutoApplyStatus {
     }
     $meta = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_boot_auto_apply.json')
     $guard = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_precommit_guard.json')
-    if ($null -eq $meta) {
+    $guardIsDict = ($null -ne $guard -and ($guard -is [System.Collections.IDictionary]))
+    if ($null -eq $meta -or (-not ($meta -is [System.Collections.IDictionary]))) {
         return [ordered]@{
             exists             = $false
             enabled            = $false
@@ -1531,12 +1533,12 @@ function Get-GpuBootAutoApplyStatus {
             maxLockedClockMhz  = $null
             memClockOffsetMhz  = 0
             powerLimitWatts    = $null
-            guardStatus        = if ($null -ne $guard) { [string]$guard['status'] } else { 'CLEAR' }
+            guardStatus        = if ($guardIsDict) { [string]$guard['status'] } else { 'CLEAR' }
             abortReason        = ''
         }
     }
     $meta['exists'] = $true
-    $meta['guardStatus'] = if ($null -ne $guard) { [string]$guard['status'] } else { [string]($meta['lastGuardStatus'] ?? 'CLEAR') }
+    $meta['guardStatus'] = if ($guardIsDict) { [string]$guard['status'] } else { [string]($meta['lastGuardStatus'] ?? 'CLEAR') }
     return $meta
 }
 
@@ -1550,7 +1552,8 @@ function Get-SavedGpuProfiles {
     $items = [System.Collections.Generic.List[object]]::new()
     foreach ($f in @(Get-ChildItem -Path $dir -Filter '*.uvgpu.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
         $p = Read-GpuJsonShared -Path $f.FullName
-        if ($null -ne $p -and ([int]($p['schemaVersion'] ?? 0) -eq 1)) {
+        [int]$sv = 0
+        if ($null -ne $p -and ($p -is [System.Collections.IDictionary]) -and $null -ne $p['schemaVersion'] -and [int]::TryParse([string]$p['schemaVersion'], [ref]$sv) -and $sv -eq 1) {
             $p['filePath'] = $f.FullName
             $items.Add($p)
         }

@@ -3147,16 +3147,24 @@ function Get-CachedGpuCapabilities {
 }
 
 function Get-SafeGpuBaseFileName {
-    param([string]$RawPath = '')
+    param(
+        [string]$RawPath = '',
+        [switch]$RequireLeafOnly
+    )
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return '' }
     $trimmed = $RawPath.Trim()
+    if ($trimmed -match '[\x00-\x1F]') { return '' }
+    if ($RequireLeafOnly) {
+        if ($trimmed -match '[\\/:*?"<>|]' -or $trimmed -eq '.' -or $trimmed -eq '..' -or $trimmed -match '\.\.') { return '' }
+        return $trimmed
+    }
     if ($trimmed.EndsWith('\') -or $trimmed.EndsWith('/') -or $trimmed -match '^[A-Za-z]:$') { return '' }
     try {
         $leaf = [System.IO.Path]::GetFileName($trimmed)
     } catch {
         return ''
     }
-    if ([string]::IsNullOrWhiteSpace($leaf) -or $leaf -match '[\\/:]' -or $leaf -eq '.' -or $leaf -eq '..') {
+    if ([string]::IsNullOrWhiteSpace($leaf) -or $leaf -match '[\\/:*?"<>|\x00-\x1F]' -or $leaf -eq '.' -or $leaf -eq '..') {
         return ''
     }
     return $leaf
@@ -3166,24 +3174,65 @@ function ConvertTo-SanitizedGpuApiText {
     param([string]$Text = '')
     if ([string]::IsNullOrWhiteSpace($Text)) { return $Text }
     $clean = $Text
-    $clean = $clean -replace "'(?:(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))|\\\\|/(?:Users|home)/)[^'\r\n]+'", "'[path]'"
-    $clean = $clean -replace '"(?:(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))|\\\\|/(?:Users|home)/)[^"\r\n]+"', '"[path]"'
-    $clean = $clean -replace '(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))[^\s"''<>|]+', '[path]'
-    $clean = $clean -replace '\\\\[^\s"''<>|]+', '[path]'
-    $clean = $clean -replace '/(?:Users|home)/[^\s"''<>|]+', '[path]'
+    # 1. Quoted local paths (handles arbitrary spaces inside single or double quotes)
+    $clean = $clean -replace "'(?:file://|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))|\\\\|/(?:Users|home|tmp|var|mnt|root|etc|opt|private|Volumes)/)[^'\r\n]*'", "'[path]'"
+    $clean = $clean -replace '"(?:file://|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))|\\\\|/(?:Users|home|tmp|var|mnt|root|etc|opt|private|Volumes)/)[^"\r\n]*"', '"[path]"'
+    # 2. Unquoted file:// URIs
+    $clean = $clean -replace 'file://(?:[^\s"''<>|)\]},;.]|\.(?=[A-Za-z0-9_]))+', '[path]'
+
+    $bsDirs = '(?:[^\s"''<>|,;:\\/]+(?: [^\s"''<>|,;:\\/]+){0,3}\\(?!\\))*'
+    $fsDirsNoSpace = '(?:[^\s"''<>|,;:\\/]+/(?!/))*'
+    $leafSpacedFile = '[^\s"''<>|()\[\]{},;:\\/.]+(?: [^\s"''<>|()\[\]{},;:\\/.]+){1,3}(?:\.[A-Za-z0-9_]+)*\.[A-Za-z][A-Za-z0-9]{0,7}'
+    $leafToken = '(?:[^\s"''<>|)\]},;.]|\.(?=[A-Za-z0-9_]))*'
+    $leafAny = "(?:$leafSpacedFile|$leafToken)"
+
+    # 3. Unquoted Win32 device/extended paths (\\?\..., \\.\...) and UNC paths (\\server\share\...)
+    $clean = $clean -replace ("\\\\(?:[?.]\\(?:[A-Za-z]:\\)?)?" + $bsDirs + $leafAny), '[path]'
+    # 4. Unquoted Windows drive-letter backslash paths (including spaced dirs/files & bare C:\)
+    $clean = $clean -replace ("(?<![A-Za-z0-9_])[A-Za-z]:\\(?!\\)" + $bsDirs + $leafAny), '[path]'
+    # 5. Unquoted Windows drive-letter forward-slash paths (excluding https:// etc.; avoids eating prose like Phase 1/4)
+    $clean = $clean -replace ("(?<![A-Za-z0-9_])[A-Za-z]:/(?!/)" + $fsDirsNoSpace + $leafToken), '[path]'
+    # 6. Unquoted POSIX local root paths (preserving URL paths via negative lookbehind)
+    $clean = $clean -replace ("(?<![A-Za-z0-9_:/])/(?:Users|home|tmp|var|mnt|root|etc|opt|private|Volumes)/" + $fsDirsNoSpace + $leafToken), '[path]'
     return $clean
+}
+
+function Copy-GpuSanitizedApiValue {
+    param(
+        $Value,
+        [int]$Depth = 0
+    )
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string]) { return (ConvertTo-SanitizedGpuApiText -Text $Value) }
+    if ($Value -is [ValueType]) { return $Value }
+    if ($Depth -ge 12) { return $null }
+    if ($Value -is [System.Collections.IDictionary]) {
+        return (Copy-GpuSanitizedApiObject -Source $Value -Depth ($Depth + 1))
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($item in $Value) {
+            $items.Add((Copy-GpuSanitizedApiValue -Value $item -Depth ($Depth + 1)))
+        }
+        return ,($items.ToArray())
+    }
+    if ($Value -is [PSCustomObject]) {
+        return (Copy-GpuSanitizedApiObject -Source $Value -Depth ($Depth + 1))
+    }
+    return $Value
 }
 
 function Copy-GpuSanitizedApiObject {
     param(
         $Source,
-        [switch]$KeepFileName
+        [switch]$KeepFileName,
+        [int]$Depth = 0
     )
     if ($null -eq $Source) { return $null }
+    if ($Depth -ge 12) { return [ordered]@{} }
     $out = [ordered]@{}
-    $omitKeys = @('filePath', 'activeProfilePath', 'profilePath')
-    $textKeys = @('stageLabel', 'abortReason', 'notes', 'error')
     $rawFilePath = ''
+    $rawFileName = ''
 
     $entries = [System.Collections.Generic.List[object]]::new()
     if ($Source -is [System.Collections.IDictionary]) {
@@ -3199,7 +3248,7 @@ function Copy-GpuSanitizedApiObject {
     foreach ($e in $entries) {
         $k = $e.Key
         $v = $e.Value
-        if ($omitKeys -contains $k) {
+        if ($k -imatch '(?:^|_)path$' -or $k -imatch 'Path$' -or $k -imatch '(?:^|_)dir$' -or $k -imatch 'Dir$' -or $k -imatch 'Directory$') {
             if ($KeepFileName -and $k -ieq 'filePath' -and $null -ne $v) {
                 $rawFilePath = [string]$v
             }
@@ -3207,20 +3256,22 @@ function Copy-GpuSanitizedApiObject {
         }
         if ($k -ieq 'fileName') {
             if ($KeepFileName -and $null -ne $v) {
-                $leaf = Get-SafeGpuBaseFileName -RawPath ([string]$v)
-                if (-not [string]::IsNullOrWhiteSpace($leaf)) { $out['fileName'] = $leaf }
+                $rawFileName = [string]$v
             }
             continue
         }
-        if (($textKeys -contains $k) -and ($v -is [string])) {
-            $out[$k] = ConvertTo-SanitizedGpuApiText -Text $v
-            continue
-        }
-        $out[$k] = $v
+        $out[$k] = Copy-GpuSanitizedApiValue -Value $v -Depth ($Depth + 1)
     }
 
-    if ($KeepFileName -and (-not $out.Contains('fileName')) -and (-not [string]::IsNullOrWhiteSpace($rawFilePath))) {
-        $leaf = Get-SafeGpuBaseFileName -RawPath $rawFilePath
+    if ($KeepFileName) {
+        $leaf = ''
+        if (-not [string]::IsNullOrWhiteSpace($rawFilePath)) {
+            # Authoritative disk filePath always takes precedence over any untrusted fileName key in JSON
+            $leaf = Get-SafeGpuBaseFileName -RawPath $rawFilePath
+        } elseif (-not [string]::IsNullOrWhiteSpace($rawFileName)) {
+            # Untrusted JSON fileName is only accepted if already a clean basename (no separators or traversal)
+            $leaf = Get-SafeGpuBaseFileName -RawPath $rawFileName -RequireLeafOnly
+        }
         if (-not [string]::IsNullOrWhiteSpace($leaf)) {
             $out['fileName'] = $leaf
         }
@@ -3238,9 +3289,10 @@ function Get-GpuStatusApiPayload {
     $caps = Copy-GpuSanitizedApiObject -Source $capsRaw
     $disc = Copy-GpuSanitizedApiObject -Source $discRaw
     $boot = Copy-GpuSanitizedApiObject -Source $bootRaw
-    $profs = @(foreach ($pr in $profsRaw) {
-        if ($null -ne $pr) { Copy-GpuSanitizedApiObject -Source $pr -KeepFileName }
-    })
+    $profs = [System.Collections.Generic.List[object]]::new()
+    foreach ($pr in $profsRaw) {
+        if ($null -ne $pr) { $profs.Add((Copy-GpuSanitizedApiObject -Source $pr -KeepFileName)) }
+    }
 
     return [ordered]@{
         ok           = $true
@@ -3248,7 +3300,7 @@ function Get-GpuStatusApiPayload {
         capabilities = $caps
         discovery    = $disc
         bootStartup  = $boot
-        profiles     = $profs
+        profiles     = $profs.ToArray()
         timestampUtc = [DateTime]::UtcNow.ToString('O')
     }
 }
@@ -3318,7 +3370,8 @@ function Invoke-GpuActionApi {
         $profName = if (-not [string]::IsNullOrWhiteSpace([string]$body['name'])) { [string]$body['name'] } else { "$shortGpu $goal ($coreOff MHz)" }
         $disc = Get-GpuDiscoveryState -Config $cfg
         $exp = Export-GpuProfile -Name $profName -CoreClockOffsetMhz $coreOff -MaxLockedClockMhz $capVal -MemClockOffsetMhz $memOff -PowerLimitWatts $pwrVal -GoalPreset $goal -SafetyMarginCoreMhz $safetyCore -SafetyMarginMemMhz $safetyMem -Capabilities $caps -Baseline $disc['baseline'] -Tuned $disc['tuned'] -Config $cfg -Notes 'Saved from Undervolty Web Control Center'
-        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; id = $exp.Id; path = $exp.Path; message = "Saved $($exp.Id).uvgpu.json" } }
+        $savedLeaf = Get-SafeGpuBaseFileName -RawPath ([string]$exp.Path)
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; id = $exp.Id; fileName = $savedLeaf; message = "Saved $($exp.Id).uvgpu.json" } }
     }
 
     $exePath = if (Get-Command Resolve-UndervoltyGpuExePath -ErrorAction SilentlyContinue) { Resolve-UndervoltyGpuExePath -RepoRoot $cfg.RepoRoot } else { '' }
@@ -7257,7 +7310,8 @@ function Invoke-HandleRequest {
     }
     catch {
         try {
-            Send-HttpResponse -Response $res -StatusCode 500 -Body (@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)
+            $safeErr = ConvertTo-SanitizedGpuApiText -Text ([string]$_.Exception.Message)
+            Send-HttpResponse -Response $res -StatusCode 500 -Body (@{ ok = $false; error = $safeErr } | ConvertTo-Json -Compress)
         } catch {}
     }
 }
@@ -7782,16 +7836,25 @@ if ($SelfTest) {
                 throw "SelfTest GET /api/gpu/status failed (HTTP $($rGpuSt.StatusCode))"
             }
 
-            # LAN Privacy Guard: seed mock saved GPU profile, discovery state, and boot startup metadata with local paths
-            # and verify GET /api/gpu/status strips all local filesystem paths while internal helpers still retain full paths
+            # LAN Privacy Guard: seed mock saved GPU profiles (0, 1, 2 + malformed), discovery state (with nested steps[] & hardware.error),
+            # and boot startup metadata with local paths, and verify GET /api/gpu/status strips all local filesystem paths
+            # across loopback & LAN responses while internal helpers still retain full paths
+            if ([string]$rGpuSt.Body -notmatch '"profiles":\[\]') {
+                throw "SelfTest GET /api/gpu/status (empty) expected JSON array 'profiles':[], got: $($rGpuSt.Body)"
+            }
             $mockGpuProfDir = Join-Path $cfg.Paths.ProfilesDir 'gpu'
             New-Item -ItemType Directory -Force -Path $mockGpuProfDir | Out-Null
             $mockGpuProfFile = Join-Path $mockGpuProfDir 'mock-rtx5080-sweet.uvgpu.json'
+            $mockGpuProfFile2 = Join-Path $mockGpuProfDir 'mock-rtx5080-quiet.uvgpu.json'
+            $mockGpuBadArrFile = Join-Path $mockGpuProfDir 'malformed-array.uvgpu.json'
+            $mockGpuBadVerFile = Join-Path $mockGpuProfDir 'malformed-ver.uvgpu.json'
             $mockSecretPath = 'C:\Users\secretuser\AppData\Local\Undervolty\profiles\gpu\mock-rtx5080-sweet.uvgpu.json'
             Save-JsonAtomic -Path $mockGpuProfFile -Data ([ordered]@{
                 schemaVersion       = 1
                 id                  = 'mock-rtx5080-sweet'
-                name                = 'RTX 5080 SweetSpot'
+                name                = 'RTX 5080 SweetSpot (C:\Users\Jane Doe\AppData\Local\Undervolty\sweet.uvgpu.json)'
+                fileName            = 'C:\Users\alice\spoofed.uvgpu.json'
+                sourcePath          = 'C:\Users\secretuser\usb\from_usb.uvgpu.json'
                 savedUtc            = [DateTime]::UtcNow.ToString('O')
                 sourcePlatform      = 'Undervolty-Windows'
                 goalPreset          = 'SweetSpot'
@@ -7806,25 +7869,29 @@ if ($SelfTest) {
                 powerLimitWatts     = 360.0
                 safetyMarginCoreMhz = -15
                 safetyMarginMemMhz  = -250
+                capabilities        = [ordered]@{ error = 'Could not open C:\Program Files (x86)\NVIDIA Corporation\NVSMI\nvml.dll in Phase 1/4' }
                 notes               = "Imported from '$mockSecretPath' via https://undervolty.dev/gpu"
             })
             $mockGpuStateFile = Join-Path $cfg.Paths.StateDir 'gpu_state.json'
             Save-JsonAtomic -Path $mockGpuStateFile -Data ([ordered]@{
                 schemaVersion       = 1
-                status              = 'COMPLETED'
+                status              = 'ABORTED'
                 isSimulated         = $true
                 goalPreset          = 'SweetSpot'
                 tuneProfile         = 'Standard'
                 phaseIndex          = 4
                 totalPhases         = 5
-                currentPhase        = 'Completed'
-                percentComplete     = 100.0
-                stageLabel          = "Completed (source: 'C:\Users\secretuser\AppData\Local\Undervolty\state\gpu_state.json')"
-                abortReason         = ''
+                currentPhase        = 'Aborted'
+                percentComplete     = 85.0
+                stageLabel          = 'Failed reading C:\Users\Jane Doe\AppData\Local\Undervolty\state\gpu_state.json in Phase 4/4'
+                abortReason         = 'Access denied to C:\ and (C:\Users\secretuser\gpu_state.json)'
                 activeProfileId     = 'mock-rtx5080-sweet'
                 activeProfileName   = 'RTX 5080 SweetSpot'
                 activeProfilePath   = $mockSecretPath
-                steps               = @()
+                hardware            = [ordered]@{ error = 'NVML probe failed at \\?\C:\Users\Jane Doe\nvml.dll'; loadedLibraryPath = 'C:\Windows\System32\nvml.dll' }
+                steps               = @(
+                    [ordered]@{ phaseIndex = 4; outcome = 'FAIL'; detail = 'Write failed: C:\Users\Jane Doe\AppData\Local\Undervolty\profiles\gpu\mock-rtx5080-sweet.uvgpu.json' }
+                )
             })
             $mockGpuBootFile = Join-Path $cfg.Paths.StateDir 'gpu_boot_auto_apply.json'
             Save-JsonAtomic -Path $mockGpuBootFile -Data ([ordered]@{
@@ -7840,44 +7907,101 @@ if ($SelfTest) {
                 maxLockedClockMhz  = 2820
                 memClockOffsetMhz  = 1250
                 powerLimitWatts    = 360.0
+                abortReason        = 'Guard file /tmp/uf-webstop-selftest-1/guard.json and /mnt/c/Users/secretuser/a.json and file:///C:/Users/secretuser/b.json'
             })
 
-            $rGpuPriv = & $invokeTest 'GET' '/api/gpu/status'
+            # 1-profile + 1-step check (ensures both profiles and discovery.steps serialize as JSON arrays, not single objects)
+            $rGpuPriv1 = & $invokeTest 'GET' '/api/gpu/status'
+            $privBody1 = [string]$rGpuPriv1.Body
+            if ($rGpuPriv1.StatusCode -ne 200 -or $privBody1 -notmatch '"profiles":\[\{' -or $privBody1 -notmatch '"steps":\[\{') {
+                throw "SelfTest GET /api/gpu/status (1 profile / 1 step) expected JSON arrays for profiles & steps: body=$privBody1"
+            }
+
+            # Add 2nd valid profile + 2 malformed .uvgpu.json files and verify simulated LAN Host + non-loopback payload
+            Save-JsonAtomic -Path $mockGpuProfFile2 -Data ([ordered]@{
+                schemaVersion       = 1
+                id                  = 'mock-rtx5080-quiet'
+                name                = 'RTX 5080 Quiet'
+                savedUtc            = [DateTime]::UtcNow.AddMinutes(-5).ToString('O')
+                sourcePlatform      = 'Undervolty-Windows'
+                goalPreset          = 'Quiet'
+                gpuVendor           = 'NVIDIA'
+                gpuName             = 'NVIDIA GeForce RTX 5080'
+                pciDeviceId         = '0x2C0210DE'
+                driverVersion       = '616.56'
+                method              = 'nvml_clock_offset_v1_locked_cap'
+                coreClockOffsetMhz  = 195
+                maxLockedClockMhz   = 2550
+                memClockOffsetMhz   = 1000
+                powerLimitWatts     = 288.0
+                notes               = 'Quiet preset (C:\Users\secretuser\quiet.uvgpu.json) · https://undervolty.dev/gpu'
+            })
+            Set-Content -Path $mockGpuBadArrFile -Value '[1, 2, 3]' -Encoding utf8NoBOM
+            Set-Content -Path $mockGpuBadVerFile -Value '{"schemaVersion":"invalid"}' -Encoding utf8NoBOM
+
+            $script:LanBound = $true
+            try {
+                $rGpuPriv = & $invokeTest 'GET' '/api/gpu/status' '' @{} "192.168.1.50:$testPort"
+            } finally {
+                $script:LanBound = $false
+            }
             $jGpuPriv = $rGpuPriv.Body | ConvertFrom-Json
             $privProfs = @((Get-Prop $jGpuPriv 'profiles' @()))
             $privDisc = Get-Prop $jGpuPriv 'discovery' $null
             $privBoot = Get-Prop $jGpuPriv 'bootStartup' $null
             $privBody = [string]$rGpuPriv.Body
-            if ($rGpuPriv.StatusCode -ne 200 -or $privProfs.Count -ne 1) {
-                throw "SelfTest GET /api/gpu/status (seeded) expected 1 profile, got HTTP $($rGpuPriv.StatusCode) count=$($privProfs.Count)"
+            if ($rGpuPriv.StatusCode -ne 200 -or $privProfs.Count -ne 2) {
+                throw "SelfTest GET /api/gpu/status (LAN 2 valid + 2 malformed) expected 2 profiles, got HTTP $($rGpuPriv.StatusCode) count=$($privProfs.Count) body=$privBody"
             }
-            if ([string](Get-Prop $privProfs[0] 'fileName' '') -ne 'mock-rtx5080-sweet.uvgpu.json' -or
-                $null -ne $privProfs[0].PSObject.Properties['filePath'] -or
+            $sweetProf = $privProfs | Where-Object { [string]$_.id -eq 'mock-rtx5080-sweet' } | Select-Object -First 1
+            if ($null -eq $sweetProf -or
+                [string](Get-Prop $sweetProf 'fileName' '') -ne 'mock-rtx5080-sweet.uvgpu.json' -or
+                $null -ne $sweetProf.PSObject.Properties['filePath'] -or
+                $null -ne $sweetProf.PSObject.Properties['sourcePath'] -or
                 $null -ne $privDisc.PSObject.Properties['activeProfilePath'] -or
                 $null -ne $privBoot.PSObject.Properties['profilePath']) {
-                throw "SelfTest GET /api/gpu/status failed path-field omission/basename check: body=$privBody"
+                throw "SelfTest GET /api/gpu/status failed path-field omission/authoritative basename check: body=$privBody"
             }
-            if ($privBody -match '"(?:filePath|activeProfilePath|profilePath)"\s*:' -or
+            $lanPayloadDirect = Get-GpuStatusApiPayload -IsLoopback $false
+            $lanJsonDirect = $lanPayloadDirect | ConvertTo-Json -Depth 10 -Compress
+            if ([bool]$lanPayloadDirect['canMutate'] -ne $false -or $lanJsonDirect -match 'secretuser|Jane Doe|\bDoe\b|spoofed\.uvgpu\.json') {
+                throw "SelfTest Get-GpuStatusApiPayload -IsLoopback `$false failed canMutate/privacy check: $lanJsonDirect"
+            }
+            if ($privBody -match '"(?:filePath|activeProfilePath|profilePath|sourcePath|destinationPath|loadedLibraryPath)"\s*:' -or
                 $privBody -match '(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))' -or
-                $privBody -match 'secretuser' -or
-                $privBody -match 'uf-webstop-selftest') {
+                $privBody -match 'secretuser|Jane Doe|\bDoe\b|Program Files|spoofed\.uvgpu\.json|uf-webstop-selftest|file://|/tmp/|/mnt/c') {
                 throw "SelfTest GET /api/gpu/status leaked local filesystem path in JSON response: body=$privBody"
             }
-            if ([string](Get-Prop $privProfs[0] 'notes' '') -notmatch 'https://undervolty\.dev/gpu') {
-                throw "SelfTest GET /api/gpu/status corrupted legitimate URL in notes: '$(Get-Prop $privProfs[0] 'notes' '')'"
+            if ([string](Get-Prop $sweetProf 'notes' '') -notmatch 'https://undervolty\.dev/gpu' -or
+                [string](Get-Prop $privDisc 'stageLabel' '') -notmatch 'Phase 4/4' -or
+                [string](Get-Prop $privDisc 'abortReason' '') -notmatch '\(\[path\]\)' -or
+                [string](Get-Prop $sweetProf 'pciDeviceId' '') -ne '0x2C0210DE') {
+                throw "SelfTest GET /api/gpu/status corrupted legitimate URL/Phase/paren/PCI text: body=$privBody"
             }
-            # Edge cases: non-mutating clone, trailing-slash dir path, UNC/POSIX/spaced paths in text
+            # Edge cases: deep non-mutation, spoofed fileName without filePath rejected, trailing-slash dir path, UNC/POSIX/spaced paths in text
             $origMemObj = [ordered]@{
                 id          = 'x'
+                fileName    = '../evil/spoofed.uvgpu.json'
                 filePath    = 'C:\Users\secretuser\AppData\Local\Undervolty\profiles\gpu\x.uvgpu.json'
+                hardware    = [ordered]@{ error = 'Failed loading C:\Users\Jane Doe\nvml.dll' }
+                steps       = @([ordered]@{ detail = 'Saved C:\Users\John Doe\My Profiles\rtx 5080.uvgpu.json, retrying.' })
                 abortReason = 'Failed reading "C:\Users\John Doe\secret.json" or \\nas\share\dump.bin or /home/secretuser/gpu.json (see https://undervolty.dev/gpu)'
             }
             $sanMemObj = Copy-GpuSanitizedApiObject -Source $origMemObj -KeepFileName
             if ($sanMemObj.Contains('filePath') -or $sanMemObj['fileName'] -ne 'x.uvgpu.json' -or
                 $origMemObj['filePath'] -notmatch 'secretuser' -or
+                $origMemObj['hardware']['error'] -notmatch 'Jane Doe' -or
+                $origMemObj['steps'][0]['detail'] -notmatch 'John Doe' -or
+                $sanMemObj['hardware']['error'] -match 'Jane Doe|\bDoe\b' -or
+                $sanMemObj['steps'][0]['detail'] -match 'John Doe|My Profiles|5080\.uvgpu\.json' -or
+                $sanMemObj['steps'][0]['detail'] -notmatch '\[path\], retrying\.' -or
                 $sanMemObj['abortReason'] -match 'John Doe|nas|secretuser|(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))' -or
                 $sanMemObj['abortReason'] -notmatch 'https://undervolty\.dev/gpu') {
-                throw "SelfTest Copy-GpuSanitizedApiObject failed non-mutation or UNC/POSIX/spaced-path redaction: $($sanMemObj | ConvertTo-Json -Compress)"
+                throw "SelfTest Copy-GpuSanitizedApiObject failed deep non-mutation or nested/spaced-path redaction: $($sanMemObj | ConvertTo-Json -Depth 10 -Compress)"
+            }
+            $spoofOnlySan = Copy-GpuSanitizedApiObject -Source ([ordered]@{ id = 'x'; fileName = '../evil/spoofed.uvgpu.json' }) -KeepFileName
+            if ($spoofOnlySan.Contains('fileName')) {
+                throw "SelfTest Copy-GpuSanitizedApiObject accepted traversal fileName when filePath absent"
             }
             $dirOnlySan = Copy-GpuSanitizedApiObject -Source ([ordered]@{ id = 'x'; filePath = 'C:\Users\secretuser\' }) -KeepFileName
             if ($dirOnlySan.Contains('fileName') -or $dirOnlySan.Contains('filePath')) {
@@ -7887,12 +8011,21 @@ if ($SelfTest) {
             $intDisc = Get-GpuDiscoveryState -Config $cfg
             $intBoot = Get-GpuBootAutoApplyStatus -Config $cfg
             $intProfs = @(Get-SavedGpuProfiles -Config $cfg)
+            $intSweet = $intProfs | Where-Object { [string]$_['id'] -eq 'mock-rtx5080-sweet' } | Select-Object -First 1
             if ([string]$intDisc['activeProfilePath'] -ne $mockSecretPath -or
                 [string]$intBoot['profilePath'] -ne $mockSecretPath -or
-                $intProfs.Count -ne 1 -or [string]$intProfs[0]['filePath'] -ne $mockGpuProfFile) {
+                $intProfs.Count -ne 2 -or $null -eq $intSweet -or [string]$intSweet['filePath'] -ne $mockGpuProfFile) {
                 throw "SelfTest internal GPU helpers lost full paths after /api/gpu/status sanitization"
             }
-            Remove-Item -Path $mockGpuStateFile, $mockGpuBootFile, $mockGpuProfFile -Force -ErrorAction SilentlyContinue
+            # Malformed gpu_state.json / gpu_boot_auto_apply.json must not crash GET /api/gpu/status
+            Set-Content -Path $mockGpuStateFile -Value '[1, 2, 3]' -Encoding utf8NoBOM
+            Set-Content -Path $mockGpuBootFile -Value '[1, 2, 3]' -Encoding utf8NoBOM
+            $rGpuMalformed = & $invokeTest 'GET' '/api/gpu/status'
+            $jGpuMalformed = $rGpuMalformed.Body | ConvertFrom-Json
+            if ($rGpuMalformed.StatusCode -ne 200 -or [string](Get-Prop (Get-Prop $jGpuMalformed 'discovery' $null) 'status' '') -ne 'IDLE' -or [string](Get-Prop (Get-Prop $jGpuMalformed 'bootStartup' $null) 'status' '') -ne 'NOT_INSTALLED') {
+                throw "SelfTest GET /api/gpu/status crashed or failed fallback on malformed state/boot JSON: HTTP $($rGpuMalformed.StatusCode) body=$($rGpuMalformed.Body)"
+            }
+            Remove-Item -Path $mockGpuStateFile, $mockGpuBootFile, $mockGpuProfFile, $mockGpuProfFile2, $mockGpuBadArrFile, $mockGpuBadVerFile -Force -ErrorAction SilentlyContinue
 
             $rGpuNoCsrf = & $invokeTest 'POST' '/api/gpu/start' '{"goal":"SweetSpot","profile":"Quick"}' @{}
             if ($rGpuNoCsrf.StatusCode -ne 403) {
