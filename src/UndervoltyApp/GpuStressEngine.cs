@@ -34,115 +34,14 @@ namespace Undervolty.App
 
     /// <summary>
     /// Built-in zero-dependency Windows GPU stress & deterministic checksum engine using
-    /// nvcuda.dll (PTX JIT compute + GDDR7 VRAM bandwidth/checksum kernels) and
+    /// nvcuda.dll (PTX JIT FP32/INT32 + sm_80+ Hardware Tensor Core mma.sync + GDDR7 VRAM kernels),
+    /// vulkan-1.dll (VK_KHR_ray_query Hardware RT Core BVH traversal), and
     /// d3d11.dll + dxgi.dll + d3dcompiler_47.dll (offscreen 3D raster/pixel shader load).
     /// Pure safe C# 5 — zero external downloads, zero /unsafe required.
     /// </summary>
     public sealed class LiveGpuStressBackend : IGpuStressBackend
     {
-        private const string PtxSource =
-            ".version 7.0\n" +
-            ".target sm_75\n" +
-            ".address_size 64\n" +
-            "\n" +
-            ".visible .entry uv_fma_check(.param .u64 outPtr, .param .u32 iters, .param .u32 seed) {\n" +
-            "  .shared .u32 sdata[256];\n" +
-            "  .reg .u32 %r<18>;\n" +
-            "  .reg .u64 %rd<5>;\n" +
-            "  .reg .f32 %f<20>;\n" +
-            "  .reg .pred %p0;\n" +
-            "  ld.param.u64 %rd0, [outPtr];\n" +
-            "  ld.param.u32 %r0, [iters];\n" +
-            "  ld.param.u32 %r1, [seed];\n" +
-            "  mov.u32 %r2, %ctaid.x;\n" +
-            "  mov.u32 %r3, %ntid.x;\n" +
-            "  mov.u32 %r4, %tid.x;\n" +
-            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
-            "  // Initialize 8 FP32 chaotic lanes strictly inside [-1.5, +1.5) subset of invariant [-1.92, +1.92]\n" +
-            "  add.u32 %r6, %r5, %r1;\n" +
-            "  and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f0, %r13; fma.rn.f32 %f0, %f0, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f1, %r13; fma.rn.f32 %f1, %f1, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f2, %r13; fma.rn.f32 %f2, %f2, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f3, %r13; fma.rn.f32 %f3, %f3, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f4, %r13; fma.rn.f32 %f4, %f4, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f5, %r13; fma.rn.f32 %f5, %f5, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f6, %r13; fma.rn.f32 %f6, %f6, 0f3B400000, 0fBFC00000;\n" +
-            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f7, %r13; fma.rn.f32 %f7, %f7, 0f3B400000, 0fBFC00000;\n" +
-            "  mov.f32 %f16, 0f3CF5C28F;\n" +
-            "  mov.f32 %f17, 0f3FEE147B;\n" +
-            "  // Initialize 4 INT32 ALU lanes\n" +
-            "  mul.lo.u32 %r6, %r5, 2654435761;\n" +
-            "  xor.b32 %r8, %r6, %r1;\n" +
-            "  add.u32 %r13, %r1, 2654435769; xor.b32 %r9, %r6, %r13;\n" +
-            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r10, %r6, %r13;\n" +
-            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r11, %r6, %r13;\n" +
-            "  mov.u32 %r7, 0;\n" +
-            "FMA_LOOP:\n" +
-            "  setp.ge.u32 %p0, %r7, %r0;\n" +
-            "  @%p0 bra FMA_DONE;\n" +
-            "  // Coupled bounded chaotic logistic FMA: t_i = 0.03*f_{i+1} + 1.86 in [1.802, 1.918]; f_i = t_i - f_i^2 in [-1.884, 1.918]\n" +
-            "  fma.rn.f32 %f8,  %f16, %f1, %f17;\n" +
-            "  fma.rn.f32 %f9,  %f16, %f2, %f17;\n" +
-            "  fma.rn.f32 %f10, %f16, %f3, %f17;\n" +
-            "  fma.rn.f32 %f11, %f16, %f4, %f17;\n" +
-            "  fma.rn.f32 %f12, %f16, %f5, %f17;\n" +
-            "  fma.rn.f32 %f13, %f16, %f6, %f17;\n" +
-            "  fma.rn.f32 %f14, %f16, %f7, %f17;\n" +
-            "  fma.rn.f32 %f15, %f16, %f0, %f17;\n" +
-            "  neg.f32 %f18, %f0; fma.rn.f32 %f0, %f18, %f0, %f8;\n" +
-            "  neg.f32 %f18, %f1; fma.rn.f32 %f1, %f18, %f1, %f9;\n" +
-            "  neg.f32 %f18, %f2; fma.rn.f32 %f2, %f18, %f2, %f10;\n" +
-            "  neg.f32 %f18, %f3; fma.rn.f32 %f3, %f18, %f3, %f11;\n" +
-            "  neg.f32 %f18, %f4; fma.rn.f32 %f4, %f18, %f4, %f12;\n" +
-            "  neg.f32 %f18, %f5; fma.rn.f32 %f5, %f18, %f5, %f13;\n" +
-            "  neg.f32 %f18, %f6; fma.rn.f32 %f6, %f18, %f6, %f14;\n" +
-            "  neg.f32 %f18, %f7; fma.rn.f32 %f7, %f18, %f7, %f15;\n" +
-            "  mad.lo.u32 %r8, %r8, 1664525, 1013904223;\n" +
-            "  shr.u32 %r13, %r9, 13; xor.b32 %r9, %r9, %r13; mad.lo.u32 %r9, %r9, 2246822519, %r8;\n" +
-            "  mul.lo.u32 %r10, %r10, 2654435761; xor.b32 %r10, %r10, %r9;\n" +
-            "  add.u32 %r11, %r11, %r10; mul.lo.u32 %r11, %r11, 3266489917; shr.u32 %r14, %r8, 7; xor.b32 %r11, %r11, %r14;\n" +
-            "  add.u32 %r7, %r7, 1;\n" +
-            "  bra FMA_LOOP;\n" +
-            "FMA_DONE:\n" +
-            "  mov.u32 %r12, 2166136261;\n" +
-            "  mov.b32 %r13, %f0; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f1; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f2; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f3; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f4; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f5; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f6; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.b32 %r13, %f7; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  xor.b32 %r12, %r12, %r8;  mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  xor.b32 %r12, %r12, %r9;  mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  xor.b32 %r12, %r12, %r10; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  xor.b32 %r12, %r12, %r11; mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  mov.u64 %rd1, sdata;\n" +
-            "  mul.wide.u32 %rd2, %r4, 4;\n" +
-            "  add.u64 %rd3, %rd1, %rd2;\n" +
-            "  st.shared.u32 [%rd3], %r12;\n" +
-            "  bar.sync 0;\n" +
-            "  setp.ne.u32 %p0, %r4, 0;\n" +
-            "  @%p0 bra FMA_RET;\n" +
-            "  mov.u32 %r12, 2166136261;\n" +
-            "  mov.u32 %r7, 0;\n" +
-            "RED_LOOP:\n" +
-            "  setp.ge.u32 %p0, %r7, %r3;\n" +
-            "  @%p0 bra RED_DONE;\n" +
-            "  mul.wide.u32 %rd2, %r7, 4;\n" +
-            "  add.u64 %rd3, %rd1, %rd2;\n" +
-            "  ld.shared.u32 %r13, [%rd3];\n" +
-            "  xor.b32 %r12, %r12, %r13;\n" +
-            "  mul.lo.u32 %r12, %r12, 16777619;\n" +
-            "  add.u32 %r7, %r7, 1;\n" +
-            "  bra RED_LOOP;\n" +
-            "RED_DONE:\n" +
-            "  mul.wide.u32 %rd2, %r2, 4;\n" +
-            "  add.u64 %rd3, %rd0, %rd2;\n" +
-            "  st.global.u32 [%rd3], %r12;\n" +
-            "FMA_RET:\n" +
-            "  ret;\n" +
-            "}\n" +
+        private const string PtxVramKernels =
             "\n" +
             ".visible .entry uv_vram_init(.param .u64 dstPtr, .param .u32 countWords, .param .u32 seed) {\n" +
             "  .reg .u32 %r<10>;\n" +
@@ -236,6 +135,221 @@ namespace Undervolty.App
             "  st.global.u32 [%rd3], %r9;\n" +
             "  ret;\n" +
             "}\n";
+
+        private const string PtxSourceSm75 =
+            ".version 7.0\n" +
+            ".target sm_75\n" +
+            ".address_size 64\n" +
+            "\n" +
+            ".visible .entry uv_fma_check(.param .u64 outPtr, .param .u32 iters, .param .u32 seed) {\n" +
+            "  .shared .u32 sdata[256];\n" +
+            "  .reg .u32 %r<18>;\n" +
+            "  .reg .u64 %rd<5>;\n" +
+            "  .reg .f32 %f<20>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [outPtr];\n" +
+            "  ld.param.u32 %r0, [iters];\n" +
+            "  ld.param.u32 %r1, [seed];\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  add.u32 %r6, %r5, %r1;\n" +
+            "  and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f0, %r13; fma.rn.f32 %f0, %f0, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f1, %r13; fma.rn.f32 %f1, %f1, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f2, %r13; fma.rn.f32 %f2, %f2, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f3, %r13; fma.rn.f32 %f3, %f3, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f4, %r13; fma.rn.f32 %f4, %f4, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f5, %r13; fma.rn.f32 %f5, %f5, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f6, %r13; fma.rn.f32 %f6, %f6, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f7, %r13; fma.rn.f32 %f7, %f7, 0f3B400000, 0fBFC00000;\n" +
+            "  mov.f32 %f16, 0f3CF5C28F;\n" +
+            "  mov.f32 %f17, 0f3FEE147B;\n" +
+            "  mul.lo.u32 %r6, %r5, 2654435761;\n" +
+            "  xor.b32 %r8, %r6, %r1;\n" +
+            "  add.u32 %r13, %r1, 2654435769; xor.b32 %r9, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r10, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r11, %r6, %r13;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "FMA_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r0;\n" +
+            "  @%p0 bra FMA_DONE;\n" +
+            "  fma.rn.f32 %f8,  %f16, %f1, %f17;\n" +
+            "  fma.rn.f32 %f9,  %f16, %f2, %f17;\n" +
+            "  fma.rn.f32 %f10, %f16, %f3, %f17;\n" +
+            "  fma.rn.f32 %f11, %f16, %f4, %f17;\n" +
+            "  fma.rn.f32 %f12, %f16, %f5, %f17;\n" +
+            "  fma.rn.f32 %f13, %f16, %f6, %f17;\n" +
+            "  fma.rn.f32 %f14, %f16, %f7, %f17;\n" +
+            "  fma.rn.f32 %f15, %f16, %f0, %f17;\n" +
+            "  neg.f32 %f18, %f0; fma.rn.f32 %f0, %f18, %f0, %f8;\n" +
+            "  neg.f32 %f18, %f1; fma.rn.f32 %f1, %f18, %f1, %f9;\n" +
+            "  neg.f32 %f18, %f2; fma.rn.f32 %f2, %f18, %f2, %f10;\n" +
+            "  neg.f32 %f18, %f3; fma.rn.f32 %f3, %f18, %f3, %f11;\n" +
+            "  neg.f32 %f18, %f4; fma.rn.f32 %f4, %f18, %f4, %f12;\n" +
+            "  neg.f32 %f18, %f5; fma.rn.f32 %f5, %f18, %f5, %f13;\n" +
+            "  neg.f32 %f18, %f6; fma.rn.f32 %f6, %f18, %f6, %f14;\n" +
+            "  neg.f32 %f18, %f7; fma.rn.f32 %f7, %f18, %f7, %f15;\n" +
+            "  mad.lo.u32 %r8, %r8, 1664525, 1013904223;\n" +
+            "  shr.u32 %r13, %r9, 13; xor.b32 %r9, %r9, %r13; mad.lo.u32 %r9, %r9, 2246822519, %r8;\n" +
+            "  mul.lo.u32 %r10, %r10, 2654435761; xor.b32 %r10, %r10, %r9;\n" +
+            "  add.u32 %r11, %r11, %r10; mul.lo.u32 %r11, %r11, 3266489917; shr.u32 %r14, %r8, 7; xor.b32 %r11, %r11, %r14;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra FMA_LOOP;\n" +
+            "FMA_DONE:\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.b32 %r13, %f0; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f1; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f2; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f3; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f4; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f5; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f6; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f7; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r8;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r9;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r10; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r11; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.u64 %rd1, sdata;\n" +
+            "  mul.wide.u32 %rd2, %r4, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  st.shared.u32 [%rd3], %r12;\n" +
+            "  bar.sync 0;\n" +
+            "  setp.ne.u32 %p0, %r4, 0;\n" +
+            "  @%p0 bra FMA_RET;\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "RED_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r3;\n" +
+            "  @%p0 bra RED_DONE;\n" +
+            "  mul.wide.u32 %rd2, %r7, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  ld.shared.u32 %r13, [%rd3];\n" +
+            "  xor.b32 %r12, %r12, %r13;\n" +
+            "  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra RED_LOOP;\n" +
+            "RED_DONE:\n" +
+            "  mul.wide.u32 %rd2, %r2, 4;\n" +
+            "  add.u64 %rd3, %rd0, %rd2;\n" +
+            "  st.global.u32 [%rd3], %r12;\n" +
+            "FMA_RET:\n" +
+            "  ret;\n" +
+            "}\n" + PtxVramKernels;
+
+        private const string PtxSourceSm80Tensor =
+            ".version 8.0\n" +
+            ".target sm_80\n" +
+            ".address_size 64\n" +
+            "\n" +
+            ".visible .entry uv_fma_check(.param .u64 outPtr, .param .u32 iters, .param .u32 seed) {\n" +
+            "  .shared .u32 sdata[256];\n" +
+            "  .reg .u32 %r<18>;\n" +
+            "  .reg .b32 %hm<6>;\n" +
+            "  .reg .u64 %rd<5>;\n" +
+            "  .reg .f32 %f<24>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [outPtr];\n" +
+            "  ld.param.u32 %r0, [iters];\n" +
+            "  ld.param.u32 %r1, [seed];\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  add.u32 %r6, %r5, %r1;\n" +
+            "  and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f0, %r13; fma.rn.f32 %f0, %f0, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f1, %r13; fma.rn.f32 %f1, %f1, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f2, %r13; fma.rn.f32 %f2, %f2, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f3, %r13; fma.rn.f32 %f3, %f3, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f4, %r13; fma.rn.f32 %f4, %f4, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f5, %r13; fma.rn.f32 %f5, %f5, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f6, %r13; fma.rn.f32 %f6, %f6, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f7, %r13; fma.rn.f32 %f7, %f7, 0f3B400000, 0fBFC00000;\n" +
+            "  mov.f32 %f16, 0f3CF5C28F;\n" +
+            "  mov.f32 %f17, 0f3FEE147B;\n" +
+            "  mov.f32 %f20, 0f00000000; mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000;\n" +
+            "  mul.lo.u32 %r6, %r5, 2654435761;\n" +
+            "  xor.b32 %r8, %r6, %r1;\n" +
+            "  add.u32 %r13, %r1, 2654435769; xor.b32 %r9, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r10, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r11, %r6, %r13;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "FMA_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r0;\n" +
+            "  @%p0 bra FMA_DONE;\n" +
+            "  fma.rn.f32 %f8,  %f16, %f1, %f17;\n" +
+            "  fma.rn.f32 %f9,  %f16, %f2, %f17;\n" +
+            "  fma.rn.f32 %f10, %f16, %f3, %f17;\n" +
+            "  fma.rn.f32 %f11, %f16, %f4, %f17;\n" +
+            "  fma.rn.f32 %f12, %f16, %f5, %f17;\n" +
+            "  fma.rn.f32 %f13, %f16, %f6, %f17;\n" +
+            "  fma.rn.f32 %f14, %f16, %f7, %f17;\n" +
+            "  fma.rn.f32 %f15, %f16, %f0, %f17;\n" +
+            "  neg.f32 %f18, %f0; fma.rn.f32 %f0, %f18, %f0, %f8;\n" +
+            "  neg.f32 %f18, %f1; fma.rn.f32 %f1, %f18, %f1, %f9;\n" +
+            "  neg.f32 %f18, %f2; fma.rn.f32 %f2, %f18, %f2, %f10;\n" +
+            "  neg.f32 %f18, %f3; fma.rn.f32 %f3, %f18, %f3, %f11;\n" +
+            "  neg.f32 %f18, %f4; fma.rn.f32 %f4, %f18, %f4, %f12;\n" +
+            "  neg.f32 %f18, %f5; fma.rn.f32 %f5, %f18, %f5, %f13;\n" +
+            "  neg.f32 %f18, %f6; fma.rn.f32 %f6, %f18, %f6, %f14;\n" +
+            "  neg.f32 %f18, %f7; fma.rn.f32 %f7, %f18, %f7, %f15;\n" +
+            "  mul.rn.f32 %f20, %f20, 0f3F000000; mul.rn.f32 %f21, %f21, 0f3F000000;\n" +
+            "  mul.rn.f32 %f22, %f22, 0f3F000000; mul.rn.f32 %f23, %f23, 0f3F000000;\n" +
+            "  cvt.rn.f16x2.f32 %hm0, %f0, %f1;\n" +
+            "  cvt.rn.f16x2.f32 %hm1, %f2, %f3;\n" +
+            "  cvt.rn.f16x2.f32 %hm2, %f4, %f5;\n" +
+            "  cvt.rn.f16x2.f32 %hm3, %f6, %f7;\n" +
+            "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f20, %f21, %f22, %f23}, {%hm0, %hm1, %hm2, %hm3}, {%hm0, %hm1}, {%f20, %f21, %f22, %f23};\n" +
+            "  mad.lo.u32 %r8, %r8, 1664525, 1013904223;\n" +
+            "  shr.u32 %r13, %r9, 13; xor.b32 %r9, %r9, %r13; mad.lo.u32 %r9, %r9, 2246822519, %r8;\n" +
+            "  mul.lo.u32 %r10, %r10, 2654435761; xor.b32 %r10, %r10, %r9;\n" +
+            "  add.u32 %r11, %r11, %r10; mul.lo.u32 %r11, %r11, 3266489917; shr.u32 %r14, %r8, 7; xor.b32 %r11, %r11, %r14;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra FMA_LOOP;\n" +
+            "FMA_DONE:\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.b32 %r13, %f0; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f1; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f2; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f3; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f4; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f5; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f6; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f7; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f20; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f21; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f22; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f23; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r8;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r9;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r10; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r11; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.u64 %rd1, sdata;\n" +
+            "  mul.wide.u32 %rd2, %r4, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  st.shared.u32 [%rd3], %r12;\n" +
+            "  bar.sync 0;\n" +
+            "  setp.ne.u32 %p0, %r4, 0;\n" +
+            "  @%p0 bra FMA_RET;\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "RED_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r3;\n" +
+            "  @%p0 bra RED_DONE;\n" +
+            "  mul.wide.u32 %rd2, %r7, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  ld.shared.u32 %r13, [%rd3];\n" +
+            "  xor.b32 %r12, %r12, %r13;\n" +
+            "  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra RED_LOOP;\n" +
+            "RED_DONE:\n" +
+            "  mul.wide.u32 %rd2, %r2, 4;\n" +
+            "  add.u64 %rd3, %rd0, %rd2;\n" +
+            "  st.global.u32 [%rd3], %r12;\n" +
+            "FMA_RET:\n" +
+            "  ret;\n" +
+            "}\n" + PtxVramKernels;
 
         private const string HlslSource =
             "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n" +
@@ -336,6 +450,7 @@ namespace Undervolty.App
         // CUDA Driver API delegates
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuInitFn(uint flags);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuDeviceGetFn(out int dev, int ordinal);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuDeviceComputeCapabilityFn(out int major, out int minor, int dev);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxCreateFn(out IntPtr ctx, uint flags, int dev);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxDestroyFn(IntPtr ctx);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxSetCurrentFn(IntPtr ctx);
@@ -377,6 +492,7 @@ namespace Undervolty.App
         private IntPtr _cudaLib;
         private CuInitFn _cuInit;
         private CuDeviceGetFn _cuDevGet;
+        private CuDeviceComputeCapabilityFn _cuDevComputeCap;
         private CuCtxCreateFn _cuCtxCreate;
         private CuCtxDestroyFn _cuCtxDestroy;
         private CuCtxSetCurrentFn _cuCtxSetCurrent;
@@ -409,13 +525,25 @@ namespace Undervolty.App
         private ulong _fmaRefHash;
         private bool _hasVramRefHash;
         private ulong _vramRefHash;
+        private bool _hasRtRefHash;
+        private ulong _rtRefHash;
+        private int _ccMajor;
+        private int _ccMinor;
+        private bool _tensorCoresActive;
+        private VulkanRtCoreStress _vulkanRt;
 
         public bool HasFmaRefHash { get { return _hasFmaRefHash; } }
         public ulong LastFmaRefHash { get { return _fmaRefHash; } }
         public bool HasVramRefHash { get { return _hasVramRefHash; } }
         public ulong LastVramRefHash { get { return _vramRefHash; } }
+        public bool HasRtRefHash { get { return _hasRtRefHash; } }
+        public ulong LastRtRefHash { get { return _rtRefHash; } }
+        public int ComputeCapabilityMajor { get { return _ccMajor; } }
+        public int ComputeCapabilityMinor { get { return _ccMinor; } }
+        public bool TensorCoresActive { get { return _tensorCoresActive; } }
+        public bool RtCoresActive { get { return _vulkanRt != null && _vulkanRt.IsActive; } }
 
-        public void SetReferenceHashes(bool hasFma, ulong fma, bool hasVram, ulong vram)
+        public void SetReferenceHashes(bool hasFma, ulong fma, bool hasVram, ulong vram, bool hasRt, ulong rt)
         {
             if (hasFma)
             {
@@ -427,11 +555,17 @@ namespace Undervolty.App
                 _hasVramRefHash = true;
                 _vramRefHash = vram;
             }
+            if (hasRt)
+            {
+                _hasRtRefHash = true;
+                _rtRefHash = rt;
+            }
         }
 
         private const uint FmaBlocks = 1024u;
         private const uint FmaThreads = 256u;
         private const uint FmaItersPerLaunch = 16000u;
+        private const uint FmaItersPerLaunchTensor = 8000u;
         private const uint FmaSeed = 0x5080CAFEu;
 
         // 192 MB per buffer (384 MB combined read+write working set > RTX 5080 64 MB L2 cache)
@@ -489,7 +623,25 @@ namespace Undervolty.App
                 error = "D3D11 3D engine initialization failed: " + d3dErr;
                 return false;
             }
+
+            // Initialize hardware Vulkan RT Core engine (non-fatal graceful fallback on non-RT GPUs)
+            ReleaseVulkanRt();
+            _vulkanRt = new VulkanRtCoreStress(_deviceIndex);
+            string rtDetail;
+            if (!_vulkanRt.TryInitialize(out rtDetail))
+            {
+                ReleaseVulkanRt();
+            }
             return true;
+        }
+
+        private void ReleaseVulkanRt()
+        {
+            if (_vulkanRt != null)
+            {
+                try { _vulkanRt.Dispose(); } catch { }
+                _vulkanRt = null;
+            }
         }
 
         private bool InitCuda(out string error)
@@ -509,6 +661,7 @@ namespace Undervolty.App
                     }
                     _cuInit = ResolveCuda<CuInitFn>(_cudaLib, "cuInit");
                     _cuDevGet = ResolveCuda<CuDeviceGetFn>(_cudaLib, "cuDeviceGet");
+                    _cuDevComputeCap = ResolveCuda<CuDeviceComputeCapabilityFn>(_cudaLib, "cuDeviceComputeCapability");
                     _cuCtxCreate = ResolveCuda<CuCtxCreateFn>(_cudaLib, "cuCtxCreate_v2");
                     _cuCtxDestroy = ResolveCuda<CuCtxDestroyFn>(_cudaLib, "cuCtxDestroy_v2");
                     _cuCtxSetCurrent = ResolveCuda<CuCtxSetCurrentFn>(_cudaLib, "cuCtxSetCurrent");
@@ -539,10 +692,26 @@ namespace Undervolty.App
                 rc = _cuDevGet(out dev, _deviceIndex);
                 if (rc != 0) { error = "cuDeviceGet rc=" + rc; return false; }
 
+                _ccMajor = 0;
+                _ccMinor = 0;
+                if (_cuDevComputeCap != null)
+                {
+                    int maj, min;
+                    if (_cuDevComputeCap(out maj, out min, dev) == 0)
+                    {
+                        _ccMajor = maj;
+                        _ccMinor = min;
+                    }
+                }
+
                 rc = _cuCtxCreate(out _cudaCtx, 0, dev);
                 if (rc != 0 || _cudaCtx == IntPtr.Zero) { error = "cuCtxCreate_v2 rc=" + rc; return false; }
 
-                byte[] ptxBytes = Encoding.ASCII.GetBytes(PtxSource + "\0");
+                bool useTensor = (_ccMajor >= 8);
+                string selectedPtx = useTensor ? PtxSourceSm80Tensor : PtxSourceSm75;
+                _tensorCoresActive = useTensor;
+
+                byte[] ptxBytes = Encoding.ASCII.GetBytes(selectedPtx + "\0");
                 IntPtr ptxPtr = Marshal.AllocHGlobal(ptxBytes.Length);
                 try
                 {
@@ -552,6 +721,22 @@ namespace Undervolty.App
                 finally
                 {
                     Marshal.FreeHGlobal(ptxPtr);
+                }
+                if ((rc != 0 || _cudaMod == IntPtr.Zero) && useTensor)
+                {
+                    // Fallback to sm_75 PTX if older driver rejects PTX 8.0 mma.sync
+                    _tensorCoresActive = false;
+                    byte[] fbBytes = Encoding.ASCII.GetBytes(PtxSourceSm75 + "\0");
+                    IntPtr fbPtr = Marshal.AllocHGlobal(fbBytes.Length);
+                    try
+                    {
+                        Marshal.Copy(fbBytes, 0, fbPtr, fbBytes.Length);
+                        rc = _cuModLoad(out _cudaMod, fbPtr);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(fbPtr);
+                    }
                 }
                 if (rc != 0 || _cudaMod == IntPtr.Zero) { error = "cuModuleLoadData rc=" + rc; return false; }
 
@@ -717,6 +902,7 @@ namespace Undervolty.App
 
         public void ResetContextsAfterTdr()
         {
+            ReleaseVulkanRt();
             ReleaseD3D11();
             ReleaseCudaContext();
             string ignored;
@@ -844,7 +1030,7 @@ namespace Undervolty.App
             }
             if (_cuCtxSetCurrent != null) _cuCtxSetCurrent(_cudaCtx);
 
-            uint iters = FmaItersPerLaunch;
+            uint iters = _tensorCoresActive ? FmaItersPerLaunchTensor : FmaItersPerLaunch;
             uint seed = FmaSeed;
             GCHandle hOut = GCHandle.Alloc(dOut, GCHandleType.Pinned);
             GCHandle hIters = GCHandle.Alloc(iters, GCHandleType.Pinned);
@@ -866,8 +1052,9 @@ namespace Undervolty.App
                 if (cudaRc != 0) return false;
 
                 double sec = Math.Max(0.00005, sw.Elapsed.TotalSeconds);
-                // 16 FP32 FMAs (32 FLOPs) per iteration per thread across 8 coupled chaotic lanes
-                double totalFlops = (double)FmaBlocks * (double)FmaThreads * (double)iters * 32.0;
+                // 32 FP32 FLOPs/thread/iter (+ 128 Tensor Core HMMA FLOPs/thread/iter when sm_80+ Tensor active)
+                double flopsPerThreadIter = _tensorCoresActive ? 160.0 : 32.0;
+                double totalFlops = (double)FmaBlocks * (double)FmaThreads * (double)iters * flopsPerThreadIter;
                 gflops = totalFlops / (sec * 1e9);
             }
             finally
@@ -939,15 +1126,28 @@ namespace Undervolty.App
             {
                 res.Passed = false;
                 res.TdrDetected = true;
-                res.FailureReason = "cuMemAlloc_v2 failed (rc=" + allocRc + ") — possible GPU reset.";
+                res.FailureReason = "cuMemAlloc_v2 failed (rc=" + allocRc + ") - possible GPU reset.";
                 return res;
             }
+
+            res.TensorCoresActive = _tensorCoresActive;
+            bool rtActive = (_vulkanRt != null && _vulkanRt.IsActive);
+            res.RtCoresActive = rtActive;
 
             int stop3d = 0;
             int d3dRemovedHr = 0;
             double d3dTotalDraws = 0.0;
             double d3dTotalSec = 0.0;
             object d3dLock = new object();
+
+            int rtFailedTdrRc = 0;
+            bool rtMismatch = false;
+            ulong rtMismatchExpected = 0UL;
+            ulong rtMismatchActual = 0UL;
+            double rtMraysSum = 0.0;
+            int rtBatches = 0;
+            object rtLock = new object();
+
             bool isSteadyWindow = (durationMs >= 2500);
             int warmupMs = isSteadyWindow ? 800 : 0;
             Stopwatch sw = Stopwatch.StartNew();
@@ -979,6 +1179,54 @@ namespace Undervolty.App
             d3dThread.IsBackground = true;
             d3dThread.Start();
 
+            Thread rtThread = null;
+            if (rtActive)
+            {
+                VulkanRtCoreStress rtRef = _vulkanRt;
+                rtThread = new Thread(delegate()
+                {
+                    while (Thread.VolatileRead(ref stop3d) == 0)
+                    {
+                        ulong rtHash;
+                        double mrays;
+                        int vkErr;
+                        if (!rtRef.RunBatch(out rtHash, out mrays, out vkErr))
+                        {
+                            lock (rtLock)
+                            {
+                                rtFailedTdrRc = vkErr != 0 ? vkErr : -4;
+                            }
+                            break;
+                        }
+                        bool mismatchHit = false;
+                        lock (rtLock)
+                        {
+                            if (captureReferenceHash && !_hasRtRefHash)
+                            {
+                                _rtRefHash = rtHash;
+                                _hasRtRefHash = true;
+                            }
+                            else if (_hasRtRefHash && rtHash != _rtRefHash)
+                            {
+                                rtMismatch = true;
+                                rtMismatchExpected = _rtRefHash;
+                                rtMismatchActual = rtHash;
+                                mismatchHit = true;
+                            }
+                            if (!isSteadyWindow || sw.ElapsedMilliseconds >= warmupMs)
+                            {
+                                rtMraysSum += mrays;
+                                rtBatches++;
+                            }
+                        }
+                        if (mismatchHit) break;
+                        Thread.Sleep(2); // Keep WDDM queue responsive for concurrent CUDA+Tensor and D3D11
+                    }
+                });
+                rtThread.IsBackground = true;
+                rtThread.Start();
+            }
+
             double sumClock = 0.0, sumMemClock = 0.0, sumMv = 0.0, sumW = 0.0, sumTemp = 0.0, sumFan = 0.0;
             double sumGflops = 0.0;
             double fallbackGflops = 0.0;
@@ -1007,7 +1255,7 @@ namespace Undervolty.App
                     {
                         res.Passed = false;
                         res.TdrDetected = true;
-                        res.FailureReason = string.Format(CultureInfo.InvariantCulture, "CUDA PTX execution failed (rc={0}) — GPU hang/TDR.", cudaRc);
+                        res.FailureReason = string.Format(CultureInfo.InvariantCulture, "CUDA PTX execution failed (rc={0}) - GPU hang/TDR.", cudaRc);
                         failed = true;
                         break;
                     }
@@ -1050,6 +1298,40 @@ namespace Undervolty.App
                         break;
                     }
 
+                    if (rtActive)
+                    {
+                        int curRtRc;
+                        bool curRtMis;
+                        ulong curRtExp, curRtAct;
+                        lock (rtLock)
+                        {
+                            curRtRc = rtFailedTdrRc;
+                            curRtMis = rtMismatch;
+                            curRtExp = rtMismatchExpected;
+                            curRtAct = rtMismatchActual;
+                        }
+                        if (curRtRc != 0)
+                        {
+                            res.Passed = false;
+                            res.TdrDetected = true;
+                            res.FailureReason = string.Format(CultureInfo.InvariantCulture, "Vulkan RT Core BVH traversal failed (vkResult={0}) - GPU hang/TDR.", curRtRc);
+                            failed = true;
+                            break;
+                        }
+                        if (curRtMis)
+                        {
+                            res.Passed = false;
+                            res.MathMismatchDetected = true;
+                            res.FailureReason = string.Format(
+                                CultureInfo.InvariantCulture,
+                                "Hardware RT Core BVH ray-intersection checksum mismatch (expected 0x{0:X16}, got 0x{1:X16}).",
+                                curRtExp,
+                                curRtAct);
+                            failed = true;
+                            break;
+                        }
+                    }
+
                     bool pastWarmup = (!isSteadyWindow) || (sw.ElapsedMilliseconds >= warmupMs);
                     if (pastWarmup && (sampleSw.ElapsedMilliseconds >= 300 || (teleSamples == 0 && (!isSteadyWindow || sw.ElapsedMilliseconds >= warmupMs))))
                     {
@@ -1072,7 +1354,50 @@ namespace Undervolty.App
             {
                 Interlocked.Exchange(ref stop3d, 1);
                 d3dThread.Join(9000);
+                if (rtThread != null)
+                {
+                    rtThread.Join(6000);
+                }
                 try { _cuMemFree(dOut); } catch { }
+            }
+
+            if (!failed && rtActive)
+            {
+                int finalRtRc;
+                bool finalRtMis;
+                ulong finalRtExp, finalRtAct;
+                lock (rtLock)
+                {
+                    finalRtRc = rtFailedTdrRc;
+                    finalRtMis = rtMismatch;
+                    finalRtExp = rtMismatchExpected;
+                    finalRtAct = rtMismatchActual;
+                }
+                if (finalRtRc != 0)
+                {
+                    res.Passed = false;
+                    res.TdrDetected = true;
+                    res.FailureReason = string.Format(CultureInfo.InvariantCulture, "Vulkan RT Core BVH traversal failed (vkResult={0}) - GPU hang/TDR.", finalRtRc);
+                    failed = true;
+                }
+                else if (finalRtMis)
+                {
+                    res.Passed = false;
+                    res.MathMismatchDetected = true;
+                    res.FailureReason = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Hardware RT Core BVH ray-intersection checksum mismatch (expected 0x{0:X16}, got 0x{1:X16}).",
+                        finalRtExp,
+                        finalRtAct);
+                    failed = true;
+                }
+            }
+            lock (rtLock)
+            {
+                if (rtBatches > 0)
+                {
+                    res.RtMraysPerSec = Math.Round(rtMraysSum / rtBatches, 1);
+                }
             }
 
             if (!failed && checkEvent4101)
@@ -1452,6 +1777,7 @@ namespace Undervolty.App
 
         public void Dispose()
         {
+            ReleaseVulkanRt();
             ReleaseD3D11();
             ReleaseCudaContext();
         }
@@ -1646,6 +1972,9 @@ namespace Undervolty.App
             d["deviceRemovedHresult"] = res.DeviceRemovedHresult;
             d["failureReason"] = res.FailureReason ?? string.Empty;
             d["samplesCollected"] = res.SamplesCollected;
+            d["tensorCoresActive"] = res.TensorCoresActive;
+            d["rtCoresActive"] = res.RtCoresActive;
+            d["rtMraysPerSec"] = res.RtMraysPerSec;
 
             Dictionary<string, object> md = new Dictionary<string, object>();
             md["coreClockMhz"] = m.CoreClockMhz;
@@ -1676,6 +2005,9 @@ namespace Undervolty.App
             res.DeviceRemovedHresult = GetInt(d, "deviceRemovedHresult", 0);
             res.FailureReason = GetStr(d, "failureReason", string.Empty);
             res.SamplesCollected = GetInt(d, "samplesCollected", 0);
+            res.TensorCoresActive = GetBool(d, "tensorCoresActive", false);
+            res.RtCoresActive = GetBool(d, "rtCoresActive", false);
+            res.RtMraysPerSec = GetDouble(d, "rtMraysPerSec", 0.0);
 
             IDictionary<string, object> md = d.ContainsKey("metrics") ? (d["metrics"] as IDictionary<string, object>) : null;
             if (md != null)
@@ -1825,12 +2157,13 @@ namespace Undervolty.App
                     LiveGpuStressBackend liveInner = inner as LiveGpuStressBackend;
                     if (liveInner != null)
                     {
-                        ulong reqFma, reqVram;
+                        ulong reqFma, reqVram, reqRt;
                         bool hasReqFma = GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(req, "fmaRefHex", string.Empty), out reqFma);
                         bool hasReqVram = GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(req, "vramRefHex", string.Empty), out reqVram);
-                        if (hasReqFma || hasReqVram)
+                        bool hasReqRt = GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(req, "rtRefHex", string.Empty), out reqRt);
+                        if (hasReqFma || hasReqVram || hasReqRt)
                         {
-                            liveInner.SetReferenceHashes(hasReqFma, reqFma, hasReqVram, reqVram);
+                            liveInner.SetReferenceHashes(hasReqFma, reqFma, hasReqVram, reqVram, hasReqRt, reqRt);
                         }
                     }
 
@@ -1879,6 +2212,9 @@ namespace Undervolty.App
                     {
                         resp["fmaRefHex"] = GpuStressWorkerCodec.FormatHashHex(liveInner.HasFmaRefHash, liveInner.LastFmaRefHash);
                         resp["vramRefHex"] = GpuStressWorkerCodec.FormatHashHex(liveInner.HasVramRefHash, liveInner.LastVramRefHash);
+                        resp["rtRefHex"] = GpuStressWorkerCodec.FormatHashHex(liveInner.HasRtRefHash, liveInner.LastRtRefHash);
+                        resp["tensorActive"] = liveInner.TensorCoresActive;
+                        resp["rtCoresActive"] = liveInner.RtCoresActive;
                     }
 
                     Console.Out.WriteLine(ser.Serialize(resp));
@@ -1915,12 +2251,20 @@ namespace Undervolty.App
         private ulong _fmaRefHash;
         private bool _hasVramRefHash;
         private ulong _vramRefHash;
+        private bool _hasRtRefHash;
+        private ulong _rtRefHash;
+        private bool _tensorCoresActive;
+        private bool _rtCoresActive;
 
         public int CurrentWorkerPid { get { return _currentWorkerPid; } }
         public bool HasFmaRefHash { get { return _hasFmaRefHash; } }
         public ulong LastFmaRefHash { get { return _fmaRefHash; } }
         public bool HasVramRefHash { get { return _hasVramRefHash; } }
         public ulong LastVramRefHash { get { return _vramRefHash; } }
+        public bool HasRtRefHash { get { return _hasRtRefHash; } }
+        public ulong LastRtRefHash { get { return _rtRefHash; } }
+        public bool TensorCoresActive { get { return _tensorCoresActive; } }
+        public bool RtCoresActive { get { return _rtCoresActive; } }
 
         public OutOfProcessGpuStressBackend(string exePath, int deviceIndex, string stateDir, bool simulate)
         {
@@ -2075,6 +2419,10 @@ namespace Undervolty.App
             {
                 payload["vramRefHex"] = GpuStressWorkerCodec.FormatHashHex(true, _vramRefHash);
             }
+            if (_hasRtRefHash)
+            {
+                payload["rtRefHex"] = GpuStressWorkerCodec.FormatHashHex(true, _rtRefHash);
+            }
 
             try
             {
@@ -2127,7 +2475,7 @@ namespace Undervolty.App
                 if (sw.ElapsedMilliseconds >= deadlineMs)
                 {
                     timedOut = true;
-                    transportError = "GPU stress worker timed out (" + deadlineMs.ToString(CultureInfo.InvariantCulture) + " ms) — hung CUDA/D3D11 call terminated.";
+                    transportError = "GPU stress worker timed out (" + deadlineMs.ToString(CultureInfo.InvariantCulture) + " ms) - hung CUDA/Tensor/RT/D3D11 call terminated.";
                     KillWorkerProcess();
                     readDone.Wait(500);
                     readDone.Dispose();
@@ -2171,6 +2519,20 @@ namespace Undervolty.App
                 {
                     _hasVramRefHash = true;
                     _vramRefHash = vramH;
+                }
+                ulong rtH;
+                if (GpuStressWorkerCodec.TryParseHashHex(GpuStressWorkerCodec.GetStr(resp, "rtRefHex", string.Empty), out rtH))
+                {
+                    _hasRtRefHash = true;
+                    _rtRefHash = rtH;
+                }
+                if (resp.ContainsKey("tensorActive"))
+                {
+                    _tensorCoresActive = GpuStressWorkerCodec.GetBool(resp, "tensorActive", _tensorCoresActive);
+                }
+                if (resp.ContainsKey("rtCoresActive"))
+                {
+                    _rtCoresActive = GpuStressWorkerCodec.GetBool(resp, "rtCoresActive", _rtCoresActive);
                 }
                 return resp;
             }

@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -26,6 +28,8 @@ namespace Undervolty.App
         private ToolStripMenuItem _openItem;
         private ToolStripMenuItem _safetyMenu;
         private ToolStripMenuItem _switchProfileMenu;
+        private ToolStripMenuItem _switchGpuProfileMenu;
+        private string _lastAppliedTrayGpuProfileId;
         private ToolStripMenuItem[] _marginItems;
         private ToolStripMenuItem _pauseStockItem;
         private ToolStripMenuItem _startupToggleItem;
@@ -76,6 +80,26 @@ namespace Undervolty.App
         public string WindowBehaviorMenuTitle
         {
             get { return _windowBehaviorMenu != null ? _windowBehaviorMenu.Text : string.Empty; }
+        }
+
+        public int GpuProfileMenuItemCount
+        {
+            get { return _switchGpuProfileMenu != null ? _switchGpuProfileMenu.DropDownItems.Count : 0; }
+        }
+
+        public string[] GpuProfileMenuItemTexts
+        {
+            get
+            {
+                if (_switchGpuProfileMenu == null) return new string[0];
+                List<string> list = new List<string>();
+                for (int i = 0; i < _switchGpuProfileMenu.DropDownItems.Count; i++)
+                {
+                    ToolStripMenuItem mi = _switchGpuProfileMenu.DropDownItems[i] as ToolStripMenuItem;
+                    if (mi != null) list.Add(mi.Text);
+                }
+                return list.ToArray();
+            }
         }
 
         public string[] WindowBehaviorItemTexts
@@ -250,6 +274,9 @@ namespace Undervolty.App
             _switchProfileMenu = new ToolStripMenuItem("Switch Saved Profile");
             _switchProfileMenu.ForeColor = DarkTheme.TextPrimary;
 
+            _switchGpuProfileMenu = new ToolStripMenuItem("Switch GPU Profile");
+            _switchGpuProfileMenu.ForeColor = DarkTheme.TextPrimary;
+
             _startupToggleItem = new ToolStripMenuItem("Startup Auto-Apply");
             _startupToggleItem.ForeColor = DarkTheme.TextPrimary;
             _startupToggleItem.Click += delegate { ToggleStartupQuick(); };
@@ -319,6 +346,7 @@ namespace Undervolty.App
             _menu.Items.Add(_openItem);
             _menu.Items.Add(_safetyMenu);
             _menu.Items.Add(_switchProfileMenu);
+            _menu.Items.Add(_switchGpuProfileMenu);
             _menu.Items.Add(_startupToggleItem);
             _menu.Items.Add(_windowBehaviorMenu);
             _menu.Items.Add(_webItem);
@@ -837,6 +865,245 @@ namespace Undervolty.App
             _switchProfileMenu.DropDownItems.Add(manageItem);
         }
 
+        private void RebuildSwitchGpuProfileSubmenu(AppSnapshot snap)
+        {
+            if (_switchGpuProfileMenu == null) return;
+            while (_switchGpuProfileMenu.DropDownItems.Count > 0)
+            {
+                ToolStripItem old = _switchGpuProfileMenu.DropDownItems[0];
+                _switchGpuProfileMenu.DropDownItems.RemoveAt(0);
+                old.Dispose();
+            }
+
+            string dataRoot = StateService.ResolveDataRoot(_repoRoot);
+            string stateDir = (snap != null && !string.IsNullOrEmpty(snap.StateDir))
+                ? snap.StateDir
+                : (!string.IsNullOrEmpty(_stateDirOverride) ? _stateDirOverride : Path.Combine(dataRoot, "state"));
+            string profilesDir = (snap != null && !string.IsNullOrEmpty(snap.ProfilesDir))
+                ? snap.ProfilesDir
+                : Path.Combine(dataRoot, "profiles");
+
+            List<GpuProfileEntry> gpuProfiles = GpuStateService.ListGpuProfiles(profilesDir);
+            GpuBootAutoApplyMeta gpuBoot = GpuStateService.LoadGpuBootMeta(stateDir);
+            GpuDiscoveryState gpuDisc = GpuStateService.LoadDiscoveryState(stateDir);
+
+            string activePathNorm = string.Empty;
+            if (gpuDisc != null && !string.IsNullOrEmpty(gpuDisc.ActiveProfilePath))
+            {
+                try { activePathNorm = Path.GetFullPath(gpuDisc.ActiveProfilePath); } catch { activePathNorm = gpuDisc.ActiveProfilePath; }
+            }
+
+            int added = 0;
+            for (int i = 0; i < gpuProfiles.Count && added < 15; i++)
+            {
+                GpuProfileEntry p = gpuProfiles[i];
+                string dispName = !string.IsNullOrEmpty(p.Name) ? p.Name : p.Id;
+                if (dispName.Length > 26) dispName = dispName.Substring(0, 23) + "...";
+
+                string spec;
+                if (p.MaxLockedClockMhz.HasValue && p.MaxLockedClockMhz.Value > 0)
+                {
+                    spec = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0:+#;-#;0} @ {1} Cap, {2:+#;-#;0} Mem",
+                        p.CoreClockOffsetMhz,
+                        p.MaxLockedClockMhz.Value,
+                        p.MemClockOffsetMhz);
+                }
+                else
+                {
+                    spec = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{0:+#;-#;0} / {1:+#;-#;0} MHz{2}",
+                        p.CoreClockOffsetMhz,
+                        p.MemClockOffsetMhz,
+                        p.PowerLimitWatts.HasValue ? string.Format(CultureInfo.InvariantCulture, ", {0:F0}W", p.PowerLimitWatts.Value) : string.Empty);
+                }
+
+                string label = string.Format(CultureInfo.InvariantCulture, "{0}  ({1})", dispName.Replace("&", "&&"), spec);
+                bool isMatch = false;
+                if (!string.IsNullOrEmpty(_lastAppliedTrayGpuProfileId))
+                {
+                    isMatch = string.Equals(_lastAppliedTrayGpuProfileId, p.Id, StringComparison.OrdinalIgnoreCase);
+                }
+                else if (gpuBoot.Exists && gpuBoot.Enabled && !string.IsNullOrEmpty(gpuBoot.ProfileId))
+                {
+                    isMatch = string.Equals(gpuBoot.ProfileId, p.Id, StringComparison.OrdinalIgnoreCase);
+                }
+                else if (!string.IsNullOrEmpty(activePathNorm) && !string.IsNullOrEmpty(p.FilePath))
+                {
+                    try
+                    {
+                        isMatch = string.Equals(Path.GetFullPath(p.FilePath), activePathNorm, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        isMatch = string.Equals(p.FilePath, activePathNorm, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+
+                GpuProfileEntry captured = p;
+                ToolStripMenuItem item = new ToolStripMenuItem(label);
+                item.ForeColor = isMatch ? DarkTheme.AccentGreen : DarkTheme.TextPrimary;
+                item.Checked = isMatch;
+                item.Click += delegate { SwitchGpuProfileQuick(captured); };
+                _switchGpuProfileMenu.DropDownItems.Add(item);
+                added++;
+            }
+
+            if (added == 0)
+            {
+                ToolStripMenuItem emptyItem = new ToolStripMenuItem("No saved GPU profiles (.uvgpu.json) yet");
+                emptyItem.Enabled = false;
+                emptyItem.ForeColor = DarkTheme.TextMuted;
+                _switchGpuProfileMenu.DropDownItems.Add(emptyItem);
+            }
+
+            _switchGpuProfileMenu.DropDownItems.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem stockItem = new ToolStripMenuItem("Reset GPU to Stock (0 / 0)");
+            stockItem.ForeColor = DarkTheme.AccentAmber;
+            stockItem.Checked = string.Equals(_lastAppliedTrayGpuProfileId, "__STOCK__", StringComparison.Ordinal);
+            stockItem.Click += delegate { ResetGpuToStockQuick(); };
+            _switchGpuProfileMenu.DropDownItems.Add(stockItem);
+
+            ToolStripMenuItem openGpuItem = new ToolStripMenuItem("Open GPU Undervolt Tab...");
+            openGpuItem.ForeColor = DarkTheme.AccentCyan;
+            openGpuItem.Click += delegate { OpenMainWindowToTab(4); };
+            _switchGpuProfileMenu.DropDownItems.Add(openGpuItem);
+        }
+
+        private void SwitchGpuProfileQuick(GpuProfileEntry profile)
+        {
+            if (profile == null) return;
+            string stateDir = ResolveStateDirForPrefs();
+            if (string.IsNullOrEmpty(stateDir))
+            {
+                stateDir = Path.Combine(StateService.ResolveDataRoot(_repoRoot), "state");
+            }
+            string cleanStateDir = stateDir.TrimEnd('\\', '/');
+            string cleanName = (profile.Name ?? profile.Id ?? "GPU Profile").Replace("\"", "'");
+            string cleanPath = (profile.FilePath ?? string.Empty).Replace("\"", string.Empty);
+
+            string args = string.Format(
+                CultureInfo.InvariantCulture,
+                "--gpu-apply --core {0} --cap {1} --mem {2} --power {3:F1} --state-dir \"{4}\" --update-boot-if-enabled --goal {5} --name \"{6}\" --profile-path \"{7}\"",
+                profile.CoreClockOffsetMhz,
+                profile.MaxLockedClockMhz.HasValue ? profile.MaxLockedClockMhz.Value : 0,
+                profile.MemClockOffsetMhz,
+                profile.PowerLimitWatts.HasValue ? profile.PowerLimitWatts.Value : 0.0,
+                cleanStateDir,
+                GpuGoalPreset.Normalize(profile.GoalPreset),
+                cleanName,
+                cleanPath);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int exitCode;
+                string err;
+                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out exitCode, out err);
+                bool applied = ok && exitCode == 0;
+                try
+                {
+                    if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)
+                    {
+                        _uiMarshaler.BeginInvoke((Action)delegate
+                        {
+                            if (applied)
+                            {
+                                _lastAppliedTrayGpuProfileId = profile.Id;
+                            }
+                            if (_mainForm != null && !_mainForm.IsDisposed)
+                            {
+                                _mainForm.RefreshGpuTabFromTray();
+                            }
+                            RefreshSnapshotLightweight();
+                            SyncMenuFromSnapshot(_latestSnapshot);
+                            UpdateTrayIcon(_latestSnapshot);
+                            try
+                            {
+                                _notifyIcon.ShowBalloonTip(
+                                    4500,
+                                    applied ? "Undervolty GPU Profile Applied" : "Undervolty GPU Switch Skipped",
+                                    applied
+                                        ? string.Format(
+                                            CultureInfo.InvariantCulture,
+                                            "Applied '{0}' ({1:+#;-#;0} MHz Core / {2:+#;-#;0} MHz Mem).",
+                                            profile.Name ?? profile.Id,
+                                            profile.CoreClockOffsetMhz,
+                                            profile.MemClockOffsetMhz)
+                                        : (string.IsNullOrEmpty(err) ? "Elevated GPU apply did not complete." : err),
+                                    applied ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            }
+                            catch
+                            {
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void ResetGpuToStockQuick()
+        {
+            string stateDir = ResolveStateDirForPrefs();
+            if (string.IsNullOrEmpty(stateDir))
+            {
+                stateDir = Path.Combine(StateService.ResolveDataRoot(_repoRoot), "state");
+            }
+            string args = string.Format(
+                CultureInfo.InvariantCulture,
+                "--gpu-reset --state-dir \"{0}\"",
+                stateDir.TrimEnd('\\', '/'));
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int exitCode;
+                string err;
+                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out exitCode, out err);
+                bool done = ok && exitCode == 0;
+                try
+                {
+                    if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)
+                    {
+                        _uiMarshaler.BeginInvoke((Action)delegate
+                        {
+                            if (done)
+                            {
+                                _lastAppliedTrayGpuProfileId = "__STOCK__";
+                            }
+                            if (_mainForm != null && !_mainForm.IsDisposed)
+                            {
+                                _mainForm.RefreshGpuTabFromTray();
+                            }
+                            RefreshSnapshotLightweight();
+                            SyncMenuFromSnapshot(_latestSnapshot);
+                            UpdateTrayIcon(_latestSnapshot);
+                            try
+                            {
+                                _notifyIcon.ShowBalloonTip(
+                                    4500,
+                                    done ? "Undervolty GPU Reset to Stock" : "Undervolty GPU Reset Skipped",
+                                    done
+                                        ? "GPU restored to factory stock V/F curve, memory clock, and power limit."
+                                        : (string.IsNullOrEmpty(err) ? "Elevated GPU reset did not complete." : err),
+                                    done ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            }
+                            catch
+                            {
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
         private void OnSnapshotRefreshed(object sender, AppSnapshot snap)
         {
             _latestSnapshot = snap;
@@ -891,6 +1158,7 @@ namespace Undervolty.App
             }
             _pauseStockItem.Enabled = !isCpuMismatch && snap.State.HasState;
             RebuildSwitchProfileSubmenu(snap);
+            RebuildSwitchGpuProfileSubmenu(snap);
 
             _uiPrefs = StateService.LoadUiPreferences(snap.StateDir);
             SyncWindowBehaviorMenu();
@@ -909,7 +1177,12 @@ namespace Undervolty.App
             _exitItem.Text = snap.IsRunActive ? "Stop Run / Exit Undervolty..." : "Exit Undervolty";
             _exitItem.ForeColor = DarkTheme.TextPrimary;
 
-            string tip = string.Format(CultureInfo.InvariantCulture, "Undervolty {0} • {1}", verTag, snap.HealthBadgeText);
+            double gpuRunPct;
+            string gpuRunBadge;
+            bool isGpuRunning = GpuStateService.TryGetActiveGpuRunBadge(snap.StateDir, out gpuRunPct, out gpuRunBadge);
+            string tip = (!snap.IsRunActive && isGpuRunning && !string.IsNullOrEmpty(gpuRunBadge))
+                ? string.Format(CultureInfo.InvariantCulture, "Undervolty {0} • {1}", verTag, gpuRunBadge)
+                : string.Format(CultureInfo.InvariantCulture, "Undervolty {0} • {1}", verTag, snap.HealthBadgeText);
             if (tip.Length > 63) tip = tip.Substring(0, 63);
             _notifyIcon.Text = tip;
         }
@@ -917,6 +1190,15 @@ namespace Undervolty.App
         private void UpdateTrayIcon(AppSnapshot snap)
         {
             TrayHealthState state = snap != null ? snap.HealthState : TrayHealthState.Idle;
+            if (snap != null && !snap.IsRunActive)
+            {
+                double gpuPct;
+                string gpuBadge;
+                if (GpuStateService.TryGetActiveGpuRunBadge(snap.StateDir, out gpuPct, out gpuBadge))
+                {
+                    state = TrayHealthState.Running;
+                }
+            }
             if (_hasIconState && _lastIconState == state)
             {
                 return;

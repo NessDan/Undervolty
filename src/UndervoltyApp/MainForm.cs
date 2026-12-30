@@ -18,6 +18,8 @@ namespace Undervolty.App
         private readonly bool _hideOnClose;
 
         private AppSnapshot _snapshot;
+        private bool _isGpuRunActive;
+        private string _gpuRunBadgeText;
         private int _activeTab;
         private int _pendingSafetyAddCo;
         private bool _previewStockZero;
@@ -1565,6 +1567,14 @@ namespace Undervolty.App
                 });
         }
 
+        public void RefreshGpuTabFromTray()
+        {
+            if (_tabGpuPanel != null && !IsDisposed)
+            {
+                _tabGpuPanel.RefreshFromDiskAndHardwareAsync(!_allowSampleFallback);
+            }
+        }
+
         public void ToggleStartupAutoApply()
         {
             if (_snapshot == null) return;
@@ -2047,10 +2057,15 @@ namespace Undervolty.App
             // Right-side Health Badge Pill
             bool isRapidCooldownHeader = _snapshot.IsRunActive &&
                 StateService.IsRapidCooldownStage(StateService.ResolveDisplayStageLabel(_snapshot));
-            Color badgeCol = isRapidCooldownHeader
-                ? DarkTheme.AccentAmber
-                : DarkTheme.GetStateAccentColor(_snapshot.HealthState);
-            string badgeTxt = _snapshot.HealthBadgeText ?? "READY";
+            bool showGpuTuningBadge = !_snapshot.IsRunActive && _isGpuRunActive && !string.IsNullOrEmpty(_gpuRunBadgeText);
+            Color badgeCol = showGpuTuningBadge
+                ? DarkTheme.AccentCyan
+                : (isRapidCooldownHeader
+                    ? DarkTheme.AccentAmber
+                    : DarkTheme.GetStateAccentColor(_snapshot.HealthState));
+            string badgeTxt = showGpuTuningBadge
+                ? _gpuRunBadgeText
+                : (_snapshot.HealthBadgeText ?? "READY");
             Size badgeSize = TextRenderer.MeasureText(g, badgeTxt, _badgeFont, new Size(210, 28), TextFormatFlags.NoPrefix);
             int bw = Math.Min(195, Math.Max(104, badgeSize.Width + 26));
             Rectangle badgeRect = new Rectangle(_headerPanel.Width - 20 - bw, 17, bw, 30);
@@ -6359,11 +6374,16 @@ namespace Undervolty.App
                 }
             }
 
+            double gpuRunPct = 0.0;
+            string gpuRunBadge = string.Empty;
+            _isGpuRunActive = _snapshot != null && GpuStateService.TryGetActiveGpuRunBadge(_snapshot.StateDir, out gpuRunPct, out gpuRunBadge);
+            _gpuRunBadgeText = _isGpuRunActive ? gpuRunBadge : string.Empty;
+
             BindSnapshotToUi();
             if (_tabGpuPanel != null && _snapshot != null)
             {
                 _tabGpuPanel.SetDataDirs(_snapshot.StateDir, _snapshot.ProfilesDir, _snapshot.LogsDir);
-                if (_activeTab == 4 || resetPendingEdits)
+                if (_activeTab == 4 || resetPendingEdits || _isGpuRunActive)
                 {
                     _tabGpuPanel.RefreshFromDiskAndHardwareAsync(_activeTab == 4 && !_allowSampleFallback);
                 }
@@ -6387,6 +6407,10 @@ namespace Undervolty.App
             }
 
             string nextTitle = StateService.BuildMainWindowTitle(_snapshot);
+            if (!_snapshot.IsRunActive && _isGpuRunActive && !string.IsNullOrEmpty(_gpuRunBadgeText))
+            {
+                nextTitle = nextTitle + " — " + _gpuRunBadgeText;
+            }
             if (!string.Equals(Text, nextTitle, StringComparison.Ordinal))
             {
                 Text = nextTitle;

@@ -957,8 +957,8 @@ namespace Undervolty.App
             }
 
             // Left Header
-            TextRenderer.DrawText(g, "Automated 5-Phase GPU Undervolt Finder", _sectionFont, new Rectangle(16, 12, 340, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "CUDA PTX + D3D11 · Zero Afterburner", _smallFont, new Rectangle(356, 13, 232, 22), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "Automated 5-Phase GPU Undervolt Finder", _sectionFont, new Rectangle(16, 12, 316, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, "CUDA + Tensor + RT + D3D11 · Zero Afterburner", _smallFont, new Rectangle(332, 13, 256, 22), DarkTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             // 5-Phase Pipeline Strip (y = 88..130)
             string[] phaseLabels = new string[] { "P0 Stock", "P1 V/F Sweep", "P2 Transients", "P3 GDDR7 Knee", "P4 Soak & A/B" };

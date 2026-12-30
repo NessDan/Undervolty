@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Undervolty.App
 {
@@ -16,6 +18,8 @@ namespace Undervolty.App
         internal const int ATTACH_PARENT_PROCESS = -1;
         internal const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
         internal const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
+        internal const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        internal const uint STILL_ACTIVE = 259;
         internal const uint RDW_INVALIDATE = 0x0001;
         internal const uint RDW_ERASE = 0x0004;
         internal const uint RDW_ALLCHILDREN = 0x0080;
@@ -84,6 +88,64 @@ namespace Undervolty.App
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        /// <summary>
+        /// Checks whether a PID is still running and belongs to Undervolty.exe using
+        /// PROCESS_QUERY_LIMITED_INFORMATION so non-elevated UI instances can reliably inspect
+        /// UAC-elevated worker processes without hitting Win32Exception (Access Denied).
+        /// </summary>
+        internal static bool IsUndervoltyProcessAlive(int pid)
+        {
+            if (pid <= 0) return false;
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero) return false;
+
+                uint exitCode;
+                if (!GetExitCodeProcess(hProc, out exitCode) || exitCode != STILL_ACTIVE)
+                {
+                    return false;
+                }
+
+                StringBuilder sb = new StringBuilder(1024);
+                uint size = (uint)sb.Capacity;
+                if (!QueryFullProcessImageNameW(hProc, 0u, sb, ref size) || size == 0u)
+                {
+                    return false;
+                }
+
+                string leaf = Path.GetFileNameWithoutExtension(sb.ToString());
+                return string.Equals(leaf, "Undervolty", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                {
+                    try { CloseHandle(hProc); } catch { }
+                }
+            }
+        }
 
         internal static void MoveReplaceWriteThrough(string sourcePath, string destPath)
         {

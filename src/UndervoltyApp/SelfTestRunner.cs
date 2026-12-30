@@ -5091,6 +5091,123 @@ namespace Undervolty.App
                 check(
                     oopRespawnOk && postTdrAbortCleanOk,
                     "gpu_out_of_process_worker_tdr_respawn_and_stock_reinit_abort");
+
+                // 39j. Cross-UAC process liveness (PROCESS_QUERY_LIMITED_INFORMATION), active GPU tuning badge,
+                //      +6,000 MHz GDDR7 sweep range, Tray GPU Profile switcher, and Tensor+RT stress codec/SPIR-V
+                int selfPid = Process.GetCurrentProcess().Id;
+                bool livenessOk =
+                    NativeMethods.IsUndervoltyProcessAlive(selfPid) &&
+                    !NativeMethods.IsUndervoltyProcessAlive(0) &&
+                    !NativeMethods.IsUndervoltyProcessAlive(-1) &&
+                    !NativeMethods.IsUndervoltyProcessAlive(9999999);
+
+                string badgeDir = Path.Combine(tempRoot, "gpu_live_badge");
+                Directory.CreateDirectory(badgeDir);
+                GpuDiscoveryState runningSt = new GpuDiscoveryState();
+                runningSt.Status = "RUNNING";
+                runningSt.IsSimulated = false;
+                runningSt.WorkerPid = selfPid;
+                runningSt.PercentComplete = 42.4;
+                runningSt.StageLabel = "Phase 2/4: Transient pulses";
+                GpuStateService.SaveDiscoveryState(badgeDir, runningSt);
+                double badgePct;
+                string badgeTxt;
+                bool badgeActiveOk =
+                    GpuStateService.TryGetActiveGpuRunBadge(badgeDir, out badgePct, out badgeTxt) &&
+                    Math.Abs(badgePct - 42.4) < 0.01 &&
+                    string.Equals(badgeTxt, "GPU TUNING 42%", StringComparison.Ordinal);
+
+                // +6,000 MHz GDDR7 sweep range + uncapped MaxFps baseline floor
+                string highMemDir = Path.Combine(tempRoot, "gpu_high_mem_sweep");
+                SimulatedGpuBackend simHighMemHw = new SimulatedGpuBackend();
+                simHighMemHw.CoreSteadyFailOffsetMhz = 180;
+                simHighMemHw.CoreTransientFailOffsetMhz = 180;
+                simHighMemHw.MemBandwidthKneePeakMhz = 4750;
+                simHighMemHw.MemHardFailOffsetMhz = 5500;
+                bool highMemSweepOk = false;
+                using (SimulatedGpuStressBackend simHighMemStress = new SimulatedGpuStressBackend(simHighMemHw))
+                {
+                    GpuDiscoveryConfig hmCfg = new GpuDiscoveryConfig();
+                    hmCfg.StateDir = Path.Combine(highMemDir, "state");
+                    hmCfg.ProfilesDir = Path.Combine(highMemDir, "profiles");
+                    hmCfg.LogsDir = Path.Combine(highMemDir, "logs");
+                    hmCfg.GoalPreset = GpuGoalPreset.MaxFps;
+                    hmCfg.TuneProfile = GpuTuneProfile.Quick;
+                    GpuDiscoveryEngine hmEng = new GpuDiscoveryEngine(simHighMemHw, simHighMemStress, hmCfg);
+                    GpuDiscoveryState hmSt = hmEng.Run();
+                    highMemSweepOk =
+                        hmCfg.MaxMemSweepOffsetMhz == 6000 &&
+                        hmSt != null &&
+                        string.Equals(hmSt.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                        hmSt.Discovered != null && hmSt.Discovered.MemClockOffsetMhz == 4750 &&
+                        hmSt.Recommended != null && hmSt.Recommended.MemClockOffsetMhz == 4500;
+                }
+
+                // TrayManager 1-click GPU Profile switcher submenu
+                string trayGpuRoot = Path.Combine(tempRoot, "gpu_tray_switcher");
+                string trayGpuState = Path.Combine(trayGpuRoot, "state");
+                string trayGpuProfs = Path.Combine(trayGpuRoot, "profiles");
+                Directory.CreateDirectory(trayGpuState);
+                Directory.CreateDirectory(trayGpuProfs);
+                GpuTuningSettings trayGpuSet = new GpuTuningSettings { CoreClockOffsetMhz = 435, MemClockOffsetMhz = 2750, PowerLimitWatts = 400.0 };
+                GpuStateService.SaveGpuProfile(
+                    trayGpuProfs,
+                    "RTX 5080 Max FPS",
+                    GpuGoalPreset.MaxFps,
+                    simHighMemHw.ProbeCapabilities(),
+                    trayGpuSet,
+                    new GpuMetricsSnapshot { CoreClockMhz = 2807, PowerWatts = 321.0 },
+                    new GpuMetricsSnapshot { CoreClockMhz = 3217, PowerWatts = 369.0 },
+                    -15,
+                    -250,
+                    "Tray switcher test",
+                    string.Empty);
+                bool trayGpuMenuOk = false;
+                using (TrayManager trayGpuMgr = new TrayManager(gpuRepoRoot, trayGpuState, true, false))
+                {
+                    string[] gItems = trayGpuMgr.GpuProfileMenuItemTexts;
+                    bool hasSaved = false, hasStock = false, hasOpen = false;
+                    for (int gi = 0; gi < gItems.Length; gi++)
+                    {
+                        if (gItems[gi].IndexOf("RTX 5080 Max FPS", StringComparison.OrdinalIgnoreCase) >= 0) hasSaved = true;
+                        if (gItems[gi].IndexOf("Reset GPU to Stock", StringComparison.OrdinalIgnoreCase) >= 0) hasStock = true;
+                        if (gItems[gi].IndexOf("Open GPU Undervolt Tab", StringComparison.OrdinalIgnoreCase) >= 0) hasOpen = true;
+                    }
+                    trayGpuMenuOk = trayGpuMgr.GpuProfileMenuItemCount >= 3 && hasSaved && hasStock && hasOpen;
+                }
+
+                // Worker codec Tensor + RT round-trip + SPIR-V 1.4 RayQuery binary sanity
+                GpuStressRunResult rtCodecSrc = new GpuStressRunResult();
+                rtCodecSrc.Passed = true;
+                rtCodecSrc.TensorCoresActive = true;
+                rtCodecSrc.RtCoresActive = true;
+                rtCodecSrc.RtMraysPerSec = 412.5;
+                GpuStressRunResult rtCodecDst = GpuStressWorkerCodec.DeserializeStressResult(GpuStressWorkerCodec.SerializeStressResult(rtCodecSrc));
+                ulong parsedRtHash;
+                bool rtHashRoundTrip = GpuStressWorkerCodec.TryParseHashHex(
+                    GpuStressWorkerCodec.FormatHashHex(true, 0x98DAD04CBCA9F125UL),
+                    out parsedRtHash) && parsedRtHash == 0x98DAD04CBCA9F125UL;
+                uint[] spvWords = VulkanRtCoreStress.BuildRayQuerySpirv();
+                bool hasRqCap = false, hasPrimIdxOp = false;
+                for (int wi = 5; wi < spvWords.Length; wi++)
+                {
+                    if ((spvWords[wi] & 0xFFFFu) == 17u && wi + 1 < spvWords.Length && spvWords[wi + 1] == 4472u) hasRqCap = true;
+                    if ((spvWords[wi] & 0xFFFFu) == 6023u) hasPrimIdxOp = true;
+                }
+                bool tensorRtCodecOk =
+                    rtCodecDst.TensorCoresActive &&
+                    rtCodecDst.RtCoresActive &&
+                    Math.Abs(rtCodecDst.RtMraysPerSec - 412.5) < 0.01 &&
+                    rtHashRoundTrip &&
+                    spvWords.Length > 100 &&
+                    spvWords[0] == 0x07230203u &&
+                    spvWords[1] == 0x00010400u &&
+                    hasRqCap &&
+                    hasPrimIdxOp;
+
+                check(
+                    livenessOk && badgeActiveOk && highMemSweepOk && trayGpuMenuOk && tensorRtCodecOk,
+                    "gpu_v2_cross_uac_badge_6000mhz_tray_switcher_and_tensor_rt_codec");
             }
             catch (Exception ex)
             {

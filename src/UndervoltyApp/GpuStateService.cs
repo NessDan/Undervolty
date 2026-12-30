@@ -575,43 +575,53 @@ namespace Undervolty.App
                 }
             }
 
-            // Reconcile orphaned RUNNING state if worker PID is missing or no longer an Undervolty process
+            // Reconcile orphaned RUNNING state if worker PID is missing or no longer an Undervolty process.
+            // Use OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) so non-elevated UI accurately detects
+            // UAC-elevated --gpu-finder workers without hitting Access Denied on Process.HasExited.
             if (string.Equals(st.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) && !st.IsSimulated)
             {
-                bool alive = false;
-                if (st.WorkerPid > 0)
-                {
-                    try
-                    {
-                        using (Process p = Process.GetProcessById(st.WorkerPid))
-                        {
-                            alive = !p.HasExited &&
-                                string.Equals(p.ProcessName, "Undervolty", StringComparison.OrdinalIgnoreCase);
-                        }
-                    }
-                    catch
-                    {
-                        alive = false;
-                    }
-                }
+                bool alive = st.WorkerPid > 0 && NativeMethods.IsUndervoltyProcessAlive(st.WorkerPid);
                 if (!alive)
                 {
                     GpuPreCommitGuard guard = LoadPreCommitGuard(stateDir);
                     if (guard.Exists && string.Equals(guard.Status, "ARMED", StringComparison.OrdinalIgnoreCase))
                     {
                         st.Status = "ABORTED";
-                        st.AbortReason = "Previous GPU discovery ended abruptly while a V/F commit guard was armed — GPU safe at stock.";
+                        st.AbortReason = "Previous GPU discovery ended abruptly while a V/F commit guard was armed - GPU safe at stock.";
                         st.StageLabel = st.AbortReason;
                     }
                     else
                     {
                         st.Status = "STOPPED";
-                        st.StageLabel = "Previous GPU discovery worker exited — GPU safe.";
+                        st.StageLabel = "Previous GPU discovery worker exited - GPU safe.";
                     }
                 }
             }
 
             return st;
+        }
+
+        public static bool TryGetActiveGpuRunBadge(string stateDir, out double pctComplete, out string badgeText)
+        {
+            pctComplete = 0.0;
+            badgeText = string.Empty;
+            if (string.IsNullOrEmpty(stateDir)) return false;
+            try
+            {
+                string path = GetGpuStateFilePath(stateDir);
+                if (!File.Exists(path)) return false;
+                GpuDiscoveryState st = LoadDiscoveryState(stateDir);
+                if (st != null && string.Equals(st.Status, "RUNNING", StringComparison.OrdinalIgnoreCase))
+                {
+                    pctComplete = Math.Max(0.0, Math.Min(100.0, st.PercentComplete));
+                    badgeText = string.Format(CultureInfo.InvariantCulture, "GPU TUNING {0:F0}%", pctComplete);
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         public static GpuProfileEntry SaveGpuProfile(

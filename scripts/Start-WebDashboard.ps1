@@ -4107,7 +4107,7 @@ $script:SpaHtml = @'
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
           <h2 style="margin:0;font-size:15.5px;">Automated 5-Phase GPU Undervolt Finder</h2>
-          <span class="subtitle">Built-in CUDA PTX + D3D11 · Zero Afterburner</span>
+          <span class="subtitle">Built-in CUDA + Tensor + Vulkan RT + D3D11 · Zero Afterburner</span>
         </div>
         <div class="gpu-row-bar" style="margin-bottom:6px;">
           <button type="button" class="gpu-pill-btn" id="gpuProfQuick" onclick="setGpuProfile('Quick')">Quick (~4m)</button>

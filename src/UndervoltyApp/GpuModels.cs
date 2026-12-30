@@ -504,6 +504,9 @@ namespace Undervolty.App
         public string FailureReason { get; set; }
         public GpuMetricsSnapshot Metrics { get; set; }
         public int SamplesCollected { get; set; }
+        public bool TensorCoresActive { get; set; }
+        public bool RtCoresActive { get; set; }
+        public double RtMraysPerSec { get; set; }
 
         public GpuStressRunResult()
         {

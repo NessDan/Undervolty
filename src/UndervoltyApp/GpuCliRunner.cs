@@ -211,6 +211,18 @@ namespace Undervolty.App
                 if (!string.IsNullOrEmpty(stateDir))
                 {
                     GpuStateService.ClearPreCommitGuard(stateDir, "Manual GPU apply verified.");
+                    if (HasFlag(args, "--update-boot-if-enabled"))
+                    {
+                        GpuBootAutoApplyMeta existingBoot = GpuStateService.LoadGpuBootMeta(stateDir);
+                        if (existingBoot.Exists && existingBoot.Enabled)
+                        {
+                            string goal = GpuGoalPreset.Normalize(GetArgValue(args, "--goal", existingBoot.GoalPreset));
+                            string profName = GetArgValue(args, "--name", existingBoot.ProfileName);
+                            string profPath = GetArgValue(args, "--profile-path", existingBoot.ProfilePath);
+                            string bootErr;
+                            GpuStateService.InstallGpuStartupAutoApply(repoRoot, stateDir, caps, s, goal, profPath, profName, simulate, out bootErr);
+                        }
+                    }
                 }
                 exitCode = 0;
                 return true;
@@ -323,7 +335,10 @@ namespace Undervolty.App
                         { "tempC", comb.Metrics.TempC },
                         { "computeGflops", comb.Metrics.ComputeGflops },
                         { "renderScoreFps", comb.Metrics.RenderScoreFps },
-                        { "vramBandwidthGbs", vram.Metrics.VramBandwidthGbs }
+                        { "vramBandwidthGbs", vram.Metrics.VramBandwidthGbs },
+                        { "tensorActive", comb.TensorCoresActive || stress.TensorCoresActive },
+                        { "rtCoresActive", comb.RtCoresActive || stress.RtCoresActive },
+                        { "rtMraysPerSec", comb.RtMraysPerSec }
                     }));
                     exitCode = allOk ? 0 : 1;
                     return true;

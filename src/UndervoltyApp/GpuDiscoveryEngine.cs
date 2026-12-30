@@ -31,7 +31,7 @@ namespace Undervolty.App
             SafetyMarginCoreMhz = -15;
             SafetyMarginMemMhz = -250;
             MaxCoreSweepOffsetMhz = 660;
-            MaxMemSweepOffsetMhz = 3000;
+            MaxMemSweepOffsetMhz = 6000;
         }
     }
 
@@ -594,8 +594,13 @@ namespace Undervolty.App
                 // Establish an apples-to-apples 0 MHz GDDR7 bandwidth baseline under the active goal's
                 // core/cap/power settings (e.g., Quiet 80% power / 90% cap) so memory knee detection
                 // never false-triggers on +250 MHz against a higher-power stock baseline.
+                // When power/cap is NOT reduced below stock (e.g. Max FPS at 400 W >= 360 W stock),
+                // keep baseline.VramBandwidthGbs as a floor so a slightly cool post-Phase-2 sample
+                // cannot artificially depress peakVramGbs below Phase 0's warm reference.
                 bool goalDiffersFromStock = targetCapMhz.HasValue ||
                     (targetPowerW.HasValue && caps.PowerLimitDefaultW.HasValue && Math.Abs(targetPowerW.Value - caps.PowerLimitDefaultW.Value) > 1.0);
+                bool goalReducesClockOrPower = targetCapMhz.HasValue ||
+                    (targetPowerW.HasValue && caps.PowerLimitDefaultW.HasValue && targetPowerW.Value < caps.PowerLimitDefaultW.Value - 1.0);
                 if (goalDiffersFromStock)
                 {
                     GpuTuningSettings memRefSettings = new GpuTuningSettings();
@@ -611,7 +616,9 @@ namespace Undervolty.App
                         if (IsStopped()) return HandleUserStop();
                         if (refVram.Passed && refVram.Metrics.VramBandwidthGbs > 0.1)
                         {
-                            peakVramGbs = refVram.Metrics.VramBandwidthGbs;
+                            peakVramGbs = goalReducesClockOrPower
+                                ? refVram.Metrics.VramBandwidthGbs
+                                : Math.Max(baseline.VramBandwidthGbs, refVram.Metrics.VramBandwidthGbs);
                         }
                     }
                 }
