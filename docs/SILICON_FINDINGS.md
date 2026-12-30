@@ -1,0 +1,189 @@
+# AM5 Silicon, Firmware, & OS Engineering Findings
+
+Permanent engineering reference of hardware, SMU/UEFI firmware, Linux Ring-0, and Windows platform behaviors verified on AMD AM5 (Zen 4 *Raphael*, Zen 4 *Phoenix/Hawk Point*, and Zen 5 *Granite Ridge* — single- & dual-CCD, X3D & non-X3D) during Undervolty (`NessDan`) development.
+
+---
+
+## 1. Dual-CCD `5,700 MHz` 2-CCD SMU Boost Wall & `CCD 0` / `CPU 0` Silence
+
+### Symptom & Failure Mode
+On Dual-CCD AM5 processors with asymmetric boost dies (e.g., `Ryzen 9 9950X3D` with `+200 MHz` PBO FMax ceiling at `5,950 MHz` on `CCD 1`), single-core microbenchmarks and clock-stretching probes pinned strictly to `CCD 1` plateau around **`~5,700 MHz` effective clock** — `235–250 MHz` below the fused single-core ceiling — causing Phase 3 stretch discovery and Phase 7 A/B validation to miss the top `250 MHz` of the V/F curve where silicon marginality is steepest.
+
+### Root Cause
+AMD's SMU firmware enforces distinct single-CCD vs. dual-CCD active boost tables:
+1. **`amd-pstate-epp` `performance` governor floor clamp:** Setting Linux `scaling_governor=performance` programs `MSR_AMD_CPPC_REQ` (`0xC00102B3`) with `Min_Perf == Des_Perf == Max_Perf == highest_perf` across all logical CPUs on **both** CCDs. Idle cores on `CCD 0` are forbidden from requesting nonlinear idle performance states, locking the package into the 2-CCD active boost ceiling (`~5,700 MHz`) and holding idle die temperatures artificially high.
+2. **Housekeeping `CPU 0` package-C6 wakeups:** Even with `scaling_governor=powersave` + `energy_performance_preference=performance`, `CPPC Max_Perf=0xFF` (`255`, unlocking `+200 MHz` PBO overdrive above `amd_pstate_highest_perf`), and `UV_CPPC_FLAG_RELAX_MIN_PERF` (relaxing `MSR_AMD_CPPC_REQ[15:8]` `Min_Perf` down to `MSR_AMD_CPPC_CAP1` `0xC00102B0` `Lowest_Nonlinear_Perf`), periodic user-space activity on `CPU 0` (`CCD 0`) — `1 Hz` TUI/Web status polls, `2s` `/dev/watchdog` writes, or mid-benchmark PCI `00:00.0` (`0xB8`/`0xBC`) SMN thermal reads — wakes `CCD 0` out of deep `CC6` sleep often enough for the SMU to throttle `CCD 1` back toward the 2-CCD ceiling.
+
+### Mitigation
+- Boot the Linux tuning environment with dynamic tickless housekeeping isolation `nohz_full=1-N rcu_nocbs=1-N irqaffinity=0` (where `N = logical_cpus - 1`), `amd_3d_vcache` `amd_x3d_mode=frequency`, `powersave` + `EPP=performance`, and Ring-0 `CPPC Max_Perf=0xFF` + `UV_CPPC_FLAG_RELAX_MIN_PERF`.
+- Hold a RAM-backed `/tmp/undervolty_quiet_bench.lease` across 1T stretch and A/B probes to pause TUI/Web hardware polling, widen watchdog keepalive slices to `10s`, and skip mid-run PCI SMN thermal reads on short (`<= 10s`) 1T windows.
+- When probing any core outside `CPU 0` (and its SMT sibling), temporarily drop `CPU 0` (+ SMT sibling) `energy_performance_preference` to `power` immediately before the launcher blocks in `pthread_join()`, restoring `performance` upon wakeup.
+- **Verified Bare-Metal Result (`9950X3D`):** `CCD 0` enters deep `CC6` sleep (`> 22°C` cooler than loaded `CCD 1`), unlocking **`5,935–5,938 MHz` effective `APERF/MPERF` clock** (`99.8%` of `5,950 MHz` PLL FMax).
+
+---
+
+## 2. C0 Warm-Handoff (`hold-c0`) vs. Stresser Contention & C6 Wake Droop
+
+### Symptom & Failure Mode
+1. **Load-to-C6 VRM undershoot cliffs:** Writing volatile SMU Curve Optimizer registers or abruptly terminating an AVX2/AVX-512 stresser lets active cores drop from high current directly into `C6` power-gating (`0V`) — or jump from `C6` straight to peak `1T` boost before VRM load-line transient response settles — causing hard resets at stage boundaries rather than during steady stress.
+2. **Concurrent spinner contention:** Leaving a user-space C0 warm-hold loop spinning on target cores *while* `y-cruncher` or `mprime`/`Prime95` runs steals ~`50%` of scheduler time per logical CPU, starving vector units and masking weak `CCD 1` cores.
+3. **Fixed `180s` helper timeout:** Giving `hold-c0` a fixed `180s` watchdog cap causes premature self-exit during `Overnight` / `FullWeek` Phase 4 probes (`240s–600s+`), leaving process teardown unprotected against C6 cliffs.
+4. **64 KB stdout pipe deadlock:** Launching verbose stressers with unread OS pipes (`subprocess.PIPE`) blocks stresser output threads once the `64 KB` kernel pipe buffer fills, producing false `PASS` timeouts with zero compute load.
+
+### Mitigation
+- **Unlimited parent-bound lifetime (`--max-sec 0`):** Default `hold-c0` to `--max-sec 0` and bind helper lifetime strictly to parent process survival via Linux `prctl(PR_SET_PDEATHSIG, SIGKILL)` + `getppid() == 1` polling (or Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + parent process handle wait).
+- **Pause-while-running / re-arm-before-exit lifecycle:**
+  1. Hold target cores warm in `C0` across SMU CO register updates and stresser startup (`~200 ms` overlap).
+  2. Signal `SIGUSR1` (`PAUSE`) once the stresser is executing so `hold-c0` worker threads block in `pthread_cond_wait()` with `SIGUSR1`/`SIGUSR2` masked on worker threads (`0 Hz` wakeups on `nohz_full` cores; `100%` uncontested stresser execution).
+  3. Signal `SIGUSR2` (`RESUME`) `~1.5s` before natural completion or immediately before `SIGTERM`/process kill, paired with a temporary `3.8 GHz` `scaling_max_freq` soft-landing clamp (re-asserting `CPPC Max_Perf=0xFF` immediately on release).
+- **Pipe-free output capture:** Redirect stresser `stdout`/`stderr` to unbuffered RAM-backed `tempfile.TemporaryFile` handles and classify unexpected non-zero exits / `SIGSEGV` as `CALC_ERROR`.
+
+---
+
+## 3. Zen 5 `y-cruncher` `24-ZN5 ~ Komari` `BKT` Sensitivity vs. `VT3`
+
+### Symptom & Failure Mode
+On Zen 5 (`Family 1Ah`, *Granite Ridge*), running `22-ZN4 ~ Kizuna` or short `VT3`-only probes lets marginal high-boost cores pass isolated testing at `-30` to `-35` CO without soft errors, deferring failure into unattributed multi-core hard resets. Separately, `y-cruncher` terminal output embeds ANSI CSI color/cursor escape codes inside status lines, and an `8s` per-subtest floor drops secondary subtests from `< 16s–24s` probes and binary-bisect steps.
+
+### Root Cause
+- `VT3` heavily exercises floating-point vector transforms, L3/IMC traffic, and Infinity Fabric bandwidth, which can slightly thermally/power-throttle peak core clocks.
+- Zen 5 native `24-ZN5 ~ Komari` (full 512-bit AVX-512 datapath) **`BKT`** stresses dense integer/carry chains at higher effective core frequencies, catching marginal high-boost `CCD 1` cores **softly** in user space (`CALC_ERROR`: `Coefficient is too large` / basecase mismatch) around `-16` to `-27` CO without wedging the kernel or rebooting the machine.
+
+### Mitigation
+- Auto-select `24-ZN5 ~ Komari` on Zen 5 (`Family 1Ah`) whenever AVX-512 is present (`22-ZN4 ~ Kizuna` on Zen 4; `19-ZN2 ~ Kagari` fallback if AVX-512 is disabled).
+- Prioritize subtests as **`["VT3", "BKT", "N63", "BBP"]`** with a **`4s` per-subtest floor** (`max_tests = max(1, total_sec // 4)`) so every `>= 8s` Phase 2 probe, `12s–18s` bisect probe, and `30s` CCD subset executes **both `VT3` and `BKT`**.
+- Strip ANSI CSI sequences (`\x1b\[[0-?]*[ -/]*[@-~]`) before regex evaluation, scrub benign zero-count substrings (`0 failed`, `0 error(s)`), parse the exact `failedSubtest` (`BKT`, `VT3`, etc.), and replay `ycruncher_komari:<SUBTEST>` during binary bisect so `100%` of the bisect window targets the failing kernel.
+
+---
+
+## 4. Zen 5 Curve Shaper `Med` Band vs. Safety-Buffer Cancellation & Upper-32-Bit AGU Transient Proof
+
+### Symptom & Failure Mode
+A Zen 5 system passes all-core AVX-512 (`y-cruncher`, `Prime95`/`mprime`) and isolated per-core stress cleanly with a `+3` CO safety buffer (`finalCo[i] = combinedLimit[i] + 3`). Phase 5b clamps `High` and `Max` Curve Shaper bands to `0` due to per-core failure ceilings, but applies a global Medium-Frequency offset (`Med / High-Temp = -3`, probed at `-6` with `+3` backoff). Under sustained heavy all-core load the system remains stable, yet sporadic single-thread user-space access violations (`0xC0000005` / `SIGSEGV`) occur during bursty desktop / JIT compilation transitions.
+
+### Root Cause & Silicon Fault Signature
+1. **Safety-Buffer Cancellation:** Zen 5 Curve Shaper offsets sum additively with per-core CO (`effectiveCo(f, T) = finalCo[i] + CS(f, T)`). When `finalCo[i] = combinedLimit[i] + 3`, applying `Med = -3` reduces effective margin across medium-frequency states (`~3.5–4.7 GHz`) to:
+   $$\text{effectiveCo}_{\text{Med}}[i] = (\text{combinedLimit}[i] + 3) + (-3) = \text{combinedLimit}[i] + 0$$
+   This silently cancels `100%` of the `+3` per-core safety buffer right in the mid-curve transit band traversed thousands of times per second by interactive and JIT workloads.
+2. **Upper-32-Bit AGU Forwarding Fault Proof:** Register-level crash forensics on Zen 5 isolated a characteristic Address Generation Unit (AGU) 64-bit effective-address timing fault during `C6 -> Med -> High` voltage/frequency transitions. On 64-bit stack or base+index memory operations (such as `RSP - 8` pushes/calls or `RBX + RDI` indexed loads), the **lower 32 bits** of the computed virtual address matched `RSP - 8` / `RBX + RDI` bit-for-bit, while the **upper 32 bits** latched into fault address register `CR2` retained corrupted/stale high-order bits from an adjacent 64-bit forwarding path — raising an immediate user-mode page fault without triggering an uncore hang or WHEA/SMCA bank fatal error.
+
+### Mitigation
+- Enforce dual per-core failure-floor invariants across Curve Shaper bands so neither raw probing nor post-backoff settings violate recorded per-core failure floors:
+  - **Live probe floor:** `finalCo[i] + probe >= maxNegFailed[i] + 1`
+  - **Locked output floor:** `finalCo[i] + (probe + csBackoff) >= maxNegFailed[i] + safetyBuffer + 1`
+- Account for `SafetyBufferCo` erosion before allowing negative `Med` Curve Shaper tiers when per-core failure floors sit within `safetyBuffer` of `finalCo[i]`.
+- Keep all **Low-Temp** Curve Shaper tiers fixed at `0`, cap `Max` under `+200 MHz` PBO (`0` when Dual-CCD preferred cores show marginality, or `-3` Dual-CCD / `-6` Single-CCD ceiling), and back off Curve Shaper **first** (`CS -> 0`) on any Phase 6 soak or transient error before touching per-core CO.
+
+---
+
+## 5. UEFI Hardware `Core Watchdog Timer` (`2.68s`) vs. OS Software Watchdogs
+
+### Symptom & Failure Mode
+During deep negative CO exploration, an unstable core occasionally freezes the system on a black screen with fans spinning indefinitely instead of rebooting, halting unattended overnight tuning until manual power cycling.
+
+### Root Cause
+When core `VDDCR` droops below sequential logic latch margin or triggers an Infinity Fabric sync-flood, instruction retirement and local APIC / NMI interrupt delivery halt on the wedged core. Software-dependent recovery paths cannot execute cleanly:
+- Windows `WHEA_UNCORRECTABLE_ERROR` (`BugCheck 0x124`) requires a functioning BSP path and storage stack to persist Event ID `18`/`19` to NTFS before reset.
+- Linux `sp5100_tco` (`/dev/watchdog`, `60s` timeout) provides a chipset fallback, but adds a full minute of dead time per crash and cannot extract per-core state once the fabric is wedged.
+
+### Mitigation
+- Enable AMD's silicon-level hardware watchdog in UEFI:
+  - `AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable = Enabled`
+  - `Core Watchdog Timer Interval = ~2.68s` (`1.34s–2.68s` window)
+  - `AMD CBS -> DF Common Options -> DF Watchdog Timer Interval` (keep active)
+- Because the hardware watchdog runs in core/DF silicon independent of OS interrupts, any wedged pipeline forces a deterministic warm reset in `~2.68s`.
+- Pair hardware reset with pre-commit crash markers flushed to non-volatile storage *before* SMU register writes (fixed-2048-byte `precommit_marker.json` + `syncfs()` on USB; atomic `state.json` `activeTest` + Session-0 `Undervolty-Resume` task on Windows), keyed by exact `coMap + csSpec` fingerprints so progressing backoffs never trip false `BOOTLOOP_GUARD` aborts while stuck identical offsets trip `BOOTLOOP_GUARD` on strike 2.
+
+---
+
+## 6. Per-CCD `physicalSlot` (`0..7`), SMN Die-Harvesting Fuse Topology, & Dual-CCD Core Attribution
+
+### Symptom & Failure Mode
+1. **Die-harvested SMU bitmask mismatch:** On 6-core (`7600X`, `9600X`) and 12-core (`7900X`, `9900X`, `9900X3D`) AM5 processors, two physical cores per 8-core CCD are fused off at manufacture — often non-contiguously (e.g., active physical slots `[0, 1, 3, 4, 6, 7]` with slots `2` and `5` disabled). Naive `logicalCore % 8` addressing writes SMU CO offsets to dead silicon slots while leaving active cores unadjusted.
+2. **Global vs. per-CCD `physicalSlot` encoding:** SMU per-core CO mailbox masks encode `((ccd & 0xF) << 28) | ((slot & 0x7) << 20)` where `slot` is strictly **`0..7` within each CCD**. Storing global `0..15` indices breaks cross-platform `UV1` `slotMapSpec` hardware identity checks (`CPU_SWAP_DETECTED`).
+3. **Non-contiguous Dual-CCD x2APIC IDs:** On `2×6` 12-core SKUs with SMT, `CCD 0` uses x2APIC IDs `0..11`, while `CCD 1` starts at x2APIC ID **`16..27`** (skipping `12..15`). Heuristic `ApicId >> 1` arithmetic misattributes `CCD 1` WHEA/MCE events to core `8..13` (out of range) instead of `6..11`.
+
+### Mitigation
+- **Direct SMN fuse topology discovery:** Query PCI host bridge `00:00.0` SMN index/data (`0xB8`/`0xBC`) in Ring-0 to read `ccdEnableMap` (`0x5D3BC` / `0x5D3C0`) and per-CCD `coreDisableMap`:
+  - **Zen 4 (*Raphael*):** `0x30081CD0` + per-CCD stride
+  - **Zen 5 (*Granite Ridge*):** `0x304A03DC` with per-CCD SMN stride `1 << 25` (`0x02000000`)
+  - **Monolithic APU (*Phoenix / Hawk Point*):** `0x5D528 >> 7`
+  Map enabled wafer bits in order to OS logical cores (`CPUID` leaf `0x0B`/`0x1F` x2APIC table) and normalize `physicalSlot` strictly to `0..7` per CCD.
+- **Four-layer multi-core fault attribution:**
+  1. **Zero-IPI Ring-0 SMCA capture (`MCE_PRIO_EARLY`):** Register an early `mce_register_decode_chain` callback that records `status`, `addr`, `synd`, `ipid`, `bank`, and `apicid` into a lockless ring buffer without cross-CPU IPIs, supplemented by post-reboot early-boot `dmesg` MCE scraping classifying SMCA `HWID 0x0B0` core-private banks (`LS`, `IF`, `L2`, `DE`, `EX`, `FP`) vs. `L3` CCD-wide vs. uncore (`UMC`, `CS`, `PIE`).
+  2. **Per-worker affinity mapping:** Parse `mprime` `AffinityVerbosityTorture=2` hex cpuset worker bindings (`[Worker #N ... affinity ...]` -> logical core).
+  3. **Per-CCD subset sweeps (`CCD 1` / `CCD 0`):** Probe each CCD independently (highest-CPPC CCD first) before full 16-core coupling.
+  4. **Reboot-persistent binary bisect (`CCD -> 4 -> 2 -> 1 core`):** Persist `pendingBisect` state across hard crashes and replay the exact failing stresser + subtest (`:BKT` / `:VT3`) while holding non-suspect cores at safe CO, isolating 1 weak core out of 16 without penalizing 15 healthy siblings.
+
+---
+
+## 7. Ambient Temperature & V/F Curve Physics on AM5 PBO2
+
+### Symptom & Failure Mode
+Zero-margin CO curves tuned in a warm room (`28–30°C` ambient) can suffer light-load `1T` transient faults on cold mornings (`16–18°C` ambient), whereas profiles tuned in cold winter conditions can hit sustained-load instability during summer gaming when GPU exhaust raises intake temperatures.
+
+### Root Cause
+AM5 Precision Boost 2 operates across two competing temperature-dependent physical regimes:
+1. **Cold-ambient `1T` boost extension (steep upper V/F slope):** Lower coolant/die temperatures expand PB2 thermal and FIT headroom, allowing opportunistic `1T`/`2T` boost to climb **`+50–100 MHz` higher** than during a warm tune. Above `~5.5 GHz`, the silicon V/F curve is super-linear (`dV/df` steepens sharply near `5.75–5.95 GHz`), pushing cold cores onto top-end FID multipliers whose shifted VID was never exercised in warm ambient conditions.
+2. **Warm-ambient subthreshold leakage & IR drop (sustained all-core load):** At `85–95°C` junction temperature, subthreshold leakage current scales exponentially with temperature, increasing `EDC`/`TDC` current draw and `VDDCR` package `I*R` drop while tightening latch timing margins at fixed VID.
+
+### Mitigation
+- Never apply negative Curve Shaper offsets to **Low-Temp** rows (keep Low-Temp = `0` across all frequency bands to protect cold-boot and low-ambient `1T` boost spikes).
+- Combine hot all-core soak validation with cold C6-to-1T transient sweeps (`MONITORX`/`MWAITX` `20–200 µs` resonant droop windows) and cool-first `1T` verification.
+- Maintain a default `+2` to `+3` CO safety buffer (`~6–15 mV`) above the raw combined stability floor, and add `+1` to `+2` CO seasonal margin when room ambient shifts by `>= 8–10°C`.
+
+---
+
+## 8. Asynchronous `BCLK2` (`eCLK`) Mechanics & V/F Curve Shift
+
+### Mechanics & Failure Mode
+Motherboards equipped with an external clock generator decouple `BCLK2` (`eCLK`, driving CPU core PLLs) from `BCLK1` (`100.0 MHz`, driving PCIe, NVMe, USB, and DDR5/FCLK). Because AMD's SMU PBO FMax limit clamps only the digital FID multiplier (`stockFmax + 200 MHz`, e.g., `5,950 MHz` multiplier), raising `BCLK2` scales true core clock linearly past the digital wall:
+$$f_{\text{actual}} = f_{\text{SMU\_multiplier}} \times \frac{\text{BCLK2}}{100.0}$$
+For example, `5,950 MHz` multiplier at `BCLK2 = 103.0 MHz` reaches **`6,128.5 MHz`**.
+
+### Root Cause of Deep CO Shift
+The SMU indexes its internal SVI3 V/F lookup table by the **digital multiplier**, completely unaware that `BCLK2 > 100.0 MHz` is clocking the core `3–5%` faster at that exact VID. Every `+1.0 MHz` of `BCLK2` therefore acts as an implicit global undervolt across the entire V/F curve, shifting required per-core CO shallower (toward `0` and into **positive `+1..+15` CO**) following an empirical non-linear demand curve:
+$$\Delta\text{CO}(\text{BCLK2}) \approx 8.0 \cdot (\text{BCLK2} - 100.0) + 0.45 \cdot \max(0,\, \text{BCLK2} - 102.5)^2$$
+
+### Mitigation
+- Raise SMU discovery ceilings into positive CO (`coMax = +5` to `+15`, within AMD's `+30` SMU spec) whenever `BCLK2 >= 101.0 MHz` so preferred high-boost cores can request positive voltage compensation above `6.0 GHz`.
+- Disable negative Zen 5 Curve Shaper bands whenever any core requires non-negative CO (`finalCo >= 0`).
+- Partition saved profiles by `BCLK2` bucket and enforce a **`>= 0.5 MHz` boot BCLK drift guard**: if CMOS reset or BIOS edits change live `BCLK2` relative to the profile's tuned `bclkMhz`, block automatic boot CO application.
+
+---
+
+## 9. RAM-Boot Linux Appliance Reliability Lessons
+
+### 1. GRUB 2.12 UEFI `shim_lock` & `(memdisk)` Prefix Preservation
+- **Failure mode:** Distro GRUB 2.12 builds register a shim lock verifier that aborts booting custom unsigned kernels with `error: shim_lock protocol not found` even when UEFI Secure Boot is disabled. Separately, writing `set prefix=($root)/boot/grub` in an embedded bootstrap config overrides `(memdisk)/boot/grub` and breaks dynamic module loading on standalone EFI images.
+- **Fix:** Pass `--disable-shim-lock` to **both** `grub-mkrescue` and `grub-mkstandalone`, bake all required GRUB modules (`normal`, `part_gpt`, `fat`, `iso9660`, `search`, `linux`, `test`, `reboot`, `efi_gop`) into `BOOTX64.EFI`, and preserve `prefix=(memdisk)/boot/grub`.
+
+### 2. Linux 7.0 `nohz_full` CPU Range Validation (`1-N` vs. `1-63`)
+- **Failure mode:** Passing a static `nohz_full=1-63 rcu_nocbs=1-63` kernel parameter on a 16-core / 32-thread (`nr_cpu_ids = 32`) CPU causes Linux 7.0 `housekeeping_nohz_full_setup()` to reject the entire range (`Housekeeping: nohz_full= incorrect CPU range`) because `63 >= nr_cpu_ids`, silently leaving zero CPUs tickless. Conversely, adding `isolcpus=...,domain` detaches cores from the SMP scheduler domain and breaks multi-threaded stresser worker balancing.
+- **Fix:** Emit `nohz_full=1-N rcu_nocbs=1-N irqaffinity=0` matched to active logical CPUs (`N = nr_cpus - 1`), omitting `isolcpus=domain`.
+
+### 3. Zero-NVMe Storage Isolation
+- **Fix:** Pass `modprobe.blacklist=nvme,nvme_core` on the kernel command line, strip `nvme*.ko` from `initramfs`, and verify `0` `/dev/nvme*` mounts at boot so intentional undervolt crash loops have zero physical path to host OS drives.
+
+### 4. FAT32 Dirty-Bit (`0x01`) & Linux VFS `sb->s_writecount` Mechanics
+- **Failure mode:** After tuning finishes and the PC boots back into Windows, Explorer flags the USB `UVDATA` FAT32 partition with *"There's a problem with this drive. Scan the drive now and fix it."*
+- **Root cause:** Linux `fs/fat` sets `FAT_STATE_DIRTY` on the first write and clears it **only** on clean `umount` or `mount -o remount,ro`. However, the Linux VFS refuses `mount -o remount,ro` with `EBUSY` whenever `sb->s_writecount > 0` — meaning *any* open writable file descriptor on `/mnt/usb` (such as background stdout redirection `>> /mnt/usb/.../web.log` or an open PID `flock` file) blocks dirty-bit clearance right up until `reboot -f` cuts power.
+- **Fix:**
+  1. Run `fsck.fat -a -w` on `UVDATA` *before* mounting on every boot to clear any dirty bit left by an earlier hard silicon reset.
+  2. Place all runtime daemon logs (`web.log`, `boot_resume.log`) and `flock` lockfiles in RAM (`/tmp`), never on FAT32.
+  3. Pre-allocate a fixed `2048`-byte space-padded `precommit_marker.json` updated in-place (`r+b` + `fsync()` + `syncfs()`) to avoid FAT cluster/directory allocation churn right before crash-prone probes.
+  4. Before clean reboot/shutdown, close or terminate every process holding FDs on `/mnt/usb`, run `sync`, and verify `mount -o remount,ro /mnt/usb` succeeds (`0` writable handles) before issuing `reboot`.
+
+---
+
+## 10. Windows Logon Automation & WinForms DWM Repaint Lessons
+
+### 1. `CUI` (`pwsh.exe -WindowStyle Hidden`) Logon Console Flash vs. `GUI` (`WinExe`) Gate
+- **Failure mode:** A Windows `AtLogOn` Scheduled Task configured to run `pwsh.exe -NoProfile -WindowStyle Hidden -File ...` flashes a visible black console window for `~150–250 ms` on every desktop sign-in, even when no tuning run is active and the script exits immediately.
+- **Root cause:** `pwsh.exe` is compiled with PE subsystem `IMAGE_SUBSYSTEM_WINDOWS_CUI` (`3`). Windows `csrss.exe` / `conhost.exe` (or Windows Terminal) allocates and paints a console window **before** PowerShell's managed `.NET` host initializes and executes `-WindowStyle Hidden` (`ShowWindow(SW_HIDE)`).
+- **Fix:** Target `AtLogOn` triggers at a native `IMAGE_SUBSYSTEM_WINDOWS_GUI` (`2`, `<OutputType>WinExe</OutputType>`) executable (`Undervolty.exe --logon-check`). The `WinExe` gate checks `active_run.json` / `state.json` headlessly in `< 15 ms` with zero console allocation, and when background work is actually required, spawns `pwsh.exe` with `ProcessStartInfo.CreateNoWindow = true` (`CREATE_NO_WINDOW = 0x08000000`).
+
+### 2. WinForms `WS_CLIPCHILDREN` `WM_MOVE` Inter-Card Ghosting
+- **Failure mode:** In custom owner-drawn dark WinForms views, collapsing a top notification banner and shifting `DoubleBufferedPanel` cards upward (`card.Top -= delta`) leaves stale "ghost" horizontal strips inside newly exposed `12 px` inter-card gaps — or freezes unpainted regions behind a modal UAC elevation prompt.
+- **Root cause:** Scrollable WinForms `Panel` containers enable Win32 `WS_CLIPCHILDREN` (`0x02000000`), excluding child control rectangles from parent `WM_PAINT` regions. Moving a child control sends `WM_MOVE` (not `WM_SIZE`), so `ControlStyles.ResizeRedraw` does **not** trigger, and asynchronous `Invalidate()` calls are starved if a synchronous modal dialog or UAC prompt immediately suspends the UI message pump.
+- **Fix:** Override `OnLocationChanged` on `DoubleBufferedPanel` to invalidate both the moved child (`Invalidate(true)`) and parent background (`Parent.Invalidate(false)`), and flush synchronous subtree repainting via Win32 `RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)` upon banner layout transitions and immediately prior to UAC elevation prompts.

@@ -18,6 +18,7 @@ Automated Per-Core Curve Optimizer & PBO2 discovery suite for AMD AM5 (Ryzen 700
 - `usb-os/` — Layer-0 RAM-boot Linux x86-64 AM5 tuning appliance (`kmod/undervolty_smu.c` Ring-0 SMU/stretch/MWAITX/SMCA driver, native C `tools/uv-hwctl.c` + `hold-c0`, 8-phase Python orchestrator/TUI/mobile web UI, zero NVMe mounts via `modprobe.blacklist=nvme`) + companion scripts `scripts/Build-UndervoltyUsb.ps1`, `scripts/New-UndervoltyUsb.ps1`, `scripts/Import-UndervoltyUsb.ps1` (`docs/UNDERVOLTY_USB.md`).
 - `tests/Test-UndervoltyUsb.ps1` — Cross-ecosystem Python ↔ PowerShell `UV1` transfer, ProfileVault import, BIOS QR, Disk 0 safety block (full & `-UpdateBootOnly`), headless USB Phone Web UI audit (`tests/Invoke-UsbWebUiAudit.mjs`), and WSL2/QEMU OVMF boot verification (`usb-os/tests/test-qemu-boot.sh`).
 - `tests/Invoke-UsbWebUiAudit.mjs` — Zero-dependency shift-left headless Edge/Chrome CDP layout, anti-flicker, red abort banner, and mobile regression audit for `usb-os/app/undervolty_web.py` across all 9 appliance states + SSR BIOS.
+- `docs/SILICON_FINDINGS.md` — Permanent AM5 Zen 4 / Zen 5 / Dual-CCD X3D silicon, SMU/UEFI firmware, RAM-boot Linux Ring-0, and Windows engineering knowledge base.
 
 ## Live-Run & DataRoot Safety Rules (Critical)
 
