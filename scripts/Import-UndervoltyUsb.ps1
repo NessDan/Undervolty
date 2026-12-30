@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Auto-Detect Undervolty USB Drives & 1-Click Import Profiles into Windows Undervolty.
@@ -36,6 +36,7 @@ if (Test-Path (Join-Path $PSScriptRoot 'lib\QrCode.ps1')) { . (Join-Path $PSScri
 if (Test-Path (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1')) { . (Join-Path $PSScriptRoot 'lib\ReportGenerator.ps1') }
 . (Join-Path $PSScriptRoot 'lib\Telemetry.ps1')
 . (Join-Path $PSScriptRoot 'lib\ProfileVault.ps1')
+if (Test-Path (Join-Path $PSScriptRoot 'lib\GpuTuner.ps1')) { . (Join-Path $PSScriptRoot 'lib\GpuTuner.ps1') }
 
 $cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
@@ -109,6 +110,52 @@ $importTarget = if ($chosen.Kind -eq 'uv1') {
 }
 
 $saved = Import-SavedProfile -Config $cfg -SourcePath $importTarget -Name $Name -Notes $Notes -SyncCloud:$SyncCloud
+
+# Seamless zero-click Silicon Lottery leaderboard sync when opted in
+$telemetrySynced = $false
+$liveSiliconLottery = $null
+try {
+    $consent = Get-TelemetryConsent -Config $cfg
+    $embState = if ($null -ne $saved) { Get-Prop $saved 'state' $null } else { $null }
+    if ($consent.OptedIn -and
+        $null -ne $embState -and
+        ([string](Get-Prop $embState 'status' '') -eq 'COMPLETED') -and
+        (-not [bool](Get-Prop $embState 'simulated' $false))) {
+        $impBclk = [double](Get-Prop $saved 'bclkMhz' 100.0)
+        $tRes = Send-UndervoltyTelemetry -Config $cfg -State $embState -BclkOverride $impBclk -SkipLocalCsv -SkipStateWrite -SkipCloudVaultAutoSave
+        if ($null -ne $tRes -and $tRes.Ok -and $null -ne $tRes.SiliconLottery) {
+            $telemetrySynced = $true
+            $liveSiliconLottery = $tRes.SiliconLottery
+            if ($embState -is [System.Collections.IDictionary]) {
+                $embState['siliconLottery'] = $liveSiliconLottery
+            }
+            $saved['lotteryTier'] = [string](Get-Prop $liveSiliconLottery 'tier' '')
+            $pctVal = Get-Prop $liveSiliconLottery 'percentile' $null
+            if ($null -ne $pctVal) { $saved['lotteryPercentile'] = [int][Math]::Round([double]$pctVal) }
+            $profDirPath = Get-ProfilesDirectory -Config $cfg
+            $savedFilePath = Join-Path $profDirPath "$($saved['id']).uvprofile.json"
+            if (Test-Path -Path $savedFilePath) {
+                Save-JsonAtomic -Path $savedFilePath -Data $saved
+            }
+        }
+    }
+}
+catch {
+    # Offline or network errors must never fail USB profile import
+}
+
+# Automatically import any companion .uvgpu.json GPU undervolt profiles from the USB stick
+$gpuImportResult = $null
+if (Get-Command Import-UsbGpuProfiles -ErrorAction SilentlyContinue) {
+    try {
+        $gpuImportResult = Import-UsbGpuProfiles -UsbPath $chosen.Root -Config $cfg
+    }
+    catch {
+        $gpuImportResult = $null
+    }
+}
+$importedGpuCount = if ($null -ne $gpuImportResult) { [int]$gpuImportResult.ImportedCount } else { 0 }
+
 $activated = $null
 if ($Activate) {
     $activated = Invoke-ActivateSavedProfile -Config $cfg -ProfileId $saved['id'] `
@@ -116,16 +163,20 @@ if ($Activate) {
 }
 
 $result = [ordered]@{
-    ok          = $true
-    sourceKind  = $chosen.Kind
-    sourcePath  = $chosen.Path
-    profileId   = $saved['id']
-    profileName = $saved['name']
-    cpuName     = $saved['cpuName']
-    avgCo       = $saved['avgCo']
-    coSummary   = $saved['coSummary']
-    activated   = ($null -ne $activated)
-    appliedLive = if ($null -ne $activated) { [bool]$activated.AppliedLive } else { $false }
+    ok                  = $true
+    sourceKind          = $chosen.Kind
+    sourcePath          = $chosen.Path
+    profileId           = $saved['id']
+    profileName         = $saved['name']
+    cpuName             = $saved['cpuName']
+    avgCo               = $saved['avgCo']
+    coSummary           = $saved['coSummary']
+    activated           = ($null -ne $activated)
+    appliedLive         = if ($null -ne $activated) { [bool]$activated.AppliedLive } else { $false }
+    telemetrySynced     = $telemetrySynced
+    siliconLottery      = $liveSiliconLottery
+    importedGpuProfiles = $importedGpuCount
+    gpuProfiles         = if ($null -ne $gpuImportResult) { @($gpuImportResult.Profiles) } else { @() }
 }
 
 if ($Json) {
@@ -137,6 +188,14 @@ if ($Json) {
     Write-Host "  Profile: $($saved['name']) (id=$($saved['id']))" -ForegroundColor White
     Write-Host "  CPU:     $($saved['cpuName'])" -ForegroundColor White
     Write-Host "  Avg CO:  $($saved['avgCo'])  |  Per-Core: $($saved['coSummary'])" -ForegroundColor Cyan
+    if ($telemetrySynced -and $null -ne $liveSiliconLottery) {
+        $tierDisp = [string](Get-Prop $liveSiliconLottery 'tier' '')
+        $topDisp = Get-Prop $liveSiliconLottery 'topPercent' $null
+        Write-Host "  Rank:    $tierDisp (Top ${topDisp}% • Live Global Cohort synced)" -ForegroundColor Magenta
+    }
+    if ($importedGpuCount -gt 0) {
+        Write-Host "  GPU Lab: Imported $importedGpuCount .uvgpu.json profile(s) into $($gpuImportResult.TargetDir)" -ForegroundColor Cyan
+    }
     if ($null -ne $activated) {
         Write-Host "  Activated in Windows Undervolty (Safety Dial +$($activated.UserSafetyAddCo), Live Applied=$($activated.AppliedLive))." -ForegroundColor Green
     } else {

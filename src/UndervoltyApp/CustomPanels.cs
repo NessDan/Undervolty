@@ -2962,7 +2962,22 @@ namespace Undervolty.App
         private readonly Font _itemTitleFont;
         private readonly Font _crumbFont;
         private readonly Font _targetFont;
+        private readonly Font _tipTitleFont;
+        private readonly Font _tipPathFont;
+        private readonly Font _tipSubFont;
         private HardwareAdvisorReport _report;
+        private Rectangle _watchdogCalloutBounds;
+        private string _watchdogCalloutText;
+
+        public Rectangle WatchdogCalloutBoundsForTest
+        {
+            get { return _watchdogCalloutBounds; }
+        }
+
+        public string WatchdogCalloutTextForTest
+        {
+            get { return _watchdogCalloutText ?? string.Empty; }
+        }
 
         public WizardBiosGuideControl()
         {
@@ -2975,6 +2990,11 @@ namespace Undervolty.App
             _itemTitleFont = DarkTheme.CreateFont(12.5f, FontStyle.Bold);
             _crumbFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
             _targetFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _tipTitleFont = DarkTheme.CreateFont(9.5f, FontStyle.Bold);
+            _tipPathFont = DarkTheme.CreateFont(8.5f, FontStyle.Bold);
+            _tipSubFont = DarkTheme.CreateFont(8.5f, FontStyle.Regular);
+            _watchdogCalloutBounds = Rectangle.Empty;
+            _watchdogCalloutText = string.Empty;
         }
 
         public void SetReport(HardwareAdvisorReport report)
@@ -3006,7 +3026,7 @@ namespace Undervolty.App
             string opt1Text = "OPTION 1  •  TAKE A PHOTO";
             Size opt1Sz = TextRenderer.MeasureText(g, opt1Text, _crumbFont, new Size(260, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             int opt1W = Math.Min(Width - 130, Math.Max(148, opt1Sz.Width + 20));
-            Rectangle opt1Rect = new Rectangle(20, 14, opt1W, 22);
+            Rectangle opt1Rect = new Rectangle(20, 12, opt1W, 22);
             using (SolidBrush o1b = new SolidBrush(Color.FromArgb(28, DarkTheme.AccentCyan)))
             using (Pen o1p = new Pen(Color.FromArgb(135, DarkTheme.AccentCyan), 1))
             {
@@ -3017,7 +3037,7 @@ namespace Undervolty.App
 
             Size vSz = TextRenderer.MeasureText(g, vendor, _crumbFont, new Size(120, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             int vw = Math.Min(110, Math.Max(54, vSz.Width + 18));
-            Rectangle vRect = new Rectangle(Width - 20 - vw, 14, vw, 22);
+            Rectangle vRect = new Rectangle(Width - 20 - vw, 12, vw, 22);
             using (SolidBrush vb = new SolidBrush(DarkTheme.BgElevated))
             using (Pen vp = new Pen(DarkTheme.BorderBright, 1))
             {
@@ -3026,30 +3046,30 @@ namespace Undervolty.App
             }
             DarkTheme.DrawCenteredPillText(g, vendor, _crumbFont, vRect, DarkTheme.TextPrimary, TextFormatFlags.EndEllipsis);
 
-            // Step 1: Enter BIOS (y = 48..98)
-            DrawStepCircle(g, "1", 20, 50, DarkTheme.AccentCyan);
+            // Step 1: Enter BIOS (y = 40..84)
+            DrawStepCircle(g, "1", 20, 42, DarkTheme.AccentCyan);
             int curX = 56;
-            curX = DrawInlineText(g, "Restart & tap ", _stepFont, curX, 48, 26, DarkTheme.TextPrimary);
-            curX = DrawKeyPill(g, entryKey, curX + 2, 50, DarkTheme.AccentCyan);
+            curX = DrawInlineText(g, "Restart & tap ", _stepFont, curX, 40, 24, DarkTheme.TextPrimary);
+            curX = DrawKeyPill(g, entryKey, curX + 2, 41, DarkTheme.AccentCyan);
             if (!string.IsNullOrEmpty(advHint))
             {
                 string step1Sub = advHint.IndexOf("F7", StringComparison.OrdinalIgnoreCase) >= 0
                     ? "As your screen turns on, then press F7 (Advanced Mode)."
                     : ("As your screen turns on, then " + advHint + ".");
-                TextRenderer.DrawText(g, step1Sub, _subFont, new Rectangle(56, 76, Width - 74, 20), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, step1Sub, _subFont, new Rectangle(56, 65, Width - 74, 19), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             else
             {
-                TextRenderer.DrawText(g, "Tap it right as your screen turns on.", _subFont, new Rectangle(56, 76, Width - 74, 20), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "Tap it right as your screen turns on.", _subFont, new Rectangle(56, 65, Width - 74, 19), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
 
             using (Pen div = new Pen(Color.FromArgb(24, 255, 255, 255), 1))
             {
-                g.DrawLine(div, 20, 102, Width - 20, 102);
-                g.DrawLine(div, 20, 362, Width - 20, 362);
+                g.DrawLine(div, 20, 89, Width - 20, 89);
+                g.DrawLine(div, 20, 379, Width - 20, 379);
             }
 
-            // Step 2: Change ONLY needed settings (y = 108..356)
+            // Step 2: Change ONLY needed settings (y = 94..312)
             List<OnboardingChecklistStep> needed = new List<OnboardingChecklistStep>();
             if (_report != null && _report.OnboardingSteps != null)
             {
@@ -3062,11 +3082,11 @@ namespace Undervolty.App
                 }
             }
 
-            DrawStepCircle(g, "2", 20, 110, needed.Count > 0 ? DarkTheme.AccentAmber : DarkTheme.AccentGreen);
+            DrawStepCircle(g, "2", 20, 96, needed.Count > 0 ? DarkTheme.AccentAmber : DarkTheme.AccentGreen);
             if (needed.Count == 0)
             {
-                TextRenderer.DrawText(g, "No BIOS changes needed!", _stepFont, new Rectangle(56, 108, Width - 74, 26), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                Rectangle okBox = new Rectangle(56, 152, Width - 76, 86);
+                TextRenderer.DrawText(g, "No BIOS changes needed!", _stepFont, new Rectangle(56, 94, Width - 74, 24), DarkTheme.AccentGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                Rectangle okBox = new Rectangle(56, 134, Width - 76, 82);
                 using (SolidBrush ob = new SolidBrush(Color.FromArgb(20, DarkTheme.AccentGreen)))
                 using (Pen op = new Pen(Color.FromArgb(90, DarkTheme.AccentGreen), 1))
                 {
@@ -3078,13 +3098,13 @@ namespace Undervolty.App
             else
             {
                 string s2Title = needed.Count == 1 ? "Change this setting:" : "Change these settings:";
-                TextRenderer.DrawText(g, s2Title, _stepFont, new Rectangle(56, 108, Width - 74, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, s2Title, _stepFont, new Rectangle(56, 94, Width - 74, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
-                int listTop = 140;
-                int listAvailH = Math.Max(100, 356 - listTop);
+                int listTop = 122;
+                int listAvailH = Math.Max(90, 312 - listTop);
                 int count = Math.Min(4, needed.Count);
-                int gap = count >= 4 ? 5 : (count == 3 ? 7 : 10);
-                int rowH = Math.Min(74, Math.Max(48, (listAvailH - (gap * (count - 1))) / count));
+                int gap = count >= 4 ? 4 : (count == 3 ? 6 : 8);
+                int rowH = Math.Min(68, Math.Max(44, (listAvailH - (gap * (count - 1))) / count));
                 int totalH = (rowH * count) + (gap * (count - 1));
                 int startY = listTop + Math.Max(0, (listAvailH - totalH) / 2);
 
@@ -3113,21 +3133,22 @@ namespace Undervolty.App
                     {
                         using (SolidBrush pip = new SolidBrush(DarkTheme.AccentAmber))
                         {
-                            DarkTheme.FillRoundedRect(g, pip, new Rectangle(rowRect.X + 1, rowRect.Y + 8, 3, Math.Max(16, rowRect.Height - 16)), 2);
+                            DarkTheme.FillRoundedRect(g, pip, new Rectangle(rowRect.X + 1, rowRect.Y + 6, 3, Math.Max(14, rowRect.Height - 12)), 2);
                         }
                     }
 
                     int contentLeft = rowRect.X + (isRamExpo ? 12 : 10);
 
                     // Top row: Plain Title on left + Target Value pill on right
-                    int topY = ry + (rowH <= 50 ? 4 : 6);
+                    int topY = ry + (rowH <= 46 ? 3 : (rowH <= 52 ? 4 : 6));
+                    int topH = rowH <= 46 ? 18 : 20;
                     string targetTxt = st.TargetValuePill ?? string.Empty;
                     int titleMaxRight = rowRect.Right - 10;
                     if (!string.IsNullOrEmpty(targetTxt))
                     {
-                        Size tSz = TextRenderer.MeasureText(g, targetTxt, _targetFont, new Size(210, 20), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        Size tSz = TextRenderer.MeasureText(g, targetTxt, _targetFont, new Size(210, topH), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                         int tw = Math.Min(195, Math.Max(58, tSz.Width + 16));
-                        Rectangle tRect = new Rectangle(rowRect.Right - 10 - tw, topY, tw, 20);
+                        Rectangle tRect = new Rectangle(rowRect.Right - 10 - tw, topY, tw, topH);
                         using (SolidBrush tb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentAmber)))
                         using (Pen tp = new Pen(Color.FromArgb(140, DarkTheme.AccentAmber), 1))
                         {
@@ -3136,7 +3157,7 @@ namespace Undervolty.App
                         }
                         DarkTheme.DrawCenteredPillText(g, targetTxt, _targetFont, tRect, Color.FromArgb(254, 240, 138), TextFormatFlags.EndEllipsis);
 
-                        Rectangle arrowRect = new Rectangle(tRect.Left - 16, topY, 14, 20);
+                        Rectangle arrowRect = new Rectangle(tRect.Left - 16, topY, 14, topH);
                         DarkTheme.DrawCenteredPillText(g, "→", _targetFont, arrowRect, DarkTheme.AccentAmber);
                         titleMaxRight = arrowRect.Left - 4;
                     }
@@ -3146,24 +3167,69 @@ namespace Undervolty.App
                         g,
                         itemTitle,
                         _itemTitleFont,
-                        new Rectangle(contentLeft, topY, Math.Max(80, titleMaxRight - contentLeft), 20),
+                        new Rectangle(contentLeft, topY, Math.Max(80, titleMaxRight - contentLeft), topH),
                         DarkTheme.TextPrimary,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                     // Bottom row: Clean menu breadcrumbs
-                    int botY = ry + rowH - (rowH <= 50 ? 22 : 26);
+                    int botY = ry + rowH - (rowH <= 46 ? 21 : (rowH <= 52 ? 22 : 25));
                     DrawBreadcrumbsInline(g, st.BreadcrumbPills, contentLeft, botY, rowRect.Right - 10);
                 }
             }
 
-            // Step 3: Save & Restart (y = 368..420)
-            int s3Y = 370;
-            DrawStepCircle(g, "3", 20, s3Y + 2, DarkTheme.AccentGreen);
+            // Compact Watchdog Safety Tip Callout Banner (y = 318..374, 56px height)
+            string wdPath = (_report != null && !string.IsNullOrEmpty(_report.WatchdogBiosPath))
+                ? _report.WatchdogBiosPath
+                : HardwareAdvisor.ResolveWatchdogTimerBiosPath(vendor);
+            string wdTitle = "Recommended Unattended Safety Tip: Core Watchdog Timer (~2.68s)";
+            string wdDesc = "Turns rare deep-CO hangs into automatic clean reboots during unattended tuning.";
+            Rectangle tipRect = new Rectangle(20, 318, Math.Max(120, Width - 40), 56);
+            _watchdogCalloutBounds = tipRect;
+            _watchdogCalloutText = wdTitle + " | " + wdPath + " | " + wdDesc;
+
+            Color tipFill = DarkTheme.BlendColor(DarkTheme.BgInput, DarkTheme.AccentCyan, 0.07f);
+            using (SolidBrush tb = new SolidBrush(tipFill))
+            using (Pen tp = new Pen(Color.FromArgb(120, DarkTheme.AccentCyan), 1))
+            {
+                DarkTheme.FillRoundedRect(g, tb, tipRect, 8);
+                DarkTheme.DrawRoundedRect(g, tp, tipRect, 8);
+            }
+            using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
+            {
+                DarkTheme.FillRoundedRect(g, bar, new Rectangle(tipRect.X + 1, tipRect.Y + 7, 3, Math.Max(16, tipRect.Height - 14)), 2);
+            }
+            int tipTextX = tipRect.X + 11;
+            int tipTextW = Math.Max(80, tipRect.Width - 20);
+            TextRenderer.DrawText(
+                g,
+                wdTitle,
+                _tipTitleFont,
+                new Rectangle(tipTextX, tipRect.Y + 4, tipTextW, 16),
+                DarkTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                wdPath,
+                _tipPathFont,
+                new Rectangle(tipTextX, tipRect.Y + 21, tipTextW, 15),
+                DarkTheme.AccentCyan,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(
+                g,
+                wdDesc,
+                _tipSubFont,
+                new Rectangle(tipTextX, tipRect.Y + 37, tipTextW, 15),
+                DarkTheme.TextSecondary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            // Step 3: Save & Restart (y = 384..428)
+            int s3Y = 384;
+            DrawStepCircle(g, "3", 20, s3Y + 1, DarkTheme.AccentGreen);
             int s3X = 56;
-            s3X = DrawInlineText(g, "Press ", _stepFont, s3X, s3Y, 26, DarkTheme.TextPrimary);
-            s3X = DrawKeyPill(g, saveKey, s3X + 2, s3Y + 2, DarkTheme.AccentGreen);
-            DrawInlineText(g, " to Save & Restart", _stepFont, s3X + 4, s3Y, 26, DarkTheme.TextPrimary);
-            TextRenderer.DrawText(g, "Open Undervolty after reboot — it re-checks automatically!", _subFont, new Rectangle(56, s3Y + 28, Width - 74, 20), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            s3X = DrawInlineText(g, "Press ", _stepFont, s3X, s3Y, 24, DarkTheme.TextPrimary);
+            s3X = DrawKeyPill(g, saveKey, s3X + 2, s3Y + 1, DarkTheme.AccentGreen);
+            DrawInlineText(g, " to Save & Restart", _stepFont, s3X + 4, s3Y, 24, DarkTheme.TextPrimary);
+            TextRenderer.DrawText(g, "Open Undervolty after reboot — it re-checks automatically!", _subFont, new Rectangle(56, s3Y + 25, Width - 74, 19), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         private void DrawStepCircle(Graphics g, string num, int x, int y, Color accent)
@@ -3245,6 +3311,9 @@ namespace Undervolty.App
                 _itemTitleFont.Dispose();
                 _crumbFont.Dispose();
                 _targetFont.Dispose();
+                _tipTitleFont.Dispose();
+                _tipPathFont.Dispose();
+                _tipSubFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -3859,12 +3928,12 @@ namespace Undervolty.App
                 string s2Hdr = needed.Count == 1 ? "Change this setting:" : "Change these settings:";
                 TextRenderer.DrawText(g, s2Hdr, _stepFont, new Rectangle(56, 142, Width - 78, 26), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
 
-                Rectangle fixesArea = new Rectangle(22, 176, Width - 44, 268);
+                Rectangle fixesArea = new Rectangle(22, 174, Width - 44, 212);
                 int count = Math.Min(4, needed.Count);
                 if (count > 0)
                 {
-                    int gap = count >= 4 ? 6 : 10;
-                    int rowH = Math.Min(78, Math.Max(56, (fixesArea.Height - (gap * (count - 1))) / count));
+                    int gap = count >= 4 ? 5 : 8;
+                    int rowH = Math.Min(68, Math.Max(48, (fixesArea.Height - (gap * (count - 1))) / count));
                     int totalH = (rowH * count) + (gap * (count - 1));
                     int startY = fixesArea.Y + Math.Max(0, (fixesArea.Height - totalH) / 2);
 
@@ -3893,19 +3962,19 @@ namespace Undervolty.App
                         {
                             using (SolidBrush pip = new SolidBrush(DarkTheme.AccentAmber))
                             {
-                                DarkTheme.FillRoundedRect(g, pip, new Rectangle(rowRect.X + 1, rowRect.Y + 9, 3, Math.Max(18, rowRect.Height - 18)), 2);
+                                DarkTheme.FillRoundedRect(g, pip, new Rectangle(rowRect.X + 1, rowRect.Y + 7, 3, Math.Max(14, rowRect.Height - 14)), 2);
                             }
                         }
 
                         int leftX = rowRect.X + 14;
-                        int topY = ry + (rowH <= 60 ? 6 : 8);
+                        int topY = ry + (rowH <= 54 ? 4 : 6);
                         string targetTxt = st.TargetValuePill ?? string.Empty;
                         int titleMaxRight = rowRect.Right - 12;
                         if (!string.IsNullOrEmpty(targetTxt))
                         {
-                            Size tSz = TextRenderer.MeasureText(g, targetTxt, _badgeFont, new Size(220, 22), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                            Size tSz = TextRenderer.MeasureText(g, targetTxt, _badgeFont, new Size(220, 20), TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                             int tw = Math.Min(210, Math.Max(64, tSz.Width + 18));
-                            Rectangle tRect = new Rectangle(rowRect.Right - 12 - tw, topY, tw, 22);
+                            Rectangle tRect = new Rectangle(rowRect.Right - 12 - tw, topY, tw, 20);
                             using (SolidBrush tb = new SolidBrush(Color.FromArgb(30, DarkTheme.AccentAmber)))
                             using (Pen tp = new Pen(Color.FromArgb(145, DarkTheme.AccentAmber), 1))
                             {
@@ -3914,7 +3983,7 @@ namespace Undervolty.App
                             }
                             DarkTheme.DrawCenteredPillText(g, targetTxt, _badgeFont, tRect, Color.FromArgb(254, 240, 138), TextFormatFlags.EndEllipsis);
 
-                            Rectangle arrowRect = new Rectangle(tRect.Left - 18, topY, 16, 22);
+                            Rectangle arrowRect = new Rectangle(tRect.Left - 18, topY, 16, 20);
                             DarkTheme.DrawCenteredPillText(g, "→", _badgeFont, arrowRect, DarkTheme.AccentAmber);
                             titleMaxRight = arrowRect.Left - 4;
                         }
@@ -3924,14 +3993,35 @@ namespace Undervolty.App
                             g,
                             itemTitle,
                             _coreLabelFont,
-                            new Rectangle(leftX, topY, Math.Max(90, titleMaxRight - leftX), 22),
+                            new Rectangle(leftX, topY, Math.Max(90, titleMaxRight - leftX), 20),
                             DarkTheme.TextPrimary,
                             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-                        int crumbY = ry + rowH - (rowH <= 60 ? 26 : 30);
+                        int crumbY = ry + rowH - (rowH <= 54 ? 23 : 26);
                         DrawSimpleStepBreadcrumbs(g, st.BreadcrumbPills, leftX, crumbY, rowRect.Right - 12);
                     }
                 }
+
+                // Compact Watchdog Safety Tip Callout (y = 394..448)
+                string simpleWdPath = !string.IsNullOrEmpty(_report.WatchdogBiosPath)
+                    ? _report.WatchdogBiosPath
+                    : HardwareAdvisor.ResolveWatchdogTimerBiosPath(vendor);
+                Rectangle simpleTipRect = new Rectangle(22, 394, Math.Max(120, Width - 44), 54);
+                using (SolidBrush stb = new SolidBrush(DarkTheme.BlendColor(DarkTheme.BgInput, DarkTheme.AccentCyan, 0.07f)))
+                using (Pen stp = new Pen(Color.FromArgb(120, DarkTheme.AccentCyan), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, stb, simpleTipRect, 8);
+                    DarkTheme.DrawRoundedRect(g, stp, simpleTipRect, 8);
+                }
+                using (SolidBrush sbar = new SolidBrush(DarkTheme.AccentCyan))
+                {
+                    DarkTheme.FillRoundedRect(g, sbar, new Rectangle(simpleTipRect.X + 1, simpleTipRect.Y + 7, 3, Math.Max(16, simpleTipRect.Height - 14)), 2);
+                }
+                int stx = simpleTipRect.X + 12;
+                int stw = Math.Max(100, simpleTipRect.Width - 22);
+                TextRenderer.DrawText(g, "Recommended Unattended Safety Tip: Core Watchdog Timer (~2.68s)", _crumbFont, new Rectangle(stx, simpleTipRect.Y + 4, stw, 16), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, simpleWdPath, _coreLabelTinyFont, new Rectangle(stx, simpleTipRect.Y + 21, stw, 15), DarkTheme.AccentCyan, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, "Turns rare deep-CO hangs into automatic clean reboots during unattended tuning.", _subFont, new Rectangle(stx, simpleTipRect.Y + 36, stw, 15), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                 // Step 3
                 DrawSimpleStepCircle(g, "3", 22, 460, DarkTheme.AccentGreen);
@@ -4394,16 +4484,31 @@ namespace Undervolty.App
         private readonly Font _summaryFont;
         private readonly Font _hintFont;
         private readonly Font _badgeFont;
+        private readonly Font _tipTitleFont;
+        private readonly Font _tipPathFont;
+        private readonly Font _tipSubFont;
         private readonly List<ActionHitBox> _actionHitBoxes;
         private HardwareAdvisorReport _report;
         private string _hoveredActionKey;
         private string _pressedActionKey;
+        private Rectangle _watchdogCalloutBounds;
+        private string _watchdogCalloutText;
 
         public event EventHandler<UnlockActionEventArgs> UnlockActionRequested;
 
         public int ActiveActionButtonCount
         {
             get { return _actionHitBoxes.Count; }
+        }
+
+        public Rectangle WatchdogCalloutBoundsForTest
+        {
+            get { return _watchdogCalloutBounds; }
+        }
+
+        public string WatchdogCalloutTextForTest
+        {
+            get { return _watchdogCalloutText ?? string.Empty; }
         }
 
         public Am5UnlocksControl()
@@ -4415,9 +4520,14 @@ namespace Undervolty.App
             _summaryFont = DarkTheme.CreateFont(11.5f, FontStyle.Regular);
             _hintFont = DarkTheme.CreateFont(10.5f, FontStyle.Regular);
             _badgeFont = DarkTheme.CreateFont(10.5f, FontStyle.Bold);
+            _tipTitleFont = DarkTheme.CreateFont(10f, FontStyle.Bold);
+            _tipPathFont = DarkTheme.CreateFont(9.5f, FontStyle.Bold);
+            _tipSubFont = DarkTheme.CreateFont(9f, FontStyle.Regular);
             _actionHitBoxes = new List<ActionHitBox>();
             _hoveredActionKey = string.Empty;
             _pressedActionKey = string.Empty;
+            _watchdogCalloutBounds = Rectangle.Empty;
+            _watchdogCalloutText = string.Empty;
         }
 
         public void SetReport(HardwareAdvisorReport report)
@@ -4613,9 +4723,19 @@ namespace Undervolty.App
                 return;
             }
 
-            // Body (y = 52..Height-10)
+            // Body (y = 52..bodyBottom) with optional compact Core Watchdog Safety Tip callout at bottom
+            _watchdogCalloutBounds = Rectangle.Empty;
+            _watchdogCalloutText = string.Empty;
+            string wdPath = (_report != null && !string.IsNullOrEmpty(_report.WatchdogBiosPath))
+                ? _report.WatchdogBiosPath
+                : string.Empty;
+            bool showWatchdogBanner = !string.IsNullOrEmpty(wdPath) && Height >= 280;
+            Rectangle wdRect = showWatchdogBanner
+                ? new Rectangle(14, Height - 62, Math.Max(140, Width - 28), 54)
+                : Rectangle.Empty;
+
             int bodyTop = 52;
-            int bodyBottom = Height - 10;
+            int bodyBottom = showWatchdogBanner ? (wdRect.Top - 8) : (Height - 10);
             int availH = Math.Max(140, bodyBottom - bodyTop);
 
             int groupCount = (warnItems.Count > 0 ? 1 : 0) + (oppItems.Count > 0 ? 1 : 0) + (goodItems.Count > 0 ? 1 : 0);
@@ -4669,6 +4789,48 @@ namespace Undervolty.App
             {
                 if (drewAnyGroup) curY += groupGap;
                 DrawCategoryGroup(g, "✓ LOOKS GOOD!", DarkTheme.AccentGreen, goodItems, curY, hdrH, goodH, cardGap, 2, bodyBottom);
+            }
+
+            if (showWatchdogBanner)
+            {
+                string wdTitle = "Recommended Unattended Safety Tip: Core Watchdog Timer (~2.68s)";
+                string wdDesc = "Turns rare deep-CO hangs into automatic clean reboots during unattended tuning.";
+                _watchdogCalloutBounds = wdRect;
+                _watchdogCalloutText = wdTitle + " | " + wdPath + " | " + wdDesc;
+
+                using (SolidBrush tb = new SolidBrush(DarkTheme.BlendColor(DarkTheme.BgInput, DarkTheme.AccentCyan, 0.07f)))
+                using (Pen tp = new Pen(Color.FromArgb(125, DarkTheme.AccentCyan), 1))
+                {
+                    DarkTheme.FillRoundedRect(g, tb, wdRect, 8);
+                    DarkTheme.DrawRoundedRect(g, tp, wdRect, 8);
+                }
+                using (SolidBrush bar = new SolidBrush(DarkTheme.AccentCyan))
+                {
+                    DarkTheme.FillRoundedRect(g, bar, new Rectangle(wdRect.X + 1, wdRect.Y + 7, 3, Math.Max(16, wdRect.Height - 14)), 2);
+                }
+                int tx = wdRect.X + 12;
+                int tw = Math.Max(100, wdRect.Width - 22);
+                TextRenderer.DrawText(
+                    g,
+                    wdTitle,
+                    _tipTitleFont,
+                    new Rectangle(tx, wdRect.Y + 4, tw, 16),
+                    DarkTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    wdPath,
+                    _tipPathFont,
+                    new Rectangle(tx, wdRect.Y + 21, tw, 15),
+                    DarkTheme.AccentCyan,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(
+                    g,
+                    wdDesc,
+                    _tipSubFont,
+                    new Rectangle(tx, wdRect.Y + 36, tw, 14),
+                    DarkTheme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -4931,6 +5093,9 @@ namespace Undervolty.App
                 _summaryFont.Dispose();
                 _hintFont.Dispose();
                 _badgeFont.Dispose();
+                _tipTitleFont.Dispose();
+                _tipPathFont.Dispose();
+                _tipSubFont.Dispose();
             }
             base.Dispose(disposing);
         }

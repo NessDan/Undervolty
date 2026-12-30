@@ -130,10 +130,59 @@ namespace Undervolty.App
         public bool IsEclkOverclock { get; set; }
         public double? BclkMhz { get; set; }
         public double? Equiv100AvgCo { get; set; }
+        public string CohortLabel { get; set; }
+        public string CohortType { get; set; }
+        public int? SampleSize { get; set; }
+        public string Source { get; set; }
+        public string ComputedUtc { get; set; }
+        public string TelemetrySyncedUtc { get; set; }
+        public string Summary { get; set; }
 
         public SiliconLotteryInfo()
         {
             Tier = string.Empty;
+            CohortLabel = string.Empty;
+            CohortType = string.Empty;
+            Source = string.Empty;
+            ComputedUtc = string.Empty;
+            TelemetrySyncedUtc = string.Empty;
+            Summary = string.Empty;
+        }
+    }
+
+    public sealed class SiliconLotterySyncResult
+    {
+        public bool Ok { get; set; }
+        public bool Sent { get; set; }
+        public string Reason { get; set; }
+        public string Error { get; set; }
+        public SiliconLotteryInfo SiliconLottery { get; set; }
+        public Dictionary<string, object> Payload { get; set; }
+        public bool StateUpdated { get; set; }
+        public bool ProfileUpdated { get; set; }
+
+        public SiliconLotterySyncResult()
+        {
+            Reason = string.Empty;
+            Error = string.Empty;
+        }
+    }
+
+    public sealed class GpuProfileImportResult
+    {
+        public bool Ok { get; set; }
+        public int ImportedCount { get; set; }
+        public int SkippedCount { get; set; }
+        public string TargetDir { get; set; }
+        public List<string> ImportedFiles { get; set; }
+        public List<string> Errors { get; set; }
+
+        public GpuProfileImportResult()
+        {
+            Ok = true;
+            TargetDir = string.Empty;
+            ImportedFiles = new List<string>();
+            Errors = new List<string>();
         }
     }
 

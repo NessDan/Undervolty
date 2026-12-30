@@ -247,7 +247,7 @@ function Resolve-WorkloadCategory {
     param([string]$Reason = '', [string]$Phase = '')
     $r = if ($null -ne $Reason) { $Reason } else { '' }
     if ($r -imatch 'Kagari') { return 'yCruncher_Kagari' }
-    if ($r -imatch 'Kizuna|y-cruncher|yCruncher') { return 'yCruncher_Kizuna' }
+    if ($r -imatch 'Komari|Kizuna|y-cruncher|yCruncher') { return 'yCruncher_Kizuna' }
     if ($r -imatch 'SSE_Huge|Prime95-SSE|SSE') { return 'Prime95_SSE' }
     if ($r -imatch 'AVX2_Small|Prime95-AVX2') { return 'Prime95_AVX2' }
     if ($r -imatch 'Blend|Prime95') { return 'Prime95_Blend' }
@@ -531,7 +531,7 @@ function Build-AnonymousTelemetryPayload {
         chipHash            = Get-AnonymousChipHash -State $State
         profileName         = [string](Get-Prop $State 'profileName' $Config.ProfileName)
         upgradedFrom        = Get-Prop $State 'upgradedFromProfile' $null
-        appVersion          = '3.1.1'
+        appVersion          = '3.4.0'
         status              = $statusStr
         simulated           = $isSim
         cpuName             = ([string](Get-Prop $hw 'cpuName' 'AMD Ryzen AM5')).Trim()
@@ -706,8 +706,16 @@ function Send-UndervoltyTelemetry {
 
     $slObj = Get-Prop $resp 'siliconLottery' $null
     $slHt = if ($null -ne $slObj) { ConvertTo-OrderedHashtableRecursive -InputObject $slObj } else { $null }
+    if ($null -ne $slHt -and (-not $DryRun)) {
+        $syncUtc = [DateTime]::UtcNow.ToString('O')
+        $slHt['computedUtc'] = $syncUtc
+        $slHt['telemetrySyncedUtc'] = $syncUtc
+        $slHt['source'] = 'live-d1-cohort'
+        if (-not $slHt.Contains('sampleSize') -and $slHt.Contains('liveSampleCount')) {
+            $slHt['sampleSize'] = $slHt['liveSampleCount']
+        }
+    }
     if ($null -ne $slHt -and (-not $DryRun) -and (-not $SkipStateWrite)) {
-        $slHt['computedUtc'] = [DateTime]::UtcNow.ToString('O')
         if ($State -is [System.Collections.IDictionary]) {
             $State['siliconLottery'] = $slHt
             $State['updatedUtc'] = [DateTime]::UtcNow.ToString('O')

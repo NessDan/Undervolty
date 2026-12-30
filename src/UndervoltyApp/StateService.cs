@@ -28,7 +28,9 @@ namespace Undervolty.App
         private const string AppLocatorRegKeyPath = @"Software\Undervolty";
         private const string RunValueName = "Undervolty";
         private const string CloudVaultBaseUrl = "https://undervolty-api.undervolty.workers.dev/api/v1/vault/";
+        private const string TelemetryEndpointUrl = "https://undervolty-api.undervolty.workers.dev/api/v1/telemetry";
         private const int MaxCloudSaveBytes = 24576;
+        private const int MaxTelemetryBytes = 32768;
 
         private static readonly Regex ProfileSlugRegex = new Regex("^[a-z0-9][a-z0-9\\-]{0,62}$", RegexOptions.Compiled);
         private static readonly object CpuCacheLock = new object();
@@ -2410,6 +2412,15 @@ namespace Undervolty.App
                 st.SiliconLottery.IsEclkOverclock = GetBool(sl, "isEclkOverclock", false);
                 st.SiliconLottery.BclkMhz = GetNullableDouble(sl, "bclkMhz");
                 st.SiliconLottery.Equiv100AvgCo = GetNullableDouble(sl, "equiv100AvgCo");
+                st.SiliconLottery.CohortLabel = GetString(sl, "cohortLabel", string.Empty);
+                st.SiliconLottery.CohortType = GetString(sl, "cohortType", string.Empty);
+                int? sampleSz = GetNullableInt(sl, "sampleSize");
+                if (!sampleSz.HasValue) sampleSz = GetNullableInt(sl, "liveSampleCount");
+                st.SiliconLottery.SampleSize = sampleSz;
+                st.SiliconLottery.Source = GetString(sl, "source", string.Empty);
+                st.SiliconLottery.ComputedUtc = GetString(sl, "computedUtc", string.Empty);
+                st.SiliconLottery.TelemetrySyncedUtc = GetString(sl, "telemetrySyncedUtc", string.Empty);
+                st.SiliconLottery.Summary = GetString(sl, "summary", string.Empty);
             }
             if (!st.SiliconLottery.IsEclkOverclock &&
                 st.Hardware.BclkMhz > 100.5 &&
@@ -9014,6 +9025,1184 @@ namespace Undervolty.App
             cand.MatchesLiveCpu = match.Matches;
             cand.FingerprintKey = fp;
             return cand;
+        }
+
+        // ==============================================================================
+        // NATIVE C# ANONYMOUS SILICON LOTTERY TELEMETRY & LIVE GLOBAL RANK SYNC
+        // ==============================================================================
+
+        public static string GetLocalMachineGuidRaw()
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey key = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography", false))
+                {
+                    if (key != null)
+                    {
+                        string val = key.GetValue("MachineGuid") as string;
+                        if (!string.IsNullOrEmpty(val))
+                        {
+                            return val.Trim();
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return string.Empty;
+        }
+
+        public static string ComputeAnonymousChipHash(string machineGuid, string cpuid, string cpuName, bool isSimulated)
+        {
+            string guid = isSimulated ? "SIMULATED-MACHINE-GUID" : (machineGuid ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(guid))
+            {
+                guid = "AM5-LOCAL-FALLBACK";
+            }
+            string cpuidPart = cpuid != null ? cpuid : "UNKNOWN_CPUID";
+            string cpuNamePart = cpuName != null ? cpuName : "AMD Ryzen AM5";
+            string material = "Undervolty-SiliconLottery-v1|" + guid + "|" + cpuidPart + "|" + cpuNamePart;
+
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(material);
+                byte[] digest = sha.ComputeHash(bytes);
+                StringBuilder sb = new StringBuilder(64);
+                for (int i = 0; i < digest.Length; i++)
+                {
+                    sb.Append(digest[i].ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return sb.ToString().Substring(0, 32);
+            }
+        }
+
+        public static string ComputeAnonymousChipHash(IDictionary<string, object> rawState)
+        {
+            IDictionary<string, object> hw = rawState != null ? GetDict(rawState, "hardware") : null;
+            string cpuid = hw != null ? GetString(hw, "cpuid", "UNKNOWN_CPUID") : "UNKNOWN_CPUID";
+            string cpuName = hw != null ? GetString(hw, "cpuName", "AMD Ryzen AM5") : "AMD Ryzen AM5";
+            bool isSim = rawState != null && GetBool(rawState, "simulated", false);
+            return ComputeAnonymousChipHash(GetLocalMachineGuidRaw(), cpuid, cpuName, isSim);
+        }
+
+        public static string ResolveWorkloadCategory(string reason, string phase)
+        {
+            string r = reason ?? string.Empty;
+            if (Regex.IsMatch(r, "Kagari", RegexOptions.IgnoreCase)) return "yCruncher_Kagari";
+            if (Regex.IsMatch(r, "Komari|Kizuna|y-cruncher|yCruncher", RegexOptions.IgnoreCase)) return "yCruncher_Kizuna";
+            if (Regex.IsMatch(r, "SSE_Huge|Prime95-SSE|SSE", RegexOptions.IgnoreCase)) return "Prime95_SSE";
+            if (Regex.IsMatch(r, "AVX2_Small|Prime95-AVX2", RegexOptions.IgnoreCase)) return "Prime95_AVX2";
+            if (Regex.IsMatch(r, "Blend|Prime95", RegexOptions.IgnoreCase)) return "Prime95_Blend";
+            if (Regex.IsMatch(r, "Pulse|C-State|CState", RegexOptions.IgnoreCase)) return "CState_Pulse";
+            if (Regex.IsMatch(r, "cool-down|idle", RegexOptions.IgnoreCase)) return "Soak_Idle";
+            if (Regex.IsMatch(r, "stretch", RegexOptions.IgnoreCase)) return "ClockStretch";
+            if (string.Equals(phase, "Phase0_Baseline", StringComparison.OrdinalIgnoreCase) ||
+                Regex.IsMatch(r, "RAM|EXPO|Baseline", RegexOptions.IgnoreCase)) return "Baseline_RAM";
+            return "Other";
+        }
+
+        public static void AssertTelemetryPayloadHasNoPii(string jsonText, string rawMachineGuid)
+        {
+            if (string.IsNullOrEmpty(jsonText)) return;
+
+            List<string> forbidden = new List<string>();
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile) && userProfile.Length >= 4)
+            {
+                forbidden.Add(userProfile);
+                forbidden.Add(userProfile.Replace("\\", "\\\\"));
+                forbidden.Add(userProfile.Replace('\\', '/'));
+            }
+            string guid = string.IsNullOrEmpty(rawMachineGuid) ? GetLocalMachineGuidRaw() : rawMachineGuid.Trim();
+            if (!string.IsNullOrEmpty(guid) && guid.Length >= 8)
+            {
+                forbidden.Add(guid);
+            }
+
+            for (int i = 0; i < forbidden.Count; i++)
+            {
+                if (jsonText.IndexOf(forbidden[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    throw new InvalidOperationException("Telemetry PII safety guard blocked payload because it contained a local machine/user identifier.");
+                }
+            }
+
+            string userName = Environment.UserName;
+            if (!string.IsNullOrEmpty(userName) && userName.Length >= 2)
+            {
+                string uEsc = Regex.Escape(userName);
+                if (Regex.IsMatch(jsonText, @"(?:\\\\|/)" + uEsc + @"(?:\\\\|/)", RegexOptions.IgnoreCase))
+                {
+                    throw new InvalidOperationException("Telemetry PII safety guard blocked payload because it contained a local username in a filesystem path.");
+                }
+            }
+
+            if (Regex.IsMatch(jsonText, @"[A-Za-z]:(?:\\\\|/)|\\\\\\\\[^\\\s""']+\\\\[^\\\s""']+|/Users/|/home/", RegexOptions.IgnoreCase))
+            {
+                throw new InvalidOperationException("Telemetry PII safety guard blocked payload because it contained a local filesystem path.");
+            }
+        }
+
+        private static double? GetNestedPositiveDouble(IDictionary<string, object> parent, string k1, string k2)
+        {
+            if (parent == null) return null;
+            IDictionary<string, object> sub = GetDict(parent, k1);
+            if (sub == null) return null;
+            double? val = GetNullableDouble(sub, k2);
+            if (!val.HasValue || double.IsNaN(val.Value) || double.IsInfinity(val.Value) || val.Value <= 0.0)
+            {
+                return null;
+            }
+            return Math.Round(val.Value, 3);
+        }
+
+        private static string NormalizeAllowedTelemetryProfileName(string rawProfile)
+        {
+            string p = (rawProfile ?? string.Empty).Trim();
+            if (string.Equals(p, "Express", StringComparison.OrdinalIgnoreCase)) return "Express";
+            if (string.Equals(p, "Quick", StringComparison.OrdinalIgnoreCase)) return "Quick";
+            if (string.Equals(p, "Standard", StringComparison.OrdinalIgnoreCase)) return "Standard";
+            if (string.Equals(p, "Overnight", StringComparison.OrdinalIgnoreCase)) return "Overnight";
+            if (string.Equals(p, "FullWeek", StringComparison.OrdinalIgnoreCase)) return "FullWeek";
+            return "Standard";
+        }
+
+        public static Dictionary<string, object> BuildAnonymousTelemetryPayload(
+            IDictionary<string, object> rawState,
+            double bclkOverride,
+            string machineGuidOverride)
+        {
+            if (rawState == null)
+            {
+                throw new ArgumentNullException("rawState");
+            }
+
+            string stStatus = GetString(rawState, "status", "COMPLETED").Trim();
+            if (stStatus.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Refusing to build anonymous telemetry payload for aborted state.");
+            }
+
+            IDictionary<string, object> hw = GetDict(rawState, "hardware");
+            bool isSim = GetBool(rawState, "simulated", false);
+            IDictionary<string, object> coresMap = GetDict(rawState, "cores");
+            int physCores = hw != null ? GetInt(hw, "physicalCores", 0) : 0;
+            if (physCores <= 0 && coresMap != null)
+            {
+                physCores = coresMap.Count;
+            }
+            int coMax = hw != null ? GetInt(hw, "coMax", 5) : 5;
+            int buf = GetInt(rawState, "safetyBufferCo", 1);
+
+            List<object> coreList = new List<object>();
+            List<int> finalVals = new List<int>();
+            List<int> ccd0Vals = new List<int>();
+            List<int> ccd1Vals = new List<int>();
+            int bestCppcRank = -1;
+            int? bestCppcCo = null;
+            int worstCppcRank = int.MaxValue;
+            int? worstCppcCo = null;
+            int stretchCapped = 0;
+            int maxStretchGap = 0;
+            int hardCrashTotal = 0;
+            int softErrorTotal = 0;
+
+            for (int i = 0; i < physCores; i++)
+            {
+                IDictionary<string, object> cs = coresMap != null
+                    ? GetDict(coresMap, i.ToString(CultureInfo.InvariantCulture))
+                    : null;
+                if (cs == null) continue;
+
+                int ccd = GetInt(cs, "ccd", 0);
+                int cppc = GetInt(cs, "cppcPerfRank", 0);
+                int? rough = GetNullableInt(cs, "roughLimit");
+                int? knee = GetNullableInt(cs, "perfKnee");
+                int? deep = GetNullableInt(cs, "deepIsolatedLimit");
+                int? comb = GetNullableInt(cs, "combinedLimit");
+                int? finRec = GetNullableInt(cs, "finalRecommendedCo");
+                int? prevFin = GetNullableInt(cs, "previousProfileFinalCo");
+                int hc = GetInt(cs, "hardCrashes", 0);
+                int se = GetInt(cs, "softErrors", 0);
+                hardCrashTotal += hc;
+                softErrorTotal += se;
+
+                int finCo;
+                if (finRec.HasValue) finCo = finRec.Value;
+                else if (comb.HasValue) finCo = Math.Min(coMax, comb.Value + buf);
+                else if (deep.HasValue) finCo = Math.Min(coMax, deep.Value + buf);
+                else finCo = 0;
+
+                finalVals.Add(finCo);
+                if (ccd == 0) ccd0Vals.Add(finCo);
+                else if (ccd == 1) ccd1Vals.Add(finCo);
+
+                if (cppc > 0)
+                {
+                    if (cppc > bestCppcRank) { bestCppcRank = cppc; bestCppcCo = finCo; }
+                    if (cppc < worstCppcRank) { worstCppcRank = cppc; worstCppcCo = finCo; }
+                }
+
+                if (rough.HasValue && knee.HasValue && knee.Value > rough.Value)
+                {
+                    stretchCapped++;
+                    int gap = knee.Value - rough.Value;
+                    if (gap > maxStretchGap) maxStretchGap = gap;
+                }
+
+                Dictionary<string, object> coreObj = new Dictionary<string, object>();
+                coreObj["logicalCore"] = i;
+                coreObj["ccd"] = ccd;
+                coreObj["cppcPerfRank"] = cppc;
+                coreObj["roughLimit"] = rough.HasValue ? (object)rough.Value : null;
+                coreObj["perfKnee"] = knee.HasValue ? (object)knee.Value : null;
+                coreObj["deepIsolatedLimit"] = deep.HasValue ? (object)deep.Value : null;
+                coreObj["combinedLimit"] = comb.HasValue ? (object)comb.Value : null;
+                coreObj["finalCo"] = finCo;
+                coreObj["prevFinalCo"] = prevFin.HasValue ? (object)prevFin.Value : null;
+                coreObj["hardCrashes"] = hc;
+                coreObj["softErrors"] = se;
+                coreList.Add(coreObj);
+            }
+
+            double avgFinalCo = 0.0;
+            int? minFinalCo = null;
+            int? maxFinalCo = null;
+            int? coSpread = null;
+            if (finalVals.Count > 0)
+            {
+                double sum = 0.0;
+                int minV = finalVals[0];
+                int maxV = finalVals[0];
+                for (int i = 0; i < finalVals.Count; i++)
+                {
+                    int v = finalVals[i];
+                    sum += v;
+                    if (v < minV) minV = v;
+                    if (v > maxV) maxV = v;
+                }
+                avgFinalCo = Math.Round(sum / finalVals.Count, 2);
+                minFinalCo = minV;
+                maxFinalCo = maxV;
+                coSpread = maxV - minV;
+            }
+
+            double? ccd0AvgCo = null;
+            if (ccd0Vals.Count > 0)
+            {
+                double s0 = 0.0;
+                for (int i = 0; i < ccd0Vals.Count; i++) s0 += ccd0Vals[i];
+                ccd0AvgCo = Math.Round(s0 / ccd0Vals.Count, 2);
+            }
+            double? ccd1AvgCo = null;
+            if (ccd1Vals.Count > 0)
+            {
+                double s1 = 0.0;
+                for (int i = 0; i < ccd1Vals.Count; i++) s1 += ccd1Vals[i];
+                ccd1AvgCo = Math.Round(s1 / ccd1Vals.Count, 2);
+            }
+
+            IDictionary<string, object> baseDict = GetDict(rawState, "baseline");
+            IDictionary<string, object> finDict = GetDict(rawState, "finalBench");
+            double? baseAc = GetNestedPositiveDouble(baseDict, "allCoreBench", "totalScoreOpsPerSec");
+            double? finAc = GetNestedPositiveDouble(finDict, "allCoreBench", "totalScoreOpsPerSec");
+            double? acGain = (baseAc.HasValue && finAc.HasValue && baseAc.Value > 0.0)
+                ? (double?)Math.Round(((finAc.Value - baseAc.Value) / baseAc.Value) * 100.0, 2)
+                : null;
+
+            double? baseYc = GetNestedPositiveDouble(baseDict, "ycruncherMulti", "computeTimeSec");
+            double? finYc = GetNestedPositiveDouble(finDict, "ycruncherMulti", "computeTimeSec");
+            double? ycGain = (baseYc.HasValue && finYc.HasValue && baseYc.Value > 0.0)
+                ? (double?)Math.Round(((baseYc.Value - finYc.Value) / baseYc.Value) * 100.0, 2)
+                : null;
+
+            double? baseCb = GetNestedPositiveDouble(baseDict, "cinebenchMulti", "avgScore");
+            double? finCb = GetNestedPositiveDouble(finDict, "cinebenchMulti", "avgScore");
+            double? cbGain = (baseCb.HasValue && finCb.HasValue && baseCb.Value > 0.0)
+                ? (double?)Math.Round(((finCb.Value - baseCb.Value) / baseCb.Value) * 100.0, 2)
+                : null;
+
+            double? baseYcSc = GetNestedPositiveDouble(baseDict, "ycruncherSingle", "computeTimeSec");
+            double? finYcSc = GetNestedPositiveDouble(finDict, "ycruncherSingle", "computeTimeSec");
+            double? ycScGain = (baseYcSc.HasValue && finYcSc.HasValue && baseYcSc.Value > 0.0)
+                ? (double?)Math.Round(((baseYcSc.Value - finYcSc.Value) / baseYcSc.Value) * 100.0, 2)
+                : null;
+
+            double? baseCbSc = GetNestedPositiveDouble(baseDict, "cinebenchSingle", "avgScore");
+            if (!baseCbSc.HasValue) baseCbSc = GetNestedPositiveDouble(baseDict, "cinebenchSingle", "score");
+            double? finCbSc = GetNestedPositiveDouble(finDict, "cinebenchSingle", "avgScore");
+            if (!finCbSc.HasValue) finCbSc = GetNestedPositiveDouble(finDict, "cinebenchSingle", "score");
+            double? cbScGain = (baseCbSc.HasValue && finCbSc.HasValue && baseCbSc.Value > 0.0)
+                ? (double?)Math.Round(((finCbSc.Value - baseCbSc.Value) / baseCbSc.Value) * 100.0, 2)
+                : null;
+
+            double? baseTemp = GetNestedPositiveDouble(baseDict, "ycruncherMulti", "peakTempC");
+            if (!baseTemp.HasValue) baseTemp = GetNestedPositiveDouble(baseDict, "allCoreBench", "peakTempC");
+            double? finTemp = GetNestedPositiveDouble(finDict, "ycruncherMulti", "peakTempC");
+            if (!finTemp.HasValue) finTemp = GetNestedPositiveDouble(finDict, "allCoreBench", "peakTempC");
+            double? tempDelta = (baseTemp.HasValue && finTemp.HasValue)
+                ? (double?)Math.Round(finTemp.Value - baseTemp.Value, 2)
+                : null;
+
+            double? runDurationMin = null;
+            DateTime dtStart;
+            DateTime dtEnd;
+            string startStr = GetString(rawState, "startedUtc", string.Empty);
+            string endStr = GetString(rawState, "completedUtc", GetString(rawState, "updatedUtc", string.Empty));
+            if (TryParseUtcTimestamp(startStr, out dtStart) && TryParseUtcTimestamp(endStr, out dtEnd))
+            {
+                double mins = (dtEnd - dtStart).TotalMinutes;
+                if (mins >= 0.0 && mins <= 50000.0)
+                {
+                    runDurationMin = Math.Round(mins, 1);
+                }
+            }
+            if (!runDurationMin.HasValue)
+            {
+                double elapSec = GetDouble(rawState, "elapsedSeconds", 0.0);
+                if (elapSec > 0.0 && (elapSec / 60.0) <= 50000.0)
+                {
+                    runDurationMin = Math.Round(elapSec / 60.0, 1);
+                }
+            }
+
+            Dictionary<string, Dictionary<string, object>> failCounts = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            int histHardTotal = 0;
+            int histSoftTotal = 0;
+            object chObj;
+            if (TryGetValueIgnoreCase(rawState, "crashHistory", out chObj) && chObj != null && !(chObj is string))
+            {
+                IEnumerable chEnum = chObj as IEnumerable;
+                if (chEnum != null)
+                {
+                    foreach (object item in chEnum)
+                    {
+                        IDictionary<string, object> ce = item as IDictionary<string, object>;
+                        if (ce == null) continue;
+                        string ph = StripLocalPathsForCloud(GetString(ce, "phase", "Unknown"));
+                        if (string.IsNullOrEmpty(ph)) ph = "Unknown";
+                        string tp = StripLocalPathsForCloud(GetString(ce, "type", "OTHER"));
+                        if (string.IsNullOrEmpty(tp)) tp = "OTHER";
+                        if (string.Equals(tp, "HARD_CRASH", StringComparison.OrdinalIgnoreCase)) histHardTotal++;
+                        else histSoftTotal++;
+                        string rs = GetString(ce, "reason", string.Empty);
+                        string cat = ResolveWorkloadCategory(rs, ph);
+                        string fKey = ph + "|" + cat + "|" + tp;
+                        Dictionary<string, object> entry;
+                        if (!failCounts.TryGetValue(fKey, out entry))
+                        {
+                            entry = new Dictionary<string, object>();
+                            entry["phase"] = ph;
+                            entry["workloadCategory"] = cat;
+                            entry["errorType"] = tp;
+                            entry["count"] = 0;
+                            failCounts[fKey] = entry;
+                        }
+                        entry["count"] = Convert.ToInt32(entry["count"], CultureInfo.InvariantCulture) + 1;
+                    }
+                }
+            }
+            List<object> failureBreakdown = new List<object>();
+            foreach (KeyValuePair<string, Dictionary<string, object>> kv in failCounts)
+            {
+                failureBreakdown.Add(kv.Value);
+            }
+
+            IDictionary<string, object> pbo = GetDict(rawState, "pboEnvelope");
+            IDictionary<string, object> soakObj = GetDict(rawState, "soak");
+            double soakHrs = soakObj != null
+                ? Math.Round(GetDouble(soakObj, "cleanSecondsElapsed", 0.0) / 3600.0, 2)
+                : 0.0;
+
+            double hwBclkVal = 100.0;
+            double? hwBclkRaw = hw != null ? GetNullableDouble(hw, "bclkMhz") : null;
+            if (hwBclkRaw.HasValue && !double.IsNaN(hwBclkRaw.Value) && !double.IsInfinity(hwBclkRaw.Value) && hwBclkRaw.Value > 0.0)
+            {
+                hwBclkVal = Math.Round(Math.Max(90.0, Math.Min(135.0, hwBclkRaw.Value)), 2);
+            }
+
+            double bclkVal = 100.0;
+            if (bclkOverride >= 90.0 && bclkOverride <= 135.0)
+            {
+                bclkVal = Math.Round(bclkOverride, 2);
+            }
+            else if (hwBclkRaw.HasValue && hwBclkRaw.Value > 0.0)
+            {
+                bclkVal = hwBclkVal;
+            }
+            else
+            {
+                double? stBclkRaw = GetNullableDouble(rawState, "bclkMhz");
+                if (stBclkRaw.HasValue && stBclkRaw.Value > 0.0)
+                {
+                    bclkVal = Math.Round(Math.Max(90.0, Math.Min(135.0, stBclkRaw.Value)), 2);
+                }
+            }
+
+            int? fusedFmax = null;
+            double? initFmaxRaw = hw != null ? GetNullableDouble(hw, "initialFmaxMhz") : null;
+            double? pboFmaxRaw = pbo != null ? GetNullableDouble(pbo, "fmaxMhz") : null;
+            if (initFmaxRaw.HasValue && initFmaxRaw.Value >= 2000.0)
+            {
+                fusedFmax = (int)Math.Round(initFmaxRaw.Value);
+            }
+            else if (pboFmaxRaw.HasValue && pboFmaxRaw.Value >= 2000.0)
+            {
+                fusedFmax = (int)Math.Round(pboFmaxRaw.Value);
+            }
+
+            bool bclkOverrideChangedHw = (bclkOverride >= 90.0 && bclkOverride <= 135.0 && Math.Abs(bclkVal - hwBclkVal) > 0.5);
+            int? truePeakFmax = null;
+            double? tpfRaw = (!bclkOverrideChangedHw && hw != null) ? GetNullableDouble(hw, "truePeakFmaxMhz") : null;
+            if (tpfRaw.HasValue && tpfRaw.Value > 0.0)
+            {
+                truePeakFmax = (int)Math.Round(tpfRaw.Value);
+            }
+            if (!truePeakFmax.HasValue && fusedFmax.HasValue && fusedFmax.Value >= 2000)
+            {
+                truePeakFmax = (int)Math.Round(fusedFmax.Value * (bclkVal / 100.0));
+            }
+
+            int? ramGb = null;
+            int? ramDimms = null;
+            int? ramMts = null;
+            if (!isSim)
+            {
+                if (hw != null)
+                {
+                    int hGb = GetInt(hw, "totalRamGb", 0);
+                    int hDimms = GetInt(hw, "dimmCount", 0);
+                    int hMts = GetInt(hw, "ramSpeedMts", 0);
+                    if (hGb > 0) ramGb = hGb;
+                    if (hDimms > 0) ramDimms = hDimms;
+                    if (hMts > 0) ramMts = hMts;
+                }
+                if (!ramGb.HasValue || !ramDimms.HasValue || !ramMts.HasValue)
+                {
+                    CpuIdentity live = GetLiveCpuIdentity();
+                    if (live != null)
+                    {
+                        if (!ramGb.HasValue && live.TotalRamGb > 0) ramGb = live.TotalRamGb;
+                        if (!ramDimms.HasValue && live.DimmCount > 0) ramDimms = live.DimmCount;
+                        if (!ramMts.HasValue && live.RamSpeedMts > 0) ramMts = live.RamSpeedMts;
+                    }
+                }
+            }
+
+            string rawGuid = string.IsNullOrEmpty(machineGuidOverride) ? GetLocalMachineGuidRaw() : machineGuidOverride.Trim();
+            string rawCpuid = hw != null ? GetString(hw, "cpuid", "UNKNOWN_CPUID") : "UNKNOWN_CPUID";
+            string rawCpuName = hw != null ? GetString(hw, "cpuName", "AMD Ryzen AM5") : "AMD Ryzen AM5";
+            string chipHash = ComputeAnonymousChipHash(rawGuid, rawCpuid, rawCpuName, isSim);
+
+            string cleanCpuName = StripLocalPathsForCloud(rawCpuName);
+            if (string.IsNullOrEmpty(cleanCpuName)) cleanCpuName = "AMD Ryzen AM5";
+            string cleanProfile = NormalizeAllowedTelemetryProfileName(GetString(rawState, "profileName", "Standard"));
+            string upgradedRaw = GetString(rawState, "upgradedFromProfile", string.Empty).Trim();
+            string upgradedFrom = null;
+            if (!string.IsNullOrEmpty(upgradedRaw) &&
+                (string.Equals(upgradedRaw, "Express", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(upgradedRaw, "Quick", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(upgradedRaw, "Standard", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(upgradedRaw, "Overnight", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(upgradedRaw, "FullWeek", StringComparison.OrdinalIgnoreCase)))
+            {
+                upgradedFrom = NormalizeAllowedTelemetryProfileName(upgradedRaw);
+            }
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["chipHash"] = chipHash;
+            payload["profileName"] = cleanProfile;
+            payload["upgradedFrom"] = upgradedFrom;
+            payload["appVersion"] = "3.4.0";
+            payload["status"] = StripLocalPathsForCloud(stStatus);
+            payload["simulated"] = isSim;
+            payload["cpuName"] = cleanCpuName;
+            payload["archGen"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "archGeneration", string.Empty)) : string.Empty;
+            payload["codeName"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "codeName", string.Empty)) : string.Empty;
+            payload["cpuid"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "cpuid", string.Empty)) : string.Empty;
+            payload["smuVersion"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "smuVersion", string.Empty)) : string.Empty;
+            payload["isX3d"] = hw != null && GetBool(hw, "isX3d", cleanCpuName.IndexOf("X3D", StringComparison.OrdinalIgnoreCase) >= 0);
+            payload["bclkMhz"] = bclkVal;
+            payload["fusedFmaxMhz"] = fusedFmax.HasValue ? (object)fusedFmax.Value : null;
+            payload["truePeakFmaxMhz"] = truePeakFmax.HasValue ? (object)truePeakFmax.Value : null;
+            payload["physicalCores"] = physCores;
+            payload["logicalThreads"] = hw != null ? GetInt(hw, "logicalThreads", physCores * 2) : (physCores * 2);
+            payload["ccds"] = hw != null ? Math.Max(1, GetInt(hw, "ccds", 1)) : 1;
+            payload["mbVendor"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "mbVendor", string.Empty)) : string.Empty;
+            payload["mbName"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "mbName", string.Empty)) : string.Empty;
+            payload["biosVersion"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "biosVersion", string.Empty)) : string.Empty;
+            payload["agesaVersion"] = hw != null ? StripLocalPathsForCloud(GetString(hw, "agesaVersion", string.Empty)) : string.Empty;
+            payload["ramGb"] = ramGb.HasValue ? (object)ramGb.Value : null;
+            payload["ramDimms"] = ramDimms.HasValue ? (object)ramDimms.Value : null;
+            payload["ramMts"] = ramMts.HasValue ? (object)ramMts.Value : null;
+            payload["phase0RamGatePassed"] = !string.Equals(stStatus, "ABORTED_BASELINE_UNSTABLE", StringComparison.OrdinalIgnoreCase);
+            payload["pboSelectedName"] = pbo != null ? (object)StripLocalPathsForCloud(GetString(pbo, "selectedName", GetString(pbo, "mode", string.Empty))) : null;
+            payload["pboPpt"] = pbo != null ? (object)GetNullableInt(pbo, "ppt") : null;
+            payload["pboTdc"] = pbo != null ? (object)GetNullableInt(pbo, "tdc") : null;
+            payload["pboEdc"] = pbo != null ? (object)GetNullableInt(pbo, "edc") : null;
+            payload["pboFmaxMhz"] = pbo != null ? (object)GetNullableInt(pbo, "fmaxMhz") : null;
+            payload["safetyBufferCo"] = buf;
+            payload["avgFinalCo"] = avgFinalCo;
+            payload["minFinalCo"] = minFinalCo.HasValue ? (object)minFinalCo.Value : null;
+            payload["maxFinalCo"] = maxFinalCo.HasValue ? (object)maxFinalCo.Value : null;
+            payload["coSpread"] = coSpread.HasValue ? (object)coSpread.Value : null;
+            payload["ccd0AvgCo"] = ccd0AvgCo.HasValue ? (object)ccd0AvgCo.Value : null;
+            payload["ccd1AvgCo"] = ccd1AvgCo.HasValue ? (object)ccd1AvgCo.Value : null;
+            payload["bestCppcCoreCo"] = bestCppcCo.HasValue ? (object)bestCppcCo.Value : null;
+            payload["worstCppcCoreCo"] = worstCppcCo.HasValue ? (object)worstCppcCo.Value : null;
+            payload["stretchKneesCapped"] = stretchCapped;
+            payload["maxStretchGap"] = maxStretchGap;
+            payload["hardCrashes"] = Math.Max(hardCrashTotal, histHardTotal);
+            payload["softErrors"] = Math.Max(softErrorTotal, histSoftTotal);
+            payload["soakHours"] = soakHrs;
+            payload["runDurationMin"] = runDurationMin.HasValue ? (object)runDurationMin.Value : null;
+            payload["baseAllCoreOps"] = baseAc.HasValue ? (object)baseAc.Value : null;
+            payload["finalAllCoreOps"] = finAc.HasValue ? (object)finAc.Value : null;
+            payload["allCoreGainPct"] = acGain.HasValue ? (object)acGain.Value : null;
+            payload["baseYcMultiSec"] = baseYc.HasValue ? (object)baseYc.Value : null;
+            payload["finalYcMultiSec"] = finYc.HasValue ? (object)finYc.Value : null;
+            payload["ycGainPct"] = ycGain.HasValue ? (object)ycGain.Value : null;
+            payload["baseCbMulti"] = baseCb.HasValue ? (object)baseCb.Value : null;
+            payload["finalCbMulti"] = finCb.HasValue ? (object)finCb.Value : null;
+            payload["cbGainPct"] = cbGain.HasValue ? (object)cbGain.Value : null;
+            payload["baseYcSingleSec"] = baseYcSc.HasValue ? (object)baseYcSc.Value : null;
+            payload["finalYcSingleSec"] = finYcSc.HasValue ? (object)finYcSc.Value : null;
+            payload["ycSingleGainPct"] = ycScGain.HasValue ? (object)ycScGain.Value : null;
+            payload["baseCbSingle"] = baseCbSc.HasValue ? (object)baseCbSc.Value : null;
+            payload["finalCbSingle"] = finCbSc.HasValue ? (object)finCbSc.Value : null;
+            payload["cbSingleGainPct"] = cbScGain.HasValue ? (object)cbScGain.Value : null;
+            payload["basePeakTempC"] = baseTemp.HasValue ? (object)baseTemp.Value : null;
+            payload["finalPeakTempC"] = finTemp.HasValue ? (object)finTemp.Value : null;
+            payload["tempDeltaC"] = tempDelta.HasValue ? (object)tempDelta.Value : null;
+            payload["phaseTemps"] = new Dictionary<string, object>();
+            payload["cores"] = coreList.ToArray();
+            payload["failureBreakdown"] = failureBreakdown.ToArray();
+
+            string jsonAudit = CreateSerializer().Serialize(payload);
+            AssertTelemetryPayloadHasNoPii(jsonAudit, rawGuid);
+            return payload;
+        }
+
+        public static bool NeedsLiveSiliconLotterySync(UndervoltyState state)
+        {
+            if (state == null || !state.HasState || state.IsSampleShowcase || state.IsSimulated)
+            {
+                return false;
+            }
+            if (!string.Equals(state.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            SiliconLotteryInfo sl = state.SiliconLottery;
+            if (sl == null)
+            {
+                return true;
+            }
+            if (string.Equals(sl.Source, "offline-am5-prior", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (string.IsNullOrEmpty(sl.TelemetrySyncedUtc) &&
+                !string.Equals(sl.Source, "live-d1-cohort", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static IDictionary<string, object> PostTelemetryJson(
+            string endpointUrl,
+            string jsonBody,
+            int timeoutMs,
+            out int httpStatus,
+            out string errorMsg)
+        {
+            httpStatus = 0;
+            errorMsg = string.Empty;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            }
+            catch
+            {
+            }
+
+            byte[] bodyBytes = new UTF8Encoding(false).GetBytes(jsonBody ?? "{}");
+            if (bodyBytes.Length > MaxTelemetryBytes)
+            {
+                errorMsg = "Telemetry payload exceeds 32 KB limit.";
+                return null;
+            }
+
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(endpointUrl);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Accept = "application/json";
+                req.UserAgent = "Undervolty/3.4.0";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.ContentLength = bodyBytes.Length;
+                ConfigureHttpProxy(req);
+
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    httpStatus = (int)resp.StatusCode;
+                    using (Stream respStream = resp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(respStream, Encoding.UTF8))
+                    {
+                        string respBody = sr.ReadToEnd();
+                        IDictionary<string, object> parsed = ParseJsonObject(respBody);
+                        if (parsed == null)
+                        {
+                            errorMsg = "Unexpected response from Silicon Lottery telemetry API.";
+                        }
+                        return parsed;
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response != null)
+                {
+                    try
+                    {
+                        using (HttpWebResponse errResp = (HttpWebResponse)wex.Response)
+                        {
+                            httpStatus = (int)errResp.StatusCode;
+                            using (Stream es = errResp.GetResponseStream())
+                            using (StreamReader sr = new StreamReader(es, Encoding.UTF8))
+                            {
+                                string body = sr.ReadToEnd();
+                                IDictionary<string, object> errObj = ParseJsonObject(body);
+                                string srvMsg = errObj != null ? GetString(errObj, "error", string.Empty) : string.Empty;
+                                errorMsg = !string.IsNullOrEmpty(srvMsg)
+                                    ? string.Format(CultureInfo.InvariantCulture, "Telemetry HTTP {0}: {1}", httpStatus, srvMsg)
+                                    : string.Format(CultureInfo.InvariantCulture, "Telemetry HTTP {0}.", httpStatus);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        errorMsg = "Telemetry request failed: " + wex.Message;
+                    }
+                }
+                else
+                {
+                    errorMsg = "Could not reach Silicon Lottery API (offline or firewall): " + wex.Message;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "Telemetry error: " + ex.Message;
+                return null;
+            }
+        }
+
+        private static SiliconLotteryInfo ParseSiliconLotteryDict(IDictionary<string, object> sl)
+        {
+            SiliconLotteryInfo info = new SiliconLotteryInfo();
+            if (sl == null) return info;
+            info.Tier = GetString(sl, "tier", string.Empty);
+            info.TopPercent = GetNullableDouble(sl, "topPercent");
+            info.Percentile = GetNullableDouble(sl, "percentile");
+            info.YourAvgCo = GetNullableDouble(sl, "yourAvgCo");
+            info.IsEclkOverclock = GetBool(sl, "isEclkOverclock", false);
+            info.BclkMhz = GetNullableDouble(sl, "bclkMhz");
+            info.Equiv100AvgCo = GetNullableDouble(sl, "equiv100AvgCo");
+            info.CohortLabel = GetString(sl, "cohortLabel", string.Empty);
+            info.CohortType = GetString(sl, "cohortType", string.Empty);
+            int? sampleSz = GetNullableInt(sl, "sampleSize");
+            if (!sampleSz.HasValue) sampleSz = GetNullableInt(sl, "liveSampleCount");
+            info.SampleSize = sampleSz;
+            info.Source = GetString(sl, "source", string.Empty);
+            info.ComputedUtc = GetString(sl, "computedUtc", string.Empty);
+            info.TelemetrySyncedUtc = GetString(sl, "telemetrySyncedUtc", string.Empty);
+            info.Summary = GetString(sl, "summary", string.Empty);
+            return info;
+        }
+
+        private static bool StatesMatchForTelemetryBackfill(IDictionary<string, object> a, IDictionary<string, object> b)
+        {
+            if (a == null || b == null) return false;
+            if (!string.Equals(GetString(a, "status", string.Empty), "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            IDictionary<string, object> hwA = GetDict(a, "hardware");
+            IDictionary<string, object> hwB = GetDict(b, "hardware");
+            string cpuidA = NormalizeCpuid8(hwA != null ? GetString(hwA, "cpuid", string.Empty) : string.Empty);
+            string cpuidB = NormalizeCpuid8(hwB != null ? GetString(hwB, "cpuid", string.Empty) : string.Empty);
+            if (!string.IsNullOrEmpty(cpuidA) && !string.IsNullOrEmpty(cpuidB) &&
+                !string.Equals(cpuidA, cpuidB, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string cpuA = NormalizeWhitespace(hwA != null ? GetString(hwA, "cpuName", string.Empty) : string.Empty);
+            string cpuB = NormalizeWhitespace(hwB != null ? GetString(hwB, "cpuName", string.Empty) : string.Empty);
+            if (!string.IsNullOrEmpty(cpuA) && !string.IsNullOrEmpty(cpuB) &&
+                !string.Equals(cpuA, cpuB, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string compA = GetString(a, "completedUtc", string.Empty).Trim();
+            string compB = GetString(b, "completedUtc", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(compA) && !string.IsNullOrEmpty(compB) &&
+                string.Equals(compA, compB, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string profA = GetString(a, "profileName", string.Empty).Trim();
+            string profB = GetString(b, "profileName", string.Empty).Trim();
+            return !string.IsNullOrEmpty(profA) && string.Equals(profA, profB, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static SiliconLotterySyncResult SubmitSiliconLotteryTelemetry(
+            IDictionary<string, object> rawState,
+            double bclkOverride,
+            string stateDir,
+            string profileFilePath)
+        {
+            return SubmitSiliconLotteryTelemetry(rawState, bclkOverride, stateDir, profileFilePath, null);
+        }
+
+        public static SiliconLotterySyncResult SubmitSiliconLotteryTelemetry(
+            IDictionary<string, object> rawState,
+            double bclkOverride,
+            string stateDir,
+            string profileFilePath,
+            string telemetryEndpointOverride)
+        {
+            SiliconLotterySyncResult res = new SiliconLotterySyncResult();
+
+            TelemetryConsentInfo consent = LoadTelemetryConsent(stateDir);
+            if (consent == null || !consent.OptedIn)
+            {
+                res.Ok = false;
+                res.Sent = false;
+                res.Reason = "OptedOut";
+                return res;
+            }
+
+            if (rawState == null)
+            {
+                res.Ok = false;
+                res.Sent = false;
+                res.Reason = "MissingState";
+                return res;
+            }
+
+            if (GetBool(rawState, "simulated", false))
+            {
+                res.Ok = false;
+                res.Sent = false;
+                res.Reason = "SimulatedRun";
+                return res;
+            }
+
+            string status = GetString(rawState, "status", string.Empty).Trim();
+            if (!string.Equals(status, "COMPLETED", StringComparison.OrdinalIgnoreCase))
+            {
+                res.Ok = false;
+                res.Sent = false;
+                res.Reason = "NotCompleted";
+                return res;
+            }
+
+            Dictionary<string, object> payload;
+            string jsonBody;
+            try
+            {
+                payload = BuildAnonymousTelemetryPayload(rawState, bclkOverride, null);
+                jsonBody = CreateSerializer().Serialize(payload);
+            }
+            catch (Exception ex)
+            {
+                res.Ok = false;
+                res.Sent = false;
+                res.Reason = "PayloadValidationFailed";
+                res.Error = ex.Message;
+                return res;
+            }
+
+            res.Payload = payload;
+
+            // Always persist exact outgoing anonymous payload locally for 100% transparency
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                try
+                {
+                    WriteTextAtomic(Path.Combine(stateDir, "telemetry_last_payload.json"), jsonBody);
+                }
+                catch
+                {
+                }
+            }
+
+            string endpoint = string.IsNullOrEmpty(telemetryEndpointOverride)
+                ? TelemetryEndpointUrl
+                : telemetryEndpointOverride.Trim();
+
+            int httpStatus;
+            string err;
+            IDictionary<string, object> resp = PostTelemetryJson(endpoint, jsonBody, 10000, out httpStatus, out err);
+            res.Sent = true;
+            if (resp == null || !GetBool(resp, "ok", false))
+            {
+                res.Ok = false;
+                res.Reason = "HttpError";
+                res.Error = !string.IsNullOrEmpty(err)
+                    ? err
+                    : GetString(resp, "error", "Telemetry API returned an error.");
+                return res;
+            }
+
+            IDictionary<string, object> slResp = GetDict(resp, "siliconLottery");
+            if (slResp == null)
+            {
+                res.Ok = true;
+                res.Reason = "SubmittedNoCohort";
+                return res;
+            }
+
+            string nowIso = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            Dictionary<string, object> slPersist = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, object> kv in slResp)
+            {
+                slPersist[kv.Key] = kv.Value;
+            }
+            int? sampleSz = GetNullableInt(slPersist, "sampleSize");
+            if (!sampleSz.HasValue) sampleSz = GetNullableInt(slPersist, "liveSampleCount");
+            if (sampleSz.HasValue)
+            {
+                slPersist["sampleSize"] = sampleSz.Value;
+                if (!slPersist.ContainsKey("liveSampleCount"))
+                {
+                    slPersist["liveSampleCount"] = sampleSz.Value;
+                }
+            }
+            slPersist["source"] = "live-d1-cohort";
+            slPersist["computedUtc"] = nowIso;
+            slPersist["telemetrySyncedUtc"] = nowIso;
+
+            SiliconLotteryInfo slInfo = ParseSiliconLotteryDict(slPersist);
+            res.Ok = true;
+            res.Reason = "Submitted";
+            res.SiliconLottery = slInfo;
+
+            string normProfilePath = string.Empty;
+            if (!string.IsNullOrEmpty(profileFilePath) && File.Exists(profileFilePath))
+            {
+                try
+                {
+                    normProfilePath = Path.GetFullPath(profileFilePath);
+                    IDictionary<string, object> pDoc = ParseJsonObject(ReadTextShared(normProfilePath));
+                    if (pDoc != null)
+                    {
+                        IDictionary<string, object> embState = GetDict(pDoc, "state");
+                        if (embState != null)
+                        {
+                            embState["siliconLottery"] = slPersist;
+                            if (!string.IsNullOrEmpty(slInfo.Tier))
+                            {
+                                pDoc["lotteryTier"] = slInfo.Tier;
+                            }
+                            if (slInfo.Percentile.HasValue)
+                            {
+                                pDoc["lotteryPercentile"] = Math.Max(1, Math.Min(99, (int)Math.Round(slInfo.Percentile.Value)));
+                            }
+                        }
+                        else
+                        {
+                            pDoc["siliconLottery"] = slPersist;
+                        }
+                        WriteTextAtomic(normProfilePath, CreateSerializer().Serialize(pDoc));
+                        res.ProfileUpdated = true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (!string.IsNullOrEmpty(stateDir))
+            {
+                string statePath = Path.Combine(stateDir, "state.json");
+                if (File.Exists(statePath))
+                {
+                    try
+                    {
+                        string normStatePath = Path.GetFullPath(statePath);
+                        if (!string.Equals(normStatePath, normProfilePath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            IDictionary<string, object> stDoc = ParseJsonObject(ReadTextShared(normStatePath));
+                            if (stDoc != null && StatesMatchForTelemetryBackfill(stDoc, rawState))
+                            {
+                                stDoc["siliconLottery"] = slPersist;
+                                WriteTextAtomic(normStatePath, CreateSerializer().Serialize(stDoc));
+                                res.StateUpdated = true;
+                            }
+                        }
+                        else
+                        {
+                            res.StateUpdated = res.ProfileUpdated;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            return res;
+        }
+
+        // ==============================================================================
+        // CROSS-ECOSYSTEM USB GPU PROFILE (.uvgpu.json) IMPORTER
+        // ==============================================================================
+
+        public static GpuProfileImportResult ImportUsbGpuProfiles(string usbDriveRoot, string profilesDir)
+        {
+            GpuProfileImportResult result = new GpuProfileImportResult();
+            if (string.IsNullOrEmpty(usbDriveRoot) || string.IsNullOrEmpty(profilesDir))
+            {
+                return result;
+            }
+
+            string targetDir = Path.Combine(profilesDir, "gpu");
+            result.TargetDir = targetDir;
+
+            List<string> candidateDirs = new List<string>();
+            try
+            {
+                if (File.Exists(usbDriveRoot) && usbDriveRoot.EndsWith(".uvgpu.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    string parent = Path.GetDirectoryName(usbDriveRoot);
+                    if (!string.IsNullOrEmpty(parent)) candidateDirs.Add(parent);
+                }
+                else if (Directory.Exists(usbDriveRoot))
+                {
+                    string d1 = Path.Combine(usbDriveRoot, "undervolty", "profiles");
+                    string d2 = Path.Combine(usbDriveRoot, "profiles");
+                    if (Directory.Exists(d1)) candidateDirs.Add(d1);
+                    if (Directory.Exists(d2)) candidateDirs.Add(d2);
+                    candidateDirs.Add(usbDriveRoot);
+                }
+            }
+            catch
+            {
+                return result;
+            }
+
+            List<string> sourceFiles = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (File.Exists(usbDriveRoot) && usbDriveRoot.EndsWith(".uvgpu.json", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seen.Add(Path.GetFullPath(usbDriveRoot)))
+                {
+                    sourceFiles.Add(Path.GetFullPath(usbDriveRoot));
+                }
+            }
+            else
+            {
+                for (int i = 0; i < candidateDirs.Count; i++)
+                {
+                    try
+                    {
+                        string[] files = Directory.GetFiles(candidateDirs[i], "*.uvgpu.json", SearchOption.TopDirectoryOnly);
+                        for (int j = 0; j < files.Length; j++)
+                        {
+                            string full = Path.GetFullPath(files[j]);
+                            if (seen.Add(full))
+                            {
+                                sourceFiles.Add(full);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (sourceFiles.Count == 0)
+            {
+                return result;
+            }
+
+            try
+            {
+                if (!Directory.Exists(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.Errors.Add("Could not create GPU profiles directory: " + ex.Message);
+                return result;
+            }
+
+            for (int i = 0; i < sourceFiles.Count; i++)
+            {
+                string srcPath = sourceFiles[i];
+                try
+                {
+                    IDictionary<string, object> parsed = ParseJsonObject(ReadTextShared(srcPath));
+                    if (parsed == null)
+                    {
+                        result.SkippedCount++;
+                        continue;
+                    }
+                    int schemaVer = GetInt(parsed, "schemaVersion", 0);
+                    if (schemaVer != 1)
+                    {
+                        result.SkippedCount++;
+                        result.Errors.Add("Skipped unsupported schemaVersion in " + Path.GetFileName(srcPath));
+                        continue;
+                    }
+
+                    string fileStem = Path.GetFileName(srcPath);
+                    if (fileStem.EndsWith(".uvgpu.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fileStem = fileStem.Substring(0, fileStem.Length - ".uvgpu.json".Length);
+                    }
+                    string rawId = GetString(parsed, "id", fileStem);
+                    string slug = SanitizeProfileSlug(string.IsNullOrEmpty(rawId) ? fileStem : rawId);
+                    string rawName = StripLocalPathsForCloud(GetString(parsed, "name", slug));
+                    if (string.IsNullOrEmpty(rawName)) rawName = slug;
+
+                    Dictionary<string, object> clean = new Dictionary<string, object>();
+                    clean["schemaVersion"] = 1;
+                    clean["id"] = slug;
+                    clean["name"] = rawName;
+                    string savedUtc = GetString(parsed, "savedUtc", string.Empty).Trim();
+                    clean["savedUtc"] = string.IsNullOrEmpty(savedUtc)
+                        ? DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                        : savedUtc;
+                    clean["sourcePlatform"] = StripLocalPathsForCloud(GetString(parsed, "sourcePlatform", "UndervoltyUSB-Linux"));
+                    clean["gpuVendor"] = StripLocalPathsForCloud(GetString(parsed, "gpuVendor", "Unknown"));
+                    clean["gpuName"] = StripLocalPathsForCloud(GetString(parsed, "gpuName", string.Empty));
+                    clean["pciDeviceId"] = StripLocalPathsForCloud(GetString(parsed, "pciDeviceId", string.Empty));
+                    clean["driverVersion"] = StripLocalPathsForCloud(GetString(parsed, "driverVersion", string.Empty));
+                    clean["method"] = StripLocalPathsForCloud(GetString(parsed, "method", "probe_only"));
+                    clean["coreClockOffsetMhz"] = GetInt(parsed, "coreClockOffsetMhz", 0);
+                    int? maxCap = GetNullableInt(parsed, "maxLockedClockMhz");
+                    clean["maxLockedClockMhz"] = maxCap.HasValue ? (object)maxCap.Value : null;
+                    int? tgtMv = GetNullableInt(parsed, "targetVoltageMv");
+                    clean["targetVoltageMv"] = tgtMv.HasValue ? (object)tgtMv.Value : null;
+                    clean["memClockOffsetMhz"] = GetInt(parsed, "memClockOffsetMhz", 0);
+                    double? pwrW = GetNullableDouble(parsed, "powerLimitWatts");
+                    clean["powerLimitWatts"] = pwrW.HasValue ? (object)pwrW.Value : null;
+                    double? pwrPct = GetNullableDouble(parsed, "powerLimitPct");
+                    clean["powerLimitPct"] = pwrPct.HasValue ? (object)pwrPct.Value : null;
+                    IDictionary<string, object> capsDict = GetDict(parsed, "capabilities");
+                    clean["capabilities"] = capsDict != null ? (object)capsDict : new Dictionary<string, object>();
+                    IDictionary<string, object> baseDict = GetDict(parsed, "baseline");
+                    clean["baseline"] = baseDict != null ? (object)baseDict : new Dictionary<string, object>();
+                    IDictionary<string, object> tunedDict = GetDict(parsed, "tuned");
+                    clean["tuned"] = tunedDict != null ? (object)tunedDict : new Dictionary<string, object>();
+                    clean["notes"] = StripLocalPathsForCloud(GetString(parsed, "notes", string.Empty));
+
+                    string destPath = Path.Combine(targetDir, slug + ".uvgpu.json");
+                    WriteTextAtomic(destPath, CreateSerializer().Serialize(clean));
+                    result.ImportedCount++;
+                    result.ImportedFiles.Add(destPath);
+                }
+                catch (Exception ex)
+                {
+                    result.SkippedCount++;
+                    result.Errors.Add("Failed importing " + Path.GetFileName(srcPath) + ": " + ex.Message);
+                }
+            }
+
+            result.Ok = (result.Errors.Count == 0);
+            return result;
+        }
+
+        public static SavedProfileEntry ImportUsbDriveProfiles(
+            string usbDriveRoot,
+            string profilesDir,
+            out int importedGpuCount,
+            out string errorMsg)
+        {
+            importedGpuCount = 0;
+            errorMsg = string.Empty;
+            if (string.IsNullOrEmpty(usbDriveRoot) || string.IsNullOrEmpty(profilesDir))
+            {
+                errorMsg = "USB root and profiles directory are required.";
+                return null;
+            }
+
+            // 1. Always import any companion .uvgpu.json GPU profiles on the USB drive
+            GpuProfileImportResult gpuRes = ImportUsbGpuProfiles(usbDriveRoot, profilesDir);
+            if (gpuRes != null)
+            {
+                importedGpuCount = gpuRes.ImportedCount;
+            }
+
+            // 2. Locate newest CPU .uvprofile.json or state\state.json on the USB root
+            string usbDataRoot = Path.Combine(usbDriveRoot, "undervolty");
+            if (!Directory.Exists(usbDataRoot))
+            {
+                usbDataRoot = usbDriveRoot;
+            }
+
+            string cpuSource = null;
+            try
+            {
+                string profDir = Path.Combine(usbDataRoot, "profiles");
+                if (Directory.Exists(profDir))
+                {
+                    string[] files = Directory.GetFiles(profDir, "*.uvprofile.json", SearchOption.TopDirectoryOnly);
+                    DateTime newest = DateTime.MinValue;
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        DateTime wt = File.GetLastWriteTimeUtc(files[i]);
+                        if (cpuSource == null || wt > newest)
+                        {
+                            newest = wt;
+                            cpuSource = files[i];
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrEmpty(cpuSource))
+            {
+                string stPath = Path.Combine(usbDataRoot, "state", "state.json");
+                if (File.Exists(stPath))
+                {
+                    cpuSource = stPath;
+                }
+            }
+
+            if (string.IsNullOrEmpty(cpuSource))
+            {
+                if (importedGpuCount > 0)
+                {
+                    return null;
+                }
+                errorMsg = "No Undervolty USB CPU or GPU profiles found at selected drive root.";
+                return null;
+            }
+
+            return ImportProfileFromFileOrFolder(cpuSource, profilesDir, string.Empty, out errorMsg);
         }
     }
 }

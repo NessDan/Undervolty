@@ -378,7 +378,7 @@ namespace Undervolty.App
 
             report.BiosPocketQrPayload = BuildBiosPocketQrPayload(snap, report, null);
             report.WatchdogBiosPath = ResolveWatchdogTimerBiosPath(vendor);
-            report.WatchdogTimerTip = "Optional unattended crash-recovery tip: enable Core Watchdog Timer (~1.3s-2.7s) & DF Watchdog Timer Interval in BIOS AMD CBS so hard hangs auto-reboot into Undervolty-Resume.";
+            report.WatchdogTimerTip = "Recommended unattended safety tip: enable Core Watchdog Timer (~2.68s) so rare deep-CO hangs trigger automatic clean reboots.";
             return report;
         }
 
@@ -386,21 +386,21 @@ namespace Undervolty.App
         {
             if (string.Equals(vendor, "ASUS", StringComparison.OrdinalIgnoreCase))
             {
-                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer -> 2.68s";
             }
             if (string.Equals(vendor, "MSI", StringComparison.OrdinalIgnoreCase))
             {
-                return "OC -> Advanced CPU Configuration -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+                return "OC -> Advanced CPU Configuration -> AMD CBS -> CPU Common Options -> Core Watchdog Timer -> 2.68s";
             }
             if (string.Equals(vendor, "Gigabyte", StringComparison.OrdinalIgnoreCase))
             {
-                return "Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+                return "Settings -> AMD CBS -> CPU Common Options -> Core Watchdog Timer -> 2.68s";
             }
             if (string.Equals(vendor, "ASRock", StringComparison.OrdinalIgnoreCase))
             {
-                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+                return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer -> 2.68s";
             }
-            return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer Enable (and DF Common Options -> DF Watchdog Timer Interval)";
+            return "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog Timer -> 2.68s";
         }
 
         public static bool DetectAsyncEclkBoard(string mbName, double bclkMhz)

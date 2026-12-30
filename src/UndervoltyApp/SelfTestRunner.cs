@@ -5,6 +5,9 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -4207,6 +4210,386 @@ namespace Undervolty.App
                     string.Equals(decAbortedTray, "SKIP_TRAY_APP_HANDLES_UI", StringComparison.Ordinal) &&
                     string.Equals(decAbortedNoTray, "OPEN_FINISHED_ONCE", StringComparison.Ordinal),
                     "v340_silent_logon_check_decision");
+
+                // 37. v3.4.0 Native C# SubmitSiliconLotteryTelemetry: chipHash determinism, PII guard, Komari workload map, & live loopback D1 sync
+                string testGuid = "11111111-2222-3333-4444-555555555555";
+                string testCpuid = "0x00B40F40";
+                string testCpuName = "AMD Ryzen 9 9950X3D 16-Core Processor";
+                string chipHashA = StateService.ComputeAnonymousChipHash(testGuid, testCpuid, testCpuName, false);
+                string chipHashB = StateService.ComputeAnonymousChipHash(testGuid, testCpuid, testCpuName, false);
+                string expectedHashMaterial = "Undervolty-SiliconLottery-v1|" + testGuid + "|" + testCpuid + "|" + testCpuName;
+                string expectedChipHash;
+                using (SHA256 shaTest = SHA256.Create())
+                {
+                    byte[] dig = shaTest.ComputeHash(Encoding.UTF8.GetBytes(expectedHashMaterial));
+                    StringBuilder hsb = new StringBuilder(64);
+                    for (int hi = 0; hi < dig.Length; hi++) hsb.Append(dig[hi].ToString("x2", CultureInfo.InvariantCulture));
+                    expectedChipHash = hsb.ToString().Substring(0, 32);
+                }
+
+                bool komariMapOk = string.Equals(
+                    StateService.ResolveWorkloadCategory("24-ZN5 ~ Komari failed VT3 on core 4", "Phase4_DeepIsolated"),
+                    "yCruncher_Kizuna",
+                    StringComparison.Ordinal);
+
+                string syncTestRoot = Path.Combine(tempRoot, "v340_telemetry_sync");
+                string syncStateDir = Path.Combine(syncTestRoot, "state");
+                string syncProfilesDir = Path.Combine(syncTestRoot, "profiles");
+                Directory.CreateDirectory(syncStateDir);
+                Directory.CreateDirectory(syncProfilesDir);
+
+                string origUpdatedUtc = "2026-12-29T10:00:00.0000000Z";
+                string offlineStateJson =
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Overnight\",\"upgradedFromProfile\":\"Standard\"," +
+                    "\"startedUtc\":\"2026-12-29T02:00:00Z\",\"completedUtc\":\"2026-12-29T09:55:00Z\",\"updatedUtc\":\"" + origUpdatedUtc + "\"," +
+                    "\"safetyBufferCo\":2,\"simulated\":false," +
+                    "\"hardware\":{\"cpuName\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cpuid\":\"0x00B40F40\",\"archGeneration\":\"Zen5\",\"isX3d\":true,\"physicalCores\":2,\"logicalThreads\":4,\"ccds\":2,\"bclkMhz\":100.0,\"initialFmaxMhz\":5750,\"mbVendor\":\"ASUS\",\"mbName\":\"ROG CROSSHAIR X870E HERO C:\\\\Users\\\\Secret\\\\path\"}," +
+                    "\"pboEnvelope\":{\"selectedName\":\"Motherboard\",\"ppt\":200,\"tdc\":160,\"edc\":225,\"fmaxMhz\":5750}," +
+                    "\"soak\":{\"cleanSecondsElapsed\":21600}," +
+                    "\"siliconLottery\":{\"tier\":\"Gold Silicon\",\"percentile\":82,\"topPercent\":18,\"source\":\"offline-am5-prior\"}," +
+                    "\"crashHistory\":[{\"phase\":\"Phase4_DeepIsolated\",\"type\":\"CALC_ERROR\",\"reason\":\"24-ZN5 ~ Komari VT3 error\"}]," +
+                    "\"cores\":{\"0\":{\"logicalCore\":0,\"ccd\":0,\"cppcPerfRank\":220,\"roughLimit\":-34,\"perfKnee\":-32,\"deepIsolatedLimit\":-30,\"combinedLimit\":-30,\"finalRecommendedCo\":-28,\"hardCrashes\":0,\"softErrors\":1}," +
+                    "\"1\":{\"logicalCore\":1,\"ccd\":1,\"cppcPerfRank\":190,\"roughLimit\":-30,\"perfKnee\":-30,\"deepIsolatedLimit\":-28,\"combinedLimit\":-28,\"finalRecommendedCo\":-26,\"hardCrashes\":0,\"softErrors\":0}}}";
+                string syncStatePath = Path.Combine(syncStateDir, "state.json");
+                File.WriteAllText(syncStatePath, offlineStateJson, Encoding.UTF8);
+
+                IDictionary<string, object> syncRawState = StateService.ParseJsonObject(offlineStateJson);
+                Dictionary<string, object> syncPayload = StateService.BuildAnonymousTelemetryPayload(syncRawState, 100.0, testGuid);
+                string syncPayloadJson = StateService.CreateSerializer().Serialize(syncPayload);
+
+                bool payloadStructOk =
+                    string.Equals(StateService.GetString(syncPayload, "chipHash", string.Empty), expectedChipHash, StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetString(syncPayload, "appVersion", string.Empty), "3.4.0", StringComparison.Ordinal) &&
+                    StateService.GetString(syncPayload, "mbName", string.Empty).IndexOf("C:\\Users", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    syncPayloadJson.IndexOf(testGuid, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    syncPayloadJson.IndexOf("yCruncher_Kizuna", StringComparison.Ordinal) >= 0;
+
+                bool piiBlocksGuid = false;
+                bool piiBlocksPath = false;
+                try { StateService.AssertTelemetryPayloadHasNoPii("{\"x\":\"" + testGuid + "\"}", testGuid); } catch (InvalidOperationException) { piiBlocksGuid = true; }
+                try { StateService.AssertTelemetryPayloadHasNoPii("{\"x\":\"C:\\\\Users\\\\Alice\\\\secret.txt\"}", testGuid); } catch (InvalidOperationException) { piiBlocksPath = true; }
+
+                // Opted-out guard must not transmit
+                SiliconLotterySyncResult optedOutRes = StateService.SubmitSiliconLotteryTelemetry(syncRawState, 100.0, syncStateDir, null, "http://127.0.0.1:1/api/v1/telemetry");
+                bool optOutGuardOk = !optedOutRes.Ok && !optedOutRes.Sent && string.Equals(optedOutRes.Reason, "OptedOut", StringComparison.Ordinal);
+
+                // Enable opt-in consent and test simulated & non-completed guards + live loopback D1 sync
+                StateService.SaveTelemetryConsent(syncStateDir, true, "SelfTest");
+                Dictionary<string, object> simState = new Dictionary<string, object>(syncRawState);
+                simState["simulated"] = true;
+                SiliconLotterySyncResult simRes = StateService.SubmitSiliconLotteryTelemetry(simState, 100.0, syncStateDir, null, "http://127.0.0.1:1/api/v1/telemetry");
+                Dictionary<string, object> runState = new Dictionary<string, object>(syncRawState);
+                runState["status"] = "RUNNING";
+                SiliconLotterySyncResult runRes = StateService.SubmitSiliconLotteryTelemetry(runState, 100.0, syncStateDir, null, "http://127.0.0.1:1/api/v1/telemetry");
+                bool stateGuardsOk =
+                    !simRes.Sent && string.Equals(simRes.Reason, "SimulatedRun", StringComparison.Ordinal) &&
+                    !runRes.Sent && string.Equals(runRes.Reason, "NotCompleted", StringComparison.Ordinal);
+
+                // Save a matching .uvprofile.json so SubmitSiliconLotteryTelemetry updates BOTH state.json and profile file
+                string saveProfErr;
+                SavedProfileEntry syncProf = StateService.SaveCurrentAsNamedProfile(syncStateDir, syncProfilesDir, "9950X3D Overnight", "Sync test", 100.0, "sync-test-9950", out saveProfErr);
+                bool beforeNeedsSync = StateService.NeedsLiveSiliconLotterySync(StateService.LoadStateFile(syncStatePath));
+
+                bool liveSyncRoundtripOk = false;
+                string receivedRequestBody = string.Empty;
+                TcpListener mockD1Listener = new TcpListener(IPAddress.Loopback, 0);
+                mockD1Listener.Start();
+                int mockPort = ((IPEndPoint)mockD1Listener.LocalEndpoint).Port;
+                ManualResetEvent serverDone = new ManualResetEvent(false);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        using (TcpClient client = mockD1Listener.AcceptTcpClient())
+                        using (NetworkStream ns = client.GetStream())
+                        {
+                            client.ReceiveTimeout = 4000;
+                            byte[] buf = new byte[16384];
+                            int total = 0;
+                            int headerEnd = -1;
+                            int contentLen = 0;
+                            while (total < buf.Length)
+                            {
+                                int n = ns.Read(buf, total, buf.Length - total);
+                                if (n <= 0) break;
+                                total += n;
+                                string soFar = Encoding.UTF8.GetString(buf, 0, total);
+                                if (headerEnd < 0)
+                                {
+                                    int idx = soFar.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                    if (idx >= 0)
+                                    {
+                                        headerEnd = idx + 4;
+                                        string hdrs = soFar.Substring(0, idx);
+                                        string[] lines = hdrs.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+                                        for (int li = 0; li < lines.Length; li++)
+                                        {
+                                            if (lines[li].StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                int.TryParse(lines[li].Substring("Content-Length:".Length).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLen);
+                                            }
+                                        }
+                                    }
+                                }
+                                if (headerEnd >= 0 && total >= headerEnd + contentLen)
+                                {
+                                    receivedRequestBody = Encoding.UTF8.GetString(buf, headerEnd, Math.Max(0, total - headerEnd));
+                                    break;
+                                }
+                            }
+                            string respJson =
+                                "{\"ok\":true,\"siliconLottery\":{\"percentile\":94,\"topPercent\":6,\"tier\":\"Diamond Silicon\"," +
+                                "\"cohortLabel\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"cohortType\":\"exact_cpu\",\"liveSampleCount\":42," +
+                                "\"summary\":\"Top 6% among 42 verified chips.\"}}";
+                            byte[] respBodyBytes = Encoding.UTF8.GetBytes(respJson);
+                            string httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " +
+                                respBodyBytes.Length.ToString(CultureInfo.InvariantCulture) + "\r\nConnection: close\r\n\r\n";
+                            byte[] hdrBytes = Encoding.ASCII.GetBytes(httpResp);
+                            ns.Write(hdrBytes, 0, hdrBytes.Length);
+                            ns.Write(respBodyBytes, 0, respBodyBytes.Length);
+                            ns.Flush();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        try { mockD1Listener.Stop(); } catch { }
+                        serverDone.Set();
+                    }
+                });
+
+                string mockUrl = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/api/v1/telemetry", mockPort);
+                SiliconLotterySyncResult liveRes = StateService.SubmitSiliconLotteryTelemetry(
+                    syncRawState,
+                    100.0,
+                    syncStateDir,
+                    syncProf != null ? syncProf.FilePath : null,
+                    mockUrl);
+                serverDone.WaitOne(3000);
+                serverDone.Dispose();
+
+                UndervoltyState reloadedSyncState = StateService.LoadStateFile(syncStatePath);
+                string lastPayloadFile = Path.Combine(syncStateDir, "telemetry_last_payload.json");
+                IDictionary<string, object> reloadedProfDoc = (syncProf != null && File.Exists(syncProf.FilePath))
+                    ? StateService.ParseJsonObject(StateService.ReadTextShared(syncProf.FilePath))
+                    : null;
+                IDictionary<string, object> reloadedProfState = reloadedProfDoc != null ? StateService.GetDict(reloadedProfDoc, "state") : null;
+                IDictionary<string, object> reloadedProfSl = reloadedProfState != null ? StateService.GetDict(reloadedProfState, "siliconLottery") : null;
+
+                // Verify Hero Card 4 displays Live Global Cohort vs Offline AM5 Prior cleanly
+                bool heroLiveCohortOk = false;
+                bool heroOfflinePriorOk = false;
+                CpuIdentity liveHostForHero = StateService.GetLiveCpuIdentity();
+                int hcHero = Math.Max(2, liveHostForHero.PhysicalCores > 0 ? liveHostForHero.PhysicalCores : 6);
+                StringBuilder heroCoresSb = new StringBuilder();
+                for (int ci = 0; ci < hcHero; ci++)
+                {
+                    if (ci > 0) heroCoresSb.Append(',');
+                    heroCoresSb.AppendFormat(CultureInfo.InvariantCulture, "\"{0}\":{{\"logicalCore\":{0},\"ccd\":0,\"finalRecommendedCo\":-28}}", ci);
+                }
+                string heroLiveDir = Path.Combine(tempRoot, "v340_hero_live_cohort");
+                string heroOffDir = Path.Combine(tempRoot, "v340_hero_offline_prior");
+                Directory.CreateDirectory(heroLiveDir);
+                Directory.CreateDirectory(heroOffDir);
+                string heroCpuEsc = (liveHostForHero.CpuName ?? "AMD Ryzen AM5").Replace("\\", "\\\\").Replace("\"", "\\\"");
+                string heroCpuidEsc = (liveHostForHero.Cpuid ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"");
+                File.WriteAllText(
+                    Path.Combine(heroLiveDir, "state.json"),
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"hardware\":{\"cpuName\":\"" + heroCpuEsc + "\",\"cpuid\":\"" + heroCpuidEsc + "\",\"physicalCores\":" + hcHero + ",\"bclkMhz\":100.0}," +
+                    "\"siliconLottery\":{\"tier\":\"Diamond Silicon\",\"percentile\":94,\"topPercent\":6,\"sampleSize\":42,\"source\":\"live-d1-cohort\",\"telemetrySyncedUtc\":\"2026-12-29T10:05:00Z\"}," +
+                    "\"cores\":{" + heroCoresSb.ToString() + "}}",
+                    Encoding.UTF8);
+                File.WriteAllText(
+                    Path.Combine(heroOffDir, "state.json"),
+                    "{\"status\":\"COMPLETED\",\"profileName\":\"Standard\",\"hardware\":{\"cpuName\":\"" + heroCpuEsc + "\",\"cpuid\":\"" + heroCpuidEsc + "\",\"physicalCores\":" + hcHero + ",\"bclkMhz\":100.0}," +
+                    "\"siliconLottery\":{\"tier\":\"Gold Silicon\",\"percentile\":82,\"topPercent\":18,\"source\":\"offline-am5-prior\"}," +
+                    "\"cores\":{" + heroCoresSb.ToString() + "}}",
+                    Encoding.UTF8);
+                using (MainForm fLive = new MainForm(tempRoot, heroLiveDir, false, true))
+                {
+                    heroLiveCohortOk = (fLive.HeroProfileSubText ?? string.Empty).IndexOf("Live Global Cohort", StringComparison.Ordinal) >= 0;
+                }
+                using (MainForm fOff = new MainForm(tempRoot, heroOffDir, false, true))
+                {
+                    heroOfflinePriorOk = (fOff.HeroProfileSubText ?? string.Empty).IndexOf("Offline AM5 Prior", StringComparison.Ordinal) >= 0;
+                }
+
+                liveSyncRoundtripOk =
+                    liveRes.Ok &&
+                    liveRes.Sent &&
+                    liveRes.StateUpdated &&
+                    liveRes.ProfileUpdated &&
+                    File.Exists(lastPayloadFile) &&
+                    !string.IsNullOrEmpty(receivedRequestBody) &&
+                    receivedRequestBody.IndexOf("\"appVersion\":\"3.4.0\"", StringComparison.Ordinal) >= 0 &&
+                    beforeNeedsSync &&
+                    !StateService.NeedsLiveSiliconLotterySync(reloadedSyncState) &&
+                    string.Equals(reloadedSyncState.UpdatedUtc, origUpdatedUtc, StringComparison.Ordinal) &&
+                    string.Equals(reloadedSyncState.SiliconLottery.Source, "live-d1-cohort", StringComparison.Ordinal) &&
+                    reloadedSyncState.SiliconLottery.SampleSize.HasValue && reloadedSyncState.SiliconLottery.SampleSize.Value == 42 &&
+                    reloadedSyncState.SiliconLottery.Percentile.HasValue && Math.Abs(reloadedSyncState.SiliconLottery.Percentile.Value - 94.0) < 0.01 &&
+                    reloadedSyncState.SiliconLottery.TopPercent.HasValue && Math.Abs(reloadedSyncState.SiliconLottery.TopPercent.Value - 6.0) < 0.01 &&
+                    string.Equals(reloadedSyncState.SiliconLottery.Tier, "Diamond Silicon", StringComparison.Ordinal) &&
+                    !string.IsNullOrEmpty(reloadedSyncState.SiliconLottery.TelemetrySyncedUtc) &&
+                    reloadedProfDoc != null &&
+                    string.Equals(StateService.GetString(reloadedProfDoc, "lotteryTier", string.Empty), "Diamond Silicon", StringComparison.Ordinal) &&
+                    StateService.GetInt(reloadedProfDoc, "lotteryPercentile", 0) == 94 &&
+                    reloadedProfSl != null &&
+                    string.Equals(StateService.GetString(reloadedProfSl, "source", string.Empty), "live-d1-cohort", StringComparison.Ordinal);
+
+                check(
+                    string.Equals(chipHashA, chipHashB, StringComparison.Ordinal) &&
+                    string.Equals(chipHashA, expectedChipHash, StringComparison.Ordinal) &&
+                    komariMapOk &&
+                    payloadStructOk &&
+                    piiBlocksGuid &&
+                    piiBlocksPath &&
+                    optOutGuardOk &&
+                    stateGuardsOk &&
+                    liveSyncRoundtripOk &&
+                    heroLiveCohortOk &&
+                    heroOfflinePriorOk,
+                    "v340_native_silicon_lottery_telemetry_sync_pii_and_cohort_ui");
+
+                // 38. v3.4.0 UEFI Core Watchdog Timer (~2.68s) Callout on WizardBiosGuideControl (0/2/4 items) & Tab 3 Am5UnlocksControl
+                bool watchdogInvariantCountsOk =
+                    rep9950.Unlocks.Count == 5 &&
+                    rep9950.OnboardingSteps.Count == 4 &&
+                    rep9950.WatchdogBiosPath.IndexOf("Core Watchdog Timer", StringComparison.Ordinal) >= 0 &&
+                    rep9950.WatchdogBiosPath.IndexOf("2.68s", StringComparison.Ordinal) >= 0;
+
+                // Warm up WizardBiosGuideControl & Am5UnlocksControl before GDI delta check
+                using (WizardBiosGuideControl warmWz = new WizardBiosGuideControl())
+                using (Bitmap wbWz = new Bitmap(496, 434))
+                {
+                    warmWz.Size = new Size(496, 434);
+                    warmWz.SetReport(rep9950);
+                    warmWz.DrawToBitmap(wbWz, new Rectangle(0, 0, 496, 434));
+                }
+                using (Am5UnlocksControl warmUnl = new Am5UnlocksControl())
+                using (Bitmap wbUnl = new Bitmap(648, 534))
+                {
+                    warmUnl.Size = new Size(648, 534);
+                    warmUnl.SetReport(rep9950);
+                    warmUnl.DrawToBitmap(wbUnl, new Rectangle(0, 0, 648, 534));
+                }
+
+                uint gdiWdBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool wizardWdRenderOk = true;
+                int[] wdNeedCounts = new int[] { 0, 2, 4 };
+                for (int wi = 0; wi < wdNeedCounts.Length; wi++)
+                {
+                    HardwareAdvisorReport repCase = new HardwareAdvisorReport();
+                    repCase.MbVendor = "ASUS";
+                    repCase.BiosEntryKey = "Del or F2";
+                    repCase.BiosAdvancedHint = "Press F7 for Advanced Mode";
+                    repCase.BiosSaveKey = "F10";
+                    repCase.WatchdogBiosPath = rep9950.WatchdogBiosPath;
+                    repCase.WatchdogTimerTip = rep9950.WatchdogTimerTip;
+                    for (int si = 0; si < rep9950.OnboardingSteps.Count; si++)
+                    {
+                        OnboardingChecklistStep srcStep = rep9950.OnboardingSteps[si];
+                        OnboardingChecklistStep cloneStep = new OnboardingChecklistStep();
+                        cloneStep.StepNumber = srcStep.StepNumber;
+                        cloneStep.Id = srcStep.Id;
+                        cloneStep.Title = srcStep.Title;
+                        cloneStep.PlainTitle = srcStep.PlainTitle;
+                        cloneStep.NeedsBiosChange = (si < wdNeedCounts[wi]);
+                        cloneStep.BreadcrumbPills = srcStep.BreadcrumbPills;
+                        cloneStep.TargetValuePill = srcStep.TargetValuePill;
+                        repCase.OnboardingSteps.Add(cloneStep);
+                    }
+
+                    using (WizardBiosGuideControl wzCtrl = new WizardBiosGuideControl())
+                    using (Bitmap wzBmp = new Bitmap(496, 434))
+                    {
+                        wzCtrl.Size = new Size(496, 434);
+                        wzCtrl.SetReport(repCase);
+                        wzCtrl.DrawToBitmap(wzBmp, new Rectangle(0, 0, 496, 434));
+                        Rectangle wdBounds = wzCtrl.WatchdogCalloutBoundsForTest;
+                        string wdText = wzCtrl.WatchdogCalloutTextForTest;
+                        bool inBounds = !wdBounds.IsEmpty && wdBounds.Left >= 10 && wdBounds.Right <= 486 && wdBounds.Top >= 312 && wdBounds.Bottom <= 378;
+                        bool textOk = wdText.IndexOf("Core Watchdog Timer (~2.68s)", StringComparison.Ordinal) >= 0 &&
+                            wdText.IndexOf(rep9950.WatchdogBiosPath, StringComparison.Ordinal) >= 0 &&
+                            wdText.IndexOf("automatic clean reboots", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool hasPixels = HasDialogRenderedContent(wzBmp, 496, 434);
+                        if (!inBounds || !textOk || !hasPixels) wizardWdRenderOk = false;
+                    }
+                }
+
+                bool tab3WdRenderOk = false;
+                using (Am5UnlocksControl unlCtrl = new Am5UnlocksControl())
+                using (Bitmap unlBmp = new Bitmap(648, 534))
+                {
+                    unlCtrl.Size = new Size(648, 534);
+                    unlCtrl.SetReport(rep9950);
+                    unlCtrl.DrawToBitmap(unlBmp, new Rectangle(0, 0, 648, 534));
+                    Rectangle uBounds = unlCtrl.WatchdogCalloutBoundsForTest;
+                    string uText = unlCtrl.WatchdogCalloutTextForTest;
+                    tab3WdRenderOk =
+                        !uBounds.IsEmpty &&
+                        uBounds.Left >= 10 && uBounds.Right <= 638 &&
+                        uBounds.Top >= 450 && uBounds.Bottom <= 530 &&
+                        uText.IndexOf("Core Watchdog Timer (~2.68s)", StringComparison.Ordinal) >= 0 &&
+                        uText.IndexOf(rep9950.WatchdogBiosPath, StringComparison.Ordinal) >= 0 &&
+                        HasDialogRenderedContent(unlBmp, 648, 534);
+                }
+                uint gdiWdAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiWdDelta = (int)gdiWdAfter - (int)gdiWdBefore;
+
+                check(
+                    watchdogInvariantCountsOk &&
+                    wizardWdRenderOk &&
+                    tab3WdRenderOk &&
+                    gdiWdDelta <= 2,
+                    "v340_watchdog_callout_wizard_and_tab3_preserving_5_unlocks_4_checklist");
+
+                // 39. v3.4.0 Cross-Ecosystem .uvgpu.json USB-to-Windows Import Roundtrip (ImportUsbGpuProfiles & ImportUsbDriveProfiles)
+                string mockGpuUsbRoot = Path.Combine(tempRoot, "v340_mock_usb_gpu");
+                string mockGpuUsbProfDir = Path.Combine(mockGpuUsbRoot, "undervolty", "profiles");
+                string winGpuImportProfilesDir = Path.Combine(tempRoot, "v340_win_profiles");
+                Directory.CreateDirectory(mockGpuUsbProfDir);
+                Directory.CreateDirectory(winGpuImportProfilesDir);
+
+                string gpuUsbJson =
+                    "{\"schemaVersion\":1,\"id\":\"rtx5080-blackwell-quiet\",\"name\":\"RTX 5080 Quiet UV\"," +
+                    "\"savedUtc\":\"2026-12-29T12:00:00Z\",\"sourcePlatform\":\"UndervoltyUSB-Linux\"," +
+                    "\"gpuVendor\":\"NVIDIA\",\"gpuName\":\"NVIDIA GeForce RTX 5080\",\"pciDeviceId\":\"0x2C0210DE\"," +
+                    "\"driverVersion\":\"616.56\",\"method\":\"nvml_clock_offset_v1_locked_cap\"," +
+                    "\"coreClockOffsetMhz\":250,\"maxLockedClockMhz\":2800,\"targetVoltageMv\":925," +
+                    "\"memClockOffsetMhz\":500,\"powerLimitWatts\":320,\"powerLimitPct\":88.9," +
+                    "\"capabilities\":{\"nvmlClockOffsetV1Supported\":true,\"vfUndervoltSupported\":true}," +
+                    "\"baseline\":{\"coreClockMhz\":2700,\"powerDrawWatts\":360},\"tuned\":{\"coreClockMhz\":2800,\"powerDrawWatts\":295}," +
+                    "\"notes\":\"Crafted on USB from C:\\\\Users\\\\Leak\\\\secret.txt\"}";
+                File.WriteAllText(Path.Combine(mockGpuUsbProfDir, "rtx5080-blackwell-quiet.uvgpu.json"), gpuUsbJson, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(mockGpuUsbProfDir, "bad-schema.uvgpu.json"), "{\"schemaVersion\":99,\"id\":\"bad\"}", Encoding.UTF8);
+                File.WriteAllText(Path.Combine(mockGpuUsbProfDir, "usb-standard-9950.uvprofile.json"), goodUsbProfJson, Encoding.UTF8);
+
+                int importedGpuCount;
+                string usbDriveErr;
+                SavedProfileEntry usbCpuImp = StateService.ImportUsbDriveProfiles(mockGpuUsbRoot, winGpuImportProfilesDir, out importedGpuCount, out usbDriveErr);
+                string expectedGpuDest = Path.Combine(winGpuImportProfilesDir, "gpu", "rtx5080-blackwell-quiet.uvgpu.json");
+                IDictionary<string, object> impGpuDoc = File.Exists(expectedGpuDest)
+                    ? StateService.ParseJsonObject(StateService.ReadTextShared(expectedGpuDest))
+                    : null;
+
+                check(
+                    usbCpuImp != null &&
+                    importedGpuCount == 1 &&
+                    impGpuDoc != null &&
+                    StateService.GetInt(impGpuDoc, "schemaVersion", 0) == 1 &&
+                    string.Equals(StateService.GetString(impGpuDoc, "gpuName", string.Empty), "NVIDIA GeForce RTX 5080", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetString(impGpuDoc, "pciDeviceId", string.Empty), "0x2C0210DE", StringComparison.Ordinal) &&
+                    string.Equals(StateService.GetString(impGpuDoc, "method", string.Empty), "nvml_clock_offset_v1_locked_cap", StringComparison.Ordinal) &&
+                    StateService.GetInt(impGpuDoc, "coreClockOffsetMhz", 0) == 250 &&
+                    StateService.GetInt(impGpuDoc, "maxLockedClockMhz", 0) == 2800 &&
+                    StateService.GetInt(impGpuDoc, "memClockOffsetMhz", 0) == 500 &&
+                    Math.Abs(StateService.GetDouble(impGpuDoc, "powerLimitWatts", 0.0) - 320.0) < 0.05 &&
+                    StateService.GetString(impGpuDoc, "notes", string.Empty).IndexOf("C:\\Users", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !File.Exists(Path.Combine(winGpuImportProfilesDir, "gpu", "bad-schema.uvgpu.json")),
+                    "v340_usb_uvgpu_json_import_roundtrip");
             }
             catch (Exception ex)
             {

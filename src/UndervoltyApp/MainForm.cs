@@ -98,6 +98,9 @@ namespace Undervolty.App
         private ulong _lastUsbScanTick;
         private bool _usbBannerTestOverride;
         private bool _usbBannerActive;
+        private readonly object _telemetrySyncLock = new object();
+        private readonly HashSet<string> _telemetrySubmittedKeys = new HashSet<string>(StringComparer.Ordinal);
+        private int _telemetrySyncInFlight;
 
         // 3-Step First-Run Wizard & Tab containers
         private DoubleBufferedPanel _onboardingPanel;
@@ -278,6 +281,16 @@ namespace Undervolty.App
         public string HeroProfileSubText
         {
             get { return _heroProfile != null ? _heroProfile.SubText : string.Empty; }
+        }
+
+        internal WizardBiosGuideControl WizardBiosGuideForTest
+        {
+            get { return _wizardBiosGuide; }
+        }
+
+        internal Am5UnlocksControl Am5UnlocksForTest
+        {
+            get { return _am5UnlocksControl; }
         }
 
         public bool IsResumeInterruptedSelected
@@ -6294,6 +6307,7 @@ namespace Undervolty.App
 
             BindSnapshotToUi();
             TriggerUsbDriveScanAsync();
+            TryAutoSyncLoadedStateSiliconLotteryAsync();
 
             EventHandler<AppSnapshot> handler = SnapshotRefreshed;
             if (handler != null)
@@ -6767,7 +6781,34 @@ namespace Undervolty.App
                 }
                 else if (!string.IsNullOrEmpty(st.SiliconLottery.Tier) && st.SiliconLottery.TopPercent.HasValue)
                 {
-                    _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
+                    bool isLiveCohort = string.Equals(st.SiliconLottery.Source, "live-d1-cohort", StringComparison.OrdinalIgnoreCase) ||
+                        !string.IsNullOrEmpty(st.SiliconLottery.TelemetrySyncedUtc);
+                    bool isOfflinePrior = string.Equals(st.SiliconLottery.Source, "offline-am5-prior", StringComparison.OrdinalIgnoreCase);
+                    string shortTier = st.SiliconLottery.Tier.Replace(" Silicon", string.Empty);
+                    if (isLiveCohort)
+                    {
+                        string cohortTag = (st.SiliconLottery.SampleSize.HasValue && st.SiliconLottery.SampleSize.Value > 0)
+                            ? string.Format(CultureInfo.InvariantCulture, "Live Global Cohort ({0})", st.SiliconLottery.SampleSize.Value)
+                            : "Live Global Cohort";
+                        _heroProfile.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0} • Top {1:F0}% • {2}",
+                            shortTier,
+                            st.SiliconLottery.TopPercent.Value,
+                            cohortTag);
+                    }
+                    else if (isOfflinePrior)
+                    {
+                        _heroProfile.SubText = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0} • Top {1:F0}% • Offline AM5 Prior",
+                            shortTier,
+                            st.SiliconLottery.TopPercent.Value);
+                    }
+                    else
+                    {
+                        _heroProfile.SubText = string.Format(CultureInfo.InvariantCulture, "{0} • Top {1:F0}% • {2:F2}h soak", st.SiliconLottery.Tier, st.SiliconLottery.TopPercent.Value, st.SoakHours);
+                    }
                 }
                 else if (st.HasState)
                 {
@@ -8095,10 +8136,15 @@ namespace Undervolty.App
                     RefreshData(false);
                     SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Saved '{0}' locally — syncing to Cloud Vault...", saved.Name), DarkTheme.AccentCyan);
                     SyncSingleProfileToCloudAsync(saved);
+                    TriggerSiliconLotterySyncAsync(saved.RawState, saved.BclkMhz, _snapshot.StateDir, saved.FilePath, !optedIn);
                 }
                 else
                 {
                     RefreshData(false);
+                    if (optedIn)
+                    {
+                        TriggerSiliconLotterySyncAsync(saved.RawState, saved.BclkMhz, _snapshot.StateDir, saved.FilePath, false);
+                    }
                     SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Saved '{0}' to local Profile Vault.", saved.Name), DarkTheme.AccentGreen);
                 }
             }
@@ -8191,6 +8237,20 @@ namespace Undervolty.App
                     return;
                 }
 
+                if (dlg.SelectedPath.EndsWith(".uvgpu.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    GpuProfileImportResult gpuOnly = StateService.ImportUsbGpuProfiles(dlg.SelectedPath, _snapshot.ProfilesDir);
+                    if (gpuOnly != null && gpuOnly.ImportedCount > 0)
+                    {
+                        SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Imported {0} GPU profile(s) into profiles\\gpu.", gpuOnly.ImportedCount), DarkTheme.AccentGreen);
+                    }
+                    else
+                    {
+                        SetVaultStatus("Could not import selected .uvgpu.json profile.", DarkTheme.AccentRed);
+                    }
+                    return;
+                }
+
                 string err;
                 SavedProfileEntry imported = StateService.ImportProfileFromFileOrFolder(
                     dlg.SelectedPath,
@@ -8198,13 +8258,30 @@ namespace Undervolty.App
                     null,
                     out err);
 
+                GpuProfileImportResult sideGpu = null;
+                if (Directory.Exists(dlg.SelectedPath))
+                {
+                    sideGpu = StateService.ImportUsbGpuProfiles(dlg.SelectedPath, _snapshot.ProfilesDir);
+                }
+
                 if (imported == null)
                 {
+                    if (sideGpu != null && sideGpu.ImportedCount > 0)
+                    {
+                        SetVaultStatus(string.Format(CultureInfo.InvariantCulture, "Imported {0} GPU profile(s) into profiles\\gpu.", sideGpu.ImportedCount), DarkTheme.AccentGreen);
+                        return;
+                    }
                     SetVaultStatus(string.IsNullOrEmpty(err) ? "Import failed." : err, DarkTheme.AccentRed);
                     return;
                 }
 
                 FinishImportedProfile(imported, "file/folder", false);
+                if (sideGpu != null && sideGpu.ImportedCount > 0)
+                {
+                    SetVaultStatus(
+                        string.Format(CultureInfo.InvariantCulture, "Imported '{0}' + {1} GPU profile(s) into Profile Vault.", imported.Name, sideGpu.ImportedCount),
+                        DarkTheme.AccentGreen);
+                }
             }
         }
 
@@ -8291,6 +8368,7 @@ namespace Undervolty.App
         private void FinishImportedProfile(SavedProfileEntry imported, string sourceLabel, bool fromTransferCode)
         {
             if (imported == null || _snapshot == null) return;
+            TriggerSiliconLotterySyncAsync(imported.RawState, imported.BclkMhz, _snapshot.StateDir, imported.FilePath, false);
             bool wasFresh = !_snapshot.State.HasState;
             if (wasFresh && imported.MatchesLiveCpu && !fromTransferCode)
             {
@@ -8527,7 +8605,29 @@ namespace Undervolty.App
             try
             {
                 StateService.SaveTelemetryConsent(_snapshot.StateDir, next, "TrayApp_CloudVault");
+                if (next)
+                {
+                    lock (_telemetrySyncLock)
+                    {
+                        _telemetrySubmittedKeys.Clear();
+                    }
+                }
                 RefreshData(false);
+                if (next)
+                {
+                    TryAutoSyncLoadedStateSiliconLotteryAsync();
+                    if (_snapshot.SavedProfiles != null)
+                    {
+                        for (int i = 0; i < _snapshot.SavedProfiles.Count; i++)
+                        {
+                            SavedProfileEntry sp = _snapshot.SavedProfiles[i];
+                            if (sp != null && sp.MatchesLiveCpu && sp.RawState != null)
+                            {
+                                TriggerSiliconLotterySyncAsync(sp.RawState, sp.BclkMhz, _snapshot.StateDir, sp.FilePath, false);
+                            }
+                        }
+                    }
+                }
                 if (next && !IsExpertMode() && !_cloudBusy)
                 {
                     int unsynced = 0;
@@ -9313,6 +9413,10 @@ namespace Undervolty.App
                 return;
             }
 
+            string usbGpuScanRoot = !string.IsNullOrEmpty(cand.UsbDataRoot) ? cand.UsbDataRoot : cand.DriveRoot;
+            GpuProfileImportResult gpuRes = StateService.ImportUsbGpuProfiles(usbGpuScanRoot, _snapshot.ProfilesDir);
+            int importedGpuCount = gpuRes != null ? gpuRes.ImportedCount : 0;
+
             StateService.MarkUsbTuneHandled(_snapshot.StateDir, cand.FingerprintKey);
             _detectedUsbTune = null;
             _usbBannerTestOverride = false;
@@ -9330,6 +9434,7 @@ namespace Undervolty.App
             if (!actOk)
             {
                 UpdateTransientBannerLayout();
+                TriggerSiliconLotterySyncAsync(imported.RawState, imported.BclkMhz, _snapshot.StateDir, imported.FilePath, false);
                 SetStatusMessage("Imported to Profiles, but activation failed: " + (string.IsNullOrEmpty(err) ? "Unknown error." : err), DarkTheme.AccentAmber);
                 return;
             }
@@ -9337,12 +9442,150 @@ namespace Undervolty.App
             RefreshData(true);
             SelectTab(0);
             UpdateTransientBannerLayout();
-            SetStatusMessage("Imported Undervolty USB tune — applying to live CPU...", DarkTheme.AccentGreen);
+            TriggerSiliconLotterySyncAsync(imported.RawState, imported.BclkMhz, _snapshot.StateDir, imported.FilePath, false);
+            string usbStatus = importedGpuCount > 0
+                ? string.Format(CultureInfo.InvariantCulture, "Imported Undervolty USB tune + {0} GPU profile(s) — applying to live CPU...", importedGpuCount)
+                : "Imported Undervolty USB tune — applying to live CPU...";
+            SetStatusMessage(usbStatus, DarkTheme.AccentGreen);
             if (IsHandleCreated && Visible)
             {
                 NativeMethods.ForceRedrawTree(Handle, true);
             }
             OnApplyCurveClicked(this, EventArgs.Empty);
+        }
+
+        private string BuildTelemetrySyncSessionKey(IDictionary<string, object> rawState, double bclkOverride, string profileFilePath)
+        {
+            if (rawState == null) return string.Empty;
+            IDictionary<string, object> hw = StateService.GetDict(rawState, "hardware");
+            string cpuid = hw != null ? StateService.GetString(hw, "cpuid", string.Empty) : string.Empty;
+            string prof = StateService.GetString(rawState, "profileName", "Standard");
+            string comp = StateService.GetString(rawState, "completedUtc", StateService.GetString(rawState, "updatedUtc", string.Empty));
+            double b = (bclkOverride >= 90.0 && bclkOverride <= 135.0) ? Math.Round(bclkOverride, 2) : 100.0;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1}|{2}|{3:F2}|{4}",
+                cpuid,
+                prof,
+                comp,
+                b,
+                profileFilePath ?? string.Empty);
+        }
+
+        private void TryAutoSyncLoadedStateSiliconLotteryAsync()
+        {
+            if (_allowSampleFallback || !string.IsNullOrEmpty(_stateDirOverride)) return;
+            if (_snapshot == null || _snapshot.State == null) return;
+            if (_snapshot.TelemetryConsent == null || !_snapshot.TelemetryConsent.OptedIn) return;
+            if (_snapshot.CpuMatch != null && !_snapshot.CpuMatch.Matches) return;
+            if (!StateService.NeedsLiveSiliconLotterySync(_snapshot.State)) return;
+
+            string stateDir = _snapshot.StateDir;
+            double bclk = _snapshot.State.Hardware != null ? _snapshot.State.Hardware.BclkMhz : 100.0;
+            string sessionKey = string.Format(
+                CultureInfo.InvariantCulture,
+                "state|{0}|{1}|{2}|{3:F2}",
+                _snapshot.State.Hardware != null ? (_snapshot.State.Hardware.Cpuid ?? string.Empty) : string.Empty,
+                _snapshot.State.ProfileName ?? string.Empty,
+                _snapshot.State.CompletedUtc ?? _snapshot.State.UpdatedUtc ?? string.Empty,
+                bclk);
+
+            lock (_telemetrySyncLock)
+            {
+                if (_telemetrySubmittedKeys.Contains(sessionKey))
+                {
+                    return;
+                }
+                _telemetrySubmittedKeys.Add(sessionKey);
+            }
+
+            if (Interlocked.CompareExchange(ref _telemetrySyncInFlight, 1, 0) != 0)
+            {
+                lock (_telemetrySyncLock)
+                {
+                    _telemetrySubmittedKeys.Remove(sessionKey);
+                }
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string statePath = Path.Combine(stateDir, "state.json");
+                    IDictionary<string, object> rawState = StateService.ParseJsonObject(StateService.ReadTextShared(statePath));
+                    if (rawState == null) return;
+                    SiliconLotterySyncResult res = StateService.SubmitSiliconLotteryTelemetry(rawState, bclk, stateDir, null);
+                    if (res != null && res.Ok && (res.StateUpdated || res.ProfileUpdated))
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                if (!IsDisposed) RefreshData(false);
+                            });
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _telemetrySyncInFlight, 0);
+                }
+            });
+        }
+
+        private void TriggerSiliconLotterySyncAsync(
+            IDictionary<string, object> rawState,
+            double bclkOverride,
+            string stateDir,
+            string profileFilePath,
+            bool forceRetry)
+        {
+            if (_allowSampleFallback || !string.IsNullOrEmpty(_stateDirOverride)) return;
+            if (_snapshot == null || _snapshot.TelemetryConsent == null || !_snapshot.TelemetryConsent.OptedIn) return;
+            if (rawState == null || string.IsNullOrEmpty(stateDir)) return;
+            if (StateService.GetBool(rawState, "simulated", false)) return;
+            if (!string.Equals(StateService.GetString(rawState, "status", string.Empty), "COMPLETED", StringComparison.OrdinalIgnoreCase)) return;
+
+            string key = BuildTelemetrySyncSessionKey(rawState, bclkOverride, profileFilePath);
+            if (string.IsNullOrEmpty(key)) return;
+
+            lock (_telemetrySyncLock)
+            {
+                if (forceRetry)
+                {
+                    _telemetrySubmittedKeys.Remove(key);
+                }
+                if (_telemetrySubmittedKeys.Contains(key))
+                {
+                    return;
+                }
+                _telemetrySubmittedKeys.Add(key);
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    SiliconLotterySyncResult res = StateService.SubmitSiliconLotteryTelemetry(rawState, bclkOverride, stateDir, profileFilePath);
+                    if (res != null && res.Ok && (res.StateUpdated || res.ProfileUpdated))
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                if (!IsDisposed) RefreshData(false);
+                            });
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            });
         }
 
         private void OnInstallToPcClicked(object sender, EventArgs e)
