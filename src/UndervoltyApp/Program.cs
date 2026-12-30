@@ -20,6 +20,17 @@ namespace Undervolty.App
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--logon-check", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return StateService.RunSilentLogonCheck(StateService.ResolveRepoRoot());
+                    }
+                }
+            }
+
             NativeMethods.EnablePerMonitorV2Dpi();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

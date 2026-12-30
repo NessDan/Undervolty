@@ -117,6 +117,56 @@ if ($needsAdmin -and (-not $isAdmin)) {
     throw "Install-BootOverclock.ps1 ($($PSCmdlet.ParameterSetName)) requires Administrator privileges."
 }
 
+function Resolve-UndervoltyGuiExePath {
+    param([Parameter(Mandatory)][string]$RootPath)
+    foreach ($cand in @(
+        (Join-Path $RootPath 'bin\Undervolty\Undervolty.exe'),
+        (Join-Path $RootPath 'src\UndervoltyApp\bin\Release\net48\Undervolty.exe')
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -Path $cand)) {
+            return $cand
+        }
+    }
+    return ''
+}
+
+function Repair-LegacyUndervoltyUiTask {
+    param(
+        [Parameter(Mandatory)][string]$RootPath,
+        [switch]$Quiet
+    )
+    try {
+        $uiTask = Get-ScheduledTask -TaskName 'Undervolty-UI' -ErrorAction SilentlyContinue
+        if ($null -eq $uiTask) { return $false }
+
+        $usesConsolePwsh = $false
+        foreach ($act in @($uiTask.Actions)) {
+            $execStr = ([string](Get-Prop $act 'Execute' '')).Trim().Trim('"')
+            if ($execStr -imatch '(^|[\\/])(pwsh|powershell)(\.exe)?$') {
+                $usesConsolePwsh = $true
+                break
+            }
+        }
+        if (-not $usesConsolePwsh) { return $false }
+
+        $guiExe = Resolve-UndervoltyGuiExePath -RootPath $RootPath
+        if ([string]::IsNullOrWhiteSpace($guiExe)) { return $false }
+
+        $quotedGuiExe = if ($guiExe -match '\s' -and $guiExe -notmatch '^"') { "`"$guiExe`"" } else { $guiExe }
+        $newAction = New-ScheduledTaskAction -Execute $quotedGuiExe `
+            -Argument '--logon-check' `
+            -WorkingDirectory $RootPath
+        Set-ScheduledTask -TaskName $uiTask.TaskName -TaskPath $uiTask.TaskPath -Action $newAction -ErrorAction Stop | Out-Null
+        if (-not $Quiet) {
+            Write-Host "[OK] Migrated Scheduled Task 'Undervolty-UI' from pwsh.exe to silent GUI '$guiExe --logon-check' (zero logon console flash)." -ForegroundColor Green
+        }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Read-BootAutoApplyMeta {
     param([Parameter(Mandatory)][string]$Path)
     return (Read-JsonShared -Path $Path)
@@ -1200,6 +1250,11 @@ exit 0
     $parent = Split-Path -Path $TargetWrapperPath -Parent
     if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
     Set-Content -Path $TargetWrapperPath -Value $wrapperContent -Encoding utf8NoBOM
+}
+
+# Self-heal legacy console-flashing Undervolty-UI scheduled task whenever running elevated outside temp test sandboxes
+if ($isAdmin -and [string]::IsNullOrWhiteSpace($RuntimeRootOverride) -and $PSCmdlet.ParameterSetName -ne 'Status') {
+    [void](Repair-LegacyUndervoltyUiTask -RootPath $repoRoot -Quiet:$Json)
 }
 
 # ==============================================================================

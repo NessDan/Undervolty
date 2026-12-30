@@ -582,12 +582,30 @@ if (-not $SkipStartupTask) {
     }
 
     # Interactive user-session logon task so logging back in after a crash reboot automatically opens the Live Web Dashboard!
+    # Prefer GUI-subsystem Undervolty.exe --logon-check (0.00 ms console flash) over console-subsystem pwsh.exe.
+    $uiGuiExe = ''
+    foreach ($uiCand in @(
+        (Join-Path $root 'bin\Undervolty\Undervolty.exe'),
+        (Join-Path $root 'src\UndervoltyApp\bin\Release\net48\Undervolty.exe')
+    )) {
+        if (Test-Path -Path $uiCand) { $uiGuiExe = $uiCand; break }
+    }
     $uiScript = Join-Path $root 'scripts\Open-DashboardOnLogon.ps1'
-    if (Test-Path -Path $uiScript) {
+    if ((-not [string]::IsNullOrWhiteSpace($uiGuiExe)) -or (Test-Path -Path $uiScript)) {
         try {
-            $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
-                -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
-                -WorkingDirectory $root
+            if (-not [string]::IsNullOrWhiteSpace($uiGuiExe)) {
+                $quotedUiGui = if ($uiGuiExe -match '\s' -and $uiGuiExe -notmatch '^"') { "`"$uiGuiExe`"" } else { $uiGuiExe }
+                $uiAction = New-ScheduledTaskAction -Execute $quotedUiGui `
+                    -Argument '--logon-check' `
+                    -WorkingDirectory $root
+                $uiModeDesc = 'silent GUI --logon-check, zero console flash'
+            }
+            else {
+                $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
+                    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
+                    -WorkingDirectory $root
+                $uiModeDesc = 'pwsh fallback'
+            }
             $uiTrigger = New-ScheduledTaskTrigger -AtLogOn
             $uiTrigger.Delay = 'PT4S'
             $uiPrincipal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
@@ -595,7 +613,7 @@ if (-not $SkipStartupTask) {
                 -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -RestartCount 0 -MultipleInstances IgnoreNew
             Register-ScheduledTask -TaskName 'Undervolty-UI' -Action $uiAction `
                 -Trigger $uiTrigger -Principal $uiPrincipal -Settings $uiSettings -Force | Out-Null
-            Write-Host "[OK] Registered 'Undervolty-UI' desktop logon dashboard opener (shows live progress automatically after reboots)." -ForegroundColor Green
+            Write-Host "[OK] Registered 'Undervolty-UI' desktop logon dashboard opener ($uiModeDesc)." -ForegroundColor Green
         }
         catch {
             Write-Warning "Could not register optional Undervolty-UI logon notifier: $($_.Exception.Message)"

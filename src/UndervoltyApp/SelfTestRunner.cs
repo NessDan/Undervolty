@@ -4142,6 +4142,71 @@ namespace Undervolty.App
                     parsedAllCore.TotalHardCrashes == 1 &&
                     parsedAllCore.AllCoreHardCrashes == 1,
                     "core_aware_profile_estimates_deepen_discount_and_allcore_crash_parse");
+
+                // 36. v3.4.0 Silent --logon-check decision matrix (0 ms GUI-subsystem logon notifier parity with Open-DashboardOnLogon.ps1)
+                string logonCheckRoot = Path.Combine(tempRoot, "v340_logon_check");
+                string logonCheckStateDir = Path.Combine(logonCheckRoot, "state");
+                string logonCheckStateFile = Path.Combine(logonCheckStateDir, "state.json");
+                string logonShownFile = Path.Combine(logonCheckStateDir, "last_logon_shown.txt");
+                string logonOpenedFile = Path.Combine(logonCheckStateDir, "last_completion_opened.txt");
+                Directory.CreateDirectory(logonCheckStateDir);
+
+                string decNoState = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                StateService.WriteTextAtomic(logonCheckStateFile, "{invalid json");
+                string decInvalidState = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                string freshUtcIso = DateTime.UtcNow.AddMinutes(-5).ToString("O", CultureInfo.InvariantCulture);
+                string staleUtcIso = DateTime.UtcNow.AddHours(-30).ToString("O", CultureInfo.InvariantCulture);
+
+                StateService.WriteTextAtomic(
+                    logonCheckStateFile,
+                    "{\"status\":\"RUNNING\",\"updatedUtc\":\"" + freshUtcIso + "\"}");
+                string decRunning = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, true);
+
+                StateService.WriteTextAtomic(
+                    logonCheckStateFile,
+                    "{\"status\":\"PAUSED\",\"pauseReason\":\"USER_LOGGED_IN\",\"updatedUtc\":\"" + freshUtcIso + "\"}");
+                string decPausedOnLogon = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, true);
+
+                StateService.WriteTextAtomic(
+                    logonCheckStateFile,
+                    "{\"status\":\"COMPLETED\",\"updatedUtc\":\"" + freshUtcIso + "\",\"completedUtc\":\"" + freshUtcIso + "\"}");
+                string decCompletedTray = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, true);
+                string decCompletedNoTray = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                StateService.WriteTextAtomic(logonShownFile, freshUtcIso);
+                string decAlreadyShown = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                File.Delete(logonShownFile);
+                StateService.WriteTextAtomic(logonOpenedFile, freshUtcIso);
+                string decAlreadyOpened = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                File.Delete(logonOpenedFile);
+                StateService.WriteTextAtomic(
+                    logonCheckStateFile,
+                    "{\"status\":\"COMPLETED\",\"updatedUtc\":\"" + staleUtcIso + "\",\"completedUtc\":\"" + staleUtcIso + "\"}");
+                string decStaleIdle = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                StateService.WriteTextAtomic(
+                    logonCheckStateFile,
+                    "{\"status\":\"ABORTED_THERMAL\",\"updatedUtc\":\"" + freshUtcIso + "\"}");
+                string decAbortedTray = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, true);
+                string decAbortedNoTray = StateService.EvaluateLogonNotifierDecision(logonCheckRoot, false);
+
+                check(
+                    string.Equals(decNoState, "SKIP_NO_STATE", StringComparison.Ordinal) &&
+                    string.Equals(decInvalidState, "SKIP_INVALID_STATE", StringComparison.Ordinal) &&
+                    string.Equals(decRunning, "OPEN_RUNNING", StringComparison.Ordinal) &&
+                    string.Equals(decPausedOnLogon, "OPEN_PAUSED_ON_LOGON", StringComparison.Ordinal) &&
+                    string.Equals(decCompletedTray, "SKIP_TRAY_APP_HANDLES_UI", StringComparison.Ordinal) &&
+                    string.Equals(decCompletedNoTray, "OPEN_FINISHED_ONCE", StringComparison.Ordinal) &&
+                    string.Equals(decAlreadyShown, "SKIP_IDLE", StringComparison.Ordinal) &&
+                    string.Equals(decAlreadyOpened, "SKIP_IDLE", StringComparison.Ordinal) &&
+                    string.Equals(decStaleIdle, "SKIP_IDLE", StringComparison.Ordinal) &&
+                    string.Equals(decAbortedTray, "SKIP_TRAY_APP_HANDLES_UI", StringComparison.Ordinal) &&
+                    string.Equals(decAbortedNoTray, "OPEN_FINISHED_ONCE", StringComparison.Ordinal),
+                    "v340_silent_logon_check_decision");
             }
             catch (Exception ex)
             {

@@ -2815,6 +2815,273 @@ namespace Undervolty.App
             return true;
         }
 
+        public static bool IsUserTrayStartupRegistered()
+        {
+            try
+            {
+                bool approvedEnabled = true;
+                using (RegistryKey appKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRegKeyPath, false))
+                {
+                    if (appKey != null)
+                    {
+                        byte[] raw = appKey.GetValue(RunValueName) as byte[];
+                        approvedEnabled = IsStartupApprovedEnabled(raw);
+                    }
+                }
+                if (!approvedEnabled)
+                {
+                    return false;
+                }
+
+                using (RegistryKey runKey = Registry.CurrentUser.OpenSubKey(RunRegKeyPath, false))
+                {
+                    if (runKey != null)
+                    {
+                        string val = runKey.GetValue(RunValueName) as string;
+                        if (!string.IsNullOrEmpty(val))
+                        {
+                            string trimmed = val.Trim();
+                            string exeCandidate = string.Empty;
+                            if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+                            {
+                                int endQuote = trimmed.IndexOf('"', 1);
+                                if (endQuote > 1)
+                                {
+                                    exeCandidate = trimmed.Substring(1, endQuote - 1);
+                                }
+                            }
+                            else
+                            {
+                                int spaceIdx = trimmed.IndexOfAny(new char[] { ' ', '\t' });
+                                exeCandidate = spaceIdx > 0 ? trimmed.Substring(0, spaceIdx) : trimmed;
+                            }
+                            if (!string.IsNullOrEmpty(exeCandidate) && File.Exists(exeCandidate))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static bool IsTrayInstanceRunning()
+        {
+            try
+            {
+                Mutex existing;
+                if (Mutex.TryOpenExisting(@"Local\UndervoltyTrayAppMutex", out existing))
+                {
+                    using (existing)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                Process current = Process.GetCurrentProcess();
+                int myPid = current.Id;
+                int mySession = current.SessionId;
+                Process[] procs = Process.GetProcessesByName("Undervolty");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    using (Process p = procs[i])
+                    {
+                        try
+                        {
+                            if (p.Id != myPid && p.SessionId == mySession)
+                            {
+                                return true;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        private static bool LogonMarkerMatchesTimestamp(
+            string savedText,
+            string canonicalIso,
+            string rawIso,
+            bool hasCanonicalDt,
+            DateTime canonicalDt)
+        {
+            if (string.IsNullOrEmpty(savedText)) return false;
+            string trimmed = savedText.Trim();
+            if (string.IsNullOrEmpty(trimmed)) return false;
+            if (string.IsNullOrEmpty(canonicalIso) && string.IsNullOrEmpty(rawIso)) return false;
+
+            if (!string.IsNullOrEmpty(canonicalIso) &&
+                string.Equals(trimmed, canonicalIso.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(rawIso) &&
+                string.Equals(trimmed, rawIso.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            DateTime savedDt;
+            if (hasCanonicalDt && TryParseUtcTimestamp(trimmed, out savedDt))
+            {
+                return Math.Abs((canonicalDt - savedDt).TotalSeconds) <= 1.5;
+            }
+            return false;
+        }
+
+        public static string EvaluateLogonNotifierDecision(string dataRoot, bool trayHandlesUi)
+        {
+            if (string.IsNullOrEmpty(dataRoot))
+            {
+                return "SKIP_NO_STATE";
+            }
+
+            string stateDir = Path.Combine(dataRoot, "state");
+            string statePath = Path.Combine(stateDir, "state.json");
+            if (!File.Exists(statePath))
+            {
+                return "SKIP_NO_STATE";
+            }
+
+            IDictionary<string, object> state = ParseJsonObject(ReadTextShared(statePath));
+            if (state == null)
+            {
+                return "SKIP_INVALID_STATE";
+            }
+
+            string status = GetString(state, "status", string.Empty).Trim();
+            string updatedRaw = GetString(state, "updatedUtc", string.Empty).Trim();
+            if (string.IsNullOrEmpty(updatedRaw))
+            {
+                updatedRaw = GetString(state, "completedUtc", string.Empty).Trim();
+            }
+
+            DateTime updatedUtcDt;
+            bool hasUpdatedDt = TryParseUtcTimestamp(updatedRaw, out updatedUtcDt);
+            string updatedUtcStr = hasUpdatedDt
+                ? updatedUtcDt.ToString("O", CultureInfo.InvariantCulture)
+                : updatedRaw;
+            double ageHours = hasUpdatedDt ? (DateTime.UtcNow - updatedUtcDt).TotalHours : 999.0;
+
+            string completedRaw = GetString(state, "completedUtc", string.Empty).Trim();
+            if (string.IsNullOrEmpty(completedRaw))
+            {
+                completedRaw = updatedRaw;
+            }
+            DateTime completedDt;
+            bool hasCompletedDt = TryParseUtcTimestamp(completedRaw, out completedDt);
+            string completedMarker = hasCompletedDt
+                ? completedDt.ToString("O", CultureInfo.InvariantCulture)
+                : completedRaw;
+
+            string shownFile = Path.Combine(stateDir, "last_logon_shown.txt");
+            string lastShown = (ReadTextShared(shownFile) ?? string.Empty).Trim();
+            string openedFile = Path.Combine(stateDir, "last_completion_opened.txt");
+            string lastOpened = (ReadTextShared(openedFile) ?? string.Empty).Trim();
+
+            bool alreadyShown =
+                LogonMarkerMatchesTimestamp(lastShown, updatedUtcStr, updatedRaw, hasUpdatedDt, updatedUtcDt) ||
+                LogonMarkerMatchesTimestamp(lastOpened, completedMarker, completedRaw, hasCompletedDt, completedDt);
+
+            string pauseReason = GetString(state, "pauseReason", string.Empty).Trim();
+            if (string.Equals(status, "RUNNING", StringComparison.OrdinalIgnoreCase) && ageHours <= 24.0)
+            {
+                return "OPEN_RUNNING";
+            }
+            if (string.Equals(status, "PAUSED", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(pauseReason, "USER_LOGGED_IN", StringComparison.OrdinalIgnoreCase) &&
+                ageHours <= 24.0 &&
+                !alreadyShown)
+            {
+                return "OPEN_PAUSED_ON_LOGON";
+            }
+
+            bool isFinished =
+                string.Equals(status, "COMPLETED", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("ABORTED", StringComparison.OrdinalIgnoreCase);
+            if (isFinished && ageHours <= 24.0 && !alreadyShown)
+            {
+                return trayHandlesUi ? "SKIP_TRAY_APP_HANDLES_UI" : "OPEN_FINISHED_ONCE";
+            }
+
+            return "SKIP_IDLE";
+        }
+
+        public static int RunSilentLogonCheck(string repoRoot)
+        {
+            try
+            {
+                string dataRoot = ResolveDataRoot(repoRoot);
+                bool trayHandlesUi = IsTrayInstanceRunning() || IsUserTrayStartupRegistered();
+                string decision = EvaluateLogonNotifierDecision(dataRoot, trayHandlesUi);
+                if (string.IsNullOrEmpty(decision) || !decision.StartsWith("OPEN_", StringComparison.OrdinalIgnoreCase))
+                {
+                    return 0;
+                }
+
+                string effectiveRepoRoot = !string.IsNullOrEmpty(repoRoot) ? repoRoot : ResolveRepoRoot();
+                string logonScript = Path.Combine(effectiveRepoRoot, "scripts", "Open-DashboardOnLogon.ps1");
+                if (!File.Exists(logonScript))
+                {
+                    return 0;
+                }
+
+                string pwshPath;
+                if (!TryFindInstalledPwshExecutable(out pwshPath))
+                {
+                    pwshPath = ResolvePwshExecutable();
+                }
+
+                StringBuilder args = new StringBuilder();
+                args.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\"",
+                    logonScript);
+                if (!trayHandlesUi)
+                {
+                    args.Append(" -IgnoreHostTrayCheck");
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = pwshPath;
+                psi.Arguments = args.ToString();
+                psi.WorkingDirectory = Directory.Exists(effectiveRepoRoot)
+                    ? effectiveRepoRoot
+                    : Environment.CurrentDirectory;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                Process started = Process.Start(psi);
+                if (started != null)
+                {
+                    started.Dispose();
+                }
+                return 0;
+            }
+            catch
+            {
+                return 1;
+            }
+        }
+
         public static void RequestGracefulStop(string stateDir)
         {
             string stopFile = Path.Combine(stateDir, "stop.requested");

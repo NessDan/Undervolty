@@ -1436,6 +1436,89 @@ function Convert-StateForProfileUpgrade {
         -Message "Progressive deepening $prevProf -> ${NewProfile}: preserved Phase 0-3 baseline, PBO envelope & per-core knees; starting directly at Phase 4 Deep Gauntlet!"
 }
 
+function Resolve-UndervoltyGuiExePath {
+    param([Parameter(Mandatory)][string]$RootPath)
+    foreach ($cand in @(
+        (Join-Path $RootPath 'bin\Undervolty\Undervolty.exe'),
+        (Join-Path $RootPath 'src\UndervoltyApp\bin\Release\net48\Undervolty.exe')
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -Path $cand)) {
+            return $cand
+        }
+    }
+    return ''
+}
+
+function Test-UndervoltyTrayStartupRegistered {
+    param([string]$StateDirPath = '')
+    $sidsToCheck = [System.Collections.Generic.List[string]]::new()
+    $sidsToCheck.Add('')
+    if (-not [string]::IsNullOrWhiteSpace($StateDirPath)) {
+        try {
+            $meta = Read-JsonShared -Path (Join-Path $StateDirPath 'boot_auto_apply.json')
+            $ownerSid = if ($null -ne $meta) { ([string](Get-Prop $meta 'ownerUserSid' '')).Trim() } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($ownerSid)) {
+                $sidsToCheck.Add($ownerSid)
+            }
+        } catch {}
+    }
+    foreach ($sid in $sidsToCheck) {
+        try {
+            $runKey = if ([string]::IsNullOrWhiteSpace($sid)) {
+                'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            } else {
+                "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run"
+            }
+            if (-not (Test-Path -Path $runKey)) { continue }
+            $props = Get-ItemProperty -Path $runKey -Name 'Undervolty' -ErrorAction SilentlyContinue
+            $val = [string](Get-Prop $props 'Undervolty' '')
+            if ([string]::IsNullOrWhiteSpace($val)) { continue }
+            if (-not (Test-StartupApprovedEnabled -ValueName 'Undervolty' -UserSid $sid)) { continue }
+            $exeCand = $val.Trim()
+            if ($exeCand -match '^"([^"]+)"') { $exeCand = $Matches[1] }
+            else { $exeCand = ($exeCand -split '\s+')[0] }
+            if (-not [string]::IsNullOrWhiteSpace($exeCand) -and (Test-Path -Path $exeCand)) {
+                return $true
+            }
+        } catch {}
+    }
+    return $false
+}
+
+function Repair-UndervoltyUiTaskOnCompletion {
+    param([string]$Phase = 'Phase7_FinalBenchmarkAndReport')
+    if ($Simulate) { return }
+    try {
+        $uiTask = Get-ScheduledTask -TaskName 'Undervolty-UI' -ErrorAction SilentlyContinue
+        if ($null -eq $uiTask) { return }
+        $uiUsesConsolePwsh = $false
+        foreach ($act in @($uiTask.Actions)) {
+            $execStr = ([string](Get-Prop $act 'Execute' '')).Trim().Trim('"')
+            if ($execStr -imatch '(^|[\\/])(pwsh|powershell)(\.exe)?$') {
+                $uiUsesConsolePwsh = $true
+                break
+            }
+        }
+        if (-not $uiUsesConsolePwsh) { return }
+
+        $uiGuiExeDone = Resolve-UndervoltyGuiExePath -RootPath $cfg.RepoRoot
+        if (-not [string]::IsNullOrWhiteSpace($uiGuiExeDone)) {
+            $quotedUiGuiDone = if ($uiGuiExeDone -match '\s' -and $uiGuiExeDone -notmatch '^"') { "`"$uiGuiExeDone`"" } else { $uiGuiExeDone }
+            $newUiAct = New-ScheduledTaskAction -Execute $quotedUiGuiDone `
+                -Argument '--logon-check' `
+                -WorkingDirectory $cfg.RepoRoot
+            Set-ScheduledTask -TaskName $uiTask.TaskName -TaskPath $uiTask.TaskPath -Action $newUiAct -ErrorAction SilentlyContinue | Out-Null
+            Write-RunEvent -Config $cfg -Phase $Phase -EventType 'UI_TASK_UPGRADED' `
+                -Message "Upgraded 'Undervolty-UI' logon task from pwsh.exe to silent GUI 'Undervolty.exe --logon-check'."
+        }
+        elseif (Test-UndervoltyTrayStartupRegistered -StateDirPath $cfg.Paths.StateDir) {
+            Disable-ScheduledTask -TaskName $uiTask.TaskName -TaskPath $uiTask.TaskPath -ErrorAction SilentlyContinue | Out-Null
+            Write-RunEvent -Config $cfg -Phase $Phase -EventType 'UI_TASK_DISABLED' `
+                -Message "Disabled legacy pwsh.exe 'Undervolty-UI' logon task because Undervolty.exe tray startup handles logon UI."
+        }
+    } catch {}
+}
+
 function Ensure-ResumeScheduledTask {
     param([hashtable]$State = $null)
     if ($Simulate) { return }
@@ -1481,13 +1564,23 @@ function Ensure-ResumeScheduledTask {
             $resumeModeDesc = "NT AUTHORITY\SYSTEM (AtStartup +15s / AtLogOn fallback, StartWhenAvailable; Profile=$Profile)"
         }
 
-        # Also arm interactive desktop logon dashboard opener so logging back in after a crash reboot shows live progress immediately
+        # Also arm interactive desktop logon dashboard opener so logging back in after a crash reboot shows live progress immediately.
+        # Prefer GUI-subsystem Undervolty.exe --logon-check (0.00 ms console flash) over console-subsystem pwsh.exe.
+        $uiGuiExe = Resolve-UndervoltyGuiExePath -RootPath $cfg.RepoRoot
         $uiScript = Join-Path $PSScriptRoot 'Open-DashboardOnLogon.ps1'
-        if (Test-Path -Path $uiScript) {
+        if ((-not [string]::IsNullOrWhiteSpace($uiGuiExe)) -or (Test-Path -Path $uiScript)) {
             try {
-                $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
-                    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
-                    -WorkingDirectory $cfg.RepoRoot
+                if (-not [string]::IsNullOrWhiteSpace($uiGuiExe)) {
+                    $quotedUiGui = if ($uiGuiExe -match '\s' -and $uiGuiExe -notmatch '^"') { "`"$uiGuiExe`"" } else { $uiGuiExe }
+                    $uiAction = New-ScheduledTaskAction -Execute $quotedUiGui `
+                        -Argument '--logon-check' `
+                        -WorkingDirectory $cfg.RepoRoot
+                }
+                else {
+                    $uiAction = New-ScheduledTaskAction -Execute $quotedPwsh `
+                        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uiScript`"" `
+                        -WorkingDirectory $cfg.RepoRoot
+                }
                 $uiTrigger = New-ScheduledTaskTrigger -AtLogOn
                 $uiTrigger.Delay = 'PT4S'
                 $uiPrincipal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
@@ -6570,6 +6663,7 @@ function Invoke-Phase7FinalReport {
             }
         } catch {}
         Resume-BootProfileTaskAfterRun -State $State
+        Repair-UndervoltyUiTaskOnCompletion -Phase 'Phase7_FinalBenchmarkAndReport'
     }
 
     # Strictly opt-in anonymous community analytics + Silicon Lottery Percentile (non-fatal if offline)
