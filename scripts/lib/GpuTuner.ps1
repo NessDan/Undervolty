@@ -994,6 +994,7 @@ function Import-UsbGpuProfiles {
                 name               = ConvertTo-SafeGpuString -Text $rawName -MaxLength 96
                 savedUtc           = if ($parsed.Contains('savedUtc') -and (-not [string]::IsNullOrWhiteSpace([string]$parsed['savedUtc']))) { [string]$parsed['savedUtc'] } else { [DateTime]::UtcNow.ToString('O') }
                 sourcePlatform     = ConvertTo-SafeGpuString -Text ([string]($parsed['sourcePlatform'] ?? 'UndervoltyUSB-Linux')) -MaxLength 48
+                goalPreset         = ConvertTo-SafeGpuString -Text ([string]($parsed['goalPreset'] ?? 'SweetSpot')) -MaxLength 32
                 gpuVendor          = ConvertTo-SafeGpuString -Text ([string]($parsed['gpuVendor'] ?? 'Unknown')) -MaxLength 32
                 gpuName            = ConvertTo-SafeGpuString -Text ([string]($parsed['gpuName'] ?? '')) -MaxLength 120
                 pciDeviceId        = ConvertTo-SafeGpuString -Text ([string]($parsed['pciDeviceId'] ?? '')) -MaxLength 32
@@ -1005,6 +1006,8 @@ function Import-UsbGpuProfiles {
                 memClockOffsetMhz  = if ($parsed.Contains('memClockOffsetMhz') -and $null -ne $parsed['memClockOffsetMhz']) { [int]$parsed['memClockOffsetMhz'] } else { 0 }
                 powerLimitWatts    = if ($parsed.Contains('powerLimitWatts') -and $null -ne $parsed['powerLimitWatts']) { [double]$parsed['powerLimitWatts'] } else { $null }
                 powerLimitPct      = if ($parsed.Contains('powerLimitPct') -and $null -ne $parsed['powerLimitPct']) { [double]$parsed['powerLimitPct'] } else { $null }
+                safetyMarginCoreMhz = if ($parsed.Contains('safetyMarginCoreMhz') -and $null -ne $parsed['safetyMarginCoreMhz']) { [int]$parsed['safetyMarginCoreMhz'] } else { -15 }
+                safetyMarginMemMhz  = if ($parsed.Contains('safetyMarginMemMhz') -and $null -ne $parsed['safetyMarginMemMhz']) { [int]$parsed['safetyMarginMemMhz'] } else { -250 }
                 capabilities       = if ($parsed.Contains('capabilities') -and $null -ne $parsed['capabilities']) { $parsed['capabilities'] } else { [ordered]@{} }
                 baseline           = if ($parsed.Contains('baseline') -and $null -ne $parsed['baseline']) { $parsed['baseline'] } else { [ordered]@{} }
                 tuned              = if ($parsed.Contains('tuned') -and $null -ne $parsed['tuned']) { $parsed['tuned'] } else { [ordered]@{} }
@@ -1214,9 +1217,8 @@ function Reset-GpuToStock {
         $hRc = [Undervolty.Gpu.NvmlNative]::GetHandleByIndex([uint32]$DeviceIndex, [ref]$dev)
         if ($hRc -ne 0 -or $dev -eq [IntPtr]::Zero) { throw "nvmlDeviceGetHandleByIndex_v2 failed (rc=$hRc)." }
 
-        $rcResetLock = [Undervolty.Gpu.NvmlNative]::ResetGpuLockedClocks($dev)
-        if ($rcResetLock -ne 0 -and $rcResetLock -ne 3) { $errors.Add("ResetGpuLockedClocks rc=$rcResetLock") }
-
+        # Safety ordering on reset: ALWAYS zero Core & Mem V/F offsets BEFORE unlocking
+        # boost clocks so the GPU never momentarily spikes uncapped at a high +MHz offset!
         if ($caps.nvmlClockOffsetV1Supported) {
             $rcCore = [Undervolty.Gpu.NvmlNative]::SetClockOffsets($dev, [Undervolty.Gpu.NvmlNative]::ClockTypeGraphics, [Undervolty.Gpu.NvmlNative]::Pstate0, 0)
             if ($rcCore -ne 0) { $errors.Add("SetClockOffsets(Core, 0) rc=$rcCore") }
@@ -1228,6 +1230,9 @@ function Reset-GpuToStock {
             $rcMem = [Undervolty.Gpu.NvmlNative]::SetLegacyMemVfOffset($dev, 0)
             if ($rcMem -ne 0 -and $rcMem -ne 3) { $errors.Add("SetLegacyMemVfOffset(0) rc=$rcMem") }
         }
+
+        $rcResetLock = [Undervolty.Gpu.NvmlNative]::ResetGpuLockedClocks($dev)
+        if ($rcResetLock -ne 0 -and $rcResetLock -ne 3) { $errors.Add("ResetGpuLockedClocks rc=$rcResetLock") }
 
         if ($null -ne $caps.powerLimitDefaultW -and [double]$caps.powerLimitDefaultW -gt 0) {
             [uint32]$defMw = [uint32][Math]::Round([double]$caps.powerLimitDefaultW * 1000.0)
@@ -1345,28 +1350,30 @@ function Apply-GpuUndervoltProfile {
         $hRc = [Undervolty.Gpu.NvmlNative]::GetHandleByIndex([uint32]$DeviceIndex, [ref]$dev)
         if ($hRc -ne 0 -or $dev -eq [IntPtr]::Zero) { throw "nvmlDeviceGetHandleByIndex_v2 failed (rc=$hRc)." }
 
-        # Order: apply frequency ceiling cap BEFORE shifting V/F curve up so peak boost never overshoots target voltage!
-        if ($null -ne $reqCap -and [int]$reqCap -gt 0) {
+        # Safety ordering:
+        #   - When CAPPING ($reqCap > 0): apply ceiling cap BEFORE shifting V/F curve up so peak boost never overshoots.
+        #   - When UNCAPPING: write new Core/Mem offsets FIRST so any prior high V/F offset is cleared BEFORE unlocking clocks!
+        $hasCap = ($null -ne $reqCap -and [int]$reqCap -gt 0)
+        if ($hasCap) {
             $rcCap = [Undervolty.Gpu.NvmlNative]::SetGpuLockedClocks($dev, 210u, [uint32]$reqCap)
             if ($rcCap -ne 0) { throw "nvmlDeviceSetGpuLockedClocks(210, $reqCap) failed (rc=$rcCap)." }
-        } else {
-            [void][Undervolty.Gpu.NvmlNative]::ResetGpuLockedClocks($dev)
         }
 
         if ($caps.nvmlClockOffsetV1Supported) {
             $rcCore = [Undervolty.Gpu.NvmlNative]::SetClockOffsets($dev, [Undervolty.Gpu.NvmlNative]::ClockTypeGraphics, [Undervolty.Gpu.NvmlNative]::Pstate0, $reqCore)
             if ($rcCore -ne 0) { throw "nvmlDeviceSetClockOffsets(Core, $reqCore) failed (rc=$rcCore)." }
-            if ($reqMem -ne 0) {
-                $rcMem = [Undervolty.Gpu.NvmlNative]::SetClockOffsets($dev, [Undervolty.Gpu.NvmlNative]::ClockTypeMem, [Undervolty.Gpu.NvmlNative]::Pstate0, $reqMem)
-                if ($rcMem -ne 0) { throw "nvmlDeviceSetClockOffsets(Mem, $reqMem) failed (rc=$rcMem)." }
-            }
+            $rcMem = [Undervolty.Gpu.NvmlNative]::SetClockOffsets($dev, [Undervolty.Gpu.NvmlNative]::ClockTypeMem, [Undervolty.Gpu.NvmlNative]::Pstate0, $reqMem)
+            if ($rcMem -ne 0 -and $rcMem -ne 3) { throw "nvmlDeviceSetClockOffsets(Mem, $reqMem) failed (rc=$rcMem)." }
         } else {
             $rcCore = [Undervolty.Gpu.NvmlNative]::SetLegacyGpcVfOffset($dev, $reqCore)
             if ($rcCore -ne 0) { throw "nvmlDeviceSetGpcClkVfOffset($reqCore) failed (rc=$rcCore)." }
-            if ($reqMem -ne 0) {
-                $rcMem = [Undervolty.Gpu.NvmlNative]::SetLegacyMemVfOffset($dev, $reqMem)
-                if ($rcMem -ne 0) { throw "nvmlDeviceSetMemClkVfOffset($reqMem) failed (rc=$rcMem)." }
-            }
+            $rcMem = [Undervolty.Gpu.NvmlNative]::SetLegacyMemVfOffset($dev, $reqMem)
+            if ($rcMem -ne 0 -and $rcMem -ne 3) { throw "nvmlDeviceSetMemClkVfOffset($reqMem) failed (rc=$rcMem)." }
+        }
+
+        if (-not $hasCap) {
+            $rcUnlock = [Undervolty.Gpu.NvmlNative]::ResetGpuLockedClocks($dev)
+            if ($rcUnlock -ne 0 -and $rcUnlock -ne 3) { throw "nvmlDeviceResetGpuLockedClocks() failed (rc=$rcUnlock)." }
         }
 
         if ($null -ne $reqPwrW -and [double]$reqPwrW -gt 0) {
@@ -1474,12 +1481,25 @@ function Get-GpuDiscoveryState {
             steps               = @()
         }
     }
-    # Reconcile dead worker PID cleanly
-    if (([string]$st['status']) -ieq 'RUNNING' -and (-not [bool]$st['isSimulated']) -and $null -ne $st['workerPid'] -and ([int]$st['workerPid'] -gt 0)) {
-        $alive = $null -ne (Get-Process -Id ([int]$st['workerPid']) -ErrorAction SilentlyContinue)
+    # Reconcile dead/reused worker PID cleanly (verify process name == Undervolty to avoid Windows PID reuse false positives)
+    if (([string]$st['status']) -ieq 'RUNNING' -and (-not [bool]$st['isSimulated'])) {
+        $alive = $false
+        if ($null -ne $st['workerPid'] -and ([int]$st['workerPid'] -gt 0)) {
+            $proc = Get-Process -Id ([int]$st['workerPid']) -ErrorAction SilentlyContinue
+            if ($null -ne $proc -and ($proc.ProcessName -ieq 'Undervolty')) {
+                $alive = $true
+            }
+        }
         if (-not $alive) {
-            $st['status'] = 'STOPPED'
-            $st['stageLabel'] = 'Previous GPU discovery worker exited — GPU safe.'
+            $guard = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_precommit_guard.json')
+            if ($null -ne $guard -and ([string]$guard['status']) -ieq 'ARMED') {
+                $st['status'] = 'ABORTED'
+                $st['abortReason'] = 'Previous GPU discovery ended abruptly while a V/F commit guard was armed — GPU safe at stock.'
+                $st['stageLabel'] = $st['abortReason']
+            } else {
+                $st['status'] = 'STOPPED'
+                $st['stageLabel'] = 'Previous GPU discovery worker exited — GPU safe.'
+            }
         }
     }
     return $st

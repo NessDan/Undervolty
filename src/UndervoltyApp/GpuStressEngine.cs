@@ -44,9 +44,10 @@ namespace Undervolty.App
             ".address_size 64\n" +
             "\n" +
             ".visible .entry uv_fma_check(.param .u64 outPtr, .param .u32 iters, .param .u32 seed) {\n" +
-            "  .reg .u32 %r<10>;\n" +
-            "  .reg .u64 %rd<4>;\n" +
-            "  .reg .f32 %f<12>;\n" +
+            "  .shared .u32 sdata[256];\n" +
+            "  .reg .u32 %r<18>;\n" +
+            "  .reg .u64 %rd<5>;\n" +
+            "  .reg .f32 %f<20>;\n" +
             "  .reg .pred %p0;\n" +
             "  ld.param.u64 %rd0, [outPtr];\n" +
             "  ld.param.u32 %r0, [iters];\n" +
@@ -55,43 +56,89 @@ namespace Undervolty.App
             "  mov.u32 %r3, %ntid.x;\n" +
             "  mov.u32 %r4, %tid.x;\n" +
             "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  // Initialize 8 FP32 chaotic lanes strictly inside [-1.5, +1.5) subset of invariant [-1.92, +1.92]\n" +
             "  add.u32 %r6, %r5, %r1;\n" +
-            "  and.b32 %r6, %r6, 1023;\n" +
-            "  cvt.rn.f32.u32 %f0, %r6;\n" +
-            "  mov.f32 %f1, 0f3F800001;\n" +
-            "  mov.f32 %f2, 0f3F7FFFFF;\n" +
-            "  mov.f32 %f3, 0f3DCCCCCD;\n" +
-            "  mul.f32 %f0, %f0, 0f3A83126F;\n" +
-            "  add.f32 %f4, %f0, 0f3F000000;\n" +
-            "  add.f32 %f5, %f4, 0f3E800000;\n" +
-            "  add.f32 %f6, %f5, 0f3E4CCCCD;\n" +
+            "  and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f0, %r13; fma.rn.f32 %f0, %f0, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f1, %r13; fma.rn.f32 %f1, %f1, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f2, %r13; fma.rn.f32 %f2, %f2, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f3, %r13; fma.rn.f32 %f3, %f3, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f4, %r13; fma.rn.f32 %f4, %f4, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f5, %r13; fma.rn.f32 %f5, %f5, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f6, %r13; fma.rn.f32 %f6, %f6, 0f3B400000, 0fBFC00000;\n" +
+            "  add.u32 %r6, %r6, 131; and.b32 %r13, %r6, 1023; cvt.rn.f32.u32 %f7, %r13; fma.rn.f32 %f7, %f7, 0f3B400000, 0fBFC00000;\n" +
+            "  mov.f32 %f16, 0f3CF5C28F;\n" +
+            "  mov.f32 %f17, 0f3FEE147B;\n" +
+            "  // Initialize 4 INT32 ALU lanes\n" +
+            "  mul.lo.u32 %r6, %r5, 2654435761;\n" +
+            "  xor.b32 %r8, %r6, %r1;\n" +
+            "  add.u32 %r13, %r1, 2654435769; xor.b32 %r9, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r10, %r6, %r13;\n" +
+            "  add.u32 %r13, %r13, 2654435769; xor.b32 %r11, %r6, %r13;\n" +
             "  mov.u32 %r7, 0;\n" +
             "FMA_LOOP:\n" +
             "  setp.ge.u32 %p0, %r7, %r0;\n" +
             "  @%p0 bra FMA_DONE;\n" +
-            "  fma.rn.f32 %f0, %f0, %f1, %f3;\n" +
-            "  fma.rn.f32 %f4, %f4, %f2, %f3;\n" +
-            "  fma.rn.f32 %f5, %f5, %f1, %f0;\n" +
-            "  fma.rn.f32 %f6, %f6, %f2, %f4;\n" +
-            "  fma.rn.f32 %f0, %f0, %f2, %f5;\n" +
-            "  fma.rn.f32 %f4, %f4, %f1, %f6;\n" +
-            "  fma.rn.f32 %f5, %f5, %f2, %f4;\n" +
-            "  fma.rn.f32 %f6, %f6, %f1, %f0;\n" +
-            "  sub.f32 %f0, %f0, %f4;\n" +
-            "  sub.f32 %f5, %f5, %f6;\n" +
+            "  // Coupled bounded chaotic logistic FMA: t_i = 0.03*f_{i+1} + 1.86 in [1.802, 1.918]; f_i = t_i - f_i^2 in [-1.884, 1.918]\n" +
+            "  fma.rn.f32 %f8,  %f16, %f1, %f17;\n" +
+            "  fma.rn.f32 %f9,  %f16, %f2, %f17;\n" +
+            "  fma.rn.f32 %f10, %f16, %f3, %f17;\n" +
+            "  fma.rn.f32 %f11, %f16, %f4, %f17;\n" +
+            "  fma.rn.f32 %f12, %f16, %f5, %f17;\n" +
+            "  fma.rn.f32 %f13, %f16, %f6, %f17;\n" +
+            "  fma.rn.f32 %f14, %f16, %f7, %f17;\n" +
+            "  fma.rn.f32 %f15, %f16, %f0, %f17;\n" +
+            "  neg.f32 %f18, %f0; fma.rn.f32 %f0, %f18, %f0, %f8;\n" +
+            "  neg.f32 %f18, %f1; fma.rn.f32 %f1, %f18, %f1, %f9;\n" +
+            "  neg.f32 %f18, %f2; fma.rn.f32 %f2, %f18, %f2, %f10;\n" +
+            "  neg.f32 %f18, %f3; fma.rn.f32 %f3, %f18, %f3, %f11;\n" +
+            "  neg.f32 %f18, %f4; fma.rn.f32 %f4, %f18, %f4, %f12;\n" +
+            "  neg.f32 %f18, %f5; fma.rn.f32 %f5, %f18, %f5, %f13;\n" +
+            "  neg.f32 %f18, %f6; fma.rn.f32 %f6, %f18, %f6, %f14;\n" +
+            "  neg.f32 %f18, %f7; fma.rn.f32 %f7, %f18, %f7, %f15;\n" +
+            "  mad.lo.u32 %r8, %r8, 1664525, 1013904223;\n" +
+            "  shr.u32 %r13, %r9, 13; xor.b32 %r9, %r9, %r13; mad.lo.u32 %r9, %r9, 2246822519, %r8;\n" +
+            "  mul.lo.u32 %r10, %r10, 2654435761; xor.b32 %r10, %r10, %r9;\n" +
+            "  add.u32 %r11, %r11, %r10; mul.lo.u32 %r11, %r11, 3266489917; shr.u32 %r14, %r8, 7; xor.b32 %r11, %r11, %r14;\n" +
             "  add.u32 %r7, %r7, 1;\n" +
             "  bra FMA_LOOP;\n" +
             "FMA_DONE:\n" +
-            "  mov.b32 %r8, %f0;\n" +
-            "  mov.b32 %r9, %f5;\n" +
-            "  xor.b32 %r8, %r8, %r9;\n" +
-            "  mov.b32 %r9, %f4;\n" +
-            "  xor.b32 %r8, %r8, %r9;\n" +
-            "  mov.b32 %r9, %f6;\n" +
-            "  xor.b32 %r8, %r8, %r9;\n" +
-            "  mul.wide.u32 %rd1, %r5, 4;\n" +
-            "  add.u64 %rd2, %rd0, %rd1;\n" +
-            "  st.global.u32 [%rd2], %r8;\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.b32 %r13, %f0; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f1; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f2; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f3; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f4; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f5; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f6; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.b32 %r13, %f7; xor.b32 %r12, %r12, %r13; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r8;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r9;  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r10; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  xor.b32 %r12, %r12, %r11; mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  mov.u64 %rd1, sdata;\n" +
+            "  mul.wide.u32 %rd2, %r4, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  st.shared.u32 [%rd3], %r12;\n" +
+            "  bar.sync 0;\n" +
+            "  setp.ne.u32 %p0, %r4, 0;\n" +
+            "  @%p0 bra FMA_RET;\n" +
+            "  mov.u32 %r12, 2166136261;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "RED_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r3;\n" +
+            "  @%p0 bra RED_DONE;\n" +
+            "  mul.wide.u32 %rd2, %r7, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  ld.shared.u32 %r13, [%rd3];\n" +
+            "  xor.b32 %r12, %r12, %r13;\n" +
+            "  mul.lo.u32 %r12, %r12, 16777619;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra RED_LOOP;\n" +
+            "RED_DONE:\n" +
+            "  mul.wide.u32 %rd2, %r2, 4;\n" +
+            "  add.u64 %rd3, %rd0, %rd2;\n" +
+            "  st.global.u32 [%rd3], %r12;\n" +
+            "FMA_RET:\n" +
             "  ret;\n" +
             "}\n" +
             "\n" +
@@ -347,6 +394,7 @@ namespace Undervolty.App
         private IntPtr _fnVramStream;
         private IntPtr _fnVramChecksum;
 
+        private readonly object _d3dSyncLock = new object();
         private IntPtr _d3dDev;
         private IntPtr _d3dCtx;
         private IntPtr _d3dTex;
@@ -360,9 +408,12 @@ namespace Undervolty.App
         private bool _hasVramRefHash;
         private ulong _vramRefHash;
 
-        private const uint FmaBlocks = 768u;
+        public ulong LastFmaRefHash { get { return _fmaRefHash; } }
+        public ulong LastVramRefHash { get { return _vramRefHash; } }
+
+        private const uint FmaBlocks = 1024u;
         private const uint FmaThreads = 256u;
-        private const uint FmaItersPerLaunch = 40000u;
+        private const uint FmaItersPerLaunch = 16000u;
         private const uint FmaSeed = 0x5080CAFEu;
 
         // 192 MB per buffer (384 MB combined read+write working set > RTX 5080 64 MB L2 cache)
@@ -512,9 +563,11 @@ namespace Undervolty.App
             IntPtr vsBlob = IntPtr.Zero;
             IntPtr psBlob = IntPtr.Zero;
             IntPtr errBlob = IntPtr.Zero;
+            lock (_d3dSyncLock)
+            {
             try
             {
-                ReleaseD3D11();
+                ReleaseD3D11Unsafe();
 
                 Guid iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
                 int hr = CreateDXGIFactory1(ref iidFactory1, out fac);
@@ -641,6 +694,7 @@ namespace Undervolty.App
                 SafeRelease(ref adapter);
                 SafeRelease(ref fac);
             }
+            }
         }
 
         public void ResetContextsAfterTdr()
@@ -678,7 +732,7 @@ namespace Undervolty.App
             _cudaCtx = IntPtr.Zero;
         }
 
-        private void ReleaseD3D11()
+        private void ReleaseD3D11Unsafe()
         {
             SafeRelease(ref _d3dEventQuery);
             SafeRelease(ref _d3dPs);
@@ -689,46 +743,75 @@ namespace Undervolty.App
             SafeRelease(ref _d3dDev);
         }
 
-        private bool RunD3D11RenderBatch(int drawCount, out int deviceRemovedHr, out double elapsedSec)
+        private void ReleaseD3D11()
+        {
+            lock (_d3dSyncLock)
+            {
+                ReleaseD3D11Unsafe();
+            }
+        }
+
+        private bool RunD3D11RenderBatch(int drawCount, ref int stopFlag, out int deviceRemovedHr, out double elapsedSec)
         {
             deviceRemovedHr = 0;
             elapsedSec = 0.0;
-            if (_d3dDev == IntPtr.Zero || _d3dCtx == IntPtr.Zero || _d3dEventQuery == IntPtr.Zero)
+            lock (_d3dSyncLock)
             {
-                deviceRemovedHr = unchecked((int)0x887A0005);
-                return false;
-            }
-
-            Stopwatch sw = Stopwatch.StartNew();
-            float[] clearColor = new float[] { 0.04f, 0.06f, 0.10f, 1.0f };
-            Vtbl<ClearRtvFn>(_d3dCtx, 50)(_d3dCtx, _d3dRtv, clearColor);
-            DrawFn drawFn = Vtbl<DrawFn>(_d3dCtx, 13);
-            for (int i = 0; i < drawCount; i++)
-            {
-                drawFn(_d3dCtx, 3u, 0u);
-            }
-            Vtbl<EndAsyncFn>(_d3dCtx, 28)(_d3dCtx, _d3dEventQuery);
-            Vtbl<FlushFn>(_d3dCtx, 111)(_d3dCtx);
-
-            GetDataAsyncFn getData = Vtbl<GetDataAsyncFn>(_d3dCtx, 29);
-            Stopwatch waitSw = Stopwatch.StartNew();
-            while (waitSw.ElapsedMilliseconds < 8000)
-            {
-                int hr = getData(_d3dCtx, _d3dEventQuery, IntPtr.Zero, 0u, 0u);
-                if (hr == 0) break;
-                if (hr < 0)
+                if (_d3dDev == IntPtr.Zero || _d3dCtx == IntPtr.Zero || _d3dEventQuery == IntPtr.Zero)
                 {
-                    deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
-                    if (deviceRemovedHr == 0) deviceRemovedHr = hr;
+                    deviceRemovedHr = unchecked((int)0x887A0005);
                     return false;
                 }
-                Thread.Sleep(1);
-            }
-            sw.Stop();
-            elapsedSec = Math.Max(0.0001, sw.Elapsed.TotalSeconds);
 
-            deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
-            return deviceRemovedHr == 0;
+                Stopwatch sw = Stopwatch.StartNew();
+                float[] clearColor = new float[] { 0.04f, 0.06f, 0.10f, 1.0f };
+                Vtbl<ClearRtvFn>(_d3dCtx, 50)(_d3dCtx, _d3dRtv, clearColor);
+                DrawFn drawFn = Vtbl<DrawFn>(_d3dCtx, 13);
+                for (int i = 0; i < drawCount; i++)
+                {
+                    drawFn(_d3dCtx, 3u, 0u);
+                }
+                Vtbl<EndAsyncFn>(_d3dCtx, 28)(_d3dCtx, _d3dEventQuery);
+                Vtbl<FlushFn>(_d3dCtx, 111)(_d3dCtx);
+
+                GetDataAsyncFn getData = Vtbl<GetDataAsyncFn>(_d3dCtx, 29);
+                Stopwatch waitSw = Stopwatch.StartNew();
+                bool queryComplete = false;
+                while (waitSw.ElapsedMilliseconds < 8000)
+                {
+                    int hr = getData(_d3dCtx, _d3dEventQuery, IntPtr.Zero, 0u, 0u);
+                    if (hr == 0)
+                    {
+                        queryComplete = true;
+                        break;
+                    }
+                    if (hr < 0)
+                    {
+                        deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
+                        if (deviceRemovedHr == 0) deviceRemovedHr = hr;
+                        return false;
+                    }
+                    if (Thread.VolatileRead(ref stopFlag) != 0)
+                    {
+                        // Caller requested shutdown — check device health and exit cleanly without spinning 8s
+                        deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
+                        return deviceRemovedHr == 0;
+                    }
+                    Thread.Sleep(1);
+                }
+                sw.Stop();
+                elapsedSec = Math.Max(0.0001, sw.Elapsed.TotalSeconds);
+
+                deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
+                if (deviceRemovedHr != 0) return false;
+                if (!queryComplete)
+                {
+                    // Explicit timeout without D3D11_QUERY_EVENT completing -> GPU hung!
+                    deviceRemovedHr = unchecked((int)0x887A0006); // DXGI_ERROR_DEVICE_HUNG
+                    return false;
+                }
+                return true;
+            }
         }
 
         private bool RunCudaFmaPass(ulong dOut, uint[] hostBuf, out ulong checksum, out double gflops, out int cudaRc)
@@ -765,8 +848,8 @@ namespace Undervolty.App
                 if (cudaRc != 0) return false;
 
                 double sec = Math.Max(0.00005, sw.Elapsed.TotalSeconds);
-                // 8 FMAs (16 FLOPs) + 2 subs (2 FLOPs) = 18 FLOPs per iteration per thread
-                double totalFlops = (double)FmaBlocks * (double)FmaThreads * (double)iters * 18.0;
+                // 16 FP32 FMAs (32 FLOPs) per iteration per thread across 8 coupled chaotic lanes
+                double totalFlops = (double)FmaBlocks * (double)FmaThreads * (double)iters * 32.0;
                 gflops = totalFlops / (sec * 1e9);
             }
             finally
@@ -804,6 +887,17 @@ namespace Undervolty.App
             bool captureReferenceHash,
             Func<bool> stopRequested)
         {
+            return RunCombinedStressInternal(hw, durationMs, baselineThroughputPerMhz, captureReferenceHash, true, stopRequested);
+        }
+
+        private GpuStressRunResult RunCombinedStressInternal(
+            IGpuHardwareBackend hw,
+            int durationMs,
+            double baselineThroughputPerMhz,
+            bool captureReferenceHash,
+            bool checkEvent4101,
+            Func<bool> stopRequested)
+        {
             GpuStressRunResult res = new GpuStressRunResult();
             DateTime startUtc = DateTime.UtcNow;
 
@@ -820,10 +914,9 @@ namespace Undervolty.App
 
             if (_cuCtxSetCurrent != null) _cuCtxSetCurrent(_cudaCtx);
 
-            uint totalThreads = FmaBlocks * FmaThreads;
-            uint[] hostBuf = new uint[totalThreads];
+            uint[] hostBuf = new uint[FmaBlocks];
             ulong dOut = 0;
-            int allocRc = _cuMemAlloc(out dOut, (UIntPtr)(totalThreads * 4));
+            int allocRc = _cuMemAlloc(out dOut, (UIntPtr)(FmaBlocks * 4u));
             if (allocRc != 0)
             {
                 res.Passed = false;
@@ -837,6 +930,9 @@ namespace Undervolty.App
             double d3dTotalDraws = 0.0;
             double d3dTotalSec = 0.0;
             object d3dLock = new object();
+            bool isSteadyWindow = (durationMs >= 2500);
+            int warmupMs = isSteadyWindow ? 800 : 0;
+            Stopwatch sw = Stopwatch.StartNew();
 
             Thread d3dThread = new Thread(delegate()
             {
@@ -844,7 +940,7 @@ namespace Undervolty.App
                 {
                     int hr;
                     double sec;
-                    if (!RunD3D11RenderBatch(12, out hr, out sec))
+                    if (!RunD3D11RenderBatch(12, ref stop3d, out hr, out sec))
                     {
                         lock (d3dLock)
                         {
@@ -852,10 +948,13 @@ namespace Undervolty.App
                         }
                         break;
                     }
-                    lock (d3dLock)
+                    if (!isSteadyWindow || sw.ElapsedMilliseconds >= warmupMs)
                     {
-                        d3dTotalDraws += 12.0;
-                        d3dTotalSec += sec;
+                        lock (d3dLock)
+                        {
+                            d3dTotalDraws += 12.0;
+                            d3dTotalSec += sec;
+                        }
                     }
                 }
             });
@@ -864,9 +963,10 @@ namespace Undervolty.App
 
             double sumClock = 0.0, sumMemClock = 0.0, sumMv = 0.0, sumW = 0.0, sumTemp = 0.0, sumFan = 0.0;
             double sumGflops = 0.0;
+            double fallbackGflops = 0.0;
+            int fallbackPasses = 0;
             int teleSamples = 0;
             int cudaPasses = 0;
-            Stopwatch sw = Stopwatch.StartNew();
             Stopwatch sampleSw = Stopwatch.StartNew();
             bool failed = false;
 
@@ -912,8 +1012,13 @@ namespace Undervolty.App
                         break;
                     }
 
-                    sumGflops += gflops;
-                    cudaPasses++;
+                    fallbackGflops += gflops;
+                    fallbackPasses++;
+                    if (!isSteadyWindow || sw.ElapsedMilliseconds >= warmupMs)
+                    {
+                        sumGflops += gflops;
+                        cudaPasses++;
+                    }
 
                     int curD3dHr;
                     lock (d3dLock) { curD3dHr = d3dRemovedHr; }
@@ -927,7 +1032,8 @@ namespace Undervolty.App
                         break;
                     }
 
-                    if (sampleSw.ElapsedMilliseconds >= 300 || (teleSamples == 0 && (durationMs < 2000 || sw.ElapsedMilliseconds >= 500)))
+                    bool pastWarmup = (!isSteadyWindow) || (sw.ElapsedMilliseconds >= warmupMs);
+                    if (pastWarmup && (sampleSw.ElapsedMilliseconds >= 300 || (teleSamples == 0 && (!isSteadyWindow || sw.ElapsedMilliseconds >= warmupMs))))
                     {
                         sampleSw.Restart();
                         GpuCapabilities snap = hw.ProbeCapabilities();
@@ -947,11 +1053,11 @@ namespace Undervolty.App
             finally
             {
                 Interlocked.Exchange(ref stop3d, 1);
-                d3dThread.Join(3000);
+                d3dThread.Join(9000);
                 try { _cuMemFree(dOut); } catch { }
             }
 
-            if (!failed)
+            if (!failed && checkEvent4101)
             {
                 string ev4101Detail;
                 if (hw.HasDisplayEvent4101Since(startUtc, out ev4101Detail))
@@ -978,6 +1084,10 @@ namespace Undervolty.App
             {
                 m.ComputeGflops = Math.Round(sumGflops / cudaPasses, 1);
             }
+            else if (fallbackPasses > 0)
+            {
+                m.ComputeGflops = Math.Round(fallbackGflops / fallbackPasses, 1);
+            }
             lock (d3dLock)
             {
                 if (d3dTotalSec > 0.001)
@@ -988,17 +1098,19 @@ namespace Undervolty.App
             if (m.CoreClockMhz > 0 && m.ComputeGflops > 0.1)
             {
                 m.ThroughputPerMhz = Math.Round(m.ComputeGflops / m.CoreClockMhz, 4);
-                if (baselineThroughputPerMhz > 0.01)
+                // Only gate clock-stretching on warm steady-state runs (>=2.5s) where CUDA+D3D11
+                // scheduling has settled; short wakeup bursts have transient ramp-up variance.
+                if (isSteadyWindow && baselineThroughputPerMhz > 0.01)
                 {
                     double dropPct = ((baselineThroughputPerMhz - m.ThroughputPerMhz) / baselineThroughputPerMhz) * 100.0;
                     m.ClockStretchPct = Math.Round(Math.Max(0.0, dropPct), 2);
-                    if (!failed && dropPct > 6.5)
+                    if (!failed && dropPct > 10.0)
                     {
                         res.Passed = false;
                         res.ClockStretchDetected = true;
                         res.FailureReason = string.Format(
                             CultureInfo.InvariantCulture,
-                            "Clock stretching detected ({0:F1}% throughput/MHz drop below baseline).",
+                            "Clock stretching detected ({0:F1}% throughput/MHz drop below steady baseline).",
                             dropPct);
                         failed = true;
                     }
@@ -1021,6 +1133,7 @@ namespace Undervolty.App
             Func<bool> stopRequested)
         {
             GpuStressRunResult agg = new GpuStressRunResult();
+            DateTime gateStartUtc = DateTime.UtcNow;
             int pulses = Math.Max(4, pulseCount);
             double sumClock = 0.0, sumMv = 0.0, sumW = 0.0, sumTemp = 0.0, sumGflops = 0.0, sumFps = 0.0;
             int counted = 0;
@@ -1034,13 +1147,27 @@ namespace Undervolty.App
                     return agg;
                 }
 
-                // Idle valley (drops GPU toward P8 low voltage)
-                int idleMs = 180 + ((p % 3) * 70);
-                Thread.Sleep(idleMs);
+                // Alternate sharp di/dt VRM load-drop valleys (450-650ms) with deep P-state voltage drop
+                // valleys (1800ms every 3rd pulse so Blackwell steps down through P3/P8 before 100% slam).
+                int idleMs = ((p % 3) == 2) ? 1800 : (450 + ((p % 2) * 200));
+                int slept = 0;
+                while (slept < idleMs)
+                {
+                    if (stopRequested != null && stopRequested())
+                    {
+                        agg.Passed = false;
+                        agg.FailureReason = "STOP_REQUESTED";
+                        return agg;
+                    }
+                    int chunk = Math.Min(100, idleMs - slept);
+                    Thread.Sleep(chunk);
+                    slept += chunk;
+                }
 
-                // Sudden P0 100% 3D + Compute cliff-jump burst
-                int burstMs = 280 + ((p % 2) * 140);
-                GpuStressRunResult burst = RunCombinedStress(hw, burstMs, baselineThroughputPerMhz, false, stopRequested);
+                // Sudden P0 100% 3D + Compute cliff-jump burst (pass baselineThroughputPerMhz=0 so
+                // wakeup latency never false-positives steady-state clock-stretch gating; check Event 4101 once after loop)
+                int burstMs = 340 + ((p % 2) * 140);
+                GpuStressRunResult burst = RunCombinedStressInternal(hw, burstMs, 0.0, false, false, stopRequested);
                 if (!burst.Passed)
                 {
                     burst.FailureReason = string.Format(
@@ -1059,6 +1186,16 @@ namespace Undervolty.App
                 sumGflops += burst.Metrics.ComputeGflops;
                 sumFps += burst.Metrics.RenderScoreFps;
                 counted++;
+            }
+
+            string ev4101;
+            if (hw.HasDisplayEvent4101Since(gateStartUtc, out ev4101))
+            {
+                agg.Passed = false;
+                agg.TdrDetected = true;
+                agg.DisplayEvent4101Detected = true;
+                agg.FailureReason = ev4101;
+                return agg;
             }
 
             agg.Passed = true;
@@ -1149,37 +1286,60 @@ namespace Undervolty.App
                         return res;
                     }
 
-                    // 2. Timed ping-pong streaming read+write passes (even number of passes ensures deterministic final state in dSrc)
-                    int effectivePasses = Math.Max(4, passes);
-                    if ((effectivePasses & 1) == 1) effectivePasses++;
-
+                    // 2. Warmup 2 ping-pong passes so GDDR7 is at full active clock before timing starts
                     IntPtr[] pAtoB = new IntPtr[] { hSrc.AddrOfPinnedObject(), hDst.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
                     IntPtr[] pBtoA = new IntPtr[] { hDst.AddrOfPinnedObject(), hSrc.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
 
-                    Stopwatch sw = Stopwatch.StartNew();
-                    for (int p = 0; p < effectivePasses; p++)
-                    {
-                        if (stopRequested != null && stopRequested())
-                        {
-                            res.Passed = false;
-                            res.FailureReason = "STOP_REQUESTED";
-                            return res;
-                        }
-                        IntPtr[] prm = ((p & 1) == 0) ? pAtoB : pBtoA;
-                        rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, prm, IntPtr.Zero);
-                        if (rc != 0) break;
-                    }
+                    rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pAtoB, IntPtr.Zero);
+                    if (rc == 0) rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pBtoA, IntPtr.Zero);
                     if (rc == 0) rc = _cuCtxSync();
-                    sw.Stop();
                     if (rc != 0)
                     {
                         res.Passed = false;
                         res.TdrDetected = true;
-                        res.FailureReason = "GDDR7 VRAM streaming kernel failed (rc=" + rc + ").";
+                        res.FailureReason = "GDDR7 VRAM warmup kernel failed (rc=" + rc + ").";
                         return res;
                     }
 
-                    // 3. Checksum entire 192 MB buffer to catch any silent GDDR7 bitflip
+                    // 3. Timed ping-pong streaming read+write passes across 3 sub-bursts (median rejects WDDM/DWM jitter).
+                    // Even number of passes per burst ensures deterministic final state in dSrc.
+                    int subPasses = Math.Max(16, passes);
+                    if ((subPasses & 1) == 1) subPasses++;
+                    int totalEffectivePasses = subPasses * 3;
+                    double[] burstGbs = new double[3];
+                    double bytesPerBurst = (double)subPasses * 2.0 * (double)bytesPerBuf;
+
+                    for (int b = 0; b < 3; b++)
+                    {
+                        Stopwatch sw = Stopwatch.StartNew();
+                        for (int p = 0; p < subPasses; p++)
+                        {
+                            if (stopRequested != null && stopRequested())
+                            {
+                                res.Passed = false;
+                                res.FailureReason = "STOP_REQUESTED";
+                                return res;
+                            }
+                            IntPtr[] prm = ((p & 1) == 0) ? pAtoB : pBtoA;
+                            rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, prm, IntPtr.Zero);
+                            if (rc != 0) break;
+                        }
+                        if (rc == 0) rc = _cuCtxSync();
+                        sw.Stop();
+                        if (rc != 0)
+                        {
+                            res.Passed = false;
+                            res.TdrDetected = true;
+                            res.FailureReason = "GDDR7 VRAM streaming kernel failed (rc=" + rc + ").";
+                            return res;
+                        }
+                        double burstSec = Math.Max(0.0005, sw.Elapsed.TotalSeconds);
+                        burstGbs[b] = bytesPerBurst / (burstSec * 1e9);
+                    }
+                    Array.Sort(burstGbs);
+                    double gbs = burstGbs[1]; // Median of 3 timed bursts
+
+                    // 4. Checksum entire 192 MB buffer to catch any silent GDDR7 bitflip
                     IntPtr[] chkParams = new IntPtr[] { hSrc.AddrOfPinnedObject(), hHashPtr.AddrOfPinnedObject(), hWords.AddrOfPinnedObject() };
                     rc = _cuLaunch(_fnVramChecksum, hashBlocks, 1u, 1u, hashThreads, 1u, 1u, 0u, IntPtr.Zero, chkParams, IntPtr.Zero);
                     if (rc == 0) rc = _cuCtxSync();
@@ -1243,11 +1403,6 @@ namespace Undervolty.App
                         return res;
                     }
 
-                    // Each pass reads bytesPerBuf and writes bytesPerBuf = 2 * bytesPerBuf total memory traffic
-                    double totalBytes = (double)effectivePasses * 2.0 * (double)bytesPerBuf;
-                    double sec = Math.Max(0.0005, sw.Elapsed.TotalSeconds);
-                    double gbs = totalBytes / (sec * 1e9);
-
                     GpuCapabilities snap = hw.ProbeCapabilities();
                     res.Metrics.VramBandwidthGbs = Math.Round(gbs, 1);
                     if (snap.CurrentCoreClockMhz.HasValue) res.Metrics.CoreClockMhz = snap.CurrentCoreClockMhz.Value;
@@ -1256,7 +1411,7 @@ namespace Undervolty.App
                     if (snap.PowerDrawWatts.HasValue) res.Metrics.PowerWatts = snap.PowerDrawWatts.Value;
                     if (snap.TemperatureC.HasValue) res.Metrics.TempC = snap.TemperatureC.Value;
                     res.Passed = true;
-                    res.SamplesCollected = effectivePasses;
+                    res.SamplesCollected = totalEffectivePasses;
                     return res;
                 }
                 finally

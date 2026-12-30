@@ -575,25 +575,39 @@ namespace Undervolty.App
                 }
             }
 
-            // Reconcile orphaned RUNNING state if worker PID is no longer alive
-            if (string.Equals(st.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) && !st.IsSimulated && st.WorkerPid > 0)
+            // Reconcile orphaned RUNNING state if worker PID is missing or no longer an Undervolty process
+            if (string.Equals(st.Status, "RUNNING", StringComparison.OrdinalIgnoreCase) && !st.IsSimulated)
             {
                 bool alive = false;
-                try
+                if (st.WorkerPid > 0)
                 {
-                    using (Process p = Process.GetProcessById(st.WorkerPid))
+                    try
                     {
-                        alive = !p.HasExited;
+                        using (Process p = Process.GetProcessById(st.WorkerPid))
+                        {
+                            alive = !p.HasExited &&
+                                string.Equals(p.ProcessName, "Undervolty", StringComparison.OrdinalIgnoreCase);
+                        }
                     }
-                }
-                catch
-                {
-                    alive = false;
+                    catch
+                    {
+                        alive = false;
+                    }
                 }
                 if (!alive)
                 {
-                    st.Status = "STOPPED";
-                    st.StageLabel = "Previous GPU discovery worker exited — GPU safe.";
+                    GpuPreCommitGuard guard = LoadPreCommitGuard(stateDir);
+                    if (guard.Exists && string.Equals(guard.Status, "ARMED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.Status = "ABORTED";
+                        st.AbortReason = "Previous GPU discovery ended abruptly while a V/F commit guard was armed — GPU safe at stock.";
+                        st.StageLabel = st.AbortReason;
+                    }
+                    else
+                    {
+                        st.Status = "STOPPED";
+                        st.StageLabel = "Previous GPU discovery worker exited — GPU safe.";
+                    }
                 }
             }
 
@@ -818,10 +832,11 @@ namespace Undervolty.App
                     error = "Undervolty.exe not found for startup task registration.";
                     return false;
                 }
+                string cleanStateDir = stateDir.TrimEnd('\\', '/');
                 string taskArgs = string.Format(
                     CultureInfo.InvariantCulture,
                     "--gpu-boot-apply --state-dir \"{0}\"",
-                    stateDir);
+                    cleanStateDir);
                 taskOk = RegisterGpuBootScheduledTask(exePath, taskArgs, out error);
                 if (!taskOk)
                 {
@@ -859,7 +874,10 @@ namespace Undervolty.App
             error = string.Empty;
             if (!skipSchedulerForTest)
             {
-                UnregisterGpuBootScheduledTask();
+                if (!UnregisterGpuBootScheduledTask(out error))
+                {
+                    return false;
+                }
             }
             GpuBootAutoApplyMeta meta = LoadGpuBootMeta(stateDir);
             meta.Exists = true;
@@ -871,39 +889,55 @@ namespace Undervolty.App
             return true;
         }
 
-        private static bool RegisterGpuBootScheduledTask(string exePath, string arguments, out string error)
+        private static bool RunEncodedPowerShell(string script, int timeoutMs, out string error)
         {
             error = string.Empty;
             try
             {
-                string escapedExe = exePath.Replace("'", "''");
-                string escapedArgs = arguments.Replace("'", "''");
-                string psCmd =
-                    "$act = New-ScheduledTaskAction -Execute '" + escapedExe + "' -Argument '" + escapedArgs + "'; " +
-                    "$trig = New-ScheduledTaskTrigger -AtStartup; " +
-                    "$trig.Delay = 'PT25S'; " +
-                    "$princ = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; " +
-                    "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5); " +
-                    "Register-ScheduledTask -TaskName '" + GpuBootTaskName + "' -Action $act -Trigger $trig -Principal $princ -Settings $set -Force | Out-Null";
-
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
                 string pwsh = StateService.ResolvePwshExecutable();
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = pwsh;
-                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"" + psCmd.Replace("\"", "\\\"") + "\"";
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardError = true;
                 psi.RedirectStandardOutput = true;
 
-                using (Process p = Process.Start(psi))
+                StringBuilder errSb = new StringBuilder();
+                using (Process p = new Process())
                 {
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit(15000);
+                    p.StartInfo = psi;
+                    p.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev) { };
+                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev)
+                    {
+                        if (!string.IsNullOrEmpty(ev.Data))
+                        {
+                            lock (errSb)
+                            {
+                                if (errSb.Length > 0) errSb.Append(' ');
+                                errSb.Append(ev.Data);
+                            }
+                        }
+                    };
+                    p.Start();
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+
+                    if (!p.WaitForExit(Math.Max(3000, timeoutMs)))
+                    {
+                        try { p.Kill(); } catch { }
+                        error = "PowerShell task scheduler command timed out.";
+                        return false;
+                    }
+                    p.WaitForExit(); // Flush async stdout/stderr handlers
                     if (p.ExitCode != 0)
                     {
+                        string stderr;
+                        lock (errSb) { stderr = errSb.ToString().Trim(); }
                         error = string.IsNullOrWhiteSpace(stderr)
-                            ? "Register-ScheduledTask exited with code " + p.ExitCode
-                            : stderr.Trim();
+                            ? "Task scheduler command exited with code " + p.ExitCode.ToString(CultureInfo.InvariantCulture)
+                            : stderr;
                         return false;
                     }
                 }
@@ -916,24 +950,28 @@ namespace Undervolty.App
             }
         }
 
-        private static void UnregisterGpuBootScheduledTask()
+        private static bool RegisterGpuBootScheduledTask(string exePath, string arguments, out string error)
         {
-            try
-            {
-                string pwsh = StateService.ResolvePwshExecutable();
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = pwsh;
-                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"Unregister-ScheduledTask -TaskName '" + GpuBootTaskName + "' -Confirm:$false -ErrorAction SilentlyContinue\"";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                using (Process p = Process.Start(psi))
-                {
-                    p.WaitForExit(10000);
-                }
-            }
-            catch
-            {
-            }
+            string escapedExe = exePath.Replace("'", "''");
+            string escapedArgs = arguments.Replace("'", "''");
+            string psCmd =
+                "$ErrorActionPreference = 'Stop'; " +
+                "$act = New-ScheduledTaskAction -Execute '" + escapedExe + "' -Argument '" + escapedArgs + "'; " +
+                "$trig = New-ScheduledTaskTrigger -AtStartup; " +
+                "$trig.Delay = 'PT25S'; " +
+                "$princ = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; " +
+                "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5); " +
+                "Register-ScheduledTask -TaskName '" + GpuBootTaskName + "' -Action $act -Trigger $trig -Principal $princ -Settings $set -Force | Out-Null";
+            return RunEncodedPowerShell(psCmd, 15000, out error);
+        }
+
+        private static bool UnregisterGpuBootScheduledTask(out string error)
+        {
+            string psCmd =
+                "$ErrorActionPreference = 'Stop'; " +
+                "$t = Get-ScheduledTask -TaskName '" + GpuBootTaskName + "' -ErrorAction SilentlyContinue; " +
+                "if ($null -ne $t) { Unregister-ScheduledTask -TaskName '" + GpuBootTaskName + "' -Confirm:$false }";
+            return RunEncodedPowerShell(psCmd, 15000, out error);
         }
 
         /// <summary>
@@ -1124,9 +1162,18 @@ namespace Undervolty.App
                         exitCode = 0;
                         return true;
                     }
-                    p.WaitForExit();
+                    if (!p.WaitForExit(60000))
+                    {
+                        error = "Elevated GPU command timed out after 60 seconds.";
+                        return false;
+                    }
                     exitCode = p.ExitCode;
-                    return exitCode == 0;
+                    if (exitCode != 0)
+                    {
+                        error = "Elevated GPU helper exited with code " + exitCode.ToString(CultureInfo.InvariantCulture) + ".";
+                        return false;
+                    }
+                    return true;
                 }
             }
             catch (System.ComponentModel.Win32Exception wex)

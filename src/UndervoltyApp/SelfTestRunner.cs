@@ -4853,6 +4853,70 @@ namespace Undervolty.App
                 check(
                     gpuTabOrderOk && gpuTabPresetsOk && gpuTabRenderOk && gpuTabGdiDelta <= 8,
                     "gpu_tab4_nav_placement_presets_margins_and_offscreen_render_gdi");
+
+                // 39g. Regression tests: Phase 4 soak exhaustion must ABORT cleanly (never save unverified COMPLETED),
+                //      NVML permission-denied (rc=4) must ABORT immediately with 0 fake TDR recoveries,
+                //      and GpuTabControl preset/profile/margin selection must survive periodic RefreshFromDiskAndHardwareAsync polling!
+                SimulatedGpuBackend simP4FailHw = new SimulatedGpuBackend();
+                string p4FailRoot = Path.Combine(tempRoot, "gpu_p4_soak_fail");
+                GpuDiscoveryConfig p4FailCfg = new GpuDiscoveryConfig();
+                p4FailCfg.StateDir = Path.Combine(p4FailRoot, "state");
+                p4FailCfg.ProfilesDir = Path.Combine(p4FailRoot, "profiles");
+                p4FailCfg.LogsDir = Path.Combine(p4FailRoot, "logs");
+                GpuDiscoveryState p4FailSt;
+                using (SimulatedGpuStressBackend simP4FailStress = new SimulatedGpuStressBackend(simP4FailHw))
+                {
+                    simP4FailStress.OnCombinedStressCalled = delegate
+                    {
+                        if (simP4FailHw.CurrentMemOffsetMhz > 0 && simP4FailHw.CurrentCoreOffsetMhz > 0)
+                        {
+                            // Force every combined Phase 4 soak attempt to fail
+                            simP4FailHw.CoreSteadyFailOffsetMhz = 1;
+                            simP4FailHw.MemHardFailOffsetMhz = 1;
+                        }
+                    };
+                    p4FailSt = new GpuDiscoveryEngine(simP4FailHw, simP4FailStress, p4FailCfg).Run();
+                }
+                bool p4FailAbortedOk = string.Equals(p4FailSt.Status, "ABORTED", StringComparison.Ordinal) &&
+                    !string.IsNullOrEmpty(p4FailSt.AbortReason) &&
+                    string.IsNullOrEmpty(p4FailSt.ActiveProfilePath) &&
+                    GpuStateService.ListGpuProfiles(p4FailCfg.ProfilesDir).Count == 0 &&
+                    simP4FailHw.CurrentCoreOffsetMhz == 0 &&
+                    simP4FailHw.CurrentMemOffsetMhz == 0;
+
+                SimulatedGpuBackend simPermHw = new SimulatedGpuBackend();
+                simPermHw.SimulatePermissionDenied = true;
+                string permRoot = Path.Combine(tempRoot, "gpu_perm_denied");
+                GpuDiscoveryConfig permCfg = new GpuDiscoveryConfig();
+                permCfg.StateDir = Path.Combine(permRoot, "state");
+                permCfg.ProfilesDir = Path.Combine(permRoot, "profiles");
+                permCfg.LogsDir = Path.Combine(permRoot, "logs");
+                GpuDiscoveryState permSt;
+                using (SimulatedGpuStressBackend simPermStress = new SimulatedGpuStressBackend(simPermHw))
+                {
+                    permSt = new GpuDiscoveryEngine(simPermHw, simPermStress, permCfg).Run();
+                }
+                bool permAbortOk = string.Equals(permSt.Status, "ABORTED", StringComparison.Ordinal) &&
+                    permSt.TdrRecoveryCount == 0 &&
+                    permSt.AbortReason.IndexOf("Administrator", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                bool presetSurvivesPollOk = false;
+                using (GpuTabControl pollTab = new GpuTabControl(gpuRepoRoot, gpuSimStateDir, true))
+                {
+                    pollTab.RefreshFromDiskAndHardwareAsync(false);
+                    pollTab.SelectGoalPreset(GpuGoalPreset.Quiet);
+                    pollTab.SelectTuneProfile(GpuTuneProfile.Quick);
+                    pollTab.SelectSafetyMargin(-30, false);
+                    // Simulate repeated periodic MainForm timer ticks reading the same COMPLETED SweetSpot/Standard state
+                    pollTab.RefreshFromDiskAndHardwareAsync(false);
+                    pollTab.RefreshFromDiskAndHardwareAsync(false);
+                    presetSurvivesPollOk = pollTab.SelectedGoalPreset == GpuGoalPreset.Quiet &&
+                        pollTab.SelectedTuneProfile == GpuTuneProfile.Quick &&
+                        pollTab.SelectedSafetyMarginCoreMhz == -30;
+                }
+                check(
+                    p4FailAbortedOk && permAbortOk && presetSurvivesPollOk,
+                    "gpu_regressions_phase4_soak_abort_permission_denied_and_preset_poll_persistence");
             }
             catch (Exception ex)
             {

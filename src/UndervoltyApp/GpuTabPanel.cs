@@ -34,6 +34,8 @@ namespace Undervolty.App
         private GpuBootAutoApplyMeta _bootMeta;
         private List<GpuProfileEntry> _savedProfiles;
         private int _probeInFlight;
+        private int _actionInFlight;
+        private string _lastSyncedDiscoveryStamp;
 
         // Interactive user selections
         private string _selectedGoalPreset;
@@ -540,6 +542,37 @@ namespace Undervolty.App
             return s;
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            BindUi();
+        }
+
+        private static string GetDiscoverySyncStamp(GpuDiscoveryState st)
+        {
+            if (st == null) return string.Empty;
+            return (st.UpdatedUtc ?? string.Empty) + "|" + (st.Status ?? string.Empty) + "|" + (st.CompletedUtc ?? string.Empty);
+        }
+
+        public void ProbeLiveHardwareSynchronously()
+        {
+            try
+            {
+                LiveNvidiaGpuBackend hw = new LiveNvidiaGpuBackend(0);
+                GpuCapabilities caps = hw.ProbeCapabilities();
+                _liveCaps = caps;
+                if (!_manualEdited && _liveCaps.Detected &&
+                    (_discoveryState == null || _discoveryState.Discovered == null || _discoveryState.Discovered.CoreClockOffsetMhz == 0))
+                {
+                    ApplyPresetDefaultsToManual();
+                }
+                BindUi();
+            }
+            catch
+            {
+            }
+        }
+
         public void RefreshFromDiskAndHardwareAsync(bool probeLiveGpu)
         {
             try
@@ -548,12 +581,19 @@ namespace Undervolty.App
                 _bootMeta = GpuStateService.LoadGpuBootMeta(_stateDir);
                 _savedProfiles = GpuStateService.ListGpuProfiles(_profilesDir);
 
-                if (!_manualEdited && _discoveryState != null && _discoveryState.Discovered != null &&
-                    (_discoveryState.Discovered.CoreClockOffsetMhz > 0 || _discoveryState.Discovered.MemClockOffsetMhz > 0))
+                string stamp = GetDiscoverySyncStamp(_discoveryState);
+                bool discoveryChanged = !string.Equals(stamp, _lastSyncedDiscoveryStamp, StringComparison.Ordinal);
+                if (discoveryChanged)
                 {
-                    _selectedGoalPreset = GpuGoalPreset.Normalize(_discoveryState.GoalPreset);
-                    _selectedTuneProfile = GpuTuneProfile.Normalize(_discoveryState.TuneProfile);
-                    SyncManualFromDiscoveredAndMargin();
+                    _lastSyncedDiscoveryStamp = stamp;
+                    if (!_manualEdited && _discoveryState != null && _discoveryState.Discovered != null &&
+                        (_discoveryState.Discovered.CoreClockOffsetMhz > 0 || _discoveryState.Discovered.MemClockOffsetMhz > 0))
+                    {
+                        _selectedGoalPreset = GpuGoalPreset.Normalize(_discoveryState.GoalPreset);
+                        _selectedTuneProfile = GpuTuneProfile.Normalize(_discoveryState.TuneProfile);
+                        _safetyMarginCoreMhz = _discoveryState.SafetyMarginCoreMhz;
+                        SyncManualFromDiscoveredAndMargin();
+                    }
                 }
             }
             catch
@@ -568,6 +608,8 @@ namespace Undervolty.App
                     {
                         LiveNvidiaGpuBackend hw = new LiveNvidiaGpuBackend(0);
                         GpuCapabilities caps = hw.ProbeCapabilities();
+                        // Always store live probe result even if handle is not yet created so it is never lost
+                        _liveCaps = caps;
                         if (IsHandleCreated && !IsDisposed)
                         {
                             BeginInvoke((MethodInvoker)delegate
@@ -603,6 +645,7 @@ namespace Undervolty.App
             _liveCaps = caps ?? new GpuCapabilities();
             _discoveryState = state ?? new GpuDiscoveryState();
             _bootMeta = bootMeta ?? new GpuBootAutoApplyMeta();
+            _lastSyncedDiscoveryStamp = GetDiscoverySyncStamp(_discoveryState);
             _selectedGoalPreset = GpuGoalPreset.Normalize(_discoveryState.GoalPreset);
             _selectedTuneProfile = GpuTuneProfile.Normalize(_discoveryState.TuneProfile);
             _safetyMarginCoreMhz = _discoveryState.SafetyMarginCoreMhz;
@@ -734,6 +777,14 @@ namespace Undervolty.App
                     GpuGoalPreset.GetDisplayName(_discoveryState.GoalPreset));
                 _heroStockVsTuned.AccentColor = DarkTheme.AccentGreen;
             }
+            else if (_discoveryState != null && string.Equals(_discoveryState.Status, "ABORTED", StringComparison.OrdinalIgnoreCase))
+            {
+                _heroStockVsTuned.ValueText = "ABORTED";
+                _heroStockVsTuned.SubText = !string.IsNullOrEmpty(_discoveryState.AbortReason)
+                    ? _discoveryState.AbortReason
+                    : "Discovery aborted — GPU reset to stock";
+                _heroStockVsTuned.AccentColor = DarkTheme.AccentRed;
+            }
             else if (_bootMeta != null && string.Equals(_bootMeta.Status, "CRASH_HOLD", StringComparison.OrdinalIgnoreCase))
             {
                 _heroStockVsTuned.ValueText = "CRASH HOLD";
@@ -750,6 +801,8 @@ namespace Undervolty.App
             }
             _heroStockVsTuned.Invalidate();
 
+            bool busy = (Thread.VolatileRead(ref _actionInFlight) != 0);
+
             // Goal preset & safety margin selection states
             _btnGoalSweetSpot.Selected = (_selectedGoalPreset == GpuGoalPreset.SweetSpot);
             _btnGoalQuiet.Selected = (_selectedGoalPreset == GpuGoalPreset.Quiet);
@@ -764,9 +817,9 @@ namespace Undervolty.App
             _btnProfQuick.Selected = (_selectedTuneProfile == GpuTuneProfile.Quick);
             _btnProfStandard.Selected = (_selectedTuneProfile == GpuTuneProfile.Standard);
             _btnProfOvernight.Selected = (_selectedTuneProfile == GpuTuneProfile.Overnight);
-            _btnProfQuick.Enabled = !isRunning;
-            _btnProfStandard.Enabled = !isRunning;
-            _btnProfOvernight.Enabled = !isRunning;
+            _btnProfQuick.Enabled = !isRunning && !busy;
+            _btnProfStandard.Enabled = !isRunning && !busy;
+            _btnProfOvernight.Enabled = !isRunning && !busy;
 
             if (isRunning)
             {
@@ -778,11 +831,11 @@ namespace Undervolty.App
             {
                 _btnStartStopFinder.Text = "Start GPU Finder";
                 _btnStartStopFinder.AccentColor = DarkTheme.AccentCyan;
-                _btnStartStopFinder.Enabled = caps.VfUndervoltSupported;
+                _btnStartStopFinder.Enabled = !busy && caps.VfUndervoltSupported;
             }
 
             // Manual stepper enablement
-            bool manualEnabled = !isRunning && caps.VfUndervoltSupported;
+            bool manualEnabled = !isRunning && !busy && caps.VfUndervoltSupported;
             _btnCoreMinus.Enabled = manualEnabled;
             _btnCorePlus.Enabled = manualEnabled;
             _btnCapUnlock.Enabled = manualEnabled;
@@ -795,10 +848,10 @@ namespace Undervolty.App
             _btnCapUnlock.Selected = !pending.MaxLockedClockMhz.HasValue;
 
             // Footer buttons
-            _btnApplyGpu.Enabled = !isRunning && caps.VfUndervoltSupported;
-            _btnSaveProfile.Enabled = !isRunning && caps.Detected;
-            _btnResetStock.Enabled = !isRunning && caps.Detected;
-            _btnStartupToggle.Enabled = !isRunning && caps.VfUndervoltSupported;
+            _btnApplyGpu.Enabled = !isRunning && !busy && caps.VfUndervoltSupported;
+            _btnSaveProfile.Enabled = !isRunning && !busy && caps.Detected;
+            _btnResetStock.Enabled = !isRunning && !busy && caps.Detected;
+            _btnStartupToggle.Enabled = !isRunning && !busy && caps.VfUndervoltSupported;
             bool startupOn = _bootMeta != null && _bootMeta.Enabled;
             _btnStartupToggle.Selected = startupOn;
             _btnStartupToggle.AccentColor = startupOn ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
@@ -949,6 +1002,7 @@ namespace Undervolty.App
             }
 
             // Live Stage Label (y = 144..168)
+            bool isAborted = _discoveryState != null && string.Equals(_discoveryState.Status, "ABORTED", StringComparison.OrdinalIgnoreCase);
             string stageText = (_discoveryState != null && !string.IsNullOrEmpty(_discoveryState.StageLabel))
                 ? _discoveryState.StageLabel
                 : "Ready — choose a Goal Preset above and click Start GPU Finder.";
@@ -957,7 +1011,7 @@ namespace Undervolty.App
                 stageText,
                 _smallFont,
                 new Rectangle(16, 144, 572, 22),
-                isRunning ? DarkTheme.AccentCyan : (isCompleted ? DarkTheme.AccentGreen : DarkTheme.TextSecondary),
+                isAborted ? DarkTheme.AccentRed : (isRunning ? DarkTheme.AccentCyan : (isCompleted ? DarkTheme.AccentGreen : DarkTheme.TextSecondary)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             // Live Discovery Log / Pipeline Explainer Inset Box (y = 174..312)
@@ -1055,7 +1109,7 @@ namespace Undervolty.App
             for (int i = 0; i < rowNames.Length; i++)
             {
                 int ry = rowYs[i];
-                TextRenderer.DrawText(g, rowNames[i], _bodyFont, new Rectangle(618, ry, 140, 30), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, rowNames[i], _bodyFont, new Rectangle(618, ry, 126, 30), DarkTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                 Rectangle valBox = new Rectangle(860, ry, 106, 30);
                 using (SolidBrush vb = new SolidBrush(Color.FromArgb(13, 20, 33)))
@@ -1127,15 +1181,17 @@ namespace Undervolty.App
                 return;
             }
 
+            int safetyMem = _safetyMarginCoreMhz == 0 ? 0 : (_safetyMarginCoreMhz <= -30 ? -500 : -250);
             string args = string.Format(
                 CultureInfo.InvariantCulture,
-                "--gpu-finder --goal {0} --profile {1} --safety-core {2} --state-dir \"{3}\" --profiles-dir \"{4}\" --logs-dir \"{5}\"",
+                "--gpu-finder --goal {0} --profile {1} --safety-core {2} --safety-mem {3} --state-dir \"{4}\" --profiles-dir \"{5}\" --logs-dir \"{6}\"",
                 _selectedGoalPreset,
                 _selectedTuneProfile,
                 _safetyMarginCoreMhz,
-                _stateDir,
-                _profilesDir,
-                _logsDir);
+                safetyMem,
+                _stateDir.TrimEnd('\\', '/'),
+                _profilesDir.TrimEnd('\\', '/'),
+                _logsDir.TrimEnd('\\', '/'));
 
             SetFooterStatus("Launching elevated 5-phase GPU Undervolt Finder...", DarkTheme.AccentCyan);
             int code;
@@ -1159,6 +1215,8 @@ namespace Undervolty.App
                 OnResetStockClicked(sender, e);
                 return;
             }
+            if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
+            BindUi();
 
             string args = string.Format(
                 CultureInfo.InvariantCulture,
@@ -1167,14 +1225,22 @@ namespace Undervolty.App
                 s.MaxLockedClockMhz.HasValue ? s.MaxLockedClockMhz.Value : 0,
                 s.MemClockOffsetMhz,
                 s.PowerLimitWatts.HasValue ? s.PowerLimitWatts.Value : 0.0,
-                _stateDir);
+                _stateDir.TrimEnd('\\', '/'));
 
             SetFooterStatus("Applying V/F curve to live GPU (with pre-commit guard)...", DarkTheme.AccentCyan);
             ThreadPool.QueueUserWorkItem(delegate
             {
-                int code;
-                string err;
-                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                int code = -1;
+                string err = string.Empty;
+                bool ok = false;
+                try
+                {
+                    ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _actionInFlight, 0);
+                }
                 if (IsHandleCreated && !IsDisposed)
                 {
                     BeginInvoke((MethodInvoker)delegate
@@ -1195,6 +1261,7 @@ namespace Undervolty.App
                         else
                         {
                             SetFooterStatus("GPU apply failed: " + (string.IsNullOrEmpty(err) ? "exit code " + code : err), DarkTheme.AccentRed);
+                            BindUi();
                         }
                     });
                 }
@@ -1203,12 +1270,16 @@ namespace Undervolty.App
 
         private void OnToggleGpuStartupClicked(object sender, EventArgs e)
         {
+            if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
+            BindUi();
+
             bool currentlyOn = _bootMeta != null && _bootMeta.Enabled;
             GpuTuningSettings s = GetEffectivePendingSettings();
+            string cleanStateDir = _stateDir.TrimEnd('\\', '/');
             string args;
             if (currentlyOn)
             {
-                args = string.Format(CultureInfo.InvariantCulture, "--gpu-startup-uninstall --state-dir \"{0}\"", _stateDir);
+                args = string.Format(CultureInfo.InvariantCulture, "--gpu-startup-uninstall --state-dir \"{0}\"", cleanStateDir);
                 SetFooterStatus("Disabling GPU Startup Auto-Apply...", DarkTheme.AccentAmber);
             }
             else
@@ -1216,24 +1287,36 @@ namespace Undervolty.App
                 string profName = (_discoveryState != null && !string.IsNullOrEmpty(_discoveryState.ActiveProfileName))
                     ? _discoveryState.ActiveProfileName
                     : GpuGoalPreset.GetDisplayName(_selectedGoalPreset);
+                string profPath = (_discoveryState != null && !string.IsNullOrEmpty(_discoveryState.ActiveProfilePath))
+                    ? _discoveryState.ActiveProfilePath.Replace("\"", string.Empty)
+                    : string.Empty;
                 args = string.Format(
                     CultureInfo.InvariantCulture,
-                    "--gpu-startup-install --core {0} --cap {1} --mem {2} --power {3:F1} --goal {4} --name \"{5}\" --state-dir \"{6}\"",
+                    "--gpu-startup-install --core {0} --cap {1} --mem {2} --power {3:F1} --goal {4} --name \"{5}\" --profile-path \"{6}\" --state-dir \"{7}\"",
                     s.CoreClockOffsetMhz,
                     s.MaxLockedClockMhz.HasValue ? s.MaxLockedClockMhz.Value : 0,
                     s.MemClockOffsetMhz,
                     s.PowerLimitWatts.HasValue ? s.PowerLimitWatts.Value : 0.0,
                     _selectedGoalPreset,
                     profName.Replace("\"", string.Empty),
-                    _stateDir);
+                    profPath,
+                    cleanStateDir);
                 SetFooterStatus("Installing silent GPU Startup Auto-Apply (pre-commit guard armed)...", DarkTheme.AccentCyan);
             }
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                int code;
-                string err;
-                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                int code = -1;
+                string err = string.Empty;
+                bool ok = false;
+                try
+                {
+                    ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _actionInFlight, 0);
+                }
                 if (IsHandleCreated && !IsDisposed)
                 {
                     BeginInvoke((MethodInvoker)delegate
@@ -1243,13 +1326,14 @@ namespace Undervolty.App
                             SetFooterStatus(
                                 currentlyOn
                                     ? "GPU Startup Auto-Apply disabled (CPU boot curve untouched)."
-                                    : "GPU Startup Auto-Apply active (silent logon + pre-commit crash guard).",
+                                    : "GPU Startup Auto-Apply active (silent startup + pre-commit crash guard).",
                                 currentlyOn ? DarkTheme.AccentAmber : DarkTheme.AccentGreen);
                             RefreshFromDiskAndHardwareAsync(false);
                         }
                         else
                         {
                             SetFooterStatus("Startup toggle failed: " + (string.IsNullOrEmpty(err) ? "exit code " + code : err), DarkTheme.AccentRed);
+                            BindUi();
                         }
                     });
                 }
@@ -1295,13 +1379,23 @@ namespace Undervolty.App
 
         private void OnResetStockClicked(object sender, EventArgs e)
         {
-            string args = string.Format(CultureInfo.InvariantCulture, "--gpu-reset --state-dir \"{0}\"", _stateDir);
+            if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
+            BindUi();
+            string args = string.Format(CultureInfo.InvariantCulture, "--gpu-reset --state-dir \"{0}\"", _stateDir.TrimEnd('\\', '/'));
             SetFooterStatus("Resetting GPU clocks & power limit to factory stock...", DarkTheme.AccentAmber);
             ThreadPool.QueueUserWorkItem(delegate
             {
-                int code;
-                string err;
-                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                int code = -1;
+                string err = string.Empty;
+                bool ok = false;
+                try
+                {
+                    ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _actionInFlight, 0);
+                }
                 if (IsHandleCreated && !IsDisposed)
                 {
                     BeginInvoke((MethodInvoker)delegate
@@ -1324,6 +1418,7 @@ namespace Undervolty.App
                         else
                         {
                             SetFooterStatus("Reset failed: " + (string.IsNullOrEmpty(err) ? "exit code " + code : err), DarkTheme.AccentRed);
+                            BindUi();
                         }
                     });
                 }

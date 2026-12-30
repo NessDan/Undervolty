@@ -1144,6 +1144,10 @@ namespace Undervolty.App
                 using (MainForm form = new MainForm(repoRoot, stateDirOverride, true, true))
                 {
                     form.SelectTab(tabIndex);
+                    if (tabIndex == 4 && form.GpuTabForTest != null)
+                    {
+                        form.GpuTabForTest.ProbeLiveHardwareSynchronously();
+                    }
                     using (Bitmap bmp = form.RenderFullScreenshotBitmap())
                     {
                         bmp.Save(pngPath, ImageFormat.Png);

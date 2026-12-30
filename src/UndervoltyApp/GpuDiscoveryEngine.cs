@@ -282,7 +282,17 @@ namespace Undervolty.App
                 // =========================================================================
                 UpdateProgress(0, "Phase0_StockBaseline", 4.0, "Phase 0/4: Resetting GPU to stock & measuring warm 3D + Compute + GDDR7 baseline...");
                 string resetErr;
-                _hw.ResetToStock(out resetErr);
+                if (!_hw.ResetToStock(out resetErr))
+                {
+                    _state.Status = "ABORTED";
+                    _state.AbortReason = NvmlNvapiNative.IsPermissionDeniedError(resetErr)
+                        ? "Administrator privileges are required to modify NVIDIA GPU clocks via NVML (" + resetErr + ")."
+                        : "Failed to reset GPU to stock before Phase 0 baseline: " + resetErr;
+                    _state.StageLabel = "Aborted: " + _state.AbortReason;
+                    LogEvent("ERROR", "Phase0_StockBaseline", _state.AbortReason);
+                    PersistState();
+                    return _state;
+                }
 
                 if (IsStopped()) return HandleUserStop();
 
@@ -382,12 +392,26 @@ namespace Undervolty.App
                     string applyErr;
                     if (!CommitSettingsWithGuard("phase1_core_sweep", caps, candSettings, out applyErr))
                     {
+                        if (NvmlNvapiNative.IsPermissionDeniedError(applyErr))
+                        {
+                            if (!string.IsNullOrEmpty(_cfg.StateDir))
+                            {
+                                GpuStateService.ClearPreCommitGuard(_cfg.StateDir, "Aborted due to missing Administrator privileges.");
+                            }
+                            _state.Status = "ABORTED";
+                            _state.AbortReason = "Administrator privileges are required for NVML V/F offset writes (" + applyErr + ").";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
+                            LogEvent("ERROR", "Phase1_CoreVfSweep", _state.AbortReason);
+                            PersistState();
+                            return _state;
+                        }
                         lowestFailedCoreOffset = Math.Min(lowestFailedCoreOffset, candidate);
                         RecordStep(1, "Phase1_CoreVfSweep", candSettings, "FAIL", "NVML apply rejected: " + applyErr, null);
                         if (!RecoverFromFailure("Phase1_CoreVfSweep", applyErr))
                         {
                             _state.Status = "ABORTED";
                             _state.AbortReason = "Driver failed to recover after NVML error: " + applyErr;
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
                             PersistState();
                             return _state;
                         }
@@ -461,9 +485,16 @@ namespace Undervolty.App
                     string applyErr;
                     if (!CommitSettingsWithGuard("phase2_transient_gate", caps, transSettings, out applyErr))
                     {
+                        if (!RecoverFromFailure("Phase2_TransientCliffGate", applyErr))
+                        {
+                            _state.Status = "ABORTED";
+                            _state.AbortReason = "Driver failed to recover during Phase 2 NVML apply (" + applyErr + ").";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
+                            PersistState();
+                            return _state;
+                        }
                         if (bestCoreOffset <= 0) break;
                         bestCoreOffset = Math.Max(0, bestCoreOffset - 15);
-                        RecoverFromFailure("Phase2_TransientCliffGate", applyErr);
                         continue;
                     }
 
@@ -526,6 +557,31 @@ namespace Undervolty.App
                 double peakVramGbs = baseline.VramBandwidthGbs;
                 int plateauStreak = 0;
 
+                // Establish an apples-to-apples 0 MHz GDDR7 bandwidth baseline under the active goal's
+                // core/cap/power settings (e.g., Quiet 80% power / 90% cap) so memory knee detection
+                // never false-triggers on +250 MHz against a higher-power stock baseline.
+                bool goalDiffersFromStock = targetCapMhz.HasValue ||
+                    (targetPowerW.HasValue && caps.PowerLimitDefaultW.HasValue && Math.Abs(targetPowerW.Value - caps.PowerLimitDefaultW.Value) > 1.0);
+                if (goalDiffersFromStock)
+                {
+                    GpuTuningSettings memRefSettings = new GpuTuningSettings();
+                    memRefSettings.CoreClockOffsetMhz = bestCoreOffset;
+                    memRefSettings.MaxLockedClockMhz = targetCapMhz;
+                    memRefSettings.MemClockOffsetMhz = 0;
+                    memRefSettings.PowerLimitWatts = targetPowerW;
+                    memRefSettings.PowerLimitPct = targetPowerPct;
+                    string refApplyErr;
+                    if (CommitSettingsWithGuard("phase3_gddr7_ref", caps, memRefSettings, out refApplyErr))
+                    {
+                        GpuStressRunResult refVram = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
+                        if (IsStopped()) return HandleUserStop();
+                        if (refVram.Passed && refVram.Metrics.VramBandwidthGbs > 0.1)
+                        {
+                            peakVramGbs = refVram.Metrics.VramBandwidthGbs;
+                        }
+                    }
+                }
+
                 for (int memCand = 250; memCand <= maxMemLimit; memCand += 250)
                 {
                     if (IsStopped()) return HandleUserStop();
@@ -548,7 +604,14 @@ namespace Undervolty.App
                     if (!CommitSettingsWithGuard("phase3_gddr7_knee", caps, memSettings, out applyErr))
                     {
                         RecordStep(3, "Phase3_Gddr7BandwidthKnee", memSettings, "FAIL", "NVML mem offset rejected: " + applyErr, null);
-                        RecoverFromFailure("Phase3_Gddr7BandwidthKnee", applyErr);
+                        if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", applyErr))
+                        {
+                            _state.Status = "ABORTED";
+                            _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 apply (" + applyErr + ").";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
+                            PersistState();
+                            return _state;
+                        }
                         break;
                     }
 
@@ -564,7 +627,14 @@ namespace Undervolty.App
                             "FAIL",
                             string.Format(CultureInfo.InvariantCulture, "GDDR7 +{0} MHz error ({1}) — locking prior clean +{2} MHz.", memCand, memRes.FailureReason, bestMemOffset),
                             memRes.Metrics);
-                        RecoverFromFailure("Phase3_Gddr7BandwidthKnee", memRes.FailureReason);
+                        if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", memRes.FailureReason))
+                        {
+                            _state.Status = "ABORTED";
+                            _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 sweep (" + memRes.FailureReason + ").";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
+                            PersistState();
+                            return _state;
+                        }
                         break;
                     }
 
@@ -653,6 +723,8 @@ namespace Undervolty.App
 
                 GpuTuningSettings finalSettings = null;
                 GpuMetricsSnapshot finalTunedMetrics = null;
+                bool soakPassed = false;
+                string lastSoakFailure = string.Empty;
 
                 for (int soakAttempt = 0; soakAttempt < 5; soakAttempt++)
                 {
@@ -668,7 +740,16 @@ namespace Undervolty.App
                     string applyErr;
                     if (!CommitSettingsWithGuard("phase4_combined_soak", caps, finalSettings, out applyErr))
                     {
-                        RecoverFromFailure("Phase4_CombinedSoakAndAB", applyErr);
+                        lastSoakFailure = "NVML apply failed: " + applyErr;
+                        if (!RecoverFromFailure("Phase4_CombinedSoakAndAB", applyErr))
+                        {
+                            _state.Status = "ABORTED";
+                            _state.AbortReason = "Driver failed to recover during Phase 4 apply (" + applyErr + ").";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
+                            PersistState();
+                            return _state;
+                        }
+                        if (finalCore == 0 && finalMem == 0) break;
                         finalCore = Math.Max(0, finalCore - 15);
                         finalMem = Math.Max(0, finalMem - 250);
                         continue;
@@ -687,14 +768,19 @@ namespace Undervolty.App
                         : soakTrans;
                     if (IsStopped()) return HandleUserStop();
 
+                    GpuStressRunResult abRun = null;
                     if (soakSteady.Passed && soakTrans.Passed && soakVram.Passed)
                     {
-                        // Final Stock-vs-Tuned A/B steady measurement
+                        // Final Stock-vs-Tuned A/B steady measurement — MUST also pass cleanly!
                         UpdateProgress(4, "Phase4_CombinedSoakAndAB", 95.0, "Phase 4/4: Running final Stock-vs-Tuned A/B validation...");
-                        GpuStressRunResult abRun = _stress.RunCombinedStress(_hw, abVerifyMs, baseThroughputPerMhz, false, IsStopped);
+                        abRun = _stress.RunCombinedStress(_hw, abVerifyMs, baseThroughputPerMhz, false, IsStopped);
                         if (IsStopped()) return HandleUserStop();
+                    }
 
-                        finalTunedMetrics = (abRun.Passed ? abRun.Metrics : soakSteady.Metrics).Clone();
+                    if (soakSteady.Passed && soakTrans.Passed && soakVram.Passed && abRun != null && abRun.Passed)
+                    {
+                        soakPassed = true;
+                        finalTunedMetrics = abRun.Metrics.Clone();
                         finalTunedMetrics.VramBandwidthGbs = soakVram.Metrics.VramBandwidthGbs;
                         finalSettings.TargetVoltageMv = finalTunedMetrics.VoltageMv > 0
                             ? (int?)((int)Math.Round(finalTunedMetrics.VoltageMv))
@@ -718,7 +804,12 @@ namespace Undervolty.App
                     }
                     else
                     {
-                        string failMsg = !soakSteady.Passed ? soakSteady.FailureReason : (!soakTrans.Passed ? soakTrans.FailureReason : soakVram.FailureReason);
+                        string failMsg = !soakSteady.Passed
+                            ? soakSteady.FailureReason
+                            : (!soakTrans.Passed
+                                ? soakTrans.FailureReason
+                                : (!soakVram.Passed ? soakVram.FailureReason : (abRun != null ? abRun.FailureReason : "Final A/B failed.")));
+                        lastSoakFailure = failMsg;
                         RecordStep(
                             4,
                             "Phase4_CombinedSoakAndAB",
@@ -730,6 +821,7 @@ namespace Undervolty.App
                         {
                             _state.Status = "ABORTED";
                             _state.AbortReason = "Driver failed to recover during Phase 4 soak.";
+                            _state.StageLabel = "Aborted: " + _state.AbortReason;
                             PersistState();
                             return _state;
                         }
@@ -739,13 +831,22 @@ namespace Undervolty.App
                     }
                 }
 
-                if (finalSettings == null)
+                if (!soakPassed || finalSettings == null || finalTunedMetrics == null)
                 {
-                    finalSettings = new GpuTuningSettings();
-                }
-                if (finalTunedMetrics == null)
-                {
-                    finalTunedMetrics = baseline.Clone();
+                    // NEVER save or declare COMPLETED on unverified settings! Reset to stock and ABORT honestly.
+                    string rbErr;
+                    _hw.ResetToStock(out rbErr);
+                    if (!string.IsNullOrEmpty(_cfg.StateDir))
+                    {
+                        GpuStateService.ClearPreCommitGuard(_cfg.StateDir, "Phase 4 soak did not verify stable — GPU reset to stock.");
+                    }
+                    _state.Recommended = new GpuTuningSettings();
+                    _state.Status = "ABORTED";
+                    _state.AbortReason = "Phase 4 combined soak failed after safety backoffs (GPU safely reset to stock): " + lastSoakFailure;
+                    _state.StageLabel = "Aborted (GPU reset to stock): " + _state.AbortReason;
+                    LogEvent("ERROR", "Phase4_CombinedSoakAndAB", _state.AbortReason);
+                    PersistState();
+                    return _state;
                 }
 
                 _state.Recommended = finalSettings;

@@ -195,27 +195,33 @@ namespace Undervolty.App
                 if (_nvapiLoadAttempted && _nvapiHandle == IntPtr.Zero) return false;
                 _nvapiLoadAttempted = true;
 
-                string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
-                string[] candidates = new string[]
+                if (_nvapiHandle == IntPtr.Zero)
                 {
-                    Path.Combine(sysDir, "nvapi64.dll"),
-                    "nvapi64.dll"
-                };
-                for (int i = 0; i < candidates.Length; i++)
-                {
-                    IntPtr h = LoadLibraryW(candidates[i]);
-                    if (h != IntPtr.Zero)
+                    string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                    string[] candidates = new string[]
                     {
-                        _nvapiHandle = h;
-                        break;
+                        Path.Combine(sysDir, "nvapi64.dll"),
+                        "nvapi64.dll"
+                    };
+                    for (int i = 0; i < candidates.Length; i++)
+                    {
+                        IntPtr h = LoadLibraryW(candidates[i]);
+                        if (h != IntPtr.Zero)
+                        {
+                            _nvapiHandle = h;
+                            break;
+                        }
                     }
                 }
                 if (_nvapiHandle == IntPtr.Zero) return false;
 
-                IntPtr pQi = GetProcAddress(_nvapiHandle, "nvapi_QueryInterface");
-                if (pQi == IntPtr.Zero) return false;
-                _nvapiQuery = Marshal.GetDelegateForFunctionPointer(pQi, typeof(NvapiQueryInterfaceFn)) as NvapiQueryInterfaceFn;
-                if (_nvapiQuery == null) return false;
+                if (_nvapiQuery == null)
+                {
+                    IntPtr pQi = GetProcAddress(_nvapiHandle, "nvapi_QueryInterface");
+                    if (pQi == IntPtr.Zero) return false;
+                    _nvapiQuery = Marshal.GetDelegateForFunctionPointer(pQi, typeof(NvapiQueryInterfaceFn)) as NvapiQueryInterfaceFn;
+                    if (_nvapiQuery == null) return false;
+                }
 
                 IntPtr pInit = _nvapiQuery(NvapiInitId);
                 if (pInit == IntPtr.Zero) return false;
@@ -226,6 +232,14 @@ namespace Undervolty.App
                 _nvapiInitialized = (rc == 0);
                 return _nvapiInitialized;
             }
+        }
+
+        public static bool IsPermissionDeniedError(string error)
+        {
+            if (string.IsNullOrEmpty(error)) return false;
+            return error.IndexOf("rc=4", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                error.IndexOf("NO_PERMISSION", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                error.IndexOf("Administrator", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static bool IsNvmlAvailable()
@@ -792,6 +806,7 @@ namespace Undervolty.App
             int memOff = Math.Max(memMin, Math.Min(memMax, settings.MemClockOffsetMhz));
 
             bool inited = false;
+            bool mutated = false;
             try
             {
                 int rc = NvmlNvapiNative.NvmlInit();
@@ -810,9 +825,14 @@ namespace Undervolty.App
                     return false;
                 }
 
-                // Safety ordering: apply frequency ceiling cap FIRST (keeping P8 idle at 210 MHz)
-                // before shifting the V/F curve up, so peak boost never overshoots target voltage.
-                if (settings.MaxLockedClockMhz.HasValue && settings.MaxLockedClockMhz.Value > 0)
+                bool hasCap = settings.MaxLockedClockMhz.HasValue && settings.MaxLockedClockMhz.Value > 0;
+
+                // Safety ordering:
+                //   - When CAPPING (MaxLockedClockMhz > 0): apply ceiling cap FIRST (keeping P8 idle at 210 MHz)
+                //     BEFORE shifting the V/F curve up, so peak boost never overshoots target voltage.
+                //   - When UNCAPPING (MaxLockedClockMhz == null): apply new Core/Mem offsets FIRST so any
+                //     prior high V/F offset is cleared/adjusted BEFORE unlocking the boost ceiling.
+                if (hasCap)
                 {
                     uint capMhz = (uint)Math.Max(300, settings.MaxLockedClockMhz.Value);
                     rc = NvmlNvapiNative.SetGpuLockedClocks(dev, NvmlNvapiNative.MinIdleLockedClockMhz, capMhz);
@@ -821,10 +841,7 @@ namespace Undervolty.App
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetGpuLockedClocks(210, {0}) failed (rc={1}).", capMhz, rc);
                         return false;
                     }
-                }
-                else
-                {
-                    NvmlNvapiNative.ResetGpuLockedClocks(dev);
+                    mutated = true;
                 }
 
                 if (caps.NvmlClockOffsetV1Supported)
@@ -833,12 +850,15 @@ namespace Undervolty.App
                     if (rc != 0)
                     {
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetClockOffsets(Core, {0}) failed (rc={1}).", coreOff, rc);
+                        if (mutated) RollbackDeviceInSession(dev, caps);
                         return false;
                     }
+                    mutated = true;
                     rc = NvmlNvapiNative.SetClockOffsets(dev, NvmlNvapiNative.ClockTypeMem, NvmlNvapiNative.Pstate0, memOff);
                     if (rc != 0 && rc != 3)
                     {
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetClockOffsets(Mem, {0}) failed (rc={1}).", memOff, rc);
+                        RollbackDeviceInSession(dev, caps);
                         return false;
                     }
                 }
@@ -848,12 +868,26 @@ namespace Undervolty.App
                     if (rc != 0)
                     {
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetGpcClkVfOffset({0}) failed (rc={1}).", coreOff, rc);
+                        if (mutated) RollbackDeviceInSession(dev, caps);
                         return false;
                     }
+                    mutated = true;
                     rc = NvmlNvapiNative.SetLegacyMemVfOffset(dev, memOff);
                     if (rc != 0 && rc != 3)
                     {
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetMemClkVfOffset({0}) failed (rc={1}).", memOff, rc);
+                        RollbackDeviceInSession(dev, caps);
+                        return false;
+                    }
+                }
+
+                if (!hasCap)
+                {
+                    rc = NvmlNvapiNative.ResetGpuLockedClocks(dev);
+                    if (rc != 0 && rc != 3)
+                    {
+                        error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceResetGpuLockedClocks() failed (rc={0}).", rc);
+                        RollbackDeviceInSession(dev, caps);
                         return false;
                     }
                 }
@@ -868,6 +902,7 @@ namespace Undervolty.App
                     if (rc != 0 && rc != 3)
                     {
                         error = string.Format(CultureInfo.InvariantCulture, "nvmlDeviceSetPowerManagementLimit({0} mW) failed (rc={1}).", mw, rc);
+                        RollbackDeviceInSession(dev, caps);
                         return false;
                     }
                 }
@@ -885,6 +920,33 @@ namespace Undervolty.App
                 {
                     try { NvmlNvapiNative.NvmlShutdown(); } catch { }
                 }
+            }
+        }
+
+        private static void RollbackDeviceInSession(IntPtr dev, GpuCapabilities caps)
+        {
+            try
+            {
+                // Reverse safety order: zero V/F offsets BEFORE unlocking boost ceiling!
+                if (caps != null && caps.NvmlClockOffsetV1Supported)
+                {
+                    NvmlNvapiNative.SetClockOffsets(dev, NvmlNvapiNative.ClockTypeGraphics, NvmlNvapiNative.Pstate0, 0);
+                    NvmlNvapiNative.SetClockOffsets(dev, NvmlNvapiNative.ClockTypeMem, NvmlNvapiNative.Pstate0, 0);
+                }
+                else if (caps != null && caps.LegacyVfOffsetSupported)
+                {
+                    NvmlNvapiNative.SetLegacyGpcVfOffset(dev, 0);
+                    NvmlNvapiNative.SetLegacyMemVfOffset(dev, 0);
+                }
+                NvmlNvapiNative.ResetGpuLockedClocks(dev);
+                if (caps != null && caps.PowerLimitDefaultW.HasValue && caps.PowerLimitDefaultW.Value > 0)
+                {
+                    uint defMw = (uint)Math.Round(caps.PowerLimitDefaultW.Value * 1000.0);
+                    NvmlNvapiNative.SetPowerManagementLimitMw(dev, defMw);
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -918,9 +980,8 @@ namespace Undervolty.App
                     return false;
                 }
 
-                int rcLock = NvmlNvapiNative.ResetGpuLockedClocks(dev);
-                if (rcLock != 0 && rcLock != 3) errs.Append("ResetGpuLockedClocks rc=" + rcLock + "; ");
-
+                // Safety ordering on reset: ALWAYS zero Core & Mem V/F offsets BEFORE unlocking
+                // the boost ceiling so the GPU never momentarily spikes uncapped at a high +MHz offset!
                 if (caps.NvmlClockOffsetV1Supported)
                 {
                     int rcCore = NvmlNvapiNative.SetClockOffsets(dev, NvmlNvapiNative.ClockTypeGraphics, NvmlNvapiNative.Pstate0, 0);
@@ -935,6 +996,9 @@ namespace Undervolty.App
                     int rcMem = NvmlNvapiNative.SetLegacyMemVfOffset(dev, 0);
                     if (rcMem != 0 && rcMem != 3) errs.Append("SetLegacyMemVfOffset(0) rc=" + rcMem + "; ");
                 }
+
+                int rcLock = NvmlNvapiNative.ResetGpuLockedClocks(dev);
+                if (rcLock != 0 && rcLock != 3) errs.Append("ResetGpuLockedClocks rc=" + rcLock + "; ");
 
                 if (caps.PowerLimitDefaultW.HasValue && caps.PowerLimitDefaultW.Value > 0)
                 {
@@ -1024,6 +1088,8 @@ namespace Undervolty.App
         public int ResetCount { get; private set; }
         public int ApplyCount { get; private set; }
         public bool LastFailWasEvent4101 { get; set; }
+        public bool SimulatePermissionDenied { get; set; }
+        public bool SimulateRecoveryFailure { get; set; }
 
         public SimulatedGpuBackend()
         {
@@ -1171,6 +1237,11 @@ namespace Undervolty.App
         public bool ApplySettings(GpuTuningSettings settings, out string error)
         {
             error = string.Empty;
+            if (SimulatePermissionDenied)
+            {
+                error = "nvmlDeviceSetClockOffsets(Core, 0) failed (rc=4 NVML_ERROR_NO_PERMISSION — Administrator required).";
+                return false;
+            }
             if (settings == null)
             {
                 error = "Null GPU settings.";
@@ -1202,6 +1273,11 @@ namespace Undervolty.App
         public bool ResetToStock(out string error)
         {
             error = string.Empty;
+            if (SimulatePermissionDenied)
+            {
+                error = "SetClockOffsets(Core,0) rc=4 (NVML_ERROR_NO_PERMISSION — Administrator required).";
+                return false;
+            }
             CurrentCoreOffsetMhz = 0;
             CurrentMaxLockedClockMhz = null;
             CurrentMemOffsetMhz = 0;
@@ -1212,6 +1288,11 @@ namespace Undervolty.App
 
         public bool WaitForDriverRecovery(int maxWaitMs, out string detail)
         {
+            if (SimulateRecoveryFailure)
+            {
+                detail = "Simulated GPU driver recovery timeout.";
+                return false;
+            }
             string resetErr;
             ResetToStock(out resetErr);
             detail = "Simulated GPU driver recovered cleanly after stock reset.";

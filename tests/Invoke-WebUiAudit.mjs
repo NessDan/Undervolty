@@ -429,7 +429,15 @@ function makeFixtureGpuStatus() {
       ],
     },
     bootStartup: { exists: true, enabled: true, status: 'ACTIVE', profileName: 'RTX 5080 Sweet-Spot Undervolt (+255MHz)' },
-    profiles: [{ id: 'rtx-5080-sweet-spot-255mhz', name: 'RTX 5080 Sweet-Spot Undervolt (+255MHz)' }],
+    profiles: [{
+      id: 'rtx-5080-sweet-spot-255mhz',
+      name: 'RTX 5080 Sweet-Spot (+255MHz)',
+      goalPreset: 'SweetSpot',
+      coreClockOffsetMhz: 255,
+      maxLockedClockMhz: 2820,
+      memClockOffsetMhz: 1500,
+      powerLimitWatts: 360.0,
+    }],
   };
 }
 
@@ -1324,6 +1332,25 @@ async function main() {
         await captureScreenshot(cdp, path.join(args.screenshotsDir, `gpu-${vp.w === 1280 ? 'desktop' : 'top'}-${vp.w}.png`), false);
       }
     }
+
+    // Verify Goal Preset / Profile selection survives periodic loadGpuStatus() poll without snapping back
+    const gpuPollPersist = await cdp.evalJs(`(async () => {
+      setGpuGoal('Quiet');
+      setGpuProfile('Quick');
+      setGpuMargin(-30, false);
+      await loadGpuStatus();
+      return {
+        goalActive: document.getElementById('gpuGoalQuiet')?.classList.contains('active') === true,
+        profActive: document.getElementById('gpuProfQuick')?.classList.contains('active') === true,
+        marginActive: document.getElementById('gpuMargin30')?.classList.contains('active') === true,
+        profSelectCount: document.getElementById('gpuProfileSelect')?.options?.length || 0,
+      };
+    })()`);
+    record(
+      gpuPollPersist.goalActive && gpuPollPersist.profActive && gpuPollPersist.marginActive && gpuPollPersist.profSelectCount >= 2,
+      '[GPU_TAB] Goal preset, tune profile, and safety margin survive periodic /api/gpu/status polls without snapping back',
+      JSON.stringify(gpuPollPersist)
+    );
 
     // ------------------------------------------------------------------
     // Suite 4: Optional Static Report (ReportGenerator.ps1) Mobile Audit
