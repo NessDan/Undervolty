@@ -114,6 +114,10 @@ namespace Undervolty.App
         public int ManualMemOffsetMhz { get { return _manualMemOffsetMhz; } }
         public double ManualPowerLimitWatts { get { return _manualPowerLimitWatts; } }
         public bool IsStartupSwitchOn { get { return _btnStartupToggle != null && _btnStartupToggle.Selected; } }
+        public bool IsApplyButtonEnabled { get { return _btnApplyGpu != null && _btnApplyGpu.Enabled; } }
+        public bool IsStartupButtonEnabled { get { return _btnStartupToggle != null && _btnStartupToggle.Enabled; } }
+        public bool IsSaveProfileButtonEnabled { get { return _btnSaveProfile != null && _btnSaveProfile.Enabled; } }
+        public bool IsResetButtonEnabled { get { return _btnResetStock != null && _btnResetStock.Enabled; } }
         public string FooterStatusText { get { return _lblFooterStatus != null ? _lblFooterStatus.Text : string.Empty; } }
         public string StartStopButtonText { get { return _btnStartStopFinder != null ? _btnStartStopFinder.Text : string.Empty; } }
 
@@ -847,12 +851,12 @@ namespace Undervolty.App
             _btnPwrPlus.Enabled = manualEnabled;
             _btnCapUnlock.Selected = !pending.MaxLockedClockMhz.HasValue;
 
-            // Footer buttons
-            _btnApplyGpu.Enabled = !isRunning && !busy && caps.VfUndervoltSupported;
-            _btnSaveProfile.Enabled = !isRunning && !busy && caps.Detected;
-            _btnResetStock.Enabled = !isRunning && !busy && caps.Detected;
-            _btnStartupToggle.Enabled = !isRunning && !busy && caps.VfUndervoltSupported;
+            // Footer buttons (guard Save & Startup-enable while Stock 0 preview is active; allow disabling Startup if already ON)
             bool startupOn = _bootMeta != null && _bootMeta.Enabled;
+            _btnApplyGpu.Enabled = !isRunning && !busy && caps.VfUndervoltSupported;
+            _btnSaveProfile.Enabled = !isRunning && !busy && caps.Detected && !_previewStockZero;
+            _btnResetStock.Enabled = !isRunning && !busy && caps.Detected;
+            _btnStartupToggle.Enabled = !isRunning && !busy && caps.VfUndervoltSupported && (startupOn || !_previewStockZero);
             _btnStartupToggle.Selected = startupOn;
             _btnStartupToggle.AccentColor = startupOn ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
 
@@ -1270,10 +1274,15 @@ namespace Undervolty.App
 
         private void OnToggleGpuStartupClicked(object sender, EventArgs e)
         {
+            bool currentlyOn = _bootMeta != null && _bootMeta.Enabled;
+            if (!currentlyOn && _previewStockZero)
+            {
+                SetFooterStatus("Select a tuned margin (+0 / -15 / -30) before enabling GPU Startup Auto-Apply.", DarkTheme.AccentAmber);
+                return;
+            }
             if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
             BindUi();
 
-            bool currentlyOn = _bootMeta != null && _bootMeta.Enabled;
             GpuTuningSettings s = GetEffectivePendingSettings();
             string cleanStateDir = _stateDir.TrimEnd('\\', '/');
             string args;
@@ -1342,6 +1351,11 @@ namespace Undervolty.App
 
         private void OnSaveGpuProfileClicked(object sender, EventArgs e)
         {
+            if (_previewStockZero)
+            {
+                SetFooterStatus("Select a tuned margin (+0 / -15 / -30) before saving a .uvgpu.json profile.", DarkTheme.AccentAmber);
+                return;
+            }
             try
             {
                 GpuCapabilities caps = (_liveCaps != null && _liveCaps.Detected) ? _liveCaps : (_discoveryState != null ? _discoveryState.Hardware : new GpuCapabilities());

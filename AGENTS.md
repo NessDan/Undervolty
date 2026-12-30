@@ -5,12 +5,14 @@ Automated Per-Core Curve Optimizer & PBO2 discovery suite for AMD AM5 (Ryzen 700
 ## Architecture
 
 - `scripts/Start-OverclockFinder.ps1` — 8-phase per-core tuning orchestrator with unattended crash-reboot recovery.
-- `scripts/Start-WebDashboard.ps1` — Embedded HTTP server (`HttpListener`, port `8484` + LAN) serving the live SPA control center and SSR BIOS Pocket Guide (`/?view=bios`).
+- `scripts/Start-GpuUndervoltFinder.ps1` — Automated 5-phase Windows GPU Undervolt Finder CLI wrapper (`SweetSpot` / `Quiet` / `MaxFps`, zero MSI Afterburner).
+- `scripts/Start-WebDashboard.ps1` — Embedded HTTP server (`HttpListener`, port `8484` + LAN) serving the live SPA control center (CPU + GPU tabs) and SSR BIOS Pocket Guide (`/?view=bios`).
 - `scripts/lib/` — Core PowerShell modules:
   - `Config.ps1` (profiles, `Get-DataRoot`, `Get-ActiveRunInfo`, atomic JSON I/O)
   - `ReportGenerator.ps1` (offline HTML dashboard `reports/dashboard.html` & BIOS artifacts)
+  - `GpuTuner.ps1` (NVIDIA NVML v1 `0x01000018` + NVAPI `0x465F9BCF` core mV probe/apply/reset & cross-ecosystem `.uvgpu.json` bridge)
   - `HardwareAdvisor.ps1`, `SmuBridge.ps1`, `StressRunners.ps1`, `ProfileVault.ps1`, `SiliconIntelligence.ps1`, `Telemetry.ps1`, `Watchdog.ps1`, `QrCode.ps1`
-- `src/UndervoltyApp/` — Native .NET 10 Windows desktop & system tray app (`Undervolty.exe`).
+- `src/UndervoltyApp/` — Native Windows desktop & system tray app (`Undervolty.exe`), including the native GPU Undervolt subsystem (`GpuModels.cs`, `GpuNvmlNvapi.cs`, `GpuStressEngine.cs`, `GpuStateService.cs`, `GpuDiscoveryEngine.cs`, `GpuCliRunner.cs`, `GpuTabPanel.cs`).
 - `src/SmuCtl/` — Native AM5 SMU bridge, PDH effective-clock sampler, x2APIC topology & microbench (`SmuCtl.exe`).
 - `cloud/undervolty-telemetry/` — Cloudflare Workers + D1 anonymous Silicon Lottery stats & Cloud Profile Vault.
 - `tests/Invoke-TestSuite.ps1` — Isolated end-to-end PowerShell verification suite (includes `Start-WebDashboard.ps1 -SelfTest` and `tests/Invoke-WebUiAudit.mjs`).

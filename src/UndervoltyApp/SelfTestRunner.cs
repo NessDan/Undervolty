@@ -4917,6 +4917,100 @@ namespace Undervolty.App
                 check(
                     p4FailAbortedOk && permAbortOk && presetSurvivesPollOk,
                     "gpu_regressions_phase4_soak_abort_permission_denied_and_preset_poll_persistence");
+
+                // 39h. Regression tests: Stock 0 (Pause) safety parity (blocks Save and Startup-enable while keeping
+                //      Startup-disable enabled if ON), plus Simple-mode GPU tab accessibility without nav-bar overlap
+                string szRoot = Path.Combine(tempRoot, "gpu_stockzero_guard");
+                string szStateDir = Path.Combine(szRoot, "state");
+                string szProfilesDir = Path.Combine(szRoot, "profiles");
+                string szLogsDir = Path.Combine(szRoot, "logs");
+                Directory.CreateDirectory(szStateDir);
+                Directory.CreateDirectory(szProfilesDir);
+                Directory.CreateDirectory(szLogsDir);
+
+                bool szOffGuardsOk = false;
+                bool szOnAllowsDisableOk = false;
+                bool szReenableOk = false;
+                using (GpuTabControl szTab = new GpuTabControl(gpuRepoRoot, szStateDir, true))
+                {
+                    szTab.SetDataDirs(szStateDir, szProfilesDir, szLogsDir);
+                    GpuBootAutoApplyMeta bootOffMeta = new GpuBootAutoApplyMeta { Enabled = false, Status = "DISABLED" };
+                    GpuBootAutoApplyMeta bootOnMeta = new GpuBootAutoApplyMeta { Enabled = true, Status = "ARMED" };
+
+                    szTab.ApplySimulatedPreviewForTest(simSweetHw.ProbeCapabilities(), sweetSt, bootOffMeta);
+                    bool initEnabledOk = szTab.IsSaveProfileButtonEnabled && szTab.IsStartupButtonEnabled &&
+                        szTab.IsApplyButtonEnabled && szTab.IsResetButtonEnabled;
+
+                    szTab.SelectSafetyMargin(0, true);
+                    bool disabledOnStockZero = !szTab.IsSaveProfileButtonEnabled && !szTab.IsStartupButtonEnabled &&
+                        szTab.IsApplyButtonEnabled && szTab.IsResetButtonEnabled;
+                    // Defensive handler guards: programmatic click cannot write a 0 MHz .uvgpu.json or invoke startup install
+                    Control saveBtnCtrl = FindChildByText(szTab, "Save .uvgpu.json");
+                    Control startupBtnCtrl = FindChildByText(szTab, "Apply GPU on Startup");
+                    InvokeControlClick(saveBtnCtrl);
+                    bool saveGuardBlocked = GpuStateService.ListGpuProfiles(szProfilesDir).Count == 0 &&
+                        szTab.FooterStatusText.IndexOf("tuned margin", StringComparison.OrdinalIgnoreCase) >= 0;
+                    InvokeControlClick(startupBtnCtrl);
+                    bool startupGuardBlocked = szTab.FooterStatusText.IndexOf("Startup", StringComparison.OrdinalIgnoreCase) >= 0;
+                    szOffGuardsOk = initEnabledOk && disabledOnStockZero && saveGuardBlocked && startupGuardBlocked;
+
+                    // When Startup is currently ON, Stock 0 still disables Save but keeps Startup toggle enabled so user can turn it OFF
+                    szTab.ApplySimulatedPreviewForTest(simSweetHw.ProbeCapabilities(), sweetSt, bootOnMeta);
+                    szTab.SelectSafetyMargin(0, true);
+                    szOnAllowsDisableOk = !szTab.IsSaveProfileButtonEnabled &&
+                        szTab.IsStartupButtonEnabled &&
+                        szTab.IsStartupSwitchOn &&
+                        szTab.IsApplyButtonEnabled &&
+                        szTab.IsResetButtonEnabled;
+
+                    // Returning to a tuned margin (-15 MHz Safer) re-enables Save and Startup cleanly
+                    szTab.SelectSafetyMargin(-15, false);
+                    szReenableOk = !szTab.PreviewStockZero && szTab.IsSaveProfileButtonEnabled && szTab.IsStartupButtonEnabled;
+                }
+
+                bool simpleModeGpuNavOk = false;
+                bool expertModeGpuNavOk = false;
+                using (MainForm modeGpuForm = new MainForm(gpuRepoRoot, gpuSimStateDir, true, true))
+                {
+                    modeGpuForm.SetExperienceMode(UiPreferences.ExperienceModeSimple);
+                    modeGpuForm.SelectTab(4);
+                    bool simpleVisAndBoundsOk = false;
+                    RunOffscreenFormAction(modeGpuForm, delegate()
+                    {
+                        Rectangle[] sRects = modeGpuForm.NavTabBoundsInVisualOrderForTest;
+                        simpleVisAndBoundsOk = modeGpuForm.IsGpuNavTabVisibleForTest &&
+                            modeGpuForm.IsGpuPanelVisibleForTest &&
+                            sRects != null && sRects.Length == 5 &&
+                            sRects[0].Right < sRects[1].Left &&
+                            sRects[1].Right < sRects[2].Left &&
+                            sRects[2].Right < sRects[3].Left &&
+                            sRects[3].Right < sRects[4].Left;
+                    });
+                    using (Bitmap simpleGpuShot = modeGpuForm.RenderFullScreenshotBitmap())
+                    {
+                        simpleModeGpuNavOk = simpleVisAndBoundsOk && HasRenderedUiContent(simpleGpuShot);
+                    }
+
+                    modeGpuForm.SetExperienceMode(UiPreferences.ExperienceModeExpert);
+                    modeGpuForm.SelectTab(4);
+                    RunOffscreenFormAction(modeGpuForm, delegate()
+                    {
+                        Rectangle[] eRects = modeGpuForm.NavTabBoundsInVisualOrderForTest;
+                        Rectangle ctxRect = modeGpuForm.NavContextBoundsForTest;
+                        expertModeGpuNavOk = modeGpuForm.IsGpuNavTabVisibleForTest &&
+                            modeGpuForm.IsGpuPanelVisibleForTest &&
+                            eRects != null && eRects.Length == 5 &&
+                            eRects[0].Right < eRects[1].Left &&
+                            eRects[1].Right < eRects[2].Left &&
+                            eRects[2].Right < eRects[3].Left &&
+                            eRects[3].Right < eRects[4].Left &&
+                            eRects[4].Right < ctxRect.Left;
+                    });
+                }
+
+                check(
+                    szOffGuardsOk && szOnAllowsDisableOk && szReenableOk && simpleModeGpuNavOk && expertModeGpuNavOk,
+                    "gpu_stock_zero_save_startup_guard_and_simple_mode_nav");
             }
             catch (Exception ex)
             {

@@ -5937,10 +5937,10 @@ function renderGpuUi() {
     const on = !!boot.enabled;
     stBtn.textContent = on ? 'Apply GPU on Startup: ON' : 'Apply GPU on Startup: OFF';
     stBtn.className = on ? 'btn primary' : 'btn';
-    stBtn.disabled = isRun || !canMut || !caps.vfUndervoltSupported;
+    stBtn.disabled = isRun || !canMut || !caps.vfUndervoltSupported || (gpuState.stockZero && !on);
   }
   if (el('gpuApplyBtn')) el('gpuApplyBtn').disabled = isRun || !canMut || !caps.vfUndervoltSupported;
-  if (el('gpuSaveBtn')) el('gpuSaveBtn').disabled = isRun || !canMut || !caps.detected;
+  if (el('gpuSaveBtn')) el('gpuSaveBtn').disabled = isRun || !canMut || !caps.detected || gpuState.stockZero;
   if (el('gpuResetBtn')) el('gpuResetBtn').disabled = isRun || !canMut || !caps.detected;
 }
 
@@ -5998,12 +5998,22 @@ async function onGpuReset() {
 }
 
 function onGpuSave() {
+  if (gpuState.stockZero) {
+    const stEl = el('gpuFooterStatus');
+    if (stEl) stEl.textContent = 'Select a tuned margin (+0 / -15 / -30) before saving a .uvgpu.json profile.';
+    return false;
+  }
   const p = getEffectiveGpuPending();
   return postGpuApi('/api/gpu/save', { coreClockOffsetMhz: p.core, maxLockedClockMhz: p.cap, memClockOffsetMhz: p.mem, powerLimitWatts: p.power, goalPreset: gpuState.goal, safetyMarginCoreMhz: gpuState.safetyMargin });
 }
 
 function onGpuStartupToggle() {
   const on = !!(gpuState.latest && gpuState.latest.bootStartup && gpuState.latest.bootStartup.enabled);
+  if (!on && gpuState.stockZero) {
+    const stEl = el('gpuFooterStatus');
+    if (stEl) stEl.textContent = 'Select a tuned margin (+0 / -15 / -30) before enabling GPU Startup Auto-Apply.';
+    return false;
+  }
   const p = getEffectiveGpuPending();
   return postGpuApi('/api/gpu/startup', { enable: !on, coreClockOffsetMhz: p.core, maxLockedClockMhz: p.cap, memClockOffsetMhz: p.mem, powerLimitWatts: p.power, goalPreset: gpuState.goal });
 }

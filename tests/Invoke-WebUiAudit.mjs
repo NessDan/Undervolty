@@ -1352,6 +1352,44 @@ async function main() {
       JSON.stringify(gpuPollPersist)
     );
 
+    // Verify Stock 0 (Pause) safety parity: blocks Save & Startup-enable when OFF, keeps Startup-disable enabled when ON
+    const gpuStockZeroGuard = await cdp.evalJs(`(() => {
+      const prevBoot = !!(gpuState.latest && gpuState.latest.bootStartup && gpuState.latest.bootStartup.enabled);
+      if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = false;
+      setGpuMargin(0, true);
+      const offState = {
+        saveDisabled: document.getElementById('gpuSaveBtn')?.disabled === true,
+        startupDisabled: document.getElementById('gpuStartupBtn')?.disabled === true,
+        applyEnabled: document.getElementById('gpuApplyBtn')?.disabled === false,
+        resetEnabled: document.getElementById('gpuResetBtn')?.disabled === false,
+      };
+      if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = true;
+      renderGpuUi();
+      const onState = {
+        saveDisabled: document.getElementById('gpuSaveBtn')?.disabled === true,
+        startupEnabledToTurnOff: document.getElementById('gpuStartupBtn')?.disabled === false,
+      };
+      if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = prevBoot;
+      setGpuMargin(-15, false);
+      const restored = {
+        saveEnabled: document.getElementById('gpuSaveBtn')?.disabled === false,
+        startupEnabled: document.getElementById('gpuStartupBtn')?.disabled === false,
+      };
+      return { offState, onState, restored };
+    })()`);
+    record(
+      gpuStockZeroGuard.offState.saveDisabled &&
+      gpuStockZeroGuard.offState.startupDisabled &&
+      gpuStockZeroGuard.offState.applyEnabled &&
+      gpuStockZeroGuard.offState.resetEnabled &&
+      gpuStockZeroGuard.onState.saveDisabled &&
+      gpuStockZeroGuard.onState.startupEnabledToTurnOff &&
+      gpuStockZeroGuard.restored.saveEnabled &&
+      gpuStockZeroGuard.restored.startupEnabled,
+      '[GPU_TAB] Stock 0 (Pause) guards Save & Startup-enable while allowing Startup-disable when ON',
+      JSON.stringify(gpuStockZeroGuard)
+    );
+
     // ------------------------------------------------------------------
     // Suite 4: Optional Static Report (ReportGenerator.ps1) Mobile Audit
     // ------------------------------------------------------------------

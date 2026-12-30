@@ -300,6 +300,21 @@ namespace Undervolty.App
             get { return _tabGpuPanel; }
         }
 
+        internal bool IsGpuNavTabVisibleForTest
+        {
+            get { return _tabBtnGpu != null && _tabBtnGpu.Visible; }
+        }
+
+        internal bool IsGpuPanelVisibleForTest
+        {
+            get { return _tabGpuPanel != null && _tabGpuPanel.Visible; }
+        }
+
+        internal Rectangle NavContextBoundsForTest
+        {
+            get { return _lblNavContext != null ? _lblNavContext.Bounds : Rectangle.Empty; }
+        }
+
         internal Rectangle[] NavTabBoundsInVisualOrderForTest
         {
             get
