@@ -19,8 +19,10 @@ Tests:
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -40,6 +42,24 @@ import urllib.request
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 sys.path.insert(0, APP_DIR)
 
+from undervolty_gpu import (
+    NVML_CLOCK_GRAPHICS,
+    NVML_CLOCK_MEM,
+    NVML_CLOCK_OFFSET_V1_SIZE,
+    NVML_CLOCK_OFFSET_V1_VERSION,
+    NVML_ERROR_NOT_SUPPORTED,
+    NVML_SUCCESS,
+    NvmlClockOffsetV1,
+    NvmlGpuBackend,
+    build_amdgpu_pp_od_commands,
+    build_uvgpu_profile,
+    enumerate_pci_gpus,
+    export_uvgpu_profile,
+    list_saved_uvgpu_profiles,
+    parse_amdgpu_pp_od_clk_voltage,
+    probe_amdgpu_sysfs,
+    probe_usb_gpu_status,
+)
 from undervolty_net import (
     _is_wpa_supplicant_pid,
     _stop_wpa_pidfile,
@@ -54,6 +74,7 @@ from undervolty_orchestrator import (
     PauseRequested,
     UndervoltyOrchestrator,
     compute_curve_shaper_caps,
+    compute_curve_shaper_ceiling,
     estimate_usb_profile_minutes,
     format_co_map_fingerprint,
     get_all_usb_profile_estimates,
@@ -104,20 +125,32 @@ from undervolty_platform import (
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_ansi_halfblock, render_svg
 from undervolty_transfer import (
     PRECOMMIT_SLOT_BYTES,
+    assert_telemetry_payload_has_no_pii,
+    build_anonymous_telemetry_payload,
+    build_preflight_advisor,
     build_uvprofile_object,
     can_run_ab_benchmark,
     compute_ab_summary,
+    compute_anonymous_chip_hash,
     decode_uv1_transfer_code,
     encode_uv1_transfer_code,
     export_all_usb_artifacts,
     format_elapsed_human,
+    get_telemetry_consent,
+    get_vendor_bios_guide,
     load_state_resilient,
     read_precommit_slot,
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
+    scan_matching_usb_profiles,
     select_peak_boost_candidate_core,
     select_top_boost_core,
+    set_telemetry_consent,
+    should_show_preflight_wizard,
+    submit_anonymous_telemetry,
     summarize_crash_counts,
+    vf_demand_basis_co,
+    write_precommit_slot,
 )
 from undervolty_tui import render_dashboard_frame
 from undervolty_web import create_server, render_spa_html
@@ -4691,6 +4724,613 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 tui_done.index("Option 2 — Windows Undervolty App"),
                 "TUI BIOS-only Option 1 must appear before Windows App Option 2!",
             )
+
+    def test_usb_telemetry_chiph_pii_consent_live_d1_sync_and_web_api(self) -> None:
+        """Verify telemetry_consent.json persistence, deterministic DMI-anchored chipHash,
+        strict PII sanitizer, mock D1 POST /api/v1/telemetry live cohort sync in Phase 7 & A/B Bench,
+        and Web /api/telemetry/consent + /api/telemetry/sync endpoints."""
+        received_bodies: list[dict] = []
+
+        class _MockTelemetryHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(ln).decode("utf-8")
+                body = json.loads(raw)
+                received_bodies.append(body)
+                resp = {
+                    "ok": True,
+                    "siliconLottery": {
+                        "percentile": 94,
+                        "topPercent": 6,
+                        "tier": "Diamond Silicon",
+                        "liveSampleCount": 42,
+                        "cohortLabel": body.get("cpuName", "AMD Ryzen 9 9950X3D"),
+                        "cohortType": "exact_cpu",
+                    },
+                }
+                out = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        mock_srv = http.server.HTTPServer(("127.0.0.1", 0), _MockTelemetryHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_th.start()
+        endpoint = f"http://127.0.0.1:{mock_port}/api/v1/telemetry"
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="uv-test-telem-") as td, \
+                 tempfile.TemporaryDirectory(prefix="uv-test-dmi-") as dmi_dir:
+                raw_uuid = "A1B2C3D4-5555-6666-7777-DEADBEEF1234"
+                with open(os.path.join(dmi_dir, "product_uuid"), "w", encoding="utf-8") as uf:
+                    uf.write(raw_uuid + "\n")
+
+                # 1. Default consent is opted out; set_telemetry_consent persists cleanly
+                c0 = get_telemetry_consent(td)
+                self.assertFalse(c0["hasDecision"])
+                self.assertFalse(c0["optedIn"])
+                c1 = set_telemetry_consent(td, True, source="USB_Appliance")
+                self.assertTrue(c1["optedIn"])
+                self.assertEqual(c1["source"], "USB_Appliance")
+                with open(os.path.join(td, "state", "telemetry_consent.json"), encoding="utf-8") as cf:
+                    consent_disk = json.load(cf)
+                self.assertEqual(consent_disk["optedIn"], True)
+                self.assertEqual(consent_disk["source"], "USB_Appliance")
+
+                # 2. Deterministic hardware-anchored chipHash matches exact SHA256 specification
+                sim = SimHardwareBackend(true_limits=[-30, -28, -32, -26], hard_crash_core=-1)
+                orch = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False)
+                st = orch.run(fresh=True)
+                st["simulated"] = False
+                st["profileName"] = "Standard"
+                hw = st["hardware"]
+                expected_hash = hashlib.sha256(
+                    f"Undervolty-SiliconLottery-v1|{raw_uuid}|{hw['cpuid']}|{hw['cpuName']}".encode("utf-8")
+                ).hexdigest()[:32]
+                got_hash = compute_anonymous_chip_hash(st, dmi_dir=dmi_dir)
+                self.assertEqual(got_hash, expected_hash)
+                self.assertEqual(len(got_hash), 32)
+
+                # 3. Payload builder + strict PII sanitizer (zero raw UUID / zero local paths)
+                payload = build_anonymous_telemetry_payload(st, dmi_dir=dmi_dir)
+                self.assertEqual(payload["chipHash"], expected_hash)
+                self.assertEqual(payload["profileName"], "Standard")
+                self.assertEqual(payload["appVersion"], "3.4.0")
+                self.assertNotIn(raw_uuid.lower(), json.dumps(payload).lower())
+                with self.assertRaises(ValueError):
+                    assert_telemetry_payload_has_no_pii('{"note": "' + raw_uuid + '"}', forbidden_raw_ids=[raw_uuid])
+                with self.assertRaises(ValueError):
+                    assert_telemetry_payload_has_no_pii('{"path": "/mnt/usb/undervolty/state/state.json"}')
+                with self.assertRaises(ValueError):
+                    assert_telemetry_payload_has_no_pii('{"path": "C:\\\\Users\\\\Alice\\\\secret"}')
+
+                # 4. Submit live telemetry -> writes telemetry_last_payload.json + updates state & .uvprofile.json
+                res = submit_anonymous_telemetry(st, td, endpoint_url=endpoint, dmi_dir=dmi_dir)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["sent"])
+                self.assertTrue(os.path.isfile(os.path.join(td, "state", "telemetry_last_payload.json")))
+                self.assertEqual(st["siliconLottery"]["source"], "live-d1-cohort")
+                self.assertEqual(st["siliconLottery"]["percentile"], 94)
+                self.assertEqual(st["siliconLottery"]["topPercent"], 6)
+                self.assertEqual(st["siliconLottery"]["sampleSize"], 42)
+                self.assertEqual(st["siliconLottery"]["tier"], "Diamond Silicon")
+                self.assertTrue(bool(st["siliconLottery"]["telemetrySyncedUtc"]))
+                prof_path = st["exports"]["profilePath"]
+                with open(prof_path, encoding="utf-8") as pf:
+                    prof_disk = json.load(pf)
+                self.assertEqual(prof_disk["lotterySource"], "live-d1-cohort")
+                self.assertEqual(prof_disk["state"]["siliconLottery"]["sampleSize"], 42)
+
+                # 5. Web UI /api/telemetry/consent & /api/telemetry/sync + TUI live cohort badge
+                tui_live = render_dashboard_frame(td, sim.info(), {}, st, 8484)
+                self.assertIn("Live Global Cohort (42 chips)", tui_live)
+                self.assertIn("Diamond Silicon", tui_live)
+
+                srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True, telemetry_endpoint_url=endpoint)
+                wport = srv.server_address[1]
+                wth = threading.Thread(target=srv.serve_forever, daemon=True)
+                wth.start()
+                try:
+                    wbase = f"http://127.0.0.1:{wport}"
+                    req_c = urllib.request.Request(
+                        f"{wbase}/api/telemetry/consent",
+                        data=json.dumps({"optedIn": False}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_c, timeout=5) as r:
+                        cj = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(cj["ok"])
+                    self.assertFalse(cj["consent"]["optedIn"])
+
+                    # Opted-out /api/telemetry/sync refuses politely (HTTP 400 OPTED_OUT)
+                    req_s0 = urllib.request.Request(
+                        f"{wbase}/api/telemetry/sync",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as he:
+                        urllib.request.urlopen(req_s0, timeout=5)
+                    self.assertEqual(he.exception.code, 400)
+
+                    # Re-opt-in & sync via Web API
+                    req_c2 = urllib.request.Request(
+                        f"{wbase}/api/telemetry/consent",
+                        data=json.dumps({"optedIn": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_c2, timeout=5) as r:
+                        self.assertTrue(json.loads(r.read().decode("utf-8"))["consent"]["optedIn"])
+                    req_s1 = urllib.request.Request(
+                        f"{wbase}/api/telemetry/sync",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_s1, timeout=5) as r:
+                        sj = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(sj["ok"])
+                    self.assertEqual(sj["siliconLottery"]["source"], "live-d1-cohort")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # 6. Auto-sync inside Phase 7 & standalone A/B Bench when opted in + non-simulated
+                before_cnt = len(received_bodies)
+                orch_live = UndervoltyOrchestrator(
+                    data_root=td,
+                    backend=sim,
+                    profile_name="SelfTest",
+                    use_watchdog=False,
+                    telemetry_endpoint_url=endpoint,
+                )
+                orig_info = sim.info
+
+                def _non_sim_info():
+                    d = orig_info()
+                    d["simMode"] = False
+                    return d
+
+                with mock.patch.object(sim, "info", side_effect=_non_sim_info):
+                    st_p7 = orch_live.run(fresh=True)
+                self.assertEqual(st_p7["status"], "COMPLETED")
+                self.assertEqual(st_p7["siliconLottery"]["source"], "live-d1-cohort")
+                self.assertGreater(len(received_bodies), before_cnt)
+
+                ab_before = len(received_bodies)
+                ab_res = orch_live.run_benchmark_ab_only()
+                self.assertTrue(ab_res["ok"])
+                self.assertGreater(len(received_bodies), ab_before)
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_preflight_advisor_stock_vs_nonzero_and_autoskip_on_recovery(self) -> None:
+        """Verify build_preflight_advisor detects stock vs non-zero CO/CS, emits vendor Watchdog 2.68s
+        BIOS paths, and strictly auto-skips on AUTO_RESUMING / precommit_marker / RUNNING / PAUSED / LOCKDOWN."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-pf-") as td:
+            hw_stock = {
+                "cpu": {"name": "AMD Ryzen 9 9950X3D 16-Core Processor", "mbVendor": "ASUSTeK COMPUTER INC.", "mbName": "ROG STRIX X870E-E GAMING WIFI", "cpuid": "0x00B40F40"},
+                "topology": {"physicalCores": 16, "ccds": 2},
+                "pbo": {"hasNonZeroCo": False, "fmaxMhz": 5950, "isExpoActive": True},
+                "curveShaper": {"supported": True, "hasNonZero": False},
+            }
+            pf_ok = build_preflight_advisor(hw_stock, data_root=td)
+            self.assertEqual(pf_ok["vendor"], "ASUS")
+            self.assertTrue(pf_ok["allReady"])
+            self.assertFalse(pf_ok["hasWarnings"])
+            self.assertEqual(len(pf_ok["items"]), 5)
+            by_id = {it["id"]: it for it in pf_ok["items"]}
+            self.assertEqual(by_id["stock_baseline"]["status"], "ok")
+            self.assertIn("Stock 0 baseline verified", by_id["stock_baseline"]["detail"])
+            self.assertIn("Core Watchdog -> 2.68s", by_id["core_watchdog"]["biosPath"])
+            self.assertIn("+200 MHz", by_id["pbo_boost"]["badge"])
+            self.assertTrue(by_id["telemetry_leaderboard"]["interactive"])
+            self.assertFalse(by_id["telemetry_leaderboard"]["optedIn"])
+
+            # Non-zero CO or CS at boot MUST raise warning on item 1
+            hw_dirty = json.loads(json.dumps(hw_stock))
+            hw_dirty["pbo"]["hasNonZeroCo"] = True
+            hw_dirty["cpu"]["mbVendor"] = "MSI"
+            hw_dirty["cpu"]["mbName"] = "MAG X870 TOMAHAWK WIFI"
+            pf_warn = build_preflight_advisor(hw_dirty, data_root=td)
+            self.assertEqual(pf_warn["vendor"], "MSI")
+            self.assertFalse(pf_warn["allReady"])
+            self.assertTrue(pf_warn["hasWarnings"])
+            self.assertEqual(pf_warn["items"][0]["status"], "warn")
+            self.assertIn("Core Watchdog -> 2.68s", pf_warn["items"][3]["biosPath"])
+
+            # Auto-skip invariants
+            self.assertTrue(should_show_preflight_wizard(None, auto_resume=None, data_root=td))
+            self.assertFalse(should_show_preflight_wizard(None, auto_resume={"active": True, "remainingSec": 4}, data_root=td))
+            self.assertFalse(should_show_preflight_wizard({"status": "RUNNING"}, data_root=td))
+            self.assertFalse(should_show_preflight_wizard({"status": "PAUSED"}, data_root=td))
+            self.assertFalse(should_show_preflight_wizard({"status": "COMPLETED"}, data_root=td))
+            self.assertFalse(should_show_preflight_wizard({"status": "ABORTED_THERMAL_LIMIT"}, data_root=td))
+            self.assertFalse(should_show_preflight_wizard(None, data_root=td, kernel_lockdown="integrity", smu_present=False))
+            self.assertFalse(should_show_preflight_wizard(None, data_root=td, usb_writable=False))
+
+            # Active precommit_marker MUST suppress Pre-Flight Wizard even when state is IDLE/None!
+            mk_path = os.path.join(td, "state", "precommit_marker.json")
+            write_precommit_slot(mk_path, {"phase": "Phase4_DeepIsolated", "core": 2, "offset": -24}, sync_fs=False)
+            self.assertFalse(should_show_preflight_wizard(None, data_root=td))
+            os.unlink(mk_path)
+            self.assertTrue(should_show_preflight_wizard(None, data_root=td))
+
+            # TUI IDLE renders Pre-Flight summary; TUI AUTO_RESUMING hides it
+            tui_idle = render_dashboard_frame(td, hw_stock, {}, None, 8484)
+            self.assertIn("Pre-Flight BIOS & Rig Readiness", tui_idle)
+            self.assertIn("Core Watchdog -> 2.68s", tui_idle)
+            tui_ar = render_dashboard_frame(td, hw_stock, {}, None, 8484, auto_resume={"active": True, "remainingSec": 4.0, "profileName": "Standard", "percentComplete": 50.0})
+            self.assertNotIn("Pre-Flight BIOS & Rig Readiness", tui_ar)
+
+    def test_progressive_deepening_skips_phases_0_to_3_and_multibclk_vf_shift(self) -> None:
+        """Verify progressive deepening seeds Phase 4 from shallower completed profile and skips
+        Phases 0-3 (recording upgradedFromProfile), and verify Multi-BCLK V/F shift formula & clamping."""
+        # Exact Cloudflare worker vfDemandBasisCo parity checks:
+        self.assertAlmostEqual(vf_demand_basis_co(100.0), 0.0, places=6)
+        self.assertAlmostEqual(vf_demand_basis_co(102.5), 20.0, places=6)
+        self.assertAlmostEqual(vf_demand_basis_co(104.5), 36.0 + 0.45 * 4.0, places=6)  # 37.8
+
+        with tempfile.TemporaryDirectory(prefix="uv-test-seed-") as td:
+            sim = SimHardwareBackend(true_limits=[-30, -28, -32, -26], hard_crash_core=-1)
+            orch1 = UndervoltyOrchestrator(data_root=td, backend=sim, profile_name="SelfTest", use_watchdog=False, bclk_mhz=100.0)
+            st1 = orch1.run(fresh=True)
+            self.assertEqual(st1["status"], "COMPLETED")
+
+            # Mark saved profile as Express @ 100.0 MHz so deepening Express -> SelfTest/Standard is scanned cleanly
+            prof_path = st1["exports"]["profilePath"]
+            with open(prof_path, encoding="utf-8") as pf:
+                pdoc = json.load(pf)
+            pdoc["tuningProfile"] = "Express"
+            pdoc["state"]["profileName"] = "Express"
+            save_atomic_fsync(prof_path, json.dumps(pdoc, indent=2).encode("utf-8"))
+
+            matches_100 = scan_matching_usb_profiles(td, hw_info=sim.info(), live_bclk_mhz=100.0)
+            self.assertEqual(len(matches_100), 1)
+            self.assertEqual(matches_100[0]["recommendedSeedMode"], "deepen")
+            self.assertTrue(matches_100[0]["sameBclk"])
+            self.assertIn("Standard", matches_100[0]["canDeepenTargets"])
+
+            # 1. Progressive Deepening (seed_mode="deepen") MUST skip Phases 0, 1, 2, 3 completely!
+            orch_deep = UndervoltyOrchestrator(
+                data_root=td,
+                backend=sim,
+                profile_name="SelfTest",
+                use_watchdog=False,
+                bclk_mhz=100.0,
+                seed_profile_id=matches_100[0]["id"],
+                seed_mode="deepen",
+            )
+            with mock.patch.object(orch_deep, "_phase0_baseline", side_effect=AssertionError("Phase 0 must be skipped!")), \
+                 mock.patch.object(orch_deep, "_phase1_pbo_envelope", side_effect=AssertionError("Phase 1 must be skipped!")), \
+                 mock.patch.object(orch_deep, "_phase2_binary_search", side_effect=AssertionError("Phase 2 must be skipped!")), \
+                 mock.patch.object(orch_deep, "_phase3_clock_stretch", side_effect=AssertionError("Phase 3 must be skipped!")):
+                st_deep = orch_deep.run(fresh=True)
+
+            self.assertEqual(st_deep["status"], "COMPLETED")
+            self.assertEqual(st_deep["upgradedFromProfile"], "Express")
+            self.assertEqual(st_deep["seedInfo"]["mode"], "deepen")
+            for i in range(4):
+                ci = st_deep["cores"][str(i)]
+                self.assertTrue(ci["phase2Done"])
+                self.assertTrue(ci["phase3Done"])
+                self.assertTrue(ci["phase4Done"])
+                self.assertIsNotNone(ci["combinedCandidate"])
+                self.assertIsNotNone(ci["finalRecommendedCo"])
+
+            # 2. Multi-BCLK V/F Shift Seeding (100.0 -> 103.0 MHz => shift = round(24.1125 - 0) = +24, clamped [coMin, 0])
+            matches_103 = scan_matching_usb_profiles(td, hw_info=sim.info(), live_bclk_mhz=103.0)
+            self.assertGreaterEqual(len(matches_103), 1)
+            m103_express = next(m for m in matches_103 if m["id"] == matches_100[0]["id"])
+            self.assertEqual(m103_express["recommendedSeedMode"], "bclk_shift")
+            self.assertEqual(m103_express["vfShiftCo"], round(vf_demand_basis_co(103.0) - vf_demand_basis_co(100.0)))
+
+            orch_bclk = UndervoltyOrchestrator(
+                data_root=td,
+                backend=sim,
+                profile_name="SelfTest",
+                use_watchdog=False,
+                bclk_mhz=103.0,
+                seed_profile_id=m103_express["id"],
+                seed_mode="bclk_shift",
+            )
+            orch_bclk.state = orch_bclk._init_fresh_state(sim.info())
+            orch_bclk._apply_seed_profile_to_fresh_state(sim.info())
+            self.assertEqual(orch_bclk.state["seedInfo"]["mode"], "bclk_shift")
+            self.assertEqual(orch_bclk.state["seedInfo"]["vfShiftCo"], 24)
+            self.assertEqual(orch_bclk.state["currentPhase"], "Phase0_Baseline")
+            for i in range(4):
+                seed_v = orch_bclk.state["cores"][str(i)]["phase2SeedCo"]
+                self.assertGreaterEqual(seed_v, orch_bclk.co_min)
+                self.assertLessEqual(seed_v, 0)
+                orig_comb = pdoc["state"]["cores"][str(i)]["combinedLimit"]
+                expected_shift = max(orch_bclk.co_min, min(0, int(orig_comb) + 24))
+                self.assertEqual(seed_v, expected_shift)
+
+            # Downward BCLK shift (103.0 -> 100.0) clamps cleanly at coMin (-40)!
+            pdoc["bclkMhz"] = 103.0
+            pdoc["state"]["bclkMhz"] = 103.0
+            for i in range(4):
+                pdoc["state"]["cores"][str(i)]["combinedLimit"] = -30
+            save_atomic_fsync(prof_path, json.dumps(pdoc, indent=2).encode("utf-8"))
+            orch_down = UndervoltyOrchestrator(
+                data_root=td,
+                backend=sim,
+                profile_name="SelfTest",
+                use_watchdog=False,
+                bclk_mhz=100.0,
+                co_min=-40,
+                seed_profile_id=pdoc["id"],
+                seed_mode="bclk_shift",
+            )
+            orch_down.state = orch_down._init_fresh_state(sim.info())
+            orch_down._apply_seed_profile_to_fresh_state(sim.info())
+            for i in range(4):
+                self.assertEqual(orch_down.state["cores"][str(i)]["phase2SeedCo"], -40)
+
+    def test_curve_shaper_med_band_safety_guard_unattributed_vs_attributed(self) -> None:
+        """Unattributed all-core Phase 5 failures (core=None) MUST fold into headroomCapMed
+        preserving safety buffer after +cs_backoff, while attributed single-core crashes (core!=None)
+        keep Med governed by abs_floor_med + Band 0 cliff_drop."""
+        self.assertIs(compute_curve_shaper_ceiling, compute_curve_shaper_caps)
+        cores = {str(i): {"logicalCore": i, "ccd": 0 if i < 8 else 1, "cppcPerfRank": 230 - i, "failedOffsets": []} for i in range(16)}
+        co_map = {i: -20 for i in range(16)}
+
+        # 1. Attributed single-core Phase 5 rotation crash (core=8 at -22):
+        #    High/Max clamped to 0, while Med remains governed by abs_floor_med (-40 - (-20) = -20 -> -12)!
+        caps_attr = compute_curve_shaper_ceiling(
+            cores=cores,
+            co_map=co_map,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": 8, "offset": -22, "workload": "combined_rotate", "reason": "HARD_CRASH"}],
+        )
+        self.assertEqual(caps_attr["headroomCapHigh"], 0)
+        self.assertEqual(caps_attr["headroomCapMax"], 0)
+        self.assertEqual(caps_attr["headroomCapMed"], -12)
+
+        # 2. Unattributed all-core Phase 5 failure (core=None at -28, co=-20, buf=2, cs_backoff=3):
+        #    probe_cap = (-28+1)-(-20) = -7, final_cap = (-28+2+1-3)-(-20) = -8 -> Med clamped to -7 (NOT -12)!
+        caps_unattr_mod = compute_curve_shaper_ceiling(
+            cores=cores,
+            co_map=co_map,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": None, "offset": -28, "workload": "combined_all_core", "reason": "CALC_ERROR"}],
+        )
+        self.assertEqual(caps_unattr_mod["headroomCapMed"], -7)
+        self.assertEqual(caps_unattr_mod["phase5UnattributedMedCap"], -7)
+
+        # 3. Tight unattributed Phase 5 failure (core=None at -23, co=-20, buf=2, cs_backoff=3):
+        #    probe_cap = -2, final_cap = -3 -> raw -2 -> 0-yield normalized to 0!
+        caps_unattr_tight = compute_curve_shaper_ceiling(
+            cores=cores,
+            co_map=co_map,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": None, "offset": -23, "workload": "combined_all_core", "reason": "HARD_CRASH"}],
+        )
+        self.assertEqual(caps_unattr_tight["rawHeadroomCapMed"], -2)
+        self.assertEqual(caps_unattr_tight["headroomCapMed"], 0)
+
+        # 4. Unattributed Phase 5 0-offset crash clamps Med strictly to 0!
+        caps_unattr_zero = compute_curve_shaper_ceiling(
+            cores=cores,
+            co_map=co_map,
+            safety_buffer=2,
+            ccds=2,
+            crash_history=[{"phase": "Phase5_CombinedValidation", "core": None, "offset": 0, "workload": "combined_all_core", "reason": "HARD_CRASH"}],
+        )
+        self.assertEqual(caps_unattr_zero["headroomCapMed"], 0)
+
+    def test_experimental_gpu_lab_nvml_v1_abi_amdgpu_parser_and_uvgpu_export(self) -> None:
+        """Verify NvmlClockOffsetV1 (24B, 0x01000018), mock NVML Blackwell v1 + legacy fallback,
+        PCI enumeration (RTX 5080 10de:2c02 + AMD 1002:744c), amdgpu pp_od_clk_voltage parser,
+        .uvgpu.json v1 export, Web /api/gpu/* endpoints, and build-iso.sh staging."""
+        # 1. Exact empirical Blackwell NVML C ABI verification
+        self.assertEqual(ctypes.sizeof(NvmlClockOffsetV1), 24)
+        self.assertEqual(NVML_CLOCK_OFFSET_V1_SIZE, 24)
+        self.assertEqual(NVML_CLOCK_OFFSET_V1_VERSION, 0x01000018)
+
+        # 2. Mock Blackwell NVML library where legacy returns rc=3 (NOT_SUPPORTED) and v1 returns rc=0!
+        seen_versions: list[int] = []
+
+        class _FakeBlackwellNvml:
+            def nvmlInit_v2(self):
+                return NVML_SUCCESS
+
+            def nvmlShutdown(self):
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, out_ptr):
+                out_ptr._obj.value = 0x1234
+                return NVML_SUCCESS
+
+            def nvmlSystemGetDriverVersion(self, buf, sz):
+                buf.value = b"570.124.06"
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetName(self, handle, buf, sz):
+                buf.value = b"NVIDIA GeForce RTX 5080"
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetGpcClkVfOffset(self, handle, out_ptr):
+                return NVML_ERROR_NOT_SUPPORTED
+
+            def nvmlDeviceGetClockOffsets(self, handle, st_ptr):
+                st = st_ptr._obj
+                seen_versions.append(int(st.version))
+                if st.version != 0x01000018:
+                    return NVML_ERROR_NOT_SUPPORTED
+                if st.type == NVML_CLOCK_GRAPHICS:
+                    st.clockOffsetMHz = 150
+                    st.minClockOffsetMHz = -1000
+                    st.maxClockOffsetMHz = 1000
+                elif st.type == NVML_CLOCK_MEM:
+                    st.clockOffsetMHz = 500
+                    st.minClockOffsetMHz = -2000
+                    st.maxClockOffsetMHz = 6000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetPowerManagementLimitConstraints(self, handle, min_p, max_p):
+                min_p._obj.value = 250000
+                max_p._obj.value = 400000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetPowerManagementDefaultLimit(self, handle, def_p):
+                def_p._obj.value = 360000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetPowerManagementLimit(self, handle, cur_p):
+                cur_p._obj.value = 360000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetTemperature(self, handle, sensor, out_p):
+                out_p._obj.value = 44
+                return NVML_SUCCESS
+
+            def nvmlDeviceSetGpuLockedClocks(self, handle, min_m, max_m):
+                return NVML_SUCCESS
+
+            def nvmlDeviceResetGpuLockedClocks(self, handle):
+                return NVML_SUCCESS
+
+        nv_backend = NvmlGpuBackend(lib=_FakeBlackwellNvml())
+        ok_init, err_init = nv_backend.load_and_init()
+        self.assertTrue(ok_init, err_init)
+        probed = nv_backend.probe_device(0)
+        nv_backend.shutdown()
+        self.assertTrue(probed["ok"])
+        self.assertTrue(probed["vfUndervoltSupported"])
+        self.assertEqual(probed["method"], "nvml_clock_offset_v1_locked_cap")
+        self.assertEqual(probed["coreOffsetRangeMhz"], [-1000, 1000])
+        self.assertEqual(probed["memOffsetRangeMhz"], [-2000, 6000])
+        self.assertEqual(probed["powerLimitRangeWatts"], [250, 400])
+        self.assertEqual(probed["powerLimitDefaultWatts"], 360)
+        self.assertEqual(seen_versions, [0x01000018, 0x01000018])
+
+        # 3. AMD amdgpu pp_od_clk_voltage parser & command builder
+        sample_pp_od = (
+            "OD_SCLK:\n0: 500Mhz\n1: 2950Mhz\n"
+            "OD_MCLK:\n0: 97Mhz\n1: 1250Mhz\n"
+            "OD_VDDGFX_OFFSET:\n-45mV\n"
+            "OD_RANGE:\nSCLK: 500Mhz 3300Mhz\nMCLK: 97Mhz 1500Mhz\nVDDGFX_OFFSET: -200mV 0mV\n"
+        )
+        parsed_amd = parse_amdgpu_pp_od_clk_voltage(sample_pp_od)
+        self.assertEqual(parsed_amd["sclkMinMhz"], 500)
+        self.assertEqual(parsed_amd["sclkMaxMhz"], 2950)
+        self.assertEqual(parsed_amd["vddgfxOffsetMv"], -45)
+        self.assertEqual(parsed_amd["sclkRangeMhz"], [500, 3300])
+        self.assertEqual(parsed_amd["vddgfxOffsetRangeMv"], [-200, 0])
+        amd_cmds = build_amdgpu_pp_od_commands(vddgfx_offset_mv=-60, max_sclk_mhz=2850, power_limit_watts=300)
+        self.assertEqual(amd_cmds["ppOdWrites"], ["s 1 2850", "vo -60", "c"])
+        self.assertEqual(amd_cmds["power1CapUw"], 300_000_000)
+
+        # 4. PCI enumeration (fake /sys/bus/pci/devices with RTX 5080 10de:2c02 + AMD 1002:744c) + .uvgpu.json export + Web API
+        with tempfile.TemporaryDirectory(prefix="uv-test-gpu-") as td, \
+             tempfile.TemporaryDirectory(prefix="uv-test-pci-") as pci_root:
+            nv_dev = os.path.join(pci_root, "0000:01:00.0")
+            os.makedirs(nv_dev, exist_ok=True)
+            with open(os.path.join(nv_dev, "class"), "w", encoding="utf-8") as f:
+                f.write("0x030000\n")
+            with open(os.path.join(nv_dev, "vendor"), "w", encoding="utf-8") as f:
+                f.write("0x10de\n")
+            with open(os.path.join(nv_dev, "device"), "w", encoding="utf-8") as f:
+                f.write("0x2c02\n")
+
+            amd_dev = os.path.join(pci_root, "0000:03:00.0")
+            os.makedirs(os.path.join(amd_dev, "hwmon", "hwmon0"), exist_ok=True)
+            with open(os.path.join(amd_dev, "class"), "w", encoding="utf-8") as f:
+                f.write("0x030000\n")
+            with open(os.path.join(amd_dev, "vendor"), "w", encoding="utf-8") as f:
+                f.write("0x1002\n")
+            with open(os.path.join(amd_dev, "device"), "w", encoding="utf-8") as f:
+                f.write("0x744c\n")
+            with open(os.path.join(amd_dev, "pp_od_clk_voltage"), "w", encoding="utf-8") as f:
+                f.write(sample_pp_od)
+            with open(os.path.join(amd_dev, "hwmon", "hwmon0", "power1_cap"), "w", encoding="utf-8") as f:
+                f.write("315000000\n")
+
+            gpus = enumerate_pci_gpus(pci_root=pci_root)
+            self.assertEqual(len(gpus), 2)
+            self.assertEqual(gpus[0]["pciDeviceId"], "10de:2c02")
+            self.assertEqual(gpus[0]["gpuName"], "NVIDIA GeForce RTX 5080")
+            self.assertEqual(gpus[0]["activeDriver"], "unbound")
+            self.assertEqual(gpus[1]["pciDeviceId"], "1002:744c")
+
+            amd_sys = probe_amdgpu_sysfs(amd_dev)
+            self.assertTrue(amd_sys["ppOdAvailable"])
+            self.assertEqual(amd_sys["powerLimitWatts"], 315)
+
+            gstat = probe_usb_gpu_status(data_root=td, pci_root=pci_root, nvml_lib_path="/nonexistent/libnvidia-ml.so.1")
+            self.assertEqual(gstat["gpuCount"], 2)
+            self.assertEqual(gstat["primaryGpu"]["pciDeviceId"], "10de:2c02")
+            self.assertIn("nvidia-open", gstat["primaryGpu"]["explanation"])
+            self.assertEqual(gstat["primaryGpu"]["method"], "probe_only")
+
+            exp = export_uvgpu_profile(
+                td,
+                gpu_info=gstat["primaryGpu"],
+                name="RTX 5080 Quiet Undervolt",
+                core_clock_offset_mhz=200,
+                max_locked_clock_mhz=2800,
+                mem_clock_offset_mhz=1000,
+                power_limit_watts=320,
+                notes="USB GPU Lab test",
+            )
+            self.assertTrue(exp["ok"])
+            self.assertTrue(os.path.isfile(exp["path"]))
+            prof = exp["profile"]
+            self.assertEqual(prof["schemaVersion"], 1)
+            self.assertEqual(prof["sourcePlatform"], "UndervoltyUSB-Linux")
+            self.assertEqual(prof["pciDeviceId"], "10de:2c02")
+            self.assertEqual(prof["coreClockOffsetMhz"], 200)
+            self.assertEqual(prof["maxLockedClockMhz"], 2800)
+            self.assertEqual(prof["memClockOffsetMhz"], 1000)
+            self.assertEqual(prof["powerLimitWatts"], 320)
+            self.assertEqual(len(list_saved_uvgpu_profiles(td)), 1)
+
+            # Web /api/gpu/status & /api/gpu/export endpoints
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True, pci_root=pci_root)
+            wport = srv.server_address[1]
+            wth = threading.Thread(target=srv.serve_forever, daemon=True)
+            wth.start()
+            try:
+                wbase = f"http://127.0.0.1:{wport}"
+                with urllib.request.urlopen(f"{wbase}/api/gpu/status", timeout=5) as r:
+                    gj = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(gj["ok"])
+                self.assertEqual(gj["primaryGpu"]["pciDeviceId"], "10de:2c02")
+
+                req_g = urllib.request.Request(
+                    f"{wbase}/api/gpu/export",
+                    data=json.dumps({"coreClockOffsetMhz": 180, "maxLockedClockMhz": 2750, "memClockOffsetMhz": 750, "powerLimitWatts": 310}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_g, timeout=5) as r:
+                    ej = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(ej["ok"])
+                self.assertEqual(ej["profile"]["schemaVersion"], 1)
+                self.assertEqual(ej["profile"]["sourcePlatform"], "UndervoltyUSB-Linux")
+                self.assertGreaterEqual(len(ej["savedGpuProfiles"]), 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 5. Verify build-iso.sh explicitly stages undervolty_gpu.py into initramfs
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(usb_os_root, "build", "build-iso.sh"), encoding="utf-8") as bf:
+            self.assertIn("undervolty_gpu.py", bf.read())
 
 
 if __name__ == "__main__":

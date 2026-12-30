@@ -14,6 +14,8 @@ import base64
 import copy
 import ctypes
 import datetime as dt
+import glob
+import hashlib
 import html
 import json
 import math
@@ -23,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 
@@ -177,6 +179,8 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
             "pboPath": "Ai Tweaker -> Precision Boost Overdrive",
             "coPath": "Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer",
             "csPath": "Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper",
+            "expoPath": "Ai Tweaker -> Ai Overclock Tuner -> EXPO I",
+            "watchdogPath": "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s",
             "saveKey": "F10",
         }
     if "MSI" in v or "MICRO-STAR" in v or any(k in m for k in ("TOMAHAWK", "CARBON", "MORTAR", "GODLIKE", "MAG", "MPG", "MEG")):
@@ -186,6 +190,8 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
             "pboPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> Precision Boost Overdrive",
             "coPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Optimizer",
             "csPath": "OC -> Advanced CPU Configuration -> AMD Overclocking -> PBO -> Curve Shaper",
+            "expoPath": "OC -> EXPO / A-XMP -> Profile 1",
+            "watchdogPath": "OC -> Advanced CPU Configuration -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s",
             "saveKey": "F10",
         }
     if "GIGABYTE" in v or "AORUS" in m or "AERO" in m or "EAGLE" in m:
@@ -195,6 +201,8 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
             "pboPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> Precision Boost Overdrive",
             "coPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Optimizer",
             "csPath": "Tweaker -> Advanced CPU Settings -> AMD Overclocking -> PBO -> Curve Shaper",
+            "expoPath": "Tweaker -> Extreme Memory Profile (EXPO / XMP)",
+            "watchdogPath": "Settings -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s",
             "saveKey": "F10",
         }
     if "ASROCK" in v or any(k in m for k in ("TAICHI", "STEEL LEGEND", "PHANTOM GAMING", "RIPTIDE", "NOVA")):
@@ -204,6 +212,8 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
             "pboPath": "OC Tweaker -> AMD Overclocking -> Precision Boost Overdrive",
             "coPath": "OC Tweaker -> AMD Overclocking -> PBO -> Curve Optimizer",
             "csPath": "OC Tweaker -> AMD Overclocking -> PBO -> Curve Shaper",
+            "expoPath": "OC Tweaker -> DRAM Profile Configuration -> EXPO",
+            "watchdogPath": "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s",
             "saveKey": "F10",
         }
     return {
@@ -212,6 +222,8 @@ def get_vendor_bios_guide(mb_vendor: str = "", mb_name: str = "") -> Dict[str, s
         "pboPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive",
         "coPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Optimizer",
         "csPath": "Advanced -> AMD Overclocking -> Precision Boost Overdrive -> Curve Shaper",
+        "expoPath": "BIOS Memory -> EXPO / XMP Profile 1",
+        "watchdogPath": "Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s",
         "saveKey": "F10",
     }
 
@@ -535,6 +547,8 @@ def build_uvprofile_object(
         "peakTempC": ac.get("peakTempC"),
         "lotteryTier": (lottery_obj or {}).get("tier", ""),
         "lotteryPercentile": (lottery_obj or {}).get("percentile"),
+        "lotterySource": (lottery_obj or {}).get("source", ""),
+        "telemetrySyncedUtc": (lottery_obj or {}).get("telemetrySyncedUtc"),
         "state": state_snapshot,
     }
 
@@ -1385,3 +1399,827 @@ def compute_ab_summary(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
 
 def _compute_ab_deltas(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return compute_ab_summary(state)
+
+
+# ==============================================================================
+# Native Opt-In Silicon Lottery Telemetry, Progressive/BCLK Profile Seeding,
+# and Pre-Flight Boot Readiness Advisor
+# ==============================================================================
+
+DEFAULT_TELEMETRY_ENDPOINT = f"{DEFAULT_CLOUD_ORIGIN}/api/v1/telemetry"
+ALLOWED_TELEMETRY_PROFILES = {"Express", "Standard", "Overnight", "FullWeek", "Quick"}
+PROFILE_DEPTH: Dict[str, int] = {
+    "SelfTest": 0,
+    "Express": 1,
+    "Quick": 2,
+    "Standard": 2,
+    "Overnight": 3,
+    "FullWeek": 4,
+}
+_DMI_PLACEHOLDER_IDS = {
+    "",
+    "none",
+    "null",
+    "default string",
+    "to be filled by o.e.m.",
+    "not specified",
+    "not applicable",
+    "system serial number",
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+}
+_AM5_STOCK_FMAX_REF: Dict[str, int] = {
+    "9950X3D": 5750,
+    "9950X": 5750,
+    "9900X": 5650,
+    "9900X3D": 5550,
+    "9800X3D": 5250,
+    "9700X": 5550,
+    "9600X": 5450,
+    "9600": 5250,
+    "9500F": 5050,
+    "7950X": 5750,
+    "7900X": 5650,
+    "7900": 5500,
+    "7700X": 5550,
+    "7700": 5350,
+    "7600X": 5450,
+    "7600": 5150,
+    "7500F": 5050,
+    "8700G": 5150,
+    "8700F": 5050,
+    "8600G": 5050,
+    "8500G": 5050,
+    "8300G": 4950,
+    "8400F": 4750,
+}
+
+
+def vf_demand_basis_co(bclk_mhz: float) -> float:
+    """Identical V/F CO demand curve to cloud/undervolty-telemetry/src/index.mjs."""
+    try:
+        b = float(bclk_mhz if bclk_mhz is not None else 100.0)
+    except (TypeError, ValueError):
+        b = 100.0
+    above = max(0.0, b - 102.5)
+    return (8.0 * (b - 100.0)) + (0.45 * above * above)
+
+
+def get_telemetry_consent(data_root: str) -> Dict[str, Any]:
+    """Read anonymous Silicon Lottery telemetry opt-in consent from <data_root>/state/telemetry_consent.json."""
+    path = os.path.join(os.path.abspath(data_root), "state", "telemetry_consent.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                return {
+                    "hasDecision": True,
+                    "optedIn": bool(obj.get("optedIn", False)),
+                    "decidedUtc": str(obj.get("decidedUtc") or ""),
+                    "source": str(obj.get("source") or "USB_Appliance"),
+                }
+        except Exception:
+            pass
+    return {
+        "hasDecision": False,
+        "optedIn": False,
+        "decidedUtc": "",
+        "source": "",
+    }
+
+
+def set_telemetry_consent(
+    data_root: str,
+    opted_in: bool,
+    source: str = "USB_Appliance",
+) -> Dict[str, Any]:
+    """Atomically persist anonymous telemetry consent to <data_root>/state/telemetry_consent.json."""
+    path = os.path.join(os.path.abspath(data_root), "state", "telemetry_consent.json")
+    decided = utc_now_iso()
+    payload = {
+        "optedIn": bool(opted_in),
+        "decidedUtc": decided,
+        "source": str(source or "USB_Appliance"),
+    }
+    save_atomic_fsync(path, json.dumps(payload, indent=2).encode("utf-8"))
+    return {
+        "hasDecision": True,
+        "optedIn": bool(opted_in),
+        "decidedUtc": decided,
+        "source": payload["source"],
+    }
+
+
+def _read_dmi_machine_ids(dmi_dir: str = "/sys/class/dmi/id") -> Tuple[str, List[str]]:
+    """Read local DMI product_uuid / board_serial for one-way SHA-256 chipHash salting only."""
+    found: List[str] = []
+    if dmi_dir and os.path.isdir(dmi_dir):
+        for fname in ("product_uuid", "board_serial"):
+            fpath = os.path.join(dmi_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                    val = f.read().strip()
+            except OSError:
+                continue
+            if val and val.lower() not in _DMI_PLACEHOLDER_IDS:
+                found.append(val)
+    return (found[0] if found else ""), found
+
+
+def compute_anonymous_chip_hash(
+    state: Dict[str, Any],
+    dmi_dir: str = "/sys/class/dmi/id",
+    machine_id_override: Optional[str] = None,
+) -> str:
+    """Compute deterministic 32-char hardware-anchored SHA-256 chipHash:
+    SHA256('Undervolty-SiliconLottery-v1|' + dmi_uuid_or_board_serial + '|' + cpuid + '|' + cpuName)[:32]."""
+    hw = state.get("hardware") or {}
+    cpuid = str(hw.get("cpuid") or "UNKNOWN_CPUID").strip() or "UNKNOWN_CPUID"
+    cpu_name = str(hw.get("cpuName") or "AMD Ryzen AM5").strip() or "AMD Ryzen AM5"
+    if machine_id_override is not None:
+        anchor = str(machine_id_override).strip()
+    elif bool(state.get("simulated", False)):
+        anchor = "SIMULATED-MACHINE-GUID"
+    else:
+        anchor, _ = _read_dmi_machine_ids(dmi_dir=dmi_dir)
+    if not anchor:
+        anchor = "AM5-LOCAL-FALLBACK"
+    material = f"Undervolty-SiliconLottery-v1|{anchor}|{cpuid}|{cpu_name}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def assert_telemetry_payload_has_no_pii(
+    json_text: str,
+    forbidden_raw_ids: Sequence[str] = (),
+) -> None:
+    """Strict PII & local-path sanitizer guard before any telemetry payload leaves the USB appliance."""
+    low_json = json_text.lower()
+    for raw_id in forbidden_raw_ids:
+        needle = str(raw_id or "").strip()
+        if len(needle) >= 6 and needle.lower() in low_json:
+            raise ValueError("Telemetry PII safety guard blocked payload containing a raw hardware UUID/serial.")
+    if re.search(r"[A-Za-z]:(?:\\\\|/)|\\\\\\\\[^\\\s\"']+\\\\[^\\\s\"']+|/(?:Users|home|mnt/usb)/", json_text, re.I):
+        raise ValueError("Telemetry PII safety guard blocked payload containing a local filesystem path.")
+
+
+def _resolve_telemetry_workload_category(reason: str = "", workload: str = "", phase: str = "") -> str:
+    combined = f"{workload or ''} {reason or ''}"
+    if re.search(r"kagari", combined, re.I):
+        return "yCruncher_Kagari"
+    if re.search(r"komari|kizuna|y-cruncher|ycruncher", combined, re.I):
+        return "yCruncher_Kizuna"
+    if re.search(r"sse_huge|prime95-sse|mprime_sse|\bsse\b", combined, re.I):
+        return "Prime95_SSE"
+    if re.search(r"avx2_small|prime95-avx2|mprime_avx2", combined, re.I):
+        return "Prime95_AVX2"
+    if re.search(r"blend|mprime|prime95", combined, re.I):
+        return "Prime95_Blend"
+    if re.search(r"pulse|mwaitx|c-state|cstate|cliff", combined, re.I):
+        return "CState_Pulse"
+    if re.search(r"cool-down|idle", combined, re.I):
+        return "Soak_Idle"
+    if re.search(r"stretch", combined, re.I):
+        return "ClockStretch"
+    if phase == "Phase0_Baseline" or re.search(r"\bram\b|expo|baseline", combined, re.I):
+        return "Baseline_RAM"
+    return "Other"
+
+
+def _resolve_telemetry_error_type(err_type: str = "", reason: str = "") -> str:
+    t = str(err_type or "").upper().strip()
+    r = str(reason or "").upper().strip()
+    if t == "HARD_CRASH" or r == "HARD_CRASH":
+        return "HARD_CRASH"
+    if t in ("WHEA_ERROR", "SMCA_ERROR") or "SMCA" in r or "WHEA" in r:
+        return "WHEA_ERROR"
+    if t == "THERMAL_LIMIT" or "THERMAL" in r:
+        return "THERMAL_LIMIT"
+    if t == "TIMEOUT" or "TIMEOUT" in r:
+        return "TIMEOUT"
+    if t == "APP_CRASH" or "SIGSEGV" in r or "APP_CRASH" in r:
+        return "APP_CRASH"
+    if t == "CALC_ERROR" or "CALC" in r or "ERROR" in r or "STRETCH" in r:
+        return "CALC_ERROR"
+    return "OTHER"
+
+
+def _detect_linux_ram_gb(is_simulated: bool = False) -> Optional[int]:
+    if is_simulated or not os.path.isfile("/proc/meminfo"):
+        return None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    gb = int(round(kb / (1024.0 * 1024.0)))
+                    if 4 <= gb <= 1024:
+                        return gb
+                    break
+    except Exception:
+        pass
+    return None
+
+
+def build_anonymous_telemetry_payload(
+    state: Dict[str, Any],
+    dmi_dir: str = "/sys/class/dmi/id",
+    machine_id_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build anonymous POST /api/v1/telemetry JSON payload matching cloud/undervolty-telemetry/src/index.mjs."""
+    st_status = str(state.get("status") or "COMPLETED")
+    if st_status.startswith("ABORTED"):
+        raise ValueError(f"Refusing to build anonymous telemetry payload for aborted state (status='{st_status}').")
+
+    hw = state.get("hardware") or {}
+    cores_map = state.get("cores") or {}
+    pbo = state.get("pboEnvelope") or {}
+    is_sim = bool(state.get("simulated", False))
+    co_list = extract_final_co_list(state)
+    phys = len(co_list)
+    buf = max(0, min(15, int(state.get("safetyBufferCo", 2))))
+
+    raw_profile = str(state.get("profileName") or "Standard").strip()
+    profile_name = raw_profile if raw_profile in ALLOWED_TELEMETRY_PROFILES else "Express"
+    raw_up = state.get("upgradedFromProfile")
+    upgraded_from = str(raw_up) if (isinstance(raw_up, str) and raw_up in ALLOWED_TELEMETRY_PROFILES) else None
+
+    core_rows: List[Dict[str, Any]] = []
+    ccd0_vals: List[int] = []
+    ccd1_vals: List[int] = []
+    best_cppc_rank = -1
+    best_cppc_co: Optional[int] = None
+    worst_cppc_rank = 1 << 30
+    worst_cppc_co: Optional[int] = None
+    stretch_capped = 0
+    max_stretch_gap = 0
+    hard_total = 0
+    soft_total = 0
+
+    for i in range(phys):
+        c = cores_map.get(str(i)) or {}
+        fin = int(co_list[i])
+        ccd = int(c.get("ccd", 0))
+        cppc = int(c.get("cppcPerfRank", 0))
+        rough = c.get("roughLimit")
+        knee = c.get("perfKnee")
+        deep = c.get("deepIsolatedLimit")
+        comb = c.get("combinedLimit")
+        prev_fin = c.get("previousProfileFinalCo")
+        hc = int(c.get("hardCrashes", 0))
+        se = int(c.get("softErrors", 0))
+        hard_total += hc
+        soft_total += se
+        if ccd == 0:
+            ccd0_vals.append(fin)
+        elif ccd == 1:
+            ccd1_vals.append(fin)
+        if cppc > 0:
+            if cppc > best_cppc_rank:
+                best_cppc_rank = cppc
+                best_cppc_co = fin
+            if cppc < worst_cppc_rank:
+                worst_cppc_rank = cppc
+                worst_cppc_co = fin
+        if rough is not None and knee is not None and int(knee) > int(rough):
+            stretch_capped += 1
+            gap = int(knee) - int(rough)
+            if gap > max_stretch_gap:
+                max_stretch_gap = gap
+        core_rows.append({
+            "logicalCore": i,
+            "ccd": ccd,
+            "cppcPerfRank": cppc,
+            "roughLimit": int(rough) if rough is not None else None,
+            "perfKnee": int(knee) if knee is not None else None,
+            "deepIsolatedLimit": int(deep) if deep is not None else None,
+            "combinedLimit": int(comb) if comb is not None else None,
+            "finalCo": fin,
+            "prevFinalCo": int(prev_fin) if prev_fin is not None else None,
+            "hardCrashes": hc,
+            "softErrors": se,
+        })
+
+    avg_final_co = round(sum(co_list) / phys, 2)
+    min_final_co = min(co_list)
+    max_final_co = max(co_list)
+    co_spread = max_final_co - min_final_co
+    ccd0_avg = round(sum(ccd0_vals) / len(ccd0_vals), 2) if ccd0_vals else None
+    ccd1_avg = round(sum(ccd1_vals) / len(ccd1_vals), 2) if ccd1_vals else None
+
+    fail_groups: Dict[str, Dict[str, Any]] = {}
+    hist_hard = 0
+    hist_soft = 0
+    for ev in (state.get("crashHistory") or []):
+        if not isinstance(ev, dict):
+            continue
+        ph = sanitize_no_paths(str(ev.get("phase") or "Unknown"), 40) or "Unknown"
+        raw_t = str(ev.get("type") or "OTHER")
+        if raw_t.upper() == "HARD_CRASH":
+            hist_hard += 1
+        else:
+            hist_soft += 1
+        err_t = _resolve_telemetry_error_type(raw_t, str(ev.get("reason") or ""))
+        wl_cat = _resolve_telemetry_workload_category(str(ev.get("reason") or ""), str(ev.get("workload") or ""), ph)
+        gk = f"{ph}|{wl_cat}|{err_t}"
+        if gk not in fail_groups:
+            fail_groups[gk] = {
+                "phase": ph,
+                "workloadCategory": wl_cat,
+                "errorType": err_t,
+                "count": 0,
+            }
+        fail_groups[gk]["count"] += 1
+
+    bclk_val = round(max(90.0, min(135.0, float(state.get("bclkMhz") or hw.get("bclkMhz") or 100.0))), 2)
+    pbo_fmax = pbo.get("fmaxMhz")
+    fused_fmax_raw = hw.get("initialFmaxMhz") or pbo_fmax
+    fused_fmax = int(round(float(fused_fmax_raw))) if (fused_fmax_raw is not None and float(fused_fmax_raw) >= 2000.0) else None
+    tpf_raw = hw.get("truePeakFmaxMhz")
+    true_peak_fmax = int(round(float(tpf_raw))) if (tpf_raw is not None and float(tpf_raw) >= 2000.0) else (
+        int(round(fused_fmax * (bclk_val / 100.0))) if fused_fmax is not None else None
+    )
+
+    ab = compute_ab_summary(state)
+    base_ops = ab["baseAllCoreOps"] if ab else None
+    fin_ops = ab["finalAllCoreOps"] if ab else None
+    ac_gain = ab["allCoreDeltaPct"] if ab else None
+    base_temp = ab["baseTempC"] if (ab and ab.get("baseTempC", 0.0) > 0.0) else None
+    fin_temp = ab["finalTempC"] if (ab and ab.get("finalTempC", 0.0) > 0.0) else None
+    temp_delta = ab["tempDeltaC"] if (base_temp is not None and fin_temp is not None) else None
+
+    elapsed_s = resolve_state_elapsed_seconds(state, live_running=False)
+    run_duration_min = round(elapsed_s / 60.0, 1) if elapsed_s > 0.0 else None
+    soak_hrs = round(float((state.get("soak") or {}).get("cleanSecondsElapsed", 0.0)) / 3600.0, 2)
+
+    _, raw_dmi_ids = _read_dmi_machine_ids(dmi_dir=dmi_dir)
+    if machine_id_override:
+        raw_dmi_ids = list(raw_dmi_ids) + [str(machine_id_override)]
+
+    chip_hash = compute_anonymous_chip_hash(state, dmi_dir=dmi_dir, machine_id_override=machine_id_override)
+    payload: Dict[str, Any] = {
+        "chipHash": chip_hash,
+        "profileName": profile_name,
+        "upgradedFrom": upgraded_from,
+        "appVersion": "3.4.0",
+        "status": st_status,
+        "simulated": is_sim,
+        "cpuName": sanitize_no_paths(str(hw.get("cpuName") or "AMD Ryzen AM5"), 120),
+        "archGen": sanitize_no_paths(str(hw.get("archGeneration") or ""), 24),
+        "codeName": sanitize_no_paths(str(hw.get("codeName") or ""), 48),
+        "cpuid": sanitize_no_paths(str(hw.get("cpuid") or ""), 24),
+        "smuVersion": sanitize_no_paths(str(hw.get("smuVersion") or ""), 32),
+        "isX3d": bool(hw.get("isX3d", False)),
+        "bclkMhz": bclk_val,
+        "fusedFmaxMhz": fused_fmax,
+        "truePeakFmaxMhz": true_peak_fmax,
+        "physicalCores": phys,
+        "logicalThreads": int(hw.get("logicalThreads") or (phys * 2)),
+        "ccds": int(hw.get("ccds") or (2 if phys > 8 else 1)),
+        "mbVendor": sanitize_no_paths(str(hw.get("mbVendor") or ""), 64),
+        "mbName": sanitize_no_paths(str(hw.get("mbName") or ""), 96),
+        "biosVersion": sanitize_no_paths(str(hw.get("biosVersion") or ""), 48),
+        "agesaVersion": sanitize_no_paths(str(hw.get("agesaVersion") or ""), 64),
+        "ramGb": hw.get("ramGb") if hw.get("ramGb") is not None else _detect_linux_ram_gb(is_simulated=is_sim),
+        "ramDimms": hw.get("ramDimms"),
+        "ramMts": hw.get("ramMts"),
+        "phase0RamGatePassed": bool((state.get("baseline") or {}).get("ramGatePassed", True)) and st_status != "ABORTED_BASELINE_UNSTABLE",
+        "pboSelectedName": sanitize_no_paths(str(pbo.get("selectedName") or "BIOS_Current"), 48),
+        "pboPpt": int(pbo["ppt"]) if (pbo.get("ppt") is not None and int(pbo["ppt"]) > 0) else None,
+        "pboTdc": int(pbo["tdc"]) if (pbo.get("tdc") is not None and int(pbo["tdc"]) > 0) else None,
+        "pboEdc": int(pbo["edc"]) if (pbo.get("edc") is not None and int(pbo["edc"]) > 0) else None,
+        "pboFmaxMhz": int(pbo_fmax) if (pbo_fmax is not None and int(pbo_fmax) >= 2000) else fused_fmax,
+        "safetyBufferCo": buf,
+        "avgFinalCo": avg_final_co,
+        "minFinalCo": min_final_co,
+        "maxFinalCo": max_final_co,
+        "coSpread": co_spread,
+        "ccd0AvgCo": ccd0_avg,
+        "ccd1AvgCo": ccd1_avg,
+        "bestCppcCoreCo": best_cppc_co,
+        "worstCppcCoreCo": worst_cppc_co,
+        "stretchKneesCapped": stretch_capped,
+        "maxStretchGap": max_stretch_gap,
+        "hardCrashes": max(hard_total, hist_hard),
+        "softErrors": max(soft_total, hist_soft),
+        "soakHours": soak_hrs,
+        "runDurationMin": run_duration_min,
+        "baseAllCoreOps": base_ops,
+        "finalAllCoreOps": fin_ops,
+        "allCoreGainPct": ac_gain,
+        "baseYcMultiSec": None,
+        "finalYcMultiSec": None,
+        "ycGainPct": None,
+        "baseCbMulti": None,
+        "finalCbMulti": None,
+        "cbGainPct": None,
+        "baseYcSingleSec": None,
+        "finalYcSingleSec": None,
+        "ycSingleGainPct": None,
+        "baseCbSingle": None,
+        "finalCbSingle": None,
+        "cbSingleGainPct": None,
+        "basePeakTempC": base_temp,
+        "finalPeakTempC": fin_temp,
+        "tempDeltaC": temp_delta,
+        "phaseTemps": {},
+        "cores": core_rows,
+        "failureBreakdown": list(fail_groups.values()),
+    }
+
+    audit_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    assert_telemetry_payload_has_no_pii(audit_json, forbidden_raw_ids=raw_dmi_ids)
+    return payload
+
+
+def submit_anonymous_telemetry(
+    state: Dict[str, Any],
+    data_root: str,
+    endpoint_url: str = DEFAULT_TELEMETRY_ENDPOINT,
+    dry_run: bool = False,
+    timeout_sec: int = 10,
+    dmi_dir: str = "/sys/class/dmi/id",
+    machine_id_override: Optional[str] = None,
+    force_consent: bool = False,
+    persist_exports: bool = True,
+) -> Dict[str, Any]:
+    """Upload opt-in anonymous Silicon Lottery payload to /api/v1/telemetry, write transparent
+    telemetry_last_payload.json, and upgrade state['siliconLottery'] (+ exported .uvprofile.json)
+    to live D1 cohort stats."""
+    if not isinstance(state, dict):
+        return {"ok": False, "sent": False, "reason": "NO_STATE", "siliconLottery": None}
+
+    if not force_consent:
+        consent = get_telemetry_consent(data_root)
+        if not consent.get("optedIn"):
+            return {"ok": False, "sent": False, "reason": "OPTED_OUT", "siliconLottery": None}
+
+    if str(state.get("status") or "").startswith("ABORTED"):
+        return {"ok": False, "sent": False, "reason": "ABORTED_STATE", "siliconLottery": None}
+
+    if bool(state.get("simulated", False)) and not dry_run:
+        return {"ok": False, "sent": False, "reason": "SIMULATED_RUN", "siliconLottery": None}
+
+    url = (endpoint_url or DEFAULT_TELEMETRY_ENDPOINT).strip()
+    if not url:
+        return {"ok": False, "sent": False, "reason": "MISSING_ENDPOINT", "siliconLottery": None}
+    if dry_run:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}dryRun=1"
+
+    try:
+        payload = build_anonymous_telemetry_payload(
+            state,
+            dmi_dir=dmi_dir,
+            machine_id_override=machine_id_override,
+        )
+    except Exception as exc:
+        return {"ok": False, "sent": False, "reason": "PAYLOAD_ERROR", "detail": str(exc), "siliconLottery": None}
+
+    state_dir = os.path.join(os.path.abspath(data_root), "state")
+    last_payload_path = os.path.join(state_dir, "telemetry_last_payload.json")
+    try:
+        save_atomic_fsync(last_payload_path, json.dumps(payload, indent=2).encode("utf-8"))
+    except OSError:
+        pass
+
+    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw_body,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "Undervolty-USB/3.4.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            resp_doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:240]
+        except Exception:
+            detail = str(e)
+        return {"ok": False, "sent": True, "reason": f"HTTP_{e.code}", "detail": detail, "siliconLottery": None}
+    except Exception as exc:
+        return {"ok": False, "sent": False, "reason": "NETWORK_ERROR", "detail": str(exc), "siliconLottery": None}
+
+    if not isinstance(resp_doc, dict) or not resp_doc.get("ok"):
+        return {
+            "ok": False,
+            "sent": True,
+            "reason": str((resp_doc or {}).get("error") or "TELEMETRY_API_ERROR"),
+            "siliconLottery": None,
+            "response": resp_doc,
+        }
+
+    sl_raw = resp_doc.get("siliconLottery")
+    live_sl: Optional[Dict[str, Any]] = None
+    if isinstance(sl_raw, dict) and sl_raw.get("percentile") is not None:
+        now_sync = utc_now_iso()
+        pct = max(1, min(99, int(round(float(sl_raw["percentile"])))))
+        top_pct = int(sl_raw.get("topPercent") or max(1, 100 - pct))
+        sample_size = int(sl_raw.get("liveSampleCount") if sl_raw.get("liveSampleCount") is not None else (sl_raw.get("sampleSize") or 0))
+        cohort_lbl = str(sl_raw.get("cohortLabel") or sl_raw.get("cohort") or "AM5 Global Cohort")
+        live_sl = dict(sl_raw)
+        live_sl.update({
+            "percentile": pct,
+            "topPercent": top_pct,
+            "tier": str(sl_raw.get("tier") or ""),
+            "sampleSize": sample_size,
+            "liveSampleCount": sample_size,
+            "cohortLabel": cohort_lbl,
+            "cohort": cohort_lbl,
+            "source": "live-d1-cohort",
+            "computedUtc": now_sync,
+            "telemetrySyncedUtc": now_sync,
+        })
+        if not dry_run:
+            state["siliconLottery"] = live_sl
+            state["updatedUtc"] = now_sync
+            if persist_exports:
+                prev_cloud = str((state.get("exports") or {}).get("cloudShareCode") or "").strip()
+                exports = export_all_usb_artifacts(data_root, state, share_code=prev_cloud)
+                if prev_cloud:
+                    exports["cloudShareCode"] = prev_cloud
+                state["exports"] = exports
+            state_path = os.path.join(state_dir, "state.json")
+            save_state_dual_fsync(state_path, json.dumps(state, indent=2).encode("utf-8"), sync_fs=False)
+
+    return {
+        "ok": True,
+        "sent": True,
+        "reason": "DryRunSucceeded" if dry_run else "Submitted",
+        "siliconLottery": live_sl,
+        "payloadPath": last_payload_path,
+        "payload": payload,
+        "response": resp_doc,
+    }
+
+
+def _extract_hw_identity(hw_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(hw_info, dict):
+        return {}
+    cpu = hw_info.get("cpu") if isinstance(hw_info.get("cpu"), dict) else {}
+    topo = hw_info.get("topology") if isinstance(hw_info.get("topology"), dict) else {}
+    pbo = hw_info.get("pbo") if isinstance(hw_info.get("pbo"), dict) else {}
+    cs = hw_info.get("curveShaper") if isinstance(hw_info.get("curveShaper"), dict) else {}
+    return {
+        "cpuName": str(cpu.get("name") or hw_info.get("cpuName") or "").strip(),
+        "cpuid": str(cpu.get("cpuid") or hw_info.get("cpuid") or "").strip(),
+        "archGeneration": str(cpu.get("archGeneration") or hw_info.get("archGeneration") or "").strip(),
+        "isX3d": bool(cpu.get("isX3d", hw_info.get("isX3d", False))),
+        "physicalCores": int(topo.get("physicalCores") or hw_info.get("physicalCores") or 0),
+        "ccds": int(topo.get("ccds") or hw_info.get("ccds") or 0),
+        "mbVendor": str(cpu.get("mbVendor") or hw_info.get("mbVendor") or "").strip(),
+        "mbName": str(cpu.get("mbName") or hw_info.get("mbName") or "").strip(),
+        "fmaxMhz": int(pbo.get("fmaxMhz") or hw_info.get("initialFmaxMhz") or 0),
+        "pptW": pbo.get("ppt") or pbo.get("configuredPowerLimitW") or hw_info.get("configuredPowerLimitW"),
+        "hasNonZeroInitialCo": bool(pbo.get("hasNonZeroCo", hw_info.get("hasNonZeroInitialCo", False))),
+        "curveShaperHasNonZero": bool(cs.get("hasNonZero", hw_info.get("curveShaperHasNonZero", False))),
+        "isExpoActive": pbo.get("isExpoActive", hw_info.get("isExpoActive")),
+    }
+
+
+def scan_matching_usb_profiles(
+    data_root: str,
+    hw_info: Optional[Dict[str, Any]] = None,
+    live_bclk_mhz: float = 100.0,
+) -> List[Dict[str, Any]]:
+    """Scan <data_root>/profiles/*.uvprofile.json for completed profiles matching the live CPU
+    (cpuid + cpuName + physicalCores) for Progressive Profile Deepening & Multi-BCLK V/F Seeding."""
+    prof_dir = os.path.join(os.path.abspath(data_root), "profiles")
+    if not os.path.isdir(prof_dir):
+        return []
+
+    ident = _extract_hw_identity(hw_info)
+    live_cpuid = ident.get("cpuid", "").lower()
+    live_cpu = ident.get("cpuName", "").lower()
+    live_cores = int(ident.get("physicalCores") or 0)
+    live_bclk = float(live_bclk_mhz if live_bclk_mhz is not None else 100.0)
+
+    matches: List[Dict[str, Any]] = []
+    for fpath in sorted(glob.glob(os.path.join(prof_dir, "*.uvprofile.json"))):
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
+                continue
+            st = doc.get("state") if isinstance(doc.get("state"), dict) else {}
+            if str(st.get("status") or "").upper() != "COMPLETED":
+                continue
+
+            p_cpuid = str(doc.get("cpuid") or (st.get("hardware") or {}).get("cpuid") or "").strip().lower()
+            p_cpu = str(doc.get("cpuName") or (st.get("hardware") or {}).get("cpuName") or "").strip().lower()
+            p_cores = int(doc.get("physicalCores") or (st.get("hardware") or {}).get("physicalCores") or len(st.get("cores") or {}) or 0)
+            if p_cores <= 0:
+                continue
+            if live_cores > 0 and p_cores != live_cores:
+                continue
+            if live_cpuid and p_cpuid and p_cpuid != live_cpuid:
+                continue
+            if live_cpu and p_cpu and p_cpu != live_cpu:
+                continue
+
+            prof_name = str(doc.get("tuningProfile") or st.get("profileName") or "Standard")
+            prof_depth = PROFILE_DEPTH.get(prof_name, 1)
+            seed_bclk = float(doc.get("bclkMhz") or st.get("bclkMhz") or 100.0)
+            bclk_delta = round(abs(live_bclk - seed_bclk), 3)
+            same_bclk = bclk_delta <= 0.5
+            vf_shift = int(round(vf_demand_basis_co(live_bclk) - vf_demand_basis_co(seed_bclk))) if not same_bclk else 0
+            deepen_targets = [
+                p for p in ("Express", "Standard", "Overnight", "FullWeek")
+                if PROFILE_DEPTH.get(p, 0) > prof_depth
+            ] if same_bclk else []
+
+            matches.append({
+                "id": str(doc.get("id") or os.path.basename(fpath).replace(".uvprofile.json", "")),
+                "name": str(doc.get("name") or prof_name),
+                "filename": os.path.basename(fpath),
+                "tuningProfile": prof_name,
+                "depth": prof_depth,
+                "bclkMhz": round(seed_bclk, 3),
+                "bclkDeltaMhz": bclk_delta,
+                "sameBclk": same_bclk,
+                "recommendedSeedMode": "deepen" if (same_bclk and deepen_targets) else ("bclk_shift" if not same_bclk else "deepen"),
+                "canDeepenTargets": deepen_targets,
+                "vfShiftCo": vf_shift,
+                "avgCo": doc.get("avgCo"),
+                "coSummary": str(doc.get("coSummary") or ""),
+                "savedUtc": str(doc.get("savedUtc") or st.get("completedUtc") or ""),
+                "physicalCores": p_cores,
+                "cpuName": str(doc.get("cpuName") or ""),
+                "cpuid": str(doc.get("cpuid") or ""),
+            })
+        except Exception:
+            continue
+
+    matches.sort(key=lambda m: (m["depth"], m["savedUtc"]), reverse=True)
+    return matches
+
+
+def should_show_preflight_wizard(
+    state: Optional[Dict[str, Any]],
+    auto_resume: Optional[Dict[str, Any]] = None,
+    data_root: str = "",
+    kernel_lockdown: str = "none",
+    smu_present: bool = True,
+    usb_writable: bool = True,
+) -> bool:
+    """Pre-Flight Wizard shows strictly on clean IDLE boots; auto-skipped on AUTO_RESUMING,
+    precommit_marker crash-recovery, RUNNING, PAUSED, LOCKDOWN, RO_USB, COMPLETED, or ABORTED_*."""
+    if auto_resume and auto_resume.get("active"):
+        return False
+    if data_root:
+        marker_path = os.path.join(os.path.abspath(data_root), "state", "precommit_marker.json")
+        if read_precommit_slot(marker_path) is not None:
+            return False
+    ld = str(kernel_lockdown or "none").lower()
+    if ld in ("integrity", "confidentiality") and not smu_present:
+        return False
+    if not usb_writable:
+        return False
+    if isinstance(state, dict):
+        st_status = str(state.get("status") or "IDLE").upper()
+        if st_status != "IDLE":
+            return False
+    return True
+
+
+def build_preflight_advisor(
+    hw_info: Optional[Dict[str, Any]],
+    data_root: str = "",
+    saved_profiles: Optional[Sequence[Dict[str, Any]]] = None,
+    telemetry_consent: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build structured Pre-Flight BIOS & Rig Readiness checklist for the IDLE boot wizard."""
+    ident = _extract_hw_identity(hw_info)
+    guide = get_vendor_bios_guide(ident.get("mbVendor", ""), ident.get("mbName", ""))
+    consent = telemetry_consent if isinstance(telemetry_consent, dict) else (
+        get_telemetry_consent(data_root) if data_root else {"hasDecision": False, "optedIn": False, "decidedUtc": "", "source": ""}
+    )
+    opted_in = bool(consent.get("optedIn", False))
+    profiles_list = list(saved_profiles) if saved_profiles is not None else (
+        scan_matching_usb_profiles(data_root, hw_info=hw_info) if data_root else []
+    )
+
+    has_nz_co = bool(ident.get("hasNonZeroInitialCo", False))
+    has_nz_cs = bool(ident.get("curveShaperHasNonZero", False))
+    if has_nz_co or has_nz_cs:
+        which = []
+        if has_nz_co:
+            which.append("Curve Optimizer")
+        if has_nz_cs:
+            which.append("Curve Shaper")
+        item1 = {
+            "id": "stock_baseline",
+            "title": "Stock Curve Baseline (CO = 0, CS = 0)",
+            "status": "warn",
+            "ready": False,
+            "badge": "Non-Zero BIOS Offset",
+            "detail": f"Active BIOS {' + '.join(which)} offset detected at boot. Reset CO=0 & CS=0 in BIOS so Undervolty measures from a true stock baseline.",
+            "biosPath": guide["coPath"],
+        }
+    else:
+        item1 = {
+            "id": "stock_baseline",
+            "title": "Stock Curve Baseline (CO = 0, CS = 0)",
+            "status": "ok",
+            "ready": True,
+            "badge": "Ready",
+            "detail": "Stock 0 baseline verified (CO = 0, CS = 0 at boot).",
+            "biosPath": guide["coPath"],
+        }
+
+    expo_active = ident.get("isExpoActive")
+    if expo_active is True:
+        item2 = {
+            "id": "ddr5_expo",
+            "title": "DDR5 EXPO / XMP Enabled",
+            "status": "ok",
+            "ready": True,
+            "badge": "EXPO Active",
+            "detail": "EXPO / XMP detected; Phase 0 will validate your real gaming DDR5 memory stability before undervolting.",
+            "biosPath": guide["expoPath"],
+        }
+    else:
+        item2 = {
+            "id": "ddr5_expo",
+            "title": "DDR5 EXPO / XMP Enabled",
+            "status": "info",
+            "ready": True,
+            "badge": "Check BIOS",
+            "detail": "Enable DDR5 EXPO I / XMP in BIOS first so Phase 0 validates your real gaming memory stability.",
+            "biosPath": guide["expoPath"],
+        }
+
+    fmax = int(ident.get("fmaxMhz") or 0)
+    ppt = ident.get("pptW")
+    cpu_name = ident.get("cpuName", "")
+    stock_ceil = 0
+    m_sku = re.search(r"\b([5789]\d{3}(?:X3D|X|F|G|GT)?)\b", cpu_name, re.I)
+    if m_sku:
+        stock_ceil = _AM5_STOCK_FMAX_REF.get(m_sku.group(1).upper(), 0)
+    boost_delta = (fmax - stock_ceil) if (fmax > 0 and stock_ceil > 0) else 0
+    fmax_str = f"{fmax} MHz" if fmax > 0 else "BIOS Auto"
+    ppt_str = f"{int(ppt)}W" if (ppt is not None and int(ppt) > 0) else "BIOS Auto"
+    if boost_delta >= 75:
+        pbo_badge = f"+{boost_delta} MHz ({fmax} MHz)"
+        pbo_status = "ok"
+    elif fmax > 0:
+        pbo_badge = f"FMax {fmax} MHz"
+        pbo_status = "info"
+    else:
+        pbo_badge = "BIOS Auto"
+        pbo_status = "info"
+    item3 = {
+        "id": "pbo_boost",
+        "title": "PBO & +200 MHz Boost Override",
+        "status": pbo_status,
+        "ready": True,
+        "badge": pbo_badge,
+        "detail": f"Active FMax: {fmax_str} • PPT: {ppt_str}. Set your target PBO limits (+200 MHz on Ryzen 9000/7000 non-X3D) in BIOS before tuning.",
+        "biosPath": guide["pboPath"],
+    }
+
+    item4 = {
+        "id": "core_watchdog",
+        "title": "UEFI Core Watchdog Timer = 2.68s (Recommended Unattended Guard)",
+        "status": "tip",
+        "ready": True,
+        "badge": "Recommended",
+        "detail": "Turns rare deep-CO hangs into automatic clean crash-reboots with zero normal performance overhead.",
+        "biosPath": guide["watchdogPath"],
+    }
+
+    item5 = {
+        "id": "telemetry_leaderboard",
+        "title": "Anonymous Silicon Lottery Leaderboard Auto-Rank",
+        "status": "ok" if opted_in else "info",
+        "ready": True,
+        "badge": "Opted In" if opted_in else "Optional",
+        "detail": "Auto-rank my CPU globally when Wi-Fi is connected (zero PII; one-way hardware-salted SHA-256 hash only).",
+        "biosPath": "",
+        "interactive": True,
+        "optedIn": opted_in,
+    }
+
+    items = [item1, item2, item3, item4, item5]
+    return {
+        "vendor": guide["vendor"],
+        "entryKey": guide["entryKey"],
+        "saveKey": guide["saveKey"],
+        "allReady": not any(it["status"] == "warn" for it in items),
+        "hasWarnings": any(it["status"] == "warn" for it in items),
+        "hasNonZeroInitialCo": has_nz_co,
+        "curveShaperHasNonZero": has_nz_cs,
+        "fmaxMhz": fmax,
+        "pptW": ppt,
+        "telemetryOptedIn": opted_in,
+        "matchingSeedProfilesCount": len(profiles_list),
+        "items": items,
+    }

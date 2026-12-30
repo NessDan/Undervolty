@@ -184,6 +184,15 @@ try {
         Assert-Check ($psBitsStr.Trim() -eq $pyBitsStr.Trim()) "PowerShell QrCode.ps1 V8 (49x49) matrix matches Python undervolty_qr.py 100% module-for-module"
     }
 
+    # Also verify USB Experimental GPU Lab .uvgpu.json v1 schema roundtrip (Python exporter -> PowerShell parser)
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        $uvgpuOut = (& wsl.exe -d $WslDistro -u root -- bash -lc "python3 -c `"import json, sys; sys.path.insert(0, '$wslPath/usb-os/app'); from undervolty_gpu import export_uvgpu_profile; r=export_uvgpu_profile('$wslUsbMock', gpu_info={'gpuVendor':'NVIDIA','gpuName':'NVIDIA GeForce RTX 5080','pciDeviceId':'10de:2c02','activeDriver':'nouveau','method':'probe_only'}, name='RTX 5080 USB Lab', core_clock_offset_mhz=180, max_locked_clock_mhz=2800, mem_clock_offset_mhz=1000, power_limit_watts=320); print(r['filename'])`"") | Select-Object -Last 1
+        $uvgpuPath = Join-Path $usbMockRoot ("profiles\" + $uvgpuOut.Trim())
+        Assert-Check (Test-Path -Path $uvgpuPath) "Python undervolty_gpu.py exported .uvgpu.json to mock USB ($uvgpuOut)"
+        $uvgpuObj = Get-Content -Path $uvgpuPath -Raw | ConvertFrom-Json
+        Assert-Check ($uvgpuObj.schemaVersion -eq 1 -and $uvgpuObj.sourcePlatform -eq 'UndervoltyUSB-Linux' -and $uvgpuObj.pciDeviceId -eq '10de:2c02' -and $uvgpuObj.coreClockOffsetMhz -eq 180 -and $uvgpuObj.maxLockedClockMhz -eq 2800) "PowerShell parsed cross-ecosystem .uvgpu.json v1 cleanly (RTX 5080 10de:2c02 +180 MHz / 2800 MHz cap)"
+    }
+
     # 4. Cross-ecosystem Phone BIOS URL check against Cloudflare worker biosPage.mjs!
     Write-Host "[4/6] Verifying USB /b?... Phone BIOS URL renders cleanly via cloud/src/biosPage.mjs..." -ForegroundColor Cyan
     $biosUrlPath = Join-Path $usbMockRoot 'exports\bios_qr_url.txt'

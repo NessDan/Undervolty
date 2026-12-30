@@ -24,6 +24,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, Optional
 
+from undervolty_gpu import export_uvgpu_profile, list_saved_uvgpu_profiles, probe_usb_gpu_status
 from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
 from undervolty_platform import (
     HardwareBackend,
@@ -45,15 +46,23 @@ from undervolty_orchestrator import (
 )
 from undervolty_qr import build_bios_cheat_url, encode_qr, render_svg
 from undervolty_transfer import (
+    DEFAULT_TELEMETRY_ENDPOINT,
+    build_preflight_advisor,
     build_uvprofile_object,
     can_run_ab_benchmark,
     compute_ab_summary,
+    compute_silicon_lottery_estimate,
     export_all_usb_artifacts,
     format_elapsed_human,
+    get_telemetry_consent,
     get_vendor_bios_guide,
     load_state_resilient,
     resolve_state_elapsed_seconds,
     save_state_dual_fsync,
+    scan_matching_usb_profiles,
+    set_telemetry_consent,
+    should_show_preflight_wizard,
+    submit_anonymous_telemetry,
     summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -63,18 +72,73 @@ from undervolty_transfer import (
 class ControlCenterContext:
     def __init__(self, data_root: str, hwctl_bin: str = "/usr/local/bin/uv-hwctl",
                  orchestrator_script: str = "/opt/undervolty/app/undervolty_orchestrator.py",
-                 simulate: bool = False) -> None:
+                 simulate: bool = False,
+                 telemetry_endpoint_url: str = "",
+                 pci_root: str = "/sys/bus/pci/devices") -> None:
         self.data_root = os.path.abspath(data_root)
         self.hwctl_bin = hwctl_bin
         self.orchestrator_script = orchestrator_script
         self.simulate = simulate
+        self.telemetry_endpoint_url = str(telemetry_endpoint_url or "").strip()
+        self.pci_root = pci_root
         self.csrf_token = secrets.token_hex(24)
         self.lock = threading.Lock()
         self.runner_proc: Optional[subprocess.Popen] = None
         self.backend = HardwareBackend(hwctl_bin=hwctl_bin) if (not simulate and os.path.exists(hwctl_bin)) else None
         self._hw_cache: Optional[Dict[str, Any]] = None
+        self._gpu_cache: Optional[Dict[str, Any]] = None
         self._tel_cache: Dict[str, Any] = {}
         self._tel_cache_ts: float = 0.0
+        self._auto_sync_last_key: str = ""
+        self._auto_sync_last_ts: float = 0.0
+        self._auto_sync_inflight: bool = False
+
+    def get_gpu_status(self, force_refresh: bool = False) -> Dict[str, Any]:
+        if force_refresh or self._gpu_cache is None:
+            self._gpu_cache = probe_usb_gpu_status(data_root=self.data_root, pci_root=self.pci_root)
+        else:
+            self._gpu_cache = dict(self._gpu_cache)
+            self._gpu_cache["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
+        return self._gpu_cache
+
+    def _maybe_trigger_wifi_auto_sync(self, st: Optional[Dict[str, Any]], lan_ip: str, consent: Dict[str, Any]) -> None:
+        if not st or str(st.get("status") or "") != "COMPLETED":
+            return
+        if bool(st.get("simulated", False)) or not consent.get("optedIn"):
+            return
+        if not lan_ip and not self.telemetry_endpoint_url:
+            return
+        lot = st.get("siliconLottery") if isinstance(st.get("siliconLottery"), dict) else {}
+        if str(lot.get("source") or "") == "live-d1-cohort" and lot.get("telemetrySyncedUtc"):
+            return
+        run_key = f"{st.get('completedUtc') or ''}|{st.get('profileName') or ''}"
+        now_m = time.monotonic()
+        with self.lock:
+            if self._auto_sync_inflight:
+                return
+            if self._auto_sync_last_key == run_key and (now_m - self._auto_sync_last_ts) < 60.0:
+                return
+            self._auto_sync_inflight = True
+            self._auto_sync_last_key = run_key
+            self._auto_sync_last_ts = now_m
+
+        def _bg_sync() -> None:
+            try:
+                cur = self.read_state()
+                if cur and str(cur.get("status") or "") == "COMPLETED" and not cur.get("simulated"):
+                    submit_anonymous_telemetry(
+                        cur,
+                        self.data_root,
+                        endpoint_url=(self.telemetry_endpoint_url or DEFAULT_TELEMETRY_ENDPOINT),
+                        persist_exports=True,
+                    )
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self._auto_sync_inflight = False
+
+        threading.Thread(target=_bg_sync, daemon=True).start()
 
     def read_state(self) -> Optional[Dict[str, Any]]:
         return load_state_resilient(self.data_root, repair=False)
@@ -193,6 +257,34 @@ class ControlCenterContext:
                         plat_merged[k] = True
                 elif st_status_p in ("RUNNING", "PAUSED") or not plat_merged.get(k):
                     plat_merged[k] = v
+        lockdown_mode = get_kernel_lockdown_mode()
+        smu_present = bool(os.path.exists("/dev/undervolty_smu") or self.simulate)
+        telemetry_consent = get_telemetry_consent(self.data_root)
+        live_bclk = float((st or {}).get("bclkMhz") or hw_obj.get("bclkMhz") or 100.0)
+        matching_profiles = scan_matching_usb_profiles(
+            self.data_root,
+            hw_info=(hw or hw_obj),
+            live_bclk_mhz=live_bclk,
+        )
+        preflight = build_preflight_advisor(
+            hw or hw_obj,
+            data_root=self.data_root,
+            saved_profiles=matching_profiles,
+            telemetry_consent=telemetry_consent,
+        )
+        show_preflight = should_show_preflight_wizard(
+            st,
+            auto_resume=auto_resume,
+            data_root=self.data_root,
+            kernel_lockdown=lockdown_mode,
+            smu_present=smu_present,
+            usb_writable=usb_writable,
+        ) and (not runner_alive)
+        self._maybe_trigger_wifi_auto_sync(st, lan_ip, telemetry_consent)
+        gpu_status = self.get_gpu_status(force_refresh=False)
+        silicon_lottery = (st or {}).get("siliconLottery") if isinstance((st or {}).get("siliconLottery"), dict) else None
+        if st and st.get("status") == "COMPLETED" and (not silicon_lottery or not silicon_lottery.get("tier")):
+            silicon_lottery = compute_silicon_lottery_estimate(st)
         return {
             "ok": True,
             "timestampUtc": utc_now_iso(),
@@ -209,9 +301,15 @@ class ControlCenterContext:
             "usbWritable": usb_writable,
             "uefiBiosRebootSupported": check_uefi_bios_reboot_supported(),
             "nvmeMountedCount": self._count_mounted_nvme(),
-            "kernelLockdown": get_kernel_lockdown_mode(),
-            "smuDevicePresent": bool(os.path.exists("/dev/undervolty_smu") or self.simulate),
+            "kernelLockdown": lockdown_mode,
+            "smuDevicePresent": smu_present,
             "telemetry": tel,
+            "telemetryConsent": telemetry_consent,
+            "siliconLottery": silicon_lottery,
+            "preflight": preflight,
+            "showPreflightWizard": show_preflight,
+            "matchingProfiles": matching_profiles,
+            "gpuStatus": gpu_status,
             "hardware": hw_obj,
             "platform": plat_merged,
             "physicalCores": phys_cores,
@@ -317,8 +415,15 @@ class ControlCenterContext:
                     cmd.append("--simulate")
                 else:
                     cmd += ["--hwctl", self.hwctl_bin]
-                if action == "start" and bool(body.get("fresh", False)):
-                    cmd.append("--fresh")
+                if action == "start":
+                    if bool(body.get("fresh", True)):
+                        cmd.append("--fresh")
+                    seed_id = str(body.get("seedProfileId") or "").strip()
+                    seed_mode = str(body.get("seedMode") or "").strip().lower()
+                    if seed_id and seed_mode != "none":
+                        cmd += ["--seed-profile-id", seed_id]
+                        if seed_mode in ("auto", "deepen", "bclk_shift"):
+                            cmd += ["--seed-mode", seed_mode]
                 elif action == "ram_gate":
                     cmd.append("--ram-gate-only")
                 elif action == "bench_ab":
@@ -326,6 +431,56 @@ class ControlCenterContext:
                 self.runner_proc = subprocess.Popen(cmd)
                 msg = "Running Stock (CO=0) vs. Tuned A/B Benchmark..." if action == "bench_ab" else f"Started {action}"
                 return {"ok": True, "action": action, "pid": self.runner_proc.pid, "profile": profile, "message": msg}
+
+            if action == "telemetry_consent":
+                opted = bool(body.get("optedIn", False))
+                consent = set_telemetry_consent(self.data_root, opted, source="USB_Appliance")
+                sync_res = None
+                if opted and bool(body.get("syncNow", False)):
+                    st_t = self.read_state()
+                    if st_t and st_t.get("status") == "COMPLETED":
+                        sync_res = submit_anonymous_telemetry(
+                            st_t,
+                            self.data_root,
+                            endpoint_url=(self.telemetry_endpoint_url or DEFAULT_TELEMETRY_ENDPOINT),
+                            dry_run=bool(body.get("dryRun", False)),
+                            persist_exports=True,
+                        )
+                return {"ok": True, "consent": consent, "sync": sync_res}
+
+            if action == "telemetry_sync":
+                st_t = self.read_state()
+                if not st_t or str(st_t.get("status") or "").startswith("ABORTED"):
+                    return {"ok": False, "error": "NO_COMPLETED_STATE", "message": "Complete a valid tuning run before syncing global rank."}
+                res_t = submit_anonymous_telemetry(
+                    st_t,
+                    self.data_root,
+                    endpoint_url=(self.telemetry_endpoint_url or DEFAULT_TELEMETRY_ENDPOINT),
+                    dry_run=bool(body.get("dryRun", False)),
+                    force_consent=bool(body.get("forceConsent", False)),
+                    persist_exports=True,
+                )
+                return res_t
+
+            if action == "gpu_export":
+                gstat = self.get_gpu_status(force_refresh=True)
+                primary = gstat.get("primaryGpu")
+                exp_res = export_uvgpu_profile(
+                    self.data_root,
+                    gpu_info=primary,
+                    name=str(body.get("name") or ""),
+                    core_clock_offset_mhz=body.get("coreClockOffsetMhz", 150),
+                    max_locked_clock_mhz=body.get("maxLockedClockMhz", 2800),
+                    target_voltage_mv=body.get("targetVoltageMv"),
+                    mem_clock_offset_mhz=body.get("memClockOffsetMhz", 0),
+                    power_limit_watts=body.get("powerLimitWatts"),
+                    power_limit_pct=body.get("powerLimitPct"),
+                    method=str(body.get("method") or ""),
+                    notes=str(body.get("notes") or ""),
+                )
+                self._gpu_cache = None
+                exp_res["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
+                return exp_res
 
             if action == "upload_cloud":
                 st = self.read_state()
@@ -425,6 +580,24 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
 .ab-tile.warn .ab-val{{color:var(--warn);}}
 .ab-sub{{font-size:11px;color:var(--mut);line-height:1.3;overflow-wrap:anywhere;}}
 .ab-hdr{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-top:6px;}}
+select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
+.pf-list{{display:flex;flex-direction:column;gap:8px;}}
+.pf-item{{background:#0b1224;border:1px solid var(--line);border-radius:9px;padding:10px;display:flex;flex-direction:column;gap:4px;min-width:0;}}
+.pf-item.warn{{border-color:#b45309;background:#1f160a;}}
+.pf-row{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;min-width:0;}}
+.pf-title{{font-weight:700;font-size:13px;color:#e2e8f0;overflow-wrap:break-word;min-width:0;}}
+.pf-desc{{font-size:12px;color:var(--mut);line-height:1.4;overflow-wrap:anywhere;}}
+.pf-toggle{{display:flex;align-items:center;gap:8px;font-size:13px;color:#e2e8f0;cursor:pointer;margin-top:4px;min-width:0;}}
+.pf-toggle input{{width:16px;height:16px;accent-color:#38bdf8;flex:0 0 auto;}}
+.lot-strip{{background:#0b1224;border:1px solid #1e3a5f;border-radius:10px;padding:10px 12px;margin:8px 0;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;min-width:0;}}
+.lot-main{{display:flex;flex-direction:column;gap:2px;min-width:0;}}
+.lot-tier{{font-weight:700;font-size:14px;color:#7dd3fc;overflow-wrap:break-word;}}
+.lot-sub{{font-size:12px;color:var(--mut);overflow-wrap:anywhere;}}
+.gpu-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:8px 0;}}
+.gpu-field{{display:flex;flex-direction:column;gap:4px;min-width:0;}}
+.gpu-field label{{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;}}
+.gpu-field input{{background:#0b1224;color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font-size:13px;width:100%;}}
+.gpu-note{{background:#0b1224;border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:12px;color:#cbd5e1;line-height:1.4;overflow-wrap:anywhere;margin-bottom:8px;}}
 </style>
 </head>
 <body>
@@ -490,6 +663,17 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     <div class="card"><div class="kpi-lbl">SMCA Errors</div><div class="kpi-val" id="kpiSmca">0</div></div>
   </div>
 
+  <div class="card" id="preflightCard" style="display:none;border-color:#0284c7;">
+    <div class="card-hdr">
+      <div>
+        <div style="font-weight:700;font-size:16px;color:#7dd3fc;">Pre-Flight BIOS &amp; Rig Readiness</div>
+        <div id="preflightSub" style="font-size:12px;color:var(--mut);margin-top:2px;">Verify BIOS setup before starting your AM5 tuning run.</div>
+      </div>
+      <span class="pill ok" id="preflightStatusPill">Ready</span>
+    </div>
+    <div class="pf-list" id="preflightList"></div>
+  </div>
+
   <div class="card">
     <div class="btns">
       <select id="profSel" onchange="userPickedProf=true;updateIdleEstimateLine()">
@@ -497,6 +681,9 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
         <option value="Standard" selected>Standard</option>
         <option value="Overnight">Overnight</option>
         <option value="FullWeek">FullWeek</option>
+      </select>
+      <select id="seedSel" style="display:none;" aria-label="Optional Seed Profile">
+        <option value="">Fresh Start (Phases 0-7)</option>
       </select>
       <button id="btnResume" class="primary" style="display:none;" onclick="act('resume')">Resume Run</button>
       <button id="btnStartFresh" class="primary" onclick="startFreshGuarded()">Start Tuning Run</button>
@@ -529,6 +716,16 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
         <div id="completeSummaryLine" style="color:#cbd5e1;font-size:13px;margin-top:2px;">Final per-core Curve Optimizer offsets verified and saved to USB.</div>
       </div>
       <span class="pill ok" id="completeAvgPill">Avg CO --</span>
+    </div>
+    <div class="lot-strip" id="lotteryBanner" style="display:none;">
+      <div class="lot-main">
+        <div class="lot-tier" id="lotteryTierLine">Silicon Lottery Rank</div>
+        <div class="lot-sub" id="lotteryCohortSub">Comparing against AM5 cohort...</div>
+      </div>
+      <div class="btns" style="align-items:center;">
+        <span class="pill" id="lotterySourcePill">Offline AM5 Prior</span>
+        <button class="mini" id="btnSyncLottery" style="display:none;" onclick="syncLotteryNow()">Sync Global Rank</button>
+      </div>
     </div>
     <div id="heroAbWrap" style="display:none;margin:4px 0 10px 0;">
       <div class="ab-hdr">
@@ -599,6 +796,34 @@ code.box{{display:block;background:#070a14;border:1px solid var(--line);border-r
     <div style="color:var(--mut);font-size:12px;margin-bottom:4px;">Offline Transfer Code (paste into Windows Undervolty):</div>
     <code class="box" id="uv1Box"></code>
   </div>
+
+  <div class="card" id="gpuLabCard" style="display:none;border-color:#334155;">
+    <div class="card-hdr" style="margin-bottom:0;">
+      <div style="min-width:0;">
+        <div style="font-weight:700;font-size:15px;color:#cbd5e1;">Experimental GPU Lab (USB -&gt; Windows .uvgpu.json)</div>
+        <div id="gpuLabSummary" style="font-size:12px;color:var(--mut);margin-top:2px;overflow-wrap:anywhere;">Detecting PCI GPU...</div>
+      </div>
+      <button class="mini" id="btnToggleGpuLab" onclick="toggleGpuLab()">Open Lab</button>
+    </div>
+    <div id="gpuLabBody" style="display:none;margin-top:10px;">
+      <div class="gpu-note" id="gpuLabExplain">Probe discrete NVIDIA/AMD PCI GPUs and export cross-ecosystem .uvgpu.json profiles for Windows Undervolty import.</div>
+      <div class="gpu-grid">
+        <div class="gpu-field"><label for="gpuCoreOff">Core Offset (MHz)</label><input id="gpuCoreOff" type="number" value="150" min="-1000" max="1000"></div>
+        <div class="gpu-field"><label for="gpuMaxLock">Max Locked Clock (MHz)</label><input id="gpuMaxLock" type="number" value="2800" min="500" max="4500"></div>
+        <div class="gpu-field"><label for="gpuMemOff">Mem Offset (MHz)</label><input id="gpuMemOff" type="number" value="500" min="-2000" max="6000"></div>
+        <div class="gpu-field"><label for="gpuPowerW">Power Cap (W, opt)</label><input id="gpuPowerW" type="number" placeholder="e.g. 320" min="50" max="800"></div>
+      </div>
+      <div class="gpu-field" style="margin-bottom:8px;">
+        <label for="gpuNotes">Profile Notes</label>
+        <input id="gpuNotes" type="text" placeholder="e.g. RTX 5080 quiet V/F undervolt">
+      </div>
+      <div class="btns">
+        <button class="primary" id="btnSaveGpuProfile" onclick="saveGpuLabProfile()">Save .uvgpu.json to USB</button>
+      </div>
+      <div id="gpuLabMsg" style="margin-top:8px;font-size:12px;color:var(--acc);overflow-wrap:anywhere;"></div>
+      <div id="gpuSavedList" style="margin-top:8px;font-size:12px;color:var(--mut);overflow-wrap:anywhere;"></div>
+    </div>
+  </div>
 </div>
 <script>
 let CSRF = {json.dumps(ctx.csrf_token)};
@@ -615,6 +840,277 @@ let lastBenchAbActive = false;
 let wasBenchAbActive = false;
 let lastRunnerAlive = false;
 let autoFastPollBusy = false;
+let gpuLabExpanded = false;
+let lastPreflightHash = '';
+let lastSeedListHash = '';
+function renderPreflightWizard(d) {{
+  const card = document.getElementById('preflightCard');
+  const listEl = document.getElementById('preflightList');
+  if (!card || !listEl) return;
+  const st = d.state || null;
+  const ar = d.autoResume || null;
+  const ld = String(d.kernelLockdown || 'none').toLowerCase();
+  const ldBlocked = (ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent;
+  const isCleanIdle = (!st || !st.status || st.status === 'IDLE') && !(ar && ar.active) && !d.runnerAlive && !ldBlocked && d.usbWritable !== false;
+  const show = Boolean(d.showPreflightWizard) && isCleanIdle;
+  if (!show || !d.preflight || !Array.isArray(d.preflight.items)) {{
+    card.style.display = 'none';
+    return;
+  }}
+  card.style.display = 'block';
+  const pf = d.preflight;
+  const pill = document.getElementById('preflightStatusPill');
+  if (pf.hasWarnings) {{
+    pill.textContent = 'Check BIOS';
+    pill.className = 'pill warn';
+  }} else {{
+    pill.textContent = 'All Ready';
+    pill.className = 'pill ok';
+  }}
+  const sub = document.getElementById('preflightSub');
+  sub.textContent = (pf.vendor || 'AM5') + ' BIOS (' + (pf.entryKey || 'Del / F2') + ') • Auto-skips on crash-recovery reboots.';
+  const hash = JSON.stringify(pf.items);
+  if (hash === lastPreflightHash && listEl.children.length > 0) return;
+  lastPreflightHash = hash;
+  const frag = document.createDocumentFragment();
+  for (const it of pf.items) {{
+    const row = document.createElement('div');
+    row.className = 'pf-item' + (it.status === 'warn' ? ' warn' : '');
+    const top = document.createElement('div');
+    top.className = 'pf-row';
+    const title = document.createElement('div');
+    title.className = 'pf-title';
+    title.textContent = String(it.title || '');
+    const badge = document.createElement('span');
+    badge.className = 'pill' + (it.status === 'ok' ? ' ok' : (it.status === 'warn' ? ' warn' : ''));
+    badge.textContent = String(it.badge || '');
+    top.appendChild(title);
+    top.appendChild(badge);
+    row.appendChild(top);
+    const desc = document.createElement('div');
+    desc.className = 'pf-desc';
+    desc.textContent = String(it.detail || '');
+    row.appendChild(desc);
+    if (it.biosPath) {{
+      const crumb = document.createElement('div');
+      crumb.className = 'bios-crumb';
+      crumb.textContent = String(it.biosPath);
+      row.appendChild(crumb);
+    }}
+    if (it.interactive && it.id === 'telemetry_leaderboard') {{
+      const lbl = document.createElement('label');
+      lbl.className = 'pf-toggle';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = 'preflightTelemetryToggle';
+      cb.checked = Boolean(it.optedIn);
+      cb.addEventListener('change', () => setTelemetryConsentUi(cb.checked));
+      const sp = document.createElement('span');
+      sp.textContent = 'Auto-rank my CPU globally when Wi-Fi is connected';
+      lbl.appendChild(cb);
+      lbl.appendChild(sp);
+      row.appendChild(lbl);
+    }}
+    frag.appendChild(row);
+  }}
+  listEl.replaceChildren(frag);
+}}
+async function setTelemetryConsentUi(optedIn) {{
+  const msgEl = document.getElementById('msgLine');
+  try {{
+    const r = await fetch('/api/telemetry/consent', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{optedIn: Boolean(optedIn)}})
+    }});
+    const j = await r.json();
+    if (j.ok) {{
+      msgEl.style.color = 'var(--ok)';
+      msgEl.textContent = optedIn
+        ? 'Anonymous Silicon Lottery global ranking enabled (auto-syncs when Wi-Fi connects).'
+        : 'Anonymous Silicon Lottery global ranking disabled (stays 100% offline).';
+      lastPreflightHash = '';
+      poll();
+    }} else {{
+      msgEl.style.color = 'var(--warn)';
+      msgEl.textContent = 'Could not update telemetry consent: ' + (j.message || j.error || 'error');
+    }}
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'Telemetry consent request failed: ' + e;
+  }}
+}}
+async function syncLotteryNow() {{
+  const msgEl = document.getElementById('msgLine');
+  msgEl.style.color = 'var(--acc)';
+  msgEl.textContent = 'Syncing anonymous Silicon Lottery rank with global D1 leaderboard...';
+  try {{
+    const r = await fetch('/api/telemetry/sync', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{forceConsent: false}})
+    }});
+    const j = await r.json();
+    if (j.ok && j.siliconLottery) {{
+      msgEl.style.color = 'var(--ok)';
+      msgEl.textContent = 'Live global rank updated: ' + j.siliconLottery.tier + ' (Top ' + j.siliconLottery.topPercent + '%).';
+      poll();
+    }} else {{
+      msgEl.style.color = 'var(--warn)';
+      msgEl.textContent = 'Leaderboard sync deferred (' + (j.reason || j.error || 'offline') + ').';
+    }}
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'Leaderboard sync failed: ' + e;
+  }}
+}}
+function renderLotteryBanner(d, st) {{
+  const wrap = document.getElementById('lotteryBanner');
+  if (!wrap) return;
+  const lot = d.siliconLottery || (st && st.siliconLottery) || null;
+  if (!lot || !lot.tier || lot.percentile == null) {{
+    wrap.style.display = 'none';
+    return;
+  }}
+  wrap.style.display = 'flex';
+  const pct = Number(lot.percentile);
+  const topPct = Number(lot.topPercent != null ? lot.topPercent : Math.max(1, 100 - pct));
+  document.getElementById('lotteryTierLine').textContent =
+    String(lot.tier) + ' • Top ' + topPct + '% (' + pct + 'th pct)';
+  const isLive = String(lot.source || '') === 'live-d1-cohort';
+  const sampleN = Number(lot.sampleSize != null ? lot.sampleSize : (lot.liveSampleCount || 0));
+  const pill = document.getElementById('lotterySourcePill');
+  const sub = document.getElementById('lotteryCohortSub');
+  const syncBtn = document.getElementById('btnSyncLottery');
+  const optedIn = Boolean(d.telemetryConsent && d.telemetryConsent.optedIn);
+  if (isLive) {{
+    pill.textContent = sampleN > 0 ? ('Live Global Cohort (' + sampleN + ' chips)') : 'Live Global Cohort';
+    pill.className = 'pill ok';
+    sub.textContent = String(lot.cohortLabel || lot.cohort || 'Global AM5 D1 Cohort') + ' • Synced';
+    syncBtn.style.display = 'none';
+  }} else {{
+    pill.textContent = 'Offline AM5 Prior';
+    pill.className = 'pill';
+    sub.textContent = optedIn
+      ? 'Auto-syncs to Live Global Cohort once Wi-Fi/LAN is connected.'
+      : (String(lot.cohortLabel || lot.cohort || 'AM5 Reference Cohort') + ' • Opt in to rank globally');
+    syncBtn.style.display = optedIn ? '' : 'none';
+  }}
+}}
+function renderSeedSelector(d) {{
+  const sel = document.getElementById('seedSel');
+  if (!sel) return;
+  const st = d.state || null;
+  const isIdle = (!st || !st.status || st.status === 'IDLE') && !d.runnerAlive && !(d.autoResume && d.autoResume.active);
+  const matches = Array.isArray(d.matchingProfiles) ? d.matchingProfiles : [];
+  if (!isIdle || matches.length === 0) {{
+    sel.style.display = 'none';
+    return;
+  }}
+  sel.style.display = '';
+  const listHash = JSON.stringify(matches.map(m => [m.id, m.tuningProfile, m.recommendedSeedMode, m.vfShiftCo]));
+  if (listHash === lastSeedListHash) return;
+  lastSeedListHash = listHash;
+  const prevVal = sel.value;
+  const frag = document.createDocumentFragment();
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = 'Fresh Start (Phases 0-7)';
+  frag.appendChild(defOpt);
+  for (const m of matches) {{
+    const opt = document.createElement('option');
+    opt.value = String(m.id || '');
+    opt.dataset.mode = String(m.recommendedSeedMode || 'deepen');
+    if (m.recommendedSeedMode === 'bclk_shift') {{
+      const sh = Number(m.vfShiftCo || 0);
+      opt.textContent = 'BCLK Shift: ' + m.tuningProfile + ' (' + (sh >= 0 ? '+' : '') + sh + ' CO)';
+    }} else {{
+      opt.textContent = 'Deepen ' + m.tuningProfile + ' (Skip Ph 0-3)';
+    }}
+    frag.appendChild(opt);
+  }}
+  sel.replaceChildren(frag);
+  if (prevVal) sel.value = prevVal;
+}}
+function toggleGpuLab() {{
+  gpuLabExpanded = !gpuLabExpanded;
+  const body = document.getElementById('gpuLabBody');
+  const btn = document.getElementById('btnToggleGpuLab');
+  if (body) body.style.display = gpuLabExpanded ? 'block' : 'none';
+  if (btn) btn.textContent = gpuLabExpanded ? 'Hide Lab' : 'Open Lab';
+}}
+function renderGpuLab(d) {{
+  const card = document.getElementById('gpuLabCard');
+  if (!card) return;
+  const st = d.state || null;
+  const stStr = String((st && st.status) || 'IDLE');
+  const ar = d.autoResume || null;
+  const bab = d.benchAb || null;
+  const ld = String(d.kernelLockdown || 'none').toLowerCase();
+  const ldBlocked = (ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent;
+  const allowedState = (stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false;
+  if (!allowedState) {{
+    card.style.display = 'none';
+    return;
+  }}
+  card.style.display = 'block';
+  const gs = d.gpuStatus || {{}};
+  const primary = gs.primaryGpu || null;
+  const sumEl = document.getElementById('gpuLabSummary');
+  const expEl = document.getElementById('gpuLabExplain');
+  if (primary) {{
+    sumEl.textContent = primary.gpuName + ' (' + primary.pciDeviceId + ' • ' + (primary.activeDriver || 'unbound') + ')';
+    expEl.textContent = String(primary.explanation || 'Craft and save a .uvgpu.json profile to USB for Windows Undervolty import.');
+  }} else {{
+    sumEl.textContent = 'No discrete PCI GPU detected • Offline .uvgpu.json profile builder ready';
+    expEl.textContent = 'Craft an experimental .uvgpu.json profile here and save it to USB for Windows Undervolty nvml.dll / amdgpu import.';
+  }}
+  const saved = Array.isArray(gs.savedGpuProfiles) ? gs.savedGpuProfiles : [];
+  const savedEl = document.getElementById('gpuSavedList');
+  if (savedEl) {{
+    if (saved.length > 0) {{
+      savedEl.textContent = 'Saved on USB (' + saved.length + '): ' + saved.slice(0, 3).map(p => p.filename).join(', ');
+    }} else {{
+      savedEl.textContent = 'No .uvgpu.json profiles saved on USB yet.';
+    }}
+  }}
+}}
+async function saveGpuLabProfile() {{
+  const msgEl = document.getElementById('gpuLabMsg');
+  msgEl.style.color = 'var(--acc)';
+  msgEl.textContent = 'Saving experimental .uvgpu.json profile to USB...';
+  const numOrNull = (id) => {{
+    const raw = (document.getElementById(id)?.value || '').trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }};
+  try {{
+    const r = await fetch('/api/gpu/export', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{
+        coreClockOffsetMhz: numOrNull('gpuCoreOff') ?? 0,
+        maxLockedClockMhz: numOrNull('gpuMaxLock'),
+        memClockOffsetMhz: numOrNull('gpuMemOff') ?? 0,
+        powerLimitWatts: numOrNull('gpuPowerW'),
+        notes: (document.getElementById('gpuNotes')?.value || '').trim(),
+      }})
+    }});
+    const j = await r.json();
+    if (j.ok) {{
+      msgEl.style.color = 'var(--ok)';
+      msgEl.textContent = 'Saved ' + j.filename + ' to USB profiles/ (auto-imports in Windows Undervolty).';
+      poll();
+    }} else {{
+      msgEl.style.color = 'var(--warn)';
+      msgEl.textContent = 'Save failed: ' + (j.message || j.error || 'error');
+    }}
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'GPU export request failed: ' + e;
+  }}
+}}
 function fmtOpsCompact(ops) {{
   const v = Number(ops || 0);
   if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
@@ -802,7 +1298,11 @@ function startFreshGuarded() {{
   }} else if (lastState && lastState.status === 'COMPLETED') {{
     if (!confirm('Start a new run and overwrite the completed tune on this USB drive?')) return;
   }}
-  act('start', true);
+  const seedSel = document.getElementById('seedSel');
+  const seedId = (seedSel && seedSel.style.display !== 'none') ? String(seedSel.value || '') : '';
+  const seedOpt = (seedSel && seedSel.selectedIndex >= 0) ? seedSel.options[seedSel.selectedIndex] : null;
+  const seedMode = seedId ? String((seedOpt && seedOpt.dataset && seedOpt.dataset.mode) || 'auto') : '';
+  act('start', true, seedId ? {{seedProfileId: seedId, seedMode}} : null);
 }}
 function updateActionButtons(d) {{
   const st = d.state || null;
@@ -950,15 +1450,17 @@ function updateActionButtons(d) {{
     btnPause.style.display = 'none';
   }}
 }}
-async function act(action, fresh=false) {{
+async function act(action, fresh=false, extra=null) {{
   const el = document.getElementById('msgLine');
   el.style.color = 'var(--acc)';
   el.textContent = action === 'bench_ab' ? 'Running Stock (CO=0) vs. Tuned A/B Benchmark...' : ('Sending ' + action + '...');
   try {{
-    const r = await fetch('/api/action', {{
+    const endpoint = (action === 'start' && extra && extra.seedProfileId) ? '/api/start' : '/api/action';
+    const payload = Object.assign({{action, fresh, profile: document.getElementById('profSel').value}}, extra || {{}});
+    const r = await fetch(endpoint, {{
       method: 'POST',
       headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
-      body: JSON.stringify({{action, fresh, profile: document.getElementById('profSel').value}})
+      body: JSON.stringify(payload)
     }});
     const j = await r.json();
     el.style.color = j.ok ? 'var(--acc)' : 'var(--warn)';
@@ -1156,6 +1658,7 @@ async function poll() {{
           heroAbWrap.style.display = 'none';
         }}
         const avgCo = renderFinalCoGrid(st.cores || {{}});
+        renderLotteryBanner(d, st);
         document.getElementById('completeAvgPill').textContent =
           avgCo != null ? ('Avg CO ' + (avgCo > 0 ? '+' : '') + avgCo.toFixed(1)) : 'Completed';
         const bufCo = st.safetyBufferCo != null ? (' • +' + st.safetyBufferCo + ' safety margin') : '';
@@ -1240,6 +1743,9 @@ async function poll() {{
       crashSubEl.textContent = '0 crashes';
       updateIdleEstimateLine();
     }}
+    renderPreflightWizard(d);
+    renderSeedSelector(d);
+    renderGpuLab(d);
     updateActionButtons(d);
   }} catch (e) {{
     pollFailures += 1;
@@ -1386,6 +1892,11 @@ def make_handler(ctx: ControlCenterContext):
                 self._send(200, "application/json; charset=utf-8", payload)
                 return
 
+            if parsed.path == "/api/gpu/status":
+                payload = json.dumps(ctx.get_gpu_status(force_refresh=True)).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", payload)
+                return
+
             if parsed.path == "/api/export/profile.uvprofile.json":
                 st = ctx.read_state()
                 if not st or st.get("status") != "COMPLETED":
@@ -1416,7 +1927,15 @@ def make_handler(ctx: ControlCenterContext):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path not in ("/api/action", "/api/reboot-system"):
+            post_routes = {
+                "/api/action",
+                "/api/start",
+                "/api/reboot-system",
+                "/api/telemetry/consent",
+                "/api/telemetry/sync",
+                "/api/gpu/export",
+            }
+            if parsed.path not in post_routes:
                 self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
                 return
 
@@ -1464,6 +1983,18 @@ def make_handler(ctx: ControlCenterContext):
             if parsed.path == "/api/reboot-system":
                 body = dict(body) if isinstance(body, dict) else {}
                 body["action"] = "reboot_system"
+            elif parsed.path == "/api/start":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "start"
+            elif parsed.path == "/api/telemetry/consent":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "telemetry_consent"
+            elif parsed.path == "/api/telemetry/sync":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "telemetry_sync"
+            elif parsed.path == "/api/gpu/export":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "gpu_export"
 
             try:
                 res = ctx.handle_action(body if isinstance(body, dict) else {})
@@ -1489,9 +2020,17 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
 def create_server(data_root: str, host: str = "0.0.0.0", port: int = 8484,
                   hwctl_bin: str = "/usr/local/bin/uv-hwctl",
                   orchestrator_script: str = "/opt/undervolty/app/undervolty_orchestrator.py",
-                  simulate: bool = False):
-    ctx = ControlCenterContext(data_root=data_root, hwctl_bin=hwctl_bin,
-                               orchestrator_script=orchestrator_script, simulate=simulate)
+                  simulate: bool = False,
+                  telemetry_endpoint_url: str = "",
+                  pci_root: str = "/sys/bus/pci/devices"):
+    ctx = ControlCenterContext(
+        data_root=data_root,
+        hwctl_bin=hwctl_bin,
+        orchestrator_script=orchestrator_script,
+        simulate=simulate,
+        telemetry_endpoint_url=telemetry_endpoint_url,
+        pci_root=pci_root,
+    )
     srv = ReusableThreadingHTTPServer((host, port), make_handler(ctx))
     return srv, ctx
 

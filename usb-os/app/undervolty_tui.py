@@ -20,6 +20,7 @@ import time
 import tty
 from typing import Any, Dict, List, Optional
 
+from undervolty_gpu import export_uvgpu_profile, probe_usb_gpu_status
 from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
 from undervolty_platform import (
     HardwareBackend,
@@ -38,14 +39,21 @@ from undervolty_platform import (
 from undervolty_orchestrator import format_estimate_badge, get_all_usb_profile_estimates
 from undervolty_qr import encode_qr, render_ansi_halfblock
 from undervolty_transfer import (
+    build_preflight_advisor,
     can_run_ab_benchmark,
     compute_ab_summary,
+    compute_silicon_lottery_estimate,
     export_all_usb_artifacts,
     format_elapsed_human,
+    get_telemetry_consent,
     get_vendor_bios_guide,
     load_state_resilient,
     resolve_state_elapsed_seconds,
     save_state_dual_fsync,
+    scan_matching_usb_profiles,
+    set_telemetry_consent,
+    should_show_preflight_wizard,
+    submit_anonymous_telemetry,
     summarize_crash_counts,
     upload_cloud_transfer_code,
     utc_now_iso,
@@ -137,6 +145,8 @@ def render_dashboard_frame(
     auto_resume: Optional[Dict[str, Any]] = None,
     show_details: bool = False,
     bench_ab: Optional[Dict[str, Any]] = None,
+    show_preflight: bool = True,
+    selected_seed: Optional[Dict[str, Any]] = None,
 ) -> str:
     lan_ip = get_primary_lan_ip()
     control_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -255,7 +265,7 @@ def render_dashboard_frame(
     sel_est_lbl = (est_map.get(selected_profile) or {}).get("label", "")
     sel_prof_disp = f"{selected_profile} {sel_est_lbl}".strip()
 
-    if state:
+    if state and str(state.get("status") or "IDLE").upper() != "IDLE":
         st_lbl = state.get("status", "IDLE")
         prog = state.get("progress") or {}
         pct = float(prog.get("percentComplete", 0.0))
@@ -342,6 +352,23 @@ def render_dashboard_frame(
                 lines.append(" " + "─" * 74)
                 lines.extend(_format_tui_ab_lines(ab_comp))
 
+            lot_tui = state.get("siliconLottery") if isinstance(state.get("siliconLottery"), dict) else None
+            if not lot_tui or not lot_tui.get("tier"):
+                lot_tui = compute_silicon_lottery_estimate(state)
+            if isinstance(lot_tui, dict) and lot_tui.get("tier") and lot_tui.get("percentile") is not None:
+                l_pct = int(lot_tui["percentile"])
+                l_top = int(lot_tui.get("topPercent") or max(1, 100 - l_pct))
+                is_live_l = str(lot_tui.get("source") or "") == "live-d1-cohort"
+                n_chips = int(lot_tui.get("sampleSize") or lot_tui.get("liveSampleCount") or 0)
+                if is_live_l:
+                    src_tag = f"{ANSI_GREEN}Live Global Cohort ({n_chips} chips){ANSI_RESET}" if n_chips > 0 else f"{ANSI_GREEN}Live Global Cohort{ANSI_RESET}"
+                else:
+                    src_tag = f"{ANSI_YELLOW}Offline AM5 Prior{ANSI_RESET} {ANSI_DIM}(press [L] to opt-in / sync on Wi-Fi){ANSI_RESET}"
+                lines.append(
+                    f" {ANSI_BOLD}Silicon Lottery:{ANSI_RESET} {ANSI_CYAN}{lot_tui['tier']}{ANSI_RESET} "
+                    f"(Top {l_top}% / {l_pct}th pct)  |  {src_tag}"
+                )
+
             lines.append(" " + "─" * 74)
             lines.append(f" {ANSI_BOLD}{ANSI_GREEN}Option 1 — Permanent {guide['vendor']} UEFI BIOS (No Windows App Needed — Works on Any OS):{ANSI_RESET}")
             lines.append(f"   {ANSI_CYAN}{guide['coPath']}{ANSI_RESET}  ({guide['entryKey']} | Save: {guide['saveKey']})")
@@ -371,15 +398,48 @@ def render_dashboard_frame(
                 lines.append(f" {ANSI_DIM}... +{len(sorted_keys) - 16} more cores (view full matrix in Phone Web UI){ANSI_RESET}")
     else:
         lines.append(f" {ANSI_YELLOW}No active tuning run yet. Press [S] to start {sel_prof_disp} ({phys_cores}C) ([M] to change profile).{ANSI_RESET}")
+        if selected_seed:
+            sm_lbl = (
+                f"BCLK Shift ({int(selected_seed.get('vfShiftCo') or 0):+d} CO)"
+                if selected_seed.get("recommendedSeedMode") == "bclk_shift"
+                else f"Deepen {selected_seed.get('tuningProfile')} (Skip Ph 0-3)"
+            )
+            lines.append(f" {ANSI_CYAN}Seed Profile Active:{ANSI_RESET} {sm_lbl}  ({selected_seed.get('name', selected_seed.get('id', ''))})  {ANSI_DIM}[E] Change{ANSI_RESET}")
+        if show_preflight and should_show_preflight_wizard(
+            state,
+            auto_resume=auto_resume,
+            data_root=data_root,
+            kernel_lockdown=lockdown_mode,
+            smu_present=has_smu,
+            usb_writable=True,
+        ):
+            pf = build_preflight_advisor(hw_info, data_root=data_root)
+            pf_hdr = f"{ANSI_GREEN}ALL READY{ANSI_RESET}" if pf.get("allReady") else f"{ANSI_YELLOW}CHECK BIOS{ANSI_RESET}"
+            lines.append("")
+            lines.append(f" {ANSI_BOLD}{ANSI_CYAN}Pre-Flight BIOS & Rig Readiness ({pf.get('vendor', 'AM5')}){ANSI_RESET}  [{pf_hdr}]  {ANSI_DIM}([F] Hide){ANSI_RESET}")
+            lines.append(" " + "─" * 74)
+            for it in pf.get("items") or []:
+                st_it = it.get("status", "info")
+                if st_it == "warn":
+                    icon = f"{ANSI_YELLOW}⚠{ANSI_RESET}"
+                elif st_it == "ok":
+                    icon = f"{ANSI_GREEN}✓{ANSI_RESET}"
+                else:
+                    icon = f"{ANSI_CYAN}★{ANSI_RESET}"
+                extra_path = f"  {ANSI_DIM}[{it['biosPath']}]{ANSI_RESET}" if it.get("id") == "core_watchdog" and it.get("biosPath") else ""
+                lines.append(f"  {icon} {it.get('title', '')}: {ANSI_BOLD}{it.get('badge', '')}{ANSI_RESET}{extra_path}")
 
     if status_msg:
         lines.append(f"\n {ANSI_CYAN}» {status_msg}{ANSI_RESET}")
 
+    is_idle_view = not state or str(state.get("status") or "IDLE").upper() == "IDLE"
     detail_hint = f"   {ANSI_BOLD}[D]{ANSI_RESET} {'Summary' if show_details else 'Matrix'}" if (state and state.get("status") == "COMPLETED") else ""
+    pf_hint = f"   {ANSI_BOLD}[F]{ANSI_RESET} Pre-Flight" if is_idle_view else ""
+    seed_hint = f"   {ANSI_BOLD}[E]{ANSI_RESET} Seed" if is_idle_view else ""
     lines.extend([
         "",
-        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({sel_prof_disp})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}",
-        f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[Q]{ANSI_RESET} Phone QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud 8-Char   {ANSI_BOLD}[0]{ANSI_RESET} Reset CO=0   {ANSI_BOLD}[O]{ANSI_RESET} Reboot PC   {ANSI_BOLD}[X]{ANSI_RESET} Reboot -> BIOS",
+        f" {ANSI_BOLD}[S]{ANSI_RESET} Start ({sel_prof_disp})   {ANSI_BOLD}[M]{ANSI_RESET} Profile   {ANSI_BOLD}[P]{ANSI_RESET} Pause/Resume   {ANSI_BOLD}[R]{ANSI_RESET} RAM Gate   {ANSI_BOLD}[B]{ANSI_RESET} A/B Bench{detail_hint}{pf_hint}{seed_hint}",
+        f" {ANSI_BOLD}[W]{ANSI_RESET} Wi-Fi   {ANSI_BOLD}[L]{ANSI_RESET} Leaderboard   {ANSI_BOLD}[G]{ANSI_RESET} GPU Lab   {ANSI_BOLD}[Q]{ANSI_RESET} QR   {ANSI_BOLD}[U]{ANSI_RESET} Cloud   {ANSI_BOLD}[0]{ANSI_RESET} CO=0   {ANSI_BOLD}[O]{ANSI_RESET} Reboot   {ANSI_BOLD}[X]{ANSI_RESET} BIOS",
     ])
     return "\n".join(lines)
 
@@ -402,6 +462,9 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
     runner_proc: Optional[subprocess.Popen] = None
     qr_mode = False
     show_details = False
+    show_preflight = True
+    seed_idx = 0
+    matching_seeds: List[Dict[str, Any]] = scan_matching_usb_profiles(data_root, hw_info=hw_info)
     was_bench_ab_active = False
     profile_choices = ["Express", "Standard", "Overnight", "FullWeek"]
     profile_idx = 1  # Standard
@@ -466,6 +529,7 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                 elif was_bench_ab_active and not running_now:
                     was_bench_ab_active = False
                     status_msg = str((bab or {}).get("message") or "A/B Benchmark complete — Stock (CO=0) vs. Tuned updated!")
+                selected_seed = matching_seeds[seed_idx - 1] if (1 <= seed_idx <= len(matching_seeds)) else None
                 sys.stdout.write(
                     render_dashboard_frame(
                         data_root, hw_info, tel, st, port, status_msg, qr_mode,
@@ -473,6 +537,8 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                         auto_resume=ar,
                         show_details=show_details,
                         bench_ab=bab,
+                        show_preflight=show_preflight,
+                        selected_seed=selected_seed,
                     )
                 )
                 sys.stdout.flush()
@@ -511,6 +577,55 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
 
             if ch == "q":
                 qr_mode = not qr_mode
+            elif ch == "f":
+                show_preflight = not show_preflight
+                status_msg = "Pre-Flight BIOS Readiness shown." if show_preflight else "Pre-Flight BIOS Readiness hidden."
+            elif ch == "e":
+                matching_seeds = scan_matching_usb_profiles(data_root, hw_info=hw_info)
+                if not matching_seeds:
+                    seed_idx = 0
+                    status_msg = "No matching completed USB profiles found for seeding."
+                else:
+                    seed_idx = (seed_idx + 1) % (len(matching_seeds) + 1)
+                    if seed_idx == 0:
+                        status_msg = "Seed cleared: next run will do a Fresh Start (Phases 0-7)."
+                    else:
+                        s_pick = matching_seeds[seed_idx - 1]
+                        status_msg = f"Seed selected: {s_pick.get('name')} ({s_pick.get('recommendedSeedMode')})"
+            elif ch == "l":
+                cur_c = get_telemetry_consent(data_root)
+                new_opt = not bool(cur_c.get("optedIn", False))
+                set_telemetry_consent(data_root, new_opt, source="USB_Appliance")
+                status_msg = (
+                    "Anonymous Silicon Lottery global ranking OPTED IN (auto-syncs on Wi-Fi/LAN)."
+                    if new_opt
+                    else "Anonymous Silicon Lottery global ranking OPTED OUT (offline only)."
+                )
+                if new_opt and st and st.get("status") == "COMPLETED" and not st.get("simulated") and get_primary_lan_ip(force_refresh=True):
+                    sr = submit_anonymous_telemetry(st, data_root, persist_exports=True)
+                    if sr.get("ok") and isinstance(sr.get("siliconLottery"), dict):
+                        sl_ok = sr["siliconLottery"]
+                        status_msg = f"Live Global Rank synced: {sl_ok.get('tier')} (Top {sl_ok.get('topPercent')}%, n={sl_ok.get('sampleSize', 0)} chips)!"
+            elif ch == "g":
+                if old_tty is not None:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+                gs = probe_usb_gpu_status(data_root=data_root)
+                pg = gs.get("primaryGpu")
+                sys.stdout.write(ANSI_CLEAR + "=== Undervolty USB — Experimental GPU Lab (.uvgpu.json) ===\n\n")
+                if pg:
+                    print(f"Detected GPU:   {pg.get('gpuName')} ({pg.get('pciDeviceId')})")
+                    print(f"Active Driver:  {pg.get('activeDriver')}  |  Method: {pg.get('method')}")
+                    print(f"Note:           {pg.get('explanation')}\n")
+                else:
+                    print("No discrete NVIDIA/AMD PCI GPU detected (you can still export a .uvgpu.json preset).\n")
+                ans_g = input("Save experimental .uvgpu.json (+150 MHz core / 2800 MHz cap) to USB? [y/N]: ").strip().lower()
+                if ans_g == "y":
+                    exp_g = export_uvgpu_profile(data_root, gpu_info=pg, core_clock_offset_mhz=150, max_locked_clock_mhz=2800, mem_clock_offset_mhz=500)
+                    status_msg = f"Saved GPU Lab profile: {exp_g.get('filename')} (auto-imports in Windows Undervolty)."
+                else:
+                    status_msg = "Closed Experimental GPU Lab."
+                if old_tty is not None:
+                    tty.setcbreak(fd)
             elif ch == "d":
                 show_details = not show_details
                 status_msg = "Showing full engineering matrix." if show_details else "Showing completed final BIOS summary."
@@ -527,7 +642,11 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                     )
                 else:
                     confirm_fresh_until = 0.0
-                    _launch(["--profile", profile_choices[profile_idx], "--fresh"])
+                    launch_args = ["--profile", profile_choices[profile_idx], "--fresh"]
+                    if 1 <= seed_idx <= len(matching_seeds):
+                        s_pick = matching_seeds[seed_idx - 1]
+                        launch_args += ["--seed-profile-id", str(s_pick["id"]), "--seed-mode", str(s_pick.get("recommendedSeedMode") or "auto")]
+                    _launch(launch_args)
             elif ch == "r":
                 _launch(["--ram-gate-only"])
             elif ch == "b":
@@ -595,6 +714,14 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                     psk = getpass.getpass("Enter WPA2/WPA3 Password (hidden): ").strip()
                     res = connect_wifi(ssid, psk, save_conf_path=os.path.join(data_root, "wifi.conf"))
                     status_msg = f"Wi-Fi connected: {res.get('ip')}" if res.get("ok") else f"Wi-Fi failed: {res.get('error')}"
+                    if res.get("ok") and st and st.get("status") == "COMPLETED" and not st.get("simulated"):
+                        if get_telemetry_consent(data_root).get("optedIn"):
+                            lot_cur = st.get("siliconLottery") if isinstance(st.get("siliconLottery"), dict) else {}
+                            if str(lot_cur.get("source") or "") != "live-d1-cohort":
+                                sr = submit_anonymous_telemetry(st, data_root, persist_exports=True)
+                                if sr.get("ok") and isinstance(sr.get("siliconLottery"), dict):
+                                    sl_ok = sr["siliconLottery"]
+                                    status_msg += f" | Global Rank: {sl_ok.get('tier')} (Top {sl_ok.get('topPercent')}%)"
                 if old_tty is not None:
                     tty.setcbreak(fd)
             elif ch == "o":

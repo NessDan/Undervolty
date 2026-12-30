@@ -18,6 +18,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from undervolty_net import get_primary_lan_ip
 from undervolty_platform import (
     HardwareBackend,
     HardwareWatchdog,
@@ -38,12 +39,15 @@ from undervolty_platform import (
     write_bench_ab_status,
 )
 from undervolty_transfer import (
+    DEFAULT_TELEMETRY_ENDPOINT,
+    PROFILE_DEPTH,
     can_run_ab_benchmark,
     clear_precommit_slot,
     compute_ab_summary,
     export_all_usb_artifacts,
     extract_final_co_list,
     format_elapsed_human,
+    get_telemetry_consent,
     load_state_resilient,
     normalize_curve_shaper_spec,
     parse_iso_utc_timestamp,
@@ -51,11 +55,14 @@ from undervolty_transfer import (
     resolve_state_elapsed_seconds,
     save_atomic_fsync,
     save_state_dual_fsync,
+    scan_matching_usb_profiles,
     select_peak_boost_candidate_core,
     select_peak_boost_candidate_cores,
     select_top_boost_core,
+    submit_anonymous_telemetry,
     summarize_crash_counts,
     utc_now_iso,
+    vf_demand_basis_co,
     write_precommit_slot,
 )
 
@@ -522,6 +529,7 @@ def compute_curve_shaper_caps(
     # Fold non-CurveShaper crashHistory entries into per-core maxNegativeFailed AND unattributed Phase 5 ceiling
     p5_unattr_neg_fails: List[int] = []
     p5_subset_caps: List[int] = []
+    p5_unattr_non_neg_failed = False
     for ce in (crash_history or []):
         if not isinstance(ce, dict):
             continue
@@ -550,6 +558,7 @@ def compute_curve_shaper_caps(
                 continue
             if ce_off >= 0:
                 any_non_neg_failed = True
+                p5_unattr_non_neg_failed = True
             else:
                 raw_sub = ce.get("subsetCores")
                 valid_sub = (
@@ -643,14 +652,19 @@ def compute_curve_shaper_caps(
     headroom_cap_high = _normalize_zero_yield(raw_high)
     headroom_cap_max = _normalize_zero_yield(raw_max)
 
-    if any_non_neg:
+    # Fold unattributed all-core Phase 5 failures (core is None) into Med headroom while keeping
+    # attributed single-core rotation/isolated crashes governed by abs_floor_med + Band 0 cliff_drop!
+    p5_unattr_med_cap = max(p5_cap_candidates) if p5_cap_candidates else int(cfg_max_neg_med)
+    if any_non_neg or p5_unattr_non_neg_failed:
+        raw_med = 0
         headroom_cap_med = 0
     else:
-        raw_med = min(0, max(int(cfg_max_neg_med), abs_floor_med - min_co))
+        raw_med = min(0, max(int(cfg_max_neg_med), abs_floor_med - min_co, p5_unattr_med_cap))
         headroom_cap_med = _normalize_zero_yield(raw_med)
 
     return {
         "headroomCapMed": headroom_cap_med,
+        "rawHeadroomCapMed": raw_med,
         "headroomCapHigh": headroom_cap_high,
         "headroomCapMax": headroom_cap_max,
         "headroomCapHighMax": headroom_cap_high_max,
@@ -658,9 +672,13 @@ def compute_curve_shaper_caps(
         "perCoreProbeCap": per_core_probe_cap,
         "perCoreFinalCap": per_core_final_cap,
         "phase5UnattributedCap": p5_unattr_cap,
+        "phase5UnattributedMedCap": p5_unattr_med_cap,
         "limitingCore": limiting_core,
         "maxBoostCeilingCapped": max_boost_capped,
     }
+
+
+compute_curve_shaper_ceiling = compute_curve_shaper_caps
 
 
 class PauseRequested(Exception):
@@ -682,6 +700,9 @@ class UndervoltyOrchestrator:
         co_min: int = -40,
         co_max: int = 5,
         stretch_min_ppm: int = 996500,  # 0.35% tolerance (immune to AM5 Spread-Spectrum & 5 MHz FID quantization)
+        seed_profile_id: str = "",
+        seed_mode: str = "",
+        telemetry_endpoint_url: str = "",
     ) -> None:
         self.data_root = os.path.abspath(data_root)
         self.state_dir = os.path.join(self.data_root, "state")
@@ -702,6 +723,9 @@ class UndervoltyOrchestrator:
         self.co_min = max(-50, min(0, int(co_min)))
         self.co_max = max(0, min(30, int(co_max)))
         self.stretch_min_ppm = int(stretch_min_ppm)
+        self.seed_profile_id = str(seed_profile_id or "").strip()
+        self.seed_mode = str(seed_mode or "").strip().lower()
+        self.telemetry_endpoint_url = str(telemetry_endpoint_url or "").strip()
         self.watchdog = HardwareWatchdog() if use_watchdog else None
         if hasattr(self.backend, "watchdog"):
             self.backend.watchdog = self.watchdog
@@ -920,6 +944,8 @@ class UndervoltyOrchestrator:
                 "effectiveMaxTempC": eff_temp,
                 "coMin": self.co_min,
                 "coMax": self.co_max,
+                "hasNonZeroInitialCo": bool(pbo.get("hasNonZeroCo", False)),
+                "isExpoActive": pbo.get("isExpoActive"),
                 "mwaitxSupported": bool(cpu.get("mwaitxSupported", False)),
                 "platform": plat,
                 "curveShaper": {
@@ -2056,6 +2082,7 @@ class UndervoltyOrchestrator:
                 f"Clock {(ab_sum or {}).get('effMhzDelta', 0.0):+.0f} MHz, "
                 f"Temp {(ab_sum or {}).get('tempDeltaC', 0.0):+.1f}C{pk_log}"
             )
+            self._maybe_auto_sync_telemetry("A/B Bench")
             return {
                 "ok": True,
                 "abSummary": ab_sum,
@@ -2158,6 +2185,179 @@ class UndervoltyOrchestrator:
             clear_auto_resume_status(self.data_root)
             self.run_lock.release()
 
+    def _maybe_auto_sync_telemetry(self, context_label: str = "Phase 7") -> Optional[Dict[str, Any]]:
+        """Auto-upload opt-in anonymous Silicon Lottery stats when network/Wi-Fi is reachable."""
+        if not self.state or str(self.state.get("status") or "") != "COMPLETED":
+            return None
+        if bool(self.state.get("simulated", False)):
+            return None
+        consent = get_telemetry_consent(self.data_root)
+        if not consent.get("optedIn"):
+            return None
+        endpoint = self.telemetry_endpoint_url or DEFAULT_TELEMETRY_ENDPOINT
+        if not self.telemetry_endpoint_url:
+            if not get_primary_lan_ip(force_refresh=True):
+                self.log(f"{context_label}: Silicon Lottery opted in, but network is offline — keeping offline AM5 prior until Wi-Fi/LAN connects.")
+                return None
+        res = submit_anonymous_telemetry(
+            self.state,
+            self.data_root,
+            endpoint_url=endpoint,
+            persist_exports=True,
+        )
+        if res.get("ok") and isinstance(res.get("siliconLottery"), dict):
+            sl = res["siliconLottery"]
+            self.save_state()
+            self.log(
+                f"{context_label}: Live Silicon Lottery synced -> {sl.get('tier', '')} "
+                f"(Top {sl.get('topPercent', '')}%, {sl.get('percentile', '')}th pct, "
+                f"n={sl.get('sampleSize', 0)}, cohort={sl.get('cohortLabel', '')})."
+            )
+        elif res.get("reason") not in ("OPTED_OUT", "SIMULATED_RUN"):
+            self.log(f"{context_label}: Silicon Lottery live sync deferred ({res.get('reason')}: {res.get('detail', '')}).")
+        return res
+
+    def _apply_seed_profile_to_fresh_state(self, hw_info: Dict[str, Any]) -> None:
+        """Apply Progressive Profile Deepening (skip Phases 0-3) or Multi-BCLK V/F Shift Seeding
+        from a matching completed .uvprofile.json on USB."""
+        if not self.seed_profile_id or self.seed_mode == "none":
+            return
+        matches = scan_matching_usb_profiles(self.data_root, hw_info=hw_info, live_bclk_mhz=self.bclk_mhz)
+        chosen = next((m for m in matches if m["id"] == self.seed_profile_id), None)
+        if chosen is None:
+            self.log(f"Seed profile '{self.seed_profile_id}' not found or CPU mismatch — running unseeded fresh run.")
+            return
+
+        prof_path = os.path.join(self.data_root, "profiles", chosen["filename"])
+        try:
+            with open(prof_path, "r", encoding="utf-8") as f:
+                prof_doc = json.load(f)
+        except Exception as exc:
+            self.log(f"Could not read seed profile '{chosen['filename']}': {exc}")
+            return
+        prof_state = prof_doc.get("state") if isinstance(prof_doc, dict) else None
+        if not isinstance(prof_state, dict) or not isinstance(prof_state.get("cores"), dict):
+            return
+
+        seed_prof_name = str(prof_doc.get("tuningProfile") or prof_state.get("profileName") or "Express")
+        seed_bclk = float(prof_doc.get("bclkMhz") or prof_state.get("bclkMhz") or 100.0)
+        bclk_diff = abs(self.bclk_mhz - seed_bclk)
+        same_bclk = bclk_diff <= 0.5
+
+        req_mode = self.seed_mode if self.seed_mode in ("deepen", "bclk_shift") else "auto"
+        if req_mode == "deepen":
+            eff_mode = "deepen" if same_bclk else "bclk_shift"
+        elif req_mode == "bclk_shift":
+            eff_mode = "bclk_shift"
+        else:
+            deeper = PROFILE_DEPTH.get(self.profile_name, 0) > PROFILE_DEPTH.get(seed_prof_name, 0)
+            eff_mode = "deepen" if (same_bclk and deeper) else ("bclk_shift" if not same_bclk else "deepen")
+
+        live_cores = self.state.get("cores") or {}
+        seed_cores = prof_state.get("cores") or {}
+
+        if eff_mode == "deepen":
+            for cid, c in live_cores.items():
+                sc = seed_cores.get(cid)
+                if not isinstance(sc, dict):
+                    continue
+                rough = sc.get("roughLimit")
+                knee = sc.get("perfKnee")
+                prev_comb = sc.get("combinedLimit")
+                prev_deep = sc.get("deepIsolatedLimit")
+                prev_fin = sc.get("finalRecommendedCo")
+                cands = [int(v) for v in (rough, knee, prev_comb, prev_deep) if v is not None]
+                seed_co = max(cands) if cands else (int(prev_fin) if prev_fin is not None else 0)
+                seed_co = max(self.co_min, min(self.co_max, seed_co))
+
+                c["roughLimit"] = int(rough) if rough is not None else seed_co
+                c["perfKnee"] = int(knee) if knee is not None else seed_co
+                c["deepIsolatedLimit"] = seed_co
+                c["combinedCandidate"] = seed_co
+                c["combinedLimit"] = None
+                c["discoveredFinalCo"] = None
+                c["finalRecommendedCo"] = None
+                if prev_fin is not None:
+                    c["previousProfileFinalCo"] = int(prev_fin)
+                if isinstance(sc.get("perfCurve"), list) and sc["perfCurve"]:
+                    c["perfCurve"] = list(sc["perfCurve"])
+                if sc.get("baselineIpcMilli") is not None:
+                    c["baselineIpcMilli"] = sc["baselineIpcMilli"]
+                if sc.get("baselineStretchPpm") is not None:
+                    c["baselineStretchPpm"] = sc["baselineStretchPpm"]
+                if isinstance(sc.get("failedOffsets"), list):
+                    c["failedOffsets"] = sorted({int(x) for x in sc["failedOffsets"] if x is not None})
+                c["phase2Done"] = True
+                c["phase3Done"] = True
+                c["phase4Done"] = False
+
+            prev_base = prof_state.get("baseline")
+            if isinstance(prev_base, dict) and prev_base.get("ramGatePassed", True):
+                self.state["baseline"] = dict(prev_base)
+                self.state["baseline"]["ramGatePassed"] = True
+            else:
+                self.state["baseline"] = {"ramGatePassed": True, "inheritedFromProfile": seed_prof_name}
+
+            self.state["upgradedFromProfile"] = seed_prof_name
+            self.state["seedInfo"] = {
+                "mode": "deepen",
+                "sourceProfileId": chosen["id"],
+                "sourceProfileName": seed_prof_name,
+                "sourceBclkMhz": round(seed_bclk, 3),
+                "liveBclkMhz": round(self.bclk_mhz, 3),
+                "skippedPhases": [
+                    "Phase0_Baseline",
+                    "Phase1_PboEnvelope",
+                    "Phase2_BinarySearch",
+                    "Phase3_ClockStretchMap",
+                ],
+            }
+            self.state["currentPhase"] = "Phase4_DeepIsolated"
+            rem_s = self._estimate_remaining_seconds("Phase4_DeepIsolated")
+            self.state["progress"] = {
+                "phaseIndex": 4,
+                "totalPhases": len(PHASE_ORDER),
+                "percentComplete": 52.0,
+                "estimatedRemainingMin": round(rem_s / 60.0, 1),
+                "etaText": format_estimate_badge(rem_s / 60.0) if rem_s >= 45.0 else "< 1m",
+                "elapsedSeconds": 0.0,
+                "activeStageLabel": f"Phase 4: Deepening {seed_prof_name} -> {self.profile_name} (Phases 0-3 preserved)",
+            }
+            self.log(
+                f"Progressive Deepening ({seed_prof_name} -> {self.profile_name} @ {self.bclk_mhz:.2f} MHz): "
+                f"seeded {len(live_cores)} cores from '{chosen['id']}' and skipping Phases 0-3 directly into Phase 4!"
+            )
+        else:
+            vf_shift = int(round(vf_demand_basis_co(self.bclk_mhz) - vf_demand_basis_co(seed_bclk)))
+            for cid, c in live_cores.items():
+                sc = seed_cores.get(cid)
+                if not isinstance(sc, dict):
+                    continue
+                ref_co = None
+                for key in ("combinedLimit", "deepIsolatedLimit", "perfKnee", "roughLimit", "finalRecommendedCo"):
+                    if sc.get(key) is not None:
+                        ref_co = int(sc[key])
+                        break
+                if ref_co is None:
+                    ref_co = 0
+                shifted = max(self.co_min, min(0, ref_co + vf_shift))
+                c["phase2SeedCo"] = shifted
+                if sc.get("finalRecommendedCo") is not None:
+                    c["previousProfileFinalCo"] = int(sc["finalRecommendedCo"])
+
+            self.state["seedInfo"] = {
+                "mode": "bclk_shift",
+                "sourceProfileId": chosen["id"],
+                "sourceProfileName": seed_prof_name,
+                "sourceBclkMhz": round(seed_bclk, 3),
+                "liveBclkMhz": round(self.bclk_mhz, 3),
+                "vfShiftCo": vf_shift,
+            }
+            self.log(
+                f"Multi-BCLK V/F Shift Seeding ({seed_bclk:.2f} -> {self.bclk_mhz:.2f} MHz, shift {vf_shift:+d} CO): "
+                f"seeded Phase 2 start points from '{chosen['id']}' (clamped to [{self.co_min}, 0])."
+            )
+
     def run(self, fresh: bool = False) -> Dict[str, Any]:
         if not self.run_lock.acquire():
             raise RuntimeError("Another Undervolty orchestrator instance is already running.")
@@ -2217,6 +2417,7 @@ class UndervoltyOrchestrator:
                 self._base_elapsed_sec = 0.0
                 self._session_start_mono = time.monotonic()
                 self.state = self._init_fresh_state(hw_info)
+                self._apply_seed_profile_to_fresh_state(hw_info)
                 self._sync_backend_topology()
                 self.save_state()
                 self.log(f"Started fresh Undervolty USB run (profile={self.profile_name}, cpu={self.state['hardware']['cpuName']})")
@@ -2440,6 +2641,26 @@ class UndervoltyOrchestrator:
                     else:
                         worst_fail = crash_ceil if worst_fail is None else max(worst_fail, crash_ceil)
                         if reason_cc == "THERMAL_LIMIT":
+                            best_pass = 0
+                            thermal_hit = True
+                            skip_neg_walk = True
+
+            # If Multi-BCLK V/F shift seeding supplied a conservative Phase 2 starting CO, probe it first!
+            seed_p2_raw = c.get("phase2SeedCo")
+            if best_pass is None and crash_ceil is None and seed_p2_raw is not None:
+                seed_p2 = max(eff_min, min(0, int(seed_p2_raw)))
+                if seed_p2 < 0 and (worst_fail is None or seed_p2 > worst_fail) and seed_p2 not in failed_set:
+                    self.check_control_commands()
+                    ok_sd, reason_sd = self._probe_isolated_core(
+                        "Phase2_BinarySearch", core_idx, os_cpus, seed_p2, stress_sec, max_t,
+                        baseline_ipc=baseline_ipc, baseline_sppm=baseline_sppm,
+                    )
+                    if ok_sd:
+                        best_pass = seed_p2
+                        _checkpoint_p2_pass(best_pass)
+                    else:
+                        worst_fail = seed_p2 if worst_fail is None else max(worst_fail, seed_p2)
+                        if reason_sd == "THERMAL_LIMIT":
                             best_pass = 0
                             thermal_hit = True
                             skip_neg_walk = True
@@ -3882,6 +4103,7 @@ class UndervoltyOrchestrator:
         exports = export_all_usb_artifacts(self.data_root, self.state)
         self.state["exports"] = exports
         self.save_state()
+        self._maybe_auto_sync_telemetry("Phase 7")
         if isinstance(ab_sum, dict):
             pk_part = (
                 f", Peak 1T {ab_sum.get('peakSingleCoreMhz', 0.0):.1f} MHz (C{ab_sum.get('peakSingleCoreIndex', top_core)})"
@@ -3916,6 +4138,8 @@ def main() -> int:
     parser.add_argument("--no-watchdog", action="store_true")
     parser.add_argument("--hwctl", default="/usr/local/bin/uv-hwctl")
     parser.add_argument("--bclk-mhz", type=float, default=100.0)
+    parser.add_argument("--seed-profile-id", default="", help="Optional completed USB profile ID for deepening or BCLK shift seeding")
+    parser.add_argument("--seed-mode", default="", choices=["", "auto", "deepen", "bclk_shift", "none"], help="Seeding strategy: auto, deepen, bclk_shift, or none")
     args = parser.parse_args()
 
     backend: Any = (
@@ -3929,6 +4153,8 @@ def main() -> int:
         profile_name=args.profile,
         use_watchdog=(not args.no_watchdog and not args.simulate),
         bclk_mhz=args.bclk_mhz,
+        seed_profile_id=args.seed_profile_id,
+        seed_mode=args.seed_mode,
     )
 
     if args.ram_gate_only:

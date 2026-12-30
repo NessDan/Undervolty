@@ -184,6 +184,7 @@ find "$ROOT$PYSTD" -type d \( -name test -o -name tests -o -name __pycache__ \) 
 
 # Copy Undervolty USB Python application suite + init scripts (strip any CRLF defensively)
 cp -a "$USB_OS_DIR/app/"*.py "$ROOT/opt/undervolty/app/"
+cp -a "$USB_OS_DIR/app/undervolty_gpu.py" "$ROOT/opt/undervolty/app/undervolty_gpu.py"
 sed -i 's/\r$//' "$ROOT/opt/undervolty/app/"*.py
 chmod 0755 "$ROOT/opt/undervolty/app/"*.py
 cp -a "$USB_OS_DIR/init/init" "$ROOT/init"

@@ -278,7 +278,112 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       pboPath: 'Ai Tweaker -> Precision Boost Overdrive',
       coPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer',
       csPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Shaper',
+      expoPath: 'Ai Tweaker -> Ai Overclock Tuner -> EXPO I',
+      watchdogPath: 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s',
       saveKey: 'F10',
+    },
+    telemetryConsent: {
+      hasDecision: mode === 'COMPLETED',
+      optedIn: mode === 'COMPLETED',
+      decidedUtc: mode === 'COMPLETED' ? '2026-12-27T07:55:00.000000Z' : '',
+      source: 'USB_Appliance',
+    },
+    siliconLottery: mode === 'COMPLETED' ? {
+      percentile: 94,
+      topPercent: 6,
+      tier: 'Diamond Silicon',
+      sampleSize: 42,
+      liveSampleCount: 42,
+      cohortLabel: 'AMD Ryzen 9 9950X3D 16-Core Processor',
+      source: 'live-d1-cohort',
+      telemetrySyncedUtc: '2026-12-27T08:00:00.000000Z',
+    } : null,
+    showPreflightWizard: mode === 'IDLE',
+    preflight: {
+      vendor: 'ASUS',
+      entryKey: 'Del or F2 -> F7 (Advanced Mode)',
+      saveKey: 'F10',
+      allReady: true,
+      hasWarnings: false,
+      hasNonZeroInitialCo: false,
+      curveShaperHasNonZero: false,
+      telemetryOptedIn: mode === 'COMPLETED',
+      matchingSeedProfilesCount: mode === 'IDLE' ? 1 : 0,
+      items: [
+        {
+          id: 'stock_baseline',
+          title: 'Stock Curve Baseline (CO = 0, CS = 0)',
+          status: 'ok',
+          ready: true,
+          badge: 'Ready',
+          detail: 'Stock 0 baseline verified (CO = 0, CS = 0 at boot).',
+          biosPath: 'Ai Tweaker -> Precision Boost Overdrive -> Curve Optimizer',
+        },
+        {
+          id: 'ddr5_expo',
+          title: 'DDR5 EXPO / XMP Enabled',
+          status: 'ok',
+          ready: true,
+          badge: 'EXPO Active',
+          detail: 'EXPO / XMP detected; Phase 0 validates real gaming DDR5 stability first.',
+          biosPath: 'Ai Tweaker -> Ai Overclock Tuner -> EXPO I',
+        },
+        {
+          id: 'pbo_boost',
+          title: 'PBO & +200 MHz Boost Override',
+          status: 'ok',
+          ready: true,
+          badge: '+200 MHz (5950 MHz)',
+          detail: 'Active FMax: 5950 MHz • PPT: BIOS Auto.',
+          biosPath: 'Ai Tweaker -> Precision Boost Overdrive',
+        },
+        {
+          id: 'core_watchdog',
+          title: 'UEFI Core Watchdog Timer = 2.68s (Recommended Unattended Guard)',
+          status: 'tip',
+          ready: true,
+          badge: 'Recommended',
+          detail: 'Turns rare deep-CO hangs into instant unattended crash-reboot recovery.',
+          biosPath: 'Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog -> 2.68s',
+        },
+        {
+          id: 'telemetry_leaderboard',
+          title: 'Anonymous Silicon Lottery Leaderboard Auto-Rank',
+          status: mode === 'COMPLETED' ? 'ok' : 'info',
+          ready: true,
+          badge: mode === 'COMPLETED' ? 'Opted In' : 'Optional',
+          detail: 'Auto-rank my CPU globally when Wi-Fi is connected (zero PII, hardware-salted SHA-256 hash only).',
+          biosPath: '',
+          interactive: true,
+          optedIn: mode === 'COMPLETED',
+        },
+      ],
+    },
+    matchingProfiles: mode === 'IDLE' ? [
+      {
+        id: 'undervolty-usb-express-avg-co-31-2',
+        name: 'Undervolty USB: Express (Avg CO -31.2)',
+        tuningProfile: 'Express',
+        bclkMhz: 100.0,
+        sameBclk: true,
+        recommendedSeedMode: 'deepen',
+        vfShiftCo: 0,
+      },
+    ] : [],
+    gpuStatus: {
+      ok: true,
+      experimental: true,
+      gpuCount: 1,
+      primaryGpu: {
+        pciDeviceId: '10de:2c02',
+        gpuVendor: 'NVIDIA',
+        gpuName: 'NVIDIA GeForce RTX 5080',
+        activeDriver: 'nouveau',
+        method: 'probe_only',
+        nvmlAvailable: false,
+        explanation: 'Detected NVIDIA GeForce RTX 5080 (10de:2c02, driver: nouveau) on lightweight 80 MB RAM-boot image. Export .uvgpu.json for 1-click Windows nvml.dll V/F tuning.',
+      },
+      savedGpuProfiles: [],
     },
     state: null,
     exports: {},
@@ -396,6 +501,16 @@ function startUsbFixtureServer(bundle) {
       }
       res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(makeUsbFixtureStatus(control.mode, bundle.csrfToken)));
+      return;
+    }
+    if (urlObj.pathname === '/api/telemetry/consent' && req.method === 'POST') {
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, consent: { hasDecision: true, optedIn: true, source: 'USB_Appliance' } }));
+      return;
+    }
+    if (urlObj.pathname === '/api/gpu/export' && req.method === 'POST') {
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, filename: 'rtx-5080-quiet.uvgpu.json', savedGpuProfiles: [{ filename: 'rtx-5080-quiet.uvgpu.json' }] }));
       return;
     }
     res.writeHead(404, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
@@ -644,8 +759,8 @@ async function main() {
     for (const vp of viewports) {
       await setViewport(cdp, vp.w, vp.h);
       for (const mode of modes) {
-        // Audit all 10 states at 360px & 412px, and key states at 390px & 1280px to stay super fast
-        if ((vp.name === '390' || vp.name === '1280') && !['RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP'].includes(mode)) {
+        // Audit all 10 states at 360px & 412px, and key states (including IDLE & COMPLETED) at 390px & 1280px
+        if ((vp.name === '390' || vp.name === '1280') && !['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP'].includes(mode)) {
           continue;
         }
         control.mode = mode;
@@ -688,6 +803,16 @@ async function main() {
             matrixHidden: getComputedStyle(document.getElementById('engMatrixWrap')).display === 'none',
             runTimeText: (document.getElementById('runTimeLine')?.textContent || '').trim(),
             profOpt0: document.getElementById('profSel')?.options?.[0]?.textContent || '',
+            preflightShown: shown('preflightCard'),
+            preflightCount: document.querySelectorAll('#preflightList .pf-item').length,
+            preflightText: (document.getElementById('preflightCard')?.textContent || '').trim(),
+            hasTelemetryToggle: Boolean(document.getElementById('preflightTelemetryToggle')),
+            seedSelShown: shown('seedSel'),
+            gpuLabShown: shown('gpuLabCard'),
+            gpuLabBodyShown: shown('gpuLabBody'),
+            lotteryShown: shown('lotteryBanner'),
+            lotteryText: (document.getElementById('lotteryBanner')?.textContent || '').trim(),
+            heroText: (document.getElementById('completeHeroCard')?.textContent || '').trim(),
           };
         })()`);
 
@@ -714,6 +839,18 @@ async function main() {
             if (!vis.profOpt0.includes('16C') || !vis.runTimeText.includes('16 cores') || !vis.btnBenchAbGuarded) {
               failures.push(`[${mode}@${vp.name}] Missing core-scaled 16C estimate or guarded A/B button: ${JSON.stringify(vis)}`);
             }
+            if (!vis.preflightShown || vis.preflightCount !== 5 || !vis.hasTelemetryToggle || !vis.preflightText.includes('2.68s') || !vis.seedSelShown || !vis.gpuLabShown || vis.gpuLabBodyShown) {
+              failures.push(`[${mode}@${vp.name}] Pre-Flight Wizard / Telemetry Opt-In / Seed / GPU Lab check failed: ${JSON.stringify(vis)}`);
+            }
+            // Expand collapsible GPU Lab card and verify ZERO horizontal overflow even when open at 360px/412px!
+            if (vp.name === '360' || vp.name === '412') {
+              await cdp.evalJs(`document.getElementById('btnToggleGpuLab').click()`);
+              const domGpuOpen = await cdp.evalJs(AUDIT_DOM_FN);
+              if (domGpuOpen.issueCount > 0) {
+                failures.push(`[${mode}@${vp.name}:GPU_LAB_OPEN] Layout issues: ${JSON.stringify(domGpuOpen.issues)}`);
+              }
+              await cdp.evalJs(`document.getElementById('btnToggleGpuLab').click()`);
+            }
             if (vp.name === '412') {
               await cdp.evalJs(`document.getElementById('btnBenchAb').click()`);
               const guardMsg = await cdp.evalJs(`(document.getElementById('msgLine')?.textContent || '').trim()`);
@@ -721,6 +858,13 @@ async function main() {
                 failures.push(`[IDLE@412] Clicking guarded #btnBenchAb did not display clear message: ${JSON.stringify(guardMsg)}`);
               }
             }
+          } else {
+            if (vis.preflightShown) {
+              failures.push(`[${mode}@${vp.name}] #preflightCard MUST be auto-skipped/hidden on non-IDLE state!`);
+            }
+          }
+          if (mode !== 'IDLE' && mode !== 'COMPLETED' && vis.gpuLabShown) {
+            failures.push(`[${mode}@${vp.name}] #gpuLabCard MUST be hidden on non-IDLE/non-COMPLETED state!`);
           }
           if (mode === 'PAUSED' && !vis.standaloneAbShown) {
             failures.push(`[${mode}@${vp.name}] #standaloneAbCard must show Stock vs Tuned comparison when paused with abSummary`);
@@ -731,8 +875,8 @@ async function main() {
             }
           }
           if (mode === 'COMPLETED') {
-            if (!vis.heroShown || !vis.heroAbShown || vis.heroAbTiles !== 4 || !vis.heroAbText.includes('+4.62%') || !vis.heroAbText.includes('+158 MHz') || !vis.heroAbText.includes('-5.3°C') || !vis.heroAbText.includes('C8') || !/Peak 5,?948 MHz \(C12\)/.test(vis.heroAbText) || vis.tileCount !== 16 || !vis.matrixHidden) {
-              failures.push(`[${mode}@${vp.name}] Completed hero / 4-tile A/B comparison / 16 tiles / collapsed matrix check failed: ${JSON.stringify(vis)}`);
+            if (!vis.heroShown || !vis.heroAbShown || vis.heroAbTiles !== 4 || !vis.heroAbText.includes('+4.62%') || !vis.heroAbText.includes('+158 MHz') || !vis.heroAbText.includes('-5.3°C') || !vis.heroAbText.includes('C8') || !/Peak 5,?948 MHz \(C12\)/.test(vis.heroAbText) || vis.tileCount !== 16 || !vis.matrixHidden || !vis.lotteryShown || !vis.lotteryText.includes('Live Global Cohort (42 chips)') || !vis.lotteryText.includes('Diamond Silicon') || !vis.heroText.includes('Option 1') || !vis.heroText.includes('Option 2') || !vis.gpuLabShown) {
+              failures.push(`[${mode}@${vp.name}] Completed hero / Option 1 vs 2 / Live Lottery badge / 4-tile A/B / 16 tiles check failed: ${JSON.stringify(vis)}`);
             }
             // Verify Show/Hide Engineering Details button actually expands matrix cleanly
             if (vp.name === '412') {
@@ -747,11 +891,11 @@ async function main() {
 
         // Optional screenshots for visual inspection
         if (args.screenshotsDir) {
-          if (vp.name === '360' && ['ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING'].includes(mode)) {
+          if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-360.png`));
-          } else if (vp.name === '412' && ['RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
+          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
-          } else if (vp.name === '1280' && ['ABORTED_BOOTLOOP', 'COMPLETED'].includes(mode)) {
+          } else if (vp.name === '1280' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));
           }
         }
