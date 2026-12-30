@@ -415,7 +415,7 @@ namespace Undervolty.App
             {
                 _safetyMarginCoreMhz = coreMarginMhz;
                 _manualEdited = false;
-                SyncManualFromDiscoveredAndMargin();
+                ApplyPresetDefaultsToManual();
             }
             BindUi();
         }
@@ -811,11 +811,18 @@ namespace Undervolty.App
             _btnGoalSweetSpot.Selected = (_selectedGoalPreset == GpuGoalPreset.SweetSpot);
             _btnGoalQuiet.Selected = (_selectedGoalPreset == GpuGoalPreset.Quiet);
             _btnGoalMaxFps.Selected = (_selectedGoalPreset == GpuGoalPreset.MaxFps);
+            _btnGoalSweetSpot.Enabled = !isRunning && !busy;
+            _btnGoalQuiet.Enabled = !isRunning && !busy;
+            _btnGoalMaxFps.Enabled = !isRunning && !busy;
 
             _btnMarginExact.Selected = (!_previewStockZero && _safetyMarginCoreMhz == 0);
             _btnMargin15.Selected = (!_previewStockZero && _safetyMarginCoreMhz == -15);
             _btnMargin30.Selected = (!_previewStockZero && _safetyMarginCoreMhz == -30);
             _btnMarginStock.Selected = _previewStockZero;
+            _btnMarginExact.Enabled = !isRunning && !busy;
+            _btnMargin15.Enabled = !isRunning && !busy;
+            _btnMargin30.Enabled = !isRunning && !busy;
+            _btnMarginStock.Enabled = !isRunning && !busy;
 
             // Profile selector & Start/Stop CTA
             _btnProfQuick.Selected = (_selectedTuneProfile == GpuTuneProfile.Quick);
@@ -860,6 +867,7 @@ namespace Undervolty.App
             _btnStartupToggle.Selected = startupOn;
             _btnStartupToggle.AccentColor = startupOn ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
 
+            _btnLoadSavedProfile.Enabled = !isRunning && !busy;
             _btnLoadSavedProfile.Text = _savedProfiles != null && _savedProfiles.Count > 0
                 ? string.Format(CultureInfo.InvariantCulture, "Saved ({0})", _savedProfiles.Count)
                 : "Load .uvgpu...";
@@ -1085,7 +1093,9 @@ namespace Undervolty.App
             TextRenderer.DrawText(g, "Manual Fine-Tune", _sectionFont, new Rectangle(618, 12, 260, 24), DarkTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             GpuTuningSettings pending = GetEffectivePendingSettings();
-            GpuCapabilities caps = (_liveCaps != null && _liveCaps.Detected) ? _liveCaps : new GpuCapabilities();
+            GpuCapabilities caps = (_liveCaps != null && _liveCaps.Detected)
+                ? _liveCaps
+                : (_discoveryState != null && _discoveryState.Hardware != null ? _discoveryState.Hardware : new GpuCapabilities());
             double defW = (caps.PowerLimitDefaultW.HasValue && caps.PowerLimitDefaultW.Value > 0) ? caps.PowerLimitDefaultW.Value : 360.0;
 
             string[] rowNames = new string[]
@@ -1213,12 +1223,12 @@ namespace Undervolty.App
 
         private void OnApplyGpuClicked(object sender, EventArgs e)
         {
-            GpuTuningSettings s = GetEffectivePendingSettings();
             if (_previewStockZero)
             {
-                OnResetStockClicked(sender, e);
+                ExecuteResetToStockAsync(true);
                 return;
             }
+            GpuTuningSettings s = GetEffectivePendingSettings();
             if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
             BindUi();
 
@@ -1296,8 +1306,11 @@ namespace Undervolty.App
                 string profName = (_discoveryState != null && !string.IsNullOrEmpty(_discoveryState.ActiveProfileName))
                     ? _discoveryState.ActiveProfileName
                     : GpuGoalPreset.GetDisplayName(_selectedGoalPreset);
+                profName = (profName ?? string.Empty).Replace("\"", string.Empty).Replace("\\", string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).Trim();
+                if (profName.Length > 96) profName = profName.Substring(0, 96).Trim();
+                if (string.IsNullOrEmpty(profName)) profName = _selectedGoalPreset;
                 string profPath = (_discoveryState != null && !string.IsNullOrEmpty(_discoveryState.ActiveProfilePath))
-                    ? _discoveryState.ActiveProfilePath.Replace("\"", string.Empty)
+                    ? _discoveryState.ActiveProfilePath.Replace("\"", string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).TrimEnd('\\', '/')
                     : string.Empty;
                 args = string.Format(
                     CultureInfo.InvariantCulture,
@@ -1307,7 +1320,7 @@ namespace Undervolty.App
                     s.MemClockOffsetMhz,
                     s.PowerLimitWatts.HasValue ? s.PowerLimitWatts.Value : 0.0,
                     _selectedGoalPreset,
-                    profName.Replace("\"", string.Empty),
+                    profName,
                     profPath,
                     cleanStateDir);
                 SetFooterStatus("Installing silent GPU Startup Auto-Apply (pre-commit guard armed)...", DarkTheme.AccentCyan);
@@ -1391,12 +1404,51 @@ namespace Undervolty.App
             }
         }
 
-        private void OnResetStockClicked(object sender, EventArgs e)
+        internal void ApplyResetCompletedUiStateForTest(bool preserveTunedValues)
+        {
+            ApplyResetCompletedUiState(preserveTunedValues);
+        }
+
+        private void ApplyResetCompletedUiState(bool preserveTunedValues)
+        {
+            _previewStockZero = true;
+            if (!preserveTunedValues)
+            {
+                _manualEdited = true;
+                _manualCoreOffsetMhz = 0;
+                _manualMaxLockedClockMhz = null;
+                _manualMemOffsetMhz = 0;
+                GpuCapabilities caps = (_liveCaps != null && _liveCaps.Detected)
+                    ? _liveCaps
+                    : (_discoveryState != null ? _discoveryState.Hardware : null);
+                if (caps != null && caps.PowerLimitDefaultW.HasValue)
+                {
+                    _manualPowerLimitWatts = caps.PowerLimitDefaultW.Value;
+                }
+            }
+            if (preserveTunedValues)
+            {
+                _btnApplyGpu.ShowTransientFeedback("✓ Paused 0", DarkTheme.AccentAmber, 1600);
+                SetFooterStatus("Paused live GPU at factory stock (0 / 0 — tuned values kept).", DarkTheme.AccentAmber);
+            }
+            else
+            {
+                _btnResetStock.ShowTransientFeedback("✓ Stock", DarkTheme.AccentGreen, 1400);
+                SetFooterStatus("GPU reset to factory stock (0 / 0, unlocked clocks, default power).", DarkTheme.AccentGreen);
+            }
+            BindUi();
+        }
+
+        private void ExecuteResetToStockAsync(bool preserveTunedValues)
         {
             if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
             BindUi();
             string args = string.Format(CultureInfo.InvariantCulture, "--gpu-reset --state-dir \"{0}\"", _stateDir.TrimEnd('\\', '/'));
-            SetFooterStatus("Resetting GPU clocks & power limit to factory stock...", DarkTheme.AccentAmber);
+            SetFooterStatus(
+                preserveTunedValues
+                    ? "Pausing live GPU at factory stock (0 / 0)..."
+                    : "Resetting GPU clocks & power limit to factory stock...",
+                DarkTheme.AccentAmber);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 int code = -1;
@@ -1416,17 +1468,7 @@ namespace Undervolty.App
                     {
                         if (ok)
                         {
-                            _previewStockZero = false;
-                            _manualEdited = true;
-                            _manualCoreOffsetMhz = 0;
-                            _manualMaxLockedClockMhz = null;
-                            _manualMemOffsetMhz = 0;
-                            if (_liveCaps != null && _liveCaps.PowerLimitDefaultW.HasValue)
-                            {
-                                _manualPowerLimitWatts = _liveCaps.PowerLimitDefaultW.Value;
-                            }
-                            _btnResetStock.ShowTransientFeedback("✓ Stock", DarkTheme.AccentGreen, 1400);
-                            SetFooterStatus("GPU reset to factory stock (0 / 0, unlocked clocks, default power).", DarkTheme.AccentGreen);
+                            ApplyResetCompletedUiState(preserveTunedValues);
                             RefreshFromDiskAndHardwareAsync(true);
                         }
                         else
@@ -1437,6 +1479,11 @@ namespace Undervolty.App
                     });
                 }
             });
+        }
+
+        private void OnResetStockClicked(object sender, EventArgs e)
+        {
+            ExecuteResetToStockAsync(false);
         }
 
         private void OnLoadSavedProfileClicked(object sender, EventArgs e)

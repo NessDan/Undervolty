@@ -1352,17 +1352,56 @@ async function main() {
       JSON.stringify(gpuPollPersist)
     );
 
-    // Verify Stock 0 (Pause) safety parity: blocks Save & Startup-enable when OFF, keeps Startup-disable enabled when ON
+    // Verify Stock 0 (Pause) safety parity: blocks Save & Startup-enable (both button disabled AND click handlers
+    // without ReferenceError), keeps Startup-disable enabled when ON, and keeps Stock 0 guard after Pause/Reset
     const gpuStockZeroGuard = await cdp.evalJs(`(() => {
       const prevBoot = !!(gpuState.latest && gpuState.latest.bootStartup && gpuState.latest.bootStartup.enabled);
       if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = false;
+      setGpuGoal('SweetSpot');
+      setGpuMargin(-15, false);
+      const tunedCore = gpuState.core;
+      const tunedMem = gpuState.mem;
+
       setGpuMargin(0, true);
+      let saveCallRet = null, saveErr = null, saveStatus = '';
+      try {
+        saveCallRet = onGpuSave();
+        saveStatus = (document.getElementById('gpuFooterStatus')?.textContent || '').trim();
+      } catch (e) { saveErr = String(e); }
+
+      let startupCallRet = null, startupErr = null, startupStatus = '';
+      try {
+        startupCallRet = onGpuStartupToggle();
+        startupStatus = (document.getElementById('gpuFooterStatus')?.textContent || '').trim();
+      } catch (e) { startupErr = String(e); }
+
       const offState = {
         saveDisabled: document.getElementById('gpuSaveBtn')?.disabled === true,
         startupDisabled: document.getElementById('gpuStartupBtn')?.disabled === true,
         applyEnabled: document.getElementById('gpuApplyBtn')?.disabled === false,
         resetEnabled: document.getElementById('gpuResetBtn')?.disabled === false,
+        saveGuardOk: saveErr === null && saveCallRet === false && /tuned margin/i.test(saveStatus),
+        startupGuardOk: startupErr === null && startupCallRet === false && /Startup/i.test(startupStatus),
       };
+
+      // Stock 0 -> Apply (pause): preserves stockZero=true + tuned offsets, keeps Save/Startup-enable guarded
+      applyGpuResetUiState(true);
+      const pauseState = {
+        stockZeroKept: gpuState.stockZero === true,
+        tunedOffsetsKept: gpuState.core === tunedCore && gpuState.mem === tunedMem,
+        saveStillDisabled: document.getElementById('gpuSaveBtn')?.disabled === true,
+        startupStillDisabled: document.getElementById('gpuStartupBtn')?.disabled === true,
+      };
+
+      // Reset to Stock: zeroes manual offsets AND keeps stockZero=true so Save/Startup-enable stay guarded
+      applyGpuResetUiState(false);
+      const resetState = {
+        stockZeroKept: gpuState.stockZero === true,
+        manualZeroed: gpuState.core === 0 && gpuState.cap === null && gpuState.mem === 0,
+        saveStillDisabled: document.getElementById('gpuSaveBtn')?.disabled === true,
+        startupStillDisabled: document.getElementById('gpuStartupBtn')?.disabled === true,
+      };
+
       if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = true;
       renderGpuUi();
       const onState = {
@@ -1372,21 +1411,35 @@ async function main() {
       if (gpuState.latest && gpuState.latest.bootStartup) gpuState.latest.bootStartup.enabled = prevBoot;
       setGpuMargin(-15, false);
       const restored = {
+        stockZeroCleared: gpuState.stockZero === false,
+        offsetsRestored: gpuState.core === tunedCore && gpuState.mem === tunedMem,
         saveEnabled: document.getElementById('gpuSaveBtn')?.disabled === false,
         startupEnabled: document.getElementById('gpuStartupBtn')?.disabled === false,
       };
-      return { offState, onState, restored };
+      return { offState, pauseState, resetState, onState, restored };
     })()`);
     record(
       gpuStockZeroGuard.offState.saveDisabled &&
       gpuStockZeroGuard.offState.startupDisabled &&
       gpuStockZeroGuard.offState.applyEnabled &&
       gpuStockZeroGuard.offState.resetEnabled &&
+      gpuStockZeroGuard.offState.saveGuardOk &&
+      gpuStockZeroGuard.offState.startupGuardOk &&
+      gpuStockZeroGuard.pauseState.stockZeroKept &&
+      gpuStockZeroGuard.pauseState.tunedOffsetsKept &&
+      gpuStockZeroGuard.pauseState.saveStillDisabled &&
+      gpuStockZeroGuard.pauseState.startupStillDisabled &&
+      gpuStockZeroGuard.resetState.stockZeroKept &&
+      gpuStockZeroGuard.resetState.manualZeroed &&
+      gpuStockZeroGuard.resetState.saveStillDisabled &&
+      gpuStockZeroGuard.resetState.startupStillDisabled &&
       gpuStockZeroGuard.onState.saveDisabled &&
       gpuStockZeroGuard.onState.startupEnabledToTurnOff &&
+      gpuStockZeroGuard.restored.stockZeroCleared &&
+      gpuStockZeroGuard.restored.offsetsRestored &&
       gpuStockZeroGuard.restored.saveEnabled &&
       gpuStockZeroGuard.restored.startupEnabled,
-      '[GPU_TAB] Stock 0 (Pause) guards Save & Startup-enable while allowing Startup-disable when ON',
+      '[GPU_TAB] Stock 0 (Pause) & Reset guard Save/Startup-enable (UI + click handlers), allow Startup-disable when ON, and preserve/restore tuned state cleanly',
       JSON.stringify(gpuStockZeroGuard)
     );
 

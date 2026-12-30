@@ -319,30 +319,14 @@ namespace Undervolty.App
                 cfg.SafetyMarginCoreMhz = safetyCore;
                 cfg.SafetyMarginMemMhz = safetyMem;
 
+                GpuDiscoveryState st;
                 if (simulate)
                 {
                     SimulatedGpuBackend simHw = new SimulatedGpuBackend();
                     using (SimulatedGpuStressBackend simStress = new SimulatedGpuStressBackend(simHw))
                     {
                         GpuDiscoveryEngine eng = new GpuDiscoveryEngine(simHw, simStress, cfg);
-                        GpuDiscoveryState st = eng.Run();
-                        Console.WriteLine(ser.Serialize(new Dictionary<string, object>
-                        {
-                            { "ok", string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) },
-                            { "status", st.Status },
-                            { "goalPreset", st.GoalPreset },
-                            { "tuneProfile", st.TuneProfile },
-                            { "coreOffsetMhz", st.Recommended.CoreClockOffsetMhz },
-                            { "maxLockedClockMhz", st.Recommended.MaxLockedClockMhz },
-                            { "memOffsetMhz", st.Recommended.MemClockOffsetMhz },
-                            { "powerLimitWatts", st.Recommended.PowerLimitWatts },
-                            { "voltageDeltaMv", st.Delta.VoltageDeltaMv },
-                            { "powerDeltaWatts", st.Delta.PowerDeltaWatts },
-                            { "perfDeltaPct", st.Delta.PerfDeltaPct },
-                            { "tdrRecoveryCount", st.TdrRecoveryCount },
-                            { "profilePath", st.ActiveProfilePath }
-                        }));
-                        exitCode = string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                        st = eng.Run();
                     }
                 }
                 else
@@ -351,10 +335,29 @@ namespace Undervolty.App
                     using (LiveGpuStressBackend liveStress = new LiveGpuStressBackend(deviceIndex))
                     {
                         GpuDiscoveryEngine eng = new GpuDiscoveryEngine(liveHw, liveStress, cfg);
-                        GpuDiscoveryState st = eng.Run();
-                        exitCode = string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                        st = eng.Run();
                     }
                 }
+                bool completed = st != null && string.Equals(st.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase);
+                Console.WriteLine(ser.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", completed },
+                    { "status", st != null ? st.Status : "ABORTED" },
+                    { "abortReason", st != null ? (st.AbortReason ?? string.Empty) : "Unknown error" },
+                    { "stageLabel", st != null ? (st.StageLabel ?? string.Empty) : string.Empty },
+                    { "goalPreset", st != null ? st.GoalPreset : goal },
+                    { "tuneProfile", st != null ? st.TuneProfile : prof },
+                    { "coreOffsetMhz", st != null && st.Recommended != null ? st.Recommended.CoreClockOffsetMhz : 0 },
+                    { "maxLockedClockMhz", st != null && st.Recommended != null ? st.Recommended.MaxLockedClockMhz : (int?)null },
+                    { "memOffsetMhz", st != null && st.Recommended != null ? st.Recommended.MemClockOffsetMhz : 0 },
+                    { "powerLimitWatts", st != null && st.Recommended != null ? st.Recommended.PowerLimitWatts : (double?)null },
+                    { "voltageDeltaMv", st != null && st.Delta != null ? st.Delta.VoltageDeltaMv : 0.0 },
+                    { "powerDeltaWatts", st != null && st.Delta != null ? st.Delta.PowerDeltaWatts : 0.0 },
+                    { "perfDeltaPct", st != null && st.Delta != null ? st.Delta.PerfDeltaPct : 0.0 },
+                    { "tdrRecoveryCount", st != null ? st.TdrRecoveryCount : 0 },
+                    { "profilePath", st != null ? (st.ActiveProfilePath ?? string.Empty) : string.Empty }
+                }));
+                exitCode = completed ? 0 : 1;
                 return true;
             }
 

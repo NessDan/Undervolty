@@ -4929,6 +4929,7 @@ namespace Undervolty.App
                 Directory.CreateDirectory(szLogsDir);
 
                 bool szOffGuardsOk = false;
+                bool szPauseAndResetGuardOk = false;
                 bool szOnAllowsDisableOk = false;
                 bool szReenableOk = false;
                 using (GpuTabControl szTab = new GpuTabControl(gpuRepoRoot, szStateDir, true))
@@ -4940,6 +4941,8 @@ namespace Undervolty.App
                     szTab.ApplySimulatedPreviewForTest(simSweetHw.ProbeCapabilities(), sweetSt, bootOffMeta);
                     bool initEnabledOk = szTab.IsSaveProfileButtonEnabled && szTab.IsStartupButtonEnabled &&
                         szTab.IsApplyButtonEnabled && szTab.IsResetButtonEnabled;
+                    int tunedCore = szTab.ManualCoreOffsetMhz;
+                    int tunedMem = szTab.ManualMemOffsetMhz;
 
                     szTab.SelectSafetyMargin(0, true);
                     bool disabledOnStockZero = !szTab.IsSaveProfileButtonEnabled && !szTab.IsStartupButtonEnabled &&
@@ -4953,6 +4956,34 @@ namespace Undervolty.App
                     InvokeControlClick(startupBtnCtrl);
                     bool startupGuardBlocked = szTab.FooterStatusText.IndexOf("Startup", StringComparison.OrdinalIgnoreCase) >= 0;
                     szOffGuardsOk = initEnabledOk && disabledOnStockZero && saveGuardBlocked && startupGuardBlocked;
+
+                    // Stock 0 -> Apply (pause): keeps _previewStockZero=true + tuned offsets + Save/Startup guarded
+                    szTab.ApplyResetCompletedUiStateForTest(true);
+                    bool pauseKeptOk = szTab.PreviewStockZero &&
+                        szTab.ManualCoreOffsetMhz == tunedCore &&
+                        szTab.ManualMemOffsetMhz == tunedMem &&
+                        !szTab.IsSaveProfileButtonEnabled &&
+                        !szTab.IsStartupButtonEnabled;
+
+                    // Explicit Reset to Stock under Quiet preset: zeroes manual offsets AND keeps Stock 0 guard armed;
+                    // returning to -15 MHz Safer restores Quiet cap/power + discovered offsets cleanly
+                    szTab.SelectGoalPreset(GpuGoalPreset.Quiet);
+                    int? quietCap = szTab.ManualMaxLockedClockMhz;
+                    double quietPower = szTab.ManualPowerLimitWatts;
+                    szTab.ApplyResetCompletedUiStateForTest(false);
+                    bool resetKeptGuardOk = szTab.PreviewStockZero &&
+                        szTab.ManualCoreOffsetMhz == 0 &&
+                        !szTab.ManualMaxLockedClockMhz.HasValue &&
+                        szTab.ManualMemOffsetMhz == 0 &&
+                        !szTab.IsSaveProfileButtonEnabled &&
+                        !szTab.IsStartupButtonEnabled;
+                    szTab.SelectSafetyMargin(-15, false);
+                    bool quietRestoredOk = !szTab.PreviewStockZero &&
+                        szTab.ManualCoreOffsetMhz == tunedCore &&
+                        szTab.ManualMemOffsetMhz == tunedMem &&
+                        szTab.ManualMaxLockedClockMhz == quietCap &&
+                        Math.Abs(szTab.ManualPowerLimitWatts - quietPower) < 0.5;
+                    szPauseAndResetGuardOk = pauseKeptOk && resetKeptGuardOk && quietRestoredOk;
 
                     // When Startup is currently ON, Stock 0 still disables Save but keeps Startup toggle enabled so user can turn it OFF
                     szTab.ApplySimulatedPreviewForTest(simSweetHw.ProbeCapabilities(), sweetSt, bootOnMeta);
@@ -4991,8 +5022,8 @@ namespace Undervolty.App
                         simpleModeGpuNavOk = simpleVisAndBoundsOk && HasRenderedUiContent(simpleGpuShot);
                     }
 
+                    // Switch Experience mode while already on Tab 4 (GPU) — GPU panel must stay visible without overlap
                     modeGpuForm.SetExperienceMode(UiPreferences.ExperienceModeExpert);
-                    modeGpuForm.SelectTab(4);
                     RunOffscreenFormAction(modeGpuForm, delegate()
                     {
                         Rectangle[] eRects = modeGpuForm.NavTabBoundsInVisualOrderForTest;
@@ -5009,7 +5040,7 @@ namespace Undervolty.App
                 }
 
                 check(
-                    szOffGuardsOk && szOnAllowsDisableOk && szReenableOk && simpleModeGpuNavOk && expertModeGpuNavOk,
+                    szOffGuardsOk && szPauseAndResetGuardOk && szOnAllowsDisableOk && szReenableOk && simpleModeGpuNavOk && expertModeGpuNavOk,
                     "gpu_stock_zero_save_startup_guard_and_simple_mode_nav");
             }
             catch (Exception ex)

@@ -3188,6 +3188,9 @@ function Invoke-GpuActionApi {
 
     if ($Action -eq 'save') {
         $caps = Get-CachedGpuCapabilities -ForceRefresh
+        if ([bool]($body['stockZero'] ?? $false)) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Select a tuned margin (+0 / -15 / -30) before saving a .uvgpu.json profile.' } }
+        }
         $coreOff = [int]($body['coreClockOffsetMhz'] ?? 0)
         $memOff = [int]($body['memClockOffsetMhz'] ?? 0)
         $capRaw = $body['maxLockedClockMhz']
@@ -3209,6 +3212,11 @@ function Invoke-GpuActionApi {
         }
         if ($null -ne $pwrVal -and ($pwrVal -lt 50 -or $pwrVal -gt 1000)) {
             return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'powerLimitWatts out of range [50..1000].' } }
+        }
+        $defPwrW = if ($null -ne $caps) { $caps.powerLimitDefaultW } else { $null }
+        $isStockNoOp = ($coreOff -eq 0 -and $memOff -eq 0 -and $null -eq $capVal -and ($null -eq $pwrVal -or ($null -ne $defPwrW -and [double]$defPwrW -gt 0 -and [Math]::Abs($pwrVal - [double]$defPwrW) -lt 1.0)))
+        if ($isStockNoOp) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Refusing to save a stock 0 MHz / unlocked / default-power profile. Select a tuned margin or non-default setting first.' } }
         }
         $safetyCore = [int]($body['safetyMarginCoreMhz'] ?? -15)
         if ($safetyCore -lt -60 -or $safetyCore -gt 0) {
@@ -3305,6 +3313,9 @@ function Invoke-GpuActionApi {
     if ($Action -eq 'startup') {
         $enable = [bool]($body['enable'] ?? $false)
         if ($enable) {
+            if ([bool]($body['stockZero'] ?? $false)) {
+                return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Select a tuned margin (+0 / -15 / -30) before enabling GPU Startup Auto-Apply.' } }
+            }
             $coreOff = [int]($body['coreClockOffsetMhz'] ?? 0)
             $memOff = [int]($body['memClockOffsetMhz'] ?? 0)
             $capRaw = $body['maxLockedClockMhz']
@@ -3327,9 +3338,18 @@ function Invoke-GpuActionApi {
             if ($pwrVal -ne 0.0 -and ($pwrVal -lt 50.0 -or $pwrVal -gt 1000.0)) {
                 return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'powerLimitWatts must be 0 (default) or [50..1000].' } }
             }
+            $caps = Get-CachedGpuCapabilities
+            $defPwrW = if ($null -ne $caps) { $caps.powerLimitDefaultW } else { $null }
+            $isStockNoOp = ($coreOff -eq 0 -and $memOff -eq 0 -and $capVal -eq 0 -and ($pwrVal -le 0.0 -or ($null -ne $defPwrW -and [double]$defPwrW -gt 0 -and [Math]::Abs($pwrVal - [double]$defPwrW) -lt 1.0)))
+            if ($isStockNoOp) {
+                return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Refusing to install a stock 0 MHz / unlocked / default-power GPU startup task. Select a tuned margin or non-default setting first.' } }
+            }
             $disc = Get-GpuDiscoveryState -Config $cfg
-            $profName = if (-not [string]::IsNullOrWhiteSpace([string]$body['name'])) { ([string]$body['name']).Replace('"', '') } elseif ($null -ne $disc['activeProfileName'] -and (-not [string]::IsNullOrWhiteSpace([string]$disc['activeProfileName']))) { ([string]$disc['activeProfileName']).Replace('"', '') } else { $goal }
-            $profPath = if ($null -ne $disc['activeProfilePath'] -and (-not [string]::IsNullOrWhiteSpace([string]$disc['activeProfilePath']))) { ([string]$disc['activeProfilePath']).Replace('"', '') } else { '' }
+            $rawProfName = if (-not [string]::IsNullOrWhiteSpace([string]$body['name'])) { [string]$body['name'] } elseif ($null -ne $disc['activeProfileName'] -and (-not [string]::IsNullOrWhiteSpace([string]$disc['activeProfileName']))) { [string]$disc['activeProfileName'] } else { $goal }
+            $profName = ($rawProfName -replace '["\\\r\n]', '').Trim()
+            if ($profName.Length -gt 96) { $profName = $profName.Substring(0, 96).Trim() }
+            if ([string]::IsNullOrWhiteSpace($profName)) { $profName = $goal }
+            $profPath = if ($null -ne $disc['activeProfilePath'] -and (-not [string]::IsNullOrWhiteSpace([string]$disc['activeProfilePath']))) { (([string]$disc['activeProfilePath']) -replace '["\r\n]', '').TrimEnd('\', '/') } else { '' }
             $pwrFmt = $pwrVal.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
             $argStr = "--gpu-startup-install --core $coreOff --cap $capVal --mem $memOff --power $pwrFmt --goal $goal --name `"$profName`" --profile-path `"$profPath`" --state-dir `"$stDir`""
         } else {
@@ -5778,6 +5798,10 @@ function syncGpuManualDefaults() {
     const memM = gpuState.safetyMargin === 0 ? 0 : (gpuState.safetyMargin <= -30 ? -500 : -250);
     gpuState.core = Math.max(0, (disc.discovered.coreClockOffsetMhz || 0) + gpuState.safetyMargin);
     gpuState.mem = Math.max(0, (disc.discovered.memClockOffsetMhz || 0) + memM);
+    if (!gpuState.manualEdited && disc.goalPreset && disc.goalPreset.toLowerCase() === (gpuState.goal || '').toLowerCase()) {
+      gpuState.cap = disc.discovered.maxLockedClockMhz ? Number(disc.discovered.maxLockedClockMhz) : null;
+      if (disc.discovered.powerLimitWatts) gpuState.power = Math.round(Number(disc.discovered.powerLimitWatts));
+    }
   } else if (caps.detected) {
     gpuState.core = caps.coreClockOffsetMhz || 0;
     gpuState.mem = caps.memClockOffsetMhz || 0;
@@ -5801,6 +5825,9 @@ async function loadGpuStatus() {
         }
         if (d.discovery && d.discovery.tuneProfile && (d.discovery.status === 'COMPLETED' || d.discovery.status === 'RUNNING')) {
           gpuState.profile = d.discovery.tuneProfile;
+        }
+        if (d.discovery && typeof d.discovery.safetyMarginCoreMhz === 'number' && (d.discovery.status === 'COMPLETED' || d.discovery.status === 'RUNNING')) {
+          gpuState.safetyMargin = d.discovery.safetyMarginCoreMhz;
         }
         syncGpuManualDefaults();
       }
@@ -5873,12 +5900,13 @@ function renderGpuUi() {
   }
   if (el('gpuGoalDesc')) el('gpuGoalDesc').textContent = gpuState.stockZero ? 'Stock 0 preview — factory V/F curve' : (gpuGoalDescMap[gpuState.goal] || '');
 
-  ['SweetSpot', 'Quiet', 'MaxFps'].forEach(k => { const b = el('gpuGoal' + k); if (b) b.classList.toggle('active', gpuState.goal === k); });
-  if (el('gpuMargin0')) el('gpuMargin0').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === 0);
-  if (el('gpuMargin15')) el('gpuMargin15').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -15);
-  if (el('gpuMargin30')) el('gpuMargin30').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -30);
-  if (el('gpuMarginStock')) el('gpuMarginStock').classList.toggle('active', gpuState.stockZero);
-  ['Quick', 'Standard', 'Overnight'].forEach(k => { const b = el('gpuProf' + k); if (b) b.classList.toggle('active', gpuState.profile === k); });
+  ['SweetSpot', 'Quiet', 'MaxFps'].forEach(k => { const b = el('gpuGoal' + k); if (b) { b.classList.toggle('active', gpuState.goal === k); b.disabled = isRun; } });
+  if (el('gpuMargin0')) { el('gpuMargin0').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === 0); el('gpuMargin0').disabled = isRun; }
+  if (el('gpuMargin15')) { el('gpuMargin15').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -15); el('gpuMargin15').disabled = isRun; }
+  if (el('gpuMargin30')) { el('gpuMargin30').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -30); el('gpuMargin30').disabled = isRun; }
+  if (el('gpuMarginStock')) { el('gpuMarginStock').classList.toggle('active', gpuState.stockZero); el('gpuMarginStock').disabled = isRun; }
+  ['Quick', 'Standard', 'Overnight'].forEach(k => { const b = el('gpuProf' + k); if (b) { b.classList.toggle('active', gpuState.profile === k); b.disabled = isRun; } });
+  document.querySelectorAll('#gpuView .gpu-stepper-ctrl button').forEach(b => { b.disabled = isRun || !caps.vfUndervoltSupported; });
 
   for (let i = 0; i < 5; i++) {
     const ch = el('gpuPhase' + i);
@@ -5976,30 +6004,46 @@ function onGpuStartStop() {
   return postGpuApi('/api/gpu/start', { goal: gpuState.goal, profile: gpuState.profile, safetyMarginCoreMhz: gpuState.safetyMargin });
 }
 
-function onGpuApply() {
-  if (gpuState.stockZero) return onGpuReset();
-  const p = getEffectiveGpuPending();
-  return postGpuApi('/api/gpu/apply', { coreClockOffsetMhz: p.core, maxLockedClockMhz: p.cap, memClockOffsetMhz: p.mem, powerLimitWatts: p.power });
-}
-
-async function onGpuReset() {
-  const ok = await postGpuApi('/api/gpu/reset', {});
-  if (ok) {
-    const caps = (gpuState.latest && gpuState.latest.capabilities) || {};
-    gpuState.stockZero = false;
+function applyGpuResetUiState(preserveTunedValues) {
+  const caps = (gpuState.latest && gpuState.latest.capabilities) || {};
+  gpuState.stockZero = true;
+  if (!preserveTunedValues) {
     gpuState.manualEdited = true;
     gpuState.core = 0;
     gpuState.cap = null;
     gpuState.mem = 0;
     if (caps.powerLimitDefaultW) gpuState.power = Math.round(caps.powerLimitDefaultW);
-    renderGpuUi();
+  }
+  const stEl = document.getElementById('gpuFooterStatus');
+  if (stEl) {
+    stEl.textContent = preserveTunedValues
+      ? 'Paused live GPU at factory stock (0 / 0 — tuned values kept).'
+      : 'GPU reset to factory stock (0 / 0, unlocked clocks, default power).';
+  }
+  renderGpuUi();
+}
+
+async function runGpuResetInternal(preserveTunedValues) {
+  const ok = await postGpuApi('/api/gpu/reset', {});
+  if (ok) {
+    applyGpuResetUiState(preserveTunedValues);
   }
   return ok;
 }
 
+function onGpuApply() {
+  if (gpuState.stockZero) return runGpuResetInternal(true);
+  const p = getEffectiveGpuPending();
+  return postGpuApi('/api/gpu/apply', { coreClockOffsetMhz: p.core, maxLockedClockMhz: p.cap, memClockOffsetMhz: p.mem, powerLimitWatts: p.power });
+}
+
+async function onGpuReset() {
+  return runGpuResetInternal(false);
+}
+
 function onGpuSave() {
   if (gpuState.stockZero) {
-    const stEl = el('gpuFooterStatus');
+    const stEl = document.getElementById('gpuFooterStatus');
     if (stEl) stEl.textContent = 'Select a tuned margin (+0 / -15 / -30) before saving a .uvgpu.json profile.';
     return false;
   }
@@ -6010,7 +6054,7 @@ function onGpuSave() {
 function onGpuStartupToggle() {
   const on = !!(gpuState.latest && gpuState.latest.bootStartup && gpuState.latest.bootStartup.enabled);
   if (!on && gpuState.stockZero) {
-    const stEl = el('gpuFooterStatus');
+    const stEl = document.getElementById('gpuFooterStatus');
     if (stEl) stEl.textContent = 'Select a tuned margin (+0 / -15 / -30) before enabling GPU Startup Auto-Apply.';
     return false;
   }
@@ -7663,9 +7707,17 @@ if ($SelfTest) {
             if ($rGpuBadSave.StatusCode -ne 400) {
                 throw "SelfTest POST /api/gpu/save out-of-range expected HTTP 400, got $($rGpuBadSave.StatusCode)"
             }
+            $rGpuZeroSave = & $invokeTest 'POST' '/api/gpu/save' '{"coreClockOffsetMhz":0,"maxLockedClockMhz":0,"memClockOffsetMhz":0,"goalPreset":"SweetSpot"}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rGpuZeroSave.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/save stock-zero no-op expected HTTP 400, got $($rGpuZeroSave.StatusCode)"
+            }
             $rGpuBadStartup = & $invokeTest 'POST' '/api/gpu/startup' '{"enable":true,"memClockOffsetMhz":99999,"goalPreset":"SweetSpot"}' @{ 'X-Undervolty-UI' = '1' }
             if ($rGpuBadStartup.StatusCode -ne 400) {
                 throw "SelfTest POST /api/gpu/startup out-of-range expected HTTP 400, got $($rGpuBadStartup.StatusCode)"
+            }
+            $rGpuZeroStartup = & $invokeTest 'POST' '/api/gpu/startup' '{"enable":true,"coreClockOffsetMhz":0,"maxLockedClockMhz":0,"memClockOffsetMhz":0,"goalPreset":"SweetSpot"}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rGpuZeroStartup.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/startup stock-zero no-op expected HTTP 400, got $($rGpuZeroStartup.StatusCode)"
             }
             $rGpuStop = & $invokeTest 'POST' '/api/gpu/stop' '{}' @{ 'X-Undervolty-UI' = '1' }
             if ($rGpuStop.StatusCode -ne 200 -or (-not (Test-Path (Join-Path $cfg.Paths.StateDir 'gpu_stop.flag')))) {
