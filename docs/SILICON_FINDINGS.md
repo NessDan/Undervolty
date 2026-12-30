@@ -1,6 +1,6 @@
 # AM5 Silicon, Firmware, & OS Engineering Findings
 
-Permanent engineering reference of hardware, SMU/UEFI firmware, Linux Ring-0, and Windows platform behaviors verified on AMD AM5 (Zen 4 *Raphael*, Zen 4 *Phoenix/Hawk Point*, and Zen 5 *Granite Ridge* — single- & dual-CCD, X3D & non-X3D) during Undervolty (`NessDan`) development.
+Permanent engineering reference of hardware, SMU/UEFI firmware, Linux Ring-0, Windows platform, and cross-platform GPU NVML/`amdgpu` behaviors verified on AMD AM5 (Zen 4 *Raphael*, Zen 4 *Phoenix/Hawk Point*, and Zen 5 *Granite Ridge* — single- & dual-CCD, X3D & non-X3D) and discrete GPUs during Undervolty (`NessDan`) development.
 
 ---
 
@@ -71,7 +71,7 @@ A Zen 5 system passes all-core AVX-512 (`y-cruncher`, `Prime95`/`mprime`) and is
 - Enforce dual per-core failure-floor invariants across Curve Shaper bands so neither raw probing nor post-backoff settings violate recorded per-core failure floors:
   - **Live probe floor:** `finalCo[i] + probe >= maxNegFailed[i] + 1`
   - **Locked output floor:** `finalCo[i] + (probe + csBackoff) >= maxNegFailed[i] + safetyBuffer + 1`
-- Account for `SafetyBufferCo` erosion before allowing negative `Med` Curve Shaper tiers when per-core failure floors sit within `safetyBuffer` of `finalCo[i]`.
+- Fold **unattributed all-core Phase 5 failures** (`core == null` / `None`) directly into `effectiveMaxNegMed` (preserving the CO safety buffer after `+csBackoff`) and run Band 0 `Med` cliff-drop transient pulses on every probed `Med` step, while keeping attributed single-core rotation crashes governed by the absolute `Med` cap.
 - Keep all **Low-Temp** Curve Shaper tiers fixed at `0`, cap `Max` under `+200 MHz` PBO (`0` when Dual-CCD preferred cores show marginality, or `-3` Dual-CCD / `-6` Single-CCD ceiling), and back off Curve Shaper **first** (`CS -> 0`) on any Phase 6 soak or transient error before touching per-core CO.
 
 ---
@@ -187,3 +187,62 @@ $$\Delta\text{CO}(\text{BCLK2}) \approx 8.0 \cdot (\text{BCLK2} - 100.0) + 0.45 
 - **Failure mode:** In custom owner-drawn dark WinForms views, collapsing a top notification banner and shifting `DoubleBufferedPanel` cards upward (`card.Top -= delta`) leaves stale "ghost" horizontal strips inside newly exposed `12 px` inter-card gaps — or freezes unpainted regions behind a modal UAC elevation prompt.
 - **Root cause:** Scrollable WinForms `Panel` containers enable Win32 `WS_CLIPCHILDREN` (`0x02000000`), excluding child control rectangles from parent `WM_PAINT` regions. Moving a child control sends `WM_MOVE` (not `WM_SIZE`), so `ControlStyles.ResizeRedraw` does **not** trigger, and asynchronous `Invalidate()` calls are starved if a synchronous modal dialog or UAC prompt immediately suspends the UI message pump.
 - **Fix:** Override `OnLocationChanged` on `DoubleBufferedPanel` to invalidate both the moved child (`Invalidate(true)`) and parent background (`Parent.Invalidate(false)`), and flush synchronous subtree repainting via Win32 `RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)` upon banner layout transitions and immediately prior to UAC elevation prompts.
+
+---
+
+## 11. NVIDIA Blackwell (`RTX 5080`, `10DE:2C02`) Cross-Platform NVML GPU Undervolting Architecture
+
+### Empirical Blackwell ABI Findings (Verified Live on Driver `616.56`)
+Direct NVML probing against a retail **NVIDIA GeForce RTX 5080** (`PCI 10DE:2C02`, Driver `616.56`) established the exact public NVML C ABI required for Blackwell (RTX 50-series) V/F curve undervolting:
+1. **Legacy VF offset APIs rejected:** `nvmlDeviceGetGpcClkVfOffset` and `nvmlDeviceGetMemClkVfOffset` return **`rc = 3` (`NVML_ERROR_NOT_SUPPORTED`)** on Blackwell RTX 50-series GPUs.
+2. **Versioned `nvmlClockOffset_v1_t` API succeeds (`rc = 0`):** The official versioned `nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets` calls using the 24-byte `nvmlClockOffset_v1_t` struct succeed cleanly with **`rc = 0` (`NVML_SUCCESS`)**:
+   - **Struct size & version word:** `24` bytes (`6 × int32`/`uint32`: `version`, `type`, `pstate`, `clockOffsetMHz`, `minClockOffsetMHz`, `maxClockOffsetMHz`), with `version = NVML_STRUCT_VERSION(ClockOffset, 1) = (1 << 24) | 24 = 0x01000018`.
+   - **Graphics clock (`type = 0`, `pstate = 0`):** Verified adjustable range **`[-1000..+1000 MHz]`**.
+   - **Memory clock (`type = 2`, `pstate = 0`):** Verified adjustable range **`[-2000..+6000 MHz]`**.
+3. **Power & locked-clock controls:**
+   - `nvmlDeviceGetPowerManagementLimitConstraints` reports **`250–400 W`** (`250000–400000 mW`), with default board power limit **`360 W`** (`360000 mW`).
+   - `nvmlDeviceSetGpuLockedClocks(dev, minMhz, maxLockedClockMhz)` and `nvmlDeviceResetGpuLockedClocks(dev)` provide clean, reversible upper frequency clamping.
+
+### True Physical V/F Curve Undervolting via `+CoreClockOffsetMHz` + `maxLockedClockMhz`
+Rather than relying on undocumented private NVAPI voltage-table edits, combining two public NVML controls achieves a true physical V/F curve undervolt:
+1. **Positive Graphics Clock Offset (`+CoreClockOffsetMHz`):** Shifts the entire GPU V/F curve upward/left in frequency-vs-voltage space so every voltage knot runs at a higher frequency — equivalently, any given target clock maps to a **lower voltage knot**.
+2. **Locked Upper Clock Cap (`maxLockedClockMhz` via `nvmlDeviceSetGpuLockedClocks`):** Caps peak boost at the chosen plateau frequency so the boost controller cannot climb onto higher-voltage knots further right on the shifted curve.
+3. **Physical Result:** The GPU executes its target boost clock on a flat-topped plateau at lower `VDD`, cutting board power and thermal headroom loss while preserving (or exceeding) stock sustained effective clocks.
+
+### Identical Cross-Platform C ABI & Why Windows Is the Primary GPU Tuning Target
+- **Shared 24-Byte C ABI:** The exact same `nvmlClockOffset_v1_t` (`0x01000018`) struct layout and NVML entrypoints work identically across **Windows `nvml.dll`** (via P/Invoke in `scripts/lib/GpuTuner.ps1`) and **Linux `libnvidia-ml.so.1`** (via `ctypes` in `usb-os/app/undervolty_gpu.py`), bridged by the unified `.uvgpu.json` (`schemaVersion: 1`) profile schema (`nvml_clock_offset_v1_locked_cap` / `amdgpu_pp_od` / `probe_only`).
+- **Why Windows Is the Production Target for GPU Undervolting (While USB Is an Experimental Lab):**
+  1. **Zero-Reboot TDR Recovery (`Event 4101`):** Unlike CPU Curve Optimizer faults that hard-reset the host, unstable GPU V/F offsets trigger Windows WDDM Timeout Detection & Recovery (TDR, Event ID `4101`), resetting the graphics driver cleanly in `~2–4s` with zero OS reboot or filesystem risk.
+  2. **Real 3D / DX12 / Vulkan / RT Workloads:** GPU silicon marginality manifests sharpest during real 3D shader-wave, ray-tracing, and DX12/Vulkan frame-pacing transitions that require full desktop graphics stacks.
+  3. **RAM-Boot USB Footprint vs. AMD `amdgpu`:** Bundling NVIDIA's `nvidia-open` kernel modules and userspace `libnvidia-ml.so.1` inside Undervolty USB's lightweight `~80 MB` RAM-boot image would add **`~45 MB`** of binary weight solely for headless compute probing. By contrast, AMD Radeon `amdgpu` exposes native `pp_od_clk_voltage` (`OD_SCLK`, `OD_VDDGFX_OFFSET`, `power1_cap`) sysfs tuning in **`0 MB`** of extra kernel payload. Undervolty USB therefore detects NVIDIA PCI GPUs cleanly (`probe_only` when `nvidia-open` is absent), natively probes AMD `amdgpu`, and exports `.uvgpu.json` profiles for seamless Windows `Undervolty.exe` / `GpuTuner.ps1` execution.
+
+---
+
+## 12. AM5 AGESA `Core Watchdog Timer` & `DF Watchdog Timer` Motherboard Support
+
+- **Silicon & AGESA Integration:** Both the **Core Watchdog Timer** and **Data Fabric (DF) Watchdog Timer** (see [Section 5](#5-uefi-hardware-core-watchdog-timer-268s-vs-os-software-watchdogs) for reset mechanics) are built directly into AMD Ryzen 7000 / 8000 / 9000 silicon and standard AGESA firmware under:
+  - `Advanced -> AMD CBS -> CPU Common Options -> Core Watchdog` (`Core Watchdog Timer Enable = Enabled`, `Interval = ~2.68s`)
+  - `Advanced -> AMD CBS -> NBIO Common Options` / `DF Common Options` (`DF Watchdog Timer Interval`)
+- **Board Availability:** Exposed on almost all retail **ASUS, MSI, Gigabyte, and ASRock** AM5 motherboards; typically hidden only on select locked OEM / pre-built system BIOSes.
+- **Zero Performance Overhead:** The hardware watchdog counters reset automatically on normal instruction retirement and fabric progress, adding **0% latency or throughput overhead** during normal desktop, gaming, or compute workloads.
+- **Only 2 Niche Cases Where Disabling Makes Sense:**
+  1. **Live kernel-mode debugger breakpoints:** Attaching `WinDbg` kernel debugging or hardware JTAG that intentionally halts a CPU core for `> 2.68s` (which the silicon watchdog cannot distinguish from a pipeline lockup).
+  2. **LN2 extreme sub-zero slow-mode pauses:** Extreme overclocking workflows that engage slow-mode or cold-bug pause states where core forward progress stops intentionally beyond the timer interval.
+
+---
+
+## 13. Cross-Ecosystem Parity Milestones (Windows & Undervolty USB Unified)
+
+Hardware discoveries first proven on bare-metal RAM-boot USB and workflow capabilities pioneered on Windows are now unified across both platforms:
+
+| Capability | Unified Architecture (Windows + Undervolty USB) |
+|---|---|
+| **Zen 5 `24-ZN5 ~ Komari` + `BKT`-Second Ordering** | Auto-selects `24-ZN5 ~ Komari` on Zen 5 (`Family 1Ah`) with `["VT3", "BKT", "N63", "BBP"]` ordering, ANSI CSI escape stripping, exact `FailedSubtest` replay, and `4s` per-subtest floor for short bisect windows (`-ShortBisectFloor` on Windows; `total_sec // 4` on USB). |
+| **Phase 5 Per-CCD Subsets + Reboot-Persistent Binary Bisect** | Tests `CCD 0` and `CCD 1` independently before full all-core coupling and persists binary bisect state (`16 -> 8 -> 4 -> 2 -> 1` core) across hard crashes, replaying the exact failing workload + subtest without penalizing healthy sibling cores. |
+| **Cool-First Top-CPPC 1T A/B Validation** | Runs single-core A/B *before* hot all-core load, targets the true highest-CPPC boost core (plus tied-#1 CPPC / deepest-tuned secondary candidate on the top CCD rather than hardcoded Core `0`), and captures cool scalar `peakEffectiveMhz` bursts alongside SVI3 `loadVidV` / `loadVidDeltaMv`. |
+| **Unlimited Parent-Bound `hold-c0 --max-sec 0`** | Both Linux `uv-hwctl hold-c0` and Windows `SmuCtl hold-c0` default to `--max-sec 0` bound to parent process lifetime so long `Overnight` / `FullWeek` Phase 4 probes never drop C0 warm-handoff protection at `180s`. |
+| **SMN Die-Harvesting Fuse Topology** | Reads wafer `ccdEnableMap` (`0x5D3BC`) & per-CCD `coreDisableMap` (`0x30081CD0` Zen 4, `0x304A03DC` Zen 5 stride `1 << 25`, `0x5D528` Phoenix) across Linux Ring-0 `undervolty_smu.ko` and Windows `SmuCtl info` (`smn_fuses+x2apic` with graceful `x2apic` fallback). |
+| **Curve Shaper `Med` Unattributed Phase 5 Ceiling Guard** | Folds unattributed all-core Phase 5 failures (`core == null` / `None`) into `effectiveMaxNegMed` (preserving safety buffer after `+csBackoff`) and runs Band 0 `Med` cliff-drop pulses across both Windows (`Get-CurveShaperPerCoreCeilingCap`) and USB (`compute_curve_shaper_ceiling`). |
+| **Progressive Profile Deepening & Multi-BCLK V/F Seeding** | Supports `Express -> Standard -> Overnight -> FullWeek` deepening (reusing prior completed bounds at matching BCLK to skip Phases 0–3) and cross-BCLK Phase 2 seeding via the shared empirical `vf_demand_basis_co(bclk)` curve. |
+| **Native Silicon Lottery Auto-Rank & Watchdog Pre-Flight** | Deterministic hardware-anchored `chipHash` upload to `POST /api/v1/telemetry` (native over USB Wi-Fi/Ethernet + zero-click background sync in `Undervolty.exe` for offline USB imports) and `Core Watchdog Timer (~2.68s)` guidance surfaced in both Windows and USB pre-flight flows. |
+| **`.uvgpu.json` v1 Cross-Ecosystem GPU Bridge** | Shared `schemaVersion: 1` JSON profile bridge connecting USB's experimental `undervolty_gpu.py` lab (`UVDATA:\undervolty\profiles\*.uvgpu.json`) with Windows `scripts/lib/GpuTuner.ps1`, `Import-UndervoltyUsb.ps1`, and `Undervolty.exe` (`<DataRoot>\profiles\gpu\`). |

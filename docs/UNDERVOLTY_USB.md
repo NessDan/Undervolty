@@ -7,9 +7,13 @@
 - **100% Zero Windows SSD Risk (`modprobe.blacklist=nvme`):** The entire OS runs in RAM (`initramfs`/`tmpfs`), explicitly blacklists the Linux `nvme` driver, and **never mounts any internal Windows NVMe/SATA drive**. Hard crashes during undervolt discovery can never corrupt NTFS or trigger Windows `WinRE` Automatic Repair loops.
 - **Full `+200 MHz` PBO Boost (`5,950 MHz` on `9950X3D`, plus async `BCLK2`):** Uses mainline Linux 6.14+ / 7.0+ HWE `amd_pstate=active` (`amd-pstate-epp` with `performance` EPP & CPPC preferred-core rankings), deterministic `amd_3d_vcache` (`amd_x3d_mode`) mode control, per-core `3.8 GHz` soft-landing frequency clamping during negative SMU CO transitions, and `irqaffinity=0` / `nohz_full=1-N` / `rcu_nocbs=1-N` tickless isolation so OS/TUI/HTTP threads, IRQs, and RCU callbacks stay on housekeeping CPU `0` while all-core `mprime` / `y-cruncher` load-balance across 100% of cores and single-core boosts hit peak clocks without OS jitter.
 - **9950X3D-Hardened Tuning Methodology (Full Parity with Windows Undervolty):**
-  - **CPPC-Aware Decelerating Phase 2 + Inline Micro-Stretch Gate + C0 Warm-Handoff Bridge:** Identifies the top-2 CPPC preferred cores per CCD and steps gently (`-3` down to `-12`, then `-2`) while stepping non-preferred cores (`-5` down to `-15`, `-3` down to `-27`, then `-2`), sampling Ring-0 `stretchPpm` (`< 0.05%`) and `IRPERF/APERF` (`ipcMilli` drop `>= 0.7%` vs `CO=0` baseline) inline to stop before voltage cliffs. A pinned `uv-hwctl hold-c0` warm-handoff bridge keeps the tested core awake in C0 across `isolate_co → y-cruncher → mprime → reset_co` handoffs (pausing cleanly around intentional `MWAITX`/cliff-drop tests) so process spawns never create accidental VRM undershoot cliffs.
-  - **Zen 5 Curve Shaper Medium-Frequency Polish + Dual Per-Core Ceiling Invariants:** Polishes **Band 0: Medium Frequency** (`med:0,val,val`) before clamping global **High** / **Max** bands strictly against every core's dual live-probe & post-backoff failure invariants (`failedOffsets` + `crashHistory` including unattributed Phase 5 & `>= 0` failures, absolute `-36` Dual-CCD / `-38` Single-CCD limits, `+200 MHz` PBO `Max` caps, and 0-yield quantization normalization). If Phase 6 soak hits instability while Curve Shaper is active, Undervolty resets Curve Shaper toward `0` first before relaxing per-core CO.
+  - **Pre-Flight BIOS & Rig Readiness Wizard (`IDLE` Boot Screen):** Verifies stock `CO = 0` / `CS = 0` baseline, DDR5 EXPO/XMP readiness, PBO `+200 MHz` Boost Override + vendor BIOS path, UEFI `Core Watchdog Timer = 2.68s`, and opt-in Silicon Lottery Auto-Rank before you start — and strictly auto-skips during crash-recovery `AUTO_RESUMING` boots.
+  - **CPPC-Aware Decelerating Phase 2 + Inline Micro-Stretch Gate + C0 Warm-Handoff Bridge:** Identifies the top-2 CPPC preferred cores per CCD and steps gently (`-3` down to `-12`, then `-2`) while stepping non-preferred cores (`-5` down to `-15`, `-3` down to `-27`, then `-2`), sampling Ring-0 `stretchPpm` (`< 0.05%`) and `IRPERF/APERF` (`ipcMilli` drop `>= 0.7%` vs `CO=0` baseline) inline to stop before voltage cliffs. A parent-bound `uv-hwctl hold-c0 --max-sec 0` warm-handoff bridge keeps the tested core awake in C0 across `isolate_co → y-cruncher (24-ZN5 ~ Komari / BKT-second) → mprime → reset_co` handoffs (pausing cleanly while stressers execute and around intentional `MWAITX`/cliff-drop tests) so process spawns never create accidental VRM undershoot cliffs.
+  - **Phase 5 Per-CCD Subset Sweeps + Reboot-Persistent Binary Bisect & Cool-First 1T A/B:** Isolates `CCD 1` and `CCD 0` independently before full all-core validation, persists binary bisect state (`CCD → 4 → 2 → 1` core) across hard crashes replaying the exact failing subtest (`:BKT` / `:VT3`), and runs Cool-First 1T A/B on the top-CPPC boost core (plus tied-#1 / deepest-tuned secondary candidates) before hot all-core load.
+  - **Zen 5 Curve Shaper Medium-Frequency Polish + Dual Per-Core & Phase 5 Ceiling Invariants:** Polishes **Band 0: Medium Frequency** (`med:0,val,val`) with cliff-drop transient pulses and folds unattributed all-core Phase 5 failures into `effectiveMaxNegMed` before clamping global **High** / **Max** bands strictly against every core's dual live-probe & post-backoff failure invariants (`failedOffsets` + `crashHistory`, absolute `-36` Dual-CCD / `-38` Single-CCD limits, `+200 MHz` PBO `Max` caps, and 0-yield quantization normalization). If Phase 6 soak hits instability while Curve Shaper is active, Undervolty resets Curve Shaper toward `0` first before relaxing per-core CO.
+  - **Progressive Profile Deepening & Multi-BCLK V/F Shift Seeding:** Upgrade completed runs along `Express → Standard → Overnight → FullWeek` at matching BCLK (skipping Phases 0–3 directly into deeper validation) or seed cross-BCLK (`eCLK`) runs conservatively via the shared empirical `vf_demand_basis_co(bclk)` curve.
   - **Dual-CCD `+200 MHz` PBO Safety Buffer:** Automatically adds `+1` CO safety margin (`Express`/`Standard`: `+3`, `Overnight`/`FullWeek`: `+2`) on Dual-CCD non-7000X3D CPUs running `+200 MHz` PBO Boost Override (e.g., `9950X3D` @ `5,950 MHz`).
+  - **Native Opt-In Silicon Lottery Leaderboard & Experimental GPU Lab:** Optionally upload anonymous completed results directly over Ethernet/Wi-Fi for a live global cohort rank (with automatic Windows `Undervolty.exe` sync fallback for offline runs), and probe PCI GPUs or export cross-ecosystem `.uvgpu.json` profiles directly to `UVDATA`.
 - **Custom Ring-0 AM5 Kernel Module (`undervolty_smu.ko`):**
   - Direct AM5 `RSMU` & `MP1` SMU mailbox control (Zen 4 Raphael / Phoenix / Hawk Point, Zen 5 Granite Ridge / Strix / Krackan, per-core CO `-50..+50`, Zen 5 5×3 Curve Shaper, PBO PPT/TDC/EDC/FMax/Scalar, SMN `Tctl`/`CCD0`/`CCD1` thermals).
   - Interrupt-disabled (`local_irq_save`) `APERF`/`MPERF`/`TSC`/`IRPERF` micro-stretch sampling (`< 0.05%` / `500 ppm` precision).
@@ -75,7 +79,7 @@ This creates two partitions on the USB stick:
 - **Ventoy:** Copy `undervolty-usb-x86_64.iso` onto your Ventoy USB drive (Undervolty will automatically persist to a writable FAT32/exFAT USB partition).
 
 #### Optional: Adding Native Linux `y-cruncher`, `mprime`, or Extra Wi-Fi Firmware
-- **Stressers:** Undervolty USB ships with its own compiled native C AVX/FMA checksummed benchmark, Ring-0 `MONITORX`/`MWAITX` resonant droop sweeper, and cliff-drop stresser out of the box. For maximum AM5 stress coverage, extract official Linux x64 `y-cruncher` (including its `Binaries/22-ZN4 ~ Kizuna` and `Binaries/19-ZN2 ~ Kagari` profiles) and/or `mprime` into `UVDATA:\undervolty\tools\` (or build with `-StressersDir <path>` / `-BundleStressers`). Undervolty auto-discovers them, generates official `stress_run.cfg` / `prime.txt` configs, and pins them cleanly to each tested core.
+- **Stressers:** Undervolty USB ships with its own compiled native C AVX/FMA checksummed benchmark, Ring-0 `MONITORX`/`MWAITX` resonant droop sweeper, and cliff-drop stresser out of the box. For maximum AM5 stress coverage, extract official Linux x64 `y-cruncher` (including its `Binaries/24-ZN5 ~ Komari` for Zen 5, `Binaries/22-ZN4 ~ Kizuna` for Zen 4, and `Binaries/19-ZN2 ~ Kagari` profiles) and/or `mprime` into `UVDATA:\undervolty\tools\` (or build with `-StressersDir <path>` / `-BundleStressers`). Undervolty auto-discovers them, auto-selects `24-ZN5 ~ Komari` on Zen 5 with `BKT`-second subtest ordering (`VT3`, `BKT`, `N63`, `BBP`), generates official `stress_run.cfg` / `prime.txt` configs, and pins them cleanly to each tested core.
 - **Wi-Fi Firmware:** Wired Ethernet (Realtek 2.5G/5G, Intel I225/I226, Aquantia 10GbE, USB-C Ethernet) works out of the box. For onboard AM5 Wi-Fi 6E/7 without Ethernet, either build with `-IncludeWifiFirmware` or drop matching Linux firmware files into `UVDATA:\undervolty\firmware\` (staged into `/lib/firmware/` automatically on boot).
 
 ### Step 4 — BIOS Prep & Booting From USB
@@ -87,6 +91,7 @@ This creates two partitions on the USB stick:
    - **EXPO:** Enabled (1:1 `UCLK = MEMCLK`, `VDDCR_SOC <= 1.25V`)
    - **PBO:** Enabled / Motherboard limits + **`+200 MHz`** Boost Clock Override (non-7000X3D)
    - **Curve Optimizer:** `0` / Disabled (clean starting baseline)
+   - **Core Watchdog Timer (Recommended Unattended Guard):** `Advanced` → `AMD CBS` → `CPU Common Options` → `Core Watchdog` → `Enabled` (`~2.68s`) — zero normal-operation overhead; turns rare deep-CO hangs into automatic clean resets (see `docs/SILICON_FINDINGS.md` Sections 5 & 12)
    - **Dual-CCD X3D (`7900X3D` / `7950X3D` / `9900X3D` / `9950X3D`):** CPPC Dynamic Preferred Cores = `Auto` (or `Driver`)
 3. Reboot and press your motherboard's **UEFI Boot Menu** key:
    - **ASUS:** `F8` | **MSI:** `F11` | **Gigabyte:** `F12` | **ASRock:** `F11`
@@ -106,19 +111,62 @@ This creates two partitions on the USB stick:
   - `[X]` then `[Y]` **Reboot Directly into UEFI BIOS** (sets EFI `OsIndications` so you land straight in BIOS!)
 - **On Your Phone (Same LAN / Wi-Fi):**
   - Press `[Q]` on the PC screen and scan the QR code (or open `http://<LAN_IP>:8484`).
+  - Review the **Pre-Flight BIOS & Rig Readiness Wizard** on the `IDLE` screen, pick a profile (or seed from a completed CPU profile for Progressive Deepening / Multi-BCLK V/F Shift), toggle optional Silicon Lottery Auto-Rank, or expand the Experimental GPU Lab panel.
   - Monitor live `Tctl`/`CCD0`/`CCD1` temps, per-core CO, Ring-0 micro-stretch %, SMCA error count, and pause/resume/export from your phone.
 
 ### Step 6 — Bring Your Verified Profile Back to BIOS or Windows Undervolty
 When the run completes, all results are atomically saved on `UVDATA:\undervolty\`:
-1. **Permanent UEFI BIOS Entry (Recommended):**
-   - Scan the **Phone BIOS Cheat-Sheet QR** (`[Q]` on monitor, or `/?view=bios` on your phone), then press **`[X]`** to reboot straight into UEFI BIOS and punch in each core's verified offset!
+1. **Option 1 — Permanent UEFI BIOS Entry (No Windows App Needed — Works on Any OS):**
+   - Ideal for Linux, SteamOS, or BIOS-only Windows setups. Scan the **Phone BIOS Cheat-Sheet QR** (`[Q]` on monitor, or `/?view=bios` on your phone), then press **`[X]`** (or tap **Reboot to BIOS**) to land straight in UEFI BIOS and enter each core's verified offset once.
    - Full text & HTML copies are also saved in `UVDATA:\undervolty\reports\BIOS_CHEAT_SHEET.txt`, `FINAL_REPORT.md`, and `dashboard.html`.
-2. **Import into Windows Undervolty (1 Command):**
-   Boot back into Windows with your Undervolty USB still plugged in and run:
-   ```powershell
-   .\scripts\Import-UndervoltyUsb.ps1 -Activate
-   ```
-   Or copy the offline **`UV1:...`** transfer code from `UVDATA:\undervolty\exports\transfer_code.txt` (or the 8-char Cloud Transfer Code) into Windows Undervolty's Profile Vault!
+2. **Option 2 — Windows Undervolty App (1-Click Software Apply, GPU Lab Import & Cloud Lottery):**
+   - Boot back into Windows with your Undervolty USB still plugged in: **`Undervolty.exe`** auto-detects the USB stick for 1-click import of both CPU profiles (`.uvprofile.json`) and any Experimental GPU Lab profiles (`.uvgpu.json` into `<DataRoot>\profiles\gpu\`), and automatically syncs offline USB runs to the live Silicon Lottery leaderboard when telemetry opt-in is enabled.
+   - Or run the CLI importer directly:
+     ```powershell
+     .\scripts\Import-UndervoltyUsb.ps1 -Activate
+     ```
+   - You can also copy the offline **`UV1:...`** transfer code from `UVDATA:\undervolty\exports\transfer_code.txt` (or the 8-char Cloud Transfer Code) into Windows Undervolty's Profile Vault.
+
+---
+
+## Appliance Workflows & New Capabilities
+
+### 1. Pre-Flight BIOS & Rig Readiness Wizard (`IDLE` Screen)
+Before launching a new tuning run, the `IDLE` screen in both the Phone Web UI (`http://<LAN_IP>:8484`) and the `tty1` Monitor TUI presents a structured **Pre-Flight BIOS & Rig Readiness** checklist built from live hardware telemetry:
+1. **Stock Curve Baseline (`CO = 0`, `CS = 0`):** Confirms clean zero initial Curve Optimizer and Zen 5 Curve Shaper registers at boot, warning immediately if non-zero BIOS offsets are already active.
+2. **DDR5 EXPO / XMP Enabled:** Reminds you to enable EXPO I / XMP before Phase 0 so memory and IMC validation tests real daily settings.
+3. **PBO & `+200 MHz` Boost Override:** Displays active FMax / PPT readings alongside your motherboard vendor's exact BIOS navigation path.
+4. **UEFI `Core Watchdog Timer = 2.68s` (Recommended Unattended Guard):** Displays the AGESA path (`Advanced → AMD CBS → CPU Common Options → Core Watchdog → 2.68s`) so rare deep-CO freezes reset cleanly in `~2.68s` instead of hanging overnight.
+5. **Anonymous Silicon Lottery Leaderboard Auto-Rank:** Interactive opt-in toggle (`Auto-rank my CPU globally when Wi-Fi is connected`) saved to `UVDATA:\undervolty\state\telemetry_consent.json`.
+
+> **Unattended Crash-Recovery Auto-Skip Guarantee:** The Pre-Flight Wizard is rendered **only on `IDLE`**. Whenever Undervolty USB boots into crash-recovery `AUTO_RESUMING` (active `precommit_marker.json`), `RUNNING`, `PAUSED`, `LOCKDOWN`, `RO_USB`, or `ABORTED_*`, the wizard is strictly skipped so overnight recovery loops resume unattended without ever pausing for confirmation.
+
+### 2. Native Opt-In Silicon Lottery Leaderboard Upload & Live Global Rank
+Undervolty USB supports native anonymous leaderboard uploads directly over Ethernet or Wi-Fi — no Windows host required:
+- **Explicit Opt-In & Transparency:** Controlled from the `IDLE` Pre-Flight Wizard or Phone Web UI (`/api/telemetry/consent` and `/api/telemetry/sync`), persisted in `UVDATA:\undervolty\state\telemetry_consent.json`. Before sending, an inspectable copy of the exact anonymized payload is saved to `UVDATA:\undervolty\state\telemetry_last_payload.json`.
+- **Hardware-Anchored Anonymous Identity:** Computes a deterministic 32-hex `chipHash` locally (`SHA256("Undervolty-SiliconLottery-v1|" + dmi_uuid_or_board_serial + "|" + cpuid + "|" + cpuName)[:32]` using `/sys/class/dmi/id/product_uuid` or `board_serial`), stripping all raw UUIDs, serial numbers, hostnames, and filesystem paths prior to upload.
+- **Automatic Live Rank Upgrade:** When opted in and online, Undervolty automatically submits completed runs (`POST /api/v1/telemetry`) at the end of Phase 7 (`COMPLETED`) and standalone A/B Bench, updating `state.json` and `.uvprofile.json` from `Offline AM5 Prior` (`"offline-am5-prior"`) to **`Live Global Cohort (N chips)`** (`"live-d1-cohort"`) with exact global percentile, top %, and tier on the `COMPLETED` screen.
+- **Offline USB Sync Fallback:** If a run finishes with no network connected, USB records the local `Offline AM5 Prior` estimate. You can either connect Wi-Fi later on USB and sync, or simply boot into Windows with the USB plugged in — `Undervolty.exe` (when opted in) and `.\scripts\Import-UndervoltyUsb.ps1` automatically upload the imported USB profile and write the live global cohort rank back into your saved profile.
+
+### 3. Progressive Profile Deepening & Multi-BCLK V/F Shift Seeding
+Undervolty USB automatically scans `UVDATA:\undervolty\profiles\*.uvprofile.json` for completed profiles matching your live CPU (`cpuid`, `cpuName`, `physicalCores`) and surfaces a seed selector right in the `IDLE` launch controls (`/api/start` `seedProfileId` + `seedMode`, and in the Monitor TUI):
+- **Progressive Profile Deepening (`seedMode = "deepen"`):** Promote a completed tune along **`Express → Standard → Overnight → FullWeek`** at the same BCLK (`|live_bclk - seed_bclk| <= 0.5 MHz`). Seeds per-core `roughLimit`, `perfKnee`, `deepIsolatedLimit`, and `combinedCandidate` from the shallower run, records `upgradedFromProfile`, and **skips Phases 0–3** directly into Phase 4 / 5 / 6 deeper soak and validation.
+- **Multi-BCLK V/F Shift Seeding (`seedMode = "bclk_shift"`):** When external clock-generator `BCLK2` (`eCLK`) changes by `> 0.5 MHz` relative to a saved profile (for example, stepping from `100.0 MHz` to `103.0 MHz`), Undervolty computes the empirical V/F demand offset via:
+  ```text
+  vf_demand_basis_co(bclk) = 8.0 * (bclk - 100.0) + 0.45 * max(0, bclk - 102.5)^2
+  ```
+  and shifts Phase 2 starting seeds conservatively by `round(vf_demand_basis_co(live_bclk) - vf_demand_basis_co(seed_bclk))` (clamped to `[coMin, 0]`), converging rapidly at the new BCLK without redundant early crashes.
+
+### 4. Experimental GPU Undervolting Lab (`undervolty_gpu.py`) & `.uvgpu.json` Workflow
+Undervolty USB includes a zero-dependency pure-Python GPU hardware lab (`usb-os/app/undervolty_gpu.py`, using `ctypes` + `/sys/bus/pci/devices`), exposed via `/api/gpu/status`, `/api/gpu/export`, and a collapsible **"Experimental GPU Lab (USB → Windows .uvgpu.json)"** section on the `IDLE` and `COMPLETED` Phone Web UI screens:
+- **Hardware & Driver Detection:** Enumerates discrete NVIDIA (`0x10de`, including Blackwell `RTX 5080` `0x2c02`) and AMD (`0x1002`) PCI GPUs and reports their active kernel driver (`nvidia`, `nouveau`, `amdgpu`, or `unbound`).
+- **AMD `amdgpu` Native Sysfs & NVIDIA Blackwell NVML ABI:**
+  - **AMD Radeon (`amdgpu`):** Supports `pp_od_clk_voltage` (`OD_SCLK`, `OD_VDDGFX_OFFSET`, `power1_cap`) natively with `0 MB` of extra image footprint.
+  - **NVIDIA (`libnvidia-ml.so.1`):** Implements the Blackwell-verified 24-byte `nvmlClockOffset_v1_t` (`version = 0x01000018`, `nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets`) plus `nvmlDeviceSetGpuLockedClocks` / `nvmlDeviceResetGpuLockedClocks` and power-limit queries whenever NVIDIA drivers are loaded. On the lightweight RAM-boot USB image (which intentionally omits `~45 MB` of `nvidia-open` kernel modules so boot stays fast and compact), NVIDIA GPUs report clean PCI probe status (`probe_only`) and explain why full live NVIDIA tuning runs on Windows (WDDM TDR `Event 4101` zero-reboot recovery + DX12/Vulkan workloads).
+- **USB-to-Windows `.uvgpu.json` Import Workflow:**
+  1. In the USB Phone Web UI Experimental GPU Lab, craft and save an experimental GPU profile to `UVDATA:\undervolty\profiles\<slug>.uvgpu.json` (`schemaVersion: 1`, `sourcePlatform: "UndervoltyUSB-Linux"`).
+  2. Boot into Windows with the USB stick plugged in — `Undervolty.exe` (automatic USB profile import) or `.\scripts\Import-UndervoltyUsb.ps1` imports all `*.uvgpu.json` files into `<DataRoot>\profiles\gpu\`.
+  3. Inspect, compare against live Windows `nvml.dll` capabilities, dry-run, or apply (`-Live` + elevation required; automatic stock rollback on error) via `scripts/lib/GpuTuner.ps1` (`Get-GpuCapabilities`, `Compare-GpuProfileWithHost`, `Apply-GpuUndervoltProfile`, `Reset-GpuToStock`).
 
 ---
 
@@ -138,9 +186,10 @@ When the run completes, all results are atomically saved on `UVDATA:\undervolty\
 |---|---|
 | `usb-os/kmod/undervolty_smu.c` & `undervolty_smu_uapi.h` | Ring-0 Linux kernel module (`RSMU`/`MP1` SMU, IRQ-off `APERF/MPERF/TSC` micro-stretch, `MONITORX/MWAITX` sweep, AMD SMCA `#MC` inspector) |
 | `usb-os/tools/uv-hwctl.c` | Native C hardware controller (`-Werror`), soft-landing frequency clamp, `amd_3d_vcache` + `amd-pstate-epp` tuner, native bench & cliff pulse |
-| `usb-os/app/undervolty_orchestrator.py` | Crash-resilient 8-phase AM5 discovery & validation orchestrator with USB `fsync` pre-commit markers |
-| `usb-os/app/undervolty_web.py` | Mobile-first LAN/Wi-Fi HTTP Control Center (`:8484`) & SSR BIOS Pocket Guide (`/?view=bios`), pinned to housekeeping CPU `0` |
-| `usb-os/app/undervolty_tui.py` | Live console/framebuffer Monitor TUI with Unicode half-block QR codes, Wi-Fi wizard, and Reboot-to-BIOS |
-| `usb-os/app/undervolty_qr.py` & `undervolty_transfer.py` | Pure-Python ISO/IEC 18004 QR encoder (V1–V12), exact `UV1:...` codec, `.uvprofile.json` v1 exporter, Cloud Transfer Code uploader |
+| `usb-os/app/undervolty_orchestrator.py` | Crash-resilient 8-phase AM5 discovery & validation orchestrator with USB `fsync` pre-commit markers, Phase 5/6 bisect, Progressive Deepening & Multi-BCLK V/F seeding |
+| `usb-os/app/undervolty_web.py` | Mobile-first LAN/Wi-Fi HTTP Control Center (`:8484`), `IDLE` Pre-Flight Wizard, telemetry consent/sync APIs, Experimental GPU Lab UI, & SSR BIOS Pocket Guide (`/?view=bios`), pinned to housekeeping CPU `0` |
+| `usb-os/app/undervolty_tui.py` | Live console/framebuffer Monitor TUI with Pre-Flight checklist, Unicode half-block QR codes, Wi-Fi wizard, and Reboot-to-BIOS |
+| `usb-os/app/undervolty_qr.py` & `undervolty_transfer.py` | Pure-Python ISO/IEC 18004 QR encoder (V1–V12), exact `UV1:...` codec, `.uvprofile.json` v1 exporter, hardware-anchored Silicon Lottery leaderboard uploader, & Cloud Transfer Code uploader |
+| `usb-os/app/undervolty_gpu.py` | Pure-Python (`ctypes` + PCI sysfs) Experimental GPU Lab supporting Blackwell NVML `nvmlClockOffset_v1_t` (`0x01000018`), AMD `amdgpu` `pp_od_clk_voltage`, and `.uvgpu.json` v1 export |
 | `usb-os/init/init` & `usb-os/build/build-iso.sh` | Zero-NVMe RAM-boot PID 1 init & reproducible Hybrid ISO + Dual-Partition GPT USB image builder |
 | `usb-os/tests/test_undervolty_usb.py` & `test-qemu-boot.sh` | Automated unit/integration suite & headless QEMU end-to-end boot verification |
