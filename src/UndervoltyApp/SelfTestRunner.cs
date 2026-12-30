@@ -4590,6 +4590,269 @@ namespace Undervolty.App
                     StateService.GetString(impGpuDoc, "notes", string.Empty).IndexOf("C:\\Users", StringComparison.OrdinalIgnoreCase) < 0 &&
                     !File.Exists(Path.Combine(winGpuImportProfilesDir, "gpu", "bad-schema.uvgpu.json")),
                     "v340_usb_uvgpu_json_import_roundtrip");
+
+                // 39. Automated Windows GPU Undervolt Finder — ABI, 5-Phase Engine, Goal Presets, TDR/Knee/Guard, & Tab 4 UI
+                string gpuRepoRoot = StateService.ResolveRepoRoot();
+                bool gpuAbiOk =
+                    NvmlNvapiNative.ClockOffsetV1StructSize == 24 &&
+                    NvmlNvapiNative.ClockOffsetV1Version == 0x01000018u &&
+                    NvmlNvapiNative.NvapiVoltageStructSize == 76 &&
+                    NvmlNvapiNative.NvapiVoltageV1Version == 0x0001004Cu &&
+                    NvmlNvapiNative.NvapiVoltageUvOffset == 40 &&
+                    NvmlNvapiNative.NvapiGetCoreVoltageId == 0x465F9BCFu;
+                check(gpuAbiOk, "gpu_abi_nvml_v1_and_nvapi_voltage_constants");
+
+                // 39a. Full 5-Phase Sweet-Spot Undervolt simulation (Phase 0 Stock -> Phase 1 +45/+30/+15 TDR recovery -> Phase 2 transient backoff -> Phase 3 GDDR7 knee -> Phase 4 -15/-250 margin + A/B + .uvgpu.json)
+                string gpuSimRoot = Path.Combine(tempRoot, "gpu_sim_sweetspot");
+                string gpuSimStateDir = Path.Combine(gpuSimRoot, "state");
+                string gpuSimProfilesDir = Path.Combine(gpuSimRoot, "profiles");
+                string gpuSimLogsDir = Path.Combine(gpuSimRoot, "logs");
+                SimulatedGpuBackend simSweetHw = new SimulatedGpuBackend();
+                simSweetHw.CoreSteadyFailOffsetMhz = 315;
+                simSweetHw.CoreTransientFailOffsetMhz = 285;
+                simSweetHw.MemBandwidthKneePeakMhz = 1750;
+                GpuDiscoveryConfig sweetCfg = new GpuDiscoveryConfig();
+                sweetCfg.StateDir = gpuSimStateDir;
+                sweetCfg.ProfilesDir = gpuSimProfilesDir;
+                sweetCfg.LogsDir = gpuSimLogsDir;
+                sweetCfg.GoalPreset = GpuGoalPreset.SweetSpot;
+                sweetCfg.TuneProfile = GpuTuneProfile.Standard;
+                GpuDiscoveryState sweetSt;
+                using (SimulatedGpuStressBackend simSweetStress = new SimulatedGpuStressBackend(simSweetHw))
+                {
+                    GpuDiscoveryEngine eng = new GpuDiscoveryEngine(simSweetHw, simSweetStress, sweetCfg);
+                    sweetSt = eng.Run();
+                }
+                bool hasKneeStep = false;
+                bool hasTdrStep = false;
+                for (int si = 0; si < sweetSt.Steps.Count; si++)
+                {
+                    if (string.Equals(sweetSt.Steps[si].Outcome, "KNEE_DETECTED", StringComparison.Ordinal)) hasKneeStep = true;
+                    if (string.Equals(sweetSt.Steps[si].Outcome, "TDR_RECOVERED", StringComparison.Ordinal)) hasTdrStep = true;
+                }
+                GpuPreCommitGuard sweetGuard = GpuStateService.LoadPreCommitGuard(gpuSimStateDir);
+                check(
+                    string.Equals(sweetSt.Status, "COMPLETED", StringComparison.Ordinal) &&
+                    sweetSt.Discovered.CoreClockOffsetMhz == 270 &&
+                    sweetSt.Recommended.CoreClockOffsetMhz == 255 &&
+                    sweetSt.Recommended.MaxLockedClockMhz == 2820 &&
+                    sweetSt.Discovered.MemClockOffsetMhz == 1750 &&
+                    sweetSt.Recommended.MemClockOffsetMhz == 1500 &&
+                    sweetSt.Delta.VoltageDeltaMv < -80.0 &&
+                    sweetSt.Delta.PowerDeltaWatts < -40.0 &&
+                    sweetSt.TdrRecoveryCount >= 2 &&
+                    hasTdrStep &&
+                    hasKneeStep &&
+                    string.Equals(sweetGuard.Status, "CLEAR", StringComparison.Ordinal) &&
+                    !string.IsNullOrEmpty(sweetSt.ActiveProfilePath) &&
+                    File.Exists(sweetSt.ActiveProfilePath),
+                    "gpu_discovery_5phase_sweetspot_tdr_transient_gddr7_knee_and_margin");
+
+                // 39b. Quiet / Max Efficiency vs Max FPS Overclock Goal Presets
+                SimulatedGpuBackend simQuietHw = new SimulatedGpuBackend();
+                GpuDiscoveryConfig quietCfg = new GpuDiscoveryConfig();
+                quietCfg.StateDir = Path.Combine(tempRoot, "gpu_sim_quiet", "state");
+                quietCfg.ProfilesDir = Path.Combine(tempRoot, "gpu_sim_quiet", "profiles");
+                quietCfg.LogsDir = Path.Combine(tempRoot, "gpu_sim_quiet", "logs");
+                quietCfg.GoalPreset = GpuGoalPreset.Quiet;
+                quietCfg.TuneProfile = GpuTuneProfile.Quick;
+                GpuDiscoveryState quietSt;
+                using (SimulatedGpuStressBackend simQuietStress = new SimulatedGpuStressBackend(simQuietHw))
+                {
+                    quietSt = new GpuDiscoveryEngine(simQuietHw, simQuietStress, quietCfg).Run();
+                }
+
+                SimulatedGpuBackend simMaxHw = new SimulatedGpuBackend();
+                GpuDiscoveryConfig maxCfg = new GpuDiscoveryConfig();
+                maxCfg.StateDir = Path.Combine(tempRoot, "gpu_sim_maxfps", "state");
+                maxCfg.ProfilesDir = Path.Combine(tempRoot, "gpu_sim_maxfps", "profiles");
+                maxCfg.LogsDir = Path.Combine(tempRoot, "gpu_sim_maxfps", "logs");
+                maxCfg.GoalPreset = GpuGoalPreset.MaxFps;
+                maxCfg.TuneProfile = GpuTuneProfile.Overnight;
+                GpuDiscoveryState maxSt;
+                using (SimulatedGpuStressBackend simMaxStress = new SimulatedGpuStressBackend(simMaxHw))
+                {
+                    maxSt = new GpuDiscoveryEngine(simMaxHw, simMaxStress, maxCfg).Run();
+                }
+
+                check(
+                    string.Equals(quietSt.Status, "COMPLETED", StringComparison.Ordinal) &&
+                    quietSt.Recommended.MaxLockedClockMhz.HasValue && quietSt.Recommended.MaxLockedClockMhz.Value < 2600 &&
+                    quietSt.Recommended.PowerLimitWatts.HasValue && quietSt.Recommended.PowerLimitWatts.Value <= 290.0 &&
+                    quietSt.Tuned.PowerWatts < sweetSt.Tuned.PowerWatts &&
+                    string.Equals(maxSt.Status, "COMPLETED", StringComparison.Ordinal) &&
+                    !maxSt.Recommended.MaxLockedClockMhz.HasValue &&
+                    maxSt.Recommended.PowerLimitWatts.HasValue && maxSt.Recommended.PowerLimitWatts.Value >= 399.0 &&
+                    maxSt.Tuned.CoreClockMhz > sweetSt.Tuned.CoreClockMhz &&
+                    maxSt.Delta.PerfDeltaPct > sweetSt.Delta.PerfDeltaPct,
+                    "gpu_discovery_goal_presets_quiet_and_maxfps");
+
+                // 39c. Edge cases: near-zero safety clamp (never negative overvolt/underclock) & graceful stop flag reset to stock
+                SimulatedGpuBackend simEdgeHw = new SimulatedGpuBackend();
+                simEdgeHw.CoreSteadyFailOffsetMhz = 15; // Fails immediately at +45/+30/+15 -> bestCore=0
+                simEdgeHw.MemHardFailOffsetMhz = 250;   // Fails at +250 -> bestMem=0
+                GpuDiscoveryConfig edgeCfg = new GpuDiscoveryConfig();
+                edgeCfg.StateDir = Path.Combine(tempRoot, "gpu_sim_edge", "state");
+                edgeCfg.ProfilesDir = Path.Combine(tempRoot, "gpu_sim_edge", "profiles");
+                edgeCfg.LogsDir = Path.Combine(tempRoot, "gpu_sim_edge", "logs");
+                GpuDiscoveryState edgeSt;
+                using (SimulatedGpuStressBackend simEdgeStress = new SimulatedGpuStressBackend(simEdgeHw))
+                {
+                    edgeSt = new GpuDiscoveryEngine(simEdgeHw, simEdgeStress, edgeCfg).Run();
+                }
+
+                string stopStateDir = Path.Combine(tempRoot, "gpu_sim_stop", "state");
+                Directory.CreateDirectory(stopStateDir);
+                SimulatedGpuBackend simStopHw = new SimulatedGpuBackend();
+                GpuDiscoveryConfig stopCfg = new GpuDiscoveryConfig();
+                stopCfg.StateDir = stopStateDir;
+                stopCfg.ProfilesDir = Path.Combine(tempRoot, "gpu_sim_stop", "profiles");
+                stopCfg.LogsDir = Path.Combine(tempRoot, "gpu_sim_stop", "logs");
+                GpuDiscoveryState stopSt;
+                bool sawNonZeroBeforeStop = false;
+                using (SimulatedGpuStressBackend simStopStress = new SimulatedGpuStressBackend(simStopHw))
+                {
+                    simStopStress.OnCombinedStressCalled = delegate
+                    {
+                        if (simStopHw.CurrentCoreOffsetMhz > 0)
+                        {
+                            sawNonZeroBeforeStop = true;
+                            GpuStateService.RequestStopDiscovery(stopStateDir);
+                        }
+                    };
+                    stopSt = new GpuDiscoveryEngine(simStopHw, simStopStress, stopCfg).Run();
+                }
+                GpuPreCommitGuard stopGuard = GpuStateService.LoadPreCommitGuard(stopStateDir);
+                check(
+                    string.Equals(edgeSt.Status, "COMPLETED", StringComparison.Ordinal) &&
+                    edgeSt.Recommended.CoreClockOffsetMhz == 0 &&
+                    edgeSt.Recommended.MemClockOffsetMhz == 0 &&
+                    sawNonZeroBeforeStop &&
+                    string.Equals(stopSt.Status, "STOPPED", StringComparison.Ordinal) &&
+                    simStopHw.CurrentCoreOffsetMhz == 0 &&
+                    simStopHw.ResetCount >= 2 &&
+                    string.Equals(stopGuard.Status, "CLEAR", StringComparison.Ordinal) &&
+                    !GpuStateService.IsStopRequested(stopStateDir),
+                    "gpu_discovery_near_zero_clamp_and_stop_flag_abort");
+
+                // 39d. GPU Startup Auto-Apply: happy path, ARMED pre-commit crash hold, PCI hardware swap guard, & Display Event 4101 rollback
+                string gpuBootDir = Path.Combine(tempRoot, "gpu_boot_guard", "state");
+                Directory.CreateDirectory(gpuBootDir);
+                SimulatedGpuBackend bootHw = new SimulatedGpuBackend();
+                GpuCapabilities bootCaps = bootHw.ProbeCapabilities();
+                GpuTuningSettings bootTarget = new GpuTuningSettings
+                {
+                    CoreClockOffsetMhz = 240,
+                    MaxLockedClockMhz = 2820,
+                    MemClockOffsetMhz = 1250,
+                    PowerLimitWatts = 360.0
+                };
+                string bootErr;
+                bool bootInstOk = GpuStateService.InstallGpuStartupAutoApply(
+                    gpuRepoRoot, gpuBootDir, bootCaps, bootTarget, GpuGoalPreset.SweetSpot,
+                    sweetSt.ActiveProfilePath, "RTX 5080 Startup Test", true, out bootErr);
+                string bootSummary;
+                bool bootApplyOk = GpuStateService.RunGpuBootAutoApply(gpuBootDir, bootHw, false, 0, out bootSummary);
+                bool bootHappyOk = bootInstOk && bootApplyOk &&
+                    bootHw.CurrentCoreOffsetMhz == 240 &&
+                    bootHw.CurrentMaxLockedClockMhz == 2820 &&
+                    bootHw.CurrentMemOffsetMhz == 1250 &&
+                    string.Equals(GpuStateService.LoadPreCommitGuard(gpuBootDir).Status, "CLEAR", StringComparison.Ordinal);
+
+                // Interrupted boot crash guard test (pre-commit marker left ARMED)
+                bootHw.ResetToStock(out bootErr);
+                GpuStateService.ArmPreCommitGuard(gpuBootDir, "boot_auto_apply", bootCaps, bootTarget);
+                string crashHoldSummary;
+                bool crashHoldBlocked = !GpuStateService.RunGpuBootAutoApply(gpuBootDir, bootHw, false, 0, out crashHoldSummary);
+                bool crashHoldOk = crashHoldBlocked &&
+                    bootHw.CurrentCoreOffsetMhz == 0 &&
+                    string.Equals(GpuStateService.LoadPreCommitGuard(gpuBootDir).Status, "TRIPPED", StringComparison.Ordinal) &&
+                    string.Equals(GpuStateService.LoadGpuBootMeta(gpuBootDir).Status, "CRASH_HOLD", StringComparison.Ordinal);
+
+                // Re-arm and test PCI GPU swap rejection
+                GpuStateService.InstallGpuStartupAutoApply(
+                    gpuRepoRoot, gpuBootDir, bootCaps, bootTarget, GpuGoalPreset.SweetSpot,
+                    sweetSt.ActiveProfilePath, "RTX 5080 Startup Test", true, out bootErr);
+                bootHw.PciDeviceId = "0x268410DE"; // RTX 4090 swapped in
+                string swapSummary;
+                bool swapBlocked = !GpuStateService.RunGpuBootAutoApply(gpuBootDir, bootHw, false, 0, out swapSummary);
+                bool swapGuardOk = swapBlocked &&
+                    bootHw.CurrentCoreOffsetMhz == 0 &&
+                    string.Equals(GpuStateService.LoadGpuBootMeta(gpuBootDir).Status, "GPU_MISMATCH", StringComparison.Ordinal);
+
+                // Restore RTX 5080 PCI ID & test Event 4101 immediately after apply triggers rollback + CRASH_HOLD
+                bootHw.PciDeviceId = "0x2C0210DE";
+                GpuStateService.InstallGpuStartupAutoApply(
+                    gpuRepoRoot, gpuBootDir, bootCaps, bootTarget, GpuGoalPreset.SweetSpot,
+                    sweetSt.ActiveProfilePath, "RTX 5080 Startup Test", true, out bootErr);
+                bootHw.LastFailWasEvent4101 = true;
+                string ev4101Summary;
+                bool ev4101RolledBack = !GpuStateService.RunGpuBootAutoApply(gpuBootDir, bootHw, false, 0, out ev4101Summary);
+                bool ev4101Ok = ev4101RolledBack &&
+                    bootHw.CurrentCoreOffsetMhz == 0 &&
+                    string.Equals(GpuStateService.LoadGpuBootMeta(gpuBootDir).Status, "CRASH_HOLD", StringComparison.Ordinal);
+
+                check(
+                    bootHappyOk && crashHoldOk && swapGuardOk && ev4101Ok,
+                    "gpu_boot_auto_apply_precommit_guard_crash_hold_pci_swap_and_4101");
+
+                // 39e. .uvgpu.json schemaVersion 1 round-trip
+                GpuProfileEntry loadedGpuProf = GpuStateService.LoadGpuProfile(sweetSt.ActiveProfilePath);
+                List<GpuProfileEntry> listedGpuProfs = GpuStateService.ListGpuProfiles(gpuSimProfilesDir);
+                check(
+                    loadedGpuProf != null &&
+                    loadedGpuProf.SchemaVersion == 1 &&
+                    loadedGpuProf.CoreClockOffsetMhz == 255 &&
+                    loadedGpuProf.MaxLockedClockMhz == 2820 &&
+                    loadedGpuProf.MemClockOffsetMhz == 1500 &&
+                    string.Equals(loadedGpuProf.GoalPreset, GpuGoalPreset.SweetSpot, StringComparison.Ordinal) &&
+                    listedGpuProfs.Count == 1,
+                    "gpu_uvgpu_json_schema_v1_roundtrip");
+
+                // 39f. MainForm 5th top-bar navigation tab ("GPU") visual order (My Curve | Tune | GPU | Profiles | BIOS & Unlocks), presets, margins & GDI clean render
+                uint gdiBeforeGpuTab = NativeMethods.GetGuiResources(Process.GetCurrentProcess().Handle, NativeMethods.GR_GDIOBJECTS);
+                bool gpuTabOrderOk = false;
+                bool gpuTabPresetsOk = false;
+                bool gpuTabRenderOk = false;
+                using (MainForm gpuUiForm = new MainForm(gpuRepoRoot, gpuSimStateDir, true, true))
+                {
+                    gpuUiForm.SelectTab(4);
+                    Rectangle[] navRects = gpuUiForm.NavTabBoundsInVisualOrderForTest;
+                    gpuTabOrderOk = navRects != null && navRects.Length == 5 &&
+                        navRects[0].Right < navRects[1].Left &&
+                        navRects[1].Right < navRects[2].Left &&
+                        navRects[2].Right < navRects[3].Left &&
+                        navRects[3].Right < navRects[4].Left;
+
+                    GpuTabControl gpuTab = gpuUiForm.GpuTabForTest;
+                    if (gpuTab != null)
+                    {
+                        gpuTab.ApplySimulatedPreviewForTest(simSweetHw.ProbeCapabilities(), sweetSt, GpuStateService.LoadGpuBootMeta(gpuBootDir));
+                        bool sweetHeroOk = gpuTab.HeroCoreValue.IndexOf("255", StringComparison.Ordinal) >= 0 &&
+                            gpuTab.HeroMemoryValue.IndexOf("1500", StringComparison.Ordinal) >= 0;
+                        gpuTab.SelectGoalPreset(GpuGoalPreset.Quiet);
+                        bool quietSetOk = gpuTab.SelectedGoalPreset == GpuGoalPreset.Quiet && gpuTab.ManualPowerLimitWatts <= 290.0;
+                        gpuTab.SelectGoalPreset(GpuGoalPreset.MaxFps);
+                        bool maxSetOk = gpuTab.SelectedGoalPreset == GpuGoalPreset.MaxFps && !gpuTab.ManualMaxLockedClockMhz.HasValue;
+                        gpuTab.SelectSafetyMargin(-30, false);
+                        bool margin30Ok = gpuTab.SelectedSafetyMarginCoreMhz == -30 && gpuTab.ManualCoreOffsetMhz == 240;
+                        gpuTab.SelectSafetyMargin(0, true);
+                        bool stockPauseOk = gpuTab.PreviewStockZero && gpuTab.GetEffectivePendingSettings().CoreClockOffsetMhz == 0;
+                        gpuTab.SelectGoalPreset(GpuGoalPreset.SweetSpot);
+                        gpuTab.SelectSafetyMargin(-15, false);
+                        gpuTabPresetsOk = sweetHeroOk && quietSetOk && maxSetOk && margin30Ok && stockPauseOk;
+                    }
+
+                    using (Bitmap gpuShot = gpuUiForm.RenderFullScreenshotBitmap())
+                    {
+                        gpuTabRenderOk = HasRenderedUiContent(gpuShot);
+                    }
+                }
+                uint gdiAfterGpuTab = NativeMethods.GetGuiResources(Process.GetCurrentProcess().Handle, NativeMethods.GR_GDIOBJECTS);
+                int gpuTabGdiDelta = (int)gdiAfterGpuTab - (int)gdiBeforeGpuTab;
+                check(
+                    gpuTabOrderOk && gpuTabPresetsOk && gpuTabRenderOk && gpuTabGdiDelta <= 8,
+                    "gpu_tab4_nav_placement_presets_margins_and_offscreen_render_gdi");
             }
             catch (Exception ex)
             {

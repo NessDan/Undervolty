@@ -47,6 +47,10 @@ $script:HardwareAdvisorLibPath = Join-Path $PSScriptRoot 'lib\HardwareAdvisor.ps
 if (Test-Path -Path $script:HardwareAdvisorLibPath) {
     . $script:HardwareAdvisorLibPath
 }
+$script:GpuTunerLibPath = Join-Path $PSScriptRoot 'lib\GpuTuner.ps1'
+if (Test-Path -Path $script:GpuTunerLibPath) {
+    . $script:GpuTunerLibPath
+}
 
 $cfg = Get-UndervoltConfig -RuntimeRootOverride $RuntimeRootOverride
 
@@ -61,7 +65,11 @@ $script:BootAutoApplyCacheUtc = [DateTime]::MinValue
 $script:BootAutoApplyCacheKey = ''
 $script:VcacheParkingCache = $null
 $script:VcacheParkingCacheUtc = [DateTime]::MinValue
+$script:GpuCapsCache = $null
+$script:GpuCapsCacheUtc = [DateTime]::MinValue
 $script:AllowedProfiles = @('Express', 'Standard', 'Overnight', 'FullWeek', 'Quick')
+$script:AllowedGpuGoals = @('SweetSpot', 'Quiet', 'MaxFps')
+$script:AllowedGpuProfiles = @('Quick', 'Standard', 'Overnight')
 
 function Clear-BootAutoApplyStatusCache {
     $script:BootAutoApplyCache = $null
@@ -3122,6 +3130,187 @@ function Invoke-SafetyDialApi {
     }
 }
 
+function Get-CachedGpuCapabilities {
+    param([switch]$ForceRefresh)
+    $now = [DateTime]::UtcNow
+    if (-not $ForceRefresh -and $null -ne $script:GpuCapsCache -and ($now - $script:GpuCapsCacheUtc).TotalSeconds -lt 2.0) {
+        return $script:GpuCapsCache
+    }
+    if (Get-Command Get-GpuCapabilities -ErrorAction SilentlyContinue) {
+        try {
+            $script:GpuCapsCache = Get-GpuCapabilities
+            $script:GpuCapsCacheUtc = $now
+            return $script:GpuCapsCache
+        } catch {}
+    }
+    return [ordered]@{ ok = $false; detected = $false; vfUndervoltSupported = $false; gpuName = ''; error = 'GPU probe unavailable' }
+}
+
+function Get-GpuStatusApiPayload {
+    param([bool]$IsLoopback = $true)
+    $caps = Get-CachedGpuCapabilities
+    $disc = if (Get-Command Get-GpuDiscoveryState -ErrorAction SilentlyContinue) { Get-GpuDiscoveryState -Config $cfg } else { [ordered]@{ status = 'IDLE'; phaseIndex = 0; totalPhases = 5; percentComplete = 0; steps = @() } }
+    $boot = if (Get-Command Get-GpuBootAutoApplyStatus -ErrorAction SilentlyContinue) { Get-GpuBootAutoApplyStatus -Config $cfg } else { [ordered]@{ exists = $false; enabled = $false; status = 'NOT_INSTALLED' } }
+    $profs = if (Get-Command Get-SavedGpuProfiles -ErrorAction SilentlyContinue) { @(Get-SavedGpuProfiles -Config $cfg) } else { @() }
+    return [ordered]@{
+        ok           = $true
+        canMutate    = $IsLoopback
+        capabilities = $caps
+        discovery    = $disc
+        bootStartup  = $boot
+        profiles     = $profs
+        timestampUtc = [DateTime]::UtcNow.ToString('O')
+    }
+}
+
+function Invoke-GpuActionApi {
+    param(
+        [Parameter(Mandatory)][string]$Action,
+        [string]$BodyText = ''
+    )
+    $body = @{}
+    if (-not [string]::IsNullOrWhiteSpace($BodyText)) {
+        try {
+            $parsed = $BodyText | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+            if ($parsed -is [System.Collections.IDictionary]) { $body = $parsed }
+        } catch {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid JSON body.' } }
+        }
+    }
+
+    if ($Action -eq 'stop') {
+        $stDir = [string]$cfg.Paths.StateDir
+        if (-not (Test-Path -Path $stDir)) { New-Item -ItemType Directory -Force -Path $stDir | Out-Null }
+        $flagPath = Join-Path $stDir 'gpu_stop.flag'
+        [System.IO.File]::WriteAllText($flagPath, [DateTime]::UtcNow.ToString('O'), [System.Text.UTF8Encoding]::new($false))
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'GPU stop signal sent — resetting GPU to stock cleanly.' } }
+    }
+
+    if ($Action -eq 'save') {
+        $caps = Get-CachedGpuCapabilities -ForceRefresh
+        $coreOff = [int]($body['coreClockOffsetMhz'] ?? 0)
+        $memOff = [int]($body['memClockOffsetMhz'] ?? 0)
+        $capRaw = $body['maxLockedClockMhz']
+        $capVal = if ($null -ne $capRaw -and [int]$capRaw -gt 0) { [int]$capRaw } else { $null }
+        $pwrRaw = $body['powerLimitWatts']
+        $pwrVal = if ($null -ne $pwrRaw -and [double]$pwrRaw -gt 0) { [double]$pwrRaw } else { $null }
+        $goal = [string]($body['goalPreset'] ?? 'SweetSpot')
+        if (-not ($script:AllowedGpuGoals -contains $goal)) { $goal = 'SweetSpot' }
+        $safetyCore = [int]($body['safetyMarginCoreMhz'] ?? -15)
+        $safetyMem = if ($safetyCore -eq 0) { 0 } elseif ($safetyCore -le -30) { -500 } else { -250 }
+        $shortGpu = (([string]$caps.gpuName) -replace '^NVIDIA GeForce\s+', '' -replace '^NVIDIA\s+', '').Trim()
+        if ([string]::IsNullOrWhiteSpace($shortGpu)) { $shortGpu = 'GPU' }
+        $profName = if (-not [string]::IsNullOrWhiteSpace([string]$body['name'])) { [string]$body['name'] } else { "$shortGpu $goal ($coreOff MHz)" }
+        $disc = Get-GpuDiscoveryState -Config $cfg
+        $exp = Export-GpuProfile -Name $profName -CoreClockOffsetMhz $coreOff -MaxLockedClockMhz $capVal -MemClockOffsetMhz $memOff -PowerLimitWatts $pwrVal -GoalPreset $goal -SafetyMarginCoreMhz $safetyCore -SafetyMarginMemMhz $safetyMem -Capabilities $caps -Baseline $disc['baseline'] -Tuned $disc['tuned'] -Config $cfg -Notes 'Saved from Undervolty Web Control Center'
+        return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; id = $exp.Id; path = $exp.Path; message = "Saved $($exp.Id).uvgpu.json" } }
+    }
+
+    $exePath = if (Get-Command Resolve-UndervoltyGpuExePath -ErrorAction SilentlyContinue) { Resolve-UndervoltyGpuExePath -RepoRoot $cfg.RepoRoot } else { '' }
+    if ([string]::IsNullOrWhiteSpace($exePath) -or (-not (Test-Path -Path $exePath))) {
+        return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Undervolty.exe binary not found. Run scripts/Build-UndervoltyApp.ps1 first.' } }
+    }
+
+    $stDir = [string]$cfg.Paths.StateDir
+    $prDir = [string]$cfg.Paths.ProfilesDir
+    $lgDir = [string]$cfg.Paths.LogsDir
+
+    if ($Action -eq 'start') {
+        $goal = [string]($body['goal'] ?? 'SweetSpot')
+        $prof = [string]($body['profile'] ?? 'Standard')
+        $safetyCore = [int]($body['safetyMarginCoreMhz'] ?? -15)
+        if (-not ($script:AllowedGpuGoals -contains $goal)) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid GPU goal '$goal'. Allowed: SweetSpot, Quiet, MaxFps." } }
+        }
+        if (-not ($script:AllowedGpuProfiles -contains $prof)) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid GPU profile '$prof'. Allowed: Quick, Standard, Overnight." } }
+        }
+        if ($safetyCore -lt -60 -or $safetyCore -gt 0) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'safetyMarginCoreMhz must be in [-60..0].' } }
+        }
+        $argStr = "--gpu-finder --goal $goal --profile $prof --safety-core $safetyCore --state-dir `"$stDir`" --profiles-dir `"$prDir`" --logs-dir `"$lgDir`""
+        try {
+            Start-Process -FilePath $exePath -ArgumentList $argStr -WorkingDirectory $cfg.RepoRoot -Verb RunAs -WindowStyle Hidden | Out-Null
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = "Launched 5-Phase GPU Undervolt Finder ($goal / $prof)." } }
+        } catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevation cancelled or launch failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    if ($Action -eq 'apply') {
+        $coreOff = [int]($body['coreClockOffsetMhz'] ?? 0)
+        $memOff = [int]($body['memClockOffsetMhz'] ?? 0)
+        $capRaw = $body['maxLockedClockMhz']
+        $capVal = if ($null -ne $capRaw -and [int]$capRaw -gt 0) { [int]$capRaw } else { 0 }
+        $pwrRaw = $body['powerLimitWatts']
+        $pwrVal = if ($null -ne $pwrRaw -and [double]$pwrRaw -gt 0) { [double]$pwrRaw } else { 0.0 }
+        if ($coreOff -lt -1000 -or $coreOff -gt 1000) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'coreClockOffsetMhz out of range [-1000..1000].' } }
+        }
+        if ($memOff -lt -2000 -or $memOff -gt 6000) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'memClockOffsetMhz out of range [-2000..6000].' } }
+        }
+        if ($capVal -ne 0 -and ($capVal -lt 300 -or $capVal -gt 4500)) {
+            return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'maxLockedClockMhz must be 0 (unlocked) or [300..4500].' } }
+        }
+        $pwrFmt = $pwrVal.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+        $argStr = "--gpu-apply --core $coreOff --cap $capVal --mem $memOff --power $pwrFmt --state-dir `"$stDir`""
+        try {
+            $p = Start-Process -FilePath $exePath -ArgumentList $argStr -WorkingDirectory $cfg.RepoRoot -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            $script:GpuCapsCache = $null
+            if ($null -eq $p -or $p.ExitCode -ne 0) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "GPU apply failed (exit $($p.ExitCode))." } }
+            }
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = "Applied GPU V/F curve (Core $coreOff MHz, Cap $capVal, Mem $memOff MHz)." } }
+        } catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevation cancelled or apply failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    if ($Action -eq 'reset') {
+        $argStr = "--gpu-reset --state-dir `"$stDir`""
+        try {
+            $p = Start-Process -FilePath $exePath -ArgumentList $argStr -WorkingDirectory $cfg.RepoRoot -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            $script:GpuCapsCache = $null
+            if ($null -eq $p -or $p.ExitCode -ne 0) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "GPU reset failed (exit $($p.ExitCode))." } }
+            }
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'GPU reset to factory stock (0 / 0, unlocked clocks, default power).' } }
+        } catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevation cancelled or reset failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    if ($Action -eq 'startup') {
+        $enable = [bool]($body['enable'] ?? $false)
+        if ($enable) {
+            $coreOff = [int]($body['coreClockOffsetMhz'] ?? 0)
+            $memOff = [int]($body['memClockOffsetMhz'] ?? 0)
+            $capRaw = $body['maxLockedClockMhz']
+            $capVal = if ($null -ne $capRaw -and [int]$capRaw -gt 0) { [int]$capRaw } else { 0 }
+            $pwrRaw = $body['powerLimitWatts']
+            $pwrVal = if ($null -ne $pwrRaw -and [double]$pwrRaw -gt 0) { [double]$pwrRaw } else { 0.0 }
+            $goal = [string]($body['goalPreset'] ?? 'SweetSpot')
+            if (-not ($script:AllowedGpuGoals -contains $goal)) { $goal = 'SweetSpot' }
+            $pwrFmt = $pwrVal.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+            $argStr = "--gpu-startup-install --core $coreOff --cap $capVal --mem $memOff --power $pwrFmt --goal $goal --state-dir `"$stDir`""
+        } else {
+            $argStr = "--gpu-startup-uninstall --state-dir `"$stDir`""
+        }
+        try {
+            $p = Start-Process -FilePath $exePath -ArgumentList $argStr -WorkingDirectory $cfg.RepoRoot -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            if ($null -eq $p -or $p.ExitCode -ne 0) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "GPU startup toggle failed (exit $($p.ExitCode))." } }
+            }
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; enabled = $enable; message = $(if ($enable) { 'GPU Startup Auto-Apply installed with pre-commit crash guard.' } else { 'GPU Startup Auto-Apply disabled.' }) } }
+        } catch {
+            return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevation cancelled or toggle failed: $($_.Exception.Message)" } }
+        }
+    }
+
+    return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Unknown GPU action '$Action'." } }
+}
+
 $script:SpaHtml = @'
 <!DOCTYPE html>
 <html lang="en">
@@ -3375,10 +3564,59 @@ $script:SpaHtml = @'
   .view-tab { cursor: pointer; border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: 999px; padding: 7px 14px; min-height: 36px; font-size: 13px; font-weight: 700; transition: background-color .14s ease-out, color .14s ease-out, border-color .14s ease-out; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .view-tab:hover { color: var(--text); background: rgba(255,255,255,.04); }
   .view-tab.active { color: #0b0f17; background: var(--accent); border-color: transparent; }
+  .view-tab.gpu-pill.active { background: var(--green); color: #0b0f17; }
   .view-tab.bios-pill.active { background: var(--amber); color: #0b0f17; }
   #biosPocketView { display: none; max-width: 680px; margin: 0 auto; }
-  body.view-bios #dashboardView { display: none; }
+  #gpuView { display: none; }
+  body.view-bios #dashboardView, body.view-bios #gpuView { display: none; }
   body.view-bios #biosPocketView { display: block; }
+  body.view-gpu #dashboardView, body.view-gpu #biosPocketView { display: none; }
+  body.view-gpu #gpuView { display: block; }
+  .gpu-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .gpu-kpi { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+  .gpu-kpi.green { border-left-color: var(--green); }
+  .gpu-kpi.purple { border-left-color: var(--purple); }
+  .gpu-kpi.amber { border-left-color: var(--amber); }
+  .gpu-kpi-lbl { font-size: 10.5px; font-weight: 800; letter-spacing: .06em; color: var(--accent); text-transform: uppercase; }
+  .gpu-kpi.green .gpu-kpi-lbl { color: var(--green); }
+  .gpu-kpi.purple .gpu-kpi-lbl { color: var(--purple); }
+  .gpu-kpi.amber .gpu-kpi-lbl { color: var(--amber); }
+  .gpu-kpi-val { font-size: 20px; font-weight: 800; color: #f8fafc; margin-top: 4px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .gpu-kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; overflow-wrap: break-word; }
+  .gpu-row-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .gpu-row-lbl { font-size: 11px; font-weight: 800; letter-spacing: .05em; color: var(--muted); text-transform: uppercase; min-width: 104px; }
+  .gpu-pill-btn { cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: var(--text); border-radius: 8px; padding: 7px 12px; font-size: 12.5px; font-weight: 700; min-height: 36px; white-space: nowrap; transition: background-color .14s, border-color .14s, color .14s; }
+  .gpu-pill-btn:hover { border-color: rgba(56,189,248,.6); }
+  .gpu-pill-btn.active { background: rgba(56,189,248,.16); border-color: var(--accent); color: #e0f2fe; }
+  .gpu-pill-btn.green.active { background: rgba(52,211,153,.16); border-color: var(--green); color: #d1fae5; }
+  .gpu-pill-btn.purple.active { background: rgba(167,139,250,.18); border-color: var(--purple); color: #ede9fe; }
+  .gpu-pill-btn.amber.active { background: rgba(251,191,36,.16); border-color: var(--amber); color: #fef3c7; }
+  .gpu-split { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; margin-bottom: 14px; }
+  .gpu-phases { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin: 12px 0 10px; }
+  .gpu-phase-chip { text-align: center; padding: 7px 4px; border-radius: 8px; border: 1px solid var(--border); background: #0c1322; color: var(--muted); font-size: 11px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gpu-phase-chip.active { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,.12); }
+  .gpu-phase-chip.done { border-color: var(--green); color: var(--green); background: rgba(52,211,153,.12); }
+  .gpu-prog-track { height: 8px; border-radius: 999px; background: #0c1322; overflow: hidden; margin-bottom: 8px; }
+  .gpu-prog-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--green)); width: 0%; transition: width .25s ease; }
+  .gpu-log-box { background: #0b111e; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11.5px; line-height: 1.5; color: var(--muted); max-height: 165px; overflow-y: auto; overflow-wrap: anywhere; }
+  .gpu-stepper-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid rgba(36,50,74,.55); }
+  .gpu-stepper-row:last-of-type { border-bottom: none; }
+  .gpu-stepper-lbl { font-size: 12.5px; color: var(--muted); font-weight: 600; min-width: 0; }
+  .gpu-stepper-ctrl { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .gpu-stepper-val { min-width: 96px; text-align: center; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border); background: #0c1322; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12.5px; font-weight: 700; color: #f8fafc; white-space: nowrap; }
+  .gpu-ab-box { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #0b131d; border: 1px solid rgba(52,211,153,.35); font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
+  .gpu-footer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+  .gpu-footer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  @media (max-width: 960px) {
+    .gpu-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gpu-split { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 600px) {
+    .gpu-kpis { grid-template-columns: minmax(0, 1fr); }
+    .gpu-phases { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gpu-stepper-val { min-width: 82px; font-size: 12px; }
+    .gpu-pill-btn { padding: 6px 10px; font-size: 12px; }
+  }
   body.view-bios .shell { max-width: 740px; }
   body.view-bios .topbar .badges { display: none; }
   body.view-bios .topbar .subtitle, body.view-bios .topbar .hw-spec-bar { display: none; }
@@ -3494,7 +3732,7 @@ $script:SpaHtml = @'
     .vf-preview-box { padding: 10px 11px; }
     .vf-controls .btn { padding: 6px 9px; font-size: 11.5px; }
     .view-switch { width: 100%; }
-    .view-tab { flex: 1; justify-content: center; min-height: 44px; font-size: 13.5px; }
+    .view-tab { flex: 1; justify-content: center; min-height: 44px; font-size: 12.5px; padding: 6px 8px; }
   }
 </style>
 </head>
@@ -3533,7 +3771,8 @@ $script:SpaHtml = @'
     </div>
     <div class="view-switch" role="tablist" aria-label="View Mode">
       <a class="view-tab active" id="navTabDashboard" href="/" onclick="return onViewTabClick(event, 'dashboard')">Control Center</a>
-      <a class="view-tab bios-pill" id="navTabBios" href="/?view=bios" onclick="return onViewTabClick(event, 'bios')">BIOS Pocket Guide</a>
+      <a class="view-tab gpu-pill" id="navTabGpu" href="/?view=gpu" onclick="return onViewTabClick(event, 'gpu')">GPU</a>
+      <a class="view-tab bios-pill" id="navTabBios" href="/?view=bios" onclick="return onViewTabClick(event, 'bios')">BIOS Guide</a>
     </div>
     <div class="badges">
       <span class="badge" id="statusBadge"><span class="pulse"></span>Connecting...</span>
@@ -3613,6 +3852,131 @@ $script:SpaHtml = @'
       <div class="bp-finish-bar" id="bpFinalFinishBar">
         <div class="bp-finish-title" id="bpFinalFinishTitle"><!--BIOS_POCKET_FINAL_FINISH_SLOT--></div>
         <div class="bp-finish-sub" id="bpFinalFinishSub">Tap each core after typing it in BIOS so you never lose your place.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="gpuView" aria-label="Automated GPU Undervolt Finder">
+    <div class="gpu-kpis">
+      <div class="gpu-kpi">
+        <div class="gpu-kpi-lbl">CORE V/F CURVE</div>
+        <div class="gpu-kpi-val" id="gpuHeroCore">0 MHz</div>
+        <div class="gpu-kpi-sub" id="gpuHeroCoreSub">Probing NVIDIA NVML v1...</div>
+      </div>
+      <div class="gpu-kpi green">
+        <div class="gpu-kpi-lbl">VOLTAGE &amp; POWER</div>
+        <div class="gpu-kpi-val" id="gpuHeroVolt">— mV · — W</div>
+        <div class="gpu-kpi-sub" id="gpuHeroVoltSub">Live NVAPI core mV + NVML</div>
+      </div>
+      <div class="gpu-kpi purple">
+        <div class="gpu-kpi-lbl">GDDR7 MEMORY</div>
+        <div class="gpu-kpi-val" id="gpuHeroMem">+0 MHz</div>
+        <div class="gpu-kpi-sub" id="gpuHeroMemSub">Bandwidth-knee sweep ready</div>
+      </div>
+      <div class="gpu-kpi amber">
+        <div class="gpu-kpi-lbl">STOCK vs TUNED</div>
+        <div class="gpu-kpi-val" id="gpuHeroAb">Ready</div>
+        <div class="gpu-kpi-sub" id="gpuHeroAbSub">Zero MSI Afterburner</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="gpu-row-bar" style="margin-bottom:10px;justify-content:space-between;">
+        <div class="gpu-row-bar">
+          <span class="gpu-row-lbl">Tuning Goal</span>
+          <button type="button" class="gpu-pill-btn active" id="gpuGoalSweetSpot" onclick="setGpuGoal('SweetSpot')">Sweet-Spot Undervolt</button>
+          <button type="button" class="gpu-pill-btn green" id="gpuGoalQuiet" onclick="setGpuGoal('Quiet')">Quiet / Max Efficiency</button>
+          <button type="button" class="gpu-pill-btn purple" id="gpuGoalMaxFps" onclick="setGpuGoal('MaxFps')">Max FPS Overclock</button>
+        </div>
+        <span class="badge" id="gpuHwChip">Detecting GPU...</span>
+      </div>
+      <div class="gpu-row-bar" style="justify-content:space-between;">
+        <div class="gpu-row-bar">
+          <span class="gpu-row-lbl">Safety Margin</span>
+          <button type="button" class="gpu-pill-btn" id="gpuMargin0" onclick="setGpuMargin(0, false)">+0 Exact</button>
+          <button type="button" class="gpu-pill-btn active" id="gpuMargin15" onclick="setGpuMargin(-15, false)">-15 MHz Safer</button>
+          <button type="button" class="gpu-pill-btn" id="gpuMargin30" onclick="setGpuMargin(-30, false)">-30 MHz Extra Safe</button>
+          <button type="button" class="gpu-pill-btn amber" id="gpuMarginStock" onclick="setGpuMargin(0, true)">Stock 0 (Pause)</button>
+        </div>
+        <span class="subtitle" id="gpuGoalDesc">100% stock boost at min mV &amp; W + GDDR7 knee</span>
+      </div>
+    </div>
+
+    <div class="gpu-split">
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+          <h2 style="margin:0;font-size:15.5px;">Automated 5-Phase GPU Undervolt Finder</h2>
+          <span class="subtitle">Built-in CUDA PTX + D3D11 · Zero Afterburner</span>
+        </div>
+        <div class="gpu-row-bar" style="margin-bottom:6px;">
+          <button type="button" class="gpu-pill-btn" id="gpuProfQuick" onclick="setGpuProfile('Quick')">Quick (~4m)</button>
+          <button type="button" class="gpu-pill-btn active" id="gpuProfStandard" onclick="setGpuProfile('Standard')">Standard (~12m)</button>
+          <button type="button" class="gpu-pill-btn" id="gpuProfOvernight" onclick="setGpuProfile('Overnight')">Overnight (~45m)</button>
+          <button type="button" class="btn primary" id="gpuStartStopBtn" onclick="onGpuStartStop()">Start GPU Finder</button>
+        </div>
+        <div class="gpu-phases">
+          <div class="gpu-phase-chip" id="gpuPhase0">P0 Stock</div>
+          <div class="gpu-phase-chip" id="gpuPhase1">P1 V/F Sweep</div>
+          <div class="gpu-phase-chip" id="gpuPhase2">P2 Transients</div>
+          <div class="gpu-phase-chip" id="gpuPhase3">P3 GDDR7 Knee</div>
+          <div class="gpu-phase-chip" id="gpuPhase4">P4 Soak &amp; A/B</div>
+        </div>
+        <div class="gpu-prog-track"><div class="gpu-prog-fill" id="gpuProgFill"></div></div>
+        <div class="subtitle" id="gpuStageLabel" style="margin-bottom:10px;color:#cbd5e1;">Ready — select goal preset and click Start GPU Finder.</div>
+        <div class="gpu-log-box" id="gpuLogBox">P0 Stock Baseline -> P1 Core V/F Sweep (+45/+30/+15 MHz, zero-reboot TDR recovery) -> P2 P8&lt;-&gt;P0 Transient Gate -> P3 GDDR7 BW Knee -> P4 Safety Margin &amp; A/B</div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+          <h2 style="margin:0;font-size:15.5px;">Manual Fine-Tune</h2>
+          <span class="badge" id="gpuSavedCountBadge">0 saved</span>
+        </div>
+        <div class="gpu-stepper-row">
+          <span class="gpu-stepper-lbl">Core V/F Offset</span>
+          <div class="gpu-stepper-ctrl">
+            <button type="button" class="btn" style="padding:4px 9px;" onclick="nudgeGpu('core', -15)">-15</button>
+            <span class="gpu-stepper-val" id="gpuValCore">+0 MHz</span>
+            <button type="button" class="btn" style="padding:4px 9px;" onclick="nudgeGpu('core', 15)">+15</button>
+          </div>
+        </div>
+        <div class="gpu-stepper-row">
+          <span class="gpu-stepper-lbl">Max Boost Cap</span>
+          <div class="gpu-stepper-ctrl">
+            <button type="button" class="btn" style="padding:4px 8px;" onclick="toggleGpuCapUnlock()">Auto</button>
+            <button type="button" class="btn" style="padding:4px 9px;" onclick="nudgeGpu('cap', -30)">-30</button>
+            <span class="gpu-stepper-val" id="gpuValCap">Unlocked</span>
+            <button type="button" class="btn" style="padding:4px 9px;" onclick="nudgeGpu('cap', 30)">+30</button>
+          </div>
+        </div>
+        <div class="gpu-stepper-row">
+          <span class="gpu-stepper-lbl">GDDR7 Mem Offset</span>
+          <div class="gpu-stepper-ctrl">
+            <button type="button" class="btn" style="padding:4px 8px;" onclick="nudgeGpu('mem', -250)">-250</button>
+            <span class="gpu-stepper-val" id="gpuValMem">+0 MHz</span>
+            <button type="button" class="btn" style="padding:4px 8px;" onclick="nudgeGpu('mem', 250)">+250</button>
+          </div>
+        </div>
+        <div class="gpu-stepper-row">
+          <span class="gpu-stepper-lbl">Power Ceiling</span>
+          <div class="gpu-stepper-ctrl">
+            <button type="button" class="btn" style="padding:4px 8px;" onclick="nudgeGpu('power', -10)">-10W</button>
+            <span class="gpu-stepper-val" id="gpuValPower">360 W</span>
+            <button type="button" class="btn" style="padding:4px 8px;" onclick="nudgeGpu('power', 10)">+10W</button>
+          </div>
+        </div>
+        <div class="gpu-ab-box" id="gpuAbSummary">Run Automated Discovery to benchmark Stock vs Tuned MHz, mV, Watts, °C, and % Perf.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="gpu-footer-bar">
+        <div class="gpu-footer-actions">
+          <button type="button" class="btn primary" id="gpuApplyBtn" onclick="onGpuApply()">Apply to GPU</button>
+          <button type="button" class="btn" id="gpuStartupBtn" onclick="onGpuStartupToggle()">Apply GPU on Startup: OFF</button>
+          <button type="button" class="btn" id="gpuSaveBtn" onclick="onGpuSave()">Save .uvgpu.json</button>
+          <button type="button" class="btn" id="gpuResetBtn" onclick="onGpuReset()">Reset to Stock</button>
+        </div>
+        <span class="subtitle" id="gpuFooterStatus">Zero Afterburner · NVML v1 (0x01000018) + NVAPI core mV</span>
       </div>
     </div>
   </section>
@@ -5240,18 +5604,287 @@ function resetPocketChecks() {
 }
 
 function setActiveView(viewName, updateUrl) {
-  activeView = (viewName === 'bios') ? 'bios' : 'dashboard';
+  activeView = (viewName === 'bios') ? 'bios' : ((viewName === 'gpu') ? 'gpu' : 'dashboard');
   document.body.classList.toggle('view-bios', activeView === 'bios');
+  document.body.classList.toggle('view-gpu', activeView === 'gpu');
   const tabDash = document.getElementById('navTabDashboard');
+  const tabGpu = document.getElementById('navTabGpu');
   const tabBios = document.getElementById('navTabBios');
   if (tabDash) tabDash.classList.toggle('active', activeView === 'dashboard');
+  if (tabGpu) tabGpu.classList.toggle('active', activeView === 'gpu');
   if (tabBios) tabBios.classList.toggle('active', activeView === 'bios');
+  if (activeView === 'gpu') { loadGpuStatus(); }
   if (updateUrl && window.history && window.history.replaceState) {
     try {
-      const targetUrl = activeView === 'bios' ? '/?view=bios' : '/';
+      const targetUrl = activeView === 'bios' ? '/?view=bios' : (activeView === 'gpu' ? '/?view=gpu' : '/');
       window.history.replaceState(null, '', targetUrl);
     } catch {}
   }
+}
+
+let gpuState = {
+  goal: 'SweetSpot',
+  profile: 'Standard',
+  safetyMargin: -15,
+  stockZero: false,
+  manualEdited: false,
+  core: 0,
+  cap: null,
+  mem: 0,
+  power: 360,
+  latest: null
+};
+
+const gpuGoalDescMap = {
+  SweetSpot: '100% stock boost at min mV & W + GDDR7 knee',
+  Quiet: '~90% boost cap · 80% power · ultra-cool & whisper quiet',
+  MaxFps: 'Unlocked boost ceiling + max power limit + GDDR7 knee'
+};
+
+function setGpuGoal(g) {
+  gpuState.goal = g;
+  gpuState.stockZero = false;
+  gpuState.manualEdited = false;
+  syncGpuManualDefaults();
+  renderGpuUi();
+}
+
+function setGpuMargin(m, stockZero) {
+  gpuState.stockZero = !!stockZero;
+  if (!stockZero) {
+    gpuState.safetyMargin = m;
+    gpuState.manualEdited = false;
+    syncGpuManualDefaults();
+  }
+  renderGpuUi();
+}
+
+function setGpuProfile(p) {
+  gpuState.profile = p;
+  renderGpuUi();
+}
+
+function toggleGpuCapUnlock() {
+  gpuState.stockZero = false;
+  gpuState.manualEdited = true;
+  gpuState.cap = gpuState.cap ? null : 2820;
+  renderGpuUi();
+}
+
+function nudgeGpu(field, delta) {
+  gpuState.stockZero = false;
+  gpuState.manualEdited = true;
+  const caps = (gpuState.latest && gpuState.latest.capabilities) || {};
+  if (field === 'core') {
+    const lo = caps.coreOffsetMinMhz ?? -1000, hi = caps.coreOffsetMaxMhz ?? 1000;
+    gpuState.core = Math.max(lo, Math.min(hi, (gpuState.core || 0) + delta));
+  } else if (field === 'cap') {
+    const cur = gpuState.cap || 2820;
+    gpuState.cap = Math.max(1200, Math.min(3600, cur + delta));
+  } else if (field === 'mem') {
+    const lo = caps.memOffsetMinMhz ?? -2000, hi = caps.memOffsetMaxMhz ?? 6000;
+    gpuState.mem = Math.max(lo, Math.min(hi, (gpuState.mem || 0) + delta));
+  } else if (field === 'power') {
+    const lo = caps.powerLimitMinW ?? 150, hi = caps.powerLimitMaxW ?? 450;
+    gpuState.power = Math.round(Math.max(lo, Math.min(hi, (gpuState.power || 360) + delta)));
+  }
+  renderGpuUi();
+}
+
+function syncGpuManualDefaults() {
+  const payload = gpuState.latest || {};
+  const caps = payload.capabilities || {};
+  const disc = payload.discovery || {};
+  const baseClk = (disc.baseline && disc.baseline.coreClockMhz) ? disc.baseline.coreClockMhz : (caps.maxCoreClockMhz ? Math.round((caps.maxCoreClockMhz * 0.91) / 15) * 15 : 2820);
+  const defW = caps.powerLimitDefaultW || 360;
+  const minW = caps.powerLimitMinW || Math.round(defW * 0.65);
+  const maxW = caps.powerLimitMaxW || defW;
+  if (gpuState.goal === 'Quiet') {
+    gpuState.cap = Math.max(1500, Math.round((baseClk * 0.90) / 15) * 15);
+    gpuState.power = Math.max(minW, Math.round(defW * 0.80));
+  } else if (gpuState.goal === 'MaxFps') {
+    gpuState.cap = null;
+    gpuState.power = Math.round(maxW);
+  } else {
+    gpuState.cap = Math.round(baseClk / 15) * 15;
+    gpuState.power = Math.round(defW);
+  }
+  if (disc.discovered && (disc.discovered.coreClockOffsetMhz || disc.discovered.memClockOffsetMhz)) {
+    const memM = gpuState.safetyMargin === 0 ? 0 : (gpuState.safetyMargin <= -30 ? -500 : -250);
+    gpuState.core = Math.max(0, (disc.discovered.coreClockOffsetMhz || 0) + gpuState.safetyMargin);
+    gpuState.mem = Math.max(0, (disc.discovered.memClockOffsetMhz || 0) + memM);
+  } else if (caps.detected) {
+    gpuState.core = caps.coreClockOffsetMhz || 0;
+    gpuState.mem = caps.memClockOffsetMhz || 0;
+  }
+}
+
+async function loadGpuStatus() {
+  try {
+    const r = await fetch('/api/gpu/status', { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d || !d.ok) return;
+    gpuState.latest = d;
+    if (!gpuState.manualEdited) {
+      if (d.discovery && d.discovery.goalPreset && d.discovery.status === 'COMPLETED') {
+        gpuState.goal = d.discovery.goalPreset;
+      }
+      syncGpuManualDefaults();
+    }
+    renderGpuUi();
+  } catch {}
+}
+
+function renderGpuUi() {
+  const d = gpuState.latest || {};
+  const caps = d.capabilities || {};
+  const disc = d.discovery || {};
+  const boot = d.bootStartup || {};
+  const profs = Array.isArray(d.profiles) ? d.profiles : [];
+  const isRun = (disc.status || '').toUpperCase() === 'RUNNING';
+  const isDone = (disc.status || '').toUpperCase() === 'COMPLETED';
+  const canMut = d.canMutate !== false;
+
+  const coreVal = gpuState.stockZero ? 0 : (gpuState.core || 0);
+  const capVal = gpuState.stockZero ? null : gpuState.cap;
+  const memVal = gpuState.stockZero ? 0 : (gpuState.mem || 0);
+  const pwrVal = gpuState.stockZero ? (caps.powerLimitDefaultW || 360) : (gpuState.power || 360);
+
+  const el = (id) => document.getElementById(id);
+  if (el('gpuHeroCore')) el('gpuHeroCore').textContent = gpuState.stockZero ? 'Stock 0 MHz' : (coreVal >= 0 ? `+${coreVal} MHz` : `${coreVal} MHz`);
+  if (el('gpuHeroCoreSub')) el('gpuHeroCoreSub').textContent = `${capVal ? `Cap ${capVal} MHz` : 'Unlocked Boost'}${caps.currentCoreClockMhz ? ` · Live ${caps.currentCoreClockMhz} MHz` : ''}`;
+
+  const mv = (isDone && disc.tuned && disc.tuned.voltageMv && !gpuState.stockZero) ? disc.tuned.voltageMv : (caps.coreVoltageMv || 0);
+  const w = (isDone && disc.tuned && disc.tuned.powerWatts && !gpuState.stockZero) ? disc.tuned.powerWatts : (caps.powerDrawWatts || 0);
+  const tc = (isDone && disc.tuned && disc.tuned.tempC && !gpuState.stockZero) ? disc.tuned.tempC : (caps.temperatureC || 0);
+  if (el('gpuHeroVolt')) el('gpuHeroVolt').textContent = mv > 0 ? `${Math.round(mv)} mV · ${Math.round(w)} W` : (w > 0 ? `${Math.round(w)} W · ${Math.round(tc)}°C` : 'No NVIDIA GPU');
+  if (el('gpuHeroVoltSub')) {
+    if (isDone && disc.delta && !gpuState.stockZero) {
+      el('gpuHeroVoltSub').textContent = `${disc.delta.voltageDeltaMv > 0 ? '+' : ''}${Math.round(disc.delta.voltageDeltaMv)} mV · ${disc.delta.powerDeltaWatts > 0 ? '+' : ''}${Math.round(disc.delta.powerDeltaWatts)} W vs stock · ${Math.round(tc)}°C`;
+    } else {
+      el('gpuHeroVoltSub').textContent = caps.detected ? `${Math.round(tc)}°C · Limit ${Math.round(caps.powerLimitWatts || 360)} W${caps.nvapiVoltageSupported ? ' · NVAPI live' : ''}` : (caps.error || 'Waiting for NVML...');
+    }
+  }
+
+  if (el('gpuHeroMem')) el('gpuHeroMem').textContent = memVal >= 0 ? `+${memVal} MHz` : `${memVal} MHz`;
+  if (el('gpuHeroMemSub')) {
+    if (isDone && disc.tuned && disc.tuned.vramBandwidthGbs && !gpuState.stockZero) {
+      el('gpuHeroMemSub').textContent = `Knee ${Math.round(disc.tuned.vramBandwidthGbs)} GB/s`;
+    } else {
+      el('gpuHeroMemSub').textContent = caps.maxMemClockMhz ? `Max ${caps.maxMemClockMhz} MHz · ECC knee sweep` : 'GDDR7 bandwidth-knee sweep';
+    }
+  }
+
+  if (el('gpuHeroAb')) {
+    if (isRun) el('gpuHeroAb').textContent = `Phase ${disc.phaseIndex || 0}/4 · ${Math.round(disc.percentComplete || 0)}%`;
+    else if (isDone && disc.delta) el('gpuHeroAb').textContent = `${(100 + (disc.delta.perfDeltaPct || 0)).toFixed(1)}% Perf`;
+    else el('gpuHeroAb').textContent = caps.vfUndervoltSupported ? 'Ready to Tune' : 'Probe Only';
+  }
+  if (el('gpuHeroAbSub')) {
+    if (isRun) el('gpuHeroAbSub').textContent = disc.tdrRecoveryCount ? `Running · ${disc.tdrRecoveryCount} TDR recovered` : 'Automated discovery active';
+    else if (isDone && disc.delta) el('gpuHeroAbSub').textContent = `${Math.round(disc.delta.powerDeltaPct || 0)}% W · ${Math.round(disc.delta.tempDeltaC || 0)}°C · Verified`;
+    else el('gpuHeroAbSub').textContent = caps.detected ? `${caps.gpuName} · Driver ${caps.driverVersion || '—'}` : 'Zero MSI Afterburner';
+  }
+
+  if (el('gpuHwChip')) {
+    el('gpuHwChip').textContent = caps.detected ? `${(caps.gpuName || '').replace(/^NVIDIA GeForce\s+/i, '')} · Driver ${caps.driverVersion || '—'} · NVML v1` : 'No NVIDIA GPU';
+    el('gpuHwChip').className = caps.vfUndervoltSupported ? 'badge ok' : 'badge warn';
+  }
+  if (el('gpuGoalDesc')) el('gpuGoalDesc').textContent = gpuState.stockZero ? 'Stock 0 preview — factory V/F curve' : (gpuGoalDescMap[gpuState.goal] || '');
+
+  ['SweetSpot', 'Quiet', 'MaxFps'].forEach(k => { const b = el('gpuGoal' + k); if (b) b.classList.toggle('active', gpuState.goal === k); });
+  if (el('gpuMargin0')) el('gpuMargin0').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === 0);
+  if (el('gpuMargin15')) el('gpuMargin15').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -15);
+  if (el('gpuMargin30')) el('gpuMargin30').classList.toggle('active', !gpuState.stockZero && gpuState.safetyMargin === -30);
+  if (el('gpuMarginStock')) el('gpuMarginStock').classList.toggle('active', gpuState.stockZero);
+  ['Quick', 'Standard', 'Overnight'].forEach(k => { const b = el('gpuProf' + k); if (b) b.classList.toggle('active', gpuState.profile === k); });
+
+  for (let i = 0; i < 5; i++) {
+    const ch = el('gpuPhase' + i);
+    if (!ch) continue;
+    ch.className = 'gpu-phase-chip' + (isDone || (isRun && i < (disc.phaseIndex || 0)) ? ' done' : (isRun && i === (disc.phaseIndex || 0) ? ' active' : ''));
+  }
+  if (el('gpuProgFill')) el('gpuProgFill').style.width = `${isDone ? 100 : Math.max(0, Math.min(100, disc.percentComplete || 0))}%`;
+  if (el('gpuStageLabel')) el('gpuStageLabel').textContent = disc.stageLabel || 'Ready — select goal preset and click Start GPU Finder.';
+
+  const startBtn = el('gpuStartStopBtn');
+  if (startBtn) {
+    startBtn.textContent = isRun ? 'Stop GPU Finder' : 'Start GPU Finder';
+    startBtn.className = isRun ? 'btn danger' : 'btn primary';
+    startBtn.disabled = !isRun && (!caps.vfUndervoltSupported || !canMut);
+  }
+  if (el('gpuLogBox') && Array.isArray(disc.steps) && disc.steps.length > 0) {
+    el('gpuLogBox').innerHTML = disc.steps.slice(-6).map(s => `<div>[P${s.phaseIndex} ${esc(s.outcome || '')}] ${esc(s.detail || '')}</div>`).join('');
+  }
+
+  if (el('gpuValCore')) el('gpuValCore').textContent = coreVal >= 0 ? `+${coreVal} MHz` : `${coreVal} MHz`;
+  if (el('gpuValCap')) el('gpuValCap').textContent = capVal ? `${capVal} MHz` : 'Unlocked';
+  if (el('gpuValMem')) el('gpuValMem').textContent = memVal >= 0 ? `+${memVal} MHz` : `${memVal} MHz`;
+  if (el('gpuValPower')) el('gpuValPower').textContent = `${Math.round(pwrVal)} W`;
+  if (el('gpuSavedCountBadge')) el('gpuSavedCountBadge').textContent = `${profs.length} saved`;
+
+  if (el('gpuAbSummary') && disc.baseline && disc.baseline.coreClockMhz && disc.tuned && disc.tuned.coreClockMhz) {
+    const b = disc.baseline, t = disc.tuned, dl = disc.delta || {};
+    el('gpuAbSummary').innerHTML =
+      `<div>STOCK: ${b.coreClockMhz} MHz · ${Math.round(b.voltageMv || 0)} mV · ${Math.round(b.powerWatts || 0)} W · ${Math.round(b.tempC || 0)}°C</div>` +
+      `<div>TUNED: ${t.coreClockMhz} MHz · ${Math.round(t.voltageMv || 0)} mV · ${Math.round(t.powerWatts || 0)} W · ${Math.round(t.tempC || 0)}°C</div>` +
+      `<div style="color:var(--green);font-weight:800;">DELTA: ${dl.voltageDeltaMv > 0 ? '+' : ''}${Math.round(dl.voltageDeltaMv || 0)} mV · ${dl.powerDeltaWatts > 0 ? '+' : ''}${Math.round(dl.powerDeltaWatts || 0)} W (${Math.round(dl.powerDeltaPct || 0)}%) · ${(100 + (dl.perfDeltaPct || 0)).toFixed(1)}% Perf</div>`;
+  }
+
+  const stBtn = el('gpuStartupBtn');
+  if (stBtn) {
+    const on = !!boot.enabled;
+    stBtn.textContent = on ? 'Apply GPU on Startup: ON' : 'Apply GPU on Startup: OFF';
+    stBtn.className = on ? 'btn primary' : 'btn';
+    stBtn.disabled = isRun || !canMut || !caps.vfUndervoltSupported;
+  }
+  if (el('gpuApplyBtn')) el('gpuApplyBtn').disabled = isRun || !canMut || !caps.vfUndervoltSupported;
+  if (el('gpuSaveBtn')) el('gpuSaveBtn').disabled = isRun || !canMut || !caps.detected;
+  if (el('gpuResetBtn')) el('gpuResetBtn').disabled = isRun || !canMut || !caps.detected;
+}
+
+async function postGpuApi(path, payload) {
+  const statusEl = document.getElementById('gpuFooterStatus');
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Undervolty-UI': '1' },
+      body: JSON.stringify(payload || {})
+    });
+    const d = await r.json();
+    if (statusEl) statusEl.textContent = d.message || d.error || (r.ok ? 'Done.' : 'Failed.');
+    await loadGpuStatus();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'Request failed: ' + (err && err.message ? err.message : err);
+  }
+}
+
+function onGpuStartStop() {
+  const isRun = gpuState.latest && gpuState.latest.discovery && (gpuState.latest.discovery.status || '').toUpperCase() === 'RUNNING';
+  if (isRun) return postGpuApi('/api/gpu/stop', {});
+  return postGpuApi('/api/gpu/start', { goal: gpuState.goal, profile: gpuState.profile, safetyMarginCoreMhz: gpuState.safetyMargin });
+}
+
+function onGpuApply() {
+  if (gpuState.stockZero) return onGpuReset();
+  return postGpuApi('/api/gpu/apply', { coreClockOffsetMhz: gpuState.core, maxLockedClockMhz: gpuState.cap || 0, memClockOffsetMhz: gpuState.mem, powerLimitWatts: gpuState.power });
+}
+
+function onGpuReset() {
+  gpuState.stockZero = false;
+  gpuState.manualEdited = true;
+  gpuState.core = 0; gpuState.cap = null; gpuState.mem = 0;
+  return postGpuApi('/api/gpu/reset', {});
+}
+
+function onGpuSave() {
+  return postGpuApi('/api/gpu/save', { coreClockOffsetMhz: gpuState.core, maxLockedClockMhz: gpuState.cap || 0, memClockOffsetMhz: gpuState.mem, powerLimitWatts: gpuState.power, goalPreset: gpuState.goal, safetyMarginCoreMhz: gpuState.safetyMargin });
+}
+
+function onGpuStartupToggle() {
+  const on = !!(gpuState.latest && gpuState.latest.bootStartup && gpuState.latest.bootStartup.enabled);
+  return postGpuApi('/api/gpu/startup', { enable: !on, coreClockOffsetMhz: gpuState.core, maxLockedClockMhz: gpuState.cap || 0, memClockOffsetMhz: gpuState.mem, powerLimitWatts: gpuState.power, goalPreset: gpuState.goal });
 }
 
 function onViewTabClick(ev, viewName) {
@@ -6054,7 +6687,7 @@ async function refreshAll(isManual) {
   }
   const runPromise = (async () => {
     try {
-      const [stRes] = await Promise.allSettled([loadStatus(), loadTelemetry(), loadEvents()]);
+      const [stRes] = await Promise.allSettled([loadStatus(), loadTelemetry(), loadEvents(), activeView === 'gpu' ? loadGpuStatus() : Promise.resolve()]);
       if (stRes.status !== 'fulfilled') throw stRes.reason || new Error('Status fetch failed');
       lastPullOkMs = Date.now();
       lastPullTimeStr = fmtLocalTime(new Date(lastPullOkMs).toISOString());
@@ -6093,7 +6726,7 @@ async function refreshAll(isManual) {
     const params = new URLSearchParams(window.location.search || '');
     const initFromDom = document.body ? document.body.getAttribute('data-initial-view') : '';
     const v = (params.get('view') || initFromDom || 'dashboard').toLowerCase();
-    setActiveView(v === 'bios' ? 'bios' : 'dashboard', false);
+    setActiveView(v === 'bios' ? 'bios' : (v === 'gpu' ? 'gpu' : 'dashboard'), false);
     const bpView = document.getElementById('biosPocketView');
     if (bpView) {
       const initMode = bpView.getAttribute('data-bp-mode');
@@ -6170,6 +6803,9 @@ function Invoke-HandleRequest {
             if ($viewParam -ieq 'bios') {
                 $biosSnap = Get-StatusApiPayload
                 $htmlBody = Format-BiosPocketHtml -BaseHtml $script:SpaHtml -StatusPayload $biosSnap
+            }
+            elseif ($viewParam -ieq 'gpu') {
+                $htmlBody = $script:SpaHtml.Replace('data-initial-view="dashboard"', 'data-initial-view="gpu"')
             }
             Send-HttpResponse -Response $res -StatusCode 200 -ContentType 'text/html; charset=utf-8' -Body $htmlBody
             return
@@ -6328,6 +6964,27 @@ function Invoke-HandleRequest {
             }
             $result = Invoke-StopApi
             Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 6 -Compress)
+            return
+        }
+        if ($method -eq 'GET' -and $path -eq '/api/gpu/status') {
+            $payload = Get-GpuStatusApiPayload -IsLoopback (Test-IsLoopbackClient -Request $req)
+            Send-HttpResponse -Response $res -StatusCode 200 -Body ($payload | ConvertTo-Json -Depth 10 -Compress)
+            return
+        }
+        if ($method -eq 'POST' -and $path -match '^/api/gpu/(start|stop|apply|reset|save|startup)$') {
+            $gpuAct = $Matches[1]
+            if ($gpuAct -ne 'stop' -and (-not (Test-IsLoopbackClient -Request $req))) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'GPU tuning changes are restricted to the host PC.' } | ConvertTo-Json -Compress)
+                return
+            }
+            if (-not (Test-PostCsrfSafe -Request $req)) {
+                Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'Forbidden cross-origin or unauthenticated POST request.' } | ConvertTo-Json -Compress)
+                return
+            }
+            $sr = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+            $bodyText = try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $result = Invoke-GpuActionApi -Action $gpuAct -BodyText $bodyText
+            Send-HttpResponse -Response $res -StatusCode $result.StatusCode -Body ($result.Payload | ConvertTo-Json -Depth 8 -Compress)
             return
         }
 
@@ -6847,6 +7504,33 @@ if ($SelfTest) {
             $csvTail = Read-TailLinesShared -Path $bigCsvFile -MaxLines 5 -TailBytes 4096 -IncludeHeaderLine
             if ($csvTail.Header -ne 'TimestampUtc,TctlC,EffectiveMhz,ReportedMhz' -or $csvTail.Lines.Count -ne 5 -or $csvTail.Lines[0] -notmatch ',396\.0,' -or $csvTail.Lines[4] -notmatch ',400\.0,') {
                 throw "SelfTest Read-TailLinesShared (telemetry) expected header + rows 396..400, got hdr='$($csvTail.Header)' count=$($csvTail.Lines.Count)"
+            }
+
+            # GPU Control Center API & Security SelfTests (read-only + isolated temp dir — zero live GPU clock mutations)
+            $rGpuView = & $invokeTest 'GET' '/?view=gpu'
+            if ($rGpuView.StatusCode -ne 200 -or $rGpuView.Body -notmatch 'data-initial-view="gpu"' -or $rGpuView.Body -notmatch 'id="gpuView"') {
+                throw "SelfTest GET /?view=gpu failed (HTTP $($rGpuView.StatusCode))"
+            }
+            $rGpuSt = & $invokeTest 'GET' '/api/gpu/status'
+            $jGpuSt = $rGpuSt.Body | ConvertFrom-Json
+            if ($rGpuSt.StatusCode -ne 200 -or (-not (Get-Prop $jGpuSt 'ok' $false)) -or $null -eq (Get-Prop $jGpuSt 'capabilities' $null)) {
+                throw "SelfTest GET /api/gpu/status failed (HTTP $($rGpuSt.StatusCode))"
+            }
+            $rGpuNoCsrf = & $invokeTest 'POST' '/api/gpu/start' '{"goal":"SweetSpot","profile":"Quick"}' @{}
+            if ($rGpuNoCsrf.StatusCode -ne 403) {
+                throw "SelfTest POST /api/gpu/start without CSRF expected HTTP 403, got $($rGpuNoCsrf.StatusCode)"
+            }
+            $rGpuBadGoal = & $invokeTest 'POST' '/api/gpu/start' '{"goal":"BogusGoal","profile":"Quick"}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rGpuBadGoal.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/start invalid goal expected HTTP 400, got $($rGpuBadGoal.StatusCode)"
+            }
+            $rGpuBadApply = & $invokeTest 'POST' '/api/gpu/apply' '{"coreClockOffsetMhz":9999}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rGpuBadApply.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/apply out-of-range expected HTTP 400, got $($rGpuBadApply.StatusCode)"
+            }
+            $rGpuStop = & $invokeTest 'POST' '/api/gpu/stop' '{}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rGpuStop.StatusCode -ne 200 -or (-not (Test-Path (Join-Path $cfg.Paths.StateDir 'gpu_stop.flag')))) {
+                throw "SelfTest POST /api/gpu/stop failed to write gpu_stop.flag (HTTP $($rGpuStop.StatusCode))"
             }
         }
         finally {

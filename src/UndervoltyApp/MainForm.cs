@@ -82,6 +82,7 @@ namespace Undervolty.App
         private PillButton _btnWizardSkip;
         private PillButton _tabBtn0;
         private PillButton _tabBtn1;
+        private PillButton _tabBtnGpu;
         private PillButton _tabBtn2;
         private PillButton _tabBtn3;
         private PillButton _btnQuickWeb;
@@ -130,6 +131,7 @@ namespace Undervolty.App
         private DoubleBufferedPanel _tab1Panel;
         private DoubleBufferedPanel _tab2Panel;
         private DoubleBufferedPanel _tab3Panel;
+        private GpuTabControl _tabGpuPanel;
 
         // Tab 0 controls
         private HeroMetricCard _heroCoAvg;
@@ -291,6 +293,26 @@ namespace Undervolty.App
         internal Am5UnlocksControl Am5UnlocksForTest
         {
             get { return _am5UnlocksControl; }
+        }
+
+        internal GpuTabControl GpuTabForTest
+        {
+            get { return _tabGpuPanel; }
+        }
+
+        internal Rectangle[] NavTabBoundsInVisualOrderForTest
+        {
+            get
+            {
+                return new Rectangle[]
+                {
+                    _tabBtn0 != null ? _tabBtn0.Bounds : Rectangle.Empty,
+                    _tabBtn1 != null ? _tabBtn1.Bounds : Rectangle.Empty,
+                    _tabBtnGpu != null ? _tabBtnGpu.Bounds : Rectangle.Empty,
+                    _tabBtn2 != null ? _tabBtn2.Bounds : Rectangle.Empty,
+                    _tabBtn3 != null ? _tabBtn3.Bounds : Rectangle.Empty
+                };
+            }
         }
 
         public bool IsResumeInterruptedSelected
@@ -705,6 +727,7 @@ namespace Undervolty.App
 
             if (_tabBtn0 != null) _tabBtn0.Selected = false;
             if (_tabBtn1 != null) _tabBtn1.Selected = false;
+            if (_tabBtnGpu != null) _tabBtnGpu.Selected = false;
             if (_tabBtn2 != null) _tabBtn2.Selected = false;
             if (_tabBtn3 != null) _tabBtn3.Selected = false;
             if (_btnSetupGuide != null) _btnSetupGuide.Selected = true;
@@ -726,6 +749,7 @@ namespace Undervolty.App
 
             if (_tabBtn0 != null) _tabBtn0.Visible = !wiz;
             if (_tabBtn1 != null) _tabBtn1.Visible = !wiz;
+            if (_tabBtnGpu != null) _tabBtnGpu.Visible = !wiz;
             if (_tabBtn2 != null) _tabBtn2.Visible = !wiz;
             if (_tabBtn3 != null) _tabBtn3.Visible = !wiz;
             if (_lblNavContext != null) _lblNavContext.Visible = (!wiz && expert);
@@ -740,6 +764,7 @@ namespace Undervolty.App
                 if (_tab1Panel != null) _tab1Panel.Visible = false;
                 if (_tab2Panel != null) _tab2Panel.Visible = false;
                 if (_tab3Panel != null) _tab3Panel.Visible = false;
+                if (_tabGpuPanel != null) _tabGpuPanel.Visible = false;
 
                 if (_rootPanel != null && _rootPanel.Height != 720)
                 {
@@ -766,6 +791,7 @@ namespace Undervolty.App
                 if (_tab1Panel != null) _tab1Panel.Visible = (_activeTab == 1);
                 if (_tab2Panel != null) _tab2Panel.Visible = (_activeTab == 2);
                 if (_tab3Panel != null) _tab3Panel.Visible = (_activeTab == 3);
+                if (_tabGpuPanel != null) _tabGpuPanel.Visible = (_activeTab == 4);
             }
         }
 
@@ -1315,7 +1341,7 @@ namespace Undervolty.App
         public void SelectTab(int tabIndex)
         {
             if (tabIndex < 0) tabIndex = 0;
-            if (tabIndex > 3) tabIndex = 3;
+            if (tabIndex > 4) tabIndex = 4;
             _activeTab = tabIndex;
             _isGuidedSetupVisible = false;
 
@@ -1323,12 +1349,17 @@ namespace Undervolty.App
 
             _tabBtn0.Selected = (_activeTab == 0);
             _tabBtn1.Selected = (_activeTab == 1);
+            if (_tabBtnGpu != null) _tabBtnGpu.Selected = (_activeTab == 4);
             _tabBtn2.Selected = (_activeTab == 2);
             _tabBtn3.Selected = (_activeTab == 3);
             UpdateTab3NavButtonAttention();
 
             SyncChromeForWizardMode();
             UpdateTransientBannerLayout();
+            if (_activeTab == 4 && _tabGpuPanel != null)
+            {
+                _tabGpuPanel.RefreshFromDiskAndHardwareAsync(!_allowSampleFallback);
+            }
             if (_headerPanel != null) _headerPanel.Invalidate();
             MaybeEnsureLanDashboardForTab1();
         }
@@ -1718,13 +1749,15 @@ namespace Undervolty.App
             };
             _headerPanel.Controls.Add(_btnWizardSkip);
 
-            // 2. Segmented Tab Bar (74..112) — 4 crisp human tabs + context + Web Charts
-            _tabBtn0 = CreateNavTab("My Curve", 20, 74, 110, 0);
-            _tabBtn1 = CreateNavTab("Tune", 138, 74, 90, 1);
-            _tabBtn2 = CreateNavTab("Profiles", 236, 74, 102, 2);
-            _tabBtn3 = CreateNavTab("BIOS & Unlocks", 346, 74, 146, 3);
+            // 2. Segmented Tab Bar (74..112) — 5 crisp human tabs (My Curve | Tune | GPU | Profiles | BIOS & Unlocks) + context + Web Charts
+            _tabBtn0 = CreateNavTab("My Curve", 20, 74, 100, 0);
+            _tabBtn1 = CreateNavTab("Tune", 128, 74, 74, 1);
+            _tabBtnGpu = CreateNavTab("GPU", 210, 74, 72, 4);
+            _tabBtn2 = CreateNavTab("Profiles", 290, 74, 90, 2);
+            _tabBtn3 = CreateNavTab("BIOS & Unlocks", 388, 74, 146, 3);
             _rootPanel.Controls.Add(_tabBtn0);
             _rootPanel.Controls.Add(_tabBtn1);
+            _rootPanel.Controls.Add(_tabBtnGpu);
             _rootPanel.Controls.Add(_tabBtn2);
             _rootPanel.Controls.Add(_tabBtn3);
 
@@ -1734,8 +1767,8 @@ namespace Undervolty.App
             _lblNavContext.Font = _smallFont;
             _lblNavContext.ForeColor = DarkTheme.TextSecondary;
             _lblNavContext.TextAlign = ContentAlignment.MiddleRight;
-            _lblNavContext.Location = new Point(514, 78);
-            _lblNavContext.Size = new Size(402, 30);
+            _lblNavContext.Location = new Point(558, 78);
+            _lblNavContext.Size = new Size(358, 30);
             _rootPanel.Controls.Add(_lblNavContext);
 
             _btnQuickWeb = new PillButton();
@@ -1871,6 +1904,12 @@ namespace Undervolty.App
             _tab3Panel.Visible = false;
             _tab3Panel.Paint += PaintTab3Panel;
             _rootPanel.Controls.Add(_tab3Panel);
+
+            _tabGpuPanel = new GpuTabControl(_repoRoot, _stateDirOverride, _allowSampleFallback);
+            _tabGpuPanel.Location = new Point(20, 122);
+            _tabGpuPanel.Size = new Size(1040, 582);
+            _tabGpuPanel.Visible = false;
+            _rootPanel.Controls.Add(_tabGpuPanel);
 
             BuildOnboardingPanel();
             BuildTab0();
@@ -6306,6 +6345,14 @@ namespace Undervolty.App
             }
 
             BindSnapshotToUi();
+            if (_tabGpuPanel != null && _snapshot != null)
+            {
+                _tabGpuPanel.SetDataDirs(_snapshot.StateDir, _snapshot.ProfilesDir, _snapshot.LogsDir);
+                if (_activeTab == 4 || resetPendingEdits)
+                {
+                    _tabGpuPanel.RefreshFromDiskAndHardwareAsync(_activeTab == 4 && !_allowSampleFallback);
+                }
+            }
             TriggerUsbDriveScanAsync();
             TryAutoSyncLoadedStateSiliconLotteryAsync();
 
@@ -9309,6 +9356,7 @@ namespace Undervolty.App
                 _tab1Panel.Location = new Point(20, tabY);
                 _tab2Panel.Location = new Point(20, tabY);
                 _tab3Panel.Location = new Point(20, tabY);
+                if (_tabGpuPanel != null) _tabGpuPanel.Location = new Point(20, tabY);
             }
             if (sizeChanged)
             {

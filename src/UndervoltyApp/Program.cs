@@ -29,6 +29,12 @@ namespace Undervolty.App
                         return StateService.RunSilentLogonCheck(StateService.ResolveRepoRoot());
                     }
                 }
+
+                int gpuCliExit;
+                if (GpuCliRunner.TryHandleCli(args, out gpuCliExit))
+                {
+                    return gpuCliExit;
+                }
             }
 
             NativeMethods.EnablePerMonitorV2Dpi();
@@ -73,10 +79,15 @@ namespace Undervolty.App
                 }
                 else if (string.Equals(a, "--tab", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
+                    string tabArg = args[++i] ?? string.Empty;
                     int parsedTab;
-                    if (int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTab))
+                    if (string.Equals(tabArg, "gpu", StringComparison.OrdinalIgnoreCase))
                     {
-                        requestedTab = Math.Max(0, Math.Min(3, parsedTab));
+                        requestedTab = 4;
+                    }
+                    else if (int.TryParse(tabArg, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedTab))
+                    {
+                        requestedTab = Math.Max(0, Math.Min(4, parsedTab));
                     }
                 }
                 else if (string.Equals(a, "--state-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)

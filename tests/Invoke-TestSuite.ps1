@@ -5619,6 +5619,31 @@ return [PSCustomObject]@{ Res = `$resBis; Probes = `$script:BisectProbes.ToArray
         ($null -eq $capMedRes.Phase5UnattributedFailCeiling) -and $capMedRes.EffectiveMaxNegMed -eq -10 -and
         ($null -eq $capMedAttr.Phase5UnattributedFailCeiling) -and $capMedAttr.EffectiveMaxNegMed -eq -10
     ) "USB Parity #5: Get-CurveShaperPerCoreCeilingCap folds unattributed Phase 5 ceiling into EffectiveMaxNegMed (-37->-6, -32->0) while keeping attributed/bisect-resolved crashes governed by absEffectiveCoCapMed (-10)"
+
+    # 23. Automated Windows GPU Undervolt Finder cross-ecosystem E2E (isolated temp dir, simulated — zero live GPU mutations)
+    . (Join-Path $repoRoot 'scripts\lib\GpuTuner.ps1')
+    $gpuIsoRoot = Join-Path $simV330Root 'gpu_e2e_iso'
+    $gpuFinderScript = Join-Path $repoRoot 'scripts\Start-GpuUndervoltFinder.ps1'
+    $gpuSimRaw = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $gpuFinderScript -Goal SweetSpot -Profile Standard -Simulate -RuntimeRootOverride $gpuIsoRoot | Out-String).Trim()
+    $gpuSimExit = $LASTEXITCODE
+    $gpuSimObj = $gpuSimRaw | ConvertFrom-Json
+    $gpuIsoCfg = Get-UndervoltConfig -RuntimeRootOverride $gpuIsoRoot
+    $gpuDiscState = Get-GpuDiscoveryState -Config $gpuIsoCfg
+    $gpuSavedList = @(Get-SavedGpuProfiles -Config $gpuIsoCfg)
+    $gpuDryPlan = if ($gpuSavedList.Count -gt 0) { Apply-GpuUndervoltProfile -Profile $gpuSavedList[0].filePath } else { $null }
+    $gpuReadOnlyCaps = Get-GpuCapabilities
+    Assert-True (
+        $gpuSimExit -eq 0 -and
+        [bool]$gpuSimObj.ok -and
+        $gpuSimObj.status -eq 'COMPLETED' -and
+        [int]$gpuSimObj.coreOffsetMhz -eq 255 -and
+        [int]$gpuSimObj.memOffsetMhz -eq 1500 -and
+        $gpuDiscState['status'] -eq 'COMPLETED' -and
+        $gpuSavedList.Count -eq 1 -and
+        $null -ne $gpuDryPlan -and $gpuDryPlan.DryRun -and (-not $gpuDryPlan.Applied) -and
+        [int]$gpuReadOnlyCaps.nvmlClockOffsetV1Size -eq 24 -and
+        $gpuReadOnlyCaps.nvmlClockOffsetV1Version -eq '0x01000018'
+    ) "Automated Windows GPU Finder E2E: Start-GpuUndervoltFinder.ps1 -Simulate completes 5 phases (+255 MHz core, +1500 MHz mem), saves schemaVersion=1 .uvgpu.json readable by GpuTuner.ps1 dry-run, and NVML v1 struct ABI is 24 bytes / 0x01000018"
 }
 finally {
     Remove-Item -Path $simV330Root -Recurse -Force -ErrorAction SilentlyContinue

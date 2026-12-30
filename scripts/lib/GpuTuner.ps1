@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 Set-StrictMode -Version Latest
 
 <#
@@ -111,9 +111,28 @@ namespace Undervolty.Gpu
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int NvmlDeviceResetFn(IntPtr device);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr NvapiQueryInterfaceFn(uint id);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int NvapiNoArgFn();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int NvapiEnumPhysicalGpusFn([Out] IntPtr[] handles, out uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int NvapiGetBusIdFn(IntPtr hGpu, out uint busId);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int NvapiGetCoreVoltageFn(IntPtr hGpu, byte[] buf);
+
         private static readonly object SyncLock = new object();
         private static IntPtr _libHandle = IntPtr.Zero;
         private static string _loadedPath = string.Empty;
+        private static IntPtr _nvapiHandle = IntPtr.Zero;
+        private static NvapiQueryInterfaceFn _nvapiQuery = null;
+        private static bool _nvapiInited = false;
+        private static bool _nvapiAttempted = false;
 
         public static int StructSizeBytes
         {
@@ -345,6 +364,96 @@ namespace Undervolty.Gpu
             NvmlDeviceSetUintFn fn = Resolve<NvmlDeviceSetUintFn>("nvmlDeviceSetPowerManagementLimit");
             return fn != null ? fn(device, limitMw) : 3;
         }
+
+        public static int GetPerformanceState(IntPtr device, out uint pstate)
+        {
+            pstate = 0;
+            NvmlDeviceGetUintFn fn = Resolve<NvmlDeviceGetUintFn>("nvmlDeviceGetPerformanceState");
+            return fn != null ? fn(device, out pstate) : -1;
+        }
+
+        public static int GetFanSpeed(IntPtr device, out uint fanPct)
+        {
+            fanPct = 0;
+            NvmlDeviceGetUintFn fn = Resolve<NvmlDeviceGetUintFn>("nvmlDeviceGetFanSpeed");
+            return fn != null ? fn(device, out fanPct) : -1;
+        }
+
+        public static bool TryGetNvapiCoreVoltageUv(int matchBus, int fallbackIndex, out int voltageUv)
+        {
+            voltageUv = 0;
+            try
+            {
+                lock (SyncLock)
+                {
+                    if (!_nvapiInited && !_nvapiAttempted)
+                    {
+                        _nvapiAttempted = true;
+                        string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                        _nvapiHandle = LoadLibraryW(System.IO.Path.Combine(sysDir, "nvapi64.dll"));
+                        if (_nvapiHandle == IntPtr.Zero) _nvapiHandle = LoadLibraryW("nvapi64.dll");
+                        if (_nvapiHandle != IntPtr.Zero)
+                        {
+                            IntPtr pQi = GetProcAddress(_nvapiHandle, "nvapi_QueryInterface");
+                            if (pQi != IntPtr.Zero)
+                            {
+                                _nvapiQuery = Marshal.GetDelegateForFunctionPointer(pQi, typeof(NvapiQueryInterfaceFn)) as NvapiQueryInterfaceFn;
+                                if (_nvapiQuery != null)
+                                {
+                                    IntPtr pInit = _nvapiQuery(0x0150E828u);
+                                    if (pInit != IntPtr.Zero)
+                                    {
+                                        NvapiNoArgFn initFn = Marshal.GetDelegateForFunctionPointer(pInit, typeof(NvapiNoArgFn)) as NvapiNoArgFn;
+                                        if (initFn != null && initFn() == 0) _nvapiInited = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!_nvapiInited || _nvapiQuery == null) return false;
+                IntPtr pEnum = _nvapiQuery(0xE5AC921Fu);
+                IntPtr pVolt = _nvapiQuery(0x465F9BCFu);
+                if (pEnum == IntPtr.Zero || pVolt == IntPtr.Zero) return false;
+                NvapiEnumPhysicalGpusFn enumFn = Marshal.GetDelegateForFunctionPointer(pEnum, typeof(NvapiEnumPhysicalGpusFn)) as NvapiEnumPhysicalGpusFn;
+                NvapiGetCoreVoltageFn voltFn = Marshal.GetDelegateForFunctionPointer(pVolt, typeof(NvapiGetCoreVoltageFn)) as NvapiGetCoreVoltageFn;
+                if (enumFn == null || voltFn == null) return false;
+                IntPtr[] handles = new IntPtr[64];
+                uint cnt = 0;
+                if (enumFn(handles, out cnt) != 0 || cnt == 0) return false;
+                IntPtr target = IntPtr.Zero;
+                if (matchBus >= 0)
+                {
+                    IntPtr pBus = _nvapiQuery(0x1BE0B8E5u);
+                    NvapiGetBusIdFn busFn = pBus != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(pBus, typeof(NvapiGetBusIdFn)) as NvapiGetBusIdFn : null;
+                    if (busFn != null)
+                    {
+                        for (uint i = 0; i < cnt && i < 64; i++)
+                        {
+                            uint b;
+                            if (busFn(handles[i], out b) == 0 && (int)b == matchBus) { target = handles[i]; break; }
+                        }
+                    }
+                }
+                if (target == IntPtr.Zero)
+                {
+                    int idx = Math.Max(0, Math.Min((int)cnt - 1, fallbackIndex));
+                    target = handles[idx];
+                }
+                byte[] buf = new byte[76];
+                byte[] ver = BitConverter.GetBytes((1u << 16) | 76u);
+                Buffer.BlockCopy(ver, 0, buf, 0, 4);
+                if (voltFn(target, buf) != 0) return false;
+                uint uv = BitConverter.ToUInt32(buf, 40);
+                if (uv == 0 || uv > 2500000u) return false;
+                voltageUv = (int)uv;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 }
 '@
@@ -482,6 +591,11 @@ function Get-GpuCapabilities {
         pciBusId                  = ''
         driverVersion             = ''
         nvmlAvailable             = [Undervolty.Gpu.NvmlNative]::IsAvailable()
+        nvapiVoltageSupported     = $false
+        coreVoltageUv             = $null
+        coreVoltageMv             = $null
+        performanceState          = $null
+        fanSpeedPct               = $null
         nvmlClockOffsetV1Size     = [Undervolty.Gpu.NvmlNative]::StructSizeBytes
         nvmlClockOffsetV1Version  = ('0x{0:X8}' -f [Undervolty.Gpu.NvmlNative]::ClockOffsetV1Version)
         nvmlClockOffsetV1Supported = $false
@@ -558,11 +672,28 @@ function Get-GpuCapabilities {
         }
 
         $pci = [Undervolty.Gpu.NvmlPciInfoV3]::new()
+        $matchBus = -1
         if ([Undervolty.Gpu.NvmlNative]::GetPciInfo($dev, [ref]$pci) -eq 0) {
             $hexPci = ('0x{0:X8}' -f $pci.PciDeviceId)
             $result.pciDeviceId = $hexPci
             $result.pciVendorDevice = Normalize-GpuPciId -PciDeviceId $hexPci
             $result.pciBusId = if (-not [string]::IsNullOrWhiteSpace($pci.BusId)) { $pci.BusId.Trim() } else { [string]$pci.BusIdLegacy }
+            $matchBus = [int]$pci.Bus
+        }
+
+        [int]$coreUv = 0
+        if ([Undervolty.Gpu.NvmlNative]::TryGetNvapiCoreVoltageUv($matchBus, $DeviceIndex, [ref]$coreUv)) {
+            $result.nvapiVoltageSupported = $true
+            $result.coreVoltageUv = $coreUv
+            $result.coreVoltageMv = [Math]::Round($coreUv / 1000.0, 1)
+        }
+        [uint32]$pstateVal = 0
+        if ([Undervolty.Gpu.NvmlNative]::GetPerformanceState($dev, [ref]$pstateVal) -eq 0) {
+            $result.performanceState = [int]$pstateVal
+        }
+        [uint32]$fanVal = 0
+        if ([Undervolty.Gpu.NvmlNative]::GetFanSpeed($dev, [ref]$fanVal) -eq 0) {
+            $result.fanSpeedPct = [int]$fanVal
         }
 
         [uint32]$curCore = 0
@@ -681,6 +812,9 @@ function Export-GpuProfile {
         [Nullable[double]]$PowerLimitPct = $null,
         [string]$Method = '',
         [string]$SourcePlatform = 'Undervolty-Windows',
+        [string]$GoalPreset = 'SweetSpot',
+        [int]$SafetyMarginCoreMhz = -15,
+        [int]$SafetyMarginMemMhz = -250,
         [string]$Notes = '',
         $Capabilities = $null,
         $Baseline = $null,
@@ -739,18 +873,21 @@ function Export-GpuProfile {
         id                 = $slug
         name               = ConvertTo-SafeGpuString -Text $Name -MaxLength 96
         savedUtc           = [DateTime]::UtcNow.ToString('O')
-        sourcePlatform     = ConvertTo-SafeGpuString -Text $SourcePlatform -MaxLength 48
-        gpuVendor          = if ($null -ne $caps -and $caps.gpuVendor) { ConvertTo-SafeGpuString -Text ([string]$caps.gpuVendor) -MaxLength 32 } else { 'Unknown' }
-        gpuName            = if ($null -ne $caps -and $caps.gpuName) { ConvertTo-SafeGpuString -Text ([string]$caps.gpuName) -MaxLength 120 } else { '' }
-        pciDeviceId        = if ($null -ne $caps -and $caps.pciDeviceId) { ConvertTo-SafeGpuString -Text ([string]$caps.pciDeviceId) -MaxLength 32 } else { '' }
-        driverVersion      = if ($null -ne $caps -and $caps.driverVersion) { ConvertTo-SafeGpuString -Text ([string]$caps.driverVersion) -MaxLength 48 } else { '' }
-        method             = $resolvedMethod
-        coreClockOffsetMhz = [int]$CoreClockOffsetMhz
-        maxLockedClockMhz  = $MaxLockedClockMhz
-        targetVoltageMv    = $TargetVoltageMv
-        memClockOffsetMhz  = [int]$MemClockOffsetMhz
-        powerLimitWatts    = $resolvedPwrW
-        powerLimitPct      = $resolvedPwrPct
+        sourcePlatform      = ConvertTo-SafeGpuString -Text $SourcePlatform -MaxLength 48
+        goalPreset          = ConvertTo-SafeGpuString -Text $GoalPreset -MaxLength 32
+        gpuVendor           = if ($null -ne $caps -and $caps.gpuVendor) { ConvertTo-SafeGpuString -Text ([string]$caps.gpuVendor) -MaxLength 32 } else { 'Unknown' }
+        gpuName             = if ($null -ne $caps -and $caps.gpuName) { ConvertTo-SafeGpuString -Text ([string]$caps.gpuName) -MaxLength 120 } else { '' }
+        pciDeviceId         = if ($null -ne $caps -and $caps.pciDeviceId) { ConvertTo-SafeGpuString -Text ([string]$caps.pciDeviceId) -MaxLength 32 } else { '' }
+        driverVersion       = if ($null -ne $caps -and $caps.driverVersion) { ConvertTo-SafeGpuString -Text ([string]$caps.driverVersion) -MaxLength 48 } else { '' }
+        method              = $resolvedMethod
+        coreClockOffsetMhz  = [int]$CoreClockOffsetMhz
+        maxLockedClockMhz   = $MaxLockedClockMhz
+        targetVoltageMv     = $TargetVoltageMv
+        memClockOffsetMhz   = [int]$MemClockOffsetMhz
+        powerLimitWatts     = $resolvedPwrW
+        powerLimitPct       = $resolvedPwrPct
+        safetyMarginCoreMhz = [int]$SafetyMarginCoreMhz
+        safetyMarginMemMhz  = [int]$SafetyMarginMemMhz
         capabilities       = $capSummary
         baseline           = $baseObj
         tuned              = if ($null -ne $Tuned) { $Tuned } else { [ordered]@{} }
@@ -1265,4 +1402,138 @@ function Apply-GpuUndervoltProfile {
             try { [void][Undervolty.Gpu.NvmlNative]::Shutdown() } catch {}
         }
     }
+}
+
+function Resolve-UndervoltyGpuExePath {
+    param([string]$RepoRoot = '')
+    $roots = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) { $roots.Add($RepoRoot) }
+    try {
+        $parentRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        if (-not ($roots -contains $parentRoot)) { $roots.Add($parentRoot) }
+    } catch {}
+    foreach ($r in $roots) {
+        foreach ($rel in @('bin\Undervolty\Undervolty.exe', 'src\UndervoltyApp\bin\Release\net48\Undervolty.exe')) {
+            $cand = Join-Path $r $rel
+            if (Test-Path -Path $cand -PathType Leaf) { return $cand }
+        }
+    }
+    return ''
+}
+
+function Read-GpuJsonShared {
+    param([Parameter(Mandatory)][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -Path $Path -PathType Leaf))) { return $null }
+    if (Get-Command Read-JsonShared -ErrorAction SilentlyContinue) {
+        return (Read-JsonShared -Path $Path -AsHashtable)
+    }
+    try {
+        $raw = Get-Content -Path $Path -Raw -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        return ($raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop)
+    } catch {
+        return $null
+    }
+}
+
+function Get-GpuDiscoveryState {
+    param(
+        $Config = $null,
+        [string]$StateDirOverride = ''
+    )
+    $stateDir = if (-not [string]::IsNullOrWhiteSpace($StateDirOverride)) {
+        $StateDirOverride
+    } elseif ($null -ne $Config -and $null -ne $Config.Paths -and (-not [string]::IsNullOrWhiteSpace([string]$Config.Paths.StateDir))) {
+        [string]$Config.Paths.StateDir
+    } else {
+        $dr = if (Get-Command Get-DataRoot -ErrorAction SilentlyContinue) { Get-DataRoot } else { Join-Path $env:LOCALAPPDATA 'Undervolty' }
+        Join-Path $dr 'state'
+    }
+    $path = Join-Path $stateDir 'gpu_state.json'
+    $st = Read-GpuJsonShared -Path $path
+    if ($null -eq $st) {
+        return [ordered]@{
+            schemaVersion       = 1
+            status              = 'IDLE'
+            isSimulated         = $false
+            goalPreset          = 'SweetSpot'
+            tuneProfile         = 'Standard'
+            phaseIndex          = 0
+            totalPhases         = 5
+            currentPhase        = 'Idle'
+            percentComplete     = 0.0
+            stageLabel          = 'Ready — select goal preset and click Start GPU Finder'
+            tdrRecoveryCount    = 0
+            safetyMarginCoreMhz = -15
+            safetyMarginMemMhz  = -250
+            baseline            = [ordered]@{}
+            tuned               = [ordered]@{}
+            discovered          = [ordered]@{ coreClockOffsetMhz = 0; maxLockedClockMhz = $null; memClockOffsetMhz = 0; powerLimitWatts = $null }
+            recommended         = [ordered]@{ coreClockOffsetMhz = 0; maxLockedClockMhz = $null; memClockOffsetMhz = 0; powerLimitWatts = $null }
+            delta               = [ordered]@{ voltageDeltaMv = 0.0; powerDeltaWatts = 0.0; powerDeltaPct = 0.0; tempDeltaC = 0.0; perfDeltaPct = 0.0; clockDeltaMhz = 0; vramBandwidthDeltaPct = 0.0 }
+            steps               = @()
+        }
+    }
+    # Reconcile dead worker PID cleanly
+    if (([string]$st['status']) -ieq 'RUNNING' -and (-not [bool]$st['isSimulated']) -and $null -ne $st['workerPid'] -and ([int]$st['workerPid'] -gt 0)) {
+        $alive = $null -ne (Get-Process -Id ([int]$st['workerPid']) -ErrorAction SilentlyContinue)
+        if (-not $alive) {
+            $st['status'] = 'STOPPED'
+            $st['stageLabel'] = 'Previous GPU discovery worker exited — GPU safe.'
+        }
+    }
+    return $st
+}
+
+function Get-GpuBootAutoApplyStatus {
+    param(
+        $Config = $null,
+        [string]$StateDirOverride = ''
+    )
+    $stateDir = if (-not [string]::IsNullOrWhiteSpace($StateDirOverride)) {
+        $StateDirOverride
+    } elseif ($null -ne $Config -and $null -ne $Config.Paths -and (-not [string]::IsNullOrWhiteSpace([string]$Config.Paths.StateDir))) {
+        [string]$Config.Paths.StateDir
+    } else {
+        $dr = if (Get-Command Get-DataRoot -ErrorAction SilentlyContinue) { Get-DataRoot } else { Join-Path $env:LOCALAPPDATA 'Undervolty' }
+        Join-Path $dr 'state'
+    }
+    $meta = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_boot_auto_apply.json')
+    $guard = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_precommit_guard.json')
+    if ($null -eq $meta) {
+        return [ordered]@{
+            exists             = $false
+            enabled            = $false
+            status             = 'NOT_INSTALLED'
+            profileName        = ''
+            goalPreset         = 'SweetSpot'
+            coreClockOffsetMhz = 0
+            maxLockedClockMhz  = $null
+            memClockOffsetMhz  = 0
+            powerLimitWatts    = $null
+            guardStatus        = if ($null -ne $guard) { [string]$guard['status'] } else { 'CLEAR' }
+            abortReason        = ''
+        }
+    }
+    $meta['exists'] = $true
+    $meta['guardStatus'] = if ($null -ne $guard) { [string]$guard['status'] } else { [string]($meta['lastGuardStatus'] ?? 'CLEAR') }
+    return $meta
+}
+
+function Get-SavedGpuProfiles {
+    param(
+        $Config = $null,
+        [string]$ProfilesDirOverride = ''
+    )
+    $dir = Get-GpuProfilesDirectory -Config $Config -ProfilesDirOverride $ProfilesDirOverride
+    if ([string]::IsNullOrWhiteSpace($dir) -or (-not (Test-Path -Path $dir -PathType Container))) { return @() }
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($f in @(Get-ChildItem -Path $dir -Filter '*.uvgpu.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)) {
+        $p = Read-GpuJsonShared -Path $f.FullName
+        if ($null -ne $p -and ([int]($p['schemaVersion'] ?? 0) -eq 1)) {
+            $p['filePath'] = $f.FullName
+            $items.Add($p)
+        }
+    }
+    return @($items)
 }

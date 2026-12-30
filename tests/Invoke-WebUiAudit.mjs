@@ -369,6 +369,70 @@ function makeFixtureDoctor() {
   };
 }
 
+function makeFixtureGpuStatus() {
+  return {
+    ok: true,
+    canMutate: true,
+    capabilities: {
+      ok: true,
+      detected: true,
+      gpuVendor: 'NVIDIA',
+      gpuName: 'NVIDIA GeForce RTX 5080',
+      pciDeviceId: '0x2C0210DE',
+      pciVendorDevice: '10DE:2C02',
+      driverVersion: '616.56',
+      nvmlClockOffsetV1Supported: true,
+      vfUndervoltSupported: true,
+      nvapiVoltageSupported: true,
+      method: 'nvml_clock_offset_v1_locked_cap',
+      currentCoreClockMhz: 2820,
+      maxCoreClockMhz: 3090,
+      currentMemClockMhz: 15001,
+      maxMemClockMhz: 15001,
+      coreVoltageMv: 918.0,
+      temperatureC: 58,
+      powerDrawWatts: 285.0,
+      powerLimitWatts: 360.0,
+      powerLimitDefaultW: 360.0,
+      powerLimitMinW: 250.0,
+      powerLimitMaxW: 400.0,
+      coreClockOffsetMhz: 255,
+      coreOffsetMinMhz: -1000,
+      coreOffsetMaxMhz: 1000,
+      memClockOffsetMhz: 1500,
+      memOffsetMinMhz: -2000,
+      memOffsetMaxMhz: 6000,
+    },
+    discovery: {
+      schemaVersion: 1,
+      status: 'COMPLETED',
+      goalPreset: 'SweetSpot',
+      tuneProfile: 'Standard',
+      phaseIndex: 4,
+      totalPhases: 5,
+      percentComplete: 100,
+      stageLabel: 'Complete — Core +255 MHz · Cap 2820 MHz · Mem +1500 MHz · -107 mV · -63 W · +1.4% Perf',
+      tdrRecoveryCount: 2,
+      safetyMarginCoreMhz: -15,
+      safetyMarginMemMhz: -250,
+      baseline: { coreClockMhz: 2820, voltageMv: 1025.0, powerWatts: 348.0, tempC: 64.0, vramBandwidthGbs: 860.0 },
+      tuned: { coreClockMhz: 2820, voltageMv: 918.0, powerWatts: 285.0, tempC: 58.0, vramBandwidthGbs: 934.0 },
+      discovered: { coreClockOffsetMhz: 270, maxLockedClockMhz: 2820, memClockOffsetMhz: 1750, powerLimitWatts: 360.0 },
+      recommended: { coreClockOffsetMhz: 255, maxLockedClockMhz: 2820, memClockOffsetMhz: 1500, powerLimitWatts: 360.0 },
+      delta: { voltageDeltaMv: -107.0, powerDeltaWatts: -63.0, powerDeltaPct: -18.1, tempDeltaC: -6.0, perfDeltaPct: 1.4, clockDeltaMhz: 0, vramBandwidthDeltaPct: 8.6 },
+      steps: [
+        { phaseIndex: 0, outcome: 'PASS', detail: 'Stock Baseline: 2820 MHz @ 1025 mV · 348 W · 64°C · 860 GB/s' },
+        { phaseIndex: 1, outcome: 'TDR_RECOVERED', detail: 'Core +315 MHz TDR_RECOVERED: zero-reboot recovery cleanly backed off' },
+        { phaseIndex: 2, outcome: 'PASS', detail: 'Transient Cliff Gate PASS (16 pulses) at Core +270 MHz @ 911 mV' },
+        { phaseIndex: 3, outcome: 'KNEE_DETECTED', detail: 'GDDR7 ECC-retry bandwidth dip at +2000 MHz — locked +1750 MHz knee' },
+        { phaseIndex: 4, outcome: 'PASS', detail: 'Combined Soak & A/B PASS: 2820 MHz @ 918 mV · 285 W · 58°C' },
+      ],
+    },
+    bootStartup: { exists: true, enabled: true, status: 'ACTIVE', profileName: 'RTX 5080 Sweet-Spot Undervolt (+255MHz)' },
+    profiles: [{ id: 'rtx-5080-sweet-spot-255mhz', name: 'RTX 5080 Sweet-Spot Undervolt (+255MHz)' }],
+  };
+}
+
 function startFixtureServer(spaHtml, staticReportHtml, ssrBiosHtml) {
   const control = {
     mode: 'RUNNING',
@@ -433,6 +497,11 @@ function startFixtureServer(spaHtml, staticReportHtml, ssrBiosHtml) {
     if (pathname === '/api/doctor') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(makeFixtureDoctor()));
+      return;
+    }
+    if (pathname === '/api/gpu/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(makeFixtureGpuStatus()));
       return;
     }
     if (pathname === '/api/predict') {
@@ -1227,6 +1296,33 @@ async function main() {
         '[LAN_MOBILE 127.0.0.2 PAUSED @ 360] Non-localhost paused phone view hides Pause/Resume buttons cleanly with zero layout issues',
         `issues=${lanPausedAudit.issueCount}, meta=${JSON.stringify(lanPausedMeta)}`
       );
+    }
+
+    // ------------------------------------------------------------------
+    // Suite 3c: GPU Undervolt Tab Mobile & Desktop Parity Audit
+    // ------------------------------------------------------------------
+    console.log('=== Web UI Audit 3c: GPU Undervolt Tab (360/412/1280) ===');
+    for (const vp of [viewports[0], viewports[2], viewports[3]]) {
+      await setViewport(cdp, vp.w, vp.h);
+      await navigateAndSettle(cdp, `${baseUrl}/?view=gpu`);
+      const gpuAudit = await cdp.evalJs(AUDIT_PAGE_FN);
+      const gpuMeta = await cdp.evalJs(`({
+        gpuVisible: getComputedStyle(document.getElementById('gpuView')).display !== 'none',
+        heroCore: (document.getElementById('gpuHeroCore')?.textContent || '').trim(),
+        heroVolt: (document.getElementById('gpuHeroVolt')?.textContent || '').trim(),
+        heroMem: (document.getElementById('gpuHeroMem')?.textContent || '').trim(),
+        heroAb: (document.getElementById('gpuHeroAb')?.textContent || '').trim(),
+        goalBtns: document.querySelectorAll('#gpuGoalSweetSpot, #gpuGoalQuiet, #gpuGoalMaxFps').length
+      })`);
+      const summary = gpuAudit.issues.slice(0, 6).map((x) => `${x.code}: ${x.detail}`).join(' | ');
+      record(
+        gpuAudit.issueCount === 0 && gpuMeta.gpuVisible && gpuMeta.goalBtns === 3 && gpuMeta.heroCore.includes('255'),
+        `[GPU_TAB @ ${vp.name}] Zero overflow/clipping/pill-wrap and renders 4 Hero KPIs + 3 Goal Presets`,
+        `${summary} meta=${JSON.stringify(gpuMeta)}`
+      );
+      if (args.screenshotsDir && (vp.w === 412 || vp.w === 1280)) {
+        await captureScreenshot(cdp, path.join(args.screenshotsDir, `gpu-${vp.w === 1280 ? 'desktop' : 'top'}-${vp.w}.png`), false);
+      }
     }
 
     // ------------------------------------------------------------------

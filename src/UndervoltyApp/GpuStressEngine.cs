@@ -1,0 +1,1434 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace Undervolty.App
+{
+    public interface IGpuStressBackend : IDisposable
+    {
+        bool Initialize(out string error);
+        void ResetContextsAfterTdr();
+        GpuStressRunResult RunCombinedStress(
+            IGpuHardwareBackend hw,
+            int durationMs,
+            double baselineThroughputPerMhz,
+            bool captureReferenceHash,
+            Func<bool> stopRequested);
+        GpuStressRunResult RunTransientCliffGate(
+            IGpuHardwareBackend hw,
+            int pulseCount,
+            double baselineThroughputPerMhz,
+            Func<bool> stopRequested);
+        GpuStressRunResult RunVramBandwidthCheck(
+            IGpuHardwareBackend hw,
+            int passes,
+            bool captureReferenceHash,
+            Func<bool> stopRequested);
+    }
+
+    /// <summary>
+    /// Built-in zero-dependency Windows GPU stress & deterministic checksum engine using
+    /// nvcuda.dll (PTX JIT compute + GDDR7 VRAM bandwidth/checksum kernels) and
+    /// d3d11.dll + dxgi.dll + d3dcompiler_47.dll (offscreen 3D raster/pixel shader load).
+    /// Pure safe C# 5 — zero external downloads, zero /unsafe required.
+    /// </summary>
+    public sealed class LiveGpuStressBackend : IGpuStressBackend
+    {
+        private const string PtxSource =
+            ".version 7.0\n" +
+            ".target sm_75\n" +
+            ".address_size 64\n" +
+            "\n" +
+            ".visible .entry uv_fma_check(.param .u64 outPtr, .param .u32 iters, .param .u32 seed) {\n" +
+            "  .reg .u32 %r<10>;\n" +
+            "  .reg .u64 %rd<4>;\n" +
+            "  .reg .f32 %f<12>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [outPtr];\n" +
+            "  ld.param.u32 %r0, [iters];\n" +
+            "  ld.param.u32 %r1, [seed];\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  add.u32 %r6, %r5, %r1;\n" +
+            "  and.b32 %r6, %r6, 1023;\n" +
+            "  cvt.rn.f32.u32 %f0, %r6;\n" +
+            "  mov.f32 %f1, 0f3F800001;\n" +
+            "  mov.f32 %f2, 0f3F7FFFFF;\n" +
+            "  mov.f32 %f3, 0f3DCCCCCD;\n" +
+            "  mul.f32 %f0, %f0, 0f3A83126F;\n" +
+            "  add.f32 %f4, %f0, 0f3F000000;\n" +
+            "  add.f32 %f5, %f4, 0f3E800000;\n" +
+            "  add.f32 %f6, %f5, 0f3E4CCCCD;\n" +
+            "  mov.u32 %r7, 0;\n" +
+            "FMA_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r7, %r0;\n" +
+            "  @%p0 bra FMA_DONE;\n" +
+            "  fma.rn.f32 %f0, %f0, %f1, %f3;\n" +
+            "  fma.rn.f32 %f4, %f4, %f2, %f3;\n" +
+            "  fma.rn.f32 %f5, %f5, %f1, %f0;\n" +
+            "  fma.rn.f32 %f6, %f6, %f2, %f4;\n" +
+            "  fma.rn.f32 %f0, %f0, %f2, %f5;\n" +
+            "  fma.rn.f32 %f4, %f4, %f1, %f6;\n" +
+            "  fma.rn.f32 %f5, %f5, %f2, %f4;\n" +
+            "  fma.rn.f32 %f6, %f6, %f1, %f0;\n" +
+            "  sub.f32 %f0, %f0, %f4;\n" +
+            "  sub.f32 %f5, %f5, %f6;\n" +
+            "  add.u32 %r7, %r7, 1;\n" +
+            "  bra FMA_LOOP;\n" +
+            "FMA_DONE:\n" +
+            "  mov.b32 %r8, %f0;\n" +
+            "  mov.b32 %r9, %f5;\n" +
+            "  xor.b32 %r8, %r8, %r9;\n" +
+            "  mov.b32 %r9, %f4;\n" +
+            "  xor.b32 %r8, %r8, %r9;\n" +
+            "  mov.b32 %r9, %f6;\n" +
+            "  xor.b32 %r8, %r8, %r9;\n" +
+            "  mul.wide.u32 %rd1, %r5, 4;\n" +
+            "  add.u64 %rd2, %rd0, %rd1;\n" +
+            "  st.global.u32 [%rd2], %r8;\n" +
+            "  ret;\n" +
+            "}\n" +
+            "\n" +
+            ".visible .entry uv_vram_init(.param .u64 dstPtr, .param .u32 countWords, .param .u32 seed) {\n" +
+            "  .reg .u32 %r<10>;\n" +
+            "  .reg .u64 %rd<4>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [dstPtr];\n" +
+            "  ld.param.u32 %r0, [countWords];\n" +
+            "  ld.param.u32 %r1, [seed];\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  mov.u32 %r6, %nctaid.x;\n" +
+            "  mul.lo.u32 %r6, %r6, %r3;\n" +
+            "INIT_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r5, %r0;\n" +
+            "  @%p0 bra INIT_DONE;\n" +
+            "  xor.b32 %r7, %r5, %r1;\n" +
+            "  mul.lo.u32 %r7, %r7, 2654435761;\n" +
+            "  xor.b32 %r7, %r7, 0xA5A55A5A;\n" +
+            "  mul.wide.u32 %rd1, %r5, 4;\n" +
+            "  add.u64 %rd2, %rd0, %rd1;\n" +
+            "  st.global.u32 [%rd2], %r7;\n" +
+            "  add.u32 %r5, %r5, %r6;\n" +
+            "  bra INIT_LOOP;\n" +
+            "INIT_DONE:\n" +
+            "  ret;\n" +
+            "}\n" +
+            "\n" +
+            ".visible .entry uv_vram_stream(.param .u64 srcPtr, .param .u64 dstPtr, .param .u32 countWords, .param .u32 xorMask) {\n" +
+            "  .reg .u32 %r<14>;\n" +
+            "  .reg .u64 %rd<6>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [srcPtr];\n" +
+            "  ld.param.u64 %rd1, [dstPtr];\n" +
+            "  ld.param.u32 %r0, [countWords];\n" +
+            "  ld.param.u32 %r1, [xorMask];\n" +
+            "  shr.u32 %r0, %r0, 2;\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  mov.u32 %r6, %nctaid.x;\n" +
+            "  mul.lo.u32 %r6, %r6, %r3;\n" +
+            "STR_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r5, %r0;\n" +
+            "  @%p0 bra STR_DONE;\n" +
+            "  mul.wide.u32 %rd2, %r5, 16;\n" +
+            "  add.u64 %rd3, %rd0, %rd2;\n" +
+            "  add.u64 %rd4, %rd1, %rd2;\n" +
+            "  ld.global.v4.u32 {%r7, %r8, %r9, %r10}, [%rd3];\n" +
+            "  xor.b32 %r7, %r7, %r1;\n" +
+            "  xor.b32 %r8, %r8, %r1;\n" +
+            "  xor.b32 %r9, %r9, %r1;\n" +
+            "  xor.b32 %r10, %r10, %r1;\n" +
+            "  st.global.v4.u32 [%rd4], {%r7, %r8, %r9, %r10};\n" +
+            "  add.u32 %r5, %r5, %r6;\n" +
+            "  bra STR_LOOP;\n" +
+            "STR_DONE:\n" +
+            "  ret;\n" +
+            "}\n" +
+            "\n" +
+            ".visible .entry uv_vram_checksum(.param .u64 srcPtr, .param .u64 outHashPtr, .param .u32 countWords) {\n" +
+            "  .reg .u32 %r<10>;\n" +
+            "  .reg .u64 %rd<5>;\n" +
+            "  .reg .pred %p0;\n" +
+            "  ld.param.u64 %rd0, [srcPtr];\n" +
+            "  ld.param.u64 %rd1, [outHashPtr];\n" +
+            "  ld.param.u32 %r0, [countWords];\n" +
+            "  mov.u32 %r2, %ctaid.x;\n" +
+            "  mov.u32 %r3, %ntid.x;\n" +
+            "  mov.u32 %r4, %tid.x;\n" +
+            "  mad.lo.u32 %r5, %r2, %r3, %r4;\n" +
+            "  mov.u32 %r8, %r5;\n" +
+            "  mov.u32 %r6, %nctaid.x;\n" +
+            "  mul.lo.u32 %r6, %r6, %r3;\n" +
+            "  mov.u32 %r9, 2166136261;\n" +
+            "CHK_LOOP:\n" +
+            "  setp.ge.u32 %p0, %r5, %r0;\n" +
+            "  @%p0 bra CHK_DONE;\n" +
+            "  mul.wide.u32 %rd2, %r5, 4;\n" +
+            "  add.u64 %rd3, %rd0, %rd2;\n" +
+            "  ld.global.u32 %r7, [%rd3];\n" +
+            "  xor.b32 %r9, %r9, %r7;\n" +
+            "  mul.lo.u32 %r9, %r9, 16777619;\n" +
+            "  add.u32 %r5, %r5, %r6;\n" +
+            "  bra CHK_LOOP;\n" +
+            "CHK_DONE:\n" +
+            "  mul.wide.u32 %rd2, %r8, 4;\n" +
+            "  add.u64 %rd3, %rd1, %rd2;\n" +
+            "  st.global.u32 [%rd3], %r9;\n" +
+            "  ret;\n" +
+            "}\n";
+
+        private const string HlslSource =
+            "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n" +
+            "VSOut VSMain(uint id : SV_VertexID) {\n" +
+            "  VSOut o;\n" +
+            "  o.uv = float2((id << 1) & 2, id & 2);\n" +
+            "  o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n" +
+            "  return o;\n" +
+            "}\n" +
+            "float4 PSMain(VSOut i) : SV_TARGET {\n" +
+            "  float3 p = float3(i.uv * 4.0 - 2.0, 0.37);\n" +
+            "  float3 acc = float3(0.0, 0.0, 0.0);\n" +
+            "  [loop] for (int k = 0; k < 224; k++) {\n" +
+            "    float d = max(dot(p, p), 0.125);\n" +
+            "    p = abs(p) / d - float3(0.84, 0.71, 0.63);\n" +
+            "    acc += sin(p * 3.1415926) * cos(p.yzx * 2.7182818);\n" +
+            "    p = p.yzx * 0.995 + float3(0.01, -0.015, 0.02);\n" +
+            "  }\n" +
+            "  return float4(saturate(acc * 0.015 + 0.5), 1.0);\n" +
+            "}\n";
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [DllImport("dxgi.dll", CallingConvention = CallingConvention.StdCall)]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+        [DllImport("d3d11.dll", CallingConvention = CallingConvention.StdCall)]
+        private static extern int D3D11CreateDevice(
+            IntPtr pAdapter, int driverType, IntPtr software, uint flags,
+            int[] featureLevels, uint featureLevelsCount, uint sdkVersion,
+            out IntPtr ppDevice, out int pFeatureLevel, out IntPtr ppImmediateContext);
+
+        [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall)]
+        private static extern int D3DCompile(
+            IntPtr pSrcData, UIntPtr srcDataSize,
+            [MarshalAs(UnmanagedType.LPStr)] string pSourceName,
+            IntPtr pDefines, IntPtr pInclude,
+            [MarshalAs(UnmanagedType.LPStr)] string pEntrypoint,
+            [MarshalAs(UnmanagedType.LPStr)] string pTarget,
+            uint flags1, uint flags2,
+            out IntPtr ppCode, out IntPtr ppErrorMsgs);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DXGI_ADAPTER_DESC1
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
+            public UIntPtr DedicatedVideoMemory;
+            public UIntPtr DedicatedSystemMemory;
+            public UIntPtr SharedSystemMemory;
+            public uint AdapterLuidLow;
+            public int AdapterLuidHigh;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3D11_TEXTURE2D_DESC
+        {
+            public uint Width;
+            public uint Height;
+            public uint MipLevels;
+            public uint ArraySize;
+            public uint Format;
+            public uint SampleCount;
+            public uint SampleQuality;
+            public uint Usage;
+            public uint BindFlags;
+            public uint CPUAccessFlags;
+            public uint MiscFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3D11_VIEWPORT
+        {
+            public float TopLeftX;
+            public float TopLeftY;
+            public float Width;
+            public float Height;
+            public float MinDepth;
+            public float MaxDepth;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3D11_QUERY_DESC
+        {
+            public uint Query;
+            public uint MiscFlags;
+        }
+
+        // CUDA Driver API delegates
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuInitFn(uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuDeviceGetFn(out int dev, int ordinal);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxCreateFn(out IntPtr ctx, uint flags, int dev);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxDestroyFn(IntPtr ctx);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxSetCurrentFn(IntPtr ctx);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuModuleLoadDataFn(out IntPtr mod, IntPtr image);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuModuleUnloadFn(IntPtr mod);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuModuleGetFunctionFn(out IntPtr fn, IntPtr mod, string name);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuMemAllocFn(out ulong dptr, UIntPtr bytesize);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuMemFreeFn(ulong dptr);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuMemcpyDtoHFn(IntPtr dst, ulong src, UIntPtr bytes);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuLaunchKernelFn(
+            IntPtr f, uint gx, uint gy, uint gz, uint bx, uint by, uint bz,
+            uint sharedMem, IntPtr stream, IntPtr[] kernelParams, IntPtr extra);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxSyncFn();
+
+        // COM vtable delegates (empirically verified on Windows x64)
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint ReleaseFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int EnumAdapters1Fn(IntPtr fac, uint idx, out IntPtr adapter);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetDesc1Fn(IntPtr adapter, out DXGI_ADAPTER_DESC1 desc);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr BlobGetPtrFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate UIntPtr BlobGetSizeFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateTex2DFn(IntPtr dev, ref D3D11_TEXTURE2D_DESC desc, IntPtr init, out IntPtr tex);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateRtvFn(IntPtr dev, IntPtr res, IntPtr desc, out IntPtr rtv);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateVsFn(IntPtr dev, IntPtr code, UIntPtr len, IntPtr linkage, out IntPtr vs);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreatePsFn(IntPtr dev, IntPtr code, UIntPtr len, IntPtr linkage, out IntPtr ps);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateQueryFn(IntPtr dev, ref D3D11_QUERY_DESC desc, out IntPtr q);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetDeviceRemovedReasonFn(IntPtr dev);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void PsSetShaderFn(IntPtr ctx, IntPtr ps, IntPtr classes, uint numClasses);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void VsSetShaderFn(IntPtr ctx, IntPtr vs, IntPtr classes, uint numClasses);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void DrawFn(IntPtr ctx, uint vertexCount, uint startVertex);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void IaSetTopoFn(IntPtr ctx, uint topo);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void EndAsyncFn(IntPtr ctx, IntPtr asyncObj);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetDataAsyncFn(IntPtr ctx, IntPtr asyncObj, IntPtr data, uint size, uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void OmSetRtFn(IntPtr ctx, uint numViews, IntPtr[] rtvs, IntPtr dsv);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void RsSetVpFn(IntPtr ctx, uint numVps, ref D3D11_VIEWPORT vp);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void ClearRtvFn(IntPtr ctx, IntPtr rtv, float[] rgba);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void FlushFn(IntPtr ctx);
+
+        private readonly int _deviceIndex;
+        private IntPtr _cudaLib;
+        private CuInitFn _cuInit;
+        private CuDeviceGetFn _cuDevGet;
+        private CuCtxCreateFn _cuCtxCreate;
+        private CuCtxDestroyFn _cuCtxDestroy;
+        private CuCtxSetCurrentFn _cuCtxSetCurrent;
+        private CuModuleLoadDataFn _cuModLoad;
+        private CuModuleUnloadFn _cuModUnload;
+        private CuModuleGetFunctionFn _cuModGetFn;
+        private CuMemAllocFn _cuMemAlloc;
+        private CuMemFreeFn _cuMemFree;
+        private CuMemcpyDtoHFn _cuMemcpyDtoH;
+        private CuLaunchKernelFn _cuLaunch;
+        private CuCtxSyncFn _cuCtxSync;
+
+        private IntPtr _cudaCtx;
+        private IntPtr _cudaMod;
+        private IntPtr _fnFma;
+        private IntPtr _fnVramInit;
+        private IntPtr _fnVramStream;
+        private IntPtr _fnVramChecksum;
+
+        private IntPtr _d3dDev;
+        private IntPtr _d3dCtx;
+        private IntPtr _d3dTex;
+        private IntPtr _d3dRtv;
+        private IntPtr _d3dVs;
+        private IntPtr _d3dPs;
+        private IntPtr _d3dEventQuery;
+
+        private bool _hasFmaRefHash;
+        private ulong _fmaRefHash;
+        private bool _hasVramRefHash;
+        private ulong _vramRefHash;
+
+        private const uint FmaBlocks = 768u;
+        private const uint FmaThreads = 256u;
+        private const uint FmaItersPerLaunch = 40000u;
+        private const uint FmaSeed = 0x5080CAFEu;
+
+        // 192 MB per buffer (384 MB combined read+write working set > RTX 5080 64 MB L2 cache)
+        private const uint VramBufferWords = 48u * 1024u * 1024u; // 48M uint32 = 192 MB
+        private const uint VramSeed = 0x2C0210DEu;
+        private const uint VramXorMask = 0x5A3C96F0u;
+
+        public LiveGpuStressBackend(int deviceIndex)
+        {
+            _deviceIndex = Math.Max(0, deviceIndex);
+        }
+
+        private static T ResolveCuda<T>(IntPtr lib, string name) where T : class
+        {
+            IntPtr p = GetProcAddress(lib, name);
+            return p != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T : null;
+        }
+
+        private static T Vtbl<T>(IntPtr comObj, int slot) where T : class
+        {
+            IntPtr vtable = Marshal.ReadIntPtr(comObj);
+            IntPtr fn = Marshal.ReadIntPtr(vtable, slot * IntPtr.Size);
+            return Marshal.GetDelegateForFunctionPointer(fn, typeof(T)) as T;
+        }
+
+        private static void SafeRelease(ref IntPtr comObj)
+        {
+            if (comObj != IntPtr.Zero)
+            {
+                try { Vtbl<ReleaseFn>(comObj, 2)(comObj); } catch { }
+                comObj = IntPtr.Zero;
+            }
+        }
+
+        public bool Initialize(out string error)
+        {
+            error = string.Empty;
+            string cudaErr;
+            bool cudaOk = InitCuda(out cudaErr);
+            string d3dErr;
+            bool d3dOk = InitD3D11(out d3dErr);
+
+            if (!cudaOk && !d3dOk)
+            {
+                error = "Neither CUDA nor D3D11 stress engine could initialize (" + cudaErr + "; " + d3dErr + ").";
+                return false;
+            }
+            if (!cudaOk)
+            {
+                error = "CUDA PTX initialization failed: " + cudaErr;
+                return false;
+            }
+            if (!d3dOk)
+            {
+                error = "D3D11 3D engine initialization failed: " + d3dErr;
+                return false;
+            }
+            return true;
+        }
+
+        private bool InitCuda(out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                if (_cudaLib == IntPtr.Zero)
+                {
+                    string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                    _cudaLib = LoadLibraryW(Path.Combine(sysDir, "nvcuda.dll"));
+                    if (_cudaLib == IntPtr.Zero) _cudaLib = LoadLibraryW("nvcuda.dll");
+                    if (_cudaLib == IntPtr.Zero)
+                    {
+                        error = "nvcuda.dll not found.";
+                        return false;
+                    }
+                    _cuInit = ResolveCuda<CuInitFn>(_cudaLib, "cuInit");
+                    _cuDevGet = ResolveCuda<CuDeviceGetFn>(_cudaLib, "cuDeviceGet");
+                    _cuCtxCreate = ResolveCuda<CuCtxCreateFn>(_cudaLib, "cuCtxCreate_v2");
+                    _cuCtxDestroy = ResolveCuda<CuCtxDestroyFn>(_cudaLib, "cuCtxDestroy_v2");
+                    _cuCtxSetCurrent = ResolveCuda<CuCtxSetCurrentFn>(_cudaLib, "cuCtxSetCurrent");
+                    _cuModLoad = ResolveCuda<CuModuleLoadDataFn>(_cudaLib, "cuModuleLoadData");
+                    _cuModUnload = ResolveCuda<CuModuleUnloadFn>(_cudaLib, "cuModuleUnload");
+                    _cuModGetFn = ResolveCuda<CuModuleGetFunctionFn>(_cudaLib, "cuModuleGetFunction");
+                    _cuMemAlloc = ResolveCuda<CuMemAllocFn>(_cudaLib, "cuMemAlloc_v2");
+                    _cuMemFree = ResolveCuda<CuMemFreeFn>(_cudaLib, "cuMemFree_v2");
+                    _cuMemcpyDtoH = ResolveCuda<CuMemcpyDtoHFn>(_cudaLib, "cuMemcpyDtoH_v2");
+                    _cuLaunch = ResolveCuda<CuLaunchKernelFn>(_cudaLib, "cuLaunchKernel");
+                    _cuCtxSync = ResolveCuda<CuCtxSyncFn>(_cudaLib, "cuCtxSynchronize");
+                }
+
+                if (_cuInit == null || _cuDevGet == null || _cuCtxCreate == null || _cuModLoad == null ||
+                    _cuModGetFn == null || _cuMemAlloc == null || _cuMemFree == null || _cuMemcpyDtoH == null ||
+                    _cuLaunch == null || _cuCtxSync == null)
+                {
+                    error = "Required nvcuda.dll entrypoints missing.";
+                    return false;
+                }
+
+                ReleaseCudaContext();
+
+                int rc = _cuInit(0);
+                if (rc != 0) { error = "cuInit rc=" + rc; return false; }
+
+                int dev;
+                rc = _cuDevGet(out dev, _deviceIndex);
+                if (rc != 0) { error = "cuDeviceGet rc=" + rc; return false; }
+
+                rc = _cuCtxCreate(out _cudaCtx, 0, dev);
+                if (rc != 0 || _cudaCtx == IntPtr.Zero) { error = "cuCtxCreate_v2 rc=" + rc; return false; }
+
+                byte[] ptxBytes = Encoding.ASCII.GetBytes(PtxSource + "\0");
+                IntPtr ptxPtr = Marshal.AllocHGlobal(ptxBytes.Length);
+                try
+                {
+                    Marshal.Copy(ptxBytes, 0, ptxPtr, ptxBytes.Length);
+                    rc = _cuModLoad(out _cudaMod, ptxPtr);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(ptxPtr);
+                }
+                if (rc != 0 || _cudaMod == IntPtr.Zero) { error = "cuModuleLoadData rc=" + rc; return false; }
+
+                if (_cuModGetFn(out _fnFma, _cudaMod, "uv_fma_check") != 0 ||
+                    _cuModGetFn(out _fnVramInit, _cudaMod, "uv_vram_init") != 0 ||
+                    _cuModGetFn(out _fnVramStream, _cudaMod, "uv_vram_stream") != 0 ||
+                    _cuModGetFn(out _fnVramChecksum, _cudaMod, "uv_vram_checksum") != 0)
+                {
+                    error = "cuModuleGetFunction failed for PTX kernels.";
+                    return false;
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private bool InitD3D11(out string error)
+        {
+            error = string.Empty;
+            IntPtr fac = IntPtr.Zero;
+            IntPtr adapter = IntPtr.Zero;
+            IntPtr vsBlob = IntPtr.Zero;
+            IntPtr psBlob = IntPtr.Zero;
+            IntPtr errBlob = IntPtr.Zero;
+            try
+            {
+                ReleaseD3D11();
+
+                Guid iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+                int hr = CreateDXGIFactory1(ref iidFactory1, out fac);
+                if (hr == 0 && fac != IntPtr.Zero)
+                {
+                    int nvidiaSeen = 0;
+                    for (uint i = 0; i < 12; i++)
+                    {
+                        IntPtr adp;
+                        if (Vtbl<EnumAdapters1Fn>(fac, 12)(fac, i, out adp) != 0) break;
+                        DXGI_ADAPTER_DESC1 desc;
+                        if (Vtbl<GetDesc1Fn>(adp, 10)(adp, out desc) == 0 && desc.VendorId == 0x10DEu)
+                        {
+                            if (nvidiaSeen == _deviceIndex)
+                            {
+                                adapter = adp;
+                                break;
+                            }
+                            nvidiaSeen++;
+                        }
+                        SafeRelease(ref adp);
+                    }
+                }
+
+                int[] featureLevels = new int[] { 0xB100, 0xB000 };
+                int outFl;
+                // driverType = 0 (UNKNOWN) when explicit adapter provided; 1 (HARDWARE) otherwise
+                hr = D3D11CreateDevice(
+                    adapter,
+                    adapter != IntPtr.Zero ? 0 : 1,
+                    IntPtr.Zero,
+                    0u,
+                    featureLevels,
+                    (uint)featureLevels.Length,
+                    7u,
+                    out _d3dDev,
+                    out outFl,
+                    out _d3dCtx);
+                if (hr != 0 || _d3dDev == IntPtr.Zero || _d3dCtx == IntPtr.Zero)
+                {
+                    error = string.Format(CultureInfo.InvariantCulture, "D3D11CreateDevice failed (hr=0x{0:X8}).", hr);
+                    return false;
+                }
+
+                byte[] hlslBytes = Encoding.ASCII.GetBytes(HlslSource);
+                IntPtr pSrc = Marshal.AllocHGlobal(hlslBytes.Length);
+                int hrVs, hrPs;
+                try
+                {
+                    Marshal.Copy(hlslBytes, 0, pSrc, hlslBytes.Length);
+                    hrVs = D3DCompile(pSrc, (UIntPtr)hlslBytes.Length, "uv3d.hlsl", IntPtr.Zero, IntPtr.Zero, "VSMain", "vs_5_0", 0u, 0u, out vsBlob, out errBlob);
+                    SafeRelease(ref errBlob);
+                    hrPs = D3DCompile(pSrc, (UIntPtr)hlslBytes.Length, "uv3d.hlsl", IntPtr.Zero, IntPtr.Zero, "PSMain", "ps_5_0", 0u, 0u, out psBlob, out errBlob);
+                    SafeRelease(ref errBlob);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(pSrc);
+                }
+
+                if (hrVs != 0 || hrPs != 0 || vsBlob == IntPtr.Zero || psBlob == IntPtr.Zero)
+                {
+                    error = string.Format(CultureInfo.InvariantCulture, "D3DCompile failed (vs=0x{0:X8}, ps=0x{1:X8}).", hrVs, hrPs);
+                    return false;
+                }
+
+                D3D11_TEXTURE2D_DESC td = new D3D11_TEXTURE2D_DESC();
+                td.Width = 1536u;
+                td.Height = 1536u;
+                td.MipLevels = 1u;
+                td.ArraySize = 1u;
+                td.Format = 28u; // DXGI_FORMAT_R8G8B8A8_UNORM
+                td.SampleCount = 1u;
+                td.SampleQuality = 0u;
+                td.Usage = 0u;
+                td.BindFlags = 0x20u; // D3D11_BIND_RENDER_TARGET
+                hr = Vtbl<CreateTex2DFn>(_d3dDev, 5)(_d3dDev, ref td, IntPtr.Zero, out _d3dTex);
+                if (hr != 0) { error = string.Format(CultureInfo.InvariantCulture, "CreateTexture2D failed (hr=0x{0:X8}).", hr); return false; }
+
+                hr = Vtbl<CreateRtvFn>(_d3dDev, 9)(_d3dDev, _d3dTex, IntPtr.Zero, out _d3dRtv);
+                if (hr != 0) { error = string.Format(CultureInfo.InvariantCulture, "CreateRenderTargetView failed (hr=0x{0:X8}).", hr); return false; }
+
+                IntPtr vsPtr = Vtbl<BlobGetPtrFn>(vsBlob, 3)(vsBlob);
+                UIntPtr vsSz = Vtbl<BlobGetSizeFn>(vsBlob, 4)(vsBlob);
+                hr = Vtbl<CreateVsFn>(_d3dDev, 12)(_d3dDev, vsPtr, vsSz, IntPtr.Zero, out _d3dVs);
+                if (hr != 0) { error = string.Format(CultureInfo.InvariantCulture, "CreateVertexShader failed (hr=0x{0:X8}).", hr); return false; }
+
+                IntPtr psPtr = Vtbl<BlobGetPtrFn>(psBlob, 3)(psBlob);
+                UIntPtr psSz = Vtbl<BlobGetSizeFn>(psBlob, 4)(psBlob);
+                hr = Vtbl<CreatePsFn>(_d3dDev, 15)(_d3dDev, psPtr, psSz, IntPtr.Zero, out _d3dPs);
+                if (hr != 0) { error = string.Format(CultureInfo.InvariantCulture, "CreatePixelShader failed (hr=0x{0:X8}).", hr); return false; }
+
+                D3D11_QUERY_DESC qd = new D3D11_QUERY_DESC();
+                qd.Query = 0u; // D3D11_QUERY_EVENT
+                qd.MiscFlags = 0u;
+                hr = Vtbl<CreateQueryFn>(_d3dDev, 24)(_d3dDev, ref qd, out _d3dEventQuery);
+                if (hr != 0) { error = string.Format(CultureInfo.InvariantCulture, "CreateQuery failed (hr=0x{0:X8}).", hr); return false; }
+
+                Vtbl<OmSetRtFn>(_d3dCtx, 33)(_d3dCtx, 1u, new IntPtr[] { _d3dRtv }, IntPtr.Zero);
+                D3D11_VIEWPORT vp = new D3D11_VIEWPORT();
+                vp.TopLeftX = 0f;
+                vp.TopLeftY = 0f;
+                vp.Width = 1536f;
+                vp.Height = 1536f;
+                vp.MinDepth = 0f;
+                vp.MaxDepth = 1f;
+                Vtbl<RsSetVpFn>(_d3dCtx, 44)(_d3dCtx, 1u, ref vp);
+                Vtbl<IaSetTopoFn>(_d3dCtx, 24)(_d3dCtx, 4u); // TRIANGLELIST
+                Vtbl<VsSetShaderFn>(_d3dCtx, 11)(_d3dCtx, _d3dVs, IntPtr.Zero, 0u);
+                Vtbl<PsSetShaderFn>(_d3dCtx, 9)(_d3dCtx, _d3dPs, IntPtr.Zero, 0u);
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref errBlob);
+                SafeRelease(ref psBlob);
+                SafeRelease(ref vsBlob);
+                SafeRelease(ref adapter);
+                SafeRelease(ref fac);
+            }
+        }
+
+        public void ResetContextsAfterTdr()
+        {
+            ReleaseD3D11();
+            ReleaseCudaContext();
+            string ignored;
+            Initialize(out ignored);
+        }
+
+        private void ReleaseCudaContext()
+        {
+            try
+            {
+                if (_cudaMod != IntPtr.Zero && _cuModUnload != null)
+                {
+                    _cuModUnload(_cudaMod);
+                }
+            }
+            catch { }
+            _cudaMod = IntPtr.Zero;
+            _fnFma = IntPtr.Zero;
+            _fnVramInit = IntPtr.Zero;
+            _fnVramStream = IntPtr.Zero;
+            _fnVramChecksum = IntPtr.Zero;
+
+            try
+            {
+                if (_cudaCtx != IntPtr.Zero && _cuCtxDestroy != null)
+                {
+                    _cuCtxDestroy(_cudaCtx);
+                }
+            }
+            catch { }
+            _cudaCtx = IntPtr.Zero;
+        }
+
+        private void ReleaseD3D11()
+        {
+            SafeRelease(ref _d3dEventQuery);
+            SafeRelease(ref _d3dPs);
+            SafeRelease(ref _d3dVs);
+            SafeRelease(ref _d3dRtv);
+            SafeRelease(ref _d3dTex);
+            SafeRelease(ref _d3dCtx);
+            SafeRelease(ref _d3dDev);
+        }
+
+        private bool RunD3D11RenderBatch(int drawCount, out int deviceRemovedHr, out double elapsedSec)
+        {
+            deviceRemovedHr = 0;
+            elapsedSec = 0.0;
+            if (_d3dDev == IntPtr.Zero || _d3dCtx == IntPtr.Zero || _d3dEventQuery == IntPtr.Zero)
+            {
+                deviceRemovedHr = unchecked((int)0x887A0005);
+                return false;
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            float[] clearColor = new float[] { 0.04f, 0.06f, 0.10f, 1.0f };
+            Vtbl<ClearRtvFn>(_d3dCtx, 50)(_d3dCtx, _d3dRtv, clearColor);
+            DrawFn drawFn = Vtbl<DrawFn>(_d3dCtx, 13);
+            for (int i = 0; i < drawCount; i++)
+            {
+                drawFn(_d3dCtx, 3u, 0u);
+            }
+            Vtbl<EndAsyncFn>(_d3dCtx, 28)(_d3dCtx, _d3dEventQuery);
+            Vtbl<FlushFn>(_d3dCtx, 111)(_d3dCtx);
+
+            GetDataAsyncFn getData = Vtbl<GetDataAsyncFn>(_d3dCtx, 29);
+            Stopwatch waitSw = Stopwatch.StartNew();
+            while (waitSw.ElapsedMilliseconds < 8000)
+            {
+                int hr = getData(_d3dCtx, _d3dEventQuery, IntPtr.Zero, 0u, 0u);
+                if (hr == 0) break;
+                if (hr < 0)
+                {
+                    deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
+                    if (deviceRemovedHr == 0) deviceRemovedHr = hr;
+                    return false;
+                }
+                Thread.Sleep(1);
+            }
+            sw.Stop();
+            elapsedSec = Math.Max(0.0001, sw.Elapsed.TotalSeconds);
+
+            deviceRemovedHr = Vtbl<GetDeviceRemovedReasonFn>(_d3dDev, 39)(_d3dDev);
+            return deviceRemovedHr == 0;
+        }
+
+        private bool RunCudaFmaPass(ulong dOut, uint[] hostBuf, out ulong checksum, out double gflops, out int cudaRc)
+        {
+            checksum = 0;
+            gflops = 0.0;
+            cudaRc = 0;
+            if (_cudaCtx == IntPtr.Zero || _fnFma == IntPtr.Zero)
+            {
+                cudaRc = -1;
+                return false;
+            }
+            if (_cuCtxSetCurrent != null) _cuCtxSetCurrent(_cudaCtx);
+
+            uint iters = FmaItersPerLaunch;
+            uint seed = FmaSeed;
+            GCHandle hOut = GCHandle.Alloc(dOut, GCHandleType.Pinned);
+            GCHandle hIters = GCHandle.Alloc(iters, GCHandleType.Pinned);
+            GCHandle hSeed = GCHandle.Alloc(seed, GCHandleType.Pinned);
+            try
+            {
+                IntPtr[] kParams = new IntPtr[]
+                {
+                    hOut.AddrOfPinnedObject(),
+                    hIters.AddrOfPinnedObject(),
+                    hSeed.AddrOfPinnedObject()
+                };
+
+                Stopwatch sw = Stopwatch.StartNew();
+                cudaRc = _cuLaunch(_fnFma, FmaBlocks, 1u, 1u, FmaThreads, 1u, 1u, 0u, IntPtr.Zero, kParams, IntPtr.Zero);
+                if (cudaRc != 0) return false;
+                cudaRc = _cuCtxSync();
+                sw.Stop();
+                if (cudaRc != 0) return false;
+
+                double sec = Math.Max(0.00005, sw.Elapsed.TotalSeconds);
+                // 8 FMAs (16 FLOPs) + 2 subs (2 FLOPs) = 18 FLOPs per iteration per thread
+                double totalFlops = (double)FmaBlocks * (double)FmaThreads * (double)iters * 18.0;
+                gflops = totalFlops / (sec * 1e9);
+            }
+            finally
+            {
+                hOut.Free();
+                hIters.Free();
+                hSeed.Free();
+            }
+
+            GCHandle hHost = GCHandle.Alloc(hostBuf, GCHandleType.Pinned);
+            try
+            {
+                cudaRc = _cuMemcpyDtoH(hHost.AddrOfPinnedObject(), dOut, (UIntPtr)(hostBuf.Length * 4));
+                if (cudaRc != 0) return false;
+            }
+            finally
+            {
+                hHost.Free();
+            }
+
+            ulong hash = 0xCBF29CE484222325UL;
+            for (int i = 0; i < hostBuf.Length; i++)
+            {
+                hash ^= hostBuf[i];
+                hash *= 0x100000001B3UL;
+            }
+            checksum = hash;
+            return true;
+        }
+
+        public GpuStressRunResult RunCombinedStress(
+            IGpuHardwareBackend hw,
+            int durationMs,
+            double baselineThroughputPerMhz,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            GpuStressRunResult res = new GpuStressRunResult();
+            DateTime startUtc = DateTime.UtcNow;
+
+            if (_cudaCtx == IntPtr.Zero || _d3dDev == IntPtr.Zero)
+            {
+                string initErr;
+                if (!Initialize(out initErr))
+                {
+                    res.Passed = false;
+                    res.FailureReason = initErr;
+                    return res;
+                }
+            }
+
+            if (_cuCtxSetCurrent != null) _cuCtxSetCurrent(_cudaCtx);
+
+            uint totalThreads = FmaBlocks * FmaThreads;
+            uint[] hostBuf = new uint[totalThreads];
+            ulong dOut = 0;
+            int allocRc = _cuMemAlloc(out dOut, (UIntPtr)(totalThreads * 4));
+            if (allocRc != 0)
+            {
+                res.Passed = false;
+                res.TdrDetected = true;
+                res.FailureReason = "cuMemAlloc_v2 failed (rc=" + allocRc + ") — possible GPU reset.";
+                return res;
+            }
+
+            int stop3d = 0;
+            int d3dRemovedHr = 0;
+            double d3dTotalDraws = 0.0;
+            double d3dTotalSec = 0.0;
+            object d3dLock = new object();
+
+            Thread d3dThread = new Thread(delegate()
+            {
+                while (Thread.VolatileRead(ref stop3d) == 0)
+                {
+                    int hr;
+                    double sec;
+                    if (!RunD3D11RenderBatch(12, out hr, out sec))
+                    {
+                        lock (d3dLock)
+                        {
+                            d3dRemovedHr = hr != 0 ? hr : unchecked((int)0x887A0005);
+                        }
+                        break;
+                    }
+                    lock (d3dLock)
+                    {
+                        d3dTotalDraws += 12.0;
+                        d3dTotalSec += sec;
+                    }
+                }
+            });
+            d3dThread.IsBackground = true;
+            d3dThread.Start();
+
+            double sumClock = 0.0, sumMemClock = 0.0, sumMv = 0.0, sumW = 0.0, sumTemp = 0.0, sumFan = 0.0;
+            double sumGflops = 0.0;
+            int teleSamples = 0;
+            int cudaPasses = 0;
+            Stopwatch sw = Stopwatch.StartNew();
+            Stopwatch sampleSw = Stopwatch.StartNew();
+            bool failed = false;
+
+            try
+            {
+                while (sw.ElapsedMilliseconds < durationMs)
+                {
+                    if (stopRequested != null && stopRequested())
+                    {
+                        res.Passed = false;
+                        res.FailureReason = "STOP_REQUESTED";
+                        failed = true;
+                        break;
+                    }
+
+                    ulong hash;
+                    double gflops;
+                    int cudaRc;
+                    if (!RunCudaFmaPass(dOut, hostBuf, out hash, out gflops, out cudaRc))
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.FailureReason = string.Format(CultureInfo.InvariantCulture, "CUDA PTX execution failed (rc={0}) — GPU hang/TDR.", cudaRc);
+                        failed = true;
+                        break;
+                    }
+
+                    if (captureReferenceHash && !_hasFmaRefHash)
+                    {
+                        _fmaRefHash = hash;
+                        _hasFmaRefHash = true;
+                    }
+                    else if (_hasFmaRefHash && hash != _fmaRefHash)
+                    {
+                        res.Passed = false;
+                        res.MathMismatchDetected = true;
+                        res.FailureReason = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "CUDA PTX deterministic math checksum mismatch (expected 0x{0:X16}, got 0x{1:X16}).",
+                            _fmaRefHash,
+                            hash);
+                        failed = true;
+                        break;
+                    }
+
+                    sumGflops += gflops;
+                    cudaPasses++;
+
+                    int curD3dHr;
+                    lock (d3dLock) { curD3dHr = d3dRemovedHr; }
+                    if (curD3dHr != 0)
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.DeviceRemovedHresult = curD3dHr;
+                        res.FailureReason = string.Format(CultureInfo.InvariantCulture, "D3D11 DXGI_ERROR_DEVICE_REMOVED (0x{0:X8}).", curD3dHr);
+                        failed = true;
+                        break;
+                    }
+
+                    if (sampleSw.ElapsedMilliseconds >= 300 || (teleSamples == 0 && (durationMs < 2000 || sw.ElapsedMilliseconds >= 500)))
+                    {
+                        sampleSw.Restart();
+                        GpuCapabilities snap = hw.ProbeCapabilities();
+                        if (snap.Detected)
+                        {
+                            if (snap.CurrentCoreClockMhz.HasValue) sumClock += snap.CurrentCoreClockMhz.Value;
+                            if (snap.CurrentMemClockMhz.HasValue) sumMemClock += snap.CurrentMemClockMhz.Value;
+                            if (snap.CoreVoltageMv.HasValue) sumMv += snap.CoreVoltageMv.Value;
+                            if (snap.PowerDrawWatts.HasValue) sumW += snap.PowerDrawWatts.Value;
+                            if (snap.TemperatureC.HasValue) sumTemp += snap.TemperatureC.Value;
+                            if (snap.FanSpeedPct.HasValue) sumFan += snap.FanSpeedPct.Value;
+                            teleSamples++;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref stop3d, 1);
+                d3dThread.Join(3000);
+                try { _cuMemFree(dOut); } catch { }
+            }
+
+            if (!failed)
+            {
+                string ev4101Detail;
+                if (hw.HasDisplayEvent4101Since(startUtc, out ev4101Detail))
+                {
+                    res.Passed = false;
+                    res.TdrDetected = true;
+                    res.DisplayEvent4101Detected = true;
+                    res.FailureReason = ev4101Detail;
+                    failed = true;
+                }
+            }
+
+            GpuMetricsSnapshot m = new GpuMetricsSnapshot();
+            if (teleSamples > 0)
+            {
+                m.CoreClockMhz = (int)Math.Round(sumClock / teleSamples);
+                m.MemClockMhz = (int)Math.Round(sumMemClock / teleSamples);
+                m.VoltageMv = Math.Round(sumMv / teleSamples, 1);
+                m.PowerWatts = Math.Round(sumW / teleSamples, 1);
+                m.TempC = Math.Round(sumTemp / teleSamples, 1);
+                m.FanPct = (int)Math.Round(sumFan / teleSamples);
+            }
+            if (cudaPasses > 0)
+            {
+                m.ComputeGflops = Math.Round(sumGflops / cudaPasses, 1);
+            }
+            lock (d3dLock)
+            {
+                if (d3dTotalSec > 0.001)
+                {
+                    m.RenderScoreFps = Math.Round(d3dTotalDraws / d3dTotalSec, 1);
+                }
+            }
+            if (m.CoreClockMhz > 0 && m.ComputeGflops > 0.1)
+            {
+                m.ThroughputPerMhz = Math.Round(m.ComputeGflops / m.CoreClockMhz, 4);
+                if (baselineThroughputPerMhz > 0.01)
+                {
+                    double dropPct = ((baselineThroughputPerMhz - m.ThroughputPerMhz) / baselineThroughputPerMhz) * 100.0;
+                    m.ClockStretchPct = Math.Round(Math.Max(0.0, dropPct), 2);
+                    if (!failed && dropPct > 6.5)
+                    {
+                        res.Passed = false;
+                        res.ClockStretchDetected = true;
+                        res.FailureReason = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Clock stretching detected ({0:F1}% throughput/MHz drop below baseline).",
+                            dropPct);
+                        failed = true;
+                    }
+                }
+            }
+
+            res.Metrics = m;
+            res.SamplesCollected = teleSamples;
+            if (!failed)
+            {
+                res.Passed = true;
+            }
+            return res;
+        }
+
+        public GpuStressRunResult RunTransientCliffGate(
+            IGpuHardwareBackend hw,
+            int pulseCount,
+            double baselineThroughputPerMhz,
+            Func<bool> stopRequested)
+        {
+            GpuStressRunResult agg = new GpuStressRunResult();
+            int pulses = Math.Max(4, pulseCount);
+            double sumClock = 0.0, sumMv = 0.0, sumW = 0.0, sumTemp = 0.0, sumGflops = 0.0, sumFps = 0.0;
+            int counted = 0;
+
+            for (int p = 0; p < pulses; p++)
+            {
+                if (stopRequested != null && stopRequested())
+                {
+                    agg.Passed = false;
+                    agg.FailureReason = "STOP_REQUESTED";
+                    return agg;
+                }
+
+                // Idle valley (drops GPU toward P8 low voltage)
+                int idleMs = 180 + ((p % 3) * 70);
+                Thread.Sleep(idleMs);
+
+                // Sudden P0 100% 3D + Compute cliff-jump burst
+                int burstMs = 280 + ((p % 2) * 140);
+                GpuStressRunResult burst = RunCombinedStress(hw, burstMs, baselineThroughputPerMhz, false, stopRequested);
+                if (!burst.Passed)
+                {
+                    burst.FailureReason = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Transient pulse {0}/{1} failed: {2}",
+                        p + 1,
+                        pulses,
+                        burst.FailureReason);
+                    return burst;
+                }
+
+                sumClock += burst.Metrics.CoreClockMhz;
+                sumMv += burst.Metrics.VoltageMv;
+                sumW += burst.Metrics.PowerWatts;
+                sumTemp += burst.Metrics.TempC;
+                sumGflops += burst.Metrics.ComputeGflops;
+                sumFps += burst.Metrics.RenderScoreFps;
+                counted++;
+            }
+
+            agg.Passed = true;
+            agg.SamplesCollected = counted;
+            if (counted > 0)
+            {
+                agg.Metrics.CoreClockMhz = (int)Math.Round(sumClock / counted);
+                agg.Metrics.VoltageMv = Math.Round(sumMv / counted, 1);
+                agg.Metrics.PowerWatts = Math.Round(sumW / counted, 1);
+                agg.Metrics.TempC = Math.Round(sumTemp / counted, 1);
+                agg.Metrics.ComputeGflops = Math.Round(sumGflops / counted, 1);
+                agg.Metrics.RenderScoreFps = Math.Round(sumFps / counted, 1);
+                if (agg.Metrics.CoreClockMhz > 0)
+                {
+                    agg.Metrics.ThroughputPerMhz = Math.Round(agg.Metrics.ComputeGflops / agg.Metrics.CoreClockMhz, 4);
+                }
+            }
+            return agg;
+        }
+
+        public GpuStressRunResult RunVramBandwidthCheck(
+            IGpuHardwareBackend hw,
+            int passes,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            GpuStressRunResult res = new GpuStressRunResult();
+            DateTime startUtc = DateTime.UtcNow;
+
+            if (_cudaCtx == IntPtr.Zero || _fnVramInit == IntPtr.Zero)
+            {
+                string initErr;
+                if (!Initialize(out initErr))
+                {
+                    res.Passed = false;
+                    res.FailureReason = initErr;
+                    return res;
+                }
+            }
+            if (_cuCtxSetCurrent != null) _cuCtxSetCurrent(_cudaCtx);
+
+            uint words = VramBufferWords;
+            ulong bytesPerBuf = (ulong)words * 4UL;
+            uint hashBlocks = 256u;
+            uint hashThreads = 256u;
+            uint hashTotal = hashBlocks * hashThreads;
+
+            ulong dSrc = 0, dDst = 0, dHashes = 0;
+            int rc = _cuMemAlloc(out dSrc, (UIntPtr)bytesPerBuf);
+            if (rc == 0) rc = _cuMemAlloc(out dDst, (UIntPtr)bytesPerBuf);
+            if (rc == 0) rc = _cuMemAlloc(out dHashes, (UIntPtr)(hashTotal * 4u));
+            if (rc != 0)
+            {
+                if (dHashes != 0) try { _cuMemFree(dHashes); } catch { }
+                if (dDst != 0) try { _cuMemFree(dDst); } catch { }
+                if (dSrc != 0) try { _cuMemFree(dSrc); } catch { }
+                res.Passed = false;
+                res.TdrDetected = true;
+                res.FailureReason = "GDDR7 VRAM allocation failed (rc=" + rc + ").";
+                return res;
+            }
+
+            try
+            {
+                uint seed = VramSeed;
+                uint xorMask = VramXorMask;
+                uint streamBlocks = 1024u;
+                uint streamThreads = 256u;
+
+                GCHandle hSrc = GCHandle.Alloc(dSrc, GCHandleType.Pinned);
+                GCHandle hDst = GCHandle.Alloc(dDst, GCHandleType.Pinned);
+                GCHandle hHashPtr = GCHandle.Alloc(dHashes, GCHandleType.Pinned);
+                GCHandle hWords = GCHandle.Alloc(words, GCHandleType.Pinned);
+                GCHandle hSeed = GCHandle.Alloc(seed, GCHandleType.Pinned);
+                GCHandle hXor = GCHandle.Alloc(xorMask, GCHandleType.Pinned);
+
+                try
+                {
+                    // 1. Initialize deterministic pattern in VRAM
+                    IntPtr[] initParams = new IntPtr[] { hSrc.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hSeed.AddrOfPinnedObject() };
+                    rc = _cuLaunch(_fnVramInit, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, initParams, IntPtr.Zero);
+                    if (rc == 0) rc = _cuCtxSync();
+                    if (rc != 0)
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.FailureReason = "GDDR7 VRAM init kernel failed (rc=" + rc + ").";
+                        return res;
+                    }
+
+                    // 2. Timed ping-pong streaming read+write passes (even number of passes ensures deterministic final state in dSrc)
+                    int effectivePasses = Math.Max(4, passes);
+                    if ((effectivePasses & 1) == 1) effectivePasses++;
+
+                    IntPtr[] pAtoB = new IntPtr[] { hSrc.AddrOfPinnedObject(), hDst.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
+                    IntPtr[] pBtoA = new IntPtr[] { hDst.AddrOfPinnedObject(), hSrc.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
+
+                    Stopwatch sw = Stopwatch.StartNew();
+                    for (int p = 0; p < effectivePasses; p++)
+                    {
+                        if (stopRequested != null && stopRequested())
+                        {
+                            res.Passed = false;
+                            res.FailureReason = "STOP_REQUESTED";
+                            return res;
+                        }
+                        IntPtr[] prm = ((p & 1) == 0) ? pAtoB : pBtoA;
+                        rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, prm, IntPtr.Zero);
+                        if (rc != 0) break;
+                    }
+                    if (rc == 0) rc = _cuCtxSync();
+                    sw.Stop();
+                    if (rc != 0)
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.FailureReason = "GDDR7 VRAM streaming kernel failed (rc=" + rc + ").";
+                        return res;
+                    }
+
+                    // 3. Checksum entire 192 MB buffer to catch any silent GDDR7 bitflip
+                    IntPtr[] chkParams = new IntPtr[] { hSrc.AddrOfPinnedObject(), hHashPtr.AddrOfPinnedObject(), hWords.AddrOfPinnedObject() };
+                    rc = _cuLaunch(_fnVramChecksum, hashBlocks, 1u, 1u, hashThreads, 1u, 1u, 0u, IntPtr.Zero, chkParams, IntPtr.Zero);
+                    if (rc == 0) rc = _cuCtxSync();
+                    if (rc != 0)
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.FailureReason = "GDDR7 VRAM checksum kernel failed (rc=" + rc + ").";
+                        return res;
+                    }
+
+                    uint[] hostHashes = new uint[hashTotal];
+                    GCHandle hHost = GCHandle.Alloc(hostHashes, GCHandleType.Pinned);
+                    try
+                    {
+                        rc = _cuMemcpyDtoH(hHost.AddrOfPinnedObject(), dHashes, (UIntPtr)(hashTotal * 4u));
+                    }
+                    finally
+                    {
+                        hHost.Free();
+                    }
+                    if (rc != 0)
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.FailureReason = "GDDR7 VRAM checksum copy failed (rc=" + rc + ").";
+                        return res;
+                    }
+
+                    ulong finalHash = 0xCBF29CE484222325UL;
+                    for (int i = 0; i < hostHashes.Length; i++)
+                    {
+                        finalHash ^= hostHashes[i];
+                        finalHash *= 0x100000001B3UL;
+                    }
+
+                    if (captureReferenceHash && !_hasVramRefHash)
+                    {
+                        _vramRefHash = finalHash;
+                        _hasVramRefHash = true;
+                    }
+                    else if (_hasVramRefHash && finalHash != _vramRefHash)
+                    {
+                        res.Passed = false;
+                        res.MathMismatchDetected = true;
+                        res.FailureReason = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "GDDR7 VRAM checksum mismatch (expected 0x{0:X16}, got 0x{1:X16}).",
+                            _vramRefHash,
+                            finalHash);
+                        return res;
+                    }
+
+                    string ev4101;
+                    if (hw.HasDisplayEvent4101Since(startUtc, out ev4101))
+                    {
+                        res.Passed = false;
+                        res.TdrDetected = true;
+                        res.DisplayEvent4101Detected = true;
+                        res.FailureReason = ev4101;
+                        return res;
+                    }
+
+                    // Each pass reads bytesPerBuf and writes bytesPerBuf = 2 * bytesPerBuf total memory traffic
+                    double totalBytes = (double)effectivePasses * 2.0 * (double)bytesPerBuf;
+                    double sec = Math.Max(0.0005, sw.Elapsed.TotalSeconds);
+                    double gbs = totalBytes / (sec * 1e9);
+
+                    GpuCapabilities snap = hw.ProbeCapabilities();
+                    res.Metrics.VramBandwidthGbs = Math.Round(gbs, 1);
+                    if (snap.CurrentCoreClockMhz.HasValue) res.Metrics.CoreClockMhz = snap.CurrentCoreClockMhz.Value;
+                    if (snap.CurrentMemClockMhz.HasValue) res.Metrics.MemClockMhz = snap.CurrentMemClockMhz.Value;
+                    if (snap.CoreVoltageMv.HasValue) res.Metrics.VoltageMv = snap.CoreVoltageMv.Value;
+                    if (snap.PowerDrawWatts.HasValue) res.Metrics.PowerWatts = snap.PowerDrawWatts.Value;
+                    if (snap.TemperatureC.HasValue) res.Metrics.TempC = snap.TemperatureC.Value;
+                    res.Passed = true;
+                    res.SamplesCollected = effectivePasses;
+                    return res;
+                }
+                finally
+                {
+                    hSrc.Free();
+                    hDst.Free();
+                    hHashPtr.Free();
+                    hWords.Free();
+                    hSeed.Free();
+                    hXor.Free();
+                }
+            }
+            finally
+            {
+                try { _cuMemFree(dHashes); } catch { }
+                try { _cuMemFree(dDst); } catch { }
+                try { _cuMemFree(dSrc); } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            ReleaseD3D11();
+            ReleaseCudaContext();
+        }
+    }
+
+    public sealed class SimulatedGpuStressBackend : IGpuStressBackend
+    {
+        private readonly SimulatedGpuBackend _sim;
+        public Action OnCombinedStressCalled { get; set; }
+
+        public SimulatedGpuStressBackend(SimulatedGpuBackend sim)
+        {
+            _sim = sim;
+        }
+
+        public bool Initialize(out string error)
+        {
+            error = string.Empty;
+            return true;
+        }
+
+        public void ResetContextsAfterTdr()
+        {
+        }
+
+        public GpuStressRunResult RunCombinedStress(
+            IGpuHardwareBackend hw,
+            int durationMs,
+            double baselineThroughputPerMhz,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            if (OnCombinedStressCalled != null)
+            {
+                OnCombinedStressCalled();
+            }
+            GpuStressRunResult res = new GpuStressRunResult();
+            if (stopRequested != null && stopRequested())
+            {
+                res.Passed = false;
+                res.FailureReason = "STOP_REQUESTED";
+                return res;
+            }
+
+            if (_sim.CurrentCoreOffsetMhz >= _sim.CoreSteadyFailOffsetMhz)
+            {
+                res.Passed = false;
+                res.TdrDetected = true;
+                res.DeviceRemovedHresult = unchecked((int)0x887A0005);
+                if (_sim.TriggerEvent4101OnFail)
+                {
+                    _sim.LastFailWasEvent4101 = true;
+                    res.DisplayEvent4101Detected = true;
+                    res.FailureReason = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Simulated DXGI_ERROR_DEVICE_REMOVED (0x887A0005) + Display Event 4101 at +{0} MHz core offset.",
+                        _sim.CurrentCoreOffsetMhz);
+                }
+                else
+                {
+                    res.MathMismatchDetected = true;
+                    res.FailureReason = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Simulated CUDA PTX math mismatch at +{0} MHz core offset.",
+                        _sim.CurrentCoreOffsetMhz);
+                }
+                return res;
+            }
+
+            if (_sim.CurrentMemOffsetMhz >= _sim.MemHardFailOffsetMhz)
+            {
+                res.Passed = false;
+                res.MathMismatchDetected = true;
+                res.FailureReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Simulated GDDR7 checksum error at +{0} MHz memory offset.",
+                    _sim.CurrentMemOffsetMhz);
+                return res;
+            }
+
+            res.Passed = true;
+            res.Metrics = _sim.ComputeMetricsForCurrentState();
+            res.SamplesCollected = 4;
+            return res;
+        }
+
+        public GpuStressRunResult RunTransientCliffGate(
+            IGpuHardwareBackend hw,
+            int pulseCount,
+            double baselineThroughputPerMhz,
+            Func<bool> stopRequested)
+        {
+            GpuStressRunResult res = new GpuStressRunResult();
+            if (stopRequested != null && stopRequested())
+            {
+                res.Passed = false;
+                res.FailureReason = "STOP_REQUESTED";
+                return res;
+            }
+
+            if (_sim.CurrentCoreOffsetMhz >= _sim.CoreTransientFailOffsetMhz)
+            {
+                res.Passed = false;
+                res.MathMismatchDetected = true;
+                res.FailureReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Simulated P8<->P0 transient Vdroop mismatch at +{0} MHz core offset.",
+                    _sim.CurrentCoreOffsetMhz);
+                return res;
+            }
+
+            res.Passed = true;
+            res.Metrics = _sim.ComputeMetricsForCurrentState();
+            res.SamplesCollected = Math.Max(4, pulseCount);
+            return res;
+        }
+
+        public GpuStressRunResult RunVramBandwidthCheck(
+            IGpuHardwareBackend hw,
+            int passes,
+            bool captureReferenceHash,
+            Func<bool> stopRequested)
+        {
+            GpuStressRunResult res = new GpuStressRunResult();
+            if (stopRequested != null && stopRequested())
+            {
+                res.Passed = false;
+                res.FailureReason = "STOP_REQUESTED";
+                return res;
+            }
+
+            if (_sim.CurrentMemOffsetMhz >= _sim.MemHardFailOffsetMhz)
+            {
+                res.Passed = false;
+                res.MathMismatchDetected = true;
+                res.FailureReason = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Simulated GDDR7 checksum mismatch at +{0} MHz memory offset.",
+                    _sim.CurrentMemOffsetMhz);
+                return res;
+            }
+
+            res.Passed = true;
+            res.Metrics = _sim.ComputeMetricsForCurrentState();
+            res.SamplesCollected = Math.Max(4, passes);
+            return res;
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+}

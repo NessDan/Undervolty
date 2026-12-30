@@ -699,7 +699,7 @@ namespace Undervolty.App
                 return;
             }
             MainForm form = EnsureMainForm();
-            if (tabIndex >= 0 && tabIndex <= 3)
+            if (tabIndex >= 0 && tabIndex <= 4)
             {
                 form.SelectTab(tabIndex);
             }
