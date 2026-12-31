@@ -40,6 +40,15 @@ namespace Undervolty.App
         public uint Memory;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NvmlProcessInfoV2
+    {
+        public uint Pid;
+        public ulong UsedGpuMemory;
+        public uint GpuInstanceId;
+        public uint ComputeInstanceId;
+    }
+
     public static class NvmlNvapiNative
     {
         public const uint ClockOffsetV1Version = 0x01000018u; // (1u << 24) | 24u
@@ -94,6 +103,9 @@ namespace Undervolty.App
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int NvmlDeviceGetUtilFn(IntPtr device, out NvmlUtilization util);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int NvmlDeviceGetProcsV2Fn(IntPtr device, ref uint count, [In, Out] NvmlProcessInfoV2[] infos);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int NvmlDeviceClockOffsetsFn(IntPtr device, ref NvmlClockOffsetV1 info);
@@ -455,6 +467,22 @@ namespace Undervolty.App
             util = new NvmlUtilization();
             NvmlDeviceGetUtilFn fn = ResolveNvml<NvmlDeviceGetUtilFn>("nvmlDeviceGetUtilizationRates");
             return fn != null ? fn(device, out util) : -1;
+        }
+
+        public static int GetGraphicsRunningProcessesV2(IntPtr device, ref uint count, NvmlProcessInfoV2[] infos)
+        {
+            NvmlDeviceGetProcsV2Fn fn = ResolveNvml<NvmlDeviceGetProcsV2Fn>(
+                "nvmlDeviceGetGraphicsRunningProcesses_v2",
+                "nvmlDeviceGetGraphicsRunningProcesses_v3");
+            return fn != null ? fn(device, ref count, infos) : -1;
+        }
+
+        public static int GetComputeRunningProcessesV2(IntPtr device, ref uint count, NvmlProcessInfoV2[] infos)
+        {
+            NvmlDeviceGetProcsV2Fn fn = ResolveNvml<NvmlDeviceGetProcsV2Fn>(
+                "nvmlDeviceGetComputeRunningProcesses_v2",
+                "nvmlDeviceGetComputeRunningProcesses_v3");
+            return fn != null ? fn(device, ref count, infos) : -1;
         }
 
         public static int GetFanSpeed(IntPtr device, out uint fanPct)

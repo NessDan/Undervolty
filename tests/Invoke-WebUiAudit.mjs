@@ -429,6 +429,34 @@ function makeFixtureGpuStatus() {
       ],
     },
     bootStartup: { exists: true, enabled: true, status: 'ACTIVE', profileName: 'RTX 5080 Sweet-Spot Undervolt (+255MHz)' },
+    smartSwitcher: {
+      schemaVersion: 1,
+      enabled: true,
+      taskInstalled: true,
+      daemonAlive: true,
+      status: 'ACTIVE',
+      activeTier: 'SweetSpot',
+      activeProfileId: 'rtx-5080-sweet-spot-255mhz',
+      activeProfileName: 'RTX 5080 Sweet-Spot (+255MHz)',
+      regimeReason: 'Local AI Bandwidth Mode: ollama_llama_server.exe (GDDR7 optimal)',
+      foregroundExe: 'ollama_llama_server.exe',
+      detectedAiExe: 'ollama_llama_server.exe',
+      gpuUtilPct: 68,
+      memUtilPct: 84,
+      normalizedGpuDemandPct: 61.9,
+      cpuTotalPct: 14.2,
+      cpuTop4Pct: 38.5,
+      liveCoreClockMhz: 2805,
+      livePowerWatts: 192.9,
+      liveTempC: 46,
+      pstate: 0,
+      switchCount: 5,
+      quietProfileId: 'rtx-5080-quiet-660mhz',
+      sweetSpotProfileId: 'rtx-5080-sweet-spot-255mhz',
+      maxFpsProfileId: 'rtx-5080-max-fps-435mhz',
+      appRules: [{ exeName: 'cs2.exe', targetTier: 'Quiet' }],
+      recentEvents: ['[03:15:02] Quiet -> SweetSpot (Local AI Bandwidth Mode)'],
+    },
     profiles: [{
       id: 'rtx-5080-sweet-spot-255mhz',
       name: 'RTX 5080 Sweet-Spot (+255MHz)',
@@ -437,6 +465,14 @@ function makeFixtureGpuStatus() {
       maxLockedClockMhz: 2820,
       memClockOffsetMhz: 1500,
       powerLimitWatts: 360.0,
+    }, {
+      id: 'rtx-5080-quiet-660mhz',
+      name: 'RTX 5080 Quiet (+660MHz)',
+      goalPreset: 'Quiet',
+      coreClockOffsetMhz: 660,
+      maxLockedClockMhz: 2535,
+      memClockOffsetMhz: 500,
+      powerLimitWatts: 288.0,
     }],
   };
 }
@@ -1320,12 +1356,16 @@ async function main() {
         heroVolt: (document.getElementById('gpuHeroVolt')?.textContent || '').trim(),
         heroMem: (document.getElementById('gpuHeroMem')?.textContent || '').trim(),
         heroAb: (document.getElementById('gpuHeroAb')?.textContent || '').trim(),
-        goalBtns: document.querySelectorAll('#gpuGoalSweetSpot, #gpuGoalQuiet, #gpuGoalMaxFps').length
+        goalBtns: document.querySelectorAll('#gpuGoalSweetSpot, #gpuGoalQuiet, #gpuGoalMaxFps').length,
+        smartCardVisible: getComputedStyle(document.getElementById('gpuSmartCard')).display !== 'none',
+        smartBadge: (document.getElementById('gpuSmartBadge')?.textContent || '').trim(),
+        smartChips: document.querySelectorAll('#gpuSmartRuleChips .gpu-rule-chip').length,
+        smartSelectsValid: ['gpuSmartQuietSel', 'gpuSmartSweetSel', 'gpuSmartMaxSel'].every(id => (document.getElementById(id)?.selectedIndex ?? -1) >= 0)
       })`);
       const summary = gpuAudit.issues.slice(0, 6).map((x) => `${x.code}: ${x.detail}`).join(' | ');
       record(
-        gpuAudit.issueCount === 0 && gpuMeta.gpuVisible && gpuMeta.goalBtns === 3 && gpuMeta.heroCore.includes('255'),
-        `[GPU_TAB @ ${vp.name}] Zero overflow/clipping/pill-wrap and renders 4 Hero KPIs + 3 Goal Presets`,
+        gpuAudit.issueCount === 0 && gpuMeta.gpuVisible && gpuMeta.goalBtns === 3 && gpuMeta.heroCore.includes('255') && gpuMeta.smartCardVisible && gpuMeta.smartBadge.includes('SweetSpot') && gpuMeta.smartChips === 1 && gpuMeta.smartSelectsValid,
+        `[GPU_TAB @ ${vp.name}] Zero overflow/clipping/pill-wrap and renders 4 Hero KPIs, 3 Goal Presets, & Smart Auto-Pilot card`,
         `${summary} meta=${JSON.stringify(gpuMeta)}`
       );
       if (args.screenshotsDir && (vp.w === 412 || vp.w === 1280)) {

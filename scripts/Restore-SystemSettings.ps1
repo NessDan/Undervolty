@@ -124,7 +124,7 @@ if (-not $KeepSmuProfile) {
     }
 
     $removedBoot = $false
-    foreach ($btn in @('Undervolty-ApplyBootProfile', 'UndervoltFinder-ApplyBootProfile')) {
+    foreach ($btn in @('Undervolty-ApplyBootProfile', 'UndervoltFinder-ApplyBootProfile', 'Undervolty-ApplyGpuBootProfile', 'Undervolty-GpuSmartSwitcher')) {
         $bt = Get-ScheduledTask -TaskName $btn -ErrorAction SilentlyContinue
         if ($null -ne $bt) {
             Unregister-ScheduledTask -TaskName $btn -Confirm:$false
@@ -156,11 +156,25 @@ if (-not $KeepSmuProfile) {
     }
 
     $bootWrapperPath = Join-Path $cfg.Paths.ReportsDir 'Invoke-BootProfileSafe.ps1'
-    foreach ($cleanFile in @($guardPath, $bootMetaPath, $postCrashPath, $pausedFlagPath, $bootWrapperPath)) {
+    $gpuBootMetaPath = Join-Path $cfg.Paths.StateDir 'gpu_boot_auto_apply.json'
+    $gpuGuardPath = Join-Path $cfg.Paths.StateDir 'gpu_precommit_guard.json'
+    foreach ($cleanFile in @($guardPath, $bootMetaPath, $postCrashPath, $pausedFlagPath, $bootWrapperPath, $gpuBootMetaPath, $gpuGuardPath)) {
         if (Test-Path -Path $cleanFile) {
             Remove-Item -Path $cleanFile -Force -ErrorAction SilentlyContinue
             Write-Host "[OK] Cleaned $(Split-Path -Leaf $cleanFile)." -ForegroundColor Green
         }
+    }
+    $gpuSmartCfgPath = Join-Path $cfg.Paths.StateDir 'gpu_smart_switcher_config.json'
+    if (Test-Path -Path $gpuSmartCfgPath) {
+        try {
+            $smartCfg = Read-JsonShared -Path $gpuSmartCfgPath -AsHashtable
+            if ($null -ne $smartCfg -and ($smartCfg -is [System.Collections.IDictionary])) {
+                $smartCfg['enabled'] = $false
+                $smartCfg['taskInstalled'] = $false
+                Save-JsonAtomic -Path $gpuSmartCfgPath -Data $smartCfg
+                Write-Host "[OK] Disabled GPU Smart Auto-Pilot config (saved app rules preserved)." -ForegroundColor Green
+            }
+        } catch {}
     }
     if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
         foreach ($pdRel in @('boot_profile.json', 'Invoke-BootProfileSafe.ps1', 'Apply-FinalOverclock.ps1')) {

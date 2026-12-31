@@ -1560,3 +1560,100 @@ function Get-SavedGpuProfiles {
     }
     return @($items)
 }
+
+function Get-GpuSmartSwitcherState {
+    param(
+        $Config = $null,
+        [string]$StateDirOverride = ''
+    )
+    $stateDir = if (-not [string]::IsNullOrWhiteSpace($StateDirOverride)) {
+        $StateDirOverride
+    } elseif ($null -ne $Config -and $null -ne $Config.Paths -and (-not [string]::IsNullOrWhiteSpace([string]$Config.Paths.StateDir))) {
+        [string]$Config.Paths.StateDir
+    } else {
+        $dr = if (Get-Command Get-DataRoot -ErrorAction SilentlyContinue) { Get-DataRoot } else { Join-Path $env:LOCALAPPDATA 'Undervolty' }
+        Join-Path $dr 'state'
+    }
+
+    $cfgRaw = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_smart_switcher_config.json')
+    $stRaw = Read-GpuJsonShared -Path (Join-Path $stateDir 'gpu_smart_switcher_status.json')
+    $cfgOk = ($null -ne $cfgRaw -and ($cfgRaw -is [System.Collections.IDictionary]))
+    $stOk = ($null -ne $stRaw -and ($stRaw -is [System.Collections.IDictionary]))
+
+    $enabled = if ($cfgOk -and $null -ne $cfgRaw['enabled']) { [bool]$cfgRaw['enabled'] } else { $false }
+    $taskInstalled = if ($cfgOk -and $null -ne $cfgRaw['taskInstalled']) { [bool]$cfgRaw['taskInstalled'] } else { $false }
+    $quietId = if ($cfgOk -and $null -ne $cfgRaw['quietProfileId']) { [string]$cfgRaw['quietProfileId'] } else { '' }
+    $sweetId = if ($cfgOk -and $null -ne $cfgRaw['sweetSpotProfileId']) { [string]$cfgRaw['sweetSpotProfileId'] } else { '' }
+    $maxId = if ($cfgOk -and $null -ne $cfgRaw['maxFpsProfileId']) { [string]$cfgRaw['maxFpsProfileId'] } else { '' }
+    $upHold = if ($cfgOk -and $null -ne $cfgRaw['upshiftHoldSeconds']) { [int]$cfgRaw['upshiftHoldSeconds'] } else { 8 }
+    $downHold = if ($cfgOk -and $null -ne $cfgRaw['downshiftHoldSeconds']) { [int]$cfgRaw['downshiftHoldSeconds'] } else { 40 }
+
+    $rules = [System.Collections.Generic.List[object]]::new()
+    if ($cfgOk -and $null -ne $cfgRaw['appRules'] -and ($cfgRaw['appRules'] -is [System.Collections.IEnumerable]) -and (-not ($cfgRaw['appRules'] -is [string]))) {
+        foreach ($r in $cfgRaw['appRules']) {
+            if ($r -is [System.Collections.IDictionary]) {
+                $exe = ([string]($r['exeName'] ?? '')).Trim()
+                if ($exe -match '^[A-Za-z0-9._\- ()]{1,80}\.exe$' -and $exe -notmatch '\.\.') {
+                    $tier = [string]($r['targetTier'] ?? 'SweetSpot')
+                    if (@('Quiet', 'SweetSpot', 'MaxFps', 'Stock') -notcontains $tier) { $tier = 'SweetSpot' }
+                    $rules.Add([ordered]@{ exeName = $exe; targetTier = $tier })
+                }
+            }
+        }
+    }
+
+    $daemonPid = 0
+    $daemonAlive = $false
+    if ($stOk -and $null -ne $stRaw['daemonPid'] -and [int]::TryParse([string]$stRaw['daemonPid'], [ref]$daemonPid) -and $daemonPid -gt 0) {
+        $proc = Get-Process -Id $daemonPid -ErrorAction SilentlyContinue
+        if ($null -ne $proc -and ($proc.ProcessName -ieq 'Undervolty')) {
+            $daemonAlive = $true
+        }
+    }
+
+    $statusStr = if ($stOk -and (-not [string]::IsNullOrWhiteSpace([string]$stRaw['status']))) { [string]$stRaw['status'] } else { if ($enabled) { 'STANDBY' } else { 'DISABLED' } }
+    if (-not $daemonAlive -and ($statusStr -ieq 'ACTIVE' -or $statusStr -ieq 'PAUSED_DISCOVERY')) {
+        $statusStr = if ($enabled) { 'STANDBY' } else { 'DISABLED' }
+    }
+
+    $events = [System.Collections.Generic.List[string]]::new()
+    if ($stOk -and $null -ne $stRaw['recentEvents'] -and ($stRaw['recentEvents'] -is [System.Collections.IEnumerable]) -and (-not ($stRaw['recentEvents'] -is [string]))) {
+        foreach ($ev in $stRaw['recentEvents']) {
+            $s = [string]$ev
+            if (-not [string]::IsNullOrWhiteSpace($s)) { $events.Add($s) }
+        }
+    }
+
+    return [ordered]@{
+        schemaVersion          = 1
+        enabled                = $enabled
+        taskInstalled          = $taskInstalled
+        daemonAlive            = $daemonAlive
+        status                 = $statusStr
+        activeTier             = if ($stOk -and $null -ne $stRaw['activeTier']) { [string]$stRaw['activeTier'] } else { '' }
+        activeProfileId        = if ($stOk -and $null -ne $stRaw['activeProfileId']) { [string]$stRaw['activeProfileId'] } else { '' }
+        activeProfileName      = if ($stOk -and $null -ne $stRaw['activeProfileName']) { [string]$stRaw['activeProfileName'] } else { '' }
+        regimeReason           = if ($stOk -and (-not [string]::IsNullOrWhiteSpace([string]$stRaw['regimeReason']))) { [string]$stRaw['regimeReason'] } else { 'Smart Auto-Pilot is off' }
+        foregroundExe          = if ($stOk -and $null -ne $stRaw['foregroundExe']) { [string]$stRaw['foregroundExe'] } else { '' }
+        detectedAiExe          = if ($stOk -and $null -ne $stRaw['detectedAiExe']) { [string]$stRaw['detectedAiExe'] } else { '' }
+        gpuUtilPct             = if ($stOk -and $null -ne $stRaw['gpuUtilPct']) { [int]$stRaw['gpuUtilPct'] } else { 0 }
+        memUtilPct             = if ($stOk -and $null -ne $stRaw['memUtilPct']) { [int]$stRaw['memUtilPct'] } else { 0 }
+        normalizedGpuDemandPct = if ($stOk -and $null -ne $stRaw['normalizedGpuDemandPct']) { [double]$stRaw['normalizedGpuDemandPct'] } else { 0.0 }
+        cpuTotalPct            = if ($stOk -and $null -ne $stRaw['cpuTotalPct']) { [double]$stRaw['cpuTotalPct'] } else { 0.0 }
+        cpuTop4Pct             = if ($stOk -and $null -ne $stRaw['cpuTop4Pct']) { [double]$stRaw['cpuTop4Pct'] } else { 0.0 }
+        liveCoreClockMhz       = if ($stOk -and $null -ne $stRaw['liveCoreClockMhz']) { [int]$stRaw['liveCoreClockMhz'] } else { 0 }
+        livePowerWatts         = if ($stOk -and $null -ne $stRaw['livePowerWatts']) { [double]$stRaw['livePowerWatts'] } else { 0.0 }
+        liveTempC              = if ($stOk -and $null -ne $stRaw['liveTempC']) { [int]$stRaw['liveTempC'] } else { 0 }
+        pstate                 = if ($stOk -and $null -ne $stRaw['pstate']) { [int]$stRaw['pstate'] } else { 8 }
+        switchCount            = if ($stOk -and $null -ne $stRaw['switchCount']) { [int]$stRaw['switchCount'] } else { 0 }
+        quietProfileId         = $quietId
+        sweetSpotProfileId     = $sweetId
+        maxFpsProfileId        = $maxId
+        upshiftHoldSeconds     = $upHold
+        downshiftHoldSeconds   = $downHold
+        appRules               = $rules.ToArray()
+        recentEvents           = $events.ToArray()
+        lastSwitchUtc          = if ($stOk -and $null -ne $stRaw['lastSwitchUtc']) { [string]$stRaw['lastSwitchUtc'] } else { '' }
+        updatedUtc             = if ($stOk -and $null -ne $stRaw['updatedUtc']) { [string]$stRaw['updatedUtc'] } else { '' }
+    }
+}

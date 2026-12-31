@@ -107,8 +107,11 @@ namespace Undervolty.App
             bool isStartupUninstall = HasFlag(args, "--gpu-startup-uninstall");
             bool isStressCheck = HasFlag(args, "--gpu-stress-selfcheck");
             bool isStressWorker = HasFlag(args, "--gpu-stress-worker");
+            bool isSmartDaemon = HasFlag(args, "--gpu-smart-daemon");
+            bool isSmartEnable = HasFlag(args, "--gpu-smart-enable");
+            bool isSmartDisable = HasFlag(args, "--gpu-smart-disable");
 
-            if (!isProbe && !isApply && !isReset && !isFinder && !isBootApply && !isStartupInstall && !isStartupUninstall && !isStressCheck && !isStressWorker)
+            if (!isProbe && !isApply && !isReset && !isFinder && !isBootApply && !isStartupInstall && !isStartupUninstall && !isStressCheck && !isStressWorker && !isSmartDaemon && !isSmartEnable && !isSmartDisable)
             {
                 return false;
             }
@@ -127,6 +130,38 @@ namespace Undervolty.App
                 return true;
             }
 
+            if (isSmartDaemon)
+            {
+                exitCode = GpuSmartSwitcherService.RunDaemonLoop(stateDir, profilesDir, deviceIndex);
+                return true;
+            }
+
+            if (isSmartEnable)
+            {
+                string err;
+                bool ok = GpuSmartSwitcherService.EnableSmartSwitcher(repoRoot, stateDir, profilesDir, simulate, out err);
+                if (!ok)
+                {
+                    NativeMethods.AttachToParentConsoleIfInteractive();
+                    Console.Error.WriteLine("Enable GPU Smart Auto-Pilot failed: " + err);
+                    exitCode = 1;
+                }
+                return true;
+            }
+
+            if (isSmartDisable)
+            {
+                string err;
+                bool ok = GpuSmartSwitcherService.DisableSmartSwitcher(stateDir, simulate, out err);
+                if (!ok)
+                {
+                    NativeMethods.AttachToParentConsoleIfInteractive();
+                    Console.Error.WriteLine("Disable GPU Smart Auto-Pilot failed: " + err);
+                    exitCode = 1;
+                }
+                return true;
+            }
+
             JavaScriptSerializer ser = new JavaScriptSerializer();
             ser.MaxJsonLength = 8 * 1024 * 1024;
 
@@ -142,6 +177,10 @@ namespace Undervolty.App
 
             if (isReset)
             {
+                if (!HasFlag(args, "--from-smart-daemon") && !string.IsNullOrEmpty(stateDir))
+                {
+                    GpuSmartSwitcherService.PauseIfEnabledForManualOverride(stateDir);
+                }
                 IGpuHardwareBackend hw = simulate ? (IGpuHardwareBackend)new SimulatedGpuBackend() : new LiveNvidiaGpuBackend(deviceIndex);
                 string err;
                 bool ok = hw.ResetToStock(out err);
@@ -160,6 +199,10 @@ namespace Undervolty.App
 
             if (isApply)
             {
+                if (!HasFlag(args, "--from-smart-daemon") && !string.IsNullOrEmpty(stateDir))
+                {
+                    GpuSmartSwitcherService.PauseIfEnabledForManualOverride(stateDir);
+                }
                 IGpuHardwareBackend hw = simulate ? (IGpuHardwareBackend)new SimulatedGpuBackend() : new LiveNvidiaGpuBackend(deviceIndex);
                 GpuCapabilities caps = hw.ProbeCapabilities();
                 int core = ParseIntArg(args, "--core", 0);

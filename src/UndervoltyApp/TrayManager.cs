@@ -886,6 +886,29 @@ namespace Undervolty.App
             List<GpuProfileEntry> gpuProfiles = GpuStateService.ListGpuProfiles(profilesDir);
             GpuBootAutoApplyMeta gpuBoot = GpuStateService.LoadGpuBootMeta(stateDir);
             GpuDiscoveryState gpuDisc = GpuStateService.LoadDiscoveryState(stateDir);
+            GpuSmartSwitcherConfig smartCfg = GpuSmartSwitcherService.LoadConfig(stateDir);
+            GpuSmartSwitcherStatus smartSt = GpuSmartSwitcherService.LoadStatus(stateDir);
+
+            bool smartOn = smartCfg != null && smartCfg.Enabled;
+            string smartLabel = smartOn
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Smart Auto-Pilot: ON ({0})",
+                    (smartSt != null && !string.IsNullOrEmpty(smartSt.ActiveTier)) ? smartSt.ActiveTier : "Active")
+                : "Smart Auto-Pilot: Off (Click to Enable)";
+            ToolStripMenuItem smartToggleItem = new ToolStripMenuItem(smartLabel);
+            smartToggleItem.Checked = smartOn;
+            smartToggleItem.ForeColor = smartOn ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
+            bool capturedSmartOn = smartOn;
+            smartToggleItem.Click += delegate { ToggleGpuSmartAutoPilotQuick(!capturedSmartOn); };
+            _switchGpuProfileMenu.DropDownItems.Add(smartToggleItem);
+
+            ToolStripMenuItem smartRulesItem = new ToolStripMenuItem("Auto-Pilot Rules && Live Status...");
+            smartRulesItem.ForeColor = DarkTheme.TextPrimary;
+            smartRulesItem.Click += delegate { OpenGpuSmartRulesFromTrayMenu(); };
+            _switchGpuProfileMenu.DropDownItems.Add(smartRulesItem);
+
+            _switchGpuProfileMenu.DropDownItems.Add(new ToolStripSeparator());
 
             string activePathNorm = string.Empty;
             if (gpuDisc != null && !string.IsNullOrEmpty(gpuDisc.ActiveProfilePath))
@@ -973,6 +996,87 @@ namespace Undervolty.App
             _switchGpuProfileMenu.DropDownItems.Add(openGpuItem);
         }
 
+        private void OpenGpuSmartRulesFromTrayMenu()
+        {
+            if (_uiMarshaler.IsDisposed) return;
+            if (_uiMarshaler.InvokeRequired)
+            {
+                _uiMarshaler.BeginInvoke((Action)delegate { OpenGpuSmartRulesFromTrayMenu(); });
+                return;
+            }
+            MainForm form = EnsureMainForm();
+            form.SelectTab(4);
+            form.BringToFrontAndFocus();
+            form.BeginInvoke((Action)delegate { form.OpenGpuSmartRulesFromTray(); });
+        }
+
+        private void ToggleGpuSmartAutoPilotQuick(bool enable)
+        {
+            string stateDir = ResolveStateDirForPrefs();
+            if (string.IsNullOrEmpty(stateDir))
+            {
+                stateDir = Path.Combine(StateService.ResolveDataRoot(_repoRoot), "state");
+            }
+            string profilesDir = (_latestSnapshot != null && !string.IsNullOrEmpty(_latestSnapshot.ProfilesDir))
+                ? _latestSnapshot.ProfilesDir
+                : Path.Combine(StateService.ResolveDataRoot(_repoRoot), "profiles");
+
+            string args = enable
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "--gpu-smart-enable --state-dir \"{0}\" --profiles-dir \"{1}\"",
+                    stateDir.TrimEnd('\\', '/'),
+                    profilesDir.TrimEnd('\\', '/'))
+                : string.Format(
+                    CultureInfo.InvariantCulture,
+                    "--gpu-smart-disable --state-dir \"{0}\"",
+                    stateDir.TrimEnd('\\', '/'));
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int exitCode;
+                string err;
+                bool ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out exitCode, out err);
+                bool done = ok && exitCode == 0;
+                try
+                {
+                    if (!_uiMarshaler.IsDisposed && _uiMarshaler.IsHandleCreated)
+                    {
+                        _uiMarshaler.BeginInvoke((Action)delegate
+                        {
+                            if (_mainForm != null && !_mainForm.IsDisposed)
+                            {
+                                _mainForm.RefreshGpuTabFromTray();
+                            }
+                            RefreshSnapshotLightweight();
+                            SyncMenuFromSnapshot(_latestSnapshot);
+                            UpdateTrayIcon(_latestSnapshot);
+                            try
+                            {
+                                _notifyIcon.ShowBalloonTip(
+                                    4500,
+                                    done
+                                        ? (enable ? "Undervolty Smart Auto-Pilot Enabled" : "Undervolty Smart Auto-Pilot Disabled")
+                                        : "Undervolty Smart Auto-Pilot Skipped",
+                                    done
+                                        ? (enable
+                                            ? "Dynamic GPU profile switching is active (Quiet / Sweet-Spot / Max FPS with zero UAC popups)."
+                                            : "Smart Auto-Pilot stopped; manual GPU profiles are active.")
+                                        : (string.IsNullOrEmpty(err) ? "Elevated Smart Auto-Pilot toggle did not complete." : err),
+                                    done ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            }
+                            catch
+                            {
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
         private void SwitchGpuProfileQuick(GpuProfileEntry profile)
         {
             if (profile == null) return;
@@ -981,6 +1085,7 @@ namespace Undervolty.App
             {
                 stateDir = Path.Combine(StateService.ResolveDataRoot(_repoRoot), "state");
             }
+            bool wasSmartOn = GpuSmartSwitcherService.LoadConfig(stateDir).Enabled;
             string cleanStateDir = stateDir.TrimEnd('\\', '/');
             string cleanName = (profile.Name ?? profile.Id ?? "GPU Profile").Replace("\"", "'");
             string cleanPath = (profile.FilePath ?? string.Empty).Replace("\"", string.Empty);
@@ -1028,10 +1133,11 @@ namespace Undervolty.App
                                     applied
                                         ? string.Format(
                                             CultureInfo.InvariantCulture,
-                                            "Applied '{0}' ({1:+#;-#;0} MHz Core / {2:+#;-#;0} MHz Mem).",
+                                            "Applied '{0}' ({1:+#;-#;0} MHz Core / {2:+#;-#;0} MHz Mem).{3}",
                                             profile.Name ?? profile.Id,
                                             profile.CoreClockOffsetMhz,
-                                            profile.MemClockOffsetMhz)
+                                            profile.MemClockOffsetMhz,
+                                            wasSmartOn ? " (Smart Auto-Pilot paused)" : string.Empty)
                                         : (string.IsNullOrEmpty(err) ? "Elevated GPU apply did not complete." : err),
                                     applied ? ToolTipIcon.Info : ToolTipIcon.Warning);
                             }

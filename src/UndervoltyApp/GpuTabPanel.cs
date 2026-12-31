@@ -32,10 +32,13 @@ namespace Undervolty.App
         private GpuCapabilities _liveCaps;
         private GpuDiscoveryState _discoveryState;
         private GpuBootAutoApplyMeta _bootMeta;
+        private GpuSmartSwitcherConfig _smartCfg;
+        private GpuSmartSwitcherStatus _smartStatus;
         private List<GpuProfileEntry> _savedProfiles;
         private int _probeInFlight;
         private int _actionInFlight;
         private string _lastSyncedDiscoveryStamp;
+        private bool _hasExplicitActionStatus;
 
         // Interactive user selections
         private string _selectedGoalPreset;
@@ -74,6 +77,8 @@ namespace Undervolty.App
         private PillButton _btnMargin15;
         private PillButton _btnMargin30;
         private PillButton _btnMarginStock;
+        private PillButton _btnSmartAutoToggle;
+        private PillButton _btnSmartRules;
 
         // Discovery + Manual Fine-Tune Main Card
         private DoubleBufferedPanel _mainCard;
@@ -114,6 +119,9 @@ namespace Undervolty.App
         public int ManualMemOffsetMhz { get { return _manualMemOffsetMhz; } }
         public double ManualPowerLimitWatts { get { return _manualPowerLimitWatts; } }
         public bool IsStartupSwitchOn { get { return _btnStartupToggle != null && _btnStartupToggle.Selected; } }
+        public bool IsSmartAutoPilotOn { get { return _btnSmartAutoToggle != null && _btnSmartAutoToggle.Selected; } }
+        public string SmartAutoPilotButtonText { get { return _btnSmartAutoToggle != null ? _btnSmartAutoToggle.Text : string.Empty; } }
+        public bool IsSmartRulesButtonEnabled { get { return _btnSmartRules != null && _btnSmartRules.Enabled; } }
         public bool IsApplyButtonEnabled { get { return _btnApplyGpu != null && _btnApplyGpu.Enabled; } }
         public bool IsStartupButtonEnabled { get { return _btnStartupToggle != null && _btnStartupToggle.Enabled; } }
         public bool IsSaveProfileButtonEnabled { get { return _btnSaveProfile != null && _btnSaveProfile.Enabled; } }
@@ -138,6 +146,8 @@ namespace Undervolty.App
             _liveCaps = new GpuCapabilities();
             _discoveryState = new GpuDiscoveryState();
             _bootMeta = new GpuBootAutoApplyMeta();
+            _smartCfg = new GpuSmartSwitcherConfig();
+            _smartStatus = new GpuSmartSwitcherStatus();
             _savedProfiles = new List<GpuProfileEntry>();
 
             _sectionFont = DarkTheme.CreateFont(13.5f, FontStyle.Bold);
@@ -221,14 +231,35 @@ namespace Undervolty.App
             _goalCard.Controls.Add(_btnGoalQuiet);
             _goalCard.Controls.Add(_btnGoalMaxFps);
 
-            _btnMarginExact = MakeMarginButton("+0 Exact", 124, 52, 94, DarkTheme.AccentCyan, 0, false);
-            _btnMargin15 = MakeMarginButton("-15 MHz Safer", 226, 52, 128, DarkTheme.AccentCyan, -15, false);
-            _btnMargin30 = MakeMarginButton("-30 MHz Extra Safe", 362, 52, 148, DarkTheme.AccentCyan, -30, false);
-            _btnMarginStock = MakeMarginButton("Stock 0 (Pause)", 518, 52, 134, DarkTheme.AccentAmber, 0, true);
+            _btnMarginExact = MakeMarginButton("+0 Exact", 124, 52, 82, DarkTheme.AccentCyan, 0, false);
+            _btnMargin15 = MakeMarginButton("-15 MHz Safer", 212, 52, 112, DarkTheme.AccentCyan, -15, false);
+            _btnMargin30 = MakeMarginButton("-30 MHz Extra Safe", 330, 52, 138, DarkTheme.AccentCyan, -30, false);
+            _btnMarginStock = MakeMarginButton("Stock 0 (Pause)", 474, 52, 124, DarkTheme.AccentAmber, 0, true);
             _goalCard.Controls.Add(_btnMarginExact);
             _goalCard.Controls.Add(_btnMargin15);
             _goalCard.Controls.Add(_btnMargin30);
             _goalCard.Controls.Add(_btnMarginStock);
+
+            _btnSmartAutoToggle = new PillButton();
+            _btnSmartAutoToggle.ShowToggleSwitch = true;
+            _btnSmartAutoToggle.Text = "Smart Auto-Pilot";
+            _btnSmartAutoToggle.Font = _smallFont;
+            _btnSmartAutoToggle.AccentColor = DarkTheme.AccentCyan;
+            _btnSmartAutoToggle.CornerRadius = 8;
+            _btnSmartAutoToggle.Location = new Point(628, 51);
+            _btnSmartAutoToggle.Size = new Size(248, 31);
+            _btnSmartAutoToggle.Click += OnToggleSmartAutoPilotClicked;
+            _goalCard.Controls.Add(_btnSmartAutoToggle);
+
+            _btnSmartRules = new PillButton();
+            _btnSmartRules.Text = "Rules & Live...";
+            _btnSmartRules.Font = _smallFont;
+            _btnSmartRules.AccentColor = DarkTheme.AccentPurple;
+            _btnSmartRules.CornerRadius = 8;
+            _btnSmartRules.Location = new Point(884, 51);
+            _btnSmartRules.Size = new Size(140, 31);
+            _btnSmartRules.Click += OnSmartRulesClicked;
+            _goalCard.Controls.Add(_btnSmartRules);
 
             // 3. Automated 5-Phase GPU Discovery / Manual Fine-Tune Card (y = 196..522)
             _mainCard = new DoubleBufferedPanel();
@@ -583,6 +614,8 @@ namespace Undervolty.App
             {
                 _discoveryState = GpuStateService.LoadDiscoveryState(_stateDir);
                 _bootMeta = GpuStateService.LoadGpuBootMeta(_stateDir);
+                _smartCfg = GpuSmartSwitcherService.LoadConfig(_stateDir);
+                _smartStatus = GpuSmartSwitcherService.LoadStatus(_stateDir);
                 _savedProfiles = GpuStateService.ListGpuProfiles(_profilesDir);
 
                 string stamp = GetDiscoverySyncStamp(_discoveryState);
@@ -872,8 +905,34 @@ namespace Undervolty.App
                 ? string.Format(CultureInfo.InvariantCulture, "Saved ({0})", _savedProfiles.Count)
                 : "Load .uvgpu...";
 
-            _lblFooterStatus.Text = _footerStatus;
-            _lblFooterStatus.ForeColor = _footerStatusColor;
+            bool smartOn = _smartCfg != null && _smartCfg.Enabled;
+            if (_btnSmartAutoToggle != null)
+            {
+                _btnSmartAutoToggle.Selected = smartOn;
+                _btnSmartAutoToggle.AccentColor = smartOn ? DarkTheme.AccentGreen : DarkTheme.AccentCyan;
+                _btnSmartAutoToggle.Enabled = !isRunning && !busy && (smartOn || caps.VfUndervoltSupported);
+            }
+            if (_btnSmartRules != null)
+            {
+                _btnSmartRules.Enabled = !busy;
+            }
+
+            if (smartOn && !_hasExplicitActionStatus && _smartStatus != null)
+            {
+                string tierTxt = string.IsNullOrEmpty(_smartStatus.ActiveTier) ? "Active" : _smartStatus.ActiveTier;
+                string reasonTxt = string.IsNullOrEmpty(_smartStatus.RegimeReason) ? "Monitoring workload..." : _smartStatus.RegimeReason;
+                _lblFooterStatus.Text = string.Format(CultureInfo.InvariantCulture, "Auto-Pilot: {0} · {1}", tierTxt, reasonTxt);
+                _lblFooterStatus.ForeColor = string.Equals(_smartStatus.Status, "SAFE_HOLD", StringComparison.OrdinalIgnoreCase)
+                    ? DarkTheme.AccentRed
+                    : (string.Equals(_smartStatus.Status, "PAUSED_DISCOVERY", StringComparison.OrdinalIgnoreCase)
+                        ? DarkTheme.AccentCyan
+                        : DarkTheme.AccentGreen);
+            }
+            else
+            {
+                _lblFooterStatus.Text = _footerStatus;
+                _lblFooterStatus.ForeColor = _footerStatusColor;
+            }
 
             _goalCard.Invalidate();
             _mainCard.Invalidate();
@@ -923,17 +982,11 @@ namespace Undervolty.App
                 caps.VfUndervoltSupported ? DarkTheme.AccentCyan : DarkTheme.TextMuted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            // Preset description bottom-right
-            string sub = _previewStockZero
-                ? "Stock 0 preview — click Apply to GPU or Reset to Stock to run factory V/F curve"
-                : GpuGoalPreset.GetShortSubtitle(_selectedGoalPreset);
-            TextRenderer.DrawText(
-                g,
-                sub,
-                _smallFont,
-                new Rectangle(664, 52, 360, 30),
-                DarkTheme.TextSecondary,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            // Subtle bottom-row vertical divider separating Safety Margin from Smart Auto-Pilot controls
+            using (Pen divPen = new Pen(DarkTheme.Border, 1))
+            {
+                g.DrawLine(divPen, 613, 54, 613, 80);
+            }
         }
 
         private void PaintMainCard(object sender, PaintEventArgs e)
@@ -1516,8 +1569,84 @@ namespace Undervolty.App
             }
         }
 
+        public void OpenSmartSwitcherRulesDialog()
+        {
+            using (GpuSmartSwitcherDialog dlg = new GpuSmartSwitcherDialog(_stateDir, _profilesDir, _savedProfiles))
+            {
+                if (dlg.ShowDialog(FindForm()) == DialogResult.OK)
+                {
+                    _smartCfg = GpuSmartSwitcherService.LoadConfig(_stateDir);
+                    _smartStatus = GpuSmartSwitcherService.LoadStatus(_stateDir);
+                    SetFooterStatus("Smart Auto-Pilot tier mappings & app rules saved (zero UAC).", DarkTheme.AccentGreen);
+                    BindUi();
+                }
+            }
+        }
+
+        private void OnSmartRulesClicked(object sender, EventArgs e)
+        {
+            OpenSmartSwitcherRulesDialog();
+        }
+
+        private void OnToggleSmartAutoPilotClicked(object sender, EventArgs e)
+        {
+            bool currentlyOn = _smartCfg != null && _smartCfg.Enabled;
+            if (Interlocked.CompareExchange(ref _actionInFlight, 1, 0) != 0) return;
+            BindUi();
+
+            string cleanStateDir = _stateDir.TrimEnd('\\', '/');
+            string cleanProfilesDir = _profilesDir.TrimEnd('\\', '/');
+            string args = currentlyOn
+                ? string.Format(CultureInfo.InvariantCulture, "--gpu-smart-disable --state-dir \"{0}\"", cleanStateDir)
+                : string.Format(CultureInfo.InvariantCulture, "--gpu-smart-enable --state-dir \"{0}\" --profiles-dir \"{1}\"", cleanStateDir, cleanProfilesDir);
+
+            SetFooterStatus(
+                currentlyOn
+                    ? "Disabling GPU Smart Auto-Pilot..."
+                    : "Enabling GPU Smart Auto-Pilot (zero-UAC silent daemon + AtLogOn task)...",
+                currentlyOn ? DarkTheme.AccentAmber : DarkTheme.AccentCyan);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int code = -1;
+                string err = string.Empty;
+                bool ok = false;
+                try
+                {
+                    ok = GpuStateService.LaunchElevatedGpuCommand(_repoRoot, args, true, out code, out err);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _actionInFlight, 0);
+                }
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (ok)
+                        {
+                            _hasExplicitActionStatus = false;
+                            SetFooterStatus(
+                                currentlyOn
+                                    ? "GPU Smart Auto-Pilot disabled."
+                                    : "GPU Smart Auto-Pilot active (auto-switching Quiet / Sweet-Spot / Max FPS).",
+                                currentlyOn ? DarkTheme.AccentAmber : DarkTheme.AccentGreen);
+                            _hasExplicitActionStatus = currentlyOn;
+                            RefreshFromDiskAndHardwareAsync(false);
+                        }
+                        else
+                        {
+                            SetFooterStatus("Smart Auto-Pilot toggle failed: " + (string.IsNullOrEmpty(err) ? "exit code " + code : err), DarkTheme.AccentRed);
+                            BindUi();
+                        }
+                    });
+                }
+            });
+        }
+
         private void SetFooterStatus(string text, Color color)
         {
+            _hasExplicitActionStatus = true;
             _footerStatus = text ?? string.Empty;
             _footerStatusColor = color;
             if (_lblFooterStatus != null)

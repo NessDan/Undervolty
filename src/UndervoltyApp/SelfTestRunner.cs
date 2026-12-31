@@ -5208,6 +5208,273 @@ namespace Undervolty.App
                 check(
                     livenessOk && badgeActiveOk && highMemSweepOk && trayGpuMenuOk && tensorRtCodecOk,
                     "gpu_v2_cross_uac_badge_6000mhz_tray_switcher_and_tensor_rt_codec");
+
+                // 39k. GPU Smart Switcher ("Auto-Pilot"): bottleneck classifier + anti-hunting proof,
+                //      config/status atomic round-trip + path-traversal guard, Phase 3 transient GDDR7 dip
+                //      re-probe confirmation, and Desktop UI / Tray / GDI leak verification
+                GpuSmartSwitcherConfig smartTestCfg = new GpuSmartSwitcherConfig();
+                smartTestCfg.UpshiftHoldSeconds = 8;
+                smartTestCfg.DownshiftHoldSeconds = 40;
+                GpuSmartClassifierEngine clf = new GpuSmartClassifierEngine(GpuSmartTier.Quiet);
+
+                // (1) Desktop idle -> holds Quiet
+                GpuSmartDecision dIdle = clf.Evaluate(new GpuSmartSample
+                {
+                    DtSeconds = 2.0, ForegroundExe = "explorer.exe", GpuUtilPct = 3, MemUtilPct = 4,
+                    LiveCoreClockMhz = 210, MaxCeilingMhz = 3217, PowerWatts = 26.0, TempC = 25, Pstate = 8,
+                    CpuTotalPct = 4.0, CpuTop4Pct = 12.0
+                }, smartTestCfg);
+                bool idleQuietOk = dIdle.TargetTier == GpuSmartTier.Quiet && !dIdle.ChangedTier;
+
+                // (2) CPU-bound game (cs2.exe, Top-4 CPU 84%, GPU 68%) -> stays Quiet
+                GpuSmartDecision dCpuBound = clf.Evaluate(new GpuSmartSample
+                {
+                    DtSeconds = 2.0, ForegroundExe = "cs2.exe", GpuUtilPct = 68, MemUtilPct = 35,
+                    LiveCoreClockMhz = 2512, MaxCeilingMhz = 3217, PowerWatts = 148.0, TempC = 41, Pstate = 0,
+                    CpuTotalPct = 28.0, CpuTop4Pct = 84.0
+                }, smartTestCfg);
+                bool cpuBoundQuietOk = dCpuBound.TargetTier == GpuSmartTier.Quiet &&
+                    dCpuBound.RegimeReason.IndexOf("CPU-Bound", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                // (3) Balanced 3D game hits Quiet cap (94% @ 2512 MHz for 6s) -> promotes to SweetSpot
+                GpuSmartDecision dPromSweet = null;
+                for (int ti = 0; ti < 3; ti++)
+                {
+                    dPromSweet = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "eldenring.exe", GpuUtilPct = 94, MemUtilPct = 55,
+                        LiveCoreClockMhz = 2512, MaxCeilingMhz = 3217, PowerWatts = 161.0, TempC = 42, Pstate = 0,
+                        CpuTotalPct = 18.0, CpuTop4Pct = 42.0
+                    }, smartTestCfg);
+                }
+                bool promoteSweetOk = dPromSweet != null && dPromSweet.TargetTier == GpuSmartTier.SweetSpot && dPromSweet.ChangedTier;
+
+                // (4) Closed-loop ANTI-HUNTING proof: on SweetSpot (2805 MHz), raw GPU util drops to 81%
+                //     (normDemand = 81 * 2805 / 3217 = 70.6% > 62% downshift floor) -> MUST hold SweetSpot for 120s with 0 oscillations
+                int huntOscillations = 0;
+                for (int ti = 0; ti < 60; ti++)
+                {
+                    GpuSmartDecision dh = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "eldenring.exe", GpuUtilPct = 81, MemUtilPct = 55,
+                        LiveCoreClockMhz = 2805, MaxCeilingMhz = 3217, PowerWatts = 192.0, TempC = 46, Pstate = 0,
+                        CpuTotalPct = 18.0, CpuTop4Pct = 42.0
+                    }, smartTestCfg);
+                    if (dh.ChangedTier || dh.TargetTier != GpuSmartTier.SweetSpot) huntOscillations++;
+                }
+                bool antiHuntOk = (huntOscillations == 0);
+
+                // (5) 4K RT game (98% @ 2805 MHz for 8s) -> promotes to MaxFps; survives 20s menu dip; exits to desktop in 12s -> Quiet
+                GpuSmartDecision dPromMax = null;
+                for (int ti = 0; ti < 4; ti++)
+                {
+                    dPromMax = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "Cyberpunk2077.exe", GpuUtilPct = 98, MemUtilPct = 82,
+                        LiveCoreClockMhz = 2805, MaxCeilingMhz = 3217, PowerWatts = 200.0, TempC = 48, Pstate = 0,
+                        CpuTotalPct = 24.0, CpuTop4Pct = 54.0
+                    }, smartTestCfg);
+                }
+                bool promMaxOk = dPromMax != null && dPromMax.TargetTier == GpuSmartTier.MaxFps && dPromMax.ChangedTier;
+
+                bool survivedMenuDipOk = true;
+                for (int ti = 0; ti < 10; ti++)
+                {
+                    GpuSmartDecision dDip = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "Cyberpunk2077.exe", GpuUtilPct = 35, MemUtilPct = 40,
+                        LiveCoreClockMhz = 3100, MaxCeilingMhz = 3217, PowerWatts = 120.0, TempC = 45, Pstate = 0,
+                        CpuTotalPct = 15.0, CpuTop4Pct = 30.0
+                    }, smartTestCfg);
+                    if (dDip.TargetTier != GpuSmartTier.MaxFps) survivedMenuDipOk = false;
+                }
+                GpuSmartDecision dExitDesktop = null;
+                for (int ti = 0; ti < 6; ti++)
+                {
+                    dExitDesktop = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "explorer.exe", GpuUtilPct = 2, MemUtilPct = 4,
+                        LiveCoreClockMhz = 210, MaxCeilingMhz = 3217, PowerWatts = 26.0, TempC = 28, Pstate = 8,
+                        CpuTotalPct = 4.0, CpuTop4Pct = 10.0
+                    }, smartTestCfg);
+                }
+                bool fastIdleDownshiftOk = dExitDesktop != null && dExitDesktop.TargetTier == GpuSmartTier.Quiet && dExitDesktop.ChangedTier;
+
+                // (6) Local AI (ollama_llama_server.exe) -> immediate jump Quiet -> SweetSpot for 906 GB/s GDDR7, promotes on sustained 96% SM
+                GpuSmartDecision dAiSweet = clf.Evaluate(new GpuSmartSample
+                {
+                    DtSeconds = 2.0, ForegroundExe = "chrome.exe",
+                    RunningGpuExes = new List<string> { "ollama_llama_server.exe" },
+                    GpuUtilPct = 58, MemUtilPct = 86,
+                    LiveCoreClockMhz = 2512, MaxCeilingMhz = 3217, PowerWatts = 155.0, TempC = 42, Pstate = 0,
+                    CpuTotalPct = 8.0, CpuTop4Pct = 22.0
+                }, smartTestCfg);
+                GpuSmartDecision dAiMax = null;
+                for (int ti = 0; ti < 4; ti++)
+                {
+                    dAiMax = clf.Evaluate(new GpuSmartSample
+                    {
+                        DtSeconds = 2.0, ForegroundExe = "chrome.exe",
+                        RunningGpuExes = new List<string> { "ollama_llama_server.exe" },
+                        GpuUtilPct = 96, MemUtilPct = 90,
+                        LiveCoreClockMhz = 2805, MaxCeilingMhz = 3217, PowerWatts = 205.0, TempC = 47, Pstate = 0,
+                        CpuTotalPct = 10.0, CpuTop4Pct = 25.0
+                    }, smartTestCfg);
+                }
+                bool aiModeOk = dAiSweet.TargetTier == GpuSmartTier.SweetSpot && dAiSweet.ChangedTier &&
+                    dAiMax != null && dAiMax.TargetTier == GpuSmartTier.MaxFps && dAiMax.ChangedTier;
+
+                // (7) Per-App .exe pin rule overrides immediately
+                smartTestCfg.AppRules.Add(new GpuAppRule { ExeName = "cs2.exe", TargetTier = GpuSmartTier.Quiet });
+                GpuSmartDecision dPin = clf.Evaluate(new GpuSmartSample
+                {
+                    DtSeconds = 2.0, ForegroundExe = "cs2.exe", GpuUtilPct = 98, MemUtilPct = 70,
+                    LiveCoreClockMhz = 3217, MaxCeilingMhz = 3217, PowerWatts = 340.0, TempC = 64, Pstate = 0,
+                    CpuTotalPct = 35.0, CpuTop4Pct = 78.0
+                }, smartTestCfg);
+                bool pinOverrideOk = dPin.TargetTier == GpuSmartTier.Quiet && dPin.ChangedTier &&
+                    dPin.RegimeReason.IndexOf("Pinned Rule", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                // (8) Service JSON round-trip, SanitizeExeLeaf path-traversal guard, ResolveTierProfiles + PCI mismatch filter, PauseIfEnabledForManualOverride
+                string smartSvcDir = Path.Combine(tempRoot, "gpu_smart_svc");
+                string smartStateDir = Path.Combine(smartSvcDir, "state");
+                string smartProfsDir = Path.Combine(smartSvcDir, "profiles");
+                Directory.CreateDirectory(smartStateDir);
+                Directory.CreateDirectory(smartProfsDir);
+
+                bool sanitizeOk =
+                    string.Equals(GpuSmartSwitcherService.SanitizeExeLeaf("cs2.exe"), "cs2.exe", StringComparison.Ordinal) &&
+                    string.Equals(GpuSmartSwitcherService.SanitizeExeLeaf("LM Studio.exe"), "LM Studio.exe", StringComparison.Ordinal) &&
+                    string.IsNullOrEmpty(GpuSmartSwitcherService.SanitizeExeLeaf(@"C:\Games\cs2.exe")) &&
+                    string.IsNullOrEmpty(GpuSmartSwitcherService.SanitizeExeLeaf("../evil.exe")) &&
+                    string.IsNullOrEmpty(GpuSmartSwitcherService.SanitizeExeLeaf("notepad.txt"));
+
+                GpuSmartSwitcherConfig roundCfg = new GpuSmartSwitcherConfig();
+                roundCfg.Enabled = true;
+                roundCfg.TaskInstalled = true;
+                roundCfg.QuietProfileId = "q-1";
+                roundCfg.SweetSpotProfileId = "s-1";
+                roundCfg.MaxFpsProfileId = "m-1";
+                roundCfg.AppRules.Add(new GpuAppRule { ExeName = "cs2.exe", TargetTier = GpuSmartTier.Quiet });
+                roundCfg.AppRules.Add(new GpuAppRule { ExeName = @"C:\bad\evil.exe", TargetTier = GpuSmartTier.MaxFps });
+                GpuSmartSwitcherService.SaveConfig(smartStateDir, roundCfg);
+                GpuSmartSwitcherConfig loadedCfg = GpuSmartSwitcherService.LoadConfig(smartStateDir);
+                bool cfgRoundTripOk = loadedCfg.Enabled && loadedCfg.QuietProfileId == "q-1" &&
+                    loadedCfg.AppRules.Count == 1 && loadedCfg.AppRules[0].ExeName == "cs2.exe";
+
+                GpuSmartSwitcherStatus roundSt = new GpuSmartSwitcherStatus();
+                roundSt.DaemonPid = selfPid;
+                roundSt.Status = "ACTIVE";
+                roundSt.ActiveTier = GpuSmartTier.SweetSpot;
+                roundSt.RegimeReason = "Local AI Bandwidth Mode: ollama_llama_server.exe";
+                roundSt.GpuUtilPct = 66;
+                roundSt.CpuTop4Pct = 34.5;
+                roundSt.SwitchCount = 3;
+                GpuSmartSwitcherService.SaveStatus(smartStateDir, roundSt);
+                GpuSmartSwitcherStatus loadedSt = GpuSmartSwitcherService.LoadStatus(smartStateDir);
+                bool stRoundTripOk = loadedSt.DaemonAlive && loadedSt.Status == "ACTIVE" && loadedSt.ActiveTier == GpuSmartTier.SweetSpot && loadedSt.SwitchCount == 3;
+
+                // ResolveTierProfiles auto-maps matching PCI profiles and excludes different-GPU profiles
+                List<GpuProfileEntry> tierCandidates = new List<GpuProfileEntry>
+                {
+                    new GpuProfileEntry { Id = "p-other-gpu", Name = "RTX 4090 Quiet", GoalPreset = GpuGoalPreset.Quiet, PciDeviceId = "0x268410DE" },
+                    new GpuProfileEntry { Id = "p-quiet", Name = "RTX 5080 Quiet", GoalPreset = GpuGoalPreset.Quiet, PciDeviceId = "0x2C0210DE" },
+                    new GpuProfileEntry { Id = "p-sweet", Name = "RTX 5080 Sweet", GoalPreset = GpuGoalPreset.SweetSpot, PciDeviceId = "0x2C0210DE" },
+                    new GpuProfileEntry { Id = "p-max", Name = "RTX 5080 Max", GoalPreset = GpuGoalPreset.MaxFps, PciDeviceId = "0x2C0210DE" }
+                };
+                Dictionary<string, GpuProfileEntry> resolvedMap = GpuSmartSwitcherService.ResolveTierProfiles(tierCandidates, new GpuSmartSwitcherConfig(), "0x2C0210DE");
+                bool resolveTiersOk =
+                    resolvedMap.ContainsKey(GpuSmartTier.Quiet) && resolvedMap[GpuSmartTier.Quiet].Id == "p-quiet" &&
+                    resolvedMap.ContainsKey(GpuSmartTier.SweetSpot) && resolvedMap[GpuSmartTier.SweetSpot].Id == "p-sweet" &&
+                    resolvedMap.ContainsKey(GpuSmartTier.MaxFps) && resolvedMap[GpuSmartTier.MaxFps].Id == "p-max";
+
+                // PauseIfEnabledForManualOverride cleanly disables Auto-Pilot when user applies a manual profile
+                GpuSmartSwitcherService.PauseIfEnabledForManualOverride(smartStateDir);
+                bool manualPauseOk = !GpuSmartSwitcherService.LoadConfig(smartStateDir).Enabled &&
+                    GpuSmartSwitcherService.LoadStatus(smartStateDir).Status == "DISABLED";
+
+                // (9) Phase 3 single-sample transient GDDR7 dip MUST be re-probed before stopping at +500 MHz
+                string dipDir = Path.Combine(tempRoot, "gpu_phase3_transient_dip");
+                SimulatedGpuBackend simDipHw = new SimulatedGpuBackend();
+                simDipHw.CoreSteadyFailOffsetMhz = 180;
+                simDipHw.CoreTransientFailOffsetMhz = 180;
+                simDipHw.MemBandwidthKneePeakMhz = 4750;
+                simDipHw.MemHardFailOffsetMhz = 5500;
+                bool dipConfirmOk = false;
+                using (SimulatedGpuStressBackend innerStress = new SimulatedGpuStressBackend(simDipHw))
+                using (TransientDipStressWrapper dipStress = new TransientDipStressWrapper(innerStress, simDipHw, 750))
+                {
+                    GpuDiscoveryConfig dipCfg = new GpuDiscoveryConfig();
+                    dipCfg.StateDir = Path.Combine(dipDir, "state");
+                    dipCfg.ProfilesDir = Path.Combine(dipDir, "profiles");
+                    dipCfg.LogsDir = Path.Combine(dipDir, "logs");
+                    dipCfg.GoalPreset = GpuGoalPreset.Quiet;
+                    dipCfg.TuneProfile = GpuTuneProfile.Quick;
+                    GpuDiscoveryEngine dipEng = new GpuDiscoveryEngine(simDipHw, dipStress, dipCfg);
+                    GpuDiscoveryState dipSt = dipEng.Run();
+                    dipConfirmOk =
+                        dipStress.InjectedDipCount == 1 &&
+                        dipSt != null &&
+                        string.Equals(dipSt.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                        dipSt.Discovered != null && dipSt.Discovered.MemClockOffsetMhz == 4750 &&
+                        dipSt.Recommended != null && dipSt.Recommended.MemClockOffsetMhz == 4500;
+                }
+
+                // (10) UI / Tray / Dialog GDI check for Smart Auto-Pilot controls
+                roundCfg.Enabled = true;
+                GpuSmartSwitcherService.SaveConfig(smartStateDir, roundCfg);
+                GpuSmartSwitcherService.SaveStatus(smartStateDir, roundSt);
+                bool smartTabAndTrayOk = false;
+                using (GpuTabControl smartTab = new GpuTabControl(gpuRepoRoot, smartStateDir, true))
+                {
+                    smartTab.SetDataDirs(smartStateDir, smartProfsDir, Path.Combine(smartSvcDir, "logs"));
+                    smartTab.RefreshFromDiskAndHardwareAsync(false);
+                    smartTabAndTrayOk =
+                        smartTab.IsSmartAutoPilotOn &&
+                        smartTab.IsSmartRulesButtonEnabled &&
+                        string.Equals(smartTab.SmartAutoPilotButtonText, "Smart Auto-Pilot", StringComparison.Ordinal) &&
+                        smartTab.FooterStatusText.IndexOf("Auto-Pilot:", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+                bool smartTrayItemsOk = false;
+                using (TrayManager smartTray = new TrayManager(gpuRepoRoot, smartStateDir, true, false))
+                {
+                    string[] sItems = smartTray.GpuProfileMenuItemTexts;
+                    bool hasAutoToggle = false, hasAutoRules = false;
+                    for (int si = 0; si < sItems.Length; si++)
+                    {
+                        if (sItems[si].IndexOf("Smart Auto-Pilot: ON", StringComparison.OrdinalIgnoreCase) >= 0) hasAutoToggle = true;
+                        if (sItems[si].IndexOf("Auto-Pilot Rules", StringComparison.OrdinalIgnoreCase) >= 0) hasAutoRules = true;
+                    }
+                    smartTrayItemsOk = hasAutoToggle && hasAutoRules;
+                }
+
+                // Warm up GpuSmartSwitcherDialog and assert clean render + zero GDI leak
+                using (GpuSmartSwitcherDialog warmDlg = new GpuSmartSwitcherDialog(smartStateDir, smartProfsDir, tierCandidates))
+                using (Bitmap wBmp = new Bitmap(warmDlg.ClientSize.Width, warmDlg.ClientSize.Height))
+                {
+                    warmDlg.DrawToBitmap(wBmp, new Rectangle(0, 0, wBmp.Width, wBmp.Height));
+                }
+                uint gdiSmartBefore = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                bool smartDialogOk = false;
+                using (GpuSmartSwitcherDialog sDlg = new GpuSmartSwitcherDialog(smartStateDir, smartProfsDir, tierCandidates))
+                using (Bitmap sBmp = new Bitmap(sDlg.ClientSize.Width, sDlg.ClientSize.Height))
+                {
+                    sDlg.DrawToBitmap(sBmp, new Rectangle(0, 0, sBmp.Width, sBmp.Height));
+                    smartDialogOk = HasDialogRenderedContent(sBmp, sBmp.Width, sBmp.Height);
+                }
+                uint gdiSmartAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
+                int gdiSmartDelta = (int)gdiSmartAfter - (int)gdiSmartBefore;
+
+                check(
+                    idleQuietOk && cpuBoundQuietOk && promoteSweetOk && antiHuntOk &&
+                    promMaxOk && survivedMenuDipOk && fastIdleDownshiftOk && aiModeOk && pinOverrideOk,
+                    "gpu_smart_switcher_classifier_all_regimes_and_anti_hunting_proof");
+                check(
+                    sanitizeOk && cfgRoundTripOk && stRoundTripOk && resolveTiersOk && manualPauseOk && dipConfirmOk,
+                    "gpu_smart_switcher_persistence_pci_guard_and_phase3_dip_reprobe");
+                check(
+                    smartTabAndTrayOk && smartTrayItemsOk && smartDialogOk && gdiSmartDelta <= 2,
+                    "gpu_smart_switcher_ui_tray_dialog_and_gdi_clean");
             }
             catch (Exception ex)
             {
@@ -5445,6 +5712,47 @@ namespace Undervolty.App
                 }
             }
             return nonBgPixels > 25;
+        }
+
+        private sealed class TransientDipStressWrapper : IGpuStressBackend
+        {
+            private readonly IGpuStressBackend _inner;
+            private readonly SimulatedGpuBackend _simHw;
+            private readonly int _dipAtMemMhz;
+            public int InjectedDipCount { get; private set; }
+
+            public TransientDipStressWrapper(IGpuStressBackend inner, SimulatedGpuBackend simHw, int dipAtMemMhz)
+            {
+                _inner = inner;
+                _simHw = simHw;
+                _dipAtMemMhz = dipAtMemMhz;
+            }
+
+            public bool Initialize(out string error) { return _inner.Initialize(out error); }
+            public void ResetContextsAfterTdr() { _inner.ResetContextsAfterTdr(); }
+
+            public GpuStressRunResult RunCombinedStress(IGpuHardwareBackend hw, int durationMs, double baselineThroughputPerMhz, bool captureReferenceHash, Func<bool> stopRequested)
+            {
+                return _inner.RunCombinedStress(hw, durationMs, baselineThroughputPerMhz, captureReferenceHash, stopRequested);
+            }
+
+            public GpuStressRunResult RunTransientCliffGate(IGpuHardwareBackend hw, int pulseCount, double baselineThroughputPerMhz, Func<bool> stopRequested)
+            {
+                return _inner.RunTransientCliffGate(hw, pulseCount, baselineThroughputPerMhz, stopRequested);
+            }
+
+            public GpuStressRunResult RunVramBandwidthCheck(IGpuHardwareBackend hw, int passes, bool captureReferenceHash, Func<bool> stopRequested)
+            {
+                GpuStressRunResult res = _inner.RunVramBandwidthCheck(hw, passes, captureReferenceHash, stopRequested);
+                if (!captureReferenceHash && InjectedDipCount == 0 && _simHw.CurrentMemOffsetMhz == _dipAtMemMhz && res.Passed)
+                {
+                    InjectedDipCount++;
+                    res.Metrics.VramBandwidthGbs = Math.Round(res.Metrics.VramBandwidthGbs * 0.88, 1);
+                }
+                return res;
+            }
+
+            public void Dispose() { }
         }
 
         private static void InvokeControlClick(Control ctrl)

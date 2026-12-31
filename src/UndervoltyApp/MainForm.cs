@@ -1575,6 +1575,16 @@ namespace Undervolty.App
             }
         }
 
+        public void OpenGpuSmartRulesFromTray()
+        {
+            SelectTab(4);
+            if (_tabGpuPanel != null && !IsDisposed)
+            {
+                _tabGpuPanel.RefreshFromDiskAndHardwareAsync(false);
+                _tabGpuPanel.OpenSmartSwitcherRulesDialog();
+            }
+        }
+
         public void ToggleStartupAutoApply()
         {
             if (_snapshot == null) return;

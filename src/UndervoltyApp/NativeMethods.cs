@@ -46,6 +46,15 @@ namespace Undervolty.App
         internal static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        internal static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("ntdll.dll")]
+        internal static extern int NtQuerySystemInformation(int SystemInformationClass, IntPtr SystemInformation, int SystemInformationLength, out int ReturnLength);
+
+        [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
@@ -144,6 +153,64 @@ namespace Undervolty.App
                 {
                     try { CloseHandle(hProc); } catch { }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Resolves only the leaf executable filename (e.g. "cs2.exe") of a PID using
+        /// PROCESS_QUERY_LIMITED_INFORMATION (zero memory read, safe alongside kernel anti-cheats).
+        /// </summary>
+        internal static bool TryGetProcessExeLeafName(int pid, out string exeLeaf)
+        {
+            exeLeaf = string.Empty;
+            if (pid <= 0) return false;
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero) return false;
+
+                StringBuilder sb = new StringBuilder(1024);
+                uint size = (uint)sb.Capacity;
+                if (!QueryFullProcessImageNameW(hProc, 0u, sb, ref size) || size == 0u)
+                {
+                    return false;
+                }
+                string leaf = Path.GetFileName(sb.ToString());
+                if (string.IsNullOrWhiteSpace(leaf)) return false;
+                exeLeaf = leaf;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hProc != IntPtr.Zero)
+                {
+                    try { CloseHandle(hProc); } catch { }
+                }
+            }
+        }
+
+        internal static bool TryGetForegroundExeLeafName(out int pid, out string exeLeaf)
+        {
+            pid = 0;
+            exeLeaf = string.Empty;
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return false;
+                uint rawPid;
+                GetWindowThreadProcessId(hwnd, out rawPid);
+                if (rawPid == 0u) return false;
+                pid = (int)rawPid;
+                return TryGetProcessExeLeafName(pid, out exeLeaf);
+            }
+            catch
+            {
+                return false;
             }
         }
 

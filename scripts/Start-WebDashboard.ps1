@@ -3285,23 +3285,26 @@ function Get-GpuStatusApiPayload {
     $discRaw = if (Get-Command Get-GpuDiscoveryState -ErrorAction SilentlyContinue) { Get-GpuDiscoveryState -Config $cfg } else { [ordered]@{ status = 'IDLE'; phaseIndex = 0; totalPhases = 5; percentComplete = 0; steps = @() } }
     $bootRaw = if (Get-Command Get-GpuBootAutoApplyStatus -ErrorAction SilentlyContinue) { Get-GpuBootAutoApplyStatus -Config $cfg } else { [ordered]@{ exists = $false; enabled = $false; status = 'NOT_INSTALLED' } }
     $profsRaw = if (Get-Command Get-SavedGpuProfiles -ErrorAction SilentlyContinue) { @(Get-SavedGpuProfiles -Config $cfg) } else { @() }
+    $smartRaw = if (Get-Command Get-GpuSmartSwitcherState -ErrorAction SilentlyContinue) { Get-GpuSmartSwitcherState -Config $cfg } else { [ordered]@{ enabled = $false; daemonAlive = $false; status = 'DISABLED'; appRules = @(); recentEvents = @() } }
 
     $caps = Copy-GpuSanitizedApiObject -Source $capsRaw
     $disc = Copy-GpuSanitizedApiObject -Source $discRaw
     $boot = Copy-GpuSanitizedApiObject -Source $bootRaw
+    $smart = Copy-GpuSanitizedApiObject -Source $smartRaw
     $profs = [System.Collections.Generic.List[object]]::new()
     foreach ($pr in $profsRaw) {
         if ($null -ne $pr) { $profs.Add((Copy-GpuSanitizedApiObject -Source $pr -KeepFileName)) }
     }
 
     return [ordered]@{
-        ok           = $true
-        canMutate    = $IsLoopback
-        capabilities = $caps
-        discovery    = $disc
-        bootStartup  = $boot
-        profiles     = $profs.ToArray()
-        timestampUtc = [DateTime]::UtcNow.ToString('O')
+        ok            = $true
+        canMutate     = $IsLoopback
+        capabilities  = $caps
+        discovery     = $disc
+        bootStartup   = $boot
+        smartSwitcher = $smart
+        profiles      = $profs.ToArray()
+        timestampUtc  = [DateTime]::UtcNow.ToString('O')
     }
 }
 
@@ -3326,6 +3329,91 @@ function Invoke-GpuActionApi {
         $flagPath = Join-Path $stDir 'gpu_stop.flag'
         [System.IO.File]::WriteAllText($flagPath, [DateTime]::UtcNow.ToString('O'), [System.Text.UTF8Encoding]::new($false))
         return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'GPU stop signal sent — resetting GPU to stock cleanly.' } }
+    }
+
+    if ($Action -eq 'smart') {
+        $subAct = [string]($body['action'] ?? '')
+        $stDir = ([string]$cfg.Paths.StateDir).TrimEnd('\', '/')
+        $prDir = ([string]$cfg.Paths.ProfilesDir).TrimEnd('\', '/')
+        if ($subAct -eq 'saveConfig') {
+            $quietId = ([string]($body['quietProfileId'] ?? '')).Trim()
+            $sweetId = ([string]($body['sweetSpotProfileId'] ?? '')).Trim()
+            $maxId = ([string]($body['maxFpsProfileId'] ?? '')).Trim()
+            foreach ($pidVal in @($quietId, $sweetId, $maxId)) {
+                if ($pidVal.Length -gt 96 -or ($pidVal.Length -gt 0 -and $pidVal -notmatch '^[A-Za-z0-9._\-]+$') -or $pidVal -match '\.\.') {
+                    return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid profile ID in Smart Auto-Pilot tier mapping.' } }
+                }
+            }
+            $allowedTiers = @('Quiet', 'SweetSpot', 'MaxFps', 'Stock')
+            $cleanRules = [System.Collections.Generic.List[object]]::new()
+            $seenExes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            if ($null -ne $body['appRules']) {
+                if (-not ($body['appRules'] -is [System.Collections.IEnumerable]) -or ($body['appRules'] -is [string])) {
+                    return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'appRules must be a JSON array.' } }
+                }
+                foreach ($rule in $body['appRules']) {
+                    if (-not ($rule -is [System.Collections.IDictionary])) {
+                        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Each appRule must be an object with exeName and targetTier.' } }
+                    }
+                    $exeRaw = ([string]($rule['exeName'] ?? '')).Trim()
+                    if ([string]::IsNullOrWhiteSpace($exeRaw) -or
+                        $exeRaw -match '[\\/:]' -or
+                        $exeRaw -match '\.\.' -or
+                        $exeRaw -notmatch '^[A-Za-z0-9._\- ()]{1,80}\.exe$') {
+                        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = 'Invalid exeName: use a clean leaf filename ending in .exe (e.g. cs2.exe), with no folder paths.' } }
+                    }
+                    $tierRaw = ([string]($rule['targetTier'] ?? 'SweetSpot')).Trim()
+                    if ($allowedTiers -notcontains $tierRaw) {
+                        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid targetTier '$tierRaw'. Allowed: Quiet, SweetSpot, MaxFps, Stock." } }
+                    }
+                    if ($cleanRules.Count -lt 48 -and $seenExes.Add($exeRaw)) {
+                        $cleanRules.Add([ordered]@{ exeName = $exeRaw; targetTier = $tierRaw })
+                    }
+                }
+            }
+
+            $cfgPath = Join-Path $stDir 'gpu_smart_switcher_config.json'
+            $existing = if (Get-Command Read-GpuJsonShared -ErrorAction SilentlyContinue) { Read-GpuJsonShared -Path $cfgPath } else { $null }
+            $exOk = ($null -ne $existing -and ($existing -is [System.Collections.IDictionary]))
+            $newDoc = [ordered]@{
+                schemaVersion        = 1
+                enabled              = if ($exOk -and $null -ne $existing['enabled']) { [bool]$existing['enabled'] } else { $false }
+                taskInstalled        = if ($exOk -and $null -ne $existing['taskInstalled']) { [bool]$existing['taskInstalled'] } else { $false }
+                pollIntervalMs       = if ($exOk -and $null -ne $existing['pollIntervalMs']) { [int]$existing['pollIntervalMs'] } else { 2000 }
+                quietProfileId       = $quietId
+                sweetSpotProfileId   = $sweetId
+                maxFpsProfileId      = $maxId
+                upshiftHoldSeconds   = if ($exOk -and $null -ne $existing['upshiftHoldSeconds']) { [int]$existing['upshiftHoldSeconds'] } else { 8 }
+                downshiftHoldSeconds = if ($exOk -and $null -ne $existing['downshiftHoldSeconds']) { [int]$existing['downshiftHoldSeconds'] } else { 40 }
+                appRules             = $cleanRules.ToArray()
+            }
+            Save-GpuJsonAtomic -Path $cfgPath -Data $newDoc
+            return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; message = 'Smart Auto-Pilot tier mappings & app rules saved (zero UAC).' } }
+        }
+
+        if ($subAct -eq 'toggle') {
+            $exePath = if (Get-Command Resolve-UndervoltyGpuExePath -ErrorAction SilentlyContinue) { Resolve-UndervoltyGpuExePath -RepoRoot $cfg.RepoRoot } else { '' }
+            if ([string]::IsNullOrWhiteSpace($exePath) -or (-not (Test-Path -Path $exePath))) {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = 'Undervolty.exe binary not found. Run scripts/Build-UndervoltyApp.ps1 first.' } }
+            }
+            $enable = [bool]($body['enable'] ?? $false)
+            $argStr = if ($enable) {
+                "--gpu-smart-enable --state-dir `"$stDir`" --profiles-dir `"$prDir`""
+            } else {
+                "--gpu-smart-disable --state-dir `"$stDir`""
+            }
+            try {
+                $p = Start-Process -FilePath $exePath -ArgumentList $argStr -WorkingDirectory $cfg.RepoRoot -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+                if ($null -eq $p -or $p.ExitCode -ne 0) {
+                    return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "GPU Smart Auto-Pilot toggle failed (exit $($p.ExitCode))." } }
+                }
+                return @{ StatusCode = 200; Payload = [ordered]@{ ok = $true; enabled = $enable; message = $(if ($enable) { 'GPU Smart Auto-Pilot enabled (silent daemon + AtLogOn task).' } else { 'GPU Smart Auto-Pilot disabled.' }) } }
+            } catch {
+                return @{ StatusCode = 500; Payload = [ordered]@{ ok = $false; error = "Elevation cancelled or toggle failed: $($_.Exception.Message)" } }
+            }
+        }
+
+        return @{ StatusCode = 400; Payload = [ordered]@{ ok = $false; error = "Invalid smart action '$subAct'. Allowed: toggle, saveConfig." } }
     }
 
     if ($Action -eq 'save') {
@@ -3808,9 +3896,25 @@ $script:SpaHtml = @'
   .gpu-ab-box { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #0b131d; border: 1px solid rgba(52,211,153,.35); font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
   .gpu-footer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
   .gpu-footer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .gpu-smart-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .gpu-smart-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  .gpu-smart-telemetry { background: #0b111e; border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11.5px; line-height: 1.45; color: var(--muted); margin-bottom: 10px; overflow-wrap: anywhere; }
+  .gpu-smart-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .gpu-smart-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .gpu-smart-field label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .gpu-smart-select, .gpu-smart-input { width: 100%; min-width: 0; max-width: 100%; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--border); background: #0c1322; color: var(--text); font-size: 12px; font-weight: 600; min-height: 34px; }
+  .gpu-smart-rules-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  .gpu-smart-rules-row .gpu-smart-input { flex: 1 1 140px; }
+  .gpu-smart-rules-row .gpu-smart-select { flex: 0 1 150px; width: auto; }
+  .gpu-smart-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .gpu-rule-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(167,139,250,.45); background: rgba(167,139,250,.12); color: #ede9fe; font-size: 11.5px; font-weight: 700; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gpu-rule-chip button { border: none; background: transparent; color: #c4b5fd; cursor: pointer; font-weight: 800; padding: 0 2px; line-height: 1; }
   @media (max-width: 960px) {
     .gpu-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .gpu-split { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 720px) {
+    .gpu-smart-grid { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 600px) {
     .gpu-kpis { grid-template-columns: minmax(0, 1fr); }
@@ -4101,6 +4205,44 @@ $script:SpaHtml = @'
         </div>
         <span class="subtitle" id="gpuGoalDesc">100% stock boost at min mV &amp; W + GDDR7 knee</span>
       </div>
+    </div>
+
+    <div class="card" id="gpuSmartCard" style="margin-bottom:14px;">
+      <div class="gpu-smart-hdr">
+        <div class="gpu-smart-title">
+          <h2 style="margin:0;font-size:15.5px;">Smart Auto-Pilot</h2>
+          <span class="badge" id="gpuSmartBadge">OFF</span>
+          <span class="subtitle">Anti-cheat-safe NVML + Top-4 CPU load · Zero DLL injection</span>
+        </div>
+        <button type="button" class="btn" id="gpuSmartToggleBtn" onclick="onGpuSmartToggle()">Smart Auto-Pilot: OFF</button>
+      </div>
+      <div class="gpu-smart-telemetry" id="gpuSmartTelemetry">Automatically switches Quiet (idle / CPU-bound) ↔ Sweet-Spot (balanced / local AI GDDR7) ↔ Max FPS (4K / RT GPU-bound) with zero UAC popups.</div>
+      <div class="gpu-smart-grid">
+        <div class="gpu-smart-field">
+          <label for="gpuSmartQuietSel">Idle &amp; CPU-Bound Tier</label>
+          <select id="gpuSmartQuietSel" class="gpu-smart-select" onchange="markGpuSmartDirty()"></select>
+        </div>
+        <div class="gpu-smart-field">
+          <label for="gpuSmartSweetSel">Balanced &amp; Local AI Tier</label>
+          <select id="gpuSmartSweetSel" class="gpu-smart-select" onchange="markGpuSmartDirty()"></select>
+        </div>
+        <div class="gpu-smart-field">
+          <label for="gpuSmartMaxSel">GPU-Bound 4K / RT Tier</label>
+          <select id="gpuSmartMaxSel" class="gpu-smart-select" onchange="markGpuSmartDirty()"></select>
+        </div>
+      </div>
+      <div class="gpu-smart-rules-row">
+        <input id="gpuSmartRuleExe" class="gpu-smart-input" type="text" placeholder="Pin .exe (e.g. cs2.exe or Cyberpunk2077.exe)" maxlength="84" aria-label="Pin executable name" />
+        <select id="gpuSmartRuleTier" class="gpu-smart-select" aria-label="Pinned tier">
+          <option value="Quiet">Pin -> Quiet</option>
+          <option value="SweetSpot">Pin -> Sweet-Spot</option>
+          <option value="MaxFps">Pin -> Max FPS</option>
+          <option value="Stock">Pin -> Stock</option>
+        </select>
+        <button type="button" class="btn" id="gpuSmartAddRuleBtn" onclick="onGpuSmartAddRule()">Add Pin</button>
+        <button type="button" class="btn primary" id="gpuSmartSaveCfgBtn" onclick="onGpuSmartSaveConfig()">Save Rules</button>
+      </div>
+      <div class="gpu-smart-chips" id="gpuSmartRuleChips"></div>
     </div>
 
     <div class="gpu-split">
@@ -6113,6 +6255,185 @@ function renderGpuUi() {
   if (el('gpuApplyBtn')) el('gpuApplyBtn').disabled = isRun || !canMut || !caps.vfUndervoltSupported;
   if (el('gpuSaveBtn')) el('gpuSaveBtn').disabled = isRun || !canMut || !caps.detected || gpuState.stockZero;
   if (el('gpuResetBtn')) el('gpuResetBtn').disabled = isRun || !canMut || !caps.detected;
+
+  renderGpuSmartUi(d, profs, isRun, canMut, caps);
+}
+
+let gpuSmartUiDirty = false;
+let gpuSmartLastSig = '';
+let gpuSmartRulesDraft = [];
+
+function markGpuSmartDirty() {
+  gpuSmartUiDirty = true;
+}
+
+function populateGpuSmartSelect(selEl, autoLabel, profs, selectedId) {
+  if (!selEl) return;
+  while (selEl.firstChild) selEl.removeChild(selEl.firstChild);
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  autoOpt.textContent = autoLabel;
+  selEl.appendChild(autoOpt);
+  let matched = false;
+  for (let i = 0; i < profs.length; i++) {
+    const p = profs[i];
+    const opt = document.createElement('option');
+    const idVal = String(p.id || '');
+    opt.value = idVal;
+    const capTxt = p.maxLockedClockMhz ? `@${p.maxLockedClockMhz}` : 'Unlocked';
+    const coreTxt = (p.coreClockOffsetMhz || 0) >= 0 ? `+${p.coreClockOffsetMhz || 0}` : `${p.coreClockOffsetMhz || 0}`;
+    opt.textContent = `${p.name || p.id} (${coreTxt} ${capTxt})`;
+    selEl.appendChild(opt);
+    if (selectedId && idVal === selectedId) matched = true;
+  }
+  selEl.value = matched ? selectedId : '';
+}
+
+function renderGpuSmartChips(canMut) {
+  const wrap = document.getElementById('gpuSmartRuleChips');
+  if (!wrap) return;
+  while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+  if (!gpuSmartRulesDraft.length) {
+    const hint = document.createElement('span');
+    hint.className = 'subtitle';
+    hint.textContent = 'No pinned .exe overrides — telemetry automatically detects CPU-bound games, 4K GPU-bound games, and local AI.';
+    wrap.appendChild(hint);
+    return;
+  }
+  for (let i = 0; i < gpuSmartRulesDraft.length; i++) {
+    const rule = gpuSmartRulesDraft[i];
+    const chip = document.createElement('span');
+    chip.className = 'gpu-rule-chip';
+    const lbl = document.createElement('span');
+    lbl.textContent = `${rule.exeName} -> ${rule.targetTier}`;
+    chip.appendChild(lbl);
+    if (canMut) {
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.setAttribute('aria-label', `Remove ${rule.exeName}`);
+      rmBtn.textContent = '×';
+      rmBtn.addEventListener('click', () => onGpuSmartRemoveRule(rule.exeName));
+      chip.appendChild(rmBtn);
+    }
+    wrap.appendChild(chip);
+  }
+}
+
+function renderGpuSmartUi(d, profs, isRun, canMut, caps) {
+  const sm = (d && d.smartSwitcher) || {};
+  const enabled = !!sm.enabled;
+  const st = String(sm.status || (enabled ? 'STANDBY' : 'DISABLED')).toUpperCase();
+  const tier = sm.activeTier || '';
+  const el = (id) => document.getElementById(id);
+
+  const badge = el('gpuSmartBadge');
+  if (badge) {
+    if (st === 'ACTIVE') {
+      badge.textContent = tier ? `ACTIVE · ${tier}` : 'ACTIVE';
+      badge.className = 'badge ok';
+    } else if (st === 'SAFE_HOLD') {
+      badge.textContent = 'SAFE HOLD';
+      badge.className = 'badge warn';
+    } else if (st === 'PAUSED_DISCOVERY') {
+      badge.textContent = 'PAUSED';
+      badge.className = 'badge warn';
+    } else if (enabled) {
+      badge.textContent = 'STANDBY';
+      badge.className = 'badge';
+    } else {
+      badge.textContent = 'OFF';
+      badge.className = 'badge';
+    }
+  }
+
+  const toggleBtn = el('gpuSmartToggleBtn');
+  if (toggleBtn) {
+    toggleBtn.textContent = enabled ? 'Smart Auto-Pilot: ON' : 'Smart Auto-Pilot: OFF';
+    toggleBtn.className = enabled ? 'btn primary' : 'btn';
+    toggleBtn.disabled = isRun || !canMut || (!enabled && !caps.vfUndervoltSupported);
+  }
+
+  const tel = el('gpuSmartTelemetry');
+  if (tel) {
+    if (enabled && (st === 'ACTIVE' || st === 'SAFE_HOLD' || st === 'PAUSED_DISCOVERY')) {
+      const reason = sm.regimeReason || 'Monitoring live workload...';
+      const metrics = `GPU ${sm.gpuUtilPct || 0}% (Norm ${Math.round(sm.normalizedGpuDemandPct || 0)}%) · CPU Top-4 ${Math.round(sm.cpuTop4Pct || 0)}% · ${sm.liveCoreClockMhz || 0} MHz · ${Math.round(sm.livePowerWatts || 0)}W · ${sm.liveTempC || 0}°C · Switches: ${sm.switchCount || 0}`;
+      tel.textContent = `${reason}  |  ${metrics}`;
+    } else {
+      tel.textContent = 'Automatically switches Quiet (idle / CPU-bound) ↔ Sweet-Spot (balanced / local AI GDDR7) ↔ Max FPS (4K / RT GPU-bound) with zero UAC popups.';
+    }
+  }
+
+  const rulesArr = Array.isArray(sm.appRules) ? sm.appRules : [];
+  const sig = JSON.stringify({
+    p: profs.map(p => `${p.id || ''}:${p.name || ''}`),
+    q: sm.quietProfileId || '',
+    s: sm.sweetSpotProfileId || '',
+    m: sm.maxFpsProfileId || '',
+    r: rulesArr
+  });
+  if (!gpuSmartUiDirty && sig !== gpuSmartLastSig) {
+    gpuSmartLastSig = sig;
+    gpuSmartRulesDraft = rulesArr.map(r => ({ exeName: String(r.exeName || ''), targetTier: String(r.targetTier || 'SweetSpot') }));
+    populateGpuSmartSelect(el('gpuSmartQuietSel'), 'Auto (Best Quiet)', profs, sm.quietProfileId || '');
+    populateGpuSmartSelect(el('gpuSmartSweetSel'), 'Auto (Best Sweet-Spot)', profs, sm.sweetSpotProfileId || '');
+    populateGpuSmartSelect(el('gpuSmartMaxSel'), 'Auto (Best Max FPS)', profs, sm.maxFpsProfileId || '');
+    renderGpuSmartChips(canMut);
+  }
+
+  ['gpuSmartQuietSel', 'gpuSmartSweetSel', 'gpuSmartMaxSel', 'gpuSmartRuleExe', 'gpuSmartRuleTier', 'gpuSmartAddRuleBtn', 'gpuSmartSaveCfgBtn'].forEach(id => {
+    const c = el(id);
+    if (c) c.disabled = !canMut;
+  });
+}
+
+function onGpuSmartToggle() {
+  const on = !!(gpuState.latest && gpuState.latest.smartSwitcher && gpuState.latest.smartSwitcher.enabled);
+  return postGpuApi('/api/gpu/smart', { action: 'toggle', enable: !on });
+}
+
+function onGpuSmartAddRule() {
+  const exeEl = document.getElementById('gpuSmartRuleExe');
+  const tierEl = document.getElementById('gpuSmartRuleTier');
+  const statusEl = document.getElementById('gpuFooterStatus');
+  const raw = (exeEl && exeEl.value ? exeEl.value : '').trim();
+  if (!/^[A-Za-z0-9._\- ()]{1,80}\.exe$/i.test(raw) || raw.includes('..')) {
+    if (statusEl) statusEl.textContent = 'Enter a clean .exe filename only (e.g. cs2.exe, no folder paths).';
+    return;
+  }
+  const tier = (tierEl && tierEl.value) ? tierEl.value : 'Quiet';
+  const idx = gpuSmartRulesDraft.findIndex(r => r.exeName.toLowerCase() === raw.toLowerCase());
+  if (idx >= 0) gpuSmartRulesDraft[idx].targetTier = tier;
+  else gpuSmartRulesDraft.push({ exeName: raw, targetTier: tier });
+  if (exeEl) exeEl.value = '';
+  gpuSmartUiDirty = true;
+  renderGpuSmartChips(true);
+  if (statusEl) statusEl.textContent = `Pinned ${raw} -> ${tier}. Click Save Rules to persist.`;
+}
+
+function onGpuSmartRemoveRule(exeName) {
+  gpuSmartRulesDraft = gpuSmartRulesDraft.filter(r => r.exeName.toLowerCase() !== String(exeName || '').toLowerCase());
+  gpuSmartUiDirty = true;
+  renderGpuSmartChips(true);
+}
+
+async function onGpuSmartSaveConfig() {
+  const q = document.getElementById('gpuSmartQuietSel')?.value || '';
+  const s = document.getElementById('gpuSmartSweetSel')?.value || '';
+  const m = document.getElementById('gpuSmartMaxSel')?.value || '';
+  const ok = await postGpuApi('/api/gpu/smart', {
+    action: 'saveConfig',
+    quietProfileId: q,
+    sweetSpotProfileId: s,
+    maxFpsProfileId: m,
+    appRules: gpuSmartRulesDraft
+  });
+  if (ok) {
+    gpuSmartUiDirty = false;
+    gpuSmartLastSig = '';
+    await loadGpuStatus();
+  }
+  return ok;
 }
 
 async function postGpuApi(path, payload) {
@@ -7289,7 +7610,7 @@ function Invoke-HandleRequest {
             Send-HttpResponse -Response $res -StatusCode 200 -Body ($payload | ConvertTo-Json -Depth 10 -Compress)
             return
         }
-        if ($method -eq 'POST' -and $path -match '^/api/gpu/(start|stop|apply|reset|save|startup)$') {
+        if ($method -eq 'POST' -and $path -match '^/api/gpu/(start|stop|apply|reset|save|startup|smart)$') {
             $gpuAct = $Matches[1]
             if ($gpuAct -ne 'stop' -and (-not (Test-IsLoopbackClient -Request $req))) {
                 Send-HttpResponse -Response $res -StatusCode 403 -Body (@{ ok = $false; error = 'GPU tuning changes are restricted to the host PC.' } | ConvertTo-Json -Compress)
@@ -8058,6 +8379,25 @@ if ($SelfTest) {
             $rGpuStop = & $invokeTest 'POST' '/api/gpu/stop' '{}' @{ 'X-Undervolty-UI' = '1' }
             if ($rGpuStop.StatusCode -ne 200 -or (-not (Test-Path (Join-Path $cfg.Paths.StateDir 'gpu_stop.flag')))) {
                 throw "SelfTest POST /api/gpu/stop failed to write gpu_stop.flag (HTTP $($rGpuStop.StatusCode))"
+            }
+
+            # Smart Auto-Pilot API validation (rejects path traversal/backslash .exe, persists clean leaf rules, zero path leaks)
+            $rSmartBadExe = & $invokeTest 'POST' '/api/gpu/smart' '{"action":"saveConfig","appRules":[{"exeName":"C:\\bad\\cs2.exe","targetTier":"Quiet"}]}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rSmartBadExe.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/smart path-injection expected HTTP 400, got $($rSmartBadExe.StatusCode)"
+            }
+            $rSmartBadTier = & $invokeTest 'POST' '/api/gpu/smart' '{"action":"saveConfig","appRules":[{"exeName":"cs2.exe","targetTier":"BogusTier"}]}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rSmartBadTier.StatusCode -ne 400) {
+                throw "SelfTest POST /api/gpu/smart invalid targetTier expected HTTP 400, got $($rSmartBadTier.StatusCode)"
+            }
+            $rSmartSave = & $invokeTest 'POST' '/api/gpu/smart' '{"action":"saveConfig","quietProfileId":"mock-rtx5080-quiet","sweetSpotProfileId":"mock-rtx5080-sweet","maxFpsProfileId":"mock-rtx5080-max","appRules":[{"exeName":"cs2.exe","targetTier":"Quiet"}]}' @{ 'X-Undervolty-UI' = '1' }
+            if ($rSmartSave.StatusCode -ne 200) {
+                throw "SelfTest POST /api/gpu/smart valid saveConfig expected HTTP 200, got $($rSmartSave.StatusCode) body=$($rSmartSave.Body)"
+            }
+            $rSmartVerify = & $invokeTest 'GET' '/api/gpu/status'
+            $smartVerifyBody = [string]$rSmartVerify.Body
+            if ($rSmartVerify.StatusCode -ne 200 -or $smartVerifyBody -notmatch '"smartSwitcher":\{' -or $smartVerifyBody -notmatch '"appRules":\[\{"exeName":"cs2\.exe","targetTier":"Quiet"\}\]' -or $smartVerifyBody -match '(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))') {
+                throw "SelfTest GET /api/gpu/status missing smartSwitcher rules or leaked path: body=$smartVerifyBody"
             }
         }
         finally {

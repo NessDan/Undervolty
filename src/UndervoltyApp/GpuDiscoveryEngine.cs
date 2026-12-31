@@ -682,20 +682,53 @@ namespace Undervolty.App
                     double curGbs = memRes.Metrics.VramBandwidthGbs;
                     double gainPct = peakVramGbs > 0.1 ? ((curGbs - peakVramGbs) / peakVramGbs) * 100.0 : 0.0;
 
-                    // GDDR7 ECC-retry dip detection: >= 1.5% drop below peak means error correction is silently throttling bandwidth
+                    // GDDR7 ECC-retry dip detection: >= 1.5% drop below peak means error correction is silently throttling bandwidth.
+                    // Confirm with one settled re-probe (without re-calling NVML set-clock) so a transient post-NVML-apply P-state dip
+                    // cannot prematurely halt a healthy memory sweep.
                     if (peakVramGbs > 0.1 && curGbs < peakVramGbs * 0.985)
                     {
-                        RecordStep(
-                            3,
-                            "Phase3_Gddr7BandwidthKnee",
-                            memSettings,
-                            "KNEE_DETECTED",
-                            string.Format(
-                                CultureInfo.InvariantCulture,
-                                "GDDR7 ECC-retry bandwidth dip at +{0} MHz ({1:F1} GB/s vs peak {2:F1} GB/s) — stopping at +{3} MHz knee.",
-                                memCand, curGbs, peakVramGbs, bestMemOffset),
-                            memRes.Metrics);
-                        break;
+                        GpuStressRunResult confirmMem = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
+                        if (IsStopped()) return HandleUserStop();
+                        if (!confirmMem.Passed)
+                        {
+                            RecordStep(
+                                3,
+                                "Phase3_Gddr7BandwidthKnee",
+                                memSettings,
+                                "FAIL",
+                                string.Format(CultureInfo.InvariantCulture, "GDDR7 +{0} MHz confirm error ({1}) - locking prior clean +{2} MHz.", memCand, confirmMem.FailureReason, bestMemOffset),
+                                confirmMem.Metrics);
+                            if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", confirmMem.FailureReason))
+                            {
+                                _state.Status = "ABORTED";
+                                _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 sweep (" + confirmMem.FailureReason + ").";
+                                _state.StageLabel = "Aborted: " + _state.AbortReason;
+                                PersistState();
+                                return _state;
+                            }
+                            break;
+                        }
+                        if (confirmMem.Metrics.VramBandwidthGbs >= peakVramGbs * 0.985)
+                        {
+                            memRes = confirmMem;
+                            curGbs = confirmMem.Metrics.VramBandwidthGbs;
+                            gainPct = ((curGbs - peakVramGbs) / peakVramGbs) * 100.0;
+                        }
+                        else
+                        {
+                            double confirmedGbs = Math.Max(curGbs, confirmMem.Metrics.VramBandwidthGbs);
+                            RecordStep(
+                                3,
+                                "Phase3_Gddr7BandwidthKnee",
+                                memSettings,
+                                "KNEE_DETECTED",
+                                string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "GDDR7 ECC-retry bandwidth dip confirmed at +{0} MHz ({1:F1} GB/s vs peak {2:F1} GB/s) - stopping at +{3} MHz knee.",
+                                    memCand, confirmedGbs, peakVramGbs, bestMemOffset),
+                                confirmMem.Metrics);
+                            break;
+                        }
                     }
 
                     if (curGbs > peakVramGbs * 1.0035)
