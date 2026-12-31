@@ -698,11 +698,15 @@ namespace Undervolty.App
             try
             {
                 NvmlUtilization util;
-                if (NvmlNvapiNative.GetUtilizationRates(_dev, out util) == 0)
+                int rcUtil = NvmlNvapiNative.GetUtilizationRates(_dev, out util);
+                if (rcUtil != 0)
                 {
-                    gpuUtilPct = (int)util.Gpu;
-                    memUtilPct = (int)util.Memory;
+                    Dispose();
+                    return false;
                 }
+                gpuUtilPct = (int)util.Gpu;
+                memUtilPct = (int)util.Memory;
+
                 uint clk;
                 if (NvmlNvapiNative.GetClockInfo(_dev, NvmlNvapiNative.ClockTypeGraphics, out clk) == 0)
                 {
@@ -719,10 +723,13 @@ namespace Undervolty.App
                     tempC = (int)tmp;
                 }
                 uint ps;
-                if (NvmlNvapiNative.GetPerformanceState(_dev, out ps) == 0)
+                int rcPs = NvmlNvapiNative.GetPerformanceState(_dev, out ps);
+                if (rcPs != 0)
                 {
-                    pstate = (int)ps;
+                    Dispose();
+                    return false;
                 }
+                pstate = (int)ps;
 
                 if (includeProcesses)
                 {
@@ -756,6 +763,7 @@ namespace Undervolty.App
             }
             catch
             {
+                Dispose();
                 return false;
             }
         }
@@ -1319,7 +1327,7 @@ namespace Undervolty.App
                     "$trig = New-ScheduledTaskTrigger -AtLogOn -User '" + escUser + "'; " +
                     "$trig.Delay = 'PT15S'; " +
                     "$princ = New-ScheduledTaskPrincipal -UserId '" + escUser + "' -LogonType Interactive -RunLevel Highest; " +
-                    "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew; " +
+                    "$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); " +
                     "Register-ScheduledTask -TaskName '" + SmartTaskName + "' -Action $act -Trigger $trig -Principal $princ -Settings $set -Force | Out-Null";
 
                 if (!RunEncodedPowerShell(psCmd, 15000, out error))
@@ -1425,17 +1433,6 @@ namespace Undervolty.App
 
                 using (PersistentNvmlSmartSession nvml = new PersistentNvmlSmartSession(deviceIndex))
                 {
-                    string initErr;
-                    if (!nvml.Initialize(out initErr))
-                    {
-                        GpuSmartSwitcherStatus failSt = new GpuSmartSwitcherStatus();
-                        failSt.DaemonPid = myPid;
-                        failSt.Status = "SAFE_HOLD";
-                        failSt.RegimeReason = "Smart Switcher could not initialize NVML: " + initErr;
-                        SaveStatus(stateDir, failSt);
-                        return 1;
-                    }
-
                     CpuThreadLoadSampler cpuSampler = new CpuThreadLoadSampler();
                     GpuSmartClassifierEngine engine = new GpuSmartClassifierEngine(GpuSmartTier.Quiet);
                     GpuSmartSwitcherStatus status = LoadStatus(stateDir);
@@ -1445,6 +1442,9 @@ namespace Undervolty.App
 
                     string appliedProfileId = string.Empty;
                     string appliedTier = string.Empty;
+                    bool wasPausedForDiscovery = false;
+                    bool everInitialized = false;
+                    int initFailCount = 0;
                     DateTime lastCfgMtime = DateTime.MinValue;
                     DateTime lastProfScanUtc = DateTime.MinValue;
                     DateTime lastStatusWriteUtc = DateTime.MinValue;
@@ -1477,18 +1477,23 @@ namespace Undervolty.App
                             return 0;
                         }
 
-                        // Pause cleanly while 5-phase GPU discovery is running
+                        // Pause cleanly while 5-phase GPU discovery is running, releasing NVML handles
+                        // immediately so WDDM TDR resets during stress sweeps never invalidate _dev.
                         double discPct;
                         string discBadge;
                         if (GpuStateService.TryGetActiveGpuRunBadge(stateDir, out discPct, out discBadge))
                         {
+                            nvml.Dispose();
+                            wasPausedForDiscovery = true;
+                            appliedProfileId = string.Empty;
+                            appliedTier = string.Empty;
                             if (!string.Equals(status.Status, "PAUSED_DISCOVERY", StringComparison.OrdinalIgnoreCase))
                             {
+                                status.DaemonPid = myPid;
                                 status.Status = "PAUSED_DISCOVERY";
                                 status.RegimeReason = "Paused while 5-phase GPU Finder is running";
                                 SaveStatus(stateDir, status);
                             }
-                            appliedProfileId = string.Empty;
                             Thread.Sleep(2000);
                             tickSw.Restart();
                             continue;
@@ -1498,12 +1503,53 @@ namespace Undervolty.App
                         GpuPreCommitGuard guard = GpuStateService.LoadPreCommitGuard(stateDir);
                         if (guard.Exists && string.Equals(guard.Status, "TRIPPED", StringComparison.OrdinalIgnoreCase))
                         {
+                            nvml.Dispose();
+                            appliedProfileId = string.Empty;
+                            appliedTier = string.Empty;
+                            status.DaemonPid = myPid;
                             status.Status = "SAFE_HOLD";
                             status.RegimeReason = "Pre-commit guard tripped - holding GPU safe at stock";
                             SaveStatus(stateDir, status);
                             Thread.Sleep(5000);
                             tickSw.Restart();
                             continue;
+                        }
+
+                        // Lazily initialize (or re-initialize post-TDR / post-discovery) a fresh NVML session
+                        if (!nvml.IsReady)
+                        {
+                            if (wasPausedForDiscovery)
+                            {
+                                Thread.Sleep(1500); // Let WDDM/NVML settle after discovery worker exits
+                                wasPausedForDiscovery = false;
+                                lastProfScanUtc = DateTime.MinValue; // Pick up newly discovered .uvgpu.json right away
+                            }
+
+                            string reinitErr;
+                            if (!nvml.Initialize(out reinitErr))
+                            {
+                                initFailCount++;
+                                status.DaemonPid = myPid;
+                                if (!everInitialized && initFailCount >= 3)
+                                {
+                                    status.Status = "SAFE_HOLD";
+                                    status.RegimeReason = "Smart Switcher could not initialize NVML: " + reinitErr;
+                                    SaveStatus(stateDir, status);
+                                    return 1;
+                                }
+                                status.Status = "STANDBY";
+                                status.RegimeReason = "Waiting for NVIDIA NVML driver readiness: " + reinitErr;
+                                if ((DateTime.UtcNow - lastStatusWriteUtc).TotalSeconds >= 4.0)
+                                {
+                                    SaveStatus(stateDir, status);
+                                    lastStatusWriteUtc = DateTime.UtcNow;
+                                }
+                                Thread.Sleep(3000);
+                                tickSw.Restart();
+                                continue;
+                            }
+                            everInitialized = true;
+                            initFailCount = 0;
                         }
 
                         // Refresh saved .uvgpu.json profile list every 15s (or on config change)
@@ -1523,7 +1569,11 @@ namespace Undervolty.App
                         bool pollProcs = ((tick % 2) == 0);
                         if (!nvml.PollTelemetry(pollProcs, out gpuUtil, out memUtil, out liveClk, out pwrW, out tempC, out pstate, out runningExes))
                         {
+                            nvml.Dispose();
+                            appliedProfileId = string.Empty;
+                            appliedTier = string.Empty;
                             Thread.Sleep(2000);
+                            tickSw.Restart();
                             continue;
                         }
 

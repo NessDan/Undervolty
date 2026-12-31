@@ -472,16 +472,14 @@ namespace Undervolty.App
         public static int GetGraphicsRunningProcessesV2(IntPtr device, ref uint count, NvmlProcessInfoV2[] infos)
         {
             NvmlDeviceGetProcsV2Fn fn = ResolveNvml<NvmlDeviceGetProcsV2Fn>(
-                "nvmlDeviceGetGraphicsRunningProcesses_v2",
-                "nvmlDeviceGetGraphicsRunningProcesses_v3");
+                "nvmlDeviceGetGraphicsRunningProcesses_v2");
             return fn != null ? fn(device, ref count, infos) : -1;
         }
 
         public static int GetComputeRunningProcessesV2(IntPtr device, ref uint count, NvmlProcessInfoV2[] infos)
         {
             NvmlDeviceGetProcsV2Fn fn = ResolveNvml<NvmlDeviceGetProcsV2Fn>(
-                "nvmlDeviceGetComputeRunningProcesses_v2",
-                "nvmlDeviceGetComputeRunningProcesses_v3");
+                "nvmlDeviceGetComputeRunningProcesses_v2");
             return fn != null ? fn(device, ref count, infos) : -1;
         }
 

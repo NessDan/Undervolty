@@ -5465,6 +5465,17 @@ namespace Undervolty.App
                 uint gdiSmartAfter = NativeMethods.GetGuiResources(procHandle, NativeMethods.GR_GDIOBJECTS);
                 int gdiSmartDelta = (int)gdiSmartAfter - (int)gdiSmartBefore;
 
+                // Verify PersistentNvmlSmartSession starts unready and handles idempotent Dispose() safely
+                // across PAUSED_DISCOVERY and WDDM TDR teardowns.
+                bool nvmlLifecycleOk = false;
+                using (PersistentNvmlSmartSession nvmlTest = new PersistentNvmlSmartSession(0))
+                {
+                    bool initFalse = !nvmlTest.IsReady;
+                    nvmlTest.Dispose();
+                    nvmlTest.Dispose();
+                    nvmlLifecycleOk = initFalse && !nvmlTest.IsReady;
+                }
+
                 check(
                     idleQuietOk && cpuBoundQuietOk && promoteSweetOk && antiHuntOk &&
                     promMaxOk && survivedMenuDipOk && fastIdleDownshiftOk && aiModeOk && pinOverrideOk,
@@ -5475,6 +5486,9 @@ namespace Undervolty.App
                 check(
                     smartTabAndTrayOk && smartTrayItemsOk && smartDialogOk && gdiSmartDelta <= 2,
                     "gpu_smart_switcher_ui_tray_dialog_and_gdi_clean");
+                check(
+                    nvmlLifecycleOk,
+                    "gpu_smart_switcher_nvml_session_dispose_lifecycle");
             }
             catch (Exception ex)
             {
