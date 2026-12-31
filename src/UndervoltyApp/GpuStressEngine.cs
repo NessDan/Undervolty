@@ -14,6 +14,7 @@ namespace Undervolty.App
     {
         bool Initialize(out string error);
         void ResetContextsAfterTdr();
+        void ReleaseGpuContexts();
         GpuStressRunResult RunCombinedStress(
             IGpuHardwareBackend hw,
             int durationMs,
@@ -464,6 +465,11 @@ namespace Undervolty.App
             IntPtr f, uint gx, uint gy, uint gz, uint bx, uint by, uint bz,
             uint sharedMem, IntPtr stream, IntPtr[] kernelParams, IntPtr extra);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuCtxSyncFn();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuEventCreateFn(out IntPtr phEvent, uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuEventRecordFn(IntPtr hEvent, IntPtr hStream);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuEventSyncFn(IntPtr hEvent);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuEventElapsedTimeFn(out float pMilliseconds, IntPtr hStart, IntPtr hEnd);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CuEventDestroyFn(IntPtr hEvent);
 
         // COM vtable delegates (empirically verified on Windows x64)
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint ReleaseFn(IntPtr self);
@@ -504,6 +510,11 @@ namespace Undervolty.App
         private CuMemcpyDtoHFn _cuMemcpyDtoH;
         private CuLaunchKernelFn _cuLaunch;
         private CuCtxSyncFn _cuCtxSync;
+        private CuEventCreateFn _cuEventCreate;
+        private CuEventRecordFn _cuEventRecord;
+        private CuEventSyncFn _cuEventSync;
+        private CuEventElapsedTimeFn _cuEventElapsed;
+        private CuEventDestroyFn _cuEventDestroy;
 
         private IntPtr _cudaCtx;
         private IntPtr _cudaMod;
@@ -673,6 +684,12 @@ namespace Undervolty.App
                     _cuMemcpyDtoH = ResolveCuda<CuMemcpyDtoHFn>(_cudaLib, "cuMemcpyDtoH_v2");
                     _cuLaunch = ResolveCuda<CuLaunchKernelFn>(_cudaLib, "cuLaunchKernel");
                     _cuCtxSync = ResolveCuda<CuCtxSyncFn>(_cudaLib, "cuCtxSynchronize");
+                    _cuEventCreate = ResolveCuda<CuEventCreateFn>(_cudaLib, "cuEventCreate");
+                    _cuEventRecord = ResolveCuda<CuEventRecordFn>(_cudaLib, "cuEventRecord");
+                    _cuEventSync = ResolveCuda<CuEventSyncFn>(_cudaLib, "cuEventSynchronize");
+                    _cuEventElapsed = ResolveCuda<CuEventElapsedTimeFn>(_cudaLib, "cuEventElapsedTime");
+                    _cuEventDestroy = ResolveCuda<CuEventDestroyFn>(_cudaLib, "cuEventDestroy_v2");
+                    if (_cuEventDestroy == null) _cuEventDestroy = ResolveCuda<CuEventDestroyFn>(_cudaLib, "cuEventDestroy");
                 }
 
                 if (_cuInit == null || _cuDevGet == null || _cuCtxCreate == null || _cuModLoad == null ||
@@ -1571,10 +1588,10 @@ namespace Undervolty.App
             if (_cudaCtx == IntPtr.Zero || _fnVramInit == IntPtr.Zero)
             {
                 string initErr;
-                if (!Initialize(out initErr))
+                if (!InitCuda(out initErr))
                 {
                     res.Passed = false;
-                    res.FailureReason = initErr;
+                    res.FailureReason = "CUDA PTX initialization failed: " + initErr;
                     return res;
                 }
             }
@@ -1629,58 +1646,119 @@ namespace Undervolty.App
                         return res;
                     }
 
-                    // 2. Warmup 2 ping-pong passes so GDDR7 is at full active clock before timing starts
+                    // 2. Sustained >=180 ms P0/P1 warmup (even ping-pong pairs preserve exact dSrc XOR state)
+                    // so GDDR7 MCLK PLL and PMU clock lock settle firmly before timing starts.
                     IntPtr[] pAtoB = new IntPtr[] { hSrc.AddrOfPinnedObject(), hDst.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
                     IntPtr[] pBtoA = new IntPtr[] { hDst.AddrOfPinnedObject(), hSrc.AddrOfPinnedObject(), hWords.AddrOfPinnedObject(), hXor.AddrOfPinnedObject() };
 
-                    rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pAtoB, IntPtr.Zero);
-                    if (rc == 0) rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pBtoA, IntPtr.Zero);
-                    if (rc == 0) rc = _cuCtxSync();
-                    if (rc != 0)
+                    Stopwatch warmSw = Stopwatch.StartNew();
+                    do
                     {
-                        res.Passed = false;
-                        res.TdrDetected = true;
-                        res.FailureReason = "GDDR7 VRAM warmup kernel failed (rc=" + rc + ").";
-                        return res;
-                    }
-
-                    // 3. Timed ping-pong streaming read+write passes across 3 sub-bursts (median rejects WDDM/DWM jitter).
-                    // Even number of passes per burst ensures deterministic final state in dSrc.
-                    int subPasses = Math.Max(16, passes);
-                    if ((subPasses & 1) == 1) subPasses++;
-                    int totalEffectivePasses = subPasses * 3;
-                    double[] burstGbs = new double[3];
-                    double bytesPerBurst = (double)subPasses * 2.0 * (double)bytesPerBuf;
-
-                    for (int b = 0; b < 3; b++)
-                    {
-                        Stopwatch sw = Stopwatch.StartNew();
-                        for (int p = 0; p < subPasses; p++)
+                        if (stopRequested != null && stopRequested())
                         {
-                            if (stopRequested != null && stopRequested())
-                            {
-                                res.Passed = false;
-                                res.FailureReason = "STOP_REQUESTED";
-                                return res;
-                            }
-                            IntPtr[] prm = ((p & 1) == 0) ? pAtoB : pBtoA;
-                            rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, prm, IntPtr.Zero);
+                            res.Passed = false;
+                            res.FailureReason = "STOP_REQUESTED";
+                            return res;
+                        }
+                        for (int wp = 0; wp < 4; wp++)
+                        {
+                            rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pAtoB, IntPtr.Zero);
+                            if (rc == 0) rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, pBtoA, IntPtr.Zero);
                             if (rc != 0) break;
                         }
                         if (rc == 0) rc = _cuCtxSync();
-                        sw.Stop();
                         if (rc != 0)
                         {
                             res.Passed = false;
                             res.TdrDetected = true;
-                            res.FailureReason = "GDDR7 VRAM streaming kernel failed (rc=" + rc + ").";
+                            res.FailureReason = "GDDR7 VRAM warmup kernel failed (rc=" + rc + ").";
                             return res;
                         }
-                        double burstSec = Math.Max(0.0005, sw.Elapsed.TotalSeconds);
-                        burstGbs[b] = bytesPerBurst / (burstSec * 1e9);
+                    } while (warmSw.ElapsedMilliseconds < 180);
+
+                    // 3. Timed ping-pong streaming across 5 GPU-event-timed bursts (>=48 even passes / 19.3 GB per burst).
+                    // Selecting burstGbs[3] (75th percentile / 2nd highest of 5) rejects WDDM/DWM scheduling preemptions
+                    // (which can only slow down bursts) while immediately reflecting uniform hardware GDDR7 ECC retries.
+                    int subPasses = Math.Max(48, passes * 2);
+                    if ((subPasses & 1) == 1) subPasses++;
+                    const int burstCount = 5;
+                    int totalEffectivePasses = subPasses * burstCount;
+                    double[] burstGbs = new double[burstCount];
+                    double bytesPerBurst = (double)subPasses * 2.0 * (double)bytesPerBuf;
+
+                    IntPtr evStart = IntPtr.Zero;
+                    IntPtr evStop = IntPtr.Zero;
+                    bool useGpuEvents = (_cuEventCreate != null && _cuEventRecord != null &&
+                        _cuEventSync != null && _cuEventElapsed != null && _cuEventDestroy != null);
+                    if (useGpuEvents)
+                    {
+                        if (_cuEventCreate(out evStart, 0u) != 0 || _cuEventCreate(out evStop, 0u) != 0 ||
+                            evStart == IntPtr.Zero || evStop == IntPtr.Zero)
+                        {
+                            useGpuEvents = false;
+                        }
                     }
+
+                    try
+                    {
+                        for (int b = 0; b < burstCount; b++)
+                        {
+                            Stopwatch sw = Stopwatch.StartNew();
+                            if (useGpuEvents)
+                            {
+                                rc = _cuEventRecord(evStart, IntPtr.Zero);
+                            }
+                            if (rc == 0)
+                            {
+                                for (int p = 0; p < subPasses; p++)
+                                {
+                                    if (stopRequested != null && stopRequested())
+                                    {
+                                        res.Passed = false;
+                                        res.FailureReason = "STOP_REQUESTED";
+                                        return res;
+                                    }
+                                    IntPtr[] prm = ((p & 1) == 0) ? pAtoB : pBtoA;
+                                    rc = _cuLaunch(_fnVramStream, streamBlocks, 1u, 1u, streamThreads, 1u, 1u, 0u, IntPtr.Zero, prm, IntPtr.Zero);
+                                    if (rc != 0) break;
+                                }
+                            }
+                            float gpuMs = 0f;
+                            if (rc == 0)
+                            {
+                                if (useGpuEvents)
+                                {
+                                    rc = _cuEventRecord(evStop, IntPtr.Zero);
+                                    if (rc == 0) rc = _cuEventSync(evStop);
+                                    if (rc == 0) rc = _cuEventElapsed(out gpuMs, evStart, evStop);
+                                }
+                                else
+                                {
+                                    rc = _cuCtxSync();
+                                }
+                            }
+                            sw.Stop();
+                            if (rc != 0)
+                            {
+                                res.Passed = false;
+                                res.TdrDetected = true;
+                                res.FailureReason = "GDDR7 VRAM streaming kernel failed (rc=" + rc + ").";
+                                return res;
+                            }
+                            double burstSec = (useGpuEvents && gpuMs > 0.05f)
+                                ? ((double)gpuMs / 1000.0)
+                                : Math.Max(0.0005, sw.Elapsed.TotalSeconds);
+                            burstGbs[b] = bytesPerBurst / (burstSec * 1e9);
+                        }
+                    }
+                    finally
+                    {
+                        if (evStop != IntPtr.Zero && _cuEventDestroy != null) { try { _cuEventDestroy(evStop); } catch { } }
+                        if (evStart != IntPtr.Zero && _cuEventDestroy != null) { try { _cuEventDestroy(evStart); } catch { } }
+                    }
+
                     Array.Sort(burstGbs);
-                    double gbs = burstGbs[1]; // Median of 3 timed bursts
+                    double gbs = burstGbs[3]; // 75th percentile (2nd highest of 5 settled 19.3 GB bursts)
 
                     // 4. Checksum entire 192 MB buffer to catch any silent GDDR7 bitflip
                     IntPtr[] chkParams = new IntPtr[] { hSrc.AddrOfPinnedObject(), hHashPtr.AddrOfPinnedObject(), hWords.AddrOfPinnedObject() };
@@ -1775,6 +1853,11 @@ namespace Undervolty.App
             }
         }
 
+        public void ReleaseGpuContexts()
+        {
+            Dispose();
+        }
+
         public void Dispose()
         {
             ReleaseVulkanRt();
@@ -1787,6 +1870,7 @@ namespace Undervolty.App
     {
         private readonly SimulatedGpuBackend _sim;
         private bool _tdrResetOccurred;
+        public int ReleaseContextsCount { get; private set; }
         public Action OnCombinedStressCalled { get; set; }
         public bool FailInitializeAfterReset { get; set; }
 
@@ -1809,6 +1893,11 @@ namespace Undervolty.App
         public void ResetContextsAfterTdr()
         {
             _tdrResetOccurred = true;
+        }
+
+        public void ReleaseGpuContexts()
+        {
+            ReleaseContextsCount++;
         }
 
         public GpuStressRunResult RunCombinedStress(
@@ -2202,6 +2291,11 @@ namespace Undervolty.App
                         resp["ok"] = true;
                         resp["result"] = GpuStressWorkerCodec.SerializeStressResult(r);
                     }
+                    else if (string.Equals(op, "release", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inner.ReleaseGpuContexts();
+                        resp["ok"] = true;
+                    }
                     else
                     {
                         resp["ok"] = false;
@@ -2572,6 +2666,34 @@ namespace Undervolty.App
             // Terminate the poisoned child OS process so the next Initialize()/stress call spawns
             // a brand-new process with clean nvcuda.dll + D3D11 KMD handles.
             KillWorkerProcess();
+        }
+
+        public void ReleaseGpuContexts()
+        {
+            if (_worker == null) return;
+            try
+            {
+                if (_worker.HasExited)
+                {
+                    KillWorkerProcess();
+                    return;
+                }
+            }
+            catch
+            {
+                KillWorkerProcess();
+                return;
+            }
+
+            Dictionary<string, object> req = new Dictionary<string, object>();
+            req["op"] = "release";
+            bool timedOut, crashed, stopped;
+            string txErr;
+            IDictionary<string, object> resp = SendCommand(req, 10000, null, out timedOut, out crashed, out stopped, out txErr);
+            if (resp == null)
+            {
+                KillWorkerProcess();
+            }
         }
 
         private GpuStressRunResult ExecuteStressOp(Dictionary<string, object> req, int timeoutMs, Func<bool> stopRequested)

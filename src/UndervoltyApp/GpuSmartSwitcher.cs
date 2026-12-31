@@ -5,7 +5,9 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -627,10 +629,12 @@ namespace Undervolty.App
         private bool _inited;
         private IntPtr _dev;
         private GpuCapabilities _caps;
+        private DateTime _lastHealthyPollUtc = DateTime.UtcNow;
         private readonly Dictionary<uint, string> _pidExeCache = new Dictionary<uint, string>();
 
         public GpuCapabilities Capabilities { get { return _caps; } }
         public bool IsReady { get { return _inited && _dev != IntPtr.Zero && _caps != null && _caps.Detected; } }
+        public bool FaultedNativeCall { get; private set; }
 
         public PersistentNvmlSmartSession(int deviceIndex)
         {
@@ -640,6 +644,7 @@ namespace Undervolty.App
         public bool Initialize(out string error)
         {
             error = string.Empty;
+            FaultedNativeCall = false;
             Dispose();
             try
             {
@@ -666,6 +671,7 @@ namespace Undervolty.App
                     Dispose();
                     return false;
                 }
+                _lastHealthyPollUtc = DateTime.UtcNow;
                 return true;
             }
             catch (Exception ex)
@@ -676,6 +682,8 @@ namespace Undervolty.App
             }
         }
 
+        [HandleProcessCorruptedStateExceptions]
+        [SecurityCritical]
         public bool PollTelemetry(
             bool includeProcesses,
             out int gpuUtilPct,
@@ -697,6 +705,15 @@ namespace Undervolty.App
 
             try
             {
+                // Detect any external WDDM TDR (Event 4101) BEFORE touching the cached _dev pointer,
+                // so a game or external app TDR cleanly disposes & re-initializes NVML without AV.
+                string ev4101;
+                if (NvmlNvapiNative.CheckDisplayEvent4101Since(_lastHealthyPollUtc.AddSeconds(-1), out ev4101))
+                {
+                    Dispose();
+                    return false;
+                }
+
                 NvmlUtilization util;
                 int rcUtil = NvmlNvapiNative.GetUtilizationRates(_dev, out util);
                 if (rcUtil != 0)
@@ -759,10 +776,18 @@ namespace Undervolty.App
                         for (int i = 0; i < stale.Count; i++) _pidExeCache.Remove(stale[i]);
                     }
                 }
+                _lastHealthyPollUtc = DateTime.UtcNow;
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                if (ex is AccessViolationException || ex is SEHException)
+                {
+                    _dev = IntPtr.Zero;
+                    _inited = false;
+                    FaultedNativeCall = true;
+                    return false;
+                }
                 Dispose();
                 return false;
             }
@@ -796,6 +821,8 @@ namespace Undervolty.App
             }
         }
 
+        [HandleProcessCorruptedStateExceptions]
+        [SecurityCritical]
         public bool ApplySettingsFast(GpuTuningSettings settings, out string error)
         {
             error = string.Empty;
@@ -864,11 +891,19 @@ namespace Undervolty.App
             }
             catch (Exception ex)
             {
+                if (ex is AccessViolationException || ex is SEHException)
+                {
+                    _dev = IntPtr.Zero;
+                    _inited = false;
+                    FaultedNativeCall = true;
+                }
                 error = ex.Message;
                 return false;
             }
         }
 
+        [HandleProcessCorruptedStateExceptions]
+        [SecurityCritical]
         public void ResetStockFast()
         {
             if (!IsReady) return;
@@ -890,11 +925,19 @@ namespace Undervolty.App
                     NvmlNvapiNative.SetPowerManagementLimitMw(_dev, (uint)Math.Round(_caps.PowerLimitDefaultW.Value * 1000.0));
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (ex is AccessViolationException || ex is SEHException)
+                {
+                    _dev = IntPtr.Zero;
+                    _inited = false;
+                    FaultedNativeCall = true;
+                }
             }
         }
 
+        [HandleProcessCorruptedStateExceptions]
+        [SecurityCritical]
         public void Dispose()
         {
             _dev = IntPtr.Zero;
@@ -1416,6 +1459,7 @@ namespace Undervolty.App
 
         public static int RunDaemonLoop(string stateDir, string profilesDir, int deviceIndex)
         {
+            bool needRespawn = false;
             bool createdNew;
             using (Mutex singleInst = new Mutex(true, DaemonMutexName, out createdNew))
             {
@@ -1477,11 +1521,12 @@ namespace Undervolty.App
                             return 0;
                         }
 
-                        // Pause cleanly while 5-phase GPU discovery is running, releasing NVML handles
-                        // immediately so WDDM TDR resets during stress sweeps never invalidate _dev.
+                        // Pause cleanly while 5-phase GPU discovery is running (even against a different --state-dir),
+                        // releasing NVML handles immediately so WDDM TDR resets during stress sweeps never invalidate _dev.
                         double discPct;
                         string discBadge;
-                        if (GpuStateService.TryGetActiveGpuRunBadge(stateDir, out discPct, out discBadge))
+                        if (GpuStateService.TryGetActiveGpuRunBadge(stateDir, out discPct, out discBadge) ||
+                            GpuDiscoveryEngine.IsLiveDiscoveryMutexHeld())
                         {
                             nvml.Dispose();
                             wasPausedForDiscovery = true;
@@ -1569,7 +1614,16 @@ namespace Undervolty.App
                         bool pollProcs = ((tick % 2) == 0);
                         if (!nvml.PollTelemetry(pollProcs, out gpuUtil, out memUtil, out liveClk, out pwrW, out tempC, out pstate, out runningExes))
                         {
+                            if (nvml.FaultedNativeCall)
+                            {
+                                status.Status = "STANDBY";
+                                status.RegimeReason = "NVML session refreshed after GPU driver reset — respawning clean daemon...";
+                                SaveStatus(stateDir, status);
+                                needRespawn = true;
+                                break;
+                            }
                             nvml.Dispose();
+                            wasPausedForDiscovery = true;
                             appliedProfileId = string.Empty;
                             appliedTier = string.Empty;
                             Thread.Sleep(2000);
@@ -1650,6 +1704,16 @@ namespace Undervolty.App
                                 appliedOk = nvml.ApplySettingsFast(desiredSettings, out applyErr);
                             }
 
+                            if (!appliedOk && nvml.FaultedNativeCall)
+                            {
+                                GpuStateService.ClearPreCommitGuard(stateDir, "Smart Switch deferred across GPU driver reset.");
+                                status.Status = "STANDBY";
+                                status.RegimeReason = "NVML session refreshed after GPU driver reset — respawning clean daemon...";
+                                SaveStatus(stateDir, status);
+                                needRespawn = true;
+                                break;
+                            }
+
                             string ev4101 = string.Empty;
                             bool hit4101 = appliedOk && NvmlNvapiNative.CheckDisplayEvent4101Since(applyStart, out ev4101);
                             if (!appliedOk || hit4101)
@@ -1715,6 +1779,36 @@ namespace Undervolty.App
                     }
                 }
             }
+
+            if (needRespawn)
+            {
+                Thread.Sleep(2000);
+                try
+                {
+                    string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                    if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe))
+                    {
+                        string cleanState = (stateDir ?? string.Empty).TrimEnd('\\', '/');
+                        string cleanProfs = (profilesDir ?? string.Empty).TrimEnd('\\', '/');
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = selfExe;
+                        psi.Arguments = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "--gpu-smart-daemon --device {0} --state-dir \"{1}\" --profiles-dir \"{2}\"",
+                            deviceIndex,
+                            cleanState,
+                            cleanProfs);
+                        psi.WorkingDirectory = Path.GetDirectoryName(selfExe);
+                        psi.UseShellExecute = false;
+                        psi.CreateNoWindow = true;
+                        Process.Start(psi);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return 0;
         }
     }
 

@@ -45,10 +45,40 @@ namespace Undervolty.App
     /// </summary>
     public sealed class GpuDiscoveryEngine
     {
+        public const string ActiveDiscoveryMutexName = "Local\\UndervoltyGpuDiscoveryActive";
+
         private readonly IGpuHardwareBackend _hw;
         private readonly IGpuStressBackend _stress;
         private readonly GpuDiscoveryConfig _cfg;
         private GpuDiscoveryState _state;
+
+        public static bool IsLiveDiscoveryMutexHeld()
+        {
+            Mutex existing = null;
+            try
+            {
+                if (Mutex.TryOpenExisting(ActiveDiscoveryMutexName, out existing))
+                {
+                    return true;
+                }
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (existing != null)
+                {
+                    try { existing.Dispose(); } catch { }
+                }
+            }
+        }
 
         public GpuDiscoveryEngine(IGpuHardwareBackend hw, IGpuStressBackend stress, GpuDiscoveryConfig cfg)
         {
@@ -308,6 +338,19 @@ namespace Undervolty.App
 
             int baselineMs, phase1StepMs, phase2Pulses, phase3VramPasses, phase4SoakMs, phase4Pulses, abVerifyMs;
             GetProfileDurations(out baselineMs, out phase1StepMs, out phase2Pulses, out phase3VramPasses, out phase4SoakMs, out phase4Pulses, out abVerifyMs);
+
+            Mutex liveDiscMutex = null;
+            if (!_hw.IsSimulated)
+            {
+                try
+                {
+                    liveDiscMutex = new Mutex(false, ActiveDiscoveryMutexName);
+                }
+                catch
+                {
+                    liveDiscMutex = null;
+                }
+            }
 
             try
             {
@@ -591,38 +634,10 @@ namespace Undervolty.App
                 double peakVramGbs = baseline.VramBandwidthGbs;
                 int plateauStreak = 0;
 
-                // Establish an apples-to-apples 0 MHz GDDR7 bandwidth baseline under the active goal's
-                // core/cap/power settings (e.g., Quiet 80% power / 90% cap) so memory knee detection
-                // never false-triggers on +250 MHz against a higher-power stock baseline.
-                // When power/cap is NOT reduced below stock (e.g. Max FPS at 400 W >= 360 W stock),
-                // keep baseline.VramBandwidthGbs as a floor so a slightly cool post-Phase-2 sample
-                // cannot artificially depress peakVramGbs below Phase 0's warm reference.
-                bool goalDiffersFromStock = targetCapMhz.HasValue ||
-                    (targetPowerW.HasValue && caps.PowerLimitDefaultW.HasValue && Math.Abs(targetPowerW.Value - caps.PowerLimitDefaultW.Value) > 1.0);
-                bool goalReducesClockOrPower = targetCapMhz.HasValue ||
-                    (targetPowerW.HasValue && caps.PowerLimitDefaultW.HasValue && targetPowerW.Value < caps.PowerLimitDefaultW.Value - 1.0);
-                if (goalDiffersFromStock)
-                {
-                    GpuTuningSettings memRefSettings = new GpuTuningSettings();
-                    memRefSettings.CoreClockOffsetMhz = bestCoreOffset;
-                    memRefSettings.MaxLockedClockMhz = targetCapMhz;
-                    memRefSettings.MemClockOffsetMhz = 0;
-                    memRefSettings.PowerLimitWatts = targetPowerW;
-                    memRefSettings.PowerLimitPct = targetPowerPct;
-                    string refApplyErr;
-                    if (CommitSettingsWithGuard("phase3_gddr7_ref", caps, memRefSettings, out refApplyErr))
-                    {
-                        GpuStressRunResult refVram = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
-                        if (IsStopped()) return HandleUserStop();
-                        if (refVram.Passed && refVram.Metrics.VramBandwidthGbs > 0.1)
-                        {
-                            peakVramGbs = goalReducesClockOrPower
-                                ? refVram.Metrics.VramBandwidthGbs
-                                : Math.Max(baseline.VramBandwidthGbs, refVram.Metrics.VramBandwidthGbs);
-                        }
-                    }
-                }
-
+                // Probe GDDR7 memory-chip bandwidth knee at uncapped stock Core (0 MHz, default power)
+                // — apples-to-apples with Phase 0's stock GDDR7 baseline — so NVML locked boost caps at low Vmin
+                // never trigger Blackwell's 25/28 crossbar divider step-down mid-sweep. Phase 4 then applies and
+                // soak-verifies Core + Cap + Power + GDDR7 together.
                 for (int memCand = 250; memCand <= maxMemLimit; memCand += 250)
                 {
                     if (IsStopped()) return HandleUserStop();
@@ -635,11 +650,11 @@ namespace Undervolty.App
                         string.Format(CultureInfo.InvariantCulture, "Phase 3/4: Testing GDDR7 +{0} MHz (peak so far {1:F1} GB/s)...", memCand, peakVramGbs));
 
                     GpuTuningSettings memSettings = new GpuTuningSettings();
-                    memSettings.CoreClockOffsetMhz = bestCoreOffset;
-                    memSettings.MaxLockedClockMhz = targetCapMhz;
+                    memSettings.CoreClockOffsetMhz = 0;
+                    memSettings.MaxLockedClockMhz = null;
                     memSettings.MemClockOffsetMhz = memCand;
-                    memSettings.PowerLimitWatts = targetPowerW;
-                    memSettings.PowerLimitPct = targetPowerPct;
+                    memSettings.PowerLimitWatts = caps.PowerLimitDefaultW;
+                    memSettings.PowerLimitPct = 100.0;
 
                     string applyErr;
                     if (!CommitSettingsWithGuard("phase3_gddr7_knee", caps, memSettings, out applyErr))
@@ -683,40 +698,57 @@ namespace Undervolty.App
                     double gainPct = peakVramGbs > 0.1 ? ((curGbs - peakVramGbs) / peakVramGbs) * 100.0 : 0.0;
 
                     // GDDR7 ECC-retry dip detection: >= 1.5% drop below peak means error correction is silently throttling bandwidth.
-                    // Confirm with one settled re-probe (without re-calling NVML set-clock) so a transient post-NVML-apply P-state dip
-                    // cannot prematurely halt a healthy memory sweep.
+                    // Confirm across up to 3 spaced probes (900 ms apart -> ~3.8s window) so transient ~1.5-2.2s desktop/WDDM GPU
+                    // contention bursts clear cleanly, whereas time-invariant hardware GDDR7 ECC throttling stays depressed on all probes.
                     if (peakVramGbs > 0.1 && curGbs < peakVramGbs * 0.985)
                     {
-                        GpuStressRunResult confirmMem = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
-                        if (IsStopped()) return HandleUserStop();
-                        if (!confirmMem.Passed)
+                        double confirmedGbs = curGbs;
+                        GpuMetricsSnapshot lastConfirmMetrics = memRes.Metrics;
+                        bool dipRecovered = false;
+                        bool dipHardFailed = false;
+                        for (int retry = 0; retry < 3; retry++)
                         {
-                            RecordStep(
-                                3,
-                                "Phase3_Gddr7BandwidthKnee",
-                                memSettings,
-                                "FAIL",
-                                string.Format(CultureInfo.InvariantCulture, "GDDR7 +{0} MHz confirm error ({1}) - locking prior clean +{2} MHz.", memCand, confirmMem.FailureReason, bestMemOffset),
-                                confirmMem.Metrics);
-                            if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", confirmMem.FailureReason))
+                            if (!_hw.IsSimulated) Thread.Sleep(900);
+                            if (IsStopped()) return HandleUserStop();
+                            GpuStressRunResult confirmMem = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
+                            if (IsStopped()) return HandleUserStop();
+                            if (!confirmMem.Passed)
                             {
-                                _state.Status = "ABORTED";
-                                _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 sweep (" + confirmMem.FailureReason + ").";
-                                _state.StageLabel = "Aborted: " + _state.AbortReason;
-                                PersistState();
-                                return _state;
+                                RecordStep(
+                                    3,
+                                    "Phase3_Gddr7BandwidthKnee",
+                                    memSettings,
+                                    "FAIL",
+                                    string.Format(CultureInfo.InvariantCulture, "GDDR7 +{0} MHz confirm error ({1}) - locking prior clean +{2} MHz.", memCand, confirmMem.FailureReason, bestMemOffset),
+                                    confirmMem.Metrics);
+                                if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", confirmMem.FailureReason))
+                                {
+                                    _state.Status = "ABORTED";
+                                    _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 sweep (" + confirmMem.FailureReason + ").";
+                                    _state.StageLabel = "Aborted: " + _state.AbortReason;
+                                    PersistState();
+                                    return _state;
+                                }
+                                dipHardFailed = true;
+                                break;
                             }
-                            break;
+                            lastConfirmMetrics = confirmMem.Metrics;
+                            if (confirmMem.Metrics.VramBandwidthGbs > confirmedGbs)
+                            {
+                                confirmedGbs = confirmMem.Metrics.VramBandwidthGbs;
+                            }
+                            if (confirmMem.Metrics.VramBandwidthGbs >= peakVramGbs * 0.985)
+                            {
+                                memRes = confirmMem;
+                                curGbs = confirmMem.Metrics.VramBandwidthGbs;
+                                gainPct = ((curGbs - peakVramGbs) / peakVramGbs) * 100.0;
+                                dipRecovered = true;
+                                break;
+                            }
                         }
-                        if (confirmMem.Metrics.VramBandwidthGbs >= peakVramGbs * 0.985)
+                        if (dipHardFailed) break;
+                        if (!dipRecovered)
                         {
-                            memRes = confirmMem;
-                            curGbs = confirmMem.Metrics.VramBandwidthGbs;
-                            gainPct = ((curGbs - peakVramGbs) / peakVramGbs) * 100.0;
-                        }
-                        else
-                        {
-                            double confirmedGbs = Math.Max(curGbs, confirmMem.Metrics.VramBandwidthGbs);
                             RecordStep(
                                 3,
                                 "Phase3_Gddr7BandwidthKnee",
@@ -724,9 +756,9 @@ namespace Undervolty.App
                                 "KNEE_DETECTED",
                                 string.Format(
                                     CultureInfo.InvariantCulture,
-                                    "GDDR7 ECC-retry bandwidth dip confirmed at +{0} MHz ({1:F1} GB/s vs peak {2:F1} GB/s) - stopping at +{3} MHz knee.",
-                                    memCand, confirmedGbs, peakVramGbs, bestMemOffset),
-                                confirmMem.Metrics);
+                                    "GDDR7 ECC-retry bandwidth dip confirmed at +{0} MHz ({1:F1} GB/s vs peak {2:F1} GB/s · Core {3} / Mem {4} MHz) - stopping at +{5} MHz knee.",
+                                    memCand, confirmedGbs, peakVramGbs, lastConfirmMetrics.CoreClockMhz, lastConfirmMetrics.MemClockMhz, bestMemOffset),
+                                lastConfirmMetrics);
                             break;
                         }
                     }
@@ -743,13 +775,70 @@ namespace Undervolty.App
                             "PASS",
                             string.Format(
                                 CultureInfo.InvariantCulture,
-                                "GDDR7 +{0} MHz PASS: {1:F1} GB/s ({2:+0.0;-0.0;0.0}% vs prior peak)",
-                                memCand, curGbs, gainPct),
+                                "GDDR7 +{0} MHz PASS: {1:F1} GB/s ({2:+0.0;-0.0;0.0}% vs prior peak · Core {3} / Mem {4} MHz)",
+                                memCand, curGbs, gainPct, memRes.Metrics.CoreClockMhz, memRes.Metrics.MemClockMhz),
                             memRes.Metrics);
                     }
                     else
                     {
                         plateauStreak++;
+                        if (memCand >= 750 && plateauStreak >= 2)
+                        {
+                            bool platRecovered = false;
+                            bool platHardFailed = false;
+                            for (int retry = 0; retry < 3; retry++)
+                            {
+                                if (!_hw.IsSimulated) Thread.Sleep(900);
+                                if (IsStopped()) return HandleUserStop();
+                                GpuStressRunResult confirmPlat = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
+                                if (IsStopped()) return HandleUserStop();
+                                if (!confirmPlat.Passed)
+                                {
+                                    RecordStep(
+                                        3,
+                                        "Phase3_Gddr7BandwidthKnee",
+                                        memSettings,
+                                        "FAIL",
+                                        string.Format(CultureInfo.InvariantCulture, "GDDR7 +{0} MHz plateau confirm error ({1}) - locking prior clean +{2} MHz.", memCand, confirmPlat.FailureReason, bestMemOffset),
+                                        confirmPlat.Metrics);
+                                    if (!RecoverFromFailure("Phase3_Gddr7BandwidthKnee", confirmPlat.FailureReason))
+                                    {
+                                        _state.Status = "ABORTED";
+                                        _state.AbortReason = "Driver failed to recover during Phase 3 GDDR7 sweep (" + confirmPlat.FailureReason + ").";
+                                        _state.StageLabel = "Aborted: " + _state.AbortReason;
+                                        PersistState();
+                                        return _state;
+                                    }
+                                    platHardFailed = true;
+                                    break;
+                                }
+                                if (confirmPlat.Metrics.VramBandwidthGbs > curGbs)
+                                {
+                                    curGbs = confirmPlat.Metrics.VramBandwidthGbs;
+                                }
+                                if (confirmPlat.Metrics.VramBandwidthGbs > peakVramGbs * 1.0035)
+                                {
+                                    double platGainPct = peakVramGbs > 0.1 ? ((confirmPlat.Metrics.VramBandwidthGbs - peakVramGbs) / peakVramGbs) * 100.0 : 0.0;
+                                    peakVramGbs = confirmPlat.Metrics.VramBandwidthGbs;
+                                    bestMemOffset = memCand;
+                                    plateauStreak = 0;
+                                    RecordStep(
+                                        3,
+                                        "Phase3_Gddr7BandwidthKnee",
+                                        memSettings,
+                                        "PASS",
+                                        string.Format(
+                                            CultureInfo.InvariantCulture,
+                                            "GDDR7 +{0} MHz PASS (settled re-probe): {1:F1} GB/s ({2:+0.0;-0.0;0.0}% vs prior peak · Core {3} / Mem {4} MHz)",
+                                            memCand, peakVramGbs, platGainPct, confirmPlat.Metrics.CoreClockMhz, confirmPlat.Metrics.MemClockMhz),
+                                        confirmPlat.Metrics);
+                                    platRecovered = true;
+                                    break;
+                                }
+                            }
+                            if (platHardFailed) break;
+                            if (platRecovered) continue;
+                        }
                         RecordStep(
                             3,
                             "Phase3_Gddr7BandwidthKnee",
@@ -757,8 +846,8 @@ namespace Undervolty.App
                             "PLATEAU",
                             string.Format(
                                 CultureInfo.InvariantCulture,
-                                "GDDR7 +{0} MHz plateau: {1:F1} GB/s (peak {2:F1} GB/s at +{3} MHz, streak {4}/2)",
-                                memCand, curGbs, peakVramGbs, bestMemOffset, plateauStreak),
+                                "GDDR7 +{0} MHz plateau: {1:F1} GB/s (peak {2:F1} GB/s at +{3} MHz · Core {4} / Mem {5} MHz, streak {6}/2)",
+                                memCand, curGbs, peakVramGbs, bestMemOffset, memRes.Metrics.CoreClockMhz, memRes.Metrics.MemClockMhz, plateauStreak),
                             memRes.Metrics);
                         if (memCand >= 750 && plateauStreak >= 2)
                         {
@@ -799,6 +888,7 @@ namespace Undervolty.App
                 GpuMetricsSnapshot finalTunedMetrics = null;
                 bool soakPassed = false;
                 string lastSoakFailure = string.Empty;
+                int coreOnlyBackoffs = 0;
 
                 for (int soakAttempt = 0; soakAttempt < 5; soakAttempt++)
                 {
@@ -810,6 +900,9 @@ namespace Undervolty.App
                     finalSettings.MemClockOffsetMhz = finalMem;
                     finalSettings.PowerLimitWatts = targetPowerW;
                     finalSettings.PowerLimitPct = targetPowerPct;
+
+                    _stress.ReleaseGpuContexts();
+                    if (!_hw.IsSimulated) Thread.Sleep(50);
 
                     string applyErr;
                     if (!CommitSettingsWithGuard("phase4_combined_soak", caps, finalSettings, out applyErr))
@@ -829,6 +922,31 @@ namespace Undervolty.App
                         continue;
                     }
 
+                    // Spawn a clean post-apply stress worker context after locking Phase 4's combined
+                    // Core + Cap + GDDR7 settings in NVML so CUDA/D3D11/Vulkan initialize cleanly
+                    // against the target V/F and memory state (preventing stale pre-apply crossbar state).
+                    if (!_hw.IsSimulated)
+                    {
+                        _stress.ResetContextsAfterTdr();
+                        string p4InitErr;
+                        if (!_stress.Initialize(out p4InitErr))
+                        {
+                            lastSoakFailure = "Phase 4 worker context refresh failed: " + p4InitErr;
+                            if (!RecoverFromFailure("Phase4_CombinedSoakAndAB", lastSoakFailure))
+                            {
+                                _state.Status = "ABORTED";
+                                _state.AbortReason = "Driver failed to recover during Phase 4 worker refresh (" + p4InitErr + ").";
+                                _state.StageLabel = "Aborted: " + _state.AbortReason;
+                                PersistState();
+                                return _state;
+                            }
+                            if (finalCore == 0 && finalMem == 0) break;
+                            finalCore = Math.Max(0, finalCore - 15);
+                            finalMem = Math.Max(0, finalMem - 250);
+                            continue;
+                        }
+                    }
+
                     GpuStressRunResult soakSteady = _stress.RunCombinedStress(_hw, phase4SoakMs, baseThroughputPerMhz, false, IsStopped);
                     if (IsStopped()) return HandleUserStop();
 
@@ -841,6 +959,30 @@ namespace Undervolty.App
                         ? _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped)
                         : soakTrans;
                     if (IsStopped()) return HandleUserStop();
+
+                    // Guard final recorded GDDR7 bandwidth against a coincidental ~1.8s desktop/WDDM GPU burst
+                    // while strictly requiring checksum verification to pass on any follow-up probe too.
+                    if (soakSteady.Passed && soakTrans.Passed && soakVram.Passed && !_hw.IsSimulated &&
+                        finalMem > 0 && bestMemOffset > 0 && peakVramGbs > baseline.VramBandwidthGbs + 5.0)
+                    {
+                        double expectedVramFloor = baseline.VramBandwidthGbs +
+                            ((peakVramGbs - baseline.VramBandwidthGbs) * ((double)finalMem / (double)bestMemOffset) * 0.65);
+                        if (soakVram.Metrics.VramBandwidthGbs < expectedVramFloor)
+                        {
+                            Thread.Sleep(1000);
+                            if (IsStopped()) return HandleUserStop();
+                            GpuStressRunResult soakVram2 = _stress.RunVramBandwidthCheck(_hw, phase3VramPasses, false, IsStopped);
+                            if (IsStopped()) return HandleUserStop();
+                            if (!soakVram2.Passed)
+                            {
+                                soakVram = soakVram2;
+                            }
+                            else if (soakVram2.Metrics.VramBandwidthGbs > soakVram.Metrics.VramBandwidthGbs)
+                            {
+                                soakVram = soakVram2;
+                            }
+                        }
+                    }
 
                     GpuStressRunResult abRun = null;
                     if (soakSteady.Passed && soakTrans.Passed && soakVram.Passed)
@@ -878,18 +1020,56 @@ namespace Undervolty.App
                     }
                     else
                     {
+                        GpuStressRunResult failingRun = !soakSteady.Passed
+                            ? soakSteady
+                            : (!soakTrans.Passed
+                                ? soakTrans
+                                : (!soakVram.Passed ? soakVram : abRun));
                         string failMsg = !soakSteady.Passed
                             ? soakSteady.FailureReason
                             : (!soakTrans.Passed
                                 ? soakTrans.FailureReason
                                 : (!soakVram.Passed ? soakVram.FailureReason : (abRun != null ? abRun.FailureReason : "Final A/B failed.")));
                         lastSoakFailure = failMsg;
+
+                        bool vramOnlyFail = soakSteady.Passed && soakTrans.Passed && !soakVram.Passed;
+                        bool pureCoreMathOrStretch = !vramOnlyFail &&
+                            failingRun != null &&
+                            !failingRun.TdrDetected &&
+                            !failingRun.DisplayEvent4101Detected &&
+                            (failingRun.MathMismatchDetected || failingRun.ClockStretchDetected) &&
+                            (failingRun.FailureReason == null || failingRun.FailureReason.IndexOf("GDDR7", StringComparison.OrdinalIgnoreCase) < 0) &&
+                            finalCore > 0 &&
+                            coreOnlyBackoffs < 2;
+
+                        bool backOffCore;
+                        bool backOffMem;
+                        if (vramOnlyFail && finalMem > 0)
+                        {
+                            backOffCore = false;
+                            backOffMem = true;
+                        }
+                        else if (pureCoreMathOrStretch)
+                        {
+                            backOffCore = true;
+                            backOffMem = false;
+                            coreOnlyBackoffs++;
+                        }
+                        else
+                        {
+                            backOffCore = (finalCore > 0);
+                            backOffMem = (finalMem > 0);
+                        }
+
+                        string backoffDesc = (backOffCore && backOffMem)
+                            ? "-15 MHz Core / -250 MHz Mem"
+                            : (backOffCore ? "-15 MHz Core" : "-250 MHz Mem");
                         RecordStep(
                             4,
                             "Phase4_CombinedSoakAndAB",
                             finalSettings,
                             "BACKOFF",
-                            string.Format(CultureInfo.InvariantCulture, "Phase 4 soak failure ({0}) — backing off -15 MHz Core / -250 MHz Mem.", failMsg),
+                            string.Format(CultureInfo.InvariantCulture, "Phase 4 soak failure ({0}) — backing off {1}.", failMsg, backoffDesc),
                             soakSteady.Metrics);
                         if (!RecoverFromFailure("Phase4_CombinedSoakAndAB", failMsg))
                         {
@@ -900,8 +1080,8 @@ namespace Undervolty.App
                             return _state;
                         }
                         if (finalCore == 0 && finalMem == 0) break;
-                        finalCore = Math.Max(0, finalCore - 15);
-                        finalMem = Math.Max(0, finalMem - 250);
+                        if (backOffCore) finalCore = Math.Max(0, finalCore - 15);
+                        if (backOffMem) finalMem = Math.Max(0, finalMem - 250);
                     }
                 }
 
@@ -1004,6 +1184,14 @@ namespace Undervolty.App
                 LogEvent("ERROR", _state.CurrentPhase, _state.StageLabel);
                 PersistState();
                 return _state;
+            }
+            finally
+            {
+                if (liveDiscMutex != null)
+                {
+                    try { liveDiscMutex.Dispose(); } catch { }
+                    liveDiscMutex = null;
+                }
             }
         }
 

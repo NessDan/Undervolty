@@ -5489,6 +5489,111 @@ namespace Undervolty.App
                 check(
                     nvmlLifecycleOk,
                     "gpu_smart_switcher_nvml_session_dispose_lifecycle");
+
+                // Phase 4 pure Core PTX checksum mismatch must back off Core (-15 MHz) without penalizing GDDR7 Mem
+                string p4CoreOnlyDir = Path.Combine(tempRoot, "gpu_p4_core_only_backoff");
+                SimulatedGpuBackend simP4CoreOnlyHw = new SimulatedGpuBackend();
+                simP4CoreOnlyHw.CoreSteadyFailOffsetMhz = 180;
+                simP4CoreOnlyHw.CoreTransientFailOffsetMhz = 180;
+                simP4CoreOnlyHw.MemBandwidthKneePeakMhz = 4750;
+                simP4CoreOnlyHw.MemHardFailOffsetMhz = 5500;
+                bool p4CoreOnlyPreservesMemOk = false;
+                using (SimulatedGpuStressBackend innerP4Core = new SimulatedGpuStressBackend(simP4CoreOnlyHw))
+                using (Phase4CoreChecksumOnceWrapper p4CoreWrap = new Phase4CoreChecksumOnceWrapper(innerP4Core, simP4CoreOnlyHw))
+                {
+                    GpuDiscoveryConfig p4CoreCfg = new GpuDiscoveryConfig();
+                    p4CoreCfg.StateDir = Path.Combine(p4CoreOnlyDir, "state");
+                    p4CoreCfg.ProfilesDir = Path.Combine(p4CoreOnlyDir, "profiles");
+                    p4CoreCfg.LogsDir = Path.Combine(p4CoreOnlyDir, "logs");
+                    p4CoreCfg.GoalPreset = GpuGoalPreset.SweetSpot;
+                    p4CoreCfg.TuneProfile = GpuTuneProfile.Quick;
+                    p4CoreCfg.SafetyMarginCoreMhz = 0;
+                    p4CoreCfg.SafetyMarginMemMhz = 0;
+                    GpuDiscoveryEngine p4CoreEng = new GpuDiscoveryEngine(simP4CoreOnlyHw, p4CoreWrap, p4CoreCfg);
+                    GpuDiscoveryState p4CoreSt = p4CoreEng.Run();
+                    p4CoreOnlyPreservesMemOk =
+                        p4CoreWrap.InjectedCount == 1 &&
+                        p4CoreSt != null &&
+                        string.Equals(p4CoreSt.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                        p4CoreSt.Discovered != null && p4CoreSt.Recommended != null &&
+                        p4CoreSt.Recommended.CoreClockOffsetMhz == (p4CoreSt.Discovered.CoreClockOffsetMhz - 15) &&
+                        p4CoreSt.Discovered.MemClockOffsetMhz == 4750 &&
+                        p4CoreSt.Recommended.MemClockOffsetMhz == 4750;
+                }
+                check(
+                    p4CoreOnlyPreservesMemOk,
+                    "gpu_phase4_pure_core_checksum_backoff_preserves_gddr7");
+
+                // Phase 3 probes GDDR7 bandwidth knee at uncapped stock core (Core=0, Cap=null) while
+                // combining Phase 1/2 Core+Cap with Phase 3 Mem in Discovered/Recommended, and live
+                // discovery mutex lifecycle works cleanly across threads/processes.
+                bool p3StockCoreOk = false;
+                string p3StockCoreDir = Path.Combine(tempRoot, "gpu_p3_stock_core");
+                SimulatedGpuBackend simP3Hw = new SimulatedGpuBackend();
+                simP3Hw.CoreSteadyFailOffsetMhz = 180;
+                simP3Hw.CoreTransientFailOffsetMhz = 180;
+                simP3Hw.MemBandwidthKneePeakMhz = 1000;
+                simP3Hw.MemHardFailOffsetMhz = 1500;
+                using (SimulatedGpuStressBackend simP3Stress = new SimulatedGpuStressBackend(simP3Hw))
+                using (TransientDipStressWrapper multiDipWrap = new TransientDipStressWrapper(simP3Stress, simP3Hw, 500, 2))
+                {
+                    GpuDiscoveryConfig p3Cfg = new GpuDiscoveryConfig();
+                    p3Cfg.StateDir = Path.Combine(p3StockCoreDir, "state");
+                    p3Cfg.ProfilesDir = Path.Combine(p3StockCoreDir, "profiles");
+                    p3Cfg.LogsDir = Path.Combine(p3StockCoreDir, "logs");
+                    p3Cfg.GoalPreset = GpuGoalPreset.Quiet;
+                    p3Cfg.TuneProfile = GpuTuneProfile.Quick;
+                    p3Cfg.SafetyMarginCoreMhz = 0;
+                    p3Cfg.SafetyMarginMemMhz = 0;
+                    GpuDiscoveryEngine p3Eng = new GpuDiscoveryEngine(simP3Hw, multiDipWrap, p3Cfg);
+                    GpuDiscoveryState p3St = p3Eng.Run();
+
+                    int p3StepCount = 0;
+                    bool allP3UncappedStockCore = true;
+                    if (p3St != null && p3St.Steps != null)
+                    {
+                        for (int si = 0; si < p3St.Steps.Count; si++)
+                        {
+                            GpuDiscoveryStepRecord sr = p3St.Steps[si];
+                            if (sr.PhaseIndex == 3)
+                            {
+                                p3StepCount++;
+                                if (sr.CoreOffsetMhz != 0 || sr.MaxLockedClockMhz.HasValue)
+                                {
+                                    allP3UncappedStockCore = false;
+                                }
+                            }
+                        }
+                    }
+
+                    bool beforeHeld = GpuDiscoveryEngine.IsLiveDiscoveryMutexHeld();
+                    bool duringHeld = false;
+                    using (Mutex testDiscMtx = new Mutex(false, GpuDiscoveryEngine.ActiveDiscoveryMutexName))
+                    {
+                        duringHeld = GpuDiscoveryEngine.IsLiveDiscoveryMutexHeld();
+                        GC.KeepAlive(testDiscMtx);
+                    }
+                    bool afterHeld = GpuDiscoveryEngine.IsLiveDiscoveryMutexHeld();
+
+                    p3StockCoreOk =
+                        p3St != null &&
+                        string.Equals(p3St.Status, "COMPLETED", StringComparison.OrdinalIgnoreCase) &&
+                        p3StepCount >= 4 &&
+                        allP3UncappedStockCore &&
+                        multiDipWrap.InjectedDipCount == 2 &&
+                        simP3Stress.ReleaseContextsCount >= 1 &&
+                        p3St.Discovered != null && p3St.Recommended != null &&
+                        p3St.Discovered.CoreClockOffsetMhz > 0 &&
+                        p3St.Discovered.MaxLockedClockMhz.HasValue &&
+                        p3St.Discovered.MemClockOffsetMhz == 1000 &&
+                        p3St.Recommended.CoreClockOffsetMhz == p3St.Discovered.CoreClockOffsetMhz &&
+                        p3St.Recommended.MaxLockedClockMhz == p3St.Discovered.MaxLockedClockMhz &&
+                        p3St.Recommended.MemClockOffsetMhz == 1000 &&
+                        !beforeHeld && duringHeld && !afterHeld;
+                }
+                check(
+                    p3StockCoreOk,
+                    "gpu_phase3_uncapped_stock_core_probe_and_discovery_mutex_lifecycle");
             }
             catch (Exception ex)
             {
@@ -5733,17 +5838,25 @@ namespace Undervolty.App
             private readonly IGpuStressBackend _inner;
             private readonly SimulatedGpuBackend _simHw;
             private readonly int _dipAtMemMhz;
+            private readonly int _dipProbeCount;
             public int InjectedDipCount { get; private set; }
 
             public TransientDipStressWrapper(IGpuStressBackend inner, SimulatedGpuBackend simHw, int dipAtMemMhz)
+                : this(inner, simHw, dipAtMemMhz, 1)
+            {
+            }
+
+            public TransientDipStressWrapper(IGpuStressBackend inner, SimulatedGpuBackend simHw, int dipAtMemMhz, int dipProbeCount)
             {
                 _inner = inner;
                 _simHw = simHw;
                 _dipAtMemMhz = dipAtMemMhz;
+                _dipProbeCount = Math.Max(1, dipProbeCount);
             }
 
             public bool Initialize(out string error) { return _inner.Initialize(out error); }
             public void ResetContextsAfterTdr() { _inner.ResetContextsAfterTdr(); }
+            public void ReleaseGpuContexts() { _inner.ReleaseGpuContexts(); }
 
             public GpuStressRunResult RunCombinedStress(IGpuHardwareBackend hw, int durationMs, double baselineThroughputPerMhz, bool captureReferenceHash, Func<bool> stopRequested)
             {
@@ -5758,12 +5871,57 @@ namespace Undervolty.App
             public GpuStressRunResult RunVramBandwidthCheck(IGpuHardwareBackend hw, int passes, bool captureReferenceHash, Func<bool> stopRequested)
             {
                 GpuStressRunResult res = _inner.RunVramBandwidthCheck(hw, passes, captureReferenceHash, stopRequested);
-                if (!captureReferenceHash && InjectedDipCount == 0 && _simHw.CurrentMemOffsetMhz == _dipAtMemMhz && res.Passed)
+                if (!captureReferenceHash && InjectedDipCount < _dipProbeCount && _simHw.CurrentMemOffsetMhz == _dipAtMemMhz && res.Passed)
                 {
                     InjectedDipCount++;
                     res.Metrics.VramBandwidthGbs = Math.Round(res.Metrics.VramBandwidthGbs * 0.88, 1);
                 }
                 return res;
+            }
+
+            public void Dispose() { }
+        }
+
+        private sealed class Phase4CoreChecksumOnceWrapper : IGpuStressBackend
+        {
+            private readonly IGpuStressBackend _inner;
+            private readonly SimulatedGpuBackend _simHw;
+            public int InjectedCount { get; private set; }
+
+            public Phase4CoreChecksumOnceWrapper(IGpuStressBackend inner, SimulatedGpuBackend simHw)
+            {
+                _inner = inner;
+                _simHw = simHw;
+            }
+
+            public bool Initialize(out string error) { return _inner.Initialize(out error); }
+            public void ResetContextsAfterTdr() { _inner.ResetContextsAfterTdr(); }
+            public void ReleaseGpuContexts() { _inner.ReleaseGpuContexts(); }
+
+            public GpuStressRunResult RunCombinedStress(IGpuHardwareBackend hw, int durationMs, double baselineThroughputPerMhz, bool captureReferenceHash, Func<bool> stopRequested)
+            {
+                if (!captureReferenceHash && InjectedCount == 0 && _simHw.CurrentMemOffsetMhz > 0 && _simHw.CurrentCoreOffsetMhz > 0)
+                {
+                    InjectedCount++;
+                    GpuStressRunResult fail = new GpuStressRunResult();
+                    fail.Passed = false;
+                    fail.MathMismatchDetected = true;
+                    fail.TdrDetected = false;
+                    fail.FailureReason = "CUDA PTX deterministic math checksum mismatch (expected 0xFE9FB4C0A4492E12, got 0x75DED075117B534C).";
+                    fail.Metrics = _simHw.ComputeMetricsForCurrentState();
+                    return fail;
+                }
+                return _inner.RunCombinedStress(hw, durationMs, baselineThroughputPerMhz, captureReferenceHash, stopRequested);
+            }
+
+            public GpuStressRunResult RunTransientCliffGate(IGpuHardwareBackend hw, int pulseCount, double baselineThroughputPerMhz, Func<bool> stopRequested)
+            {
+                return _inner.RunTransientCliffGate(hw, pulseCount, baselineThroughputPerMhz, stopRequested);
+            }
+
+            public GpuStressRunResult RunVramBandwidthCheck(IGpuHardwareBackend hw, int passes, bool captureReferenceHash, Func<bool> stopRequested)
+            {
+                return _inner.RunVramBandwidthCheck(hw, passes, captureReferenceHash, stopRequested);
             }
 
             public void Dispose() { }
