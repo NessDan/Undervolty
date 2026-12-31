@@ -1200,6 +1200,16 @@ namespace Undervolty.App
         {
             if (_hideOnClose && !_isExitRequested && e.CloseReason == CloseReason.UserClosing)
             {
+                ReloadUiPreferences();
+                string action = StateService.NormalizeCloseAction(_uiPrefs != null ? _uiPrefs.CloseAction : UiPreferences.CloseActionMinimizeToTray);
+
+                if (string.Equals(action, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                    HideToSystemTray();
+                    return;
+                }
+
                 if (!_allowSampleFallback)
                 {
                     RefreshData(false);
@@ -1238,16 +1248,6 @@ namespace Undervolty.App
                     _isExitRequested = true;
                     if (_refreshTimer != null) _refreshTimer.Stop();
                     base.OnFormClosing(e);
-                    return;
-                }
-
-                ReloadUiPreferences();
-                string action = StateService.NormalizeCloseAction(_uiPrefs != null ? _uiPrefs.CloseAction : UiPreferences.CloseActionAsk);
-
-                if (string.Equals(action, UiPreferences.CloseActionMinimizeToTray, StringComparison.OrdinalIgnoreCase))
-                {
-                    e.Cancel = true;
-                    HideToSystemTray();
                     return;
                 }
 

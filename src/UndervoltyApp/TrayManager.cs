@@ -293,7 +293,7 @@ namespace Undervolty.App
                 SaveAndSyncUiPreferences();
             };
 
-            _prefCloseAskItem = new ToolStripMenuItem("Close [X]: Ask Every Time (Default)");
+            _prefCloseAskItem = new ToolStripMenuItem("Close [X]: Ask Every Time");
             _prefCloseAskItem.ForeColor = DarkTheme.TextPrimary;
             _prefCloseAskItem.Click += delegate
             {
@@ -314,7 +314,7 @@ namespace Undervolty.App
                 SetCloseActionPreference(UiPreferences.CloseActionExitKeepCo);
             };
 
-            _prefCloseMinimizeItem = new ToolStripMenuItem("Close [X]: Minimize to System Tray");
+            _prefCloseMinimizeItem = new ToolStripMenuItem("Close [X]: Minimize to System Tray (Default)");
             _prefCloseMinimizeItem.ForeColor = DarkTheme.TextPrimary;
             _prefCloseMinimizeItem.Click += delegate
             {

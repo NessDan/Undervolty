@@ -977,11 +977,25 @@ namespace Undervolty.App
                 string prefsDir = Path.Combine(tempRoot, "v270_prefs_state");
                 Directory.CreateDirectory(prefsDir);
                 UiPreferences defPrefs = StateService.LoadUiPreferences(prefsDir);
+
+                // Legacy pre-v2 ui_preferences.json (missing schemaVersion) migrates window defaults to normal minimize + close-to-tray
+                // while preserving ExperienceMode, OnboardingDismissed, and IgnoreThermalPptCapOnApply
+                StateService.WriteTextAtomic(
+                    Path.Combine(prefsDir, "ui_preferences.json"),
+                    "{\"minimizeToTray\":true,\"closeAction\":\"ExitResetCo\",\"experienceMode\":\"Expert\",\"onboardingDismissed\":true,\"ignoreThermalPptCapOnApply\":true}");
+                UiPreferences migratedLegacyPrefs = StateService.LoadUiPreferences(prefsDir);
+
                 UiPreferences customPrefs = new UiPreferences();
-                customPrefs.MinimizeToTray = false;
+                customPrefs.MinimizeToTray = true;
                 customPrefs.CloseAction = UiPreferences.CloseActionExitResetCo;
                 StateService.SaveUiPreferences(prefsDir, customPrefs);
                 UiPreferences loadedPrefs = StateService.LoadUiPreferences(prefsDir);
+
+                UiPreferences askPrefs = new UiPreferences();
+                askPrefs.MinimizeToTray = false;
+                askPrefs.CloseAction = UiPreferences.CloseActionAsk;
+                StateService.SaveUiPreferences(prefsDir, askPrefs);
+                UiPreferences loadedAskPrefs = StateService.LoadUiPreferences(prefsDir);
 
                 UiPreferences badPrefs = new UiPreferences();
                 badPrefs.MinimizeToTray = true;
@@ -995,13 +1009,20 @@ namespace Undervolty.App
                 StateService.SaveUiPreferences(prefsDir, trayCheckPrefs);
 
                 bool uiPrefsRoundtripOk =
-                    defPrefs.MinimizeToTray &&
-                    string.Equals(defPrefs.CloseAction, "Ask", StringComparison.Ordinal) &&
+                    !defPrefs.MinimizeToTray &&
+                    string.Equals(defPrefs.CloseAction, "MinimizeToTray", StringComparison.Ordinal) &&
+                    !migratedLegacyPrefs.MinimizeToTray &&
+                    string.Equals(migratedLegacyPrefs.CloseAction, "MinimizeToTray", StringComparison.Ordinal) &&
+                    string.Equals(migratedLegacyPrefs.ExperienceMode, UiPreferences.ExperienceModeExpert, StringComparison.Ordinal) &&
+                    migratedLegacyPrefs.OnboardingDismissed &&
+                    migratedLegacyPrefs.IgnoreThermalPptCapOnApply &&
                     File.Exists(Path.Combine(prefsDir, "ui_preferences.json")) &&
-                    !loadedPrefs.MinimizeToTray &&
+                    loadedPrefs.MinimizeToTray &&
                     string.Equals(loadedPrefs.CloseAction, "ExitResetCo", StringComparison.Ordinal) &&
+                    !loadedAskPrefs.MinimizeToTray &&
+                    string.Equals(loadedAskPrefs.CloseAction, "Ask", StringComparison.Ordinal) &&
                     normPrefs.MinimizeToTray &&
-                    string.Equals(normPrefs.CloseAction, "Ask", StringComparison.Ordinal);
+                    string.Equals(normPrefs.CloseAction, "MinimizeToTray", StringComparison.Ordinal);
 
                 // eCLK 105.5 MHz (+14.3 CO) legacy state.json (with stale "Bronze Silicon" / "Top 99%") + new v2.7.0 explicit fields
                 string eclkCompDir = Path.Combine(tempRoot, "v270_eclk_completed");
@@ -1097,10 +1118,10 @@ namespace Undervolty.App
                         string.Equals(tmPrefs.WindowBehaviorMenuTitle, "Window && Close Behavior", StringComparison.Ordinal) &&
                         subItems.Length == 5 &&
                         string.Equals(subItems[0], "Minimize [_] to System Tray", StringComparison.Ordinal) &&
-                        string.Equals(subItems[1], "Close [X]: Ask Every Time (Default)", StringComparison.Ordinal) &&
+                        string.Equals(subItems[1], "Close [X]: Ask Every Time", StringComparison.Ordinal) &&
                         string.Equals(subItems[2], "Close [X]: Exit && Reset CPU to Stock (CO = 0)", StringComparison.Ordinal) &&
                         string.Equals(subItems[3], "Close [X]: Exit && Keep CO Active in Silicon", StringComparison.Ordinal) &&
-                        string.Equals(subItems[4], "Close [X]: Minimize to System Tray", StringComparison.Ordinal) &&
+                        string.Equals(subItems[4], "Close [X]: Minimize to System Tray (Default)", StringComparison.Ordinal) &&
                         !tmPrefs.PrefMinimizeToTrayChecked &&
                         string.Equals(tmPrefs.PrefCloseActionChecked, UiPreferences.CloseActionExitKeepCo, StringComparison.Ordinal);
                 }

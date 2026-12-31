@@ -204,8 +204,8 @@ namespace Undervolty.App
 
         public UiPreferences()
         {
-            MinimizeToTray = true;
-            CloseAction = CloseActionAsk;
+            MinimizeToTray = false;
+            CloseAction = CloseActionMinimizeToTray;
             ExperienceMode = ExperienceModeSimple;
             OnboardingDismissed = false;
             OnboardingDismissedCpuKey = string.Empty;

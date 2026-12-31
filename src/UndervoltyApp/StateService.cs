@@ -4641,9 +4641,13 @@ namespace Undervolty.App
         {
             if (string.IsNullOrEmpty(closeAction))
             {
-                return UiPreferences.CloseActionAsk;
+                return UiPreferences.CloseActionMinimizeToTray;
             }
             string trimmed = closeAction.Trim();
+            if (string.Equals(trimmed, UiPreferences.CloseActionAsk, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiPreferences.CloseActionAsk;
+            }
             if (string.Equals(trimmed, UiPreferences.CloseActionExitResetCo, StringComparison.OrdinalIgnoreCase))
             {
                 return UiPreferences.CloseActionExitResetCo;
@@ -4656,7 +4660,7 @@ namespace Undervolty.App
             {
                 return UiPreferences.CloseActionMinimizeToTray;
             }
-            return UiPreferences.CloseActionAsk;
+            return UiPreferences.CloseActionMinimizeToTray;
         }
 
         public static string NormalizeExperienceMode(string experienceMode)
@@ -4687,8 +4691,18 @@ namespace Undervolty.App
                 return prefs;
             }
 
-            prefs.MinimizeToTray = GetBool(d, "minimizeToTray", true);
-            prefs.CloseAction = NormalizeCloseAction(GetString(d, "closeAction", UiPreferences.CloseActionAsk));
+            int schemaVer = GetInt(d, "schemaVersion", 1);
+            if (schemaVer >= 2)
+            {
+                prefs.MinimizeToTray = GetBool(d, "minimizeToTray", false);
+                prefs.CloseAction = NormalizeCloseAction(GetString(d, "closeAction", UiPreferences.CloseActionMinimizeToTray));
+            }
+            else
+            {
+                // Migrate legacy pre-v2 window defaults to normal taskbar minimize + close-to-tray
+                prefs.MinimizeToTray = false;
+                prefs.CloseAction = UiPreferences.CloseActionMinimizeToTray;
+            }
             prefs.ExperienceMode = NormalizeExperienceMode(GetString(d, "experienceMode", UiPreferences.ExperienceModeSimple));
             prefs.OnboardingDismissed = GetBool(d, "onboardingDismissed", false);
             prefs.OnboardingDismissedCpuKey = GetString(d, "onboardingDismissedCpuKey", string.Empty);
@@ -4712,6 +4726,7 @@ namespace Undervolty.App
             if (!string.IsNullOrEmpty(stateDir))
             {
                 Dictionary<string, object> data = new Dictionary<string, object>();
+                data["schemaVersion"] = 2;
                 data["minimizeToTray"] = normalized.MinimizeToTray;
                 data["closeAction"] = normalized.CloseAction;
                 data["experienceMode"] = normalized.ExperienceMode;
