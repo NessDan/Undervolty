@@ -323,7 +323,13 @@ if ($UpdateBootOnly) {
             try { Write-VolumeCache -DriveLetter "$($pData.DriveLetter)" -ErrorAction SilentlyContinue } catch {}
         }
         $srcSqSha = (Get-FileHash -Path $gpuSqfsSrc -Algorithm SHA256).Hash
-        $dstSqSha = (Get-FileHash -Path $dataTarget -Algorithm SHA256).Hash
+        $dstFs = [System.IO.File]::OpenRead($dataTarget)
+        try {
+            $dstSha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $dstSqSha = ([BitConverter]::ToString($dstSha.ComputeHash($dstFs))).Replace('-', '')
+            } finally { $dstSha.Dispose() }
+        } finally { $dstFs.Dispose() }
         if ($srcSqSha -ne $dstSqSha) {
             throw "SHA-256 verification FAILED for UVDATA:\undervolty\gpu-runtime.sqfs ($srcSqSha != $dstSqSha)!"
         }

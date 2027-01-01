@@ -569,8 +569,16 @@ function startUsbFixtureServer(bundle) {
         res.end(JSON.stringify({ ok: false, error: 'Simulated transient reboot' }));
         return;
       }
+      const fix = makeUsbFixtureStatus(control.mode, bundle.csrfToken);
+      if (fix.gpuStatus) {
+        const finderAlive = Boolean(fix.gpuStatus.gpuRunnerAlive);
+        const stressActive = control.gpuStressInFlight > 0 && !control.simulateStaleIdlePoll;
+        fix.gpuStatus.gpuFinderAlive = finderAlive;
+        fix.gpuStatus.gpuStressInFlight = stressActive;
+        fix.gpuStatus.gpuRunnerAlive = finderAlive || stressActive;
+      }
       res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(makeUsbFixtureStatus(control.mode, bundle.csrfToken)));
+      res.end(JSON.stringify(fix));
       return;
     }
     if (urlObj.pathname === '/api/telemetry/consent' && req.method === 'POST') {
@@ -1088,35 +1096,47 @@ async function main() {
         }
         checksPassed++;
 
-        // Targeted GPU Stress double-tap guard & poll-refresh audit on 412px mobile
+        // Targeted GPU Stress double-tap guard, real-server status parity & poll-refresh audit on 412px mobile
         control.mode = 'GPU_COMPLETED';
         control.failStatusCount = 0;
         control.gpuStressDelayMs = 260;
         control.gpuStressTotalCalls = 0;
         control.gpuStressOverlapErrors = 0;
         control.gpuStressFailNext = false;
+        control.simulateStaleIdlePoll = false;
         await navigateAndPoll(cdp, `${baseUrl}/`);
         await cdp.evalJs(`if (getComputedStyle(document.getElementById('gpuLabBody')).display === 'none') document.getElementById('btnToggleGpuLab').click()`);
         const pollsBefore = control.statusPollCount;
         await cdp.evalJs(`document.getElementById('btnGpuStressComb').click()`);
         await waitMs(40);
-        const midState = await cdp.evalJs(`({
+        const readGpuBtnState = () => cdp.evalJs(`({
           combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
           transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
           vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
+          startDisabled: Boolean(document.getElementById('btnStartGpuFinder')?.disabled),
+          startHidden: getComputedStyle(document.getElementById('btnStartGpuFinder')).display === 'none',
+          stopHidden: getComputedStyle(document.getElementById('btnStopGpuFinder')).display === 'none',
+          resetDisabled: Boolean(document.getElementById('btnResetGpuStock')?.disabled),
+          msg: (document.getElementById('gpuStressMsg')?.textContent || '').trim(),
         })`);
-        if (!midState.combDisabled || !midState.transDisabled || !midState.vramDisabled) {
-          failures.push(`[GPU_STRESS_LOCK@412] Buttons must be disabled while in flight: ${JSON.stringify(midState)}`);
+        const midState = await readGpuBtnState();
+        if (!midState.combDisabled || !midState.transDisabled || !midState.vramDisabled || !midState.startDisabled || !midState.resetDisabled || midState.startHidden || !midState.stopHidden) {
+          failures.push(`[GPU_STRESS_LOCK@412] Buttons/visibility mismatch while in flight: ${JSON.stringify(midState)}`);
         }
-        // An overlapping poll() returning gpuRunnerAlive=false MUST NOT re-enable the buttons while in flight!
+        // 1. Overlapping poll() with REAL server payload (gpuRunnerAlive=true, gpuFinderAlive=false, gpuStressInFlight=true)
+        //    MUST keep all controls disabled AND MUST NOT flash red Stop GPU Finder button!
         await cdp.evalJs(`poll()`);
-        const afterMidPoll = await cdp.evalJs(`({
-          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
-          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
-          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
-        })`);
-        if (!afterMidPoll.combDisabled || !afterMidPoll.transDisabled || !afterMidPoll.vramDisabled) {
-          failures.push(`[GPU_STRESS_LOCK@412] Overlapping poll() re-enabled buttons mid-flight: ${JSON.stringify(afterMidPoll)}`);
+        const afterRealMidPoll = await readGpuBtnState();
+        if (!afterRealMidPoll.combDisabled || !afterRealMidPoll.transDisabled || !afterRealMidPoll.vramDisabled || !afterRealMidPoll.startDisabled || !afterRealMidPoll.resetDisabled || afterRealMidPoll.startHidden || !afterRealMidPoll.stopHidden) {
+          failures.push(`[GPU_STRESS_LOCK@412] Real mid-flight poll broke button lock or flashed Stop GPU Finder: ${JSON.stringify(afterRealMidPoll)}`);
+        }
+        // 2. A stale overlapping poll() returning gpuRunnerAlive=false MUST NOT re-enable the buttons while in flight!
+        control.simulateStaleIdlePoll = true;
+        await cdp.evalJs(`poll()`);
+        control.simulateStaleIdlePoll = false;
+        const afterStaleMidPoll = await readGpuBtnState();
+        if (!afterStaleMidPoll.combDisabled || !afterStaleMidPoll.transDisabled || !afterStaleMidPoll.vramDisabled || !afterStaleMidPoll.startDisabled || !afterStaleMidPoll.resetDisabled) {
+          failures.push(`[GPU_STRESS_LOCK@412] Stale poll() re-enabled buttons mid-flight: ${JSON.stringify(afterStaleMidPoll)}`);
         }
         // Attempt double-tap clicks + direct re-entry while in flight
         await cdp.evalJs(`(() => {
@@ -1126,34 +1146,27 @@ async function main() {
           runGpuStressOp('vram');
         })()`);
         await waitMs(380);
-        const postState = await cdp.evalJs(`({
-          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
-          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
-          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
-          msg: (document.getElementById('gpuStressMsg')?.textContent || '').trim(),
-        })`);
+        const postState = await readGpuBtnState();
         if (
           postState.combDisabled || postState.transDisabled || postState.vramDisabled ||
+          postState.startDisabled || postState.resetDisabled || postState.startHidden || !postState.stopHidden ||
           control.gpuStressTotalCalls !== 1 || control.gpuStressOverlapErrors !== 0 ||
           !postState.msg.includes('COMBINED PASS') || postState.msg.includes('GPU_RUN_ACTIVE') ||
-          control.statusPollCount <= pollsBefore + 1
+          control.statusPollCount <= pollsBefore + 2
         ) {
           failures.push(`[GPU_STRESS_LOCK@412] Post-completion state mismatch: post=${JSON.stringify(postState)} calls=${control.gpuStressTotalCalls} overlaps=${control.gpuStressOverlapErrors} polls=${control.statusPollCount - pollsBefore}`);
         }
-        // Error path: non-JSON failure MUST still re-enable all 3 buttons cleanly via finally
+        // Error path: non-JSON failure + transient /api/status 503 during post-poll MUST still re-enable buttons cleanly via finally
         control.gpuStressDelayMs = 40;
         control.gpuStressFailNext = true;
+        control.failStatusCount = 1;
         await cdp.evalJs(`document.getElementById('btnGpuStressVram').click()`);
         await waitMs(180);
-        const errPostState = await cdp.evalJs(`({
-          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
-          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
-          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
-          msg: (document.getElementById('gpuStressMsg')?.textContent || '').trim(),
-        })`);
-        if (errPostState.combDisabled || errPostState.transDisabled || errPostState.vramDisabled || !errPostState.msg.includes('failed')) {
-          failures.push(`[GPU_STRESS_LOCK@412:ERROR_PATH] Buttons not cleanly re-enabled after fetch error: ${JSON.stringify(errPostState)}`);
+        const errPostState = await readGpuBtnState();
+        if (errPostState.combDisabled || errPostState.transDisabled || errPostState.vramDisabled || errPostState.startDisabled || errPostState.resetDisabled || !errPostState.msg.includes('failed')) {
+          failures.push(`[GPU_STRESS_LOCK@412:ERROR_PATH] Buttons not cleanly re-enabled after fetch+poll error: ${JSON.stringify(errPostState)}`);
         }
+        control.failStatusCount = 0;
         control.gpuStressDelayMs = 0;
         checksPassed++;
       }

@@ -245,6 +245,7 @@ if [ -n "$GPU_SQFS_SRC" ]; then
                 echo "[init] Loading NVIDIA open kernel modules (nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm modeset=0 fbdev=0)..."
                 load_mod video
                 load_mod drm_ttm_helper
+                load_mod ecdsa_generic
                 insmod "$NV_MOD_DIR/nvidia.ko" NVreg_PreserveVideoMemoryAllocations=0 2>/tmp/uv_nv_mod.err || true
                 insmod "$NV_MOD_DIR/nvidia-uvm.ko" 2>>/tmp/uv_nv_mod.err || true
                 insmod "$NV_MOD_DIR/nvidia-modeset.ko" 2>>/tmp/uv_nv_mod.err || true

@@ -49,7 +49,7 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
         EXTRA_PKGS="$EXTRA_PKGS qemu-system-x86 ovmf"
     fi
     if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
-        EXTRA_PKGS="$EXTRA_PKGS squashfs-tools libvulkan1 libx11-6 libx11-xcb1 libxext6 libxcb-dri3-0 libxcb-present0"
+        EXTRA_PKGS="$EXTRA_PKGS squashfs-tools libvulkan1 libx11-6 libx11-xcb1 libxext6 libxcb-dri3-0 libxcb-present0 libxcb-glx0 libxcb-randr0 libxcb-sync1 libxcb-xfixes0"
     fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -254,7 +254,7 @@ for m in usbhid hid-generic hid-apple hid-logitech-dj hid-logitech-hidpp \
          usb-storage uas virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
          fat vfat nls_cp437 nls_iso8859-1 nls_utf8 exfat \
          msr cpuid k10temp amd_3d_vcache sp5100_tco \
-         video wmi ttm drm_ttm_helper i2c-algo-bit cec \
+         video wmi ttm drm_ttm_helper i2c-algo-bit cec ecdsa_generic \
          virtio_net e1000 e1000e igc realtek r8169 atlantic r8152 \
          iwlwifi iwlmvm mt7921e mt7925e ath11k_pci ath12k rtw89_8852ce; do
     copy_mod_with_deps "$m"
@@ -488,7 +488,7 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
     ln -sfn "libnvidia-ptxjitcompiler.so.${NV_VER}" "$RT_LIB/libnvidia-ptxjitcompiler.so.1"
     ln -sfn "libGLX_nvidia.so.${NV_VER}" "$RT_LIB/libGLX_nvidia.so.0"
 
-    # Stage minimal Vulkan loader + X11/XCB/DRM client libs needed by libGLX_nvidia.so.0 (including dlopen'd XCB libs)
+    # Stage minimal Vulkan loader + X11/XCB/DRM client libs needed by libGLX_nvidia.so.0 (including all dlopen'd XCB libs)
     GPU_CLIENT_LIBS=(
         "libvulkan.so.1:libvulkan1"
         "libdrm.so.2:libdrm2"
@@ -498,6 +498,10 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
         "libxcb.so.1:libxcb1"
         "libxcb-dri3.so.0:libxcb-dri3-0"
         "libxcb-present.so.0:libxcb-present0"
+        "libxcb-glx.so.0:libxcb-glx0"
+        "libxcb-randr.so.0:libxcb-randr0"
+        "libxcb-sync.so.1:libxcb-sync1"
+        "libxcb-xfixes.so.0:libxcb-xfixes0"
         "libXau.so.6:libxau6"
         "libXdmcp.so.6:libxdmcp6"
         "libbsd.so.0:libbsd0"
@@ -543,19 +547,28 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
     fi
 
     # Verify all required NVIDIA/Vulkan/X11/XCB/DRM libs are staged and have ZERO unresolved DT_NEEDED entries
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "ERROR: readelf (binutils) is required to audit gpu-runtime.sqfs shared libraries." >&2
+        exit 1
+    fi
     for req_so in libnvidia-ml.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libGLX_nvidia.so.0 \
                   libvulkan.so.1 libdrm.so.2 libX11.so.6 libX11-xcb.so.1 libXext.so.6 \
-                  libxcb.so.1 libxcb-dri3.so.0 libxcb-present.so.0; do
+                  libxcb.so.1 libxcb-dri3.so.0 libxcb-present.so.0 \
+                  libxcb-glx.so.0 libxcb-randr.so.0 libxcb-sync.so.1 libxcb-xfixes.so.0; do
         if [[ ! -e "$RT_LIB/$req_so" ]]; then
             echo "ERROR: gpu-runtime.sqfs missing required shared library: $req_so" >&2
             exit 1
         fi
     done
     MISSING_NEEDED=0
+    CHECKED_ELFS=0
+    CHECKED_NEEDED=0
     for elf_so in "$RT_LIB"/*.so*; do
         [[ -f "$elf_so" && ! -L "$elf_so" ]] || continue
+        CHECKED_ELFS=$((CHECKED_ELFS + 1))
         while IFS= read -r need_lib; do
             [[ -z "$need_lib" ]] && continue
+            CHECKED_NEEDED=$((CHECKED_NEEDED + 1))
             found_lib=0
             for search_d in "$RT_LIB" "$ROOT/lib/x86_64-linux-gnu" "$ROOT/usr/lib/x86_64-linux-gnu" "$ROOT/lib64"; do
                 if [[ -e "$search_d/$need_lib" ]]; then
@@ -569,10 +582,11 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
             fi
         done < <(readelf -d "$elf_so" 2>/dev/null | awk -F'[][]' '/NEEDED/{print $2}')
     done
-    if [[ "$MISSING_NEEDED" != "0" ]]; then
+    if [[ "$CHECKED_ELFS" -lt 10 || "$CHECKED_NEEDED" -lt 20 || "$MISSING_NEEDED" != "0" ]]; then
+        echo "ERROR: gpu-runtime.sqfs DT_NEEDED audit failed (elfs=$CHECKED_ELFS needed=$CHECKED_NEEDED missing=$MISSING_NEEDED)." >&2
         exit 1
     fi
-    log "  Verified gpu-runtime.sqfs shared libraries (0 unresolved DT_NEEDED entries)"
+    log "  Verified gpu-runtime.sqfs shared libraries ($CHECKED_ELFS ELFs, $CHECKED_NEEDED DT_NEEDED entries, 0 unresolved)"
 
     VK_API_VER="1.4.329"
     if [[ -f "$GPU_EX/usr/share/vulkan/icd.d/nvidia_icd.json" ]]; then
@@ -588,6 +602,29 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
     }
 }
 EOF
+
+    # Runtime dynamic-loader shift-left gate: verify libGLX_nvidia.so.0 + uv-gpustress --probe
+    # resolve EVERY dlopen()'d library strictly from $RT_LIB or $ROOT (zero fallback to host /lib or /usr/lib!)
+    if [[ -x "$ROOT/lib64/ld-linux-x86-64.so.2" && -x "$ROOT/usr/local/bin/uv-gpustress" ]]; then
+        TEST_ICD="$WORK_DIR/nvidia_icd_audit.json"
+        sed "s|/opt/undervolty/gpu-runtime|$GPU_RT|g" "$GPU_RT/share/vulkan/icd.d/nvidia_icd.json" > "$TEST_ICD"
+        AUDIT_LD_PATH="$RT_LIB:$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64"
+        AUDIT_OUT="$(LD_DEBUG=libs VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            VK_DRIVER_FILES="$TEST_ICD" VK_ICD_FILENAMES="$TEST_ICD" \
+            "$ROOT/lib64/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$AUDIT_LD_PATH" \
+            "$ROOT/usr/local/bin/uv-gpustress" --probe 2>&1 || true)"
+        HOST_LEAKS="$(printf '%s\n' "$AUDIT_OUT" | awk '/calling init:/{print $NF}' | grep -v "^$RT_LIB/" | grep -v "^$ROOT/" || true)"
+        if [[ -n "$HOST_LEAKS" ]]; then
+            echo "ERROR: Runtime dlopen host-library leak detected during uv-gpustress --probe:" >&2
+            printf '%s\n' "$HOST_LEAKS" >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "$AUDIT_OUT" | grep -q "calling init: $RT_LIB/libGLX_nvidia.so.0"; then
+            echo "ERROR: Runtime audit failed to load $RT_LIB/libGLX_nvidia.so.0 via libvulkan.so.1!" >&2
+            exit 1
+        fi
+        log "  Verified runtime LD_DEBUG=libs dlopen isolation (0 host-library leaks for libGLX_nvidia.so.0 + uv-gpustress)"
+    fi
     cat > "$GPU_RT/manifest.json" <<EOF
 {
   "schemaVersion": 1,

@@ -66,10 +66,14 @@ from undervolty_gpu import (
     probe_usb_gpu_status,
 )
 from undervolty_gpu_orchestrator import (
+    GpuOrchestratorLock,
     GpuUndervoltOrchestrator,
     OutOfProcessGpuStressClient,
     SimulatedGpuStressClient,
     arm_gpu_precommit_guard,
+    get_gpu_lock_path,
+    get_gpu_stop_flag_path,
+    is_gpu_orchestrator_running,
     load_gpu_precommit_guard,
     load_gpu_state,
     reconcile_gpu_state,
@@ -5351,8 +5355,16 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertIn("undervolty_gpu_orchestrator.py", btxt)
             self.assertIn("uv-gpustress", btxt)
             self.assertIn("gpu-runtime.sqfs", btxt)
-            for req_xcb in ("libX11-xcb.so.1", "libxcb-dri3.so.0", "libxcb-present.so.0", "libx11-xcb1", "libxcb-dri3-0", "libxcb-present0", "readelf -d"):
+            for req_xcb in (
+                "libX11-xcb.so.1", "libxcb-dri3.so.0", "libxcb-present.so.0",
+                "libxcb-glx.so.0", "libxcb-randr.so.0", "libxcb-sync.so.1", "libxcb-xfixes.so.0",
+                "libx11-xcb1", "libxcb-dri3-0", "libxcb-present0",
+                "libxcb-glx0", "libxcb-randr0", "libxcb-sync1", "libxcb-xfixes0",
+                "ecdsa_generic", "readelf -d", "LD_DEBUG=libs",
+            ):
                 self.assertIn(req_xcb, btxt, f"build-iso.sh missing {req_xcb}")
+        with open(os.path.join(usb_os_root, "init", "init"), encoding="utf-8") as initf:
+            self.assertIn("load_mod ecdsa_generic", initf.read())
 
     def test_automated_5phase_gpu_undervolt_finder_dip_recovery_core_only_backoff_and_xid_guard(self) -> None:
         """Verify full USB 5-phase GPU Undervolt Finder parity with Windows (including commits af10724 & 9542def):
@@ -5790,6 +5802,74 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                         got_err = json.loads(he.read().decode("utf-8")).get("error", "")
                     self.assertEqual(got_code, 400, f"{path_u} returned {got_code} instead of 400")
                     self.assertEqual(got_err, "INVALID_PARAMETER")
+
+                # Case 5: RAM-backed /tmp gpu_orchestrator.lock (0 FAT32 write FDs on UVDATA) + O_CLOEXEC
+                lp = get_gpu_lock_path(td)
+                self.assertTrue(lp.startswith("/tmp/undervolty-gpu-orch-"), f"Expected RAM /tmp GPU lock, got {lp}")
+                self.assertFalse(lp.startswith(os.path.abspath(td)))
+                glk = GpuOrchestratorLock(td)
+                self.assertTrue(glk.acquire())
+                try:
+                    self.assertTrue(is_gpu_orchestrator_running(td))
+                    self.assertFalse(os.path.exists(os.path.join(td, "state", "gpu_orchestrator.lock")))
+                    self.assertFalse(os.get_inheritable(glk._fd))
+                finally:
+                    glk.release()
+                self.assertFalse(is_gpu_orchestrator_running(td))
+                fb_lp = get_gpu_lock_path(td, tmp_dir="/nonexistent-uv-tmp-dir")
+                self.assertEqual(fb_lp, os.path.join(os.path.abspath(td), "state", "gpu_orchestrator.lock"))
+
+                # Case 6: Real server mid-flight standalone /api/gpu/stress distinguishes gpuFinderAlive=False
+                #         vs gpuStressInFlight=True, and rejects concurrent /api/gpu/reset & /api/gpu/stop cleanly!
+                import undervolty_web as uw_mod
+                orig_stress_fn = uw_mod.run_standalone_gpu_stress
+                started_ev = threading.Event()
+                release_ev = threading.Event()
+                def _slow_stress(**kwargs):
+                    started_ev.set()
+                    release_ev.wait(timeout=4.0)
+                    return {"ok": True, "op": kwargs.get("op"), "result": {"passed": True, "metrics": {"computeGflops": 52000.0}}}
+                uw_mod.run_standalone_gpu_stress = _slow_stress
+                try:
+                    stress_out: dict = {}
+                    def _run_stress_req():
+                        req_st = urllib.request.Request(
+                            f"{wbase}/api/gpu/stress",
+                            data=json.dumps({"op": "combined", "simulate": True}).encode("utf-8"),
+                            headers=hdrs,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req_st, timeout=6) as r:
+                            stress_out["res"] = json.loads(r.read().decode("utf-8"))
+                    st_th = threading.Thread(target=_run_stress_req, daemon=True)
+                    st_th.start()
+                    self.assertTrue(started_ev.wait(timeout=3.0), "In-flight GPU stress hook did not start")
+                    with urllib.request.urlopen(f"{wbase}/api/status", timeout=5) as r:
+                        mid_status = json.loads(r.read().decode("utf-8"))
+                    gs_mid = mid_status["gpuStatus"]
+                    self.assertTrue(gs_mid["gpuRunnerAlive"])
+                    self.assertFalse(gs_mid["gpuFinderAlive"])
+                    self.assertTrue(gs_mid["gpuStressInFlight"])
+
+                    for blocked_ep in ("/api/gpu/reset", "/api/gpu/stop"):
+                        req_blk = urllib.request.Request(f"{wbase}{blocked_ep}", data=b"{}", headers=hdrs, method="POST")
+                        blk_code = 0
+                        blk_err = ""
+                        try:
+                            urllib.request.urlopen(req_blk, timeout=5)
+                        except urllib.error.HTTPError as he:
+                            blk_code = he.code
+                            blk_err = json.loads(he.read().decode("utf-8")).get("error", "")
+                        self.assertEqual(blk_code, 400, f"{blocked_ep} during stress returned {blk_code}, expected 400")
+                        self.assertEqual(blk_err, "GPU_STRESS_ACTIVE")
+                    self.assertFalse(os.path.exists(get_gpu_stop_flag_path(td)), "Blocked /api/gpu/reset or /api/gpu/stop left stale gpu_stop.flag")
+
+                    release_ev.set()
+                    st_th.join(timeout=5.0)
+                    self.assertTrue(stress_out.get("res", {}).get("ok"))
+                finally:
+                    release_ev.set()
+                    uw_mod.run_standalone_gpu_stress = orig_stress_fn
             finally:
                 srv.shutdown()
                 srv.server_close()

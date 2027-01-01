@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -67,8 +68,15 @@ def get_gpu_stop_flag_path(data_root: str) -> str:
     return os.path.join(os.path.abspath(data_root), "state", "gpu_stop.flag")
 
 
-def get_gpu_lock_path(data_root: str) -> str:
-    return os.path.join(os.path.abspath(data_root), "state", "gpu_orchestrator.lock")
+def get_gpu_lock_path(data_root: str, tmp_dir: str = "/tmp") -> str:
+    """Return a RAM-backed PID lockfile path in /tmp keyed by sha1(realpath(data_root))[:12]
+    so no active flock/write FD ever sits on FAT32 /mnt/usb, falling back to state_dir if /tmp is unwritable."""
+    abs_root = os.path.abspath(data_root)
+    real_root = os.path.realpath(abs_root)
+    if tmp_dir and os.path.isdir(tmp_dir) and os.access(tmp_dir, os.W_OK):
+        digest = hashlib.sha1(real_root.encode("utf-8")).hexdigest()[:12]
+        return os.path.join(tmp_dir, f"undervolty-gpu-orch-{digest}.lock")
+    return os.path.join(abs_root, "state", "gpu_orchestrator.lock")
 
 
 def request_gpu_stop(data_root: str) -> str:
@@ -186,13 +194,15 @@ def trip_gpu_precommit_guard(data_root: str, reason: str) -> Dict[str, Any]:
 class GpuOrchestratorLock:
     """Exclusive flock-based single-instance lock for the USB GPU Undervolt Finder."""
 
-    def __init__(self, data_root: str) -> None:
-        self.path = get_gpu_lock_path(data_root)
+    def __init__(self, data_root: str, tmp_dir: str = "/tmp") -> None:
+        self.path = get_gpu_lock_path(data_root, tmp_dir=tmp_dir)
         self._fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        lock_dir = os.path.dirname(self.path)
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -202,7 +212,6 @@ class GpuOrchestratorLock:
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            os.fsync(fd)
         except OSError:
             pass
         self._fd = fd
@@ -221,13 +230,13 @@ class GpuOrchestratorLock:
             self._fd = None
 
 
-def is_gpu_orchestrator_running(data_root: str) -> bool:
-    lp = get_gpu_lock_path(data_root)
+def is_gpu_orchestrator_running(data_root: str, tmp_dir: str = "/tmp") -> bool:
+    lp = get_gpu_lock_path(data_root, tmp_dir=tmp_dir)
     if not os.path.exists(lp):
         return False
     fd = -1
     try:
-        fd = os.open(lp, os.O_RDWR)
+        fd = os.open(lp, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)

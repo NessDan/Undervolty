@@ -120,23 +120,26 @@ class ControlCenterContext:
         self._auto_sync_last_ts: float = 0.0
         self._auto_sync_inflight: bool = False
 
-    def is_gpu_runner_alive(self) -> bool:
+    def is_gpu_finder_alive(self) -> bool:
         return (
-            self._gpu_stress_inflight
-            or (self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None)
+            (self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None)
             or is_gpu_orchestrator_running(self.data_root)
         )
+
+    def is_gpu_runner_alive(self) -> bool:
+        return self._gpu_stress_inflight or self.is_gpu_finder_alive()
 
     def _wait_for_gpu_runner_stop(self, timeout_sec: float = 2.0) -> None:
         deadline = time.monotonic() + max(0.2, float(timeout_sec))
         while time.monotonic() < deadline:
-            proc_alive = self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None
-            if not proc_alive and not is_gpu_orchestrator_running(self.data_root):
+            if not self.is_gpu_finder_alive():
                 return
             time.sleep(0.1)
 
     def get_gpu_status(self, force_refresh: bool = False) -> Dict[str, Any]:
-        gpu_alive = self.is_gpu_runner_alive()
+        stress_inflight = bool(self._gpu_stress_inflight)
+        gpu_finder_alive = self.is_gpu_finder_alive()
+        gpu_alive = stress_inflight or gpu_finder_alive
         if (force_refresh and not gpu_alive) or self._gpu_cache is None:
             want_stress_probe = bool(force_refresh and not gpu_alive)
             self._gpu_cache = probe_usb_gpu_status(
@@ -153,8 +156,10 @@ class ControlCenterContext:
             self._gpu_cache = dict(self._gpu_cache)
             self._gpu_cache["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
         self._gpu_cache["gpuRunnerAlive"] = gpu_alive
+        self._gpu_cache["gpuFinderAlive"] = gpu_finder_alive
+        self._gpu_cache["gpuStressInFlight"] = stress_inflight
         raw_gst = load_gpu_state(self.data_root)
-        self._gpu_cache["gpuDiscoveryState"] = reconcile_gpu_state(self.data_root, raw_gst, gpu_alive)
+        self._gpu_cache["gpuDiscoveryState"] = reconcile_gpu_state(self.data_root, raw_gst, gpu_finder_alive)
         self._gpu_cache["gpuPreCommitGuard"] = load_gpu_precommit_guard(self.data_root)
         return self._gpu_cache
 
@@ -614,11 +619,23 @@ class ControlCenterContext:
                 }
 
             if action == "gpu_stop":
+                if self._gpu_stress_inflight and not self.is_gpu_finder_alive():
+                    return {
+                        "ok": False,
+                        "error": "GPU_STRESS_ACTIVE",
+                        "message": "Standalone GPU stress operation finishes automatically in a few seconds.",
+                    }
                 p = request_gpu_stop(self.data_root)
                 return {"ok": True, "action": "gpu_stop", "path": p, "message": "Requested GPU Finder stop — resetting GPU to stock (0/0)."}
 
             if action == "gpu_reset":
-                if self.is_gpu_runner_alive():
+                if self._gpu_stress_inflight:
+                    return {
+                        "ok": False,
+                        "error": "GPU_STRESS_ACTIVE",
+                        "message": "Wait for the active standalone GPU stress operation to finish before resetting GPU clocks.",
+                    }
+                if self.is_gpu_finder_alive():
                     request_gpu_stop(self.data_root)
                     self._wait_for_gpu_runner_stop(2.0)
                 hw_g, kind_g = resolve_live_gpu_backend(simulate=self.simulate)
@@ -655,7 +672,7 @@ class ControlCenterContext:
                 return res
 
             if action == "reboot_bios":
-                if self.is_gpu_runner_alive():
+                if self.is_gpu_finder_alive():
                     request_gpu_stop(self.data_root)
                     self._wait_for_gpu_runner_stop(1.5)
                 if self.backend:
@@ -667,7 +684,7 @@ class ControlCenterContext:
                 return reboot_to_uefi_bios(dry_run=bool(body.get("dryRun", self.simulate)))
 
             if action == "reboot_system":
-                if self.is_gpu_runner_alive():
+                if self.is_gpu_finder_alive():
                     request_gpu_stop(self.data_root)
                     self._wait_for_gpu_runner_stop(1.5)
                 if self.backend:
@@ -1059,6 +1076,7 @@ let gpuLabExpanded = false;
 let gpuLabUserToggled = false;
 let gpuLabProbedOnce = false;
 let gpuStressOpInFlight = false;
+let lastGpuFinderAlive = false;
 let lastPreflightHash = '';
 let lastSeedListHash = '';
 function renderPreflightWizard(d) {{
@@ -1329,6 +1347,7 @@ function renderGpuLab(d) {{
 
   const btnStart = document.getElementById('btnStartGpuFinder');
   const btnStop = document.getElementById('btnStopGpuFinder');
+  const btnReset = document.getElementById('btnResetGpuStock');
   const btnComb = document.getElementById('btnGpuStressComb');
   const btnTrans = document.getElementById('btnGpuStressTrans');
   const btnVram = document.getElementById('btnGpuStressVram');
@@ -1341,9 +1360,16 @@ function renderGpuLab(d) {{
   const stepWrap = document.getElementById('gpuStepWrap');
   const stepRows = document.getElementById('gpuStepRows');
 
-  if (btnStart) btnStart.style.display = gpuAlive ? 'none' : '';
-  if (btnStop) btnStop.style.display = gpuAlive ? '' : 'none';
-  const stressBusy = gpuAlive || gpuStressOpInFlight;
+  const finderAlive = (gs.gpuFinderAlive !== undefined) ? Boolean(gs.gpuFinderAlive) : gpuAlive;
+  const stressActive = Boolean(gs.gpuStressInFlight) || gpuStressOpInFlight;
+  const stressBusy = finderAlive || stressActive;
+  lastGpuFinderAlive = finderAlive;
+  if (btnStart) {{
+    btnStart.style.display = finderAlive ? 'none' : '';
+    btnStart.disabled = stressBusy;
+  }}
+  if (btnStop) btnStop.style.display = finderAlive ? '' : 'none';
+  if (btnReset) btnReset.disabled = stressActive;
   if (btnComb) btnComb.disabled = stressBusy;
   if (btnTrans) btnTrans.disabled = stressBusy;
   if (btnVram) btnVram.disabled = stressBusy;
@@ -1518,8 +1544,12 @@ async function runGpuStressOp(op) {{
     document.getElementById('btnGpuStressTrans'),
     document.getElementById('btnGpuStressVram'),
   ];
+  const btnStart = document.getElementById('btnStartGpuFinder');
+  const btnReset = document.getElementById('btnResetGpuStock');
   gpuStressOpInFlight = true;
   for (const b of stressBtns) {{ if (b) b.disabled = true; }}
+  if (btnStart) btnStart.disabled = true;
+  if (btnReset) btnReset.disabled = true;
   const msgEl = document.getElementById('gpuStressMsg');
   msgEl.style.color = 'var(--acc)';
   msgEl.textContent = 'Running GPU stress op (' + op + ')...';
@@ -1550,8 +1580,12 @@ async function runGpuStressOp(op) {{
     msgEl.textContent = 'GPU stress request failed: ' + e;
   }} finally {{
     gpuStressOpInFlight = false;
-    for (const b of stressBtns) {{ if (b) b.disabled = false; }}
     await poll();
+    if (pollFailures > 0 && !gpuStressOpInFlight) {{
+      for (const b of stressBtns) {{ if (b) b.disabled = lastGpuFinderAlive; }}
+      if (btnStart) btnStart.disabled = lastGpuFinderAlive;
+      if (btnReset) btnReset.disabled = false;
+    }}
   }}
 }}
 async function saveGpuLabProfile() {{
