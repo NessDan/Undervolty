@@ -374,22 +374,68 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       ok: true,
       experimental: true,
       gpuCount: 1,
+      gpuRuntimeMounted: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+      gpuRunnerAlive: mode === 'GPU_RUNNING',
+      stressCapabilities: {
+        ok: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        cudaAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        tensorCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        vulkan3dSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        rtCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+      },
       primaryGpu: {
         pciDeviceId: '10de:2c02',
         gpuVendor: 'NVIDIA',
         gpuName: 'NVIDIA GeForce RTX 5080',
-        activeDriver: 'nouveau',
-        method: 'probe_only',
-        nvmlAvailable: false,
-        explanation: 'Detected NVIDIA GeForce RTX 5080 (10de:2c02, driver: nouveau) on lightweight 80 MB RAM-boot image. Export .uvgpu.json for 1-click Windows nvml.dll V/F tuning.',
+        activeDriver: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') ? 'nvidia' : 'nouveau',
+        method: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') ? 'nvml_clock_offset_v1_locked_cap' : 'probe_only',
+        nvmlAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        liveTuningAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        explanation: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED')
+          ? 'Live NVIDIA NVML V/F offset & locked-clock API active via libnvidia-ml.so.1 — 5-Phase USB GPU Undervolt Finder ready.'
+          : 'Detected NVIDIA GeForce RTX 5080 (10de:2c02, driver: nouveau) on lightweight RAM-boot image. Add gpu-runtime.sqfs for live tuning or export .uvgpu.json for 1-click Windows import.',
       },
-      savedGpuProfiles: [],
+      gpuDiscoveryState: mode === 'GPU_RUNNING' ? {
+        schemaVersion: 1,
+        status: 'RUNNING',
+        goalPreset: 'SweetSpot',
+        tuneProfile: 'Standard',
+        phaseIndex: 3,
+        totalPhases: 5,
+        currentPhase: 'Phase3_Gddr7BandwidthKnee',
+        percentComplete: 74.5,
+        stageLabel: 'Phase 3/4: Testing GDDR7 +3000 MHz (peak so far 956.9 GB/s)...',
+        steps: [
+          { phaseIndex: 0, coreOffsetMhz: 0, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 315.0, tempC: 58.0, vramBandwidthGbs: 910.0 },
+          { phaseIndex: 1, coreOffsetMhz: 300, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 255.0, tempC: 51.0, vramBandwidthGbs: 0.0 },
+          { phaseIndex: 3, coreOffsetMhz: 0, memOffsetMhz: 3000, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 295.0, tempC: 54.0, vramBandwidthGbs: 956.9 },
+        ],
+      } : (mode === 'GPU_COMPLETED' ? {
+        schemaVersion: 1,
+        status: 'COMPLETED',
+        goalPreset: 'SweetSpot',
+        tuneProfile: 'Standard',
+        phaseIndex: 4,
+        totalPhases: 5,
+        currentPhase: 'Phase4_CombinedSoakAndAB',
+        percentComplete: 100.0,
+        stageLabel: 'Complete — Core +285 MHz · Cap 2820 MHz · Mem +2750 MHz · -59.9 W · +0.0% Perf · 956.9 GB/s',
+        recommended: { coreClockOffsetMhz: 285, maxLockedClockMhz: 2820, memClockOffsetMhz: 2750, powerLimitWatts: 360.0 },
+        tuned: { coreClockMhz: 2820, powerWatts: 255.1, tempC: 51.9, computeGflops: 79940.0, vramBandwidthGbs: 956.9 },
+        delta: { voltageDeltaMv: -102.6, powerDeltaWatts: -59.9, tempDeltaC: -6.1, perfDeltaPct: 0.42, vramBandwidthDeltaPct: 5.15 },
+        activeProfileFilename: 'rtx-5080-sweet-spot-undervolt-285mhz.uvgpu.json',
+        steps: [
+          { phaseIndex: 0, coreOffsetMhz: 0, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 315.0, tempC: 58.0, vramBandwidthGbs: 910.0 },
+          { phaseIndex: 4, coreOffsetMhz: 285, memOffsetMhz: 2750, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 255.1, tempC: 51.9, vramBandwidthGbs: 956.9 },
+        ],
+      } : null),
+      savedGpuProfiles: mode === 'GPU_COMPLETED' ? [{ filename: 'rtx-5080-sweet-spot-undervolt-285mhz.uvgpu.json' }] : [],
     },
     state: null,
     exports: {},
   };
 
-  if (mode === 'IDLE' || mode === 'LOCKDOWN') {
+  if (mode === 'IDLE' || mode === 'LOCKDOWN' || mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') {
     return base;
   }
 
@@ -753,14 +799,14 @@ async function main() {
       { name: '412', w: 412, h: 915 },
       { name: '1280', w: 1280, h: 960 },
     ];
-    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL'];
+    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'GPU_RUNNING', 'GPU_COMPLETED'];
 
     let checksPassed = 0;
     for (const vp of viewports) {
       await setViewport(cdp, vp.w, vp.h);
       for (const mode of modes) {
-        // Audit all 10 states at 360px & 412px, and key states (including IDLE & COMPLETED) at 390px & 1280px
-        if ((vp.name === '390' || vp.name === '1280') && !['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP'].includes(mode)) {
+        // Audit all 12 states at 360px & 412px, and key states (including IDLE, COMPLETED & GPU_COMPLETED) at 390px & 1280px
+        if ((vp.name === '390' || vp.name === '1280') && !['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'GPU_COMPLETED'].includes(mode)) {
           continue;
         }
         control.mode = mode;
@@ -810,6 +856,10 @@ async function main() {
             seedSelShown: shown('seedSel'),
             gpuLabShown: shown('gpuLabCard'),
             gpuLabBodyShown: shown('gpuLabBody'),
+            gpuRunBoxShown: shown('gpuRunBox'),
+            gpuAbGridShown: shown('gpuAbGrid'),
+            gpuRunStatusText: (document.getElementById('gpuRunStatusPill')?.textContent || '').trim(),
+            gpuStageText: (document.getElementById('gpuStageLabel')?.textContent || '').trim(),
             lotteryShown: shown('lotteryBanner'),
             lotteryText: (document.getElementById('lotteryBanner')?.textContent || '').trim(),
             heroText: (document.getElementById('completeHeroCard')?.textContent || '').trim(),
@@ -858,13 +908,32 @@ async function main() {
                 failures.push(`[IDLE@412] Clicking guarded #btnBenchAb did not display clear message: ${JSON.stringify(guardMsg)}`);
               }
             }
+          } else if (mode === 'GPU_RUNNING') {
+            if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !vis.gpuRunBoxShown || vis.gpuRunStatusText !== 'RUNNING' || !vis.gpuStageText.includes('GDDR7')) {
+              failures.push(`[${mode}@${vp.name}] Live GPU Finder state check failed: ${JSON.stringify(vis)}`);
+            }
+          } else if (mode === 'GPU_COMPLETED') {
+            if (!vis.gpuLabShown) {
+              failures.push(`[${mode}@${vp.name}] #gpuLabCard must be visible on GPU_COMPLETED`);
+            }
+            // Open GPU lab and verify 4-tile GPU A/B summary & step table render with ZERO overflow!
+            await cdp.evalJs(`if (getComputedStyle(document.getElementById('gpuLabBody')).display === 'none') document.getElementById('btnToggleGpuLab').click()`);
+            const domGpuDone = await cdp.evalJs(AUDIT_DOM_FN);
+            const gpuDoneCheck = await cdp.evalJs(`({
+              abTiles: document.querySelectorAll('#gpuAbGrid .ab-tile').length,
+              stepRows: document.querySelectorAll('#gpuStepRows tr').length,
+              status: (document.getElementById('gpuRunStatusPill')?.textContent || '').trim(),
+            })`);
+            if (domGpuDone.issueCount > 0 || gpuDoneCheck.abTiles !== 4 || gpuDoneCheck.stepRows < 2 || gpuDoneCheck.status !== 'COMPLETED') {
+              failures.push(`[${mode}@${vp.name}:GPU_DONE_OPEN] Issues=${JSON.stringify(domGpuDone.issues)} check=${JSON.stringify(gpuDoneCheck)}`);
+            }
           } else {
             if (vis.preflightShown) {
               failures.push(`[${mode}@${vp.name}] #preflightCard MUST be auto-skipped/hidden on non-IDLE state!`);
             }
           }
-          if (mode !== 'IDLE' && mode !== 'COMPLETED' && vis.gpuLabShown) {
-            failures.push(`[${mode}@${vp.name}] #gpuLabCard MUST be hidden on non-IDLE/non-COMPLETED state!`);
+          if (!['IDLE', 'COMPLETED', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode) && vis.gpuLabShown) {
+            failures.push(`[${mode}@${vp.name}] #gpuLabCard MUST be hidden on non-IDLE/non-COMPLETED/non-GPU state!`);
           }
           if (mode === 'PAUSED' && !vis.standaloneAbShown) {
             failures.push(`[${mode}@${vp.name}] #standaloneAbCard must show Stock vs Tuned comparison when paused with abSummary`);
@@ -891,11 +960,11 @@ async function main() {
 
         // Optional screenshots for visual inspection
         if (args.screenshotsDir) {
-          if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING'].includes(mode)) {
+          if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-360.png`));
-          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN'].includes(mode)) {
+          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
-          } else if (vp.name === '1280' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED'].includes(mode)) {
+          } else if (vp.name === '1280' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'GPU_COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));
           }
         }

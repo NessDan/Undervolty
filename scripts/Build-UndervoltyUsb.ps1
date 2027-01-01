@@ -20,8 +20,10 @@ param(
     [string]$WslDistro = 'Ubuntu',
     [string]$OutDir = '',
     [string]$StressersDir = '',
+    [string]$NvidiaBranch = '',
     [switch]$InstallDeps,
     [switch]$IncludeWifiFirmware,
+    [switch]$IncludeGpuRuntime,
     [switch]$BundleStressers,
     [switch]$IsoOnly,
     [switch]$RunQemuTest
@@ -60,6 +62,8 @@ if ($InstallDeps) {
     if ($RunQemuTest) { $buildFlags.Add('--install-qemu') }
 }
 if ($IncludeWifiFirmware) { $buildFlags.Add('--include-wifi-firmware') }
+if ($IncludeGpuRuntime)   { $buildFlags.Add('--include-gpu-runtime') }
+if (-not [string]::IsNullOrWhiteSpace($NvidiaBranch)) { $buildFlags.Add("--nvidia-branch '$NvidiaBranch'") }
 if ($BundleStressers)     { $buildFlags.Add('--bundle-stressers') }
 if ($IsoOnly)             { $buildFlags.Add('--iso-only') }
 if (-not [string]::IsNullOrWhiteSpace($StressersDir)) {

@@ -65,6 +65,9 @@ function Find-UndervoltyUsbSources {
             foreach ($f in @(Get-ChildItem -Path $profDir -Filter '*.uvprofile.json' -File | Sort-Object LastWriteTimeUtc -Descending)) {
                 $found.Add([PSCustomObject]@{ Kind = 'uvprofile'; Path = $f.FullName; Root = $r; ModifiedUtc = $f.LastWriteTimeUtc.ToString('O') })
             }
+            foreach ($gf in @(Get-ChildItem -Path $profDir -Filter '*.uvgpu.json' -File | Sort-Object LastWriteTimeUtc -Descending)) {
+                $found.Add([PSCustomObject]@{ Kind = 'uvgpu'; Path = $gf.FullName; Root = $r; ModifiedUtc = $gf.LastWriteTimeUtc.ToString('O') })
+            }
         }
         $stPath = Join-Path $r 'state\state.json'
         if (Test-Path -Path $stPath -PathType Leaf) {
@@ -98,10 +101,44 @@ if ($ListOnly) {
     exit 0
 }
 
-# Prefer newest .uvprofile.json, else state.json, else UV1 transfer code
+# Prefer newest .uvprofile.json, else state.json, else UV1 transfer code; also support GPU-only (.uvgpu.json) USB sticks!
 $chosen = $sources | Where-Object { $_.Kind -eq 'uvprofile' } | Select-Object -First 1
 if ($null -eq $chosen) { $chosen = $sources | Where-Object { $_.Kind -eq 'state' } | Select-Object -First 1 }
-if ($null -eq $chosen) { $chosen = $sources[0] }
+if ($null -eq $chosen) { $chosen = $sources | Where-Object { $_.Kind -eq 'uv1' } | Select-Object -First 1 }
+
+if ($null -eq $chosen) {
+    # GPU-only USB stick: import all .uvgpu.json profiles cleanly without requiring a CPU tune!
+    $gpuRoot = ($sources | Where-Object { $_.Kind -eq 'uvgpu' } | Select-Object -First 1).Root
+    $gpuImportResult = if (Get-Command Import-UsbGpuProfiles -ErrorAction SilentlyContinue) {
+        Import-UsbGpuProfiles -UsbPath $gpuRoot -Config $cfg
+    } else { $null }
+    $importedGpuCount = if ($null -ne $gpuImportResult) { [int]$gpuImportResult.ImportedCount } else { 0 }
+    $gpuOnlyRes = [ordered]@{
+        ok                  = ($importedGpuCount -gt 0)
+        sourceKind          = 'uvgpu'
+        sourcePath          = $gpuRoot
+        profileId           = ''
+        profileName         = ''
+        cpuName             = ''
+        avgCo               = $null
+        coSummary           = ''
+        activated           = $false
+        appliedLive         = $false
+        telemetrySynced     = $false
+        siliconLottery      = $null
+        importedGpuProfiles = $importedGpuCount
+        gpuProfiles         = if ($null -ne $gpuImportResult) { @($gpuImportResult.Profiles) } else { @() }
+    }
+    if ($Json) {
+        Write-Output ($gpuOnlyRes | ConvertTo-Json -Depth 6 -Compress)
+    } else {
+        Write-Host ""
+        Write-Host "[OK] Imported $importedGpuCount Undervolty USB GPU profile(s) (.uvgpu.json) into Windows Undervolty!" -ForegroundColor Green
+        Write-Host "  Target: $($gpuImportResult.TargetDir)" -ForegroundColor Cyan
+        Write-Host ""
+    }
+    exit $(if ($importedGpuCount -gt 0) { 0 } else { 1 })
+}
 
 $importTarget = if ($chosen.Kind -eq 'uv1') {
     (Get-Content -Path $chosen.Path -Raw).Trim()

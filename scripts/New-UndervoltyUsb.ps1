@@ -21,6 +21,7 @@ param(
     [switch]$ListDrives,
     [int]$DiskNumber = -1,
     [switch]$UpdateBootOnly,
+    [switch]$SyncGpuRuntime,
     [string]$DistDir = '',
     [string]$BootFilesZip = '',
     [switch]$DownloadRelease,
@@ -304,8 +305,37 @@ if ($UpdateBootOnly) {
         throw "UVBOOT update failed SHA-256 verification on Disk $DiskNumber!"
     }
 
+    if ($SyncGpuRuntime) {
+        $gpuSqfsSrc = Join-Path $DistDir 'gpu-runtime.sqfs'
+        if (-not (Test-Path -Path $gpuSqfsSrc -PathType Leaf)) {
+            throw "Requested -SyncGpuRuntime, but '$gpuSqfsSrc' was not found. Build with .\scripts\Build-UndervoltyUsb.ps1 -IncludeGpuRuntime first."
+        }
+        $dataTarget = if ($pData.DriveLetter -and "$($pData.DriveLetter)" -match '^[A-Za-z]$') {
+            "$($pData.DriveLetter):\undervolty\gpu-runtime.sqfs"
+        } elseif ($dataVolPath) {
+            Join-Path $dataVolPath 'undervolty\gpu-runtime.sqfs'
+        } else {
+            throw "Could not resolve writable UVDATA path on Disk $DiskNumber for -SyncGpuRuntime."
+        }
+        Write-Host "[GPU] Syncing RAM-loadable gpu-runtime.sqfs to UVDATA (existing profiles/state preserved)..." -ForegroundColor Cyan
+        Copy-FileFlushed -SourcePath $gpuSqfsSrc -DestinationPath $dataTarget
+        if ($pData.DriveLetter -and "$($pData.DriveLetter)" -match '^[A-Za-z]$') {
+            try { Write-VolumeCache -DriveLetter "$($pData.DriveLetter)" -ErrorAction SilentlyContinue } catch {}
+        }
+        $srcSqSha = (Get-FileHash -Path $gpuSqfsSrc -Algorithm SHA256).Hash
+        $dstSqSha = (Get-FileHash -Path $dataTarget -Algorithm SHA256).Hash
+        if ($srcSqSha -ne $dstSqSha) {
+            throw "SHA-256 verification FAILED for UVDATA:\undervolty\gpu-runtime.sqfs ($srcSqSha != $dstSqSha)!"
+        }
+        Write-Host "  [OK] gpu-runtime.sqfs synced & verified ($($dstSqSha.Substring(0, 12))...)" -ForegroundColor Green
+    }
+
     Write-Host ""
-    Write-Host "[OK] UVBOOT updated cleanly on Disk $DiskNumber! Partition 2 (UVDATA) was NOT touched." -ForegroundColor Green
+    if ($SyncGpuRuntime) {
+        Write-Host "[OK] UVBOOT + gpu-runtime.sqfs updated cleanly on Disk $DiskNumber! Existing UVDATA profiles/state preserved." -ForegroundColor Green
+    } else {
+        Write-Host "[OK] UVBOOT updated cleanly on Disk $DiskNumber! Partition 2 (UVDATA) was NOT touched." -ForegroundColor Green
+    }
     exit 0
 }
 
@@ -398,6 +428,19 @@ if (-not [string]::IsNullOrWhiteSpace($WifiSsid)) {
 if (-not [string]::IsNullOrWhiteSpace($ToolsDir) -and (Test-Path -Path $ToolsDir)) {
     Copy-Item -Path (Join-Path $ToolsDir '*') -Destination (Join-Path $uvDir 'tools') -Recurse -Force
     Write-Host "  Copied external Linux stress tools from '$ToolsDir'." -ForegroundColor Green
+}
+
+$gpuSqfsSrc = Join-Path $DistDir 'gpu-runtime.sqfs'
+if (Test-Path -Path $gpuSqfsSrc -PathType Leaf) {
+    Write-Host "  Copying RAM-loadable Linux GPU Runtime Pack (gpu-runtime.sqfs) to UVDATA..." -ForegroundColor Cyan
+    $gpuSqfsDst = Join-Path $uvDir 'gpu-runtime.sqfs'
+    Copy-FileFlushed -SourcePath $gpuSqfsSrc -DestinationPath $gpuSqfsDst
+    $sqSrcSha = (Get-FileHash -Path $gpuSqfsSrc -Algorithm SHA256).Hash
+    $sqDstSha = (Get-FileHash -Path $gpuSqfsDst -Algorithm SHA256).Hash
+    if ($sqSrcSha -ne $sqDstSha) {
+        throw "SHA-256 verification FAILED for UVDATA:\undervolty\gpu-runtime.sqfs ($sqSrcSha != $sqDstSha)!"
+    }
+    Write-Host "  [OK] gpu-runtime.sqfs verified ($($sqDstSha.Substring(0, 12))...)" -ForegroundColor Green
 }
 
 try { Write-VolumeCache -DriveLetter "$($pData.DriveLetter)" -ErrorAction SilentlyContinue } catch {}

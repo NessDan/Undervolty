@@ -191,6 +191,91 @@ if [ "$USB_MOUNTED" = "0" ]; then
     mkdir -p "$DATA_ROOT/state" "$DATA_ROOT/profiles" "$DATA_ROOT/exports" "$DATA_ROOT/reports" "$DATA_ROOT/logs"
 fi
 
+# Stage optional RAM-resident Linux GPU Runtime Pack (gpu-runtime.sqfs from UVDATA)
+# Copies into a dedicated RAM tmpfs (/run/gpu-stage) before loop-mounting so ZERO open FDs
+# ever hold /mnt/usb busy during clean read-only USB quiesce on reboot!
+GPU_SQFS_SRC=""
+if [ -f "$DATA_ROOT/gpu-runtime.sqfs" ]; then
+    GPU_SQFS_SRC="$DATA_ROOT/gpu-runtime.sqfs"
+elif [ -f "/opt/undervolty/gpu-runtime.sqfs" ]; then
+    GPU_SQFS_SRC="/opt/undervolty/gpu-runtime.sqfs"
+fi
+if [ -n "$GPU_SQFS_SRC" ] && [ "$SIM_MODE" = "0" ]; then
+    MEM_TOTAL_KB=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "${MEM_TOTAL_KB:-0}" -ge 3072000 ] 2>/dev/null; then
+        echo "[init] Staging GPU Runtime Pack into RAM ($GPU_SQFS_SRC)..."
+        busybox mkdir -p /run/gpu-stage /opt/undervolty/gpu-runtime /lib/firmware
+        if busybox mount -t tmpfs -o size=512M tmpfs /run/gpu-stage 2>/dev/null && \
+           busybox cp "$GPU_SQFS_SRC" /run/gpu-stage/gpu-runtime.sqfs 2>/dev/null && \
+           busybox mount -t squashfs -o loop,ro /run/gpu-stage/gpu-runtime.sqfs /opt/undervolty/gpu-runtime 2>/tmp/uv_gpu_mount.err; then
+            if [ -d /opt/undervolty/gpu-runtime/lib/firmware/nvidia ]; then
+                ln -sfn /opt/undervolty/gpu-runtime/lib/firmware/nvidia /lib/firmware/nvidia
+            fi
+            busybox mkdir -p /usr/lib/x86_64-linux-gnu /usr/share/vulkan/icd.d
+            for gso in /opt/undervolty/gpu-runtime/lib/x86_64-linux-gnu/*; do
+                [ -e "$gso" ] || continue
+                gbn=$(basename "$gso")
+                [ -e "/usr/lib/x86_64-linux-gnu/$gbn" ] || ln -sfn "$gso" "/usr/lib/x86_64-linux-gnu/$gbn"
+            done
+            export LD_LIBRARY_PATH="/opt/undervolty/gpu-runtime/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            if [ -f /opt/undervolty/gpu-runtime/share/vulkan/icd.d/nvidia_icd.json ]; then
+                ln -sfn /opt/undervolty/gpu-runtime/share/vulkan/icd.d/nvidia_icd.json /usr/share/vulkan/icd.d/nvidia_icd.json
+                export VK_ICD_FILENAMES="/opt/undervolty/gpu-runtime/share/vulkan/icd.d/nvidia_icd.json"
+                export VK_DRIVER_FILES="/opt/undervolty/gpu-runtime/share/vulkan/icd.d/nvidia_icd.json"
+            fi
+            echo "[init] Mounted RAM GPU Runtime Pack at /opt/undervolty/gpu-runtime"
+
+            # Load nvidia-open kernel modules only if a discrete NVIDIA PCI GPU (0x10de) is present
+            HAS_NVIDIA_PCI=0
+            for vfile in /sys/bus/pci/devices/*/vendor; do
+                [ -r "$vfile" ] || continue
+                vval=$(cat "$vfile" 2>/dev/null || true)
+                if [ "$vval" = "0x10de" ]; then
+                    HAS_NVIDIA_PCI=1
+                    break
+                fi
+            done
+            NV_MOD_DIR="/opt/undervolty/gpu-runtime/lib/modules/$KVER/nvidia-open"
+            if [ "$HAS_NVIDIA_PCI" = "1" ] && [ -f "$NV_MOD_DIR/nvidia.ko" ]; then
+                echo "[init] Loading NVIDIA open kernel modules (nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm)..."
+                load_mod video
+                load_mod drm_ttm_helper
+                insmod "$NV_MOD_DIR/nvidia.ko" NVreg_PreserveVideoMemoryAllocations=0 2>/tmp/uv_nv_mod.err || true
+                insmod "$NV_MOD_DIR/nvidia-uvm.ko" 2>>/tmp/uv_nv_mod.err || true
+                insmod "$NV_MOD_DIR/nvidia-modeset.ko" 2>>/tmp/uv_nv_mod.err || true
+                insmod "$NV_MOD_DIR/nvidia-drm.ko" modeset=1 fbdev=1 2>>/tmp/uv_nv_mod.err || \
+                    insmod "$NV_MOD_DIR/nvidia-drm.ko" 2>>/tmp/uv_nv_mod.err || true
+
+                # Create required /dev/nvidia* device nodes (minimal initramfs has no udevd!)
+                NV_MAJOR=$(awk '$2=="nvidia-frontend"{print $1; exit}' /proc/devices 2>/dev/null || true)
+                [ -z "$NV_MAJOR" ] && NV_MAJOR=$(awk '$2=="nvidia"{print $1; exit}' /proc/devices 2>/dev/null || true)
+                if [ -n "$NV_MAJOR" ]; then
+                    [ -c /dev/nvidiactl ] || mknod -m 666 /dev/nvidiactl c "$NV_MAJOR" 255 2>/dev/null || true
+                    [ -c /dev/nvidia-modeset ] || mknod -m 666 /dev/nvidia-modeset c "$NV_MAJOR" 254 2>/dev/null || true
+                    for nvi in 0 1 2 3; do
+                        [ -c "/dev/nvidia$nvi" ] || mknod -m 666 "/dev/nvidia$nvi" c "$NV_MAJOR" "$nvi" 2>/dev/null || true
+                    done
+                fi
+                UVM_MAJOR=$(awk '$2=="nvidia-uvm"{print $1; exit}' /proc/devices 2>/dev/null || true)
+                if [ -n "$UVM_MAJOR" ]; then
+                    [ -c /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJOR" 0 2>/dev/null || true
+                    [ -c /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJOR" 1 2>/dev/null || true
+                fi
+                CAPS_MAJOR=$(awk '$2=="nvidia-caps"{print $1; exit}' /proc/devices 2>/dev/null || true)
+                if [ -n "$CAPS_MAJOR" ]; then
+                    busybox mkdir -p /dev/nvidia-caps
+                    [ -c /dev/nvidia-caps/nvidia-cap1 ] || mknod -m 666 /dev/nvidia-caps/nvidia-cap1 c "$CAPS_MAJOR" 1 2>/dev/null || true
+                    [ -c /dev/nvidia-caps/nvidia-cap2 ] || mknod -m 666 /dev/nvidia-caps/nvidia-cap2 c "$CAPS_MAJOR" 2 2>/dev/null || true
+                fi
+            fi
+        else
+            echo "[init] WARN: Failed to mount gpu-runtime.sqfs: $(cat /tmp/uv_gpu_mount.err 2>/dev/null)"
+        fi
+    else
+        echo "[init] Skipping gpu-runtime.sqfs (RAM < 3 GB: ${MEM_TOTAL_KB:-0} kB)."
+    fi
+fi
+
 # Stage any optional user-provided NIC/Wi-Fi firmware blobs from UVDATA before loading network drivers
 if [ -d "$DATA_ROOT/firmware" ]; then
     mkdir -p /lib/firmware

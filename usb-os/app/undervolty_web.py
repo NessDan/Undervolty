@@ -14,6 +14,7 @@ import html
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
 import socketserver
@@ -24,7 +25,22 @@ import time
 import urllib.parse
 from typing import Any, Dict, Optional
 
-from undervolty_gpu import export_uvgpu_profile, list_saved_uvgpu_profiles, probe_usb_gpu_status
+from undervolty_gpu import (
+    DEFAULT_GPUSTRESS_BIN,
+    export_uvgpu_profile,
+    list_saved_uvgpu_profiles,
+    probe_usb_gpu_status,
+)
+from undervolty_gpu_orchestrator import (
+    clear_gpu_precommit_guard,
+    clear_gpu_stop,
+    is_gpu_orchestrator_running,
+    load_gpu_precommit_guard,
+    load_gpu_state,
+    request_gpu_stop,
+    resolve_live_gpu_backend,
+    run_standalone_gpu_stress,
+)
 from undervolty_net import get_primary_lan_ip, list_ipv4_addresses
 from undervolty_platform import (
     HardwareBackend,
@@ -74,16 +90,23 @@ class ControlCenterContext:
                  orchestrator_script: str = "/opt/undervolty/app/undervolty_orchestrator.py",
                  simulate: bool = False,
                  telemetry_endpoint_url: str = "",
-                 pci_root: str = "/sys/bus/pci/devices") -> None:
+                 pci_root: str = "/sys/bus/pci/devices",
+                 gpu_orchestrator_script: str = "",
+                 gpustress_bin: str = DEFAULT_GPUSTRESS_BIN) -> None:
         self.data_root = os.path.abspath(data_root)
         self.hwctl_bin = hwctl_bin
         self.orchestrator_script = orchestrator_script
+        self.gpu_orchestrator_script = gpu_orchestrator_script or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "undervolty_gpu_orchestrator.py"
+        )
+        self.gpustress_bin = gpustress_bin
         self.simulate = simulate
         self.telemetry_endpoint_url = str(telemetry_endpoint_url or "").strip()
         self.pci_root = pci_root
         self.csrf_token = secrets.token_hex(24)
         self.lock = threading.Lock()
         self.runner_proc: Optional[subprocess.Popen] = None
+        self.gpu_runner_proc: Optional[subprocess.Popen] = None
         self.backend = HardwareBackend(hwctl_bin=hwctl_bin) if (not simulate and os.path.exists(hwctl_bin)) else None
         self._hw_cache: Optional[Dict[str, Any]] = None
         self._gpu_cache: Optional[Dict[str, Any]] = None
@@ -93,12 +116,27 @@ class ControlCenterContext:
         self._auto_sync_last_ts: float = 0.0
         self._auto_sync_inflight: bool = False
 
+    def is_gpu_runner_alive(self) -> bool:
+        return (
+            (self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None)
+            or is_gpu_orchestrator_running(self.data_root)
+        )
+
     def get_gpu_status(self, force_refresh: bool = False) -> Dict[str, Any]:
         if force_refresh or self._gpu_cache is None:
-            self._gpu_cache = probe_usb_gpu_status(data_root=self.data_root, pci_root=self.pci_root)
+            self._gpu_cache = probe_usb_gpu_status(
+                data_root=self.data_root,
+                pci_root=self.pci_root,
+                gpustress_bin=self.gpustress_bin,
+                probe_stress=force_refresh,
+                simulate=self.simulate,
+            )
         else:
             self._gpu_cache = dict(self._gpu_cache)
             self._gpu_cache["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
+        self._gpu_cache["gpuRunnerAlive"] = self.is_gpu_runner_alive()
+        self._gpu_cache["gpuDiscoveryState"] = load_gpu_state(self.data_root)
+        self._gpu_cache["gpuPreCommitGuard"] = load_gpu_precommit_guard(self.data_root)
         return self._gpu_cache
 
     def _maybe_trigger_wifi_auto_sync(self, st: Optional[Dict[str, Any]], lan_ip: str, consent: Dict[str, Any]) -> None:
@@ -398,6 +436,8 @@ class ControlCenterContext:
             if action in ("start", "resume", "ram_gate", "bench_ab"):
                 if (self.runner_proc is not None and self.runner_proc.poll() is None) or is_orchestrator_running(self.data_root):
                     return {"ok": False, "error": "ALREADY_RUNNING", "message": "A tuning run is already active."}
+                if self.is_gpu_runner_alive():
+                    return {"ok": False, "error": "GPU_RUN_ACTIVE", "message": "Stop the active GPU Undervolt Finder before starting CPU tuning."}
                 # Clear any stale pause/abort command before launching a new/resumed run
                 clear_control_commands(self.data_root)
                 st_cur = self.read_state()
@@ -481,6 +521,91 @@ class ControlCenterContext:
                 self._gpu_cache = None
                 exp_res["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
                 return exp_res
+
+            if action == "gpu_start":
+                if (self.runner_proc is not None and self.runner_proc.poll() is None) or is_orchestrator_running(self.data_root):
+                    return {"ok": False, "error": "CPU_RUN_ACTIVE", "message": "Wait for or pause CPU tuning before starting GPU Undervolt Finder."}
+                if self.is_gpu_runner_alive():
+                    return {"ok": False, "error": "GPU_ALREADY_RUNNING", "message": "GPU Undervolt Finder is already running."}
+                clear_gpu_stop(self.data_root)
+                preset = str(body.get("goalPreset") or body.get("preset") or "SweetSpot")
+                profile = str(body.get("tuneProfile") or body.get("profile") or "Standard")
+                if profile not in ("Quick", "Standard", "Overnight", "SelfTest"):
+                    profile = "Standard"
+                use_sim = bool(body.get("simulate", self.simulate))
+                cmd = [
+                    sys.executable,
+                    self.gpu_orchestrator_script,
+                    "--data-root", self.data_root,
+                    "--gpustress", self.gpustress_bin,
+                    "--preset", preset,
+                    "--profile", profile,
+                ]
+                if body.get("safetyMarginCoreMhz") is not None:
+                    cmd += ["--safety-core-mhz", str(int(body["safetyMarginCoreMhz"]))]
+                if body.get("safetyMarginMemMhz") is not None:
+                    cmd += ["--safety-mem-mhz", str(int(body["safetyMarginMemMhz"]))]
+                if body.get("maxCoreSweepOffsetMhz") is not None:
+                    cmd += ["--max-core-offset", str(int(body["maxCoreSweepOffsetMhz"]))]
+                if body.get("maxMemSweepOffsetMhz") is not None:
+                    cmd += ["--max-mem-offset", str(int(body["maxMemSweepOffsetMhz"]))]
+                if use_sim:
+                    cmd.append("--simulate")
+                self.gpu_runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._gpu_cache = None
+                return {
+                    "ok": True,
+                    "action": "gpu_start",
+                    "pid": self.gpu_runner_proc.pid,
+                    "goalPreset": preset,
+                    "tuneProfile": profile,
+                    "message": f"Started 5-phase GPU Undervolt Finder ({preset} / {profile}).",
+                }
+
+            if action == "gpu_stop":
+                p = request_gpu_stop(self.data_root)
+                return {"ok": True, "action": "gpu_stop", "path": p, "message": "Requested GPU Finder stop — resetting GPU to stock (0/0)."}
+
+            if action == "gpu_reset":
+                if self.is_gpu_runner_alive():
+                    request_gpu_stop(self.data_root)
+                hw_g, kind_g = resolve_live_gpu_backend(simulate=self.simulate)
+                try:
+                    ok_r, err_r = hw_g.reset_to_stock()
+                finally:
+                    if hasattr(hw_g, "shutdown"):
+                        try:
+                            hw_g.shutdown()
+                        except Exception:
+                            pass
+                clear_gpu_precommit_guard(self.data_root, "Manual GPU reset to stock from Phone Web UI.")
+                self._gpu_cache = None
+                return {
+                    "ok": ok_r,
+                    "action": "gpu_reset",
+                    "backend": kind_g,
+                    "message": "GPU safely reset to stock (0 / 0, unlocked clocks)." if ok_r else f"GPU stock reset failed: {err_r}",
+                    "error": err_r,
+                }
+
+            if action == "gpu_stress":
+                if self.is_gpu_runner_alive():
+                    return {"ok": False, "error": "GPU_RUN_ACTIVE", "message": "Stop active GPU Finder before running standalone GPU stress."}
+                op = str(body.get("op") or "combined").lower().strip()
+                if op not in ("combined", "transient", "vram", "probe"):
+                    return {"ok": False, "error": "INVALID_STRESS_OP", "message": f"Unknown GPU stress op: {op}"}
+                dur_ms = max(500, min(30000, int(body.get("durationMs") or 4000)))
+                pulses = max(4, min(20, int(body.get("pulses") or 6)))
+                passes = max(4, min(32, int(body.get("passes") or 12)))
+                use_sim = bool(body.get("simulate", self.simulate))
+                return run_standalone_gpu_stress(
+                    op=op,
+                    gpustress_bin=self.gpustress_bin,
+                    duration_ms=dur_ms,
+                    pulses=pulses,
+                    passes=passes,
+                    simulate=use_sim,
+                )
 
             if action == "upload_cloud":
                 st = self.read_state()
@@ -800,13 +925,62 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
   <div class="card" id="gpuLabCard" style="display:none;border-color:#334155;">
     <div class="card-hdr" style="margin-bottom:0;">
       <div style="min-width:0;">
-        <div style="font-weight:700;font-size:15px;color:#cbd5e1;">Experimental GPU Lab (USB -&gt; Windows .uvgpu.json)</div>
+        <div style="font-weight:700;font-size:15px;color:#cbd5e1;">GPU Undervolt Finder &amp; Stress Lab (.uvgpu.json)</div>
         <div id="gpuLabSummary" style="font-size:12px;color:var(--mut);margin-top:2px;overflow-wrap:anywhere;">Detecting PCI GPU...</div>
       </div>
-      <button class="mini" id="btnToggleGpuLab" onclick="toggleGpuLab()">Open Lab</button>
+      <div class="btns" style="align-items:center;">
+        <span class="pill" id="gpuModePill" style="display:none;">Probe Only</span>
+        <button class="mini" id="btnToggleGpuLab" onclick="toggleGpuLab()">Open Lab</button>
+      </div>
     </div>
     <div id="gpuLabBody" style="display:none;margin-top:10px;">
-      <div class="gpu-note" id="gpuLabExplain">Probe discrete NVIDIA/AMD PCI GPUs and export cross-ecosystem .uvgpu.json profiles for Windows Undervolty import.</div>
+      <div class="gpu-note" id="gpuLabExplain">Automated 5-phase GPU Undervolt Finder (CUDA+Tensor, Vulkan 3D, Vulkan RT, GDDR7 bandwidth knee, P8&lt;-&gt;P0 cliff pulses) &amp; .uvgpu.json exporter.</div>
+      <div id="gpuEngineBadges" class="btns" style="margin-bottom:8px;"></div>
+
+      <div style="background:#0b1224;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;">
+        <div class="card-hdr" style="margin-bottom:8px;">
+          <div style="font-weight:700;font-size:13px;color:#7dd3fc;">Automated 5-Phase GPU Undervolt Finder</div>
+          <span class="pill" id="gpuRunStatusPill">IDLE</span>
+        </div>
+        <div class="btns" style="margin-bottom:8px;">
+          <select id="gpuPresetSel" aria-label="GPU Goal Preset">
+            <option value="SweetSpot" selected>Sweet-Spot Undervolt</option>
+            <option value="Quiet">Quiet / Max Efficiency</option>
+            <option value="MaxFps">Max FPS Overclock</option>
+          </select>
+          <select id="gpuProfileSel" aria-label="GPU Tune Profile">
+            <option value="Quick">Quick (~4 min)</option>
+            <option value="Standard" selected>Standard (~12 min)</option>
+            <option value="Overnight">Overnight (~45 min)</option>
+          </select>
+          <button class="primary" id="btnStartGpuFinder" onclick="startGpuFinder()">Start GPU Finder</button>
+          <button class="danger" id="btnStopGpuFinder" style="display:none;" onclick="stopGpuFinder()">Stop GPU Finder</button>
+          <button id="btnResetGpuStock" onclick="resetGpuStock()">Reset GPU Stock</button>
+        </div>
+        <div id="gpuRunBox" style="display:none;">
+          <div class="bar"><div id="gpuProgBar" style="width:0%"></div></div>
+          <div id="gpuStageLabel" style="font-size:12px;color:#cbd5e1;overflow-wrap:anywhere;margin-bottom:6px;"></div>
+          <div id="gpuAbortBox" style="display:none;background:#2a1215;border:1px solid #ef4444;border-radius:8px;padding:8px;color:#fecaca;font-size:12px;overflow-wrap:anywhere;margin-bottom:6px;"></div>
+          <div class="ab-grid" id="gpuAbGrid" style="display:none;"></div>
+          <div class="scroll" id="gpuStepWrap" style="display:none;margin-top:8px;">
+            <table>
+              <thead><tr><th>Phase</th><th>Core</th><th>Mem</th><th>Outcome</th><th>Clock</th><th>Power</th><th>Temp</th><th>GDDR7</th></tr></thead>
+              <tbody id="gpuStepRows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line);">
+          <div style="font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin-bottom:6px;">Targeted GPU Stress Operations</div>
+          <div class="btns">
+            <button class="mini" id="btnGpuStressComb" onclick="runGpuStressOp('combined')">3D + CUDA + RT</button>
+            <button class="mini" id="btnGpuStressTrans" onclick="runGpuStressOp('transient')">Transient P8&lt;-&gt;P0</button>
+            <button class="mini" id="btnGpuStressVram" onclick="runGpuStressOp('vram')">GDDR7 VRAM Knee</button>
+          </div>
+          <div id="gpuStressMsg" style="margin-top:6px;font-size:12px;color:var(--acc);overflow-wrap:anywhere;"></div>
+        </div>
+      </div>
+
+      <div style="font-weight:700;font-size:13px;color:#cbd5e1;margin-bottom:6px;">Manual .uvgpu.json Profile Builder</div>
       <div class="gpu-grid">
         <div class="gpu-field"><label for="gpuCoreOff">Core Offset (MHz)</label><input id="gpuCoreOff" type="number" value="150" min="-1000" max="1000"></div>
         <div class="gpu-field"><label for="gpuMaxLock">Max Locked Clock (MHz)</label><input id="gpuMaxLock" type="number" value="2800" min="500" max="4500"></div>
@@ -1046,33 +1220,274 @@ function renderGpuLab(d) {{
   const stStr = String((st && st.status) || 'IDLE');
   const ar = d.autoResume || null;
   const bab = d.benchAb || null;
+  const gs = d.gpuStatus || {{}};
+  const gst = gs.gpuDiscoveryState || null;
+  const gpuAlive = Boolean(gs.gpuRunnerAlive || (gst && gst.status === 'RUNNING'));
   const ld = String(d.kernelLockdown || 'none').toLowerCase();
   const ldBlocked = (ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent;
-  const allowedState = (stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false;
+  const allowedState = (gpuAlive || stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false;
   if (!allowedState) {{
     card.style.display = 'none';
     return;
   }}
   card.style.display = 'block';
-  const gs = d.gpuStatus || {{}};
+  if (gpuAlive && !gpuLabExpanded) {{
+    gpuLabExpanded = true;
+    const body = document.getElementById('gpuLabBody');
+    const btn = document.getElementById('btnToggleGpuLab');
+    if (body) body.style.display = 'block';
+    if (btn) btn.textContent = 'Hide Lab';
+  }}
+
   const primary = gs.primaryGpu || null;
   const sumEl = document.getElementById('gpuLabSummary');
   const expEl = document.getElementById('gpuLabExplain');
+  const modePill = document.getElementById('gpuModePill');
+  const liveReady = Boolean(primary && primary.liveTuningAvailable);
   if (primary) {{
     sumEl.textContent = primary.gpuName + ' (' + primary.pciDeviceId + ' • ' + (primary.activeDriver || 'unbound') + ')';
     expEl.textContent = String(primary.explanation || 'Craft and save a .uvgpu.json profile to USB for Windows Undervolty import.');
+    if (modePill) {{
+      modePill.style.display = '';
+      modePill.textContent = liveReady ? 'Live Tuning Ready' : 'Probe Only';
+      modePill.className = 'pill ' + (liveReady ? 'ok' : '');
+    }}
   }} else {{
     sumEl.textContent = 'No discrete PCI GPU detected • Offline .uvgpu.json profile builder ready';
     expEl.textContent = 'Craft an experimental .uvgpu.json profile here and save it to USB for Windows Undervolty nvml.dll / amdgpu import.';
+    if (modePill) modePill.style.display = 'none';
   }}
+
+  const badgesEl = document.getElementById('gpuEngineBadges');
+  if (badgesEl) {{
+    const sc = gs.stressCapabilities || {{}};
+    const bFrag = document.createDocumentFragment();
+    const addBadge = (txt, okFlag) => {{
+      const sp = document.createElement('span');
+      sp.className = 'pill' + (okFlag ? ' ok' : '');
+      sp.textContent = txt;
+      bFrag.appendChild(sp);
+    }};
+    addBadge(gs.gpuRuntimeMounted ? 'GPU Runtime: RAM' : 'GPU Runtime: Absent', Boolean(gs.gpuRuntimeMounted));
+    if (primary && primary.nvmlAvailable) addBadge('NVML v1', true);
+    if (sc.cudaAvailable) addBadge(sc.tensorCoresSupported ? 'CUDA + Tensor' : 'CUDA PTX', true);
+    if (sc.vulkan3dSupported) addBadge('Vulkan 3D', true);
+    if (sc.rtCoresSupported) addBadge('Vulkan RT', true);
+    badgesEl.replaceChildren(bFrag);
+  }}
+
+  const btnStart = document.getElementById('btnStartGpuFinder');
+  const btnStop = document.getElementById('btnStopGpuFinder');
+  const btnComb = document.getElementById('btnGpuStressComb');
+  const btnTrans = document.getElementById('btnGpuStressTrans');
+  const btnVram = document.getElementById('btnGpuStressVram');
+  const runPill = document.getElementById('gpuRunStatusPill');
+  const runBox = document.getElementById('gpuRunBox');
+  const progBar = document.getElementById('gpuProgBar');
+  const stageEl = document.getElementById('gpuStageLabel');
+  const abortBox = document.getElementById('gpuAbortBox');
+  const abGrid = document.getElementById('gpuAbGrid');
+  const stepWrap = document.getElementById('gpuStepWrap');
+  const stepRows = document.getElementById('gpuStepRows');
+
+  if (btnStart) btnStart.style.display = gpuAlive ? 'none' : '';
+  if (btnStop) btnStop.style.display = gpuAlive ? '' : 'none';
+  if (btnComb) btnComb.disabled = gpuAlive;
+  if (btnTrans) btnTrans.disabled = gpuAlive;
+  if (btnVram) btnVram.disabled = gpuAlive;
+
+  if (gst && gst.status) {{
+    const gStatus = String(gst.status);
+    if (runPill) {{
+      runPill.textContent = gStatus;
+      runPill.className = 'pill ' + (gStatus === 'COMPLETED' || gStatus === 'RUNNING' ? 'ok' : (gStatus === 'ABORTED' ? 'bad' : 'warn'));
+    }}
+    if (runBox) runBox.style.display = 'block';
+    if (progBar) progBar.style.width = Math.max(0, Math.min(100, Number(gst.percentComplete || 0))) + '%';
+    if (stageEl) stageEl.textContent = String(gst.stageLabel || gst.currentPhase || '');
+    if (abortBox) {{
+      if (gStatus === 'ABORTED' && gst.abortReason) {{
+        abortBox.style.display = 'block';
+        abortBox.textContent = 'GPU Finder Aborted: ' + String(gst.abortReason);
+      }} else {{
+        abortBox.style.display = 'none';
+      }}
+    }}
+    if (abGrid) {{
+      if (gStatus === 'COMPLETED' && gst.recommended && gst.delta) {{
+        abGrid.style.display = 'grid';
+        const rec = gst.recommended;
+        const del = gst.delta;
+        const tun = gst.tuned || {{}};
+        const frag = document.createDocumentFragment();
+        const mk = (l, v, s, tone) => {{
+          const t = document.createElement('div');
+          t.className = 'ab-tile' + (tone ? (' ' + tone) : '');
+          const le = document.createElement('div'); le.className = 'ab-lbl'; le.textContent = l;
+          const ve = document.createElement('div'); ve.className = 'ab-val'; ve.textContent = v;
+          const se = document.createElement('div'); se.className = 'ab-sub'; se.textContent = s;
+          t.appendChild(le); t.appendChild(ve); t.appendChild(se);
+          return t;
+        }};
+        const co = Number(rec.coreClockOffsetMhz || 0);
+        const capStr = rec.maxLockedClockMhz ? ('Cap ' + rec.maxLockedClockMhz + ' MHz') : 'Unlocked';
+        frag.appendChild(mk('Core V/F', (co >= 0 ? '+' : '') + co + ' MHz', capStr + ' • Mem +' + Number(rec.memClockOffsetMhz || 0) + ' MHz', 'pos'));
+        const pwD = Number(del.powerDeltaWatts || 0);
+        const tmpD = Number(del.tempDeltaC || 0);
+        frag.appendChild(mk('Power / Temp', (pwD > 0 ? '+' : '') + pwD.toFixed(1) + ' W', (tmpD > 0 ? '+' : '') + tmpD.toFixed(1) + '°C • ' + Number(tun.powerWatts || 0).toFixed(0) + 'W load', pwD <= 1 ? 'pos' : ''));
+        const pfD = Number(del.perfDeltaPct || 0);
+        frag.appendChild(mk('Compute / 3D', (pfD >= 0 ? '+' : '') + pfD.toFixed(2) + '%', Number(tun.computeGflops || 0).toFixed(0) + ' GFLOPS', pfD >= -1 ? 'pos' : 'warn'));
+        const bwD = Number(del.vramBandwidthDeltaPct || 0);
+        frag.appendChild(mk('GDDR7 BW', Number(tun.vramBandwidthGbs || 0).toFixed(1) + ' GB/s', (bwD >= 0 ? '+' : '') + bwD.toFixed(1) + '% vs stock', bwD >= 0 ? 'pos' : 'warn'));
+        abGrid.replaceChildren(frag);
+      }} else {{
+        abGrid.style.display = 'none';
+      }}
+    }}
+    if (stepWrap && stepRows) {{
+      const steps = Array.isArray(gst.steps) ? gst.steps.slice(-8) : [];
+      if (steps.length > 0) {{
+        stepWrap.style.display = 'block';
+        const sFrag = document.createDocumentFragment();
+        for (const sp of steps) {{
+          const tr = document.createElement('tr');
+          const vals = [
+            'P' + String(sp.phaseIndex ?? 0),
+            (Number(sp.coreOffsetMhz || 0) >= 0 ? '+' : '') + String(sp.coreOffsetMhz || 0),
+            (Number(sp.memOffsetMhz || 0) >= 0 ? '+' : '') + String(sp.memOffsetMhz || 0),
+            String(sp.outcome || ''),
+            sp.coreClockMhz ? (sp.coreClockMhz + ' MHz') : '--',
+            sp.powerWatts ? (Number(sp.powerWatts).toFixed(0) + ' W') : '--',
+            sp.tempC ? (Number(sp.tempC).toFixed(0) + '°C') : '--',
+            sp.vramBandwidthGbs ? (Number(sp.vramBandwidthGbs).toFixed(1) + ' GB/s') : '--',
+          ];
+          for (const v of vals) {{
+            const td = document.createElement('td');
+            td.textContent = v;
+            tr.appendChild(td);
+          }}
+          sFrag.appendChild(tr);
+        }}
+        stepRows.replaceChildren(sFrag);
+      }} else {{
+        stepWrap.style.display = 'none';
+      }}
+    }}
+  }} else {{
+    if (runPill) {{ runPill.textContent = 'IDLE'; runPill.className = 'pill'; }}
+    if (runBox) runBox.style.display = 'none';
+  }}
+
   const saved = Array.isArray(gs.savedGpuProfiles) ? gs.savedGpuProfiles : [];
   const savedEl = document.getElementById('gpuSavedList');
   if (savedEl) {{
     if (saved.length > 0) {{
-      savedEl.textContent = 'Saved on USB (' + saved.length + '): ' + saved.slice(0, 3).map(p => p.filename).join(', ');
+      const sf = document.createDocumentFragment();
+      const lbl = document.createElement('span');
+      lbl.textContent = 'Saved on USB (' + saved.length + '): ';
+      sf.appendChild(lbl);
+      saved.slice(0, 4).forEach((p, idx) => {{
+        if (idx > 0) sf.appendChild(document.createTextNode(' • '));
+        const a = document.createElement('a');
+        a.href = '/api/gpu/export/' + encodeURIComponent(String(p.filename || ''));
+        a.style.color = '#7dd3fc';
+        a.textContent = String(p.filename || '');
+        sf.appendChild(a);
+      }});
+      savedEl.replaceChildren(sf);
     }} else {{
       savedEl.textContent = 'No .uvgpu.json profiles saved on USB yet.';
     }}
+  }}
+}}
+async function startGpuFinder() {{
+  const msgEl = document.getElementById('gpuLabMsg');
+  msgEl.style.color = 'var(--acc)';
+  msgEl.textContent = 'Starting 5-phase GPU Undervolt Finder...';
+  try {{
+    const r = await fetch('/api/gpu/start', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{
+        goalPreset: document.getElementById('gpuPresetSel')?.value || 'SweetSpot',
+        tuneProfile: document.getElementById('gpuProfileSel')?.value || 'Standard',
+      }})
+    }});
+    const j = await r.json();
+    msgEl.style.color = j.ok ? 'var(--ok)' : 'var(--warn)';
+    msgEl.textContent = j.ok ? (j.message || 'GPU Finder started.') : ('Error: ' + (j.message || j.error));
+    poll();
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'GPU start failed: ' + e;
+  }}
+}}
+async function stopGpuFinder() {{
+  const msgEl = document.getElementById('gpuLabMsg');
+  msgEl.style.color = 'var(--warn)';
+  msgEl.textContent = 'Stopping GPU Finder & resetting GPU to stock...';
+  try {{
+    const r = await fetch('/api/gpu/stop', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{}})
+    }});
+    const j = await r.json();
+    msgEl.textContent = j.message || 'Stop requested.';
+    poll();
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'GPU stop failed: ' + e;
+  }}
+}}
+async function resetGpuStock() {{
+  const msgEl = document.getElementById('gpuLabMsg');
+  msgEl.style.color = 'var(--acc)';
+  msgEl.textContent = 'Resetting GPU clocks & power limit to stock (0/0)...';
+  try {{
+    const r = await fetch('/api/gpu/reset', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{}})
+    }});
+    const j = await r.json();
+    msgEl.style.color = j.ok ? 'var(--ok)' : 'var(--warn)';
+    msgEl.textContent = j.message || (j.ok ? 'GPU reset to stock.' : ('Error: ' + j.error));
+    poll();
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'GPU reset failed: ' + e;
+  }}
+}}
+async function runGpuStressOp(op) {{
+  const msgEl = document.getElementById('gpuStressMsg');
+  msgEl.style.color = 'var(--acc)';
+  msgEl.textContent = 'Running GPU stress op (' + op + ')...';
+  try {{
+    const r = await fetch('/api/gpu/stress', {{
+      method: 'POST',
+      headers: {{'Content-Type':'application/json','X-Undervolty-Csrf':CSRF}},
+      body: JSON.stringify({{op, durationMs: 4000, pulses: 6, passes: 12}})
+    }});
+    const j = await r.json();
+    const res = j.result || {{}};
+    const m = res.metrics || {{}};
+    if (j.ok) {{
+      msgEl.style.color = 'var(--ok)';
+      if (op === 'vram') {{
+        msgEl.textContent = 'GDDR7 PASS: ' + Number(m.vramBandwidthGbs || 0).toFixed(1) + ' GB/s • Checksum clean';
+      }} else {{
+        msgEl.textContent = op.toUpperCase() + ' PASS: ' + Number(m.computeGflops || 0).toFixed(0) + ' GFLOPS' +
+          (m.renderScoreFps ? (' • ' + Number(m.renderScoreFps).toFixed(0) + ' 3D FPS') : '') +
+          (res.rtMraysPerSec ? (' • ' + Number(res.rtMraysPerSec).toFixed(0) + ' MRays/s') : '');
+      }}
+    }} else {{
+      msgEl.style.color = 'var(--bad)';
+      msgEl.textContent = 'GPU stress ' + op + ' failed: ' + (res.failureReason || j.message || j.error || 'error');
+    }}
+  }} catch (e) {{
+    msgEl.style.color = 'var(--bad)';
+    msgEl.textContent = 'GPU stress request failed: ' + e;
   }}
 }}
 async function saveGpuLabProfile() {{
@@ -1897,6 +2312,21 @@ def make_handler(ctx: ControlCenterContext):
                 self._send(200, "application/json; charset=utf-8", payload)
                 return
 
+            if parsed.path.startswith("/api/gpu/export/"):
+                fname = urllib.parse.unquote(parsed.path[len("/api/gpu/export/"):]).strip()
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.uvgpu\.json", fname):
+                    self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"INVALID_FILENAME"}')
+                    return
+                fpath = os.path.join(ctx.data_root, "profiles", fname)
+                if not os.path.isfile(fpath):
+                    self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"PROFILE_NOT_FOUND"}')
+                    return
+                with open(fpath, "rb") as gf:
+                    raw = gf.read()
+                self._send(200, "application/json; charset=utf-8", raw,
+                           {"Content-Disposition": f'attachment; filename="{fname}"'})
+                return
+
             if parsed.path == "/api/export/profile.uvprofile.json":
                 st = ctx.read_state()
                 if not st or st.get("status") != "COMPLETED":
@@ -1934,6 +2364,10 @@ def make_handler(ctx: ControlCenterContext):
                 "/api/telemetry/consent",
                 "/api/telemetry/sync",
                 "/api/gpu/export",
+                "/api/gpu/start",
+                "/api/gpu/stop",
+                "/api/gpu/reset",
+                "/api/gpu/stress",
             }
             if parsed.path not in post_routes:
                 self._send(404, "application/json; charset=utf-8", b'{"ok":false,"error":"NOT_FOUND"}')
@@ -1995,6 +2429,18 @@ def make_handler(ctx: ControlCenterContext):
             elif parsed.path == "/api/gpu/export":
                 body = dict(body) if isinstance(body, dict) else {}
                 body["action"] = "gpu_export"
+            elif parsed.path == "/api/gpu/start":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "gpu_start"
+            elif parsed.path == "/api/gpu/stop":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "gpu_stop"
+            elif parsed.path == "/api/gpu/reset":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "gpu_reset"
+            elif parsed.path == "/api/gpu/stress":
+                body = dict(body) if isinstance(body, dict) else {}
+                body["action"] = "gpu_stress"
 
             try:
                 res = ctx.handle_action(body if isinstance(body, dict) else {})

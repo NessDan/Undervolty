@@ -20,7 +20,20 @@ import time
 import tty
 from typing import Any, Dict, List, Optional
 
-from undervolty_gpu import export_uvgpu_profile, probe_usb_gpu_status
+from undervolty_gpu import (
+    DEFAULT_GPUSTRESS_BIN,
+    export_uvgpu_profile,
+    probe_usb_gpu_status,
+)
+from undervolty_gpu_orchestrator import (
+    clear_gpu_precommit_guard,
+    clear_gpu_stop,
+    is_gpu_orchestrator_running,
+    load_gpu_state,
+    request_gpu_stop,
+    resolve_live_gpu_backend,
+    run_standalone_gpu_stress,
+)
 from undervolty_net import connect_wifi, get_primary_lan_ip, scan_wifi_ssids
 from undervolty_platform import (
     HardwareBackend,
@@ -249,6 +262,16 @@ def render_dashboard_frame(
         bab_lbl = str(bench_ab.get("stageLabel") or "Benchmarking Stock (CO=0) vs. Tuned...")
         lines.extend([
             f" {ANSI_BOLD}{ANSI_CYAN}⚡ RUNNING A/B BENCHMARK ({bab_step}/{bab_tot}, {bab_pct:.0f}%): {bab_lbl}  [Press [P] to cancel]{ANSI_RESET}",
+            "",
+        ])
+
+    gpu_st = load_gpu_state(data_root)
+    if isinstance(gpu_st, dict) and (gpu_st.get("status") == "RUNNING" or is_gpu_orchestrator_running(data_root)):
+        gp_pct = float(gpu_st.get("percentComplete") or 0.0)
+        gp_pre = str(gpu_st.get("goalPreset") or "SweetSpot")
+        gp_lbl = str(gpu_st.get("stageLabel") or gpu_st.get("currentPhase") or "Running 5-phase GPU Undervolt Finder...")
+        lines.extend([
+            f" {ANSI_BOLD}{ANSI_CYAN}⚡ GPU UNDERVOLT FINDER ({gp_pre}, {gp_pct:.0f}%): {gp_lbl}  [Press [G] for GPU menu]{ANSI_RESET}",
             "",
         ])
 
@@ -481,6 +504,9 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
         if _is_running():
             status_msg = "Busy: wait for active run/benchmark to finish (or press [P] to pause)."
             return False
+        if is_gpu_orchestrator_running(data_root):
+            status_msg = "GPU Undervolt Finder is currently running — press [G] to stop it before CPU tuning."
+            return False
         clear_control_commands(data_root)
         cmd = [sys.executable, orchestrator_script, "--data-root", data_root, "--hwctl", hwctl_bin] + extra_args
         runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -609,21 +635,74 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             elif ch == "g":
                 if old_tty is not None:
                     termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-                gs = probe_usb_gpu_status(data_root=data_root)
+                gs = probe_usb_gpu_status(data_root=data_root, probe_stress=True)
                 pg = gs.get("primaryGpu")
-                sys.stdout.write(ANSI_CLEAR + "=== Undervolty USB — Experimental GPU Lab (.uvgpu.json) ===\n\n")
+                gst = load_gpu_state(data_root)
+                gpu_active = is_gpu_orchestrator_running(data_root)
+                sys.stdout.write(ANSI_CLEAR + "=== Undervolty USB — GPU Undervolt Finder & Stress Lab ===\n\n")
                 if pg:
                     print(f"Detected GPU:   {pg.get('gpuName')} ({pg.get('pciDeviceId')})")
-                    print(f"Active Driver:  {pg.get('activeDriver')}  |  Method: {pg.get('method')}")
+                    print(f"Driver/Method:  {pg.get('activeDriver')}  |  {pg.get('method')}  |  Live Tuning: {pg.get('liveTuningAvailable')}")
+                    lt = pg.get("liveTelemetry") or {}
+                    if lt:
+                        print(f"Telemetry:      Core={lt.get('coreClockMhz','--')} MHz  Mem={lt.get('memClockMhz','--')} MHz  Power={lt.get('powerDrawWatts','--')} W  Temp={lt.get('tempC','--')} C")
+                    print(f"GPU Runtime:    {'Mounted in RAM' if gs.get('gpuRuntimeMounted') else 'Not loaded (copy gpu-runtime.sqfs to UVDATA/undervolty/)'}")
+                    sc = gs.get("stressCapabilities") or {}
+                    print(f"Stress Engines: CUDA={sc.get('cudaAvailable', False)}  Tensor={sc.get('tensorCoresSupported', False)}  Vulkan3D={sc.get('vulkan3dSupported', False)}  RT={sc.get('rtCoresSupported', False)}")
                     print(f"Note:           {pg.get('explanation')}\n")
                 else:
-                    print("No discrete NVIDIA/AMD PCI GPU detected (you can still export a .uvgpu.json preset).\n")
-                ans_g = input("Save experimental .uvgpu.json (+150 MHz core / 2800 MHz cap) to USB? [y/N]: ").strip().lower()
-                if ans_g == "y":
+                    print("No discrete NVIDIA/AMD PCI GPU detected (manual .uvgpu.json export still available).\n")
+                if isinstance(gst, dict) and gst.get("status"):
+                    print(f"Last GPU Run:   {gst.get('status')} ({gst.get('goalPreset')}/{gst.get('tuneProfile')}, {gst.get('percentComplete', 0)}%) — {gst.get('stageLabel', '')}\n")
+                print("  1. Start Automated 5-Phase GPU Undervolt Finder (SweetSpot / Quiet / MaxFps)")
+                print("  2. Run Standalone GPU Stress Test (combined / transient / vram)")
+                print("  3. Stop Active GPU Finder / Reset GPU to Stock (0 / 0)")
+                print("  4. Save Manual .uvgpu.json Profile (+150 MHz Core / 2800 MHz Cap)")
+                choice_g = input("\nSelect option [1-4, or Enter to return]: ").strip()
+                gpu_orch_script = os.path.join(os.path.dirname(os.path.abspath(orchestrator_script)), "undervolty_gpu_orchestrator.py")
+                if choice_g == "1":
+                    if _is_running():
+                        status_msg = "Pause active CPU run before starting GPU Undervolt Finder."
+                    elif gpu_active:
+                        status_msg = "GPU Undervolt Finder is already running."
+                    else:
+                        p_sel = input("Goal Preset [1=SweetSpot, 2=Quiet, 3=MaxFps] (default 1): ").strip()
+                        preset_g = "Quiet" if p_sel == "2" else ("MaxFps" if p_sel == "3" else "SweetSpot")
+                        t_sel = input("Tune Profile [1=Quick ~4m, 2=Standard ~12m, 3=Overnight ~45m] (default 2): ").strip()
+                        prof_g = "Quick" if t_sel == "1" else ("Overnight" if t_sel == "3" else "Standard")
+                        clear_gpu_stop(data_root)
+                        subprocess.Popen(
+                            [sys.executable, gpu_orch_script, "--data-root", data_root, "--gpustress", DEFAULT_GPUSTRESS_BIN, "--preset", preset_g, "--profile", prof_g],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        status_msg = f"Started 5-phase GPU Undervolt Finder ({preset_g} / {prof_g})."
+                elif choice_g == "2":
+                    op_sel = input("Stress Op [1=combined 3D+CUDA+RT, 2=transient P8<->P0, 3=vram GDDR7] (default 1): ").strip()
+                    op_name = "transient" if op_sel == "2" else ("vram" if op_sel == "3" else "combined")
+                    print(f"Running GPU stress ({op_name})...")
+                    s_res = run_standalone_gpu_stress(op=op_name, duration_ms=4000, pulses=6, passes=12)
+                    if s_res.get("ok"):
+                        m = (s_res.get("result") or {}).get("metrics") or {}
+                        status_msg = f"GPU stress ({op_name}) PASS: GFLOPS={m.get('computeGflops',0):.0f}, FPS={m.get('renderScoreFps',0):.0f}, GDDR7={m.get('vramBandwidthGbs',0):.1f} GB/s."
+                    else:
+                        err_s = (s_res.get("result") or {}).get("failureReason") or s_res.get("error") or "failed"
+                        status_msg = f"GPU stress ({op_name}) FAILED: {err_s}"
+                elif choice_g == "3":
+                    if gpu_active:
+                        request_gpu_stop(data_root)
+                    hw_g, _k = resolve_live_gpu_backend()
+                    try:
+                        ok_r, err_r = hw_g.reset_to_stock()
+                    finally:
+                        if hasattr(hw_g, "shutdown"):
+                            hw_g.shutdown()
+                    clear_gpu_precommit_guard(data_root, "Manual GPU reset from TUI.")
+                    status_msg = "GPU stopped & reset to stock (0/0)." if ok_r else f"GPU stock reset: {err_r}"
+                elif choice_g == "4":
                     exp_g = export_uvgpu_profile(data_root, gpu_info=pg, core_clock_offset_mhz=150, max_locked_clock_mhz=2800, mem_clock_offset_mhz=500)
                     status_msg = f"Saved GPU Lab profile: {exp_g.get('filename')} (auto-imports in Windows Undervolty)."
                 else:
-                    status_msg = "Closed Experimental GPU Lab."
+                    status_msg = "Closed GPU Undervolt Finder & Stress Lab."
                 if old_tty is not None:
                     tty.setcbreak(fd)
             elif ch == "d":

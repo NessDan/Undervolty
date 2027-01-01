@@ -28,6 +28,8 @@ import time
 import urllib.error
 import urllib.request
 
+from undervolty_gpu import SimulatedGpuBackend
+from undervolty_gpu_orchestrator import GpuUndervoltOrchestrator, OutOfProcessGpuStressClient
 from undervolty_orchestrator import UndervoltyOrchestrator
 from undervolty_platform import (
     EFI_OS_INDICATIONS_PATH,
@@ -254,7 +256,37 @@ def main() -> int:
     decoded = decode_uv1_transfer_code(uv1)
     assert_true(decoded["pc"] == final_state["hardware"]["physicalCores"], f"UV1 transfer code round-trip valid ({len(uv1)} chars)")
 
-    # 4. Verify live HTTP Control Center & SSR BIOS view + CSRF guard
+    # 3b. Verify native C uv-gpustress binary + automated 5-phase GPU Undervolt Finder on UVDATA!
+    gpustress_bin = "/usr/local/bin/uv-gpustress"
+    assert_true(os.path.isfile(gpustress_bin), "Native C GPU stress engine /usr/local/bin/uv-gpustress present")
+    gs_st = subprocess.run([gpustress_bin, "--selftest"], capture_output=True, text=True, timeout=15, check=False)
+    gs_json = json.loads((gs_st.stdout or "{}").strip() or "{}")
+    assert_true(
+        gs_st.returncode == 0
+        and bool(gs_json.get("ok"))
+        and bool(gs_json.get("spirvMagicOk"))
+        and bool(gs_json.get("mismatchCaught")),
+        f"Native C uv-gpustress --selftest passed ({gs_st.stdout.strip()})",
+    )
+
+    sim_gpu_hw = SimulatedGpuBackend()
+    gpu_client = OutOfProcessGpuStressClient(gpustress_bin=gpustress_bin, device_index=0, simulate=True)
+    gpu_orch = GpuUndervoltOrchestrator(
+        data_root=args.data_root,
+        hw_backend=sim_gpu_hw,
+        stress_client=gpu_client,
+        goal_preset="SweetSpot",
+        tune_profile="SelfTest",
+    )
+    gpu_final = gpu_orch.run()
+    assert_true(
+        gpu_final.get("status") == "COMPLETED"
+        and os.path.isfile(gpu_final.get("activeProfilePath", ""))
+        and os.path.isfile(gpu_final.get("reportPath", "")),
+        f"5-phase USB GPU Undervolt Finder COMPLETED & exported .uvgpu.json ({gpu_final.get('activeProfileFilename')})",
+    )
+
+    # 4. Verify live HTTP Control Center & SSR BIOS view + CSRF guard + /api/gpu/* routes
     srv, ctx = create_server(data_root=args.data_root, host="127.0.0.1", port=18484, hwctl_bin="/usr/local/bin/uv-hwctl")
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
@@ -281,6 +313,16 @@ def main() -> int:
         with urllib.request.urlopen("http://127.0.0.1:18484/api/export/bios_qr.svg", timeout=5) as r:
             qr_svg = r.read().decode("utf-8")
         assert_true("<svg" in qr_svg and "<rect" in qr_svg, "GET /api/export/bios_qr.svg serves scannable SVG QR")
+
+        with urllib.request.urlopen("http://127.0.0.1:18484/api/gpu/status", timeout=5) as r:
+            gpu_st_json = json.loads(r.read().decode("utf-8"))
+        assert_true(
+            bool(gpu_st_json.get("ok"))
+            and isinstance(gpu_st_json.get("gpuDiscoveryState"), dict)
+            and gpu_st_json["gpuDiscoveryState"].get("status") == "COMPLETED"
+            and len(gpu_st_json.get("savedGpuProfiles") or []) >= 1,
+            f"HTTP /api/gpu/status OK (status={gpu_st_json['gpuDiscoveryState'].get('status')}, saved={len(gpu_st_json.get('savedGpuProfiles') or [])})",
+        )
 
         # Verify CSRF rejects missing token
         req = urllib.request.Request("http://127.0.0.1:18484/api/action", data=b'{"action":"reset_co"}',

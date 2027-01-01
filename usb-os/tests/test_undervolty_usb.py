@@ -51,14 +51,26 @@ from undervolty_gpu import (
     NVML_SUCCESS,
     NvmlClockOffsetV1,
     NvmlGpuBackend,
+    SimulatedGpuBackend,
     build_amdgpu_pp_od_commands,
     build_uvgpu_profile,
+    check_kernel_gpu_faults_since,
+    compute_gpu_delta_summary,
+    compute_gpu_preset_targets,
     enumerate_pci_gpus,
     export_uvgpu_profile,
     list_saved_uvgpu_profiles,
     parse_amdgpu_pp_od_clk_voltage,
     probe_amdgpu_sysfs,
     probe_usb_gpu_status,
+)
+from undervolty_gpu_orchestrator import (
+    GpuUndervoltOrchestrator,
+    OutOfProcessGpuStressClient,
+    SimulatedGpuStressClient,
+    arm_gpu_precommit_guard,
+    load_gpu_precommit_guard,
+    load_gpu_state,
 )
 from undervolty_net import (
     _is_wpa_supplicant_pid,
@@ -5327,10 +5339,192 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-        # 5. Verify build-iso.sh explicitly stages undervolty_gpu.py into initramfs
+        # 5. Verify build-iso.sh explicitly stages undervolty_gpu.py, undervolty_gpu_orchestrator.py, uv-gpustress & gpu-runtime.sqfs
         usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         with open(os.path.join(usb_os_root, "build", "build-iso.sh"), encoding="utf-8") as bf:
-            self.assertIn("undervolty_gpu.py", bf.read())
+            btxt = bf.read()
+            self.assertIn("undervolty_gpu.py", btxt)
+            self.assertIn("undervolty_gpu_orchestrator.py", btxt)
+            self.assertIn("uv-gpustress", btxt)
+            self.assertIn("gpu-runtime.sqfs", btxt)
+
+    def test_automated_5phase_gpu_undervolt_finder_dip_recovery_core_only_backoff_and_xid_guard(self) -> None:
+        """Verify full USB 5-phase GPU Undervolt Finder parity with Windows (including commits af10724 & 9542def):
+        - All 3 goal presets (SweetSpot / Quiet / MaxFps) + schemaVersion 1 .uvgpu.json + GPU_REPORT.md
+        - Phase 1 decelerating sweep (+45 -> +30 -> +15) with fault recovery & NVML session refresh
+        - Phase 2 P8<->P0 transient cliff-drop backoff (-15 MHz Core)
+        - Phase 3 GDDR7 sweep at uncapped stock Core + 3x spaced re-probe rejecting transient bandwidth dip
+        - Phase 4 context release + Core-only (-15 MHz) backoff on pure non-TDR CUDA math mismatch (Mem preserved!)
+        - Reboot-surviving gpu_precommit_guard.json ARMED -> TRIPPED safety cap
+        - Linux kernel NVRM Xid & amdgpu reset detector (timestamp filtering + fatal Xid 79 detection)
+        - Live Web API /api/gpu/start, /api/gpu/stop, /api/gpu/reset, /api/gpu/stress, /api/gpu/export/<file> + traversal block."""
+        # 1. Linux kernel XID / amdgpu fault detector
+        sample_dmesg = [
+            "[   10.120000] NVRM: Xid (PCI:0000:01:00): 13, pid=400, Graphics Engine Exception",
+            "[  102.500000] NVRM: Xid (PCI:0000:01:00): 31, pid=912, Ch 00000008, intr 00000000",
+            "[  150.000000] NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.",
+        ]
+        hit_old, _, _ = check_kernel_gpu_faults_since(200.0, dmesg_lines=sample_dmesg)
+        self.assertFalse(hit_old)
+        hit_x31, fatal_x31, msg_x31 = check_kernel_gpu_faults_since(50.0, dmesg_lines=sample_dmesg[:2])
+        self.assertTrue(hit_x31)
+        self.assertFalse(fatal_x31)
+        self.assertIn("Xid 31", msg_x31)
+        hit_x79, fatal_x79, msg_x79 = check_kernel_gpu_faults_since(140.0, dmesg_lines=sample_dmesg)
+        self.assertTrue(hit_x79)
+        self.assertTrue(fatal_x79)
+        self.assertIn("Xid 79", msg_x79)
+        hit_amd, _, msg_amd = check_kernel_gpu_faults_since(
+            10.0,
+            dmesg_lines=["3,120,25000000,-;amdgpu 0000:03:00.0: amdgpu: GPU reset begin!"],
+        )
+        self.assertTrue(hit_amd)
+        self.assertIn("amdgpu", msg_amd)
+
+        # 2. All 3 presets + Phase 3 transient dip rejection + Phase 4 Core-only math backoff
+        with tempfile.TemporaryDirectory(prefix="uv-test-gpu5p-") as td:
+            # SweetSpot with 2-probe transient dip at +1500 MHz (must recover & reach +3000 MHz knee!)
+            # AND 1 pure non-TDR CUDA math failure in Phase 4 (must dock Core -15 MHz ONLY, preserving Mem +2750 MHz!)
+            sim_hw = SimulatedGpuBackend(
+                core_steady_fail_offset=330,
+                core_transient_fail_offset=315,
+                mem_knee_offset=3000,
+                mem_hard_fail_offset=5500,
+            )
+            sim_stress = SimulatedGpuStressClient(
+                sim_hw,
+                transient_dip_mem_offset=1500,
+                transient_dip_count=2,
+                phase4_pure_core_math_fail_count=1,
+            )
+            orch = GpuUndervoltOrchestrator(
+                data_root=td,
+                hw_backend=sim_hw,
+                stress_client=sim_stress,
+                goal_preset="SweetSpot",
+                tune_profile="SelfTest",
+            )
+            st = orch.run()
+            self.assertEqual(st["status"], "COMPLETED")
+            # Phase 1 discovers +315 (fails 330), Phase 2 backs off -15 -> +300, Phase 4 safety -15 -> +285,
+            # Phase 4 pure math fail backs off Core ONLY -15 -> +270 while Mem stays +3000 - 250 = +2750!
+            self.assertEqual(st["discovered"]["coreClockOffsetMhz"], 300)
+            self.assertEqual(st["discovered"]["memClockOffsetMhz"], 3000)
+            self.assertEqual(st["recommended"]["coreClockOffsetMhz"], 270)
+            self.assertEqual(st["recommended"]["memClockOffsetMhz"], 2750)
+            self.assertEqual(st["recommended"]["maxLockedClockMhz"], 2820)
+            self.assertGreaterEqual(sim_stress.release_contexts_count, 2)
+            self.assertGreaterEqual(sim_hw.session_refreshes, 2)
+            self.assertTrue(os.path.isfile(st["activeProfilePath"]))
+            self.assertTrue(os.path.isfile(st["reportPath"]))
+            # Verify Phase 3 swept at uncapped stock Core (coreOffsetMhz=0, maxLockedClockMhz=None)
+            p3_steps = [s for s in st["steps"] if s["phaseIndex"] == 3]
+            self.assertGreater(len(p3_steps), 5)
+            for p3 in p3_steps:
+                self.assertEqual(p3["coreOffsetMhz"], 0)
+                self.assertIsNone(p3["maxLockedClockMhz"])
+            # Verify exported .uvgpu.json matches Windows schemaVersion 1
+            with open(st["activeProfilePath"], "r", encoding="utf-8") as pf:
+                uvgpu_doc = json.load(pf)
+            self.assertEqual(uvgpu_doc["schemaVersion"], 1)
+            self.assertEqual(uvgpu_doc["goalPreset"], "SweetSpot")
+            self.assertEqual(uvgpu_doc["coreClockOffsetMhz"], 270)
+            self.assertEqual(uvgpu_doc["memClockOffsetMhz"], 2750)
+            self.assertEqual(uvgpu_doc["safetyMarginCoreMhz"], -15)
+            self.assertEqual(uvgpu_doc["safetyMarginMemMhz"], -250)
+            self.assertGreater(uvgpu_doc["tuned"]["vramBandwidthGbs"], uvgpu_doc["baseline"]["vramBandwidthGbs"])
+            self.assertEqual(load_gpu_precommit_guard(td)["status"], "CLEAR")
+
+            # Quiet & MaxFps presets
+            for preset, exp_cap, exp_pwr in (("Quiet", 2535, 288.0), ("MaxFps", None, 400.0)):
+                shw = SimulatedGpuBackend()
+                sst = SimulatedGpuStressClient(shw)
+                st_p = GpuUndervoltOrchestrator(td, shw, sst, goal_preset=preset, tune_profile="SelfTest").run()
+                self.assertEqual(st_p["status"], "COMPLETED")
+                self.assertEqual(st_p["recommended"]["maxLockedClockMhz"], exp_cap)
+                self.assertEqual(st_p["recommended"]["powerLimitWatts"], exp_pwr)
+
+            # 3. Hard-crash reboot pre-commit guard cap (ARMED -> TRIPPED caps sweep below crashed offset)
+            arm_gpu_precommit_guard(
+                td,
+                "phase1_core_sweep",
+                {"gpuName": "NVIDIA GeForce RTX 5080", "pciDeviceId": "10de:2c02"},
+                {"coreClockOffsetMhz": 210, "maxLockedClockMhz": 2820, "memClockOffsetMhz": 1250, "powerLimitWatts": 360.0},
+            )
+            shw_g = SimulatedGpuBackend()
+            sst_g = SimulatedGpuStressClient(shw_g)
+            st_g = GpuUndervoltOrchestrator(td, shw_g, sst_g, goal_preset="SweetSpot", tune_profile="SelfTest").run()
+            self.assertEqual(st_g["status"], "COMPLETED")
+            self.assertIsNotNone(st_g["priorCrashGuard"])
+            self.assertLessEqual(st_g["discovered"]["coreClockOffsetMhz"], 195)
+            self.assertLessEqual(st_g["discovered"]["memClockOffsetMhz"], 1000)
+
+            # 4. Web API GPU Finder lifecycle (/api/gpu/start, /api/gpu/status, /api/gpu/stress, /api/gpu/reset, download + traversal block)
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            wport = srv.server_address[1]
+            wth = threading.Thread(target=srv.serve_forever, daemon=True)
+            wth.start()
+            try:
+                wbase = f"http://127.0.0.1:{wport}"
+                hdrs = {"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token}
+
+                # Standalone stress ops via HTTP API
+                for sop in ("probe", "combined", "transient", "vram"):
+                    req_s = urllib.request.Request(
+                        f"{wbase}/api/gpu/stress",
+                        data=json.dumps({"op": sop, "durationMs": 500, "pulses": 4, "passes": 4, "simulate": True}).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_s, timeout=10) as r:
+                        sj = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(sj["ok"], f"stress op {sop} failed: {sj}")
+
+                # Start simulated 5-phase GPU run via /api/gpu/start and wait for completion
+                req_start = urllib.request.Request(
+                    f"{wbase}/api/gpu/start",
+                    data=json.dumps({"goalPreset": "Quiet", "tuneProfile": "SelfTest", "simulate": True}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_start, timeout=10) as r:
+                    st_resp = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(st_resp["ok"])
+                deadline = time.monotonic() + 10.0
+                final_g = None
+                while time.monotonic() < deadline:
+                    with urllib.request.urlopen(f"{wbase}/api/gpu/status", timeout=5) as r:
+                        gj = json.loads(r.read().decode("utf-8"))
+                    gds = gj.get("gpuDiscoveryState") or {}
+                    if not gj.get("gpuRunnerAlive") and gds.get("status") == "COMPLETED" and gds.get("goalPreset") == "Quiet":
+                        final_g = gj
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(final_g, "Simulated /api/gpu/start did not reach COMPLETED within 10s")
+
+                # Download saved .uvgpu.json via /api/gpu/export/<filename>
+                dl_name = final_g["gpuDiscoveryState"]["activeProfileFilename"]
+                with urllib.request.urlopen(f"{wbase}/api/gpu/export/{dl_name}", timeout=5) as r:
+                    dl_doc = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(dl_doc["schemaVersion"], 1)
+                self.assertEqual(dl_doc["goalPreset"], "Quiet")
+
+                # Path traversal rejection on /api/gpu/export/
+                trav_rejected = False
+                try:
+                    urllib.request.urlopen(f"{wbase}/api/gpu/export/..%2Fstate%2Fgpu_state.json", timeout=5)
+                except urllib.error.HTTPError as e:
+                    trav_rejected = (e.code == 400)
+                self.assertTrue(trav_rejected)
+
+                # Reset to stock via /api/gpu/reset
+                req_rst = urllib.request.Request(f"{wbase}/api/gpu/reset", data=b"{}", headers=hdrs, method="POST")
+                with urllib.request.urlopen(req_rst, timeout=5) as r:
+                    rj = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(rj["ok"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -41,15 +41,17 @@ From the repository root in PowerShell 7:
 .\scripts\Build-UndervoltyUsb.ps1 -InstallDeps
 
 # Optional: include targeted AM5 Wi-Fi 6E/7 firmware blobs (MT7925/Intel/Qualcomm/Realtek),
-# bundle local Linux y-cruncher/mprime binaries, and run the automated OVMF UEFI + QEMU verification:
-.\scripts\Build-UndervoltyUsb.ps1 -InstallDeps -IncludeWifiFirmware -RunQemuTest
+# bundle local Linux y-cruncher/mprime binaries, build the RAM-loadable Linux NVIDIA GPU Runtime Pack (gpu-runtime.sqfs),
+# and run the automated OVMF UEFI + QEMU verification:
+.\scripts\Build-UndervoltyUsb.ps1 -InstallDeps -IncludeWifiFirmware -IncludeGpuRuntime -BundleStressers -RunQemuTest
 .\scripts\Build-UndervoltyUsb.ps1 -StressersDir "C:\path\to\linux-stressers" -RunQemuTest
 ```
 
 Outputs are written to `usb-os\dist\`:
-- `undervolty-usb-x86_64.iso` (~45 MB Hybrid UEFI + Legacy BIOS RAM-boot ISO)
+- `undervolty-usb-x86_64.iso` (~80 MB Hybrid UEFI + Legacy BIOS RAM-boot ISO)
 - `undervolty-usb-x86_64.img` (~200 MB Dual-Partition GPT UEFI USB image with `UVBOOT` + writable `UVDATA`)
 - `usb-boot-files\` (standalone UEFI boot payload used by `New-UndervoltyUsb.ps1`)
+- `gpu-runtime.sqfs` (optional RAM-loadable SquashFS pack built with `-IncludeGpuRuntime`: `nvidia-open` kernel modules matching target Linux 7.0 kernel, GSP firmware, `libnvidia-ml.so.1`, `libcuda.so.1` + PTX JIT, and Vulkan 1.4 ICD + RT Core libs; stored on `UVDATA:\undervolty\gpu-runtime.sqfs` so `UVBOOT` stays under 256 MB)
 - `SHA256SUMS.txt`
 
 ### Step 3 — Create Your Bootable Undervolty USB Stick
@@ -157,16 +159,27 @@ Undervolty USB automatically scans `UVDATA:\undervolty\profiles\*.uvprofile.json
   ```
   and shifts Phase 2 starting seeds conservatively by `round(vf_demand_basis_co(live_bclk) - vf_demand_basis_co(seed_bclk))` (clamped to `[coMin, 0]`), converging rapidly at the new BCLK without redundant early crashes.
 
-### 4. Experimental GPU Undervolting Lab (`undervolty_gpu.py`) & `.uvgpu.json` Workflow
-Undervolty USB includes a zero-dependency pure-Python GPU hardware lab (`usb-os/app/undervolty_gpu.py`, using `ctypes` + `/sys/bus/pci/devices`), exposed via `/api/gpu/status`, `/api/gpu/export`, and a collapsible **"Experimental GPU Lab (USB → Windows .uvgpu.json)"** section on the `IDLE` and `COMPLETED` Phone Web UI screens:
-- **Hardware & Driver Detection:** Enumerates discrete NVIDIA (`0x10de`, including Blackwell `RTX 5080` `0x2c02`) and AMD (`0x1002`) PCI GPUs and reports their active kernel driver (`nvidia`, `nouveau`, `amdgpu`, or `unbound`).
-- **AMD `amdgpu` Native Sysfs & NVIDIA Blackwell NVML ABI:**
-  - **AMD Radeon (`amdgpu`):** Supports `pp_od_clk_voltage` (`OD_SCLK`, `OD_VDDGFX_OFFSET`, `power1_cap`) natively with `0 MB` of extra image footprint.
-  - **NVIDIA (`libnvidia-ml.so.1`):** Implements the Blackwell-verified 24-byte `nvmlClockOffset_v1_t` (`version = 0x01000018`, `nvmlDeviceGetClockOffsets` / `nvmlDeviceSetClockOffsets`) plus `nvmlDeviceSetGpuLockedClocks` / `nvmlDeviceResetGpuLockedClocks` and power-limit queries whenever NVIDIA drivers are loaded. On the lightweight RAM-boot USB image (which intentionally omits `~45 MB` of `nvidia-open` kernel modules so boot stays fast and compact), NVIDIA GPUs report clean PCI probe status (`probe_only`) and explain why full live NVIDIA tuning runs on Windows (WDDM TDR `Event 4101` zero-reboot recovery + DX12/Vulkan workloads).
+### 4. Automated 5-Phase GPU Undervolt Finder & Multi-Engine Stress Lab (`undervolty_gpu_orchestrator.py` + `uv-gpustress`)
+Undervolty USB includes a full 5-phase GPU Undervolt Finder with feature parity with Windows Undervolty — controlled from both the Phone Web UI (`/api/gpu/status`, `/api/gpu/start`, `/api/gpu/stop`, `/api/gpu/reset`, `/api/gpu/stress`, `/api/gpu/export`) and the `tty1` Monitor TUI (`[G]`):
+- **Native Multi-Engine Stress Binary (`usb-os/tools/uv-gpustress.c` -> `/usr/local/bin/uv-gpustress`, `-Werror`):**
+  - **CUDA PTX Compute & Tensor Cores (`libcuda.so.1`):** Runs FP32 FMA + INT32 ALU + `sm_80+` Hardware Tensor Core (`mma.sync.aligned.m16n8k16`) with bit-exact 64-bit FNV-1a checksum verification (automatic `sm_75` fallback).
+  - **GDDR7 / VRAM Bandwidth-Knee & Bitflip Engine:** Allocates two 192 MB buffers (`384 MB` working set > RTX 5080 64 MB L2 cache), runs `>= 180 ms` warmup, measures **5 × 19.3 GB bursts** with CUDA hardware events (`cuEventElapsedTime`, 75th percentile), and verifies a full-buffer FNV-1a checksum to catch silent bitflips and ECC-retry throttling.
+  - **Vulkan 1.2 Headless Offscreen 3D Rasterizer (`libvulkan.so.1`):** Renders a 224-iteration transcendental fractal fragment shader onto an offscreen `1536×1536` `R8G8B8A8_UNORM` target (zero X11/Wayland needed — exact Linux equivalent of Windows D3D11) with bounded fence hang detection.
+  - **Vulkan 1.2 Hardware RT Core BVH Traversal (`VK_KHR_ray_query` + `VK_KHR_acceleration_structure`):** Builds a 4-layer 8,192-triangle BLAS+TLAS and traces `524,288` rays/dispatch with deterministic 64-bit FNV-1a hit verification.
+  - **Vulkan Compute Fallback:** Automatic SPIR-V FMA+INT32 and VRAM bandwidth/checksum engines for AMD `amdgpu` / Vulkan-only GPUs.
+- **5-Phase Automated Discovery (`SweetSpot` / `Quiet` / `MaxFps` × `Quick` / `Standard` / `Overnight`):**
+  - **Phase 0:** Stock `0 / 0` warm baseline & deterministic reference checksum capture.
+  - **Phase 1:** Decelerating Core V/F curve sweep (`+45 → +30 → +15 MHz`) with out-of-process worker isolation, Linux `NVRM: Xid` / `amdgpu` fault detection, NVML session refresh, and USB `fsync`'d `gpu_precommit_guard.json` reboot safety.
+  - **Phase 2:** `P8 Idle ↔ P0 100%` transient cliff-drop gate (`450–650 ms` sharp valleys + `1800 ms` deep P-state valleys every 3rd pulse).
+  - **Phase 3:** GDDR7 memory bandwidth-knee sweep (`+250 MHz` steps at uncapped stock Core) with **3 spaced re-probes (`900 ms` apart)** rejecting transient dips while stopping reliably on confirmed ECC-retry throttling or checksum errors.
+  - **Phase 4:** Applies `-15 MHz Core / -250 MHz Mem` safety margin, releases GPU contexts cleanly before locking combined clocks, respawns a fresh post-apply worker, runs combined steady + transient + GDDR7 soak & final Stock-vs-Tuned A/B (Core-only `-15 MHz` backoff on pure non-XID math/stretch failures), and exports schemaVersion 1 `.uvgpu.json` + `GPU_REPORT.md` to `UVDATA`.
+- **RAM-Loadable Linux GPU Runtime Pack (`gpu-runtime.sqfs`):**
+  - Build with `.\scripts\Build-UndervoltyUsb.ps1 -IncludeGpuRuntime` and update an existing USB stick non-destructively via `.\scripts\New-UndervoltyUsb.ps1 -DiskNumber <N> -UpdateBootOnly -SyncGpuRuntime`.
+  - At boot, `init` copies `UVDATA:\undervolty\gpu-runtime.sqfs` into RAM (`/run/gpu-stage`) before loop-mounting at `/opt/undervolty/gpu-runtime` (zero open FDs on `UVDATA`, preserving clean read-only USB quiesce on reboot!), loads `nvidia.ko` / `nvidia-uvm.ko` / `nvidia-modeset.ko` / `nvidia-drm.ko` + GSP firmware, creates `/dev/nvidia*` nodes, and activates NVML + CUDA + Vulkan 3D/RT automatically.
 - **USB-to-Windows `.uvgpu.json` Import Workflow:**
-  1. In the USB Phone Web UI Experimental GPU Lab, craft and save an experimental GPU profile to `UVDATA:\undervolty\profiles\<slug>.uvgpu.json` (`schemaVersion: 1`, `sourcePlatform: "UndervoltyUSB-Linux"`).
-  2. Boot into Windows with the USB stick plugged in — `Undervolty.exe` (automatic USB profile import) or `.\scripts\Import-UndervoltyUsb.ps1` imports all `*.uvgpu.json` files into `<DataRoot>\profiles\gpu\`.
-  3. Inspect, compare against live Windows `nvml.dll` capabilities, dry-run, or apply (`-Live` + elevation required; automatic stock rollback on error) via `scripts/lib/GpuTuner.ps1` (`Get-GpuCapabilities`, `Compare-GpuProfileWithHost`, `Apply-GpuUndervoltProfile`, `Reset-GpuToStock`).
+  1. Completed USB GPU Finder runs (or manual profiles crafted in the GPU Lab) save directly to `UVDATA:\undervolty\profiles\<slug>.uvgpu.json` (`schemaVersion: 1`, `sourcePlatform: "UndervoltyUSB-Linux"`).
+  2. Boot into Windows with the USB stick plugged in — `Undervolty.exe` or `.\scripts\Import-UndervoltyUsb.ps1` (supports both combined CPU+GPU and GPU-only USB sticks!) imports all `*.uvgpu.json` files into `<DataRoot>\profiles\gpu\`.
+  3. Inspect, compare, dry-run, or activate via Windows Undervolty GPU tab / Smart Auto-Pilot / `scripts/lib/GpuTuner.ps1`.
 
 ---
 
@@ -185,11 +198,13 @@ Undervolty USB includes a zero-dependency pure-Python GPU hardware lab (`usb-os/
 | Path | Purpose |
 |---|---|
 | `usb-os/kmod/undervolty_smu.c` & `undervolty_smu_uapi.h` | Ring-0 Linux kernel module (`RSMU`/`MP1` SMU, IRQ-off `APERF/MPERF/TSC` micro-stretch, `MONITORX/MWAITX` sweep, AMD SMCA `#MC` inspector) |
-| `usb-os/tools/uv-hwctl.c` | Native C hardware controller (`-Werror`), soft-landing frequency clamp, `amd_3d_vcache` + `amd-pstate-epp` tuner, native bench & cliff pulse |
+| `usb-os/tools/uv-hwctl.c` | Native C CPU hardware controller (`-Werror`), soft-landing frequency clamp, `amd_3d_vcache` + `amd-pstate-epp` tuner, native bench & cliff pulse |
+| `usb-os/tools/uv-gpustress.c` & `uv_gpu_shaders.h` | Native C multi-engine GPU stress worker (`-Werror`): CUDA PTX FP32/INT32 + sm_80+ Tensor Cores, 384 MB GDDR7 hardware-event bandwidth + FNV-1a checksum, Vulkan 1.2 headless 3D rasterizer, Vulkan RT Core BVH traversal, & Vulkan compute fallback |
 | `usb-os/app/undervolty_orchestrator.py` | Crash-resilient 8-phase AM5 discovery & validation orchestrator with USB `fsync` pre-commit markers, Phase 5/6 bisect, Progressive Deepening & Multi-BCLK V/F seeding |
-| `usb-os/app/undervolty_web.py` | Mobile-first LAN/Wi-Fi HTTP Control Center (`:8484`), `IDLE` Pre-Flight Wizard, telemetry consent/sync APIs, Experimental GPU Lab UI, & SSR BIOS Pocket Guide (`/?view=bios`), pinned to housekeeping CPU `0` |
-| `usb-os/app/undervolty_tui.py` | Live console/framebuffer Monitor TUI with Pre-Flight checklist, Unicode half-block QR codes, Wi-Fi wizard, and Reboot-to-BIOS |
+| `usb-os/app/undervolty_gpu_orchestrator.py` | Automated 5-phase GPU Undervolt Finder (`SweetSpot`/`Quiet`/`MaxFps`), out-of-process `uv-gpustress` client, XID fault recovery, Phase 3 3× dip confirmation, Phase 4 Core-only math backoff, & `.uvgpu.json` / `GPU_REPORT.md` export |
+| `usb-os/app/undervolty_web.py` | Mobile-first LAN/Wi-Fi HTTP Control Center (`:8484`), `IDLE` Pre-Flight Wizard, telemetry consent/sync APIs, GPU Undervolt Finder & Stress Lab UI, & SSR BIOS Pocket Guide (`/?view=bios`), pinned to housekeeping CPU `0` |
+| `usb-os/app/undervolty_tui.py` | Live console/framebuffer Monitor TUI with Pre-Flight checklist, GPU Undervolt Finder menu (`[G]`), Unicode half-block QR codes, Wi-Fi wizard, and Reboot-to-BIOS |
 | `usb-os/app/undervolty_qr.py` & `undervolty_transfer.py` | Pure-Python ISO/IEC 18004 QR encoder (V1–V12), exact `UV1:...` codec, `.uvprofile.json` v1 exporter, hardware-anchored Silicon Lottery leaderboard uploader, & Cloud Transfer Code uploader |
-| `usb-os/app/undervolty_gpu.py` | Pure-Python (`ctypes` + PCI sysfs) Experimental GPU Lab supporting Blackwell NVML `nvmlClockOffset_v1_t` (`0x01000018`), AMD `amdgpu` `pp_od_clk_voltage`, and `.uvgpu.json` v1 export |
+| `usb-os/app/undervolty_gpu.py` | Pure-Python (`ctypes` + PCI sysfs + `/dev/kmsg`) GPU backend: Blackwell NVML `nvmlClockOffset_v1_t` (`0x01000018`), live telemetry/apply/reset/session-refresh, AMD `amdgpu` `pp_od_clk_voltage`, Linux XID fault detector, & `.uvgpu.json` v1 export |
 | `usb-os/init/init` & `usb-os/build/build-iso.sh` | Zero-NVMe RAM-boot PID 1 init & reproducible Hybrid ISO + Dual-Partition GPT USB image builder |
 | `usb-os/tests/test_undervolty_usb.py` & `test-qemu-boot.sh` | Automated unit/integration suite & headless QEMU end-to-end boot verification |

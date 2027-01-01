@@ -9,6 +9,8 @@ OUT_DIR="${OUT_DIR:-$USB_OS_DIR/dist}"
 WORK_DIR="${WORK_DIR:-/tmp/undervolty-usb-build}"
 BUNDLE_STRESSERS=0
 INCLUDE_WIFI_FW=0
+INCLUDE_GPU_RUNTIME=0
+NVIDIA_BRANCH=""
 STRESSERS_DIR=""
 INSTALL_DEPS=0
 INSTALL_QEMU=0
@@ -17,17 +19,19 @@ KVER=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --out-dir)              OUT_DIR="$2"; shift 2 ;;
-        --work-dir)             WORK_DIR="$2"; shift 2 ;;
-        --kver)                 KVER="$2"; shift 2 ;;
-        --stressers-dir)        STRESSERS_DIR="$2"; shift 2 ;;
-        --bundle-stressers)     BUNDLE_STRESSERS=1; shift ;;
+        --out-dir)               OUT_DIR="$2"; shift 2 ;;
+        --work-dir)              WORK_DIR="$2"; shift 2 ;;
+        --kver)                  KVER="$2"; shift 2 ;;
+        --stressers-dir)         STRESSERS_DIR="$2"; shift 2 ;;
+        --bundle-stressers)      BUNDLE_STRESSERS=1; shift ;;
         --include-wifi-firmware) INCLUDE_WIFI_FW=1; shift ;;
-        --install-deps)         INSTALL_DEPS=1; shift ;;
-        --install-qemu)         INSTALL_QEMU=1; shift ;;
-        --iso-only)             BUILD_IMG=0; shift ;;
+        --include-gpu-runtime)   INCLUDE_GPU_RUNTIME=1; shift ;;
+        --nvidia-branch)         NVIDIA_BRANCH="$2"; shift 2 ;;
+        --install-deps)          INSTALL_DEPS=1; shift ;;
+        --install-qemu)          INSTALL_QEMU=1; shift ;;
+        --iso-only)              BUILD_IMG=0; shift ;;
         -h|--help)
-            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--stressers-dir DIR] [--bundle-stressers] [--include-wifi-firmware] [--install-deps] [--install-qemu] [--iso-only]"
+            echo "Usage: $0 [--out-dir DIR] [--kver VER] [--stressers-dir DIR] [--bundle-stressers] [--include-wifi-firmware] [--include-gpu-runtime] [--nvidia-branch 595] [--install-deps] [--install-qemu] [--iso-only]"
             exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -43,6 +47,9 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
     fi
     if [[ "$INSTALL_QEMU" == "1" ]]; then
         EXTRA_PKGS="$EXTRA_PKGS qemu-system-x86 ovmf"
+    fi
+    if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
+        EXTRA_PKGS="$EXTRA_PKGS squashfs-tools libvulkan1 libx11-6 libxext6"
     fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -91,11 +98,12 @@ cp -a "$USB_OS_DIR/kmod/"* "$WORK_DIR/kmod/"
 make -C "$WORK_DIR/kmod" KVER="$KVER" KDIR="/lib/modules/$KVER/build"
 modinfo "$WORK_DIR/kmod/undervolty_smu.ko" | grep -E '^(filename|version|description|vermagic):'
 
-# 2. Compile native C userspace hardware controller (uv-hwctl) with -Werror
-log "Compiling native uv-hwctl (-O2 -Wall -Wextra -Werror)..."
+# 2. Compile native C userspace hardware & GPU stress controllers (uv-hwctl + uv-gpustress) with -Werror
+log "Compiling native uv-hwctl & uv-gpustress (-O2 -Wall -Wextra -Werror)..."
 cp -a "$USB_OS_DIR/tools/"* "$WORK_DIR/tools/"
 make -C "$WORK_DIR/tools"
 "$WORK_DIR/tools/uv-hwctl" --help >/dev/null
+"$WORK_DIR/tools/uv-gpustress" --selftest >/dev/null
 
 # 3. Assemble ultra-fast RAM-resident initramfs
 ROOT="$WORK_DIR/initramfs"
@@ -108,7 +116,7 @@ mkdir -p \
 # BusyBox static + applets
 cp -a "$(command -v busybox)" "$ROOT/bin/busybox"
 chmod 0755 "$ROOT/bin/busybox"
-for app in sh ash ls cat cp mv rm mkdir rmdir ln chmod chown mount umount sync sleep grep sed awk cut tr \
+for app in sh ash ls cat cp mv rm mkdir rmdir ln chmod chown mount umount mknod losetup sync sleep grep sed awk cut tr \
            head tail sort uniq find xargs ps kill pkill pidof df du free dmesg uname hostname \
            udhcpc ifconfig ping poweroff reboot clear reset tput stty wc env which id; do
     ln -sf /bin/busybox "$ROOT/bin/$app"
@@ -136,8 +144,13 @@ if [[ -f /lib64/ld-linux-x86-64.so.2 ]]; then
     cp -L /lib64/ld-linux-x86-64.so.2 "$ROOT/lib64/ld-linux-x86-64.so.2"
 fi
 
-# Copy uv-hwctl, blkid (util-linux), fsck.fat (dosfstools), kmod (modprobe/insmod/depmod), ip, iw, wpa_supplicant, python3
+# Copy uv-hwctl, uv-gpustress, blkid (util-linux), fsck.fat (dosfstools), kmod (modprobe/insmod/depmod), ip, iw, wpa_supplicant, python3
 copy_elf_with_libs "$WORK_DIR/tools/uv-hwctl" "/usr/local/bin/uv-hwctl"
+copy_elf_with_libs "$WORK_DIR/tools/uv-gpustress" "/usr/local/bin/uv-gpustress"
+if [[ -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ]]; then
+    mkdir -p "$ROOT/usr/lib/x86_64-linux-gnu"
+    cp -nL /usr/lib/x86_64-linux-gnu/libvulkan.so.1 "$ROOT/usr/lib/x86_64-linux-gnu/libvulkan.so.1" 2>/dev/null || true
+fi
 copy_elf_with_libs "$(command -v blkid)" "/sbin/blkid"
 if command -v fsck.fat >/dev/null 2>&1; then
     copy_elf_with_libs "$(command -v fsck.fat)" "/sbin/fsck.fat"
@@ -185,6 +198,7 @@ find "$ROOT$PYSTD" -type d \( -name test -o -name tests -o -name __pycache__ \) 
 # Copy Undervolty USB Python application suite + init scripts (strip any CRLF defensively)
 cp -a "$USB_OS_DIR/app/"*.py "$ROOT/opt/undervolty/app/"
 cp -a "$USB_OS_DIR/app/undervolty_gpu.py" "$ROOT/opt/undervolty/app/undervolty_gpu.py"
+cp -a "$USB_OS_DIR/app/undervolty_gpu_orchestrator.py" "$ROOT/opt/undervolty/app/undervolty_gpu_orchestrator.py"
 sed -i 's/\r$//' "$ROOT/opt/undervolty/app/"*.py
 chmod 0755 "$ROOT/opt/undervolty/app/"*.py
 cp -a "$USB_OS_DIR/init/init" "$ROOT/init"
@@ -234,12 +248,13 @@ copy_mod_with_deps() {
     done
 }
 
-log "Copying targeted AM5, USB HID keyboard, storage, FAT, Watchdog & NIC/Wi-Fi kernel modules (excluding NVMe)..."
+log "Copying targeted AM5, USB HID keyboard, storage, FAT, DRM/TTM, Watchdog & NIC/Wi-Fi kernel modules (excluding NVMe)..."
 for m in usbhid hid-generic hid-apple hid-logitech-dj hid-logitech-hidpp \
          scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci \
          usb-storage uas virtio virtio_ring virtio_pci virtio_blk virtio_scsi \
          fat vfat nls_cp437 nls_iso8859-1 nls_utf8 exfat \
          msr cpuid k10temp amd_3d_vcache sp5100_tco \
+         video wmi ttm drm_ttm_helper i2c-algo-bit cec \
          virtio_net e1000 e1000e igc realtek r8169 atlantic r8152 \
          iwlwifi iwlmvm mt7921e mt7925e ath11k_pci ath12k rtw89_8852ce; do
     copy_mod_with_deps "$m"
@@ -397,6 +412,131 @@ cp -a "$WORK_DIR/iso/boot/.undervolty-usb-boot" "$STAGE_USB/boot/.undervolty-usb
 cp -a "$WORK_DIR/iso/boot/grub/grub.cfg" "$STAGE_USB/boot/grub/grub.cfg"
 cp -a "$WORK_DIR/kmod/undervolty_smu.ko" "$OUT_DIR/undervolty_smu.ko"
 cp -a "$WORK_DIR/tools/uv-hwctl" "$OUT_DIR/uv-hwctl"
+cp -a "$WORK_DIR/tools/uv-gpustress" "$OUT_DIR/uv-gpustress"
+
+# 5b. Optional Sidecar RAM-Loadable Linux GPU Runtime Pack (gpu-runtime.sqfs for UVDATA)
+# Keeps UVBOOT lean (<80 MB, fits 256 MB ESP) while giving full bare-metal RTX 50/40/30 NVML + CUDA PTX + Tensor + Vulkan 3D + RT!
+GPU_SQFS_BUILT=0
+if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
+    if ! command -v mksquashfs >/dev/null 2>&1; then
+        echo "ERROR: --include-gpu-runtime requires mksquashfs (install squashfs-tools)." >&2
+        exit 1
+    fi
+    if [[ -z "$NVIDIA_BRANCH" ]]; then
+        for cand_b in 595 590 580 575 570; do
+            if apt-cache show "linux-modules-nvidia-${cand_b}-open-${KVER}" >/dev/null 2>&1; then
+                NVIDIA_BRANCH="$cand_b"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$NVIDIA_BRANCH" ]]; then
+        echo "ERROR: No prebuilt linux-modules-nvidia-*-open-${KVER} package found in apt cache (run apt-get update)." >&2
+        exit 1
+    fi
+
+    log "Building RAM-loadable Linux GPU Runtime Pack (nvidia-${NVIDIA_BRANCH}-open for ${KVER})..."
+    GPU_DL="$WORK_DIR/gpu-debs"
+    GPU_EX="$WORK_DIR/gpu-extract"
+    GPU_RT="$WORK_DIR/gpu-runtime-root"
+    mkdir -p "$GPU_DL" "$GPU_EX" \
+        "$GPU_RT/lib/modules/$KVER/nvidia-open" \
+        "$GPU_RT/lib/firmware/nvidia" \
+        "$GPU_RT/lib/x86_64-linux-gnu" \
+        "$GPU_RT/share/vulkan/icd.d"
+
+    (cd "$GPU_DL" && apt-get download -qq \
+        "linux-modules-nvidia-${NVIDIA_BRANCH}-open-${KVER}" \
+        "libnvidia-compute-${NVIDIA_BRANCH}" \
+        "libnvidia-gl-${NVIDIA_BRANCH}")
+    dpkg-deb -x "$GPU_DL/linux-modules-nvidia-${NVIDIA_BRANCH}-open-${KVER}"_*.deb "$GPU_EX"
+    dpkg-deb -x "$GPU_DL/libnvidia-compute-${NVIDIA_BRANCH}"_*.deb "$GPU_EX"
+    dpkg-deb -x "$GPU_DL/libnvidia-gl-${NVIDIA_BRANCH}"_*.deb "$GPU_EX"
+
+    NV_KO_PATH="$(find "$GPU_EX/lib/modules/$KVER" -name 'nvidia.ko' -print -quit)"
+    NV_MOD_DIR="$(dirname "$NV_KO_PATH")"
+    NV_VER="$(modinfo -F version "$NV_KO_PATH" 2>/dev/null | tr -d '\r\n')"
+    if [[ -z "$NV_VER" ]]; then
+        echo "ERROR: Could not determine nvidia.ko driver version." >&2
+        exit 1
+    fi
+    log "  NVIDIA open kernel module version: $NV_VER"
+
+    # Download exact matching GSP firmware package
+    (cd "$GPU_DL" && apt-get download -qq "nvidia-firmware-${NVIDIA_BRANCH}-${NV_VER}")
+    dpkg-deb -x "$GPU_DL/nvidia-firmware-${NVIDIA_BRANCH}-${NV_VER}"_*.deb "$GPU_EX"
+
+    for kmod_name in nvidia.ko nvidia-uvm.ko nvidia-modeset.ko nvidia-drm.ko; do
+        [[ -f "$NV_MOD_DIR/$kmod_name" ]] && cp -a "$NV_MOD_DIR/$kmod_name" "$GPU_RT/lib/modules/$KVER/nvidia-open/"
+    done
+    if [[ -d "$GPU_EX/lib/firmware/nvidia/$NV_VER" ]]; then
+        mkdir -p "$GPU_RT/lib/firmware/nvidia/$NV_VER"
+        cp -a "$GPU_EX/lib/firmware/nvidia/$NV_VER/"*.bin "$GPU_RT/lib/firmware/nvidia/$NV_VER/" 2>/dev/null || true
+    fi
+
+    # Copy exact NVML + CUDA PTX JIT + Vulkan ICD + RT Core shared libraries
+    EX_LIB="$GPU_EX/usr/lib/x86_64-linux-gnu"
+    RT_LIB="$GPU_RT/lib/x86_64-linux-gnu"
+    for pat in \
+        "libnvidia-ml.so.*" "libcuda.so.*" "libnvidia-ptxjitcompiler.so.*" "libnvidia-gpucomp.so.*" \
+        "libGLX_nvidia.so.*" "libnvidia-glcore.so.*" "libnvidia-rtcore.so.*" "libnvidia-glvkspirv.so.*" \
+        "libnvidia-glsi.so.*" "libnvidia-tls.so.*" "libnvidia-cbl.so.*"; do
+        cp -a "$EX_LIB/"$pat "$RT_LIB/" 2>/dev/null || true
+    done
+    ln -sfn "libnvidia-ml.so.${NV_VER}" "$RT_LIB/libnvidia-ml.so.1"
+    ln -sfn "libcuda.so.${NV_VER}" "$RT_LIB/libcuda.so.1"
+    ln -sfn "libnvidia-ptxjitcompiler.so.${NV_VER}" "$RT_LIB/libnvidia-ptxjitcompiler.so.1"
+    ln -sfn "libGLX_nvidia.so.${NV_VER}" "$RT_LIB/libGLX_nvidia.so.0"
+
+    # Stage minimal Vulkan loader + X11 client stubs needed for dlopen(libGLX_nvidia.so.0) in headless Vulkan
+    for syslib in libvulkan.so.1 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0 libgcc_s.so.1; do
+        for cand_l in "/usr/lib/x86_64-linux-gnu/$syslib" "/lib/x86_64-linux-gnu/$syslib"; do
+            if [[ -e "$cand_l" ]]; then
+                cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
+                break
+            fi
+        done
+    done
+    if [[ ! -f "$RT_LIB/libX11.so.6" || ! -f "$RT_LIB/libXext.so.6" ]]; then
+        (cd "$GPU_DL" && apt-get download -qq libx11-6 libxext6 libxcb1 libxau6 libxdmcp6 libbsd0 libmd0 2>/dev/null || true)
+        for xdeb in "$GPU_DL"/libx*.deb "$GPU_DL"/libbsd*.deb "$GPU_DL"/libmd*.deb; do
+            [[ -f "$xdeb" ]] && dpkg-deb -x "$xdeb" "$GPU_EX" || true
+        done
+        for syslib in libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0; do
+            for cand_l in "$GPU_EX/usr/lib/x86_64-linux-gnu/$syslib" "$GPU_EX/lib/x86_64-linux-gnu/$syslib"; do
+                if [[ -e "$cand_l" ]]; then
+                    cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
+                    break
+                fi
+            done
+        done
+    fi
+
+    cat > "$GPU_RT/share/vulkan/icd.d/nvidia_icd.json" <<EOF
+{
+    "file_format_version" : "1.0.1",
+    "ICD": {
+        "library_path": "/opt/undervolty/gpu-runtime/lib/x86_64-linux-gnu/libGLX_nvidia.so.0",
+        "api_version" : "1.4.329"
+    }
+}
+EOF
+    cat > "$GPU_RT/manifest.json" <<EOF
+{
+  "schemaVersion": 1,
+  "kver": "$KVER",
+  "nvidiaBranch": "$NVIDIA_BRANCH",
+  "nvidiaDriverVersion": "$NV_VER",
+  "builtUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "components": ["nvidia-open-kmod", "gsp-firmware", "nvml", "cuda-ptx-tensor", "vulkan-3d-rt"]
+}
+EOF
+
+    mksquashfs "$GPU_RT" "$OUT_DIR/gpu-runtime.sqfs" -comp zstd -Xcompression-level 12 -noappend -quiet
+    SQFS_MB=$(du -m "$OUT_DIR/gpu-runtime.sqfs" | awk '{print $1}')
+    log "Built RAM-loadable GPU Runtime Pack: $OUT_DIR/gpu-runtime.sqfs (${SQFS_MB} MB)"
+    GPU_SQFS_BUILT=1
+fi
 
 # 6. Build Dual-Partition Raw UEFI USB Image (Partition 1: UVBOOT FAT32 EFI, Partition 2: UVDATA writable FAT32!)
 if [[ "$BUILD_IMG" == "1" ]]; then
@@ -444,6 +584,6 @@ EOF
     dd if="$P2_IMG" of="$IMG_PATH" bs=1M seek="$BOOT_MB" conv=notrunc status=none
 fi
 
-(cd "$OUT_DIR" && sha256sum undervolty-usb-x86_64.iso $( [[ "$BUILD_IMG" == "1" ]] && echo undervolty-usb-x86_64.img ) > SHA256SUMS.txt)
+(cd "$OUT_DIR" && sha256sum undervolty-usb-x86_64.iso $( [[ "$BUILD_IMG" == "1" ]] && echo undervolty-usb-x86_64.img ) $( [[ "$GPU_SQFS_BUILT" == "1" ]] && echo gpu-runtime.sqfs ) > SHA256SUMS.txt)
 log "DONE! Build artifacts in $OUT_DIR:"
-ls -lh "$OUT_DIR"/undervolty-usb-x86_64.* "$OUT_DIR"/SHA256SUMS.txt
+ls -lh "$OUT_DIR"/undervolty-usb-x86_64.* "$OUT_DIR"/SHA256SUMS.txt $( [[ "$GPU_SQFS_BUILT" == "1" ]] && echo "$OUT_DIR/gpu-runtime.sqfs" )
