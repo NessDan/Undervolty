@@ -374,24 +374,24 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       ok: true,
       experimental: true,
       gpuCount: 1,
-      gpuRuntimeMounted: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+      gpuRuntimeMounted: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
       gpuRunnerAlive: mode === 'GPU_RUNNING',
       stressCapabilities: {
-        ok: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        cudaAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        tensorCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        vulkan3dSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        rtCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
+        ok: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        cudaAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        tensorCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        vulkan3dSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        rtCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
       },
       primaryGpu: {
         pciDeviceId: '10de:2c02',
         gpuVendor: 'NVIDIA',
         gpuName: 'NVIDIA GeForce RTX 5080',
-        activeDriver: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') ? 'nvidia' : 'nouveau',
-        method: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') ? 'nvml_clock_offset_v1_locked_cap' : 'probe_only',
-        nvmlAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        liveTuningAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED',
-        explanation: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED')
+        activeDriver: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') ? 'nvidia' : 'nouveau',
+        method: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') ? 'nvml_clock_offset_v1_locked_cap' : 'probe_only',
+        nvmlAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        liveTuningAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        explanation: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED')
           ? 'Live NVIDIA NVML V/F offset & locked-clock API active via libnvidia-ml.so.1 — 5-Phase USB GPU Undervolt Finder ready.'
           : 'Detected NVIDIA GeForce RTX 5080 (10de:2c02, driver: nouveau) on lightweight RAM-boot image. Add gpu-runtime.sqfs for live tuning or export .uvgpu.json for 1-click Windows import.',
       },
@@ -409,6 +409,20 @@ function makeUsbFixtureStatus(mode, csrfToken) {
           { phaseIndex: 0, coreOffsetMhz: 0, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 315.0, tempC: 58.0, vramBandwidthGbs: 910.0 },
           { phaseIndex: 1, coreOffsetMhz: 300, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 255.0, tempC: 51.0, vramBandwidthGbs: 0.0 },
           { phaseIndex: 3, coreOffsetMhz: 0, memOffsetMhz: 3000, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 295.0, tempC: 54.0, vramBandwidthGbs: 956.9 },
+        ],
+      } : (mode === 'GPU_ABORTED' ? {
+        schemaVersion: 1,
+        status: 'ABORTED',
+        goalPreset: 'SweetSpot',
+        tuneProfile: 'Standard',
+        phaseIndex: 1,
+        totalPhases: 5,
+        currentPhase: 'Phase1_CoreVfSweep',
+        percentComplete: 35.0,
+        abortReason: 'GPU Finder terminated unexpectedly while pre-commit guard was ARMED (phase1_core_sweep: Core +330 MHz, Mem +0 MHz). Hardware reset to stock at reboot.',
+        stageLabel: 'GPU Finder terminated unexpectedly while pre-commit guard was ARMED (phase1_core_sweep: Core +330 MHz, Mem +0 MHz).',
+        steps: [
+          { phaseIndex: 0, coreOffsetMhz: 0, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 315.0, tempC: 58.0, vramBandwidthGbs: 910.0 },
         ],
       } : (mode === 'GPU_COMPLETED' ? {
         schemaVersion: 1,
@@ -428,14 +442,14 @@ function makeUsbFixtureStatus(mode, csrfToken) {
           { phaseIndex: 0, coreOffsetMhz: 0, memOffsetMhz: 0, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 315.0, tempC: 58.0, vramBandwidthGbs: 910.0 },
           { phaseIndex: 4, coreOffsetMhz: 285, memOffsetMhz: 2750, outcome: 'PASS', coreClockMhz: 2820, powerWatts: 255.1, tempC: 51.9, vramBandwidthGbs: 956.9 },
         ],
-      } : null),
+      } : null)),
       savedGpuProfiles: mode === 'GPU_COMPLETED' ? [{ filename: 'rtx-5080-sweet-spot-undervolt-285mhz.uvgpu.json' }] : [],
     },
     state: null,
     exports: {},
   };
 
-  if (mode === 'IDLE' || mode === 'LOCKDOWN' || mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED') {
+  if (mode === 'IDLE' || mode === 'LOCKDOWN' || mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') {
     return base;
   }
 
@@ -552,6 +566,12 @@ function startUsbFixtureServer(bundle) {
     if (urlObj.pathname === '/api/telemetry/consent' && req.method === 'POST') {
       res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, consent: { hasDecision: true, optedIn: true, source: 'USB_Appliance' } }));
+      return;
+    }
+    if (urlObj.pathname === '/api/gpu/status' && req.method === 'GET') {
+      const fix = makeUsbFixtureStatus(control.mode, bundle.csrfToken);
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(fix.gpuStatus));
       return;
     }
     if (urlObj.pathname === '/api/gpu/export' && req.method === 'POST') {
@@ -799,13 +819,13 @@ async function main() {
       { name: '412', w: 412, h: 915 },
       { name: '1280', w: 1280, h: 960 },
     ];
-    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'GPU_RUNNING', 'GPU_COMPLETED'];
+    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'];
 
     let checksPassed = 0;
     for (const vp of viewports) {
       await setViewport(cdp, vp.w, vp.h);
       for (const mode of modes) {
-        // Audit all 12 states at 360px & 412px, and key states (including IDLE, COMPLETED & GPU_COMPLETED) at 390px & 1280px
+        // Audit all 13 states at 360px & 412px, and key states (including IDLE, COMPLETED & GPU_COMPLETED) at 390px & 1280px
         if ((vp.name === '390' || vp.name === '1280') && !['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'GPU_COMPLETED'].includes(mode)) {
           continue;
         }
@@ -912,6 +932,16 @@ async function main() {
             if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !vis.gpuRunBoxShown || vis.gpuRunStatusText !== 'RUNNING' || !vis.gpuStageText.includes('GDDR7')) {
               failures.push(`[${mode}@${vp.name}] Live GPU Finder state check failed: ${JSON.stringify(vis)}`);
             }
+          } else if (mode === 'GPU_ABORTED') {
+            const abChk = await cdp.evalJs(`({
+              abortShown: getComputedStyle(document.getElementById('gpuAbortBox')).display !== 'none',
+              abortText: (document.getElementById('gpuAbortBox')?.textContent || '').trim(),
+              startVisible: getComputedStyle(document.getElementById('btnStartGpuFinder')).display !== 'none',
+              stressDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
+            })`);
+            if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !abChk.abortShown || !abChk.abortText.includes('+330 MHz') || !abChk.startVisible || abChk.stressDisabled) {
+              failures.push(`[${mode}@${vp.name}] Reconciled GPU_ABORTED state check failed: ${JSON.stringify({ vis, abChk })}`);
+            }
           } else if (mode === 'GPU_COMPLETED') {
             if (!vis.gpuLabShown) {
               failures.push(`[${mode}@${vp.name}] #gpuLabCard must be visible on GPU_COMPLETED`);
@@ -932,7 +962,7 @@ async function main() {
               failures.push(`[${mode}@${vp.name}] #preflightCard MUST be auto-skipped/hidden on non-IDLE state!`);
             }
           }
-          if (!['IDLE', 'COMPLETED', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode) && vis.gpuLabShown) {
+          if (!['IDLE', 'COMPLETED', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) && vis.gpuLabShown) {
             failures.push(`[${mode}@${vp.name}] #gpuLabCard MUST be hidden on non-IDLE/non-COMPLETED/non-GPU state!`);
           }
           if (mode === 'PAUSED' && !vis.standaloneAbShown) {
@@ -960,9 +990,9 @@ async function main() {
 
         // Optional screenshots for visual inspection
         if (args.screenshotsDir) {
-          if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode)) {
+          if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-360.png`));
-          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN', 'GPU_RUNNING', 'GPU_COMPLETED'].includes(mode)) {
+          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
           } else if (vp.name === '1280' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'GPU_COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));

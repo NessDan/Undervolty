@@ -28,6 +28,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,6 +41,7 @@ from undervolty_transfer import (
 
 # Empirical NVIDIA NVML constants (verified live on Blackwell RTX 5080 10DE:2C02)
 NVML_SUCCESS = 0
+NVML_ERROR_INVALID_ARGUMENT = 2
 NVML_ERROR_NOT_SUPPORTED = 3
 NVML_ERROR_NO_PERMISSION = 4
 NVML_ERROR_GPU_IS_LOST = 15
@@ -48,6 +50,7 @@ NVML_CLOCK_SM = 1
 NVML_CLOCK_MEM = 2
 NVML_PSTATE_0 = 0
 NVML_TEMPERATURE_GPU = 0
+MIN_IDLE_LOCKED_CLOCK_MHZ = 210
 
 PCI_VENDOR_NVIDIA = "10de"
 PCI_VENDOR_AMD = "1002"
@@ -742,56 +745,60 @@ class NvmlGpuBackend:
         self._lib_path = lib_path
         self._device_index = max(0, int(device_index))
         self._initialized = False
+        self._lock = threading.RLock()
 
     def load_and_init(self) -> Tuple[bool, str]:
-        if self._lib is None:
-            candidates = [self._lib_path] if self._lib_path else [
-                os.path.join(GPU_RUNTIME_MOUNT, "lib", "x86_64-linux-gnu", "libnvidia-ml.so.1"),
-                "libnvidia-ml.so.1",
-                "libnvidia-ml.so",
-                "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
-                "/usr/lib/wsl/lib/libnvidia-ml.so.1",
-            ]
-            last_err = ""
-            for cand in candidates:
-                if not cand:
-                    continue
-                if cand.startswith("/") and not os.path.exists(cand):
-                    continue
-                try:
-                    self._lib = ctypes.CDLL(cand)
-                    break
-                except OSError as exc:
-                    last_err = str(exc)
+        with self._lock:
             if self._lib is None:
-                return False, last_err or "libnvidia-ml.so.1 not present"
+                candidates = [self._lib_path] if self._lib_path else [
+                    os.path.join(GPU_RUNTIME_MOUNT, "lib", "x86_64-linux-gnu", "libnvidia-ml.so.1"),
+                    "libnvidia-ml.so.1",
+                    "libnvidia-ml.so",
+                    "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+                    "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+                ]
+                last_err = ""
+                for cand in candidates:
+                    if not cand:
+                        continue
+                    if cand.startswith("/") and not os.path.exists(cand):
+                        continue
+                    try:
+                        self._lib = ctypes.CDLL(cand)
+                        break
+                    except OSError as exc:
+                        last_err = str(exc)
+                if self._lib is None:
+                    return False, last_err or "libnvidia-ml.so.1 not present"
 
-        init_fn = getattr(self._lib, "nvmlInit_v2", None) or getattr(self._lib, "nvmlInit", None)
-        if init_fn is None:
-            return False, "nvmlInit symbol missing"
-        _configure_cfunc(init_fn, [], ctypes.c_int)
-        rc = int(init_fn())
-        if rc != NVML_SUCCESS:
-            return False, f"nvmlInit failed (rc={rc})"
-        self._initialized = True
-        return True, ""
+            init_fn = getattr(self._lib, "nvmlInit_v2", None) or getattr(self._lib, "nvmlInit", None)
+            if init_fn is None:
+                return False, "nvmlInit symbol missing"
+            _configure_cfunc(init_fn, [], ctypes.c_int)
+            rc = int(init_fn())
+            if rc != NVML_SUCCESS:
+                return False, f"nvmlInit failed (rc={rc})"
+            self._initialized = True
+            return True, ""
 
     def shutdown(self) -> None:
-        if not self._initialized or self._lib is None:
-            return
-        fn = getattr(self._lib, "nvmlShutdown", None)
-        if fn is not None:
-            try:
-                _configure_cfunc(fn, [], ctypes.c_int)
-                fn()
-            except Exception:
-                pass
-        self._initialized = False
+        with self._lock:
+            if not self._initialized or self._lib is None:
+                return
+            fn = getattr(self._lib, "nvmlShutdown", None)
+            if fn is not None:
+                try:
+                    _configure_cfunc(fn, [], ctypes.c_int)
+                    fn()
+                except Exception:
+                    pass
+            self._initialized = False
 
     def refresh_session(self) -> Tuple[bool, str]:
         """Dispose active NVML handle and re-initialize a fresh session (safe across GPU faults/Xids)."""
-        self.shutdown()
-        return self.load_and_init()
+        with self._lock:
+            self.shutdown()
+            return self.load_and_init()
 
     def _ensure_init(self) -> Tuple[bool, str]:
         if self._initialized and self._lib is not None:
@@ -908,6 +915,10 @@ class NvmlGpuBackend:
         return int(fn(handle, ctypes.c_uint(1 if enabled else 0)))
 
     def probe_device(self, index: Optional[int] = None) -> Dict[str, Any]:
+        with self._lock:
+            return self._probe_device_unlocked(index)
+
+    def _probe_device_unlocked(self, index: Optional[int] = None) -> Dict[str, Any]:
         ok_init, err_init = self._ensure_init()
         if not ok_init:
             return {"ok": False, "detected": False, "error": err_init}
@@ -1091,85 +1102,129 @@ class NvmlGpuBackend:
     def probe_capabilities(self) -> Dict[str, Any]:
         return self.probe_device(self._device_index)
 
-    def apply_settings(self, settings: Dict[str, Any], index: Optional[int] = None) -> Tuple[bool, str]:
-        ok_init, err_init = self._ensure_init()
-        if not ok_init:
-            return False, err_init
-        rc, handle = self._get_handle(index)
-        if rc != NVML_SUCCESS:
-            return False, f"NVML handle failed (rc={rc})"
-
-        # Best-effort persistence mode so clocks/offsets stick cleanly across worker respawns
-        self.set_persistence_mode(handle, True)
-
-        # 1. Power limit (if requested and supported)
-        pwr_w = settings.get("powerLimitWatts")
-        if pwr_w is not None and float(pwr_w) > 0.0:
-            caps = self.probe_device(index)
-            rng = caps.get("powerLimitRangeWatts")
-            clamped_w = float(pwr_w)
-            if isinstance(rng, (list, tuple)) and len(rng) == 2 and rng[0] and rng[1]:
-                clamped_w = max(float(rng[0]), min(float(rng[1]), clamped_w))
-            prc = self.set_power_limit_watts(handle, clamped_w)
-            if prc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
-                return False, f"nvmlDeviceSetPowerManagementLimit({clamped_w:.0f}W) failed (rc={prc})"
-
-        # 2. Core V/F clock offset
-        core_off = int(settings.get("coreClockOffsetMhz") or 0)
-        c_res = self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, core_off)
-        if not c_res.get("ok"):
-            return False, f"Core offset {core_off:+d} MHz failed ({c_res.get('api')} rc={c_res.get('rc')})"
-
-        # 3. Memory clock offset
-        mem_off = int(settings.get("memClockOffsetMhz") or 0)
-        m_res = self.set_clock_offset(handle, NVML_CLOCK_MEM, mem_off)
-        if not m_res.get("ok") and mem_off != 0:
+    def _rollback_unlocked(self, handle: ctypes.c_void_p, default_pwr_w: Optional[float] = None) -> None:
+        """Reverse safety order: ALWAYS zero Core & Mem offsets BEFORE unlocking boost ceiling!"""
+        try:
             self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, 0)
-            return False, f"Mem offset {mem_off:+d} MHz failed ({m_res.get('api')} rc={m_res.get('rc')})"
-
-        # 4. Boost ceiling lock or unlock
-        max_lock = settings.get("maxLockedClockMhz")
-        if max_lock is not None and int(max_lock) > 0:
-            lrc = self.set_locked_clocks(handle, 0, int(max_lock))
-            if lrc != NVML_SUCCESS:
-                self.reset_locked_clocks(handle)
-                self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, 0)
-                self.set_clock_offset(handle, NVML_CLOCK_MEM, 0)
-                return False, f"nvmlDeviceSetGpuLockedClocks(0, {int(max_lock)}) failed (rc={lrc})"
-        else:
+            self.set_clock_offset(handle, NVML_CLOCK_MEM, 0)
             self.reset_locked_clocks(handle)
+            if default_pwr_w and float(default_pwr_w) > 0:
+                self.set_power_limit_watts(handle, float(default_pwr_w))
+        except Exception:
+            pass
 
-        return True, ""
+    def apply_settings(self, settings: Dict[str, Any], index: Optional[int] = None) -> Tuple[bool, str]:
+        with self._lock:
+            ok_init, err_init = self._ensure_init()
+            if not ok_init:
+                return False, err_init
+            rc, handle = self._get_handle(index)
+            if rc != NVML_SUCCESS:
+                return False, f"NVML handle failed (rc={rc})"
+
+            # Best-effort persistence mode so clocks/offsets stick cleanly across worker respawns
+            self.set_persistence_mode(handle, True)
+
+            caps = self._probe_device_unlocked(index)
+            core_rng = caps.get("coreOffsetRangeMhz")
+            mem_rng = caps.get("memOffsetRangeMhz")
+            pwr_rng = caps.get("powerLimitRangeWatts")
+            def_pwr_w = caps.get("powerLimitDefaultWatts")
+
+            core_off = int(settings.get("coreClockOffsetMhz") or 0)
+            if isinstance(core_rng, (list, tuple)) and len(core_rng) == 2 and core_rng[0] is not None and core_rng[1] is not None:
+                core_off = max(int(core_rng[0]), min(int(core_rng[1]), core_off))
+
+            mem_off = int(settings.get("memClockOffsetMhz") or 0)
+            if isinstance(mem_rng, (list, tuple)) and len(mem_rng) == 2 and mem_rng[0] is not None and mem_rng[1] is not None:
+                mem_off = max(int(mem_rng[0]), min(int(mem_rng[1]), mem_off))
+
+            max_lock = settings.get("maxLockedClockMhz")
+            has_cap = (max_lock is not None and int(max_lock) > 0)
+            mutated = False
+
+            # Safety ordering (exact parity with Windows GpuNvmlNvapi.cs):
+            #   - When CAPPING (maxLockedClockMhz > 0): lock boost ceiling FIRST (keeping P8 idle at 210 MHz)
+            #     BEFORE shifting the V/F curve up, so peak boost never momentarily shoots uncapped!
+            #   - When UNCAPPING (maxLockedClockMhz is None): write Core/Mem offsets FIRST so any
+            #     prior high V/F offset is cleared BEFORE unlocking the boost ceiling!
+            if has_cap:
+                cap_mhz = max(300, int(max_lock))
+                min_mhz = min(MIN_IDLE_LOCKED_CLOCK_MHZ, cap_mhz)
+                lrc = self.set_locked_clocks(handle, min_mhz, cap_mhz)
+                if lrc == NVML_ERROR_INVALID_ARGUMENT and min_mhz > 0:
+                    lrc = self.set_locked_clocks(handle, 0, cap_mhz)
+                if lrc != NVML_SUCCESS:
+                    return False, f"nvmlDeviceSetGpuLockedClocks({min_mhz}, {cap_mhz}) failed (rc={lrc})"
+                mutated = True
+
+            # Core V/F clock offset
+            c_res = self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, core_off)
+            if not c_res.get("ok"):
+                if mutated:
+                    self._rollback_unlocked(handle, def_pwr_w)
+                return False, f"Core offset {core_off:+d} MHz failed ({c_res.get('api')} rc={c_res.get('rc')})"
+            mutated = True
+
+            # Memory clock offset
+            m_res = self.set_clock_offset(handle, NVML_CLOCK_MEM, mem_off)
+            if not m_res.get("ok") and mem_off != 0:
+                self._rollback_unlocked(handle, def_pwr_w)
+                return False, f"Mem offset {mem_off:+d} MHz failed ({m_res.get('api')} rc={m_res.get('rc')})"
+
+            # Unlock boost ceiling AFTER offsets are safely updated
+            if not has_cap:
+                lrc = self.reset_locked_clocks(handle)
+                if lrc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
+                    self._rollback_unlocked(handle, def_pwr_w)
+                    return False, f"nvmlDeviceResetGpuLockedClocks() failed (rc={lrc})"
+
+            # Power limit (if requested and supported)
+            pwr_w = settings.get("powerLimitWatts")
+            if pwr_w is not None and float(pwr_w) > 0.0:
+                clamped_w = float(pwr_w)
+                if isinstance(pwr_rng, (list, tuple)) and len(pwr_rng) == 2 and pwr_rng[0] and pwr_rng[1]:
+                    clamped_w = max(float(pwr_rng[0]), min(float(pwr_rng[1]), clamped_w))
+                prc = self.set_power_limit_watts(handle, clamped_w)
+                if prc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
+                    self._rollback_unlocked(handle, def_pwr_w)
+                    return False, f"nvmlDeviceSetPowerManagementLimit({clamped_w:.0f}W) failed (rc={prc})"
+
+            return True, ""
 
     def reset_to_stock(self, index: Optional[int] = None) -> Tuple[bool, str]:
-        ok_init, err_init = self._ensure_init()
-        if not ok_init:
-            return False, err_init
-        rc, handle = self._get_handle(index)
-        if rc != NVML_SUCCESS:
-            return False, f"NVML handle failed (rc={rc})"
+        with self._lock:
+            ok_init, err_init = self._ensure_init()
+            if not ok_init:
+                return False, err_init
+            rc, handle = self._get_handle(index)
+            if rc != NVML_SUCCESS:
+                return False, f"NVML handle failed (rc={rc})"
 
-        errs: List[str] = []
-        lrc = self.reset_locked_clocks(handle)
-        if lrc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
-            errs.append(f"resetLocked={lrc}")
-        c_res = self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, 0)
-        if not c_res.get("ok") and c_res.get("rc") != NVML_ERROR_NOT_SUPPORTED:
-            errs.append(f"core0={c_res.get('rc')}")
-        m_res = self.set_clock_offset(handle, NVML_CLOCK_MEM, 0)
-        if not m_res.get("ok") and m_res.get("rc") != NVML_ERROR_NOT_SUPPORTED:
-            errs.append(f"mem0={m_res.get('rc')}")
+            errs: List[str] = []
+            # Safety ordering on reset: ALWAYS zero Core & Mem V/F offsets BEFORE unlocking
+            # the boost ceiling so the GPU never momentarily spikes uncapped at a high +MHz offset!
+            c_res = self.set_clock_offset(handle, NVML_CLOCK_GRAPHICS, 0)
+            if not c_res.get("ok") and c_res.get("rc") != NVML_ERROR_NOT_SUPPORTED:
+                errs.append(f"core0={c_res.get('rc')}")
+            m_res = self.set_clock_offset(handle, NVML_CLOCK_MEM, 0)
+            if not m_res.get("ok") and m_res.get("rc") != NVML_ERROR_NOT_SUPPORTED:
+                errs.append(f"mem0={m_res.get('rc')}")
 
-        caps = self.probe_device(index)
-        def_w = caps.get("powerLimitDefaultWatts")
-        if def_w and float(def_w) > 0:
-            prc = self.set_power_limit_watts(handle, float(def_w))
-            if prc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
-                errs.append(f"pwrDef={prc}")
+            lrc = self.reset_locked_clocks(handle)
+            if lrc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
+                errs.append(f"resetLocked={lrc}")
 
-        if errs:
-            return False, "NVML stock reset issues: " + ", ".join(errs)
-        return True, ""
+            caps = self._probe_device_unlocked(index)
+            def_w = caps.get("powerLimitDefaultWatts")
+            if def_w and float(def_w) > 0:
+                prc = self.set_power_limit_watts(handle, float(def_w))
+                if prc not in (NVML_SUCCESS, NVML_ERROR_NOT_SUPPORTED):
+                    errs.append(f"pwrDef={prc}")
+
+            if errs:
+                return False, "NVML stock reset issues: " + ", ".join(errs)
+            return True, ""
 
     def wait_for_driver_recovery(self, timeout_sec: float = 15.0) -> Tuple[bool, str]:
         """Refresh NVML session and poll until GPU handle & telemetry respond cleanly."""
@@ -1450,6 +1505,7 @@ def probe_usb_gpu_status(
     gpustress_bin: str = DEFAULT_GPUSTRESS_BIN,
     probe_stress: bool = False,
     simulate: bool = False,
+    skip_nvml: bool = False,
 ) -> Dict[str, Any]:
     """Probe PCI GPUs, NVML / amdgpu capabilities, GPU runtime pack, and saved USB .uvgpu.json profiles."""
     pci_gpus = enumerate_pci_gpus(pci_root=pci_root)
@@ -1460,7 +1516,7 @@ def probe_usb_gpu_status(
     nvml_info: Optional[Dict[str, Any]] = None
     nvml_err = ""
     has_nvidia = any(g["gpuVendor"] == "NVIDIA" for g in pci_gpus)
-    if has_nvidia and not simulate:
+    if has_nvidia and not simulate and not skip_nvml:
         backend = NvmlGpuBackend(lib=nvml_lib, lib_path=nvml_lib_path)
         ok_init, err_init = backend.load_and_init()
         if ok_init:
@@ -1575,7 +1631,7 @@ def probe_usb_gpu_status(
     saved_list = list_saved_uvgpu_profiles(data_root) if data_root else []
     stress_caps = (
         probe_gpu_stress_capabilities(gpustress_bin=gpustress_bin, simulate=simulate)
-        if (probe_stress or simulate or (primary and primary.get("liveTuningAvailable")))
+        if (not skip_nvml and (probe_stress or simulate or (primary and primary.get("liveTuningAvailable"))))
         else {"ok": False, "binaryPresent": os.path.isfile(gpustress_bin)}
     )
     return {

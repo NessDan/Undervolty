@@ -488,8 +488,8 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
     ln -sfn "libnvidia-ptxjitcompiler.so.${NV_VER}" "$RT_LIB/libnvidia-ptxjitcompiler.so.1"
     ln -sfn "libGLX_nvidia.so.${NV_VER}" "$RT_LIB/libGLX_nvidia.so.0"
 
-    # Stage minimal Vulkan loader + X11 client stubs needed for dlopen(libGLX_nvidia.so.0) in headless Vulkan
-    for syslib in libvulkan.so.1 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0 libgcc_s.so.1; do
+    # Stage minimal Vulkan loader + X11/DRM client libs needed for dlopen(libGLX_nvidia.so.0) in headless Vulkan
+    for syslib in libvulkan.so.1 libdrm.so.2 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0 libgcc_s.so.1; do
         for cand_l in "/usr/lib/x86_64-linux-gnu/$syslib" "/lib/x86_64-linux-gnu/$syslib"; do
             if [[ -e "$cand_l" ]]; then
                 cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
@@ -497,12 +497,12 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
             fi
         done
     done
-    if [[ ! -f "$RT_LIB/libX11.so.6" || ! -f "$RT_LIB/libXext.so.6" ]]; then
-        (cd "$GPU_DL" && apt-get download -qq libx11-6 libxext6 libxcb1 libxau6 libxdmcp6 libbsd0 libmd0 2>/dev/null || true)
-        for xdeb in "$GPU_DL"/libx*.deb "$GPU_DL"/libbsd*.deb "$GPU_DL"/libmd*.deb; do
+    if [[ ! -f "$RT_LIB/libX11.so.6" || ! -f "$RT_LIB/libXext.so.6" || ! -f "$RT_LIB/libdrm.so.2" ]]; then
+        (cd "$GPU_DL" && apt-get download -qq libx11-6 libxext6 libxcb1 libxau6 libxdmcp6 libbsd0 libmd0 libdrm2 2>/dev/null || true)
+        for xdeb in "$GPU_DL"/libx*.deb "$GPU_DL"/libbsd*.deb "$GPU_DL"/libmd*.deb "$GPU_DL"/libdrm*.deb; do
             [[ -f "$xdeb" ]] && dpkg-deb -x "$xdeb" "$GPU_EX" || true
         done
-        for syslib in libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0; do
+        for syslib in libdrm.so.2 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0; do
             for cand_l in "$GPU_EX/usr/lib/x86_64-linux-gnu/$syslib" "$GPU_EX/lib/x86_64-linux-gnu/$syslib"; do
                 if [[ -e "$cand_l" ]]; then
                     cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
@@ -512,12 +512,17 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
         done
     fi
 
+    VK_API_VER="1.4.329"
+    if [[ -f "$GPU_EX/usr/share/vulkan/icd.d/nvidia_icd.json" ]]; then
+        PARSED_VK_VER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"].get("api_version",""))' "$GPU_EX/usr/share/vulkan/icd.d/nvidia_icd.json" 2>/dev/null || true)"
+        [[ -n "$PARSED_VK_VER" ]] && VK_API_VER="$PARSED_VK_VER"
+    fi
     cat > "$GPU_RT/share/vulkan/icd.d/nvidia_icd.json" <<EOF
 {
     "file_format_version" : "1.0.1",
     "ICD": {
         "library_path": "/opt/undervolty/gpu-runtime/lib/x86_64-linux-gnu/libGLX_nvidia.so.0",
-        "api_version" : "1.4.329"
+        "api_version" : "$VK_API_VER"
     }
 }
 EOF

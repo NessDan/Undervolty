@@ -244,6 +244,36 @@ def is_gpu_orchestrator_running(data_root: str) -> bool:
                 pass
 
 
+def reconcile_gpu_state(
+    data_root: str,
+    state: Optional[Dict[str, Any]],
+    gpu_alive: bool,
+) -> Optional[Dict[str, Any]]:
+    """Reconcile a persisted gpu_state.json whose process exited unexpectedly (e.g. hard GPU crash reboot)."""
+    if not isinstance(state, dict):
+        return state
+    if str(state.get("status") or "") != "RUNNING" or gpu_alive:
+        return state
+    reconciled = dict(state)
+    guard = load_gpu_precommit_guard(data_root)
+    if str(guard.get("status") or "") == "ARMED":
+        c_off = int(guard.get("coreClockOffsetMhz") or 0)
+        m_off = int(guard.get("memClockOffsetMhz") or 0)
+        g_ctx = str(guard.get("context") or "apply")
+        msg = (
+            f"GPU Finder terminated unexpectedly while pre-commit guard was ARMED "
+            f"({g_ctx}: Core {c_off:+d} MHz, Mem {m_off:+d} MHz). "
+            "Hardware reset to stock at reboot; click Reset GPU Stock or start a new run (next run will cap below crashed offset)."
+        )
+        reconciled["status"] = "ABORTED"
+        reconciled["abortReason"] = msg
+        reconciled["stageLabel"] = msg
+    else:
+        reconciled["status"] = "STOPPED"
+        reconciled["stageLabel"] = "Previous GPU Finder run is no longer active (process exited)."
+    return reconciled
+
+
 # ============================================================================
 # Stress Backends: Out-of-Process Native uv-gpustress Client + Simulator
 # ============================================================================
@@ -303,6 +333,8 @@ class OutOfProcessGpuStressClient:
         self.fma_ref_hex: str = ""
         self.vram_ref_hex: str = ""
         self.rt_ref_hex: str = ""
+        self.cuda_available: bool = False
+        self.vulkan_compute_fallback: bool = False
         self.tensor_active: bool = False
         self.rt_active: bool = False
         self.vulkan3d_active: bool = False
@@ -412,6 +444,10 @@ class OutOfProcessGpuStressClient:
             self.vram_ref_hex = str(resp["vramRefHex"])
         if resp.get("rtRefHex"):
             self.rt_ref_hex = str(resp["rtRefHex"])
+        if "cudaAvailable" in resp:
+            self.cuda_available = bool(resp["cudaAvailable"])
+        if "vulkanComputeFallback" in resp:
+            self.vulkan_compute_fallback = bool(resp["vulkanComputeFallback"])
         if "tensorActive" in resp:
             self.tensor_active = bool(resp["tensorActive"])
         if "rtCoresActive" in resp:
@@ -493,90 +529,133 @@ class OutOfProcessGpuStressClient:
         baseline_tp_per_mhz: float,
         capture_ref: bool,
         stop_fn: Optional[Callable[[], bool]] = None,
+        progress_cb: Optional[Callable[[int, int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         res = _empty_stress_result()
         if stop_fn and stop_fn():
             res["failureReason"] = "STOP_REQUESTED"
             return res
 
+        total_ms = max(1, int(duration_ms))
+        chunk_ms = 60000
         start_uptime = get_kernel_uptime_sec()
-        is_steady = duration_ms >= 2500
-        stop_ev = threading.Event()
-        tele_samples: List[Dict[str, Any]] = []
-        sampler = threading.Thread(
-            target=self._sample_telemetry_during,
-            args=(hw, stop_ev, 0.8 if is_steady else 0.0, tele_samples),
-            daemon=True,
-        )
-        sampler.start()
-        try:
-            timeout_s = max(35.0, (duration_ms / 1000.0) + 25.0)
-            ok_rpc, resp, err_rpc = self._rpc(
-                {
-                    "op": "combined",
-                    "durationMs": int(duration_ms),
-                    "baselineTpPerMhz": float(baseline_tp_per_mhz),
-                    "captureRef": bool(capture_ref),
-                },
-                timeout_sec=timeout_s,
+        is_steady = total_ms >= 2500
+
+        all_tele_samples: List[Dict[str, Any]] = []
+        weighted_gf = 0.0
+        weighted_fps = 0.0
+        weighted_rt = 0.0
+        elapsed_ms = 0
+        total_samples = 0
+        seg_idx = 0
+
+        while elapsed_ms < total_ms:
+            if stop_fn and stop_fn():
+                res["passed"] = False
+                res["failureReason"] = "STOP_REQUESTED"
+                return res
+
+            seg_ms = min(chunk_ms, total_ms - elapsed_ms)
+            stop_ev = threading.Event()
+            seg_tele: List[Dict[str, Any]] = []
+            sampler = threading.Thread(
+                target=self._sample_telemetry_during,
+                args=(hw, stop_ev, 0.8 if (is_steady and seg_idx == 0) else 0.0, seg_tele),
+                daemon=True,
             )
-        finally:
-            stop_ev.set()
-            sampler.join(timeout=2.0)
-
-        if not ok_rpc:
-            res["passed"] = False
-            res["tdrDetected"] = True
-            res["failureReason"] = err_rpc or "GPU stress worker fault"
-            return res
-
-        raw = resp.get("result") or {}
-        res.update({
-            "passed": bool(raw.get("passed")),
-            "tdrDetected": bool(raw.get("tdrDetected")),
-            "mathMismatchDetected": bool(raw.get("mathMismatchDetected")),
-            "deviceRemovedCode": int(raw.get("deviceRemovedCode") or 0),
-            "failureReason": str(raw.get("failureReason") or ""),
-            "samplesCollected": int(raw.get("samplesCollected") or 0),
-            "tensorCoresActive": bool(raw.get("tensorCoresActive")),
-            "rtCoresActive": bool(raw.get("rtCoresActive")),
-            "vulkan3dActive": bool(raw.get("vulkan3dActive")),
-            "rtMraysPerSec": float(raw.get("rtMraysPerSec") or 0.0),
-        })
-        rm = raw.get("metrics") or {}
-        res["metrics"]["computeGflops"] = round(float(rm.get("computeGflops") or 0.0), 1)
-        res["metrics"]["renderScoreFps"] = round(float(rm.get("renderScoreFps") or 0.0), 1)
-        if not tele_samples:
+            sampler.start()
             try:
-                snap = hw.probe_capabilities()
-                if isinstance(snap, dict) and snap.get("detected"):
-                    tele_samples.append(snap)
-            except Exception:
-                pass
-        self._merge_telemetry(res["metrics"], tele_samples)
+                timeout_s = max(35.0, (seg_ms / 1000.0) + 25.0)
+                ok_rpc, resp, err_rpc = self._rpc(
+                    {
+                        "op": "combined",
+                        "durationMs": int(seg_ms),
+                        "baselineTpPerMhz": float(baseline_tp_per_mhz),
+                        "captureRef": bool(capture_ref and seg_idx == 0),
+                    },
+                    timeout_sec=timeout_s,
+                )
+            finally:
+                stop_ev.set()
+                sampler.join(timeout=2.0)
 
-        # Linux kernel XID / amdgpu reset check (Linux equivalent of Display Event 4101)
-        if res["passed"]:
+            if not seg_tele:
+                try:
+                    snap = hw.probe_capabilities()
+                    if isinstance(snap, dict) and snap.get("detected"):
+                        seg_tele.append(snap)
+                except Exception:
+                    pass
+            all_tele_samples.extend(seg_tele)
+
+            if not ok_rpc:
+                res["passed"] = False
+                res["tdrDetected"] = True
+                res["failureReason"] = err_rpc or "GPU stress worker fault"
+                self._merge_telemetry(res["metrics"], all_tele_samples)
+                return res
+
+            raw = resp.get("result") or {}
+            rm = raw.get("metrics") or {}
+            seg_gf = float(rm.get("computeGflops") or 0.0)
+            seg_fps = float(rm.get("renderScoreFps") or 0.0)
+            seg_rt = float(raw.get("rtMraysPerSec") or 0.0)
+            total_samples += int(raw.get("samplesCollected") or 0)
+            elapsed_ms += seg_ms
+            weighted_gf += seg_gf * float(seg_ms)
+            weighted_fps += seg_fps * float(seg_ms)
+            weighted_rt += seg_rt * float(seg_ms)
+
+            res.update({
+                "passed": bool(raw.get("passed")),
+                "tdrDetected": bool(raw.get("tdrDetected")),
+                "mathMismatchDetected": bool(raw.get("mathMismatchDetected")),
+                "deviceRemovedCode": int(raw.get("deviceRemovedCode") or 0),
+                "failureReason": str(raw.get("failureReason") or ""),
+                "samplesCollected": total_samples,
+                "tensorCoresActive": bool(raw.get("tensorCoresActive")),
+                "rtCoresActive": bool(raw.get("rtCoresActive")),
+                "vulkan3dActive": bool(raw.get("vulkan3dActive")),
+                "rtMraysPerSec": round(weighted_rt / float(elapsed_ms), 1),
+            })
+            res["metrics"]["computeGflops"] = round(weighted_gf / float(elapsed_ms), 1)
+            res["metrics"]["renderScoreFps"] = round(weighted_fps / float(elapsed_ms), 1)
+            self._merge_telemetry(res["metrics"], all_tele_samples)
+
+            if not res["passed"]:
+                return res
+
+            # Linux kernel XID / amdgpu reset check (Linux equivalent of Display Event 4101)
             fault_hit, _fatal_bus, fault_detail = hw.check_gpu_fault_since(start_uptime)
             if fault_hit:
                 res["passed"] = False
                 res["tdrDetected"] = True
                 res["xidDetected"] = True
                 res["failureReason"] = fault_detail
+                return res
 
-        # Clock stretching detection (>10% throughput/MHz drop on steady warm windows >= 2.5s)
-        clk = int(res["metrics"]["coreClockMhz"] or 0)
-        gf = float(res["metrics"]["computeGflops"] or 0.0)
-        if clk > 0 and gf > 0.1:
-            tp_mhz = round(gf / float(clk), 4)
-            res["metrics"]["throughputPerMhz"] = tp_mhz
-            if is_steady and baseline_tp_per_mhz > 0.01:
-                drop_pct = ((baseline_tp_per_mhz - tp_mhz) / baseline_tp_per_mhz) * 100.0
-                res["metrics"]["clockStretchPct"] = round(max(0.0, drop_pct), 2)
-                if res["passed"] and drop_pct > 10.0:
-                    res["passed"] = False
-                    res["clockStretchDetected"] = True
-                    res["failureReason"] = f"Clock stretching detected ({drop_pct:.1f}% throughput/MHz drop below steady baseline)."
+            # Clock stretching detection (>10% throughput/MHz drop on steady warm windows >= 2.5s)
+            clk = int(res["metrics"]["coreClockMhz"] or 0)
+            gf = float(res["metrics"]["computeGflops"] or 0.0)
+            if clk > 0 and gf > 0.1:
+                tp_mhz = round(gf / float(clk), 4)
+                res["metrics"]["throughputPerMhz"] = tp_mhz
+                if is_steady and baseline_tp_per_mhz > 0.01:
+                    drop_pct = ((baseline_tp_per_mhz - tp_mhz) / baseline_tp_per_mhz) * 100.0
+                    res["metrics"]["clockStretchPct"] = round(max(0.0, drop_pct), 2)
+                    if drop_pct > 10.0:
+                        res["passed"] = False
+                        res["clockStretchDetected"] = True
+                        res["failureReason"] = f"Clock stretching detected ({drop_pct:.1f}% throughput/MHz drop below steady baseline)."
+                        return res
+
+            if progress_cb is not None and total_ms > chunk_ms:
+                try:
+                    progress_cb(elapsed_ms, total_ms, dict(res["metrics"]))
+                except Exception:
+                    pass
+            seg_idx += 1
+
         return res
 
     def run_transient_cliff_gate(
@@ -591,57 +670,82 @@ class OutOfProcessGpuStressClient:
             res["failureReason"] = "STOP_REQUESTED"
             return res
 
-        pulses = max(4, int(pulse_count))
+        total_pulses = max(4, int(pulse_count))
+        batch_max = 10
         start_uptime = get_kernel_uptime_sec()
-        stop_ev = threading.Event()
-        tele_samples: List[Dict[str, Any]] = []
-        sampler = threading.Thread(
-            target=self._sample_telemetry_during,
-            args=(hw, stop_ev, 0.0, tele_samples),
-            daemon=True,
-        )
-        sampler.start()
-        try:
-            timeout_s = max(45.0, pulses * 3.5 + 20.0)
-            ok_rpc, resp, err_rpc = self._rpc(
-                {"op": "transient", "pulses": pulses, "baselineTpPerMhz": float(baseline_tp_per_mhz)},
-                timeout_sec=timeout_s,
+        all_tele: List[Dict[str, Any]] = []
+        done_pulses = 0
+        weighted_gf = 0.0
+        weighted_fps = 0.0
+        weighted_rt = 0.0
+
+        while done_pulses < total_pulses:
+            if stop_fn and stop_fn():
+                res["passed"] = False
+                res["failureReason"] = "STOP_REQUESTED"
+                return res
+            batch = min(batch_max, total_pulses - done_pulses)
+            stop_ev = threading.Event()
+            seg_tele: List[Dict[str, Any]] = []
+            sampler = threading.Thread(
+                target=self._sample_telemetry_during,
+                args=(hw, stop_ev, 0.0, seg_tele),
+                daemon=True,
             )
-        finally:
-            stop_ev.set()
-            sampler.join(timeout=2.0)
+            sampler.start()
+            try:
+                timeout_s = max(45.0, batch * 3.5 + 20.0)
+                ok_rpc, resp, err_rpc = self._rpc(
+                    {"op": "transient", "pulses": batch, "baselineTpPerMhz": float(baseline_tp_per_mhz)},
+                    timeout_sec=timeout_s,
+                )
+            finally:
+                stop_ev.set()
+                sampler.join(timeout=2.0)
 
-        if not ok_rpc:
-            res["passed"] = False
-            res["tdrDetected"] = True
-            res["failureReason"] = err_rpc or "Transient cliff gate worker fault"
-            return res
+            all_tele.extend(seg_tele)
+            if not ok_rpc:
+                res["passed"] = False
+                res["tdrDetected"] = True
+                res["failureReason"] = err_rpc or "Transient cliff gate worker fault"
+                self._merge_telemetry(res["metrics"], all_tele)
+                return res
 
-        raw = resp.get("result") or {}
-        res.update({
-            "passed": bool(raw.get("passed")),
-            "tdrDetected": bool(raw.get("tdrDetected")),
-            "mathMismatchDetected": bool(raw.get("mathMismatchDetected")),
-            "deviceRemovedCode": int(raw.get("deviceRemovedCode") or 0),
-            "failureReason": str(raw.get("failureReason") or ""),
-            "samplesCollected": int(raw.get("samplesCollected") or pulses),
-            "tensorCoresActive": bool(raw.get("tensorCoresActive")),
-            "rtCoresActive": bool(raw.get("rtCoresActive")),
-            "vulkan3dActive": bool(raw.get("vulkan3dActive")),
-            "rtMraysPerSec": float(raw.get("rtMraysPerSec") or 0.0),
-        })
-        rm = raw.get("metrics") or {}
-        res["metrics"]["computeGflops"] = round(float(rm.get("computeGflops") or 0.0), 1)
-        res["metrics"]["renderScoreFps"] = round(float(rm.get("renderScoreFps") or 0.0), 1)
-        self._merge_telemetry(res["metrics"], tele_samples)
+            raw = resp.get("result") or {}
+            rm = raw.get("metrics") or {}
+            got_p = int(raw.get("samplesCollected") or batch)
+            done_pulses += batch
+            weighted_gf += float(rm.get("computeGflops") or 0.0) * float(batch)
+            weighted_fps += float(rm.get("renderScoreFps") or 0.0) * float(batch)
+            weighted_rt += float(raw.get("rtMraysPerSec") or 0.0) * float(batch)
 
-        if res["passed"]:
+            res.update({
+                "passed": bool(raw.get("passed")),
+                "tdrDetected": bool(raw.get("tdrDetected")),
+                "mathMismatchDetected": bool(raw.get("mathMismatchDetected")),
+                "deviceRemovedCode": int(raw.get("deviceRemovedCode") or 0),
+                "failureReason": str(raw.get("failureReason") or ""),
+                "samplesCollected": min(total_pulses, done_pulses if got_p >= batch else done_pulses - batch + got_p),
+                "tensorCoresActive": bool(raw.get("tensorCoresActive")),
+                "rtCoresActive": bool(raw.get("rtCoresActive")),
+                "vulkan3dActive": bool(raw.get("vulkan3dActive")),
+                "rtMraysPerSec": round(weighted_rt / float(done_pulses), 1),
+            })
+            res["metrics"]["computeGflops"] = round(weighted_gf / float(done_pulses), 1)
+            res["metrics"]["renderScoreFps"] = round(weighted_fps / float(done_pulses), 1)
+            self._merge_telemetry(res["metrics"], all_tele)
+
+            if not res["passed"]:
+                return res
+
             fault_hit, _fatal_bus, fault_detail = hw.check_gpu_fault_since(start_uptime)
             if fault_hit:
                 res["passed"] = False
                 res["tdrDetected"] = True
                 res["xidDetected"] = True
                 res["failureReason"] = fault_detail
+                return res
+
         return res
 
     def run_vram_bandwidth_check(
@@ -737,6 +841,7 @@ class SimulatedGpuStressClient:
         baseline_tp_per_mhz: float,
         capture_ref: bool,
         stop_fn: Optional[Callable[[], bool]] = None,
+        progress_cb: Optional[Callable[[int, int, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         res = _empty_stress_result()
         res["tensorCoresActive"] = True
@@ -1026,15 +1131,25 @@ class GpuUndervoltOrchestrator:
 
     def _recover_from_failure(self, phase_name: str, reason: str) -> bool:
         self._state["tdrRecoveryCount"] = int(self._state.get("tdrRecoveryCount", 0)) + 1
-        self._log_event("WARN", phase_name, f"GPU fault/XID caught ({reason}) — resetting to stock & recovering driver...")
-        self.hw.reset_to_stock()
-        clear_gpu_precommit_guard(self.data_root, f"Reset to stock during zero-reboot recovery: {reason}")
+        self._log_event("WARN", phase_name, f"GPU fault/XID caught ({reason}) — killing faulted worker, resetting to stock & recovering driver...")
+        # 1. Kill poisoned CUDA/Vulkan stress worker FIRST so faulted GPU channels tear down cleanly.
         self.stress.reset_contexts_after_fault()
+        # 2. Attempt immediate stock reset; if NVML handle is stale during XID, we retry after wait_for_driver_recovery().
+        ok_rst, err_rst = self.hw.reset_to_stock()
 
         rec_ok, rec_detail = self.hw.wait_for_driver_recovery(15.0)
         self._log_event("INFO" if rec_ok else "ERROR", phase_name, rec_detail)
         if not rec_ok:
             return False
+
+        # 3. If initial reset failed before session refresh, re-apply stock reset on the fresh NVML session.
+        if not ok_rst:
+            ok_rst, err_rst = self.hw.reset_to_stock()
+            if not ok_rst:
+                self._log_event("ERROR", phase_name, f"Post-recovery stock reset failed: {err_rst}")
+                return False
+
+        clear_gpu_precommit_guard(self.data_root, f"Reset to stock during zero-reboot recovery: {reason}")
 
         max_attempts = 1 if getattr(self.hw, "is_simulated", False) else 4
         last_err = ""
@@ -1145,10 +1260,11 @@ class GpuUndervoltOrchestrator:
             return self._abort(f"GPU stress engine initialization failed: {err_init}", "PreFlight")
 
         self._state["engines"] = {
-            "cuda": True if getattr(self.hw, "is_simulated", False) else bool(getattr(self.stress, "tensor_active", False) or caps.get("nvmlAvailable")),
+            "cuda": True if getattr(self.hw, "is_simulated", False) else bool(getattr(self.stress, "cuda_available", False)),
             "tensor": bool(getattr(self.stress, "tensor_active", getattr(self.hw, "is_simulated", False))),
             "vulkan3d": bool(getattr(self.stress, "vulkan3d_active", getattr(self.hw, "is_simulated", False))),
             "vulkanRt": bool(getattr(self.stress, "rt_active", getattr(self.hw, "is_simulated", False))),
+            "vulkanComputeFallback": bool(getattr(self.stress, "vulkan_compute_fallback", False)),
         }
 
         dur = self._get_durations()
@@ -1248,6 +1364,8 @@ class GpuUndervoltOrchestrator:
                     lowest_failed_core = min(lowest_failed_core, cand)
                     self._record_step(1, "Phase1_CoreVfSweep", cand_settings, "FAIL", f"Driver apply rejected: {err_ap}", None)
                     if not self._recover_from_failure("Phase1_CoreVfSweep", err_ap):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"GPU driver failed to recover after apply error: {err_ap}", "Phase1_CoreVfSweep")
                     step_idx += 1
                     continue
@@ -1284,6 +1402,8 @@ class GpuUndervoltOrchestrator:
                         step_res.get("metrics"),
                     )
                     if not self._recover_from_failure("Phase1_CoreVfSweep", step_res["failureReason"]):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"GPU driver did not recover after fault at +{cand} MHz.", "Phase1_CoreVfSweep")
                     step_idx += 1
 
@@ -1304,6 +1424,8 @@ class GpuUndervoltOrchestrator:
                 ok_ap, err_ap = self._commit_with_guard("phase2_transient_gate", caps, trans_settings)
                 if not ok_ap:
                     if not self._recover_from_failure("Phase2_TransientCliffGate", err_ap):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"Driver failed to recover during Phase 2 apply ({err_ap}).", "Phase2_TransientCliffGate")
                     if best_core_offset <= 0:
                         break
@@ -1335,6 +1457,8 @@ class GpuUndervoltOrchestrator:
                     trans_res.get("metrics"),
                 )
                 if not self._recover_from_failure("Phase2_TransientCliffGate", trans_res["failureReason"]):
+                    if self._is_stopped():
+                        return self._handle_user_stop()
                     return self._abort("Driver failed to recover during Phase 2 transient gate.", "Phase2_TransientCliffGate")
                 if best_core_offset <= 0:
                     break
@@ -1378,6 +1502,8 @@ class GpuUndervoltOrchestrator:
                 if not ok_ap:
                     self._record_step(3, "Phase3_Gddr7BandwidthKnee", mem_settings, "FAIL", f"Mem offset rejected: {err_ap}", None)
                     if not self._recover_from_failure("Phase3_Gddr7BandwidthKnee", err_ap):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"Driver failed to recover during Phase 3 apply ({err_ap}).", "Phase3_Gddr7BandwidthKnee")
                     break
 
@@ -1394,6 +1520,8 @@ class GpuUndervoltOrchestrator:
                         mem_res.get("metrics"),
                     )
                     if not self._recover_from_failure("Phase3_Gddr7BandwidthKnee", mem_res["failureReason"]):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"Driver failed to recover during Phase 3 GDDR7 sweep ({mem_res['failureReason']}).", "Phase3_Gddr7BandwidthKnee")
                     break
 
@@ -1424,6 +1552,8 @@ class GpuUndervoltOrchestrator:
                                 c_res.get("metrics"),
                             )
                             if not self._recover_from_failure("Phase3_Gddr7BandwidthKnee", c_res["failureReason"]):
+                                if self._is_stopped():
+                                    return self._handle_user_stop()
                                 return self._abort(f"Driver failed to recover during Phase 3 confirm ({c_res['failureReason']}).", "Phase3_Gddr7BandwidthKnee")
                             dip_hard_failed = True
                             break
@@ -1493,6 +1623,8 @@ class GpuUndervoltOrchestrator:
                                     cp_res.get("metrics"),
                                 )
                                 if not self._recover_from_failure("Phase3_Gddr7BandwidthKnee", cp_res["failureReason"]):
+                                    if self._is_stopped():
+                                        return self._handle_user_stop()
                                     return self._abort(f"Driver failed to recover during Phase 3 plateau confirm.", "Phase3_Gddr7BandwidthKnee")
                                 plat_hard_failed = True
                                 break
@@ -1579,6 +1711,8 @@ class GpuUndervoltOrchestrator:
                 if not ok_ap:
                     last_soak_failure = f"Driver apply failed: {err_ap}"
                     if not self._recover_from_failure("Phase4_CombinedSoakAndAB", err_ap):
+                        if self._is_stopped():
+                            return self._handle_user_stop()
                         return self._abort(f"Driver failed to recover during Phase 4 apply ({err_ap}).", "Phase4_CombinedSoakAndAB")
                     if final_core == 0 and final_mem == 0:
                         break
@@ -1593,6 +1727,8 @@ class GpuUndervoltOrchestrator:
                     if not ok_p4_init:
                         last_soak_failure = f"Phase 4 worker context refresh failed: {err_p4_init}"
                         if not self._recover_from_failure("Phase4_CombinedSoakAndAB", last_soak_failure):
+                            if self._is_stopped():
+                                return self._handle_user_stop()
                             return self._abort(f"Driver failed to recover during Phase 4 worker refresh ({err_p4_init}).", "Phase4_CombinedSoakAndAB")
                         if final_core == 0 and final_mem == 0:
                             break
@@ -1600,7 +1736,22 @@ class GpuUndervoltOrchestrator:
                         final_mem = max(0, final_mem - 250)
                         continue
 
-                soak_steady = self.stress.run_combined_stress(self.hw, dur["phase4SoakMs"], base_tp_per_mhz, False, self._is_stopped)
+                def _p4_progress(elap_ms: int, tot_ms: int, cur_m: Dict[str, Any]) -> None:
+                    frac = min(1.0, float(elap_ms) / max(1.0, float(tot_ms)))
+                    pct_now = 86.0 + frac * 8.0
+                    self._update_progress(
+                        4,
+                        "Phase4_CombinedSoakAndAB",
+                        pct_now,
+                        (
+                            f"Phase 4/4: Combined soak {elap_ms // 1000}s/{tot_ms // 1000}s "
+                            f"(Core +{final_core} / Mem +{final_mem} MHz · {cur_m.get('powerWatts', 0):.0f} W · {cur_m.get('tempC', 0):.0f}°C)..."
+                        ),
+                    )
+
+                soak_steady = self.stress.run_combined_stress(
+                    self.hw, dur["phase4SoakMs"], base_tp_per_mhz, False, self._is_stopped, progress_cb=_p4_progress
+                )
                 if self._is_stopped():
                     return self._handle_user_stop()
 
@@ -1714,6 +1865,8 @@ class GpuUndervoltOrchestrator:
                     failing.get("metrics"),
                 )
                 if not self._recover_from_failure("Phase4_CombinedSoakAndAB", fail_msg):
+                    if self._is_stopped():
+                        return self._handle_user_stop()
                     return self._abort("Driver failed to recover during Phase 4 soak.", "Phase4_CombinedSoakAndAB")
                 if final_core == 0 and final_mem == 0:
                     break

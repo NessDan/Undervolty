@@ -30,6 +30,7 @@ from undervolty_gpu_orchestrator import (
     clear_gpu_stop,
     is_gpu_orchestrator_running,
     load_gpu_state,
+    reconcile_gpu_state,
     request_gpu_stop,
     resolve_live_gpu_backend,
     run_standalone_gpu_stress,
@@ -265,13 +266,20 @@ def render_dashboard_frame(
             "",
         ])
 
-    gpu_st = load_gpu_state(data_root)
-    if isinstance(gpu_st, dict) and (gpu_st.get("status") == "RUNNING" or is_gpu_orchestrator_running(data_root)):
+    gpu_alive = is_gpu_orchestrator_running(data_root)
+    gpu_st = reconcile_gpu_state(data_root, load_gpu_state(data_root), gpu_alive)
+    if isinstance(gpu_st, dict) and gpu_alive:
         gp_pct = float(gpu_st.get("percentComplete") or 0.0)
         gp_pre = str(gpu_st.get("goalPreset") or "SweetSpot")
         gp_lbl = str(gpu_st.get("stageLabel") or gpu_st.get("currentPhase") or "Running 5-phase GPU Undervolt Finder...")
         lines.extend([
             f" {ANSI_BOLD}{ANSI_CYAN}⚡ GPU UNDERVOLT FINDER ({gp_pre}, {gp_pct:.0f}%): {gp_lbl}  [Press [G] for GPU menu]{ANSI_RESET}",
+            "",
+        ])
+    elif isinstance(gpu_st, dict) and gpu_st.get("status") == "ABORTED" and gpu_st.get("abortReason"):
+        gp_ab = str(gpu_st.get("abortReason") or "")
+        lines.extend([
+            f" {ANSI_BOLD}{ANSI_RED}⚠ GPU FINDER ABORTED: {gp_ab[:110]}  [Press [G] for GPU menu]{ANSI_RESET}",
             "",
         ])
 
@@ -575,6 +583,11 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                     continue
             ch = sys.stdin.read(1).lower()
             if ch == "y" and time.monotonic() < confirm_bios_until:
+                if is_gpu_orchestrator_running(data_root):
+                    request_gpu_stop(data_root)
+                    _dl = time.monotonic() + 1.5
+                    while time.monotonic() < _dl and is_gpu_orchestrator_running(data_root):
+                        time.sleep(0.1)
                 if backend:
                     backend.reset_co()
                     try:
@@ -586,6 +599,11 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                 time.sleep(2.0)
                 continue
             if ch == "y" and time.monotonic() < confirm_reboot_until:
+                if is_gpu_orchestrator_running(data_root):
+                    request_gpu_stop(data_root)
+                    _dl = time.monotonic() + 1.5
+                    while time.monotonic() < _dl and is_gpu_orchestrator_running(data_root):
+                        time.sleep(0.1)
                 if backend:
                     backend.reset_co()
                     try:
@@ -635,10 +653,14 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
             elif ch == "g":
                 if old_tty is not None:
                     termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-                gs = probe_usb_gpu_status(data_root=data_root, probe_stress=True)
-                pg = gs.get("primaryGpu")
-                gst = load_gpu_state(data_root)
                 gpu_active = is_gpu_orchestrator_running(data_root)
+                gs = probe_usb_gpu_status(
+                    data_root=data_root,
+                    probe_stress=(not gpu_active),
+                    skip_nvml=gpu_active,
+                )
+                pg = gs.get("primaryGpu")
+                gst = reconcile_gpu_state(data_root, load_gpu_state(data_root), gpu_active)
                 sys.stdout.write(ANSI_CLEAR + "=== Undervolty USB — GPU Undervolt Finder & Stress Lab ===\n\n")
                 if pg:
                     print(f"Detected GPU:   {pg.get('gpuName')} ({pg.get('pciDeviceId')})")
@@ -677,19 +699,27 @@ def run_tui(data_root: str, port: int, hwctl_bin: str, orchestrator_script: str,
                         )
                         status_msg = f"Started 5-phase GPU Undervolt Finder ({preset_g} / {prof_g})."
                 elif choice_g == "2":
-                    op_sel = input("Stress Op [1=combined 3D+CUDA+RT, 2=transient P8<->P0, 3=vram GDDR7] (default 1): ").strip()
-                    op_name = "transient" if op_sel == "2" else ("vram" if op_sel == "3" else "combined")
-                    print(f"Running GPU stress ({op_name})...")
-                    s_res = run_standalone_gpu_stress(op=op_name, duration_ms=4000, pulses=6, passes=12)
-                    if s_res.get("ok"):
-                        m = (s_res.get("result") or {}).get("metrics") or {}
-                        status_msg = f"GPU stress ({op_name}) PASS: GFLOPS={m.get('computeGflops',0):.0f}, FPS={m.get('renderScoreFps',0):.0f}, GDDR7={m.get('vramBandwidthGbs',0):.1f} GB/s."
+                    if _is_running():
+                        status_msg = "Pause active CPU run before running standalone GPU stress."
+                    elif gpu_active:
+                        status_msg = "Stop active GPU Finder before running standalone GPU stress."
                     else:
-                        err_s = (s_res.get("result") or {}).get("failureReason") or s_res.get("error") or "failed"
-                        status_msg = f"GPU stress ({op_name}) FAILED: {err_s}"
+                        op_sel = input("Stress Op [1=combined 3D+CUDA+RT, 2=transient P8<->P0, 3=vram GDDR7] (default 1): ").strip()
+                        op_name = "transient" if op_sel == "2" else ("vram" if op_sel == "3" else "combined")
+                        print(f"Running GPU stress ({op_name})...")
+                        s_res = run_standalone_gpu_stress(op=op_name, duration_ms=4000, pulses=6, passes=12)
+                        if s_res.get("ok"):
+                            m = (s_res.get("result") or {}).get("metrics") or {}
+                            status_msg = f"GPU stress ({op_name}) PASS: GFLOPS={m.get('computeGflops',0):.0f}, FPS={m.get('renderScoreFps',0):.0f}, GDDR7={m.get('vramBandwidthGbs',0):.1f} GB/s."
+                        else:
+                            err_s = (s_res.get("result") or {}).get("failureReason") or s_res.get("error") or "failed"
+                            status_msg = f"GPU stress ({op_name}) FAILED: {err_s}"
                 elif choice_g == "3":
                     if gpu_active:
                         request_gpu_stop(data_root)
+                        _dl = time.monotonic() + 2.0
+                        while time.monotonic() < _dl and is_gpu_orchestrator_running(data_root):
+                            time.sleep(0.1)
                     hw_g, _k = resolve_live_gpu_backend()
                     try:
                         ok_r, err_r = hw_g.reset_to_stock()

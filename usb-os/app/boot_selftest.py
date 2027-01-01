@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 
-from undervolty_gpu import SimulatedGpuBackend
+from undervolty_gpu import SimulatedGpuBackend, read_gpu_runtime_manifest
 from undervolty_gpu_orchestrator import GpuUndervoltOrchestrator, OutOfProcessGpuStressClient
 from undervolty_orchestrator import UndervoltyOrchestrator
 from undervolty_platform import (
@@ -256,7 +256,15 @@ def main() -> int:
     decoded = decode_uv1_transfer_code(uv1)
     assert_true(decoded["pc"] == final_state["hardware"]["physicalCores"], f"UV1 transfer code round-trip valid ({len(uv1)} chars)")
 
-    # 3b. Verify native C uv-gpustress binary + automated 5-phase GPU Undervolt Finder on UVDATA!
+    # 3b. Verify RAM-staged zstd gpu-runtime.sqfs mount when present on UVDATA!
+    if os.path.isfile(os.path.join(args.data_root, "gpu-runtime.sqfs")):
+        rt_man = read_gpu_runtime_manifest()
+        assert_true(
+            isinstance(rt_man, dict) and rt_man.get("schemaVersion") == 1,
+            f"RAM-staged zstd gpu-runtime.sqfs loop-mounted cleanly at /opt/undervolty/gpu-runtime ({json.dumps(rt_man)})",
+        )
+
+    # 3c. Verify native C uv-gpustress binary + automated 5-phase GPU Undervolt Finder on UVDATA!
     gpustress_bin = "/usr/local/bin/uv-gpustress"
     assert_true(os.path.isfile(gpustress_bin), "Native C GPU stress engine /usr/local/bin/uv-gpustress present")
     gs_st = subprocess.run([gpustress_bin, "--selftest"], capture_output=True, text=True, timeout=15, check=False)

@@ -731,11 +731,26 @@ static bool cuda_run_fma_pass(cuda_engine_t *ce, uint64_t d_out, uint32_t *host_
 #define VK_TIMEOUT 2
 #define VK_ERROR_DEVICE_LOST (-4)
 #define VK_RT_WG_SIZE   64u
-#define VK_RT_WG_COUNT  256u
-#define VK_RT_THREADS   (VK_RT_WG_SIZE * VK_RT_WG_COUNT) /* 16,384 */
+#define VK_RT_WG_COUNT_DEFAULT  256u
 #define VK_RT_RAYS_PER_THREAD 32u
-#define VK_RT_RAYS_PER_DISPATCH ((uint64_t)VK_RT_THREADS * (uint64_t)VK_RT_RAYS_PER_THREAD)
-#define VK_3D_DIM 1536u
+#define VK_3D_DIM_DEFAULT 1536u
+
+static bool uv_env_flag(const char *name) {
+    const char *v = getenv(name);
+    return (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0));
+}
+
+static uint32_t uv_vk_3d_dim(void) {
+    return uv_env_flag("UV_SMALL_WORKLOAD") ? 128u : VK_3D_DIM_DEFAULT;
+}
+
+static uint32_t uv_vk_rt_wg_count(void) {
+    return uv_env_flag("UV_SMALL_WORKLOAD") ? 4u : VK_RT_WG_COUNT_DEFAULT;
+}
+
+static uint32_t uv_vk_fma_blocks(void) {
+    return uv_env_flag("UV_SMALL_WORKLOAD") ? 16u : UV_FMA_BLOCKS;
+}
 
 typedef struct {
     int32_t sType;
@@ -1299,6 +1314,13 @@ typedef struct {
 typedef struct {
     int32_t sType;
     const void *pNext;
+    uint32_t srcAccessMask;
+    uint32_t dstAccessMask;
+} uv_VkMemoryBarrier;
+
+typedef struct {
+    int32_t sType;
+    const void *pNext;
     uint64_t renderPass;
     uint64_t framebuffer;
     uv_VkRect2D renderArea;
@@ -1359,6 +1381,7 @@ typedef void (*pfn_vkCmdBindPipeline)(void *, int32_t, uint64_t);
 typedef void (*pfn_vkCmdBindDescriptorSets)(void *, int32_t, uint64_t, uint32_t, uint32_t, const uint64_t *, uint32_t, const uint32_t *);
 typedef void (*pfn_vkCmdPushConstants)(void *, uint64_t, uint32_t, uint32_t, uint32_t, const void *);
 typedef void (*pfn_vkCmdDispatch)(void *, uint32_t, uint32_t, uint32_t);
+typedef void (*pfn_vkCmdPipelineBarrier)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const uv_VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
 typedef void (*pfn_vkCmdBeginRenderPass)(void *, const uv_VkRenderPassBeginInfo *, int32_t);
 typedef void (*pfn_vkCmdEndRenderPass)(void *);
 typedef void (*pfn_vkCmdDraw)(void *, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -1432,6 +1455,7 @@ typedef struct {
     pfn_vkCmdBindDescriptorSets vkCmdBindDescriptorSets;
     pfn_vkCmdPushConstants vkCmdPushConstants;
     pfn_vkCmdDispatch vkCmdDispatch;
+    pfn_vkCmdPipelineBarrier vkCmdPipelineBarrier;
     pfn_vkCmdBeginRenderPass vkCmdBeginRenderPass;
     pfn_vkCmdEndRenderPass vkCmdEndRenderPass;
     pfn_vkCmdDraw vkCmdDraw;
@@ -1487,7 +1511,9 @@ typedef struct {
     uint64_t fma_dsl, fma_pl, fma_sm, fma_pipe, fma_dpool, fma_ds;
     uint64_t fma_obuf, fma_omem;
     void *fma_mapped;
-    uint64_t vram_dsl, vram_pl, vram_sm, vram_pipe, vram_dpool, vram_ds_ab, vram_ds_ba;
+    uint64_t vram_dsl, vram_pl, vram_sm, vram_pipe;
+    uint32_t rt_wg_count;
+    uint32_t fma_blocks;
 } vk_engine_t;
 
 static bool vk_load_lib(vk_engine_t *vk, char *err, size_t err_sz) {
@@ -1552,6 +1578,7 @@ static bool vk_load_lib(vk_engine_t *vk, char *err, size_t err_sz) {
     LOAD_VK(vkCmdBindDescriptorSets);
     LOAD_VK(vkCmdPushConstants);
     LOAD_VK(vkCmdDispatch);
+    LOAD_VK(vkCmdPipelineBarrier);
     LOAD_VK(vkCmdBeginRenderPass);
     LOAD_VK(vkCmdEndRenderPass);
     LOAD_VK(vkCmdDraw);
@@ -1638,9 +1665,10 @@ static int32_t vk_submit_and_wait(vk_engine_t *vk, void *queue, void *cmd, uint6
     si.sType = 4;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    if (vk->shared_queue) pthread_mutex_lock(&vk->queue_lock);
+    /* Always serialize vkQueueSubmit across threads: vk_run_fma_pass and gfx3d_thread_fn both use q_gfx. */
+    pthread_mutex_lock(&vk->queue_lock);
     rc = vk->vkQueueSubmit(queue, 1, &si, fence);
-    if (vk->shared_queue) pthread_mutex_unlock(&vk->queue_lock);
+    pthread_mutex_unlock(&vk->queue_lock);
     if (rc != VK_SUCCESS) return rc;
     rc = vk->vkWaitForFences(vk->device, 1, &fence, 1, timeout_ns);
     if (rc == VK_TIMEOUT) return VK_ERROR_DEVICE_LOST;
@@ -1707,7 +1735,6 @@ static void vk_release(vk_engine_t *vk) {
         DESTROY_OBJ(vkDestroyPipelineLayout, vk->fma_pl);
         DESTROY_OBJ(vkDestroyDescriptorSetLayout, vk->fma_dsl);
 
-        DESTROY_OBJ(vkDestroyDescriptorPool, vk->vram_dpool);
         DESTROY_OBJ(vkDestroyPipeline, vk->vram_pipe);
         DESTROY_OBJ(vkDestroyShaderModule, vk->vram_sm);
         DESTROY_OBJ(vkDestroyPipelineLayout, vk->vram_pl);
@@ -1774,13 +1801,14 @@ static bool vk_init_3d_raster(vk_engine_t *vk) {
         return false;
     }
 
+    const uint32_t dim3d = uv_vk_3d_dim();
     uv_VkImageCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = 14;
     ici.imageType = 1; /* 2D */
     ici.format = 37;   /* VK_FORMAT_R8G8B8A8_UNORM */
-    ici.extent[0] = VK_3D_DIM;
-    ici.extent[1] = VK_3D_DIM;
+    ici.extent[0] = dim3d;
+    ici.extent[1] = dim3d;
     ici.extent[2] = 1;
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -1847,8 +1875,8 @@ static bool vk_init_3d_raster(vk_engine_t *vk) {
     fbci.renderPass = vk->g3d_rp;
     fbci.attachmentCount = 1;
     fbci.pAttachments = &vk->g3d_view;
-    fbci.width = VK_3D_DIM;
-    fbci.height = VK_3D_DIM;
+    fbci.width = dim3d;
+    fbci.height = dim3d;
     fbci.layers = 1;
     if (vk->vkCreateFramebuffer(vk->device, &fbci, NULL, &vk->g3d_fb) != VK_SUCCESS) return false;
 
@@ -1884,8 +1912,8 @@ static bool vk_init_3d_raster(vk_engine_t *vk) {
     ia.sType = 20;
     ia.topology = 3; /* TRIANGLE_LIST */
 
-    uv_VkViewport vp = { 0.0f, 0.0f, (float)VK_3D_DIM, (float)VK_3D_DIM, 0.0f, 1.0f };
-    uv_VkRect2D sc = { { 0, 0 }, { VK_3D_DIM, VK_3D_DIM } };
+    uv_VkViewport vp = { 0.0f, 0.0f, (float)dim3d, (float)dim3d, 0.0f, 1.0f };
+    uv_VkRect2D sc = { { 0, 0 }, { dim3d, dim3d } };
     uv_VkPipelineViewportStateCreateInfo vps;
     memset(&vps, 0, sizeof(vps));
     vps.sType = 22; vps.viewportCount = 1; vps.pViewports = &vp; vps.scissorCount = 1; vps.pScissors = &sc;
@@ -1945,8 +1973,8 @@ static bool vk_init_3d_raster(vk_engine_t *vk) {
     rpbi.sType = 43;
     rpbi.renderPass = vk->g3d_rp;
     rpbi.framebuffer = vk->g3d_fb;
-    rpbi.renderArea.extent[0] = VK_3D_DIM;
-    rpbi.renderArea.extent[1] = VK_3D_DIM;
+    rpbi.renderArea.extent[0] = dim3d;
+    rpbi.renderArea.extent[1] = dim3d;
     rpbi.clearValueCount = 1;
     rpbi.pClearValues = clear_rgba;
     vk->vkCmdBeginRenderPass(vk->g3d_cmd, &rpbi, 0);
@@ -2069,7 +2097,7 @@ static bool vk_init_rt_core(vk_engine_t *vk) {
     memset(&bgeom, 0, sizeof(bgeom));
     bgeom.sType = 1000150006; bgeom.geometryType = 0; bgeom.flags = 1;
     bgeom.geometry.triangles.sType = 1000150005;
-    bgeom.geometry.triangles.vertexFormat = 100; /* R32G32B32_SFLOAT */
+    bgeom.geometry.triangles.vertexFormat = 106; /* VK_FORMAT_R32G32B32_SFLOAT */
     bgeom.geometry.triangles.vertexData = vert_addr;
     bgeom.geometry.triangles.vertexStride = 12;
     bgeom.geometry.triangles.maxVertex = tri_count * 3u - 1u;
@@ -2081,7 +2109,7 @@ static bool vk_init_rt_core(vk_engine_t *vk) {
     uv_VkAsBuildSizesInfo bsizes;
     memset(&bsizes, 0, sizeof(bsizes));
     bsizes.sType = 1000150020;
-    vk->fnAsSizes(vk->device, 0, &bbuild, &tri_count, &bsizes);
+    vk->fnAsSizes(vk->device, 1, &bbuild, &tri_count, &bsizes); /* 1 = VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR */
 
     uint64_t bscr_buf = 0, bscr_mem = 0;
     if (!vk_create_buf(vk, bsizes.accelerationStructureSize, 0x100000u | 0x20000u, 0x01u, true, &vk->rt_bbuf, &vk->rt_bmem) ||
@@ -2148,7 +2176,7 @@ static bool vk_init_rt_core(vk_engine_t *vk) {
     uv_VkAsBuildSizesInfo tsizes;
     memset(&tsizes, 0, sizeof(tsizes));
     tsizes.sType = 1000150020;
-    vk->fnAsSizes(vk->device, 0, &tbuild, &one, &tsizes);
+    vk->fnAsSizes(vk->device, 1, &tbuild, &one, &tsizes); /* 1 = VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR */
 
     uint64_t tscr_buf = 0, tscr_mem = 0;
     if (!vk_create_buf(vk, tsizes.accelerationStructureSize, 0x100000u | 0x20000u, 0x01u, true, &vk->rt_tbuf, &vk->rt_tmem) ||
@@ -2180,7 +2208,9 @@ static bool vk_init_rt_core(vk_engine_t *vk) {
     vk->vkFreeMemory(vk->device, tscr_mem, NULL);
     if (rc != VK_SUCCESS) return false;
 
-    uint64_t out_bytes = (uint64_t)VK_RT_THREADS * 4ULL;
+    vk->rt_wg_count = uv_vk_rt_wg_count();
+    uint32_t rt_threads = vk->rt_wg_count * VK_RT_WG_SIZE;
+    uint64_t out_bytes = (uint64_t)rt_threads * 4ULL;
     if (!vk_create_buf(vk, out_bytes, 0x20u, 0x06u, false, &vk->rt_obuf, &vk->rt_omem)) return false;
     if (vk->vkMapMemory(vk->device, vk->rt_omem, 0, out_bytes, 0, &vk->rt_mapped) != VK_SUCCESS || !vk->rt_mapped) return false;
 
@@ -2210,7 +2240,7 @@ static bool vk_init_rt_core(vk_engine_t *vk) {
     if (vk->vkBeginCommandBuffer(vk->rt_cmd, &bi_reuse) != VK_SUCCESS) return false;
     vk->vkCmdBindPipeline(vk->rt_cmd, 1, vk->rt_pipe);
     vk->vkCmdBindDescriptorSets(vk->rt_cmd, 1, vk->rt_pl, 0, 1, &vk->rt_ds, 0, NULL);
-    vk->vkCmdDispatch(vk->rt_cmd, VK_RT_WG_COUNT, 1, 1);
+    vk->vkCmdDispatch(vk->rt_cmd, vk->rt_wg_count, 1, 1);
     if (vk->vkEndCommandBuffer(vk->rt_cmd) != VK_SUCCESS) return false;
 
     vk->rt_active = true;
@@ -2257,7 +2287,8 @@ static bool vk_init_compute_fallback(vk_engine_t *vk) {
     cpci.layout = vk->fma_pl; cpci.basePipelineIndex = -1;
     if (vk->vkCreateComputePipelines(vk->device, 0, 1, &cpci, NULL, &vk->fma_pipe) != VK_SUCCESS) return false;
 
-    uint64_t fma_bytes = (uint64_t)UV_FMA_BLOCKS * 4ULL;
+    vk->fma_blocks = uv_vk_fma_blocks();
+    uint64_t fma_bytes = (uint64_t)vk->fma_blocks * 4ULL;
     if (!vk_create_buf(vk, fma_bytes, 0x20u, 0x06u, false, &vk->fma_obuf, &vk->fma_omem)) return false;
     if (vk->vkMapMemory(vk->device, vk->fma_omem, 0, fma_bytes, 0, &vk->fma_mapped) != VK_SUCCESS || !vk->fma_mapped) return false;
 
@@ -2342,11 +2373,13 @@ static bool vk_init(vk_engine_t *vk, int dev_index, bool need_compute_fallback, 
     }
     vk->vkEnumeratePhysicalDevices(vk->instance, &pcnt, pdevs);
 
-    /* Prefer discrete NVIDIA (0x10DE) or discrete AMD (0x1002) ahead of iGPU/llvmpipe */
+    /* Prefer discrete NVIDIA (0x10DE) or discrete AMD (0x1002) ahead of iGPU; allow CPU/Lavapipe ONLY if UV_ALLOW_SW_VULKAN=1 */
+    const bool allow_sw = uv_env_flag("UV_ALLOW_SW_VULKAN");
+    const uint32_t max_pass = allow_sw ? 4u : 3u;
     void *target = NULL;
     int discrete_seen = 0;
     uint8_t pbuf[1024];
-    for (uint32_t pass = 0; pass < 3 && !target; pass++) {
+    for (uint32_t pass = 0; pass < max_pass && !target; pass++) {
         discrete_seen = 0;
         for (uint32_t i = 0; i < pcnt; i++) {
             memset(pbuf, 0, sizeof(pbuf));
@@ -2357,7 +2390,8 @@ static bool vk_init(vk_engine_t *vk, int dev_index, bool need_compute_fallback, 
             memcpy(&dtype, pbuf + 16, 4);
             bool match = (pass == 0) ? (vid == 0x10DEu && dtype == 2u)
                        : (pass == 1) ? (dtype == 2u && (vid == 0x10DEu || vid == 0x1002u))
-                                     : (dtype == 1u || dtype == 2u);
+                       : (pass == 2) ? (dtype == 1u || dtype == 2u)
+                                     : (dtype == 4u);
             if (match) {
                 if (discrete_seen == dev_index) {
                     target = pdevs[i];
@@ -2482,7 +2516,8 @@ static bool vk_run_fma_pass(vk_engine_t *vk, uint64_t *hash_out, double *gflops_
         *rc_out = VK_ERROR_DEVICE_LOST;
         return false;
     }
-    uint32_t pc[2] = { 8000u, UV_FMA_SEED };
+    uint32_t blocks = vk->fma_blocks ? vk->fma_blocks : UV_FMA_BLOCKS;
+    uint32_t pc[2] = { uv_env_flag("UV_SMALL_WORKLOAD") ? 20u : 8000u, UV_FMA_SEED };
     uv_VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = 42; bi.flags = 1;
@@ -2491,7 +2526,7 @@ static bool vk_run_fma_pass(vk_engine_t *vk, uint64_t *hash_out, double *gflops_
     vk->vkCmdBindPipeline(vk->cmp_cmd, 1, vk->fma_pipe);
     vk->vkCmdBindDescriptorSets(vk->cmp_cmd, 1, vk->fma_pl, 0, 1, &vk->fma_ds, 0, NULL);
     vk->vkCmdPushConstants(vk->cmp_cmd, vk->fma_pl, 0x20u, 0, sizeof(pc), pc);
-    vk->vkCmdDispatch(vk->cmp_cmd, UV_FMA_BLOCKS, 1, 1);
+    vk->vkCmdDispatch(vk->cmp_cmd, blocks, 1, 1);
     vk->vkEndCommandBuffer(vk->cmp_cmd);
 
     double t0 = monotonic_sec();
@@ -2499,9 +2534,9 @@ static bool vk_run_fma_pass(vk_engine_t *vk, uint64_t *hash_out, double *gflops_
     double dt = monotonic_sec() - t0;
     if (*rc_out != VK_SUCCESS) return false;
     if (dt < 0.00005) dt = 0.00005;
-    double total_flops = (double)UV_FMA_BLOCKS * (double)UV_FMA_THREADS * (double)pc[0] * 32.0;
+    double total_flops = (double)blocks * (double)UV_FMA_THREADS * (double)pc[0] * 32.0;
     *gflops_out = total_flops / (dt * 1e9);
-    *hash_out = fnv1a_64_u32((const uint32_t *)vk->fma_mapped, UV_FMA_BLOCKS);
+    *hash_out = fnv1a_64_u32((const uint32_t *)vk->fma_mapped, blocks);
     return true;
 }
 
@@ -2522,6 +2557,8 @@ typedef struct {
     uint64_t vram_ref;
     bool has_rt_ref;
     uint64_t rt_ref;
+    uint32_t cuda_vram_words;
+    uint32_t vk_vram_vec4;
 } worker_ctx_t;
 
 static bool stop_requested(const worker_ctx_t *w) {
@@ -2576,6 +2613,9 @@ typedef struct {
 
 static void *rt_thread_fn(void *arg) {
     rt_thread_arg_t *a = (rt_thread_arg_t *)arg;
+    const uint32_t rt_wg = a->vk->rt_wg_count ? a->vk->rt_wg_count : VK_RT_WG_COUNT_DEFAULT;
+    const uint32_t rt_threads = rt_wg * VK_RT_WG_SIZE;
+    const uint64_t rays_per_dispatch = (uint64_t)rt_threads * (uint64_t)VK_RT_RAYS_PER_THREAD;
     while (!*a->stop_flag) {
         double t0 = monotonic_sec();
         int32_t rc = vk_submit_and_wait(a->vk, a->vk->q_rt, a->vk->rt_cmd, a->vk->rt_fence, 5000000000ULL);
@@ -2585,7 +2625,7 @@ static void *rt_thread_fn(void *arg) {
             break;
         }
         if (dt < 0.00005) dt = 0.00005;
-        uint64_t h = fnv1a_64_u32((const uint32_t *)a->vk->rt_mapped, VK_RT_THREADS);
+        uint64_t h = fnv1a_64_u32((const uint32_t *)a->vk->rt_mapped, rt_threads);
         if (a->capture_ref && !a->has_ref) {
             a->ref_hash = h;
             a->has_ref = true;
@@ -2596,7 +2636,7 @@ static void *rt_thread_fn(void *arg) {
             break;
         }
         if (!a->is_steady || (monotonic_ms() - a->start_ms) >= a->warmup_ms) {
-            a->mrays_sum += ((double)VK_RT_RAYS_PER_DISPATCH / (dt * 1e6));
+            a->mrays_sum += ((double)rays_per_dispatch / (dt * 1e6));
             a->batches++;
         }
         sleep_ms(2);
@@ -2884,8 +2924,8 @@ static void run_vram_cuda(worker_ctx_t *w, int passes, bool capture_ref, stress_
     cuda_engine_t *ce = &w->cuda;
     if (ce->cuCtxSetCurrent) ce->cuCtxSetCurrent(ce->ctx);
 
-    uint32_t words = UV_VRAM_DEFAULT_WORDS; /* 192 MB per buffer */
-    if (ce->cuMemGetInfo) {
+    uint32_t words = w->cuda_vram_words ? w->cuda_vram_words : UV_VRAM_DEFAULT_WORDS; /* 192 MB per buffer */
+    if (!w->cuda_vram_words && ce->cuMemGetInfo) {
         size_t free_b = 0, total_b = 0;
         if (ce->cuMemGetInfo(&free_b, &total_b) == 0 && free_b < 640ULL * 1024ULL * 1024ULL) {
             uint64_t safe_bytes = free_b / 4ULL;
@@ -2893,6 +2933,7 @@ static void run_vram_cuda(worker_ctx_t *w, int passes, bool capture_ref, stress_
             words = (uint32_t)((safe_bytes / 4ULL) & ~3ULL);
         }
     }
+    w->cuda_vram_words = words;
     size_t bytes_per_buf = (size_t)words * 4ULL;
     const uint32_t hash_blocks = 256u, hash_threads = 256u;
     const uint32_t hash_total = hash_blocks * hash_threads;
@@ -3044,15 +3085,51 @@ cleanup:
     ce->cuMemFree(d_src);
 }
 
+static void vk_cmd_compute_barrier(vk_engine_t *vk, void *cmd) {
+    if (!vk || !vk->vkCmdPipelineBarrier) return;
+    uv_VkMemoryBarrier mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = 46;            /* VK_STRUCTURE_TYPE_MEMORY_BARRIER */
+    mb.srcAccessMask = 0x40u; /* VK_ACCESS_SHADER_WRITE_BIT */
+    mb.dstAccessMask = 0x20u; /* VK_ACCESS_SHADER_READ_BIT */
+    vk->vkCmdPipelineBarrier(cmd, 0x800u, 0x800u, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
 static void run_vram_vulkan(worker_ctx_t *w, int passes, bool capture_ref, stress_res_t *out) {
     vk_engine_t *vk = &w->vk;
     if (!vk->comp_active || !vk->vram_pipe) {
         snprintf(out->failure_reason, sizeof(out->failure_reason), "No VRAM stress backend initialized.");
         return;
     }
-    const uint32_t count_vec4 = 8u * 1024u * 1024u; /* 128 MB per buffer = 256 MB working set */
+    const bool small_wl = uv_env_flag("UV_SMALL_WORKLOAD");
+    uint32_t count_vec4 = w->vk_vram_vec4;
+    if (count_vec4 == 0u) {
+        if (small_wl) {
+            count_vec4 = 65536u; /* 1 MB per buffer for fast Lavapipe CI */
+        } else {
+            uint64_t dev_heap = 0;
+            for (uint32_t i = 0; i < vk->mem_props.memoryHeapCount; i++) {
+                if ((vk->mem_props.memoryHeaps[i].flags & 1u) != 0u &&
+                    vk->mem_props.memoryHeaps[i].size > dev_heap) {
+                    dev_heap = vk->mem_props.memoryHeaps[i].size;
+                }
+            }
+            /* Default 192 MB per buffer (384 MB working set) on >=2 GB VRAM; scale safely on smaller GPUs */
+            uint64_t target_bytes = 192ULL * 1024ULL * 1024ULL;
+            if (dev_heap > 0 && dev_heap < 2048ULL * 1024ULL * 1024ULL) {
+                uint64_t cap_b = dev_heap / 8ULL;
+                if (cap_b < 8ULL * 1024ULL * 1024ULL) cap_b = 8ULL * 1024ULL * 1024ULL;
+                if (cap_b < target_bytes) target_bytes = cap_b;
+            }
+            count_vec4 = (uint32_t)((target_bytes / 16ULL) & ~3ULL);
+        }
+        w->vk_vram_vec4 = count_vec4;
+    }
     const uint64_t buf_bytes = (uint64_t)count_vec4 * 16ULL;
-    const uint32_t hash_wg = 256u, hash_threads = 256u, hash_total = hash_wg * hash_threads;
+    const uint32_t stream_wg = small_wl ? 16u : 1024u;
+    const uint32_t hash_wg = small_wl ? 16u : 256u;
+    const uint32_t hash_threads = 256u;
+    const uint32_t hash_total = hash_wg * hash_threads;
     const uint64_t hash_bytes = (uint64_t)hash_total * 4ULL;
 
     uint64_t b_a = 0, m_a = 0, b_b = 0, m_b = 0, b_h = 0, m_h = 0, dpool = 0, ds_ab = 0, ds_ba = 0;
@@ -3107,7 +3184,7 @@ static void run_vram_vulkan(worker_ctx_t *w, int passes, bool capture_ref, stres
     vk->vkCmdBindPipeline(vk->cmp_cmd, 1, vk->vram_pipe);
     vk->vkCmdBindDescriptorSets(vk->cmp_cmd, 1, vk->vram_pl, 0, 1, &ds_ab, 0, NULL);
     vk->vkCmdPushConstants(vk->cmp_cmd, vk->vram_pl, 0x20u, 0, sizeof(pc_init), pc_init);
-    vk->vkCmdDispatch(vk->cmp_cmd, 1024u, 1, 1);
+    vk->vkCmdDispatch(vk->cmp_cmd, stream_wg, 1, 1);
     vk->vkEndCommandBuffer(vk->cmp_cmd);
     if (vk_submit_and_wait(vk, vk->q_gfx, vk->cmp_cmd, vk->cmp_fence, 8000000000ULL) != VK_SUCCESS) {
         out->tdr_detected = true;
@@ -3115,13 +3192,49 @@ static void run_vram_vulkan(worker_ctx_t *w, int passes, bool capture_ref, stres
         goto vk_clean;
     }
 
-    int sub_passes = passes * 2;
-    if (sub_passes < 24) sub_passes = 24;
-    if (sub_passes & 1) sub_passes++;
-    double burst_gbs[5] = { 0, 0, 0, 0, 0 };
     uint32_t pc_str[3] = { 1u, count_vec4, UV_VRAM_XORMASK };
 
+    /* >= 180 ms sustained warmup in even ping-pong pairs with strict COMPUTE_SHADER barriers */
+    uint64_t warm_ms = small_wl ? 10ULL : 180ULL;
+    uint64_t warm_t0 = monotonic_ms();
+    do {
+        if (stop_requested(w)) {
+            snprintf(out->failure_reason, sizeof(out->failure_reason), "STOP_REQUESTED");
+            goto vk_clean;
+        }
+        vk->vkResetCommandBuffer(vk->cmp_cmd, 0);
+        vk->vkBeginCommandBuffer(vk->cmp_cmd, &bi);
+        vk->vkCmdBindPipeline(vk->cmp_cmd, 1, vk->vram_pipe);
+        int wp_pairs = small_wl ? 1 : 4;
+        for (int wp = 0; wp < wp_pairs; wp++) {
+            vk->vkCmdBindDescriptorSets(vk->cmp_cmd, 1, vk->vram_pl, 0, 1, &ds_ab, 0, NULL);
+            vk->vkCmdPushConstants(vk->cmp_cmd, vk->vram_pl, 0x20u, 0, sizeof(pc_str), pc_str);
+            vk->vkCmdDispatch(vk->cmp_cmd, stream_wg, 1, 1);
+            vk_cmd_compute_barrier(vk, vk->cmp_cmd);
+            vk->vkCmdBindDescriptorSets(vk->cmp_cmd, 1, vk->vram_pl, 0, 1, &ds_ba, 0, NULL);
+            vk->vkCmdPushConstants(vk->cmp_cmd, vk->vram_pl, 0x20u, 0, sizeof(pc_str), pc_str);
+            vk->vkCmdDispatch(vk->cmp_cmd, stream_wg, 1, 1);
+            if (wp + 1 < wp_pairs) vk_cmd_compute_barrier(vk, vk->cmp_cmd);
+        }
+        vk->vkEndCommandBuffer(vk->cmp_cmd);
+        if (vk_submit_and_wait(vk, vk->q_gfx, vk->cmp_cmd, vk->cmp_fence, 8000000000ULL) != VK_SUCCESS) {
+            out->tdr_detected = true;
+            snprintf(out->failure_reason, sizeof(out->failure_reason), "Vulkan VRAM warmup failed.");
+            goto vk_clean;
+        }
+    } while ((monotonic_ms() - warm_t0) < warm_ms);
+
+    int min_sub = small_wl ? 4 : 48;
+    int sub_passes = passes * 2;
+    if (sub_passes < min_sub) sub_passes = min_sub;
+    if (sub_passes & 1) sub_passes++;
+    double burst_gbs[5] = { 0, 0, 0, 0, 0 };
+
     for (int b = 0; b < 5; b++) {
+        if (stop_requested(w)) {
+            snprintf(out->failure_reason, sizeof(out->failure_reason), "STOP_REQUESTED");
+            goto vk_clean;
+        }
         vk->vkResetCommandBuffer(vk->cmp_cmd, 0);
         vk->vkBeginCommandBuffer(vk->cmp_cmd, &bi);
         vk->vkCmdBindPipeline(vk->cmp_cmd, 1, vk->vram_pipe);
@@ -3129,7 +3242,10 @@ static void run_vram_vulkan(worker_ctx_t *w, int passes, bool capture_ref, stres
             uint64_t ds = ((p & 1) == 0) ? ds_ab : ds_ba;
             vk->vkCmdBindDescriptorSets(vk->cmp_cmd, 1, vk->vram_pl, 0, 1, &ds, 0, NULL);
             vk->vkCmdPushConstants(vk->cmp_cmd, vk->vram_pl, 0x20u, 0, sizeof(pc_str), pc_str);
-            vk->vkCmdDispatch(vk->cmp_cmd, 1024u, 1, 1);
+            vk->vkCmdDispatch(vk->cmp_cmd, stream_wg, 1, 1);
+            if (p + 1 < sub_passes) {
+                vk_cmd_compute_barrier(vk, vk->cmp_cmd);
+            }
         }
         vk->vkEndCommandBuffer(vk->cmp_cmd);
         double t0 = monotonic_sec();
@@ -3275,7 +3391,7 @@ static int cmd_probe(int dev_index, bool simulate) {
     w.device_index = dev_index;
 
     char cuda_err[160] = "", vk_err[160] = "";
-    bool cuda_ok = cuda_init(&w.cuda, dev_index, cuda_err, sizeof(cuda_err));
+    bool cuda_ok = uv_env_flag("UV_DISABLE_CUDA") ? false : cuda_init(&w.cuda, dev_index, cuda_err, sizeof(cuda_err));
     bool vk_ok = vk_init(&w.vk, dev_index, !cuda_ok, vk_err, sizeof(vk_err));
 
     char esc_name[256], esc_ce[256], esc_ve[256];
@@ -3421,7 +3537,7 @@ static int cmd_worker(int dev_index, int parent_pid, const char *stop_flag, bool
                 continue;
             }
             char ce[192] = "", ve[192] = "";
-            bool cuda_ok = cuda_init(&w.cuda, w.device_index, ce, sizeof(ce));
+            bool cuda_ok = uv_env_flag("UV_DISABLE_CUDA") ? false : cuda_init(&w.cuda, w.device_index, ce, sizeof(ce));
             bool vk_ok = vk_init(&w.vk, w.device_index, !cuda_ok, ve, sizeof(ve));
             bool ok = cuda_ok || (vk_ok && w.vk.comp_active);
             char comb_err[420] = "", esc_err[512] = "";

@@ -29,6 +29,7 @@ from undervolty_gpu import (
     DEFAULT_GPUSTRESS_BIN,
     export_uvgpu_profile,
     list_saved_uvgpu_profiles,
+    normalize_gpu_goal_preset,
     probe_usb_gpu_status,
 )
 from undervolty_gpu_orchestrator import (
@@ -37,6 +38,7 @@ from undervolty_gpu_orchestrator import (
     is_gpu_orchestrator_running,
     load_gpu_precommit_guard,
     load_gpu_state,
+    reconcile_gpu_state,
     request_gpu_stop,
     resolve_live_gpu_backend,
     run_standalone_gpu_stress,
@@ -110,6 +112,8 @@ class ControlCenterContext:
         self.backend = HardwareBackend(hwctl_bin=hwctl_bin) if (not simulate and os.path.exists(hwctl_bin)) else None
         self._hw_cache: Optional[Dict[str, Any]] = None
         self._gpu_cache: Optional[Dict[str, Any]] = None
+        self._gpu_stress_probed: bool = False
+        self._gpu_stress_inflight: bool = False
         self._tel_cache: Dict[str, Any] = {}
         self._tel_cache_ts: float = 0.0
         self._auto_sync_last_key: str = ""
@@ -118,24 +122,39 @@ class ControlCenterContext:
 
     def is_gpu_runner_alive(self) -> bool:
         return (
-            (self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None)
+            self._gpu_stress_inflight
+            or (self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None)
             or is_gpu_orchestrator_running(self.data_root)
         )
 
+    def _wait_for_gpu_runner_stop(self, timeout_sec: float = 2.0) -> None:
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while time.monotonic() < deadline:
+            proc_alive = self.gpu_runner_proc is not None and self.gpu_runner_proc.poll() is None
+            if not proc_alive and not is_gpu_orchestrator_running(self.data_root):
+                return
+            time.sleep(0.1)
+
     def get_gpu_status(self, force_refresh: bool = False) -> Dict[str, Any]:
-        if force_refresh or self._gpu_cache is None:
+        gpu_alive = self.is_gpu_runner_alive()
+        if (force_refresh and not gpu_alive) or self._gpu_cache is None:
+            want_stress_probe = bool(force_refresh and not gpu_alive)
             self._gpu_cache = probe_usb_gpu_status(
                 data_root=self.data_root,
                 pci_root=self.pci_root,
                 gpustress_bin=self.gpustress_bin,
-                probe_stress=force_refresh,
+                probe_stress=want_stress_probe,
+                skip_nvml=gpu_alive,
                 simulate=self.simulate,
             )
+            if want_stress_probe:
+                self._gpu_stress_probed = True
         else:
             self._gpu_cache = dict(self._gpu_cache)
             self._gpu_cache["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
-        self._gpu_cache["gpuRunnerAlive"] = self.is_gpu_runner_alive()
-        self._gpu_cache["gpuDiscoveryState"] = load_gpu_state(self.data_root)
+        self._gpu_cache["gpuRunnerAlive"] = gpu_alive
+        raw_gst = load_gpu_state(self.data_root)
+        self._gpu_cache["gpuDiscoveryState"] = reconcile_gpu_state(self.data_root, raw_gst, gpu_alive)
         self._gpu_cache["gpuPreCommitGuard"] = load_gpu_precommit_guard(self.data_root)
         return self._gpu_cache
 
@@ -418,6 +437,36 @@ class ControlCenterContext:
     def handle_action(self, body: Dict[str, Any]) -> Dict[str, Any]:
         action = str(body.get("action", "")).lower().strip()
 
+        if action == "gpu_stress":
+            op = str(body.get("op") or "combined").lower().strip()
+            if op not in ("combined", "transient", "vram", "probe"):
+                return {"ok": False, "error": "INVALID_STRESS_OP", "message": f"Unknown GPU stress op: {op}"}
+            try:
+                dur_ms = max(500, min(30000, int(body.get("durationMs") if body.get("durationMs") is not None else 4000)))
+                pulses = max(4, min(20, int(body.get("pulses") if body.get("pulses") is not None else 6)))
+                passes = max(4, min(32, int(body.get("passes") if body.get("passes") is not None else 12)))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "INVALID_PARAMETER", "message": "Invalid numeric parameter for GPU stress op."}
+            use_sim = bool(body.get("simulate", self.simulate))
+            with self.lock:
+                if (self.runner_proc is not None and self.runner_proc.poll() is None) or is_orchestrator_running(self.data_root):
+                    return {"ok": False, "error": "CPU_RUN_ACTIVE", "message": "Wait for or pause CPU tuning before running standalone GPU stress."}
+                if self.is_gpu_runner_alive():
+                    return {"ok": False, "error": "GPU_RUN_ACTIVE", "message": "Stop active GPU Finder or wait for current GPU stress op to finish."}
+                self._gpu_stress_inflight = True
+            try:
+                return run_standalone_gpu_stress(
+                    op=op,
+                    gpustress_bin=self.gpustress_bin,
+                    duration_ms=dur_ms,
+                    pulses=pulses,
+                    passes=passes,
+                    simulate=use_sim,
+                )
+            finally:
+                with self.lock:
+                    self._gpu_stress_inflight = False
+
         with self.lock:
             if action in ("pause", "abort"):
                 written = write_control_command(self.data_root, action)
@@ -527,8 +576,7 @@ class ControlCenterContext:
                     return {"ok": False, "error": "CPU_RUN_ACTIVE", "message": "Wait for or pause CPU tuning before starting GPU Undervolt Finder."}
                 if self.is_gpu_runner_alive():
                     return {"ok": False, "error": "GPU_ALREADY_RUNNING", "message": "GPU Undervolt Finder is already running."}
-                clear_gpu_stop(self.data_root)
-                preset = str(body.get("goalPreset") or body.get("preset") or "SweetSpot")
+                preset = normalize_gpu_goal_preset(body.get("goalPreset") or body.get("preset") or "SweetSpot")
                 profile = str(body.get("tuneProfile") or body.get("profile") or "Standard")
                 if profile not in ("Quick", "Standard", "Overnight", "SelfTest"):
                     profile = "Standard"
@@ -541,18 +589,21 @@ class ControlCenterContext:
                     "--preset", preset,
                     "--profile", profile,
                 ]
-                if body.get("safetyMarginCoreMhz") is not None:
-                    cmd += ["--safety-core-mhz", str(int(body["safetyMarginCoreMhz"]))]
-                if body.get("safetyMarginMemMhz") is not None:
-                    cmd += ["--safety-mem-mhz", str(int(body["safetyMarginMemMhz"]))]
-                if body.get("maxCoreSweepOffsetMhz") is not None:
-                    cmd += ["--max-core-offset", str(int(body["maxCoreSweepOffsetMhz"]))]
-                if body.get("maxMemSweepOffsetMhz") is not None:
-                    cmd += ["--max-mem-offset", str(int(body["maxMemSweepOffsetMhz"]))]
+                try:
+                    if body.get("safetyMarginCoreMhz") is not None:
+                        cmd += ["--safety-core-mhz", str(int(body["safetyMarginCoreMhz"]))]
+                    if body.get("safetyMarginMemMhz") is not None:
+                        cmd += ["--safety-mem-mhz", str(int(body["safetyMarginMemMhz"]))]
+                    if body.get("maxCoreSweepOffsetMhz") is not None:
+                        cmd += ["--max-core-offset", str(int(body["maxCoreSweepOffsetMhz"]))]
+                    if body.get("maxMemSweepOffsetMhz") is not None:
+                        cmd += ["--max-mem-offset", str(int(body["maxMemSweepOffsetMhz"]))]
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "INVALID_PARAMETER", "message": "Invalid numeric parameter for GPU Finder."}
                 if use_sim:
                     cmd.append("--simulate")
+                clear_gpu_stop(self.data_root)
                 self.gpu_runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self._gpu_cache = None
                 return {
                     "ok": True,
                     "action": "gpu_start",
@@ -569,6 +620,7 @@ class ControlCenterContext:
             if action == "gpu_reset":
                 if self.is_gpu_runner_alive():
                     request_gpu_stop(self.data_root)
+                    self._wait_for_gpu_runner_stop(2.0)
                 hw_g, kind_g = resolve_live_gpu_backend(simulate=self.simulate)
                 try:
                     ok_r, err_r = hw_g.reset_to_stock()
@@ -579,7 +631,9 @@ class ControlCenterContext:
                         except Exception:
                             pass
                 clear_gpu_precommit_guard(self.data_root, "Manual GPU reset to stock from Phone Web UI.")
-                self._gpu_cache = None
+                if not self.is_gpu_runner_alive():
+                    self._gpu_cache = None
+                    self._gpu_stress_probed = False
                 return {
                     "ok": ok_r,
                     "action": "gpu_reset",
@@ -587,25 +641,6 @@ class ControlCenterContext:
                     "message": "GPU safely reset to stock (0 / 0, unlocked clocks)." if ok_r else f"GPU stock reset failed: {err_r}",
                     "error": err_r,
                 }
-
-            if action == "gpu_stress":
-                if self.is_gpu_runner_alive():
-                    return {"ok": False, "error": "GPU_RUN_ACTIVE", "message": "Stop active GPU Finder before running standalone GPU stress."}
-                op = str(body.get("op") or "combined").lower().strip()
-                if op not in ("combined", "transient", "vram", "probe"):
-                    return {"ok": False, "error": "INVALID_STRESS_OP", "message": f"Unknown GPU stress op: {op}"}
-                dur_ms = max(500, min(30000, int(body.get("durationMs") or 4000)))
-                pulses = max(4, min(20, int(body.get("pulses") or 6)))
-                passes = max(4, min(32, int(body.get("passes") or 12)))
-                use_sim = bool(body.get("simulate", self.simulate))
-                return run_standalone_gpu_stress(
-                    op=op,
-                    gpustress_bin=self.gpustress_bin,
-                    duration_ms=dur_ms,
-                    pulses=pulses,
-                    passes=passes,
-                    simulate=use_sim,
-                )
 
             if action == "upload_cloud":
                 st = self.read_state()
@@ -620,6 +655,9 @@ class ControlCenterContext:
                 return res
 
             if action == "reboot_bios":
+                if self.is_gpu_runner_alive():
+                    request_gpu_stop(self.data_root)
+                    self._wait_for_gpu_runner_stop(1.5)
                 if self.backend:
                     self.backend.reset_co()
                     try:
@@ -629,6 +667,9 @@ class ControlCenterContext:
                 return reboot_to_uefi_bios(dry_run=bool(body.get("dryRun", self.simulate)))
 
             if action == "reboot_system":
+                if self.is_gpu_runner_alive():
+                    request_gpu_stop(self.data_root)
+                    self._wait_for_gpu_runner_stop(1.5)
                 if self.backend:
                     self.backend.reset_co()
                     try:
@@ -1015,6 +1056,8 @@ let wasBenchAbActive = false;
 let lastRunnerAlive = false;
 let autoFastPollBusy = false;
 let gpuLabExpanded = false;
+let gpuLabUserToggled = false;
+let gpuLabProbedOnce = false;
 let lastPreflightHash = '';
 let lastSeedListHash = '';
 function renderPreflightWizard(d) {{
@@ -1207,11 +1250,16 @@ function renderSeedSelector(d) {{
   if (prevVal) sel.value = prevVal;
 }}
 function toggleGpuLab() {{
+  gpuLabUserToggled = true;
   gpuLabExpanded = !gpuLabExpanded;
   const body = document.getElementById('gpuLabBody');
   const btn = document.getElementById('btnToggleGpuLab');
   if (body) body.style.display = gpuLabExpanded ? 'block' : 'none';
   if (btn) btn.textContent = gpuLabExpanded ? 'Hide Lab' : 'Open Lab';
+  if (gpuLabExpanded && !gpuLabProbedOnce) {{
+    gpuLabProbedOnce = true;
+    fetch('/api/gpu/status', {{cache:'no-store'}}).then(() => poll()).catch(() => {{}});
+  }}
 }}
 function renderGpuLab(d) {{
   const card = document.getElementById('gpuLabCard');
@@ -1222,7 +1270,8 @@ function renderGpuLab(d) {{
   const bab = d.benchAb || null;
   const gs = d.gpuStatus || {{}};
   const gst = gs.gpuDiscoveryState || null;
-  const gpuAlive = Boolean(gs.gpuRunnerAlive || (gst && gst.status === 'RUNNING'));
+  const gpuAlive = Boolean(gs.gpuRunnerAlive);
+  const gpuAborted = Boolean(gst && gst.status === 'ABORTED');
   const ld = String(d.kernelLockdown || 'none').toLowerCase();
   const ldBlocked = (ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent;
   const allowedState = (gpuAlive || stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false;
@@ -1231,7 +1280,7 @@ function renderGpuLab(d) {{
     return;
   }}
   card.style.display = 'block';
-  if (gpuAlive && !gpuLabExpanded) {{
+  if ((gpuAlive || gpuAborted) && !gpuLabExpanded && !gpuLabUserToggled) {{
     gpuLabExpanded = true;
     const body = document.getElementById('gpuLabBody');
     const btn = document.getElementById('btnToggleGpuLab');
@@ -1271,6 +1320,7 @@ function renderGpuLab(d) {{
     addBadge(gs.gpuRuntimeMounted ? 'GPU Runtime: RAM' : 'GPU Runtime: Absent', Boolean(gs.gpuRuntimeMounted));
     if (primary && primary.nvmlAvailable) addBadge('NVML v1', true);
     if (sc.cudaAvailable) addBadge(sc.tensorCoresSupported ? 'CUDA + Tensor' : 'CUDA PTX', true);
+    if (sc.vulkanComputeFallback && !sc.cudaAvailable) addBadge('Vulkan Compute', true);
     if (sc.vulkan3dSupported) addBadge('Vulkan 3D', true);
     if (sc.rtCoresSupported) addBadge('Vulkan RT', true);
     badgesEl.replaceChildren(bFrag);
@@ -2308,7 +2358,11 @@ def make_handler(ctx: ControlCenterContext):
                 return
 
             if parsed.path == "/api/gpu/status":
-                payload = json.dumps(ctx.get_gpu_status(force_refresh=True)).encode("utf-8")
+                want_refresh = (qs.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
+                do_refresh = (not ctx.is_gpu_runner_alive()) and (
+                    ctx._gpu_cache is None or (not ctx._gpu_stress_probed) or want_refresh
+                )
+                payload = json.dumps(ctx.get_gpu_status(force_refresh=do_refresh)).encode("utf-8")
                 self._send(200, "application/json; charset=utf-8", payload)
                 return
 

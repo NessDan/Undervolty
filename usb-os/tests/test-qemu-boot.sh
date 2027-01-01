@@ -57,9 +57,22 @@ printf 'WINDOWS_NTFS_SENTINEL_DO_NOT_TOUCH_2026' | dd of="$DUMMY_NVME" bs=1 seek
 NVME_SHA_BEFORE="$(sha256sum "$DUMMY_NVME" | awk '{print $1}')"
 
 # 2. Create writable FAT32 UVDATA virtual USB disk (64M avoids FAT32 cluster warning)
+#    and seed a tiny zstd-compressed gpu-runtime.sqfs so QEMU exercises the REAL RAM-staging
+#    + loop squashfs mount + zero-busy-FD umount /mnt/usb codepath inside Linux 7.0!
 UVDATA_DISK="$WORK/uvdata_usb.fat"
 truncate -s 64M "$UVDATA_DISK"
 mkfs.fat -F 32 -n "UVDATA" "$UVDATA_DISK" >/dev/null
+if command -v mksquashfs >/dev/null 2>&1; then
+    SQ_TEST_DIR="$WORK/gpu-rt-test"
+    mkdir -p "$SQ_TEST_DIR/share/vulkan/icd.d"
+    cat > "$SQ_TEST_DIR/manifest.json" <<'SQEOF'
+{"schemaVersion": 1, "testPack": true, "components": ["zstd-squashfs-ram-stage-verify"]}
+SQEOF
+    mksquashfs "$SQ_TEST_DIR" "$WORK/gpu-runtime-test.sqfs" -comp zstd -noappend -quiet
+    mmd -i "$UVDATA_DISK" ::/undervolty
+    mcopy -i "$UVDATA_DISK" "$WORK/gpu-runtime-test.sqfs" ::/undervolty/gpu-runtime.sqfs
+    echo "[qemu-test] Seeded tiny zstd gpu-runtime.sqfs on virtual UVDATA to verify live Linux 7.0 loop-squashfs RAM staging"
+fi
 
 # 3. Boot inside headless qemu-system-x86_64 (using direct kernel/initrd from the built ISO stage
 #    so serial autotest runs deterministically, PLUS verify UEFI OVMF boot of the ISO/IMG structure!)
@@ -94,10 +107,20 @@ timeout 300 qemu-system-x86_64 \
     -device virtio-net-pci,netdev=net0 \
     </dev/null | tee "$SERIAL_LOG"
 
-# 4. Verify in-VM test marker
+# 4. Verify in-VM test marker + clean /mnt/usb unmount (0 busy FDs even after gpu-runtime.sqfs RAM staging!)
 if ! grep -q "UNDERVOLTY_QEMU_SELFTEST_PASS" "$SERIAL_LOG"; then
     echo "[qemu-test] FAIL: UNDERVOLTY_QEMU_SELFTEST_PASS marker not found in serial log!" >&2
     exit 1
+fi
+if ! grep -q "Cleanly unmounted /mnt/usb (0 busy FDs)" "$SERIAL_LOG"; then
+    echo "[qemu-test] FAIL: /mnt/usb failed to cleanly unmount at shutdown (open FD held on UVDATA)!" >&2
+    exit 1
+fi
+if command -v mksquashfs >/dev/null 2>&1; then
+    if ! grep -q "RAM-staged zstd gpu-runtime.sqfs loop-mounted cleanly" "$SERIAL_LOG"; then
+        echo "[qemu-test] FAIL: gpu-runtime.sqfs RAM-staging / loop-squashfs mount did not pass in QEMU!" >&2
+        exit 1
+    fi
 fi
 
 # 5. Verify dummy Windows NVMe SSD is 100% byte-for-byte untouched!

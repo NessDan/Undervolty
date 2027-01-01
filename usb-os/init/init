@@ -200,12 +200,17 @@ if [ -f "$DATA_ROOT/gpu-runtime.sqfs" ]; then
 elif [ -f "/opt/undervolty/gpu-runtime.sqfs" ]; then
     GPU_SQFS_SRC="/opt/undervolty/gpu-runtime.sqfs"
 fi
-if [ -n "$GPU_SQFS_SRC" ] && [ "$SIM_MODE" = "0" ]; then
+if [ -n "$GPU_SQFS_SRC" ]; then
+    SQFS_KB=$(busybox du -k "$GPU_SQFS_SRC" 2>/dev/null | awk '{print $1}')
+    SQFS_KB=${SQFS_KB:-0}
+    REQ_MEM_KB=$(( SQFS_KB * 2 + 524288 ))
+    TMPFS_MB=$(( SQFS_KB / 1024 + 64 ))
+    [ "$TMPFS_MB" -lt 64 ] && TMPFS_MB=64
     MEM_TOTAL_KB=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
-    if [ "${MEM_TOTAL_KB:-0}" -ge 3072000 ] 2>/dev/null; then
-        echo "[init] Staging GPU Runtime Pack into RAM ($GPU_SQFS_SRC)..."
+    if [ "${MEM_TOTAL_KB:-0}" -ge "$REQ_MEM_KB" ] 2>/dev/null; then
+        echo "[init] Staging GPU Runtime Pack into RAM ($GPU_SQFS_SRC, tmpfs=${TMPFS_MB}M)..."
         busybox mkdir -p /run/gpu-stage /opt/undervolty/gpu-runtime /lib/firmware
-        if busybox mount -t tmpfs -o size=512M tmpfs /run/gpu-stage 2>/dev/null && \
+        if busybox mount -t tmpfs -o "size=${TMPFS_MB}M" tmpfs /run/gpu-stage 2>/dev/null && \
            busybox cp "$GPU_SQFS_SRC" /run/gpu-stage/gpu-runtime.sqfs 2>/dev/null && \
            busybox mount -t squashfs -o loop,ro /run/gpu-stage/gpu-runtime.sqfs /opt/undervolty/gpu-runtime 2>/tmp/uv_gpu_mount.err; then
             if [ -d /opt/undervolty/gpu-runtime/lib/firmware/nvidia ]; then
@@ -225,7 +230,7 @@ if [ -n "$GPU_SQFS_SRC" ] && [ "$SIM_MODE" = "0" ]; then
             fi
             echo "[init] Mounted RAM GPU Runtime Pack at /opt/undervolty/gpu-runtime"
 
-            # Load nvidia-open kernel modules only if a discrete NVIDIA PCI GPU (0x10de) is present
+            # Load nvidia-open kernel modules only on real hardware (SIM_MODE=0) when NVIDIA PCI GPU (0x10de) is present
             HAS_NVIDIA_PCI=0
             for vfile in /sys/bus/pci/devices/*/vendor; do
                 [ -r "$vfile" ] || continue
@@ -236,15 +241,20 @@ if [ -n "$GPU_SQFS_SRC" ] && [ "$SIM_MODE" = "0" ]; then
                 fi
             done
             NV_MOD_DIR="/opt/undervolty/gpu-runtime/lib/modules/$KVER/nvidia-open"
-            if [ "$HAS_NVIDIA_PCI" = "1" ] && [ -f "$NV_MOD_DIR/nvidia.ko" ]; then
-                echo "[init] Loading NVIDIA open kernel modules (nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm)..."
+            if [ "$SIM_MODE" = "0" ] && [ "$HAS_NVIDIA_PCI" = "1" ] && [ -f "$NV_MOD_DIR/nvidia.ko" ]; then
+                echo "[init] Loading NVIDIA open kernel modules (nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm modeset=0 fbdev=0)..."
                 load_mod video
                 load_mod drm_ttm_helper
                 insmod "$NV_MOD_DIR/nvidia.ko" NVreg_PreserveVideoMemoryAllocations=0 2>/tmp/uv_nv_mod.err || true
                 insmod "$NV_MOD_DIR/nvidia-uvm.ko" 2>>/tmp/uv_nv_mod.err || true
                 insmod "$NV_MOD_DIR/nvidia-modeset.ko" 2>>/tmp/uv_nv_mod.err || true
-                insmod "$NV_MOD_DIR/nvidia-drm.ko" modeset=1 fbdev=1 2>>/tmp/uv_nv_mod.err || \
+                # Keep modeset=0 fbdev=0 so UEFI simpledrm tty1 console stays visible on DisplayPort/DSC monitors
+                # while NVML, CUDA/PTX, and headless offscreen Vulkan 3D/RT operate via /dev/nvidia*!
+                insmod "$NV_MOD_DIR/nvidia-drm.ko" modeset=0 fbdev=0 2>>/tmp/uv_nv_mod.err || \
                     insmod "$NV_MOD_DIR/nvidia-drm.ko" 2>>/tmp/uv_nv_mod.err || true
+                if [ -s /tmp/uv_nv_mod.err ]; then
+                    echo "[init] NVIDIA kmod notice: $(head -n 2 /tmp/uv_nv_mod.err | tr '\n' ' ')"
+                fi
 
                 # Create required /dev/nvidia* device nodes (minimal initramfs has no udevd!)
                 NV_MAJOR=$(awk '$2=="nvidia-frontend"{print $1; exit}' /proc/devices 2>/dev/null || true)
@@ -272,7 +282,7 @@ if [ -n "$GPU_SQFS_SRC" ] && [ "$SIM_MODE" = "0" ]; then
             echo "[init] WARN: Failed to mount gpu-runtime.sqfs: $(cat /tmp/uv_gpu_mount.err 2>/dev/null)"
         fi
     else
-        echo "[init] Skipping gpu-runtime.sqfs (RAM < 3 GB: ${MEM_TOTAL_KB:-0} kB)."
+        echo "[init] Skipping gpu-runtime.sqfs (insufficient RAM: ${MEM_TOTAL_KB:-0} kB < ${REQ_MEM_KB} kB)."
     fi
 fi
 
@@ -312,7 +322,13 @@ if [ "$AUTOTEST" = "1" ]; then
     RC=$?
     echo "[init] boot_selftest exit code: $RC"
     sync
-    [ "$USB_MOUNTED" = "1" ] && umount /mnt/usb 2>/dev/null || true
+    if [ "$USB_MOUNTED" = "1" ]; then
+        if umount /mnt/usb 2>/tmp/uv_umount.err; then
+            echo "[init] PASS: Cleanly unmounted /mnt/usb (0 busy FDs)"
+        else
+            echo "[init] FAIL: umount /mnt/usb failed: $(cat /tmp/uv_umount.err 2>/dev/null)"
+        fi
+    fi
     sync
     busybox poweroff -f
     sleep 5

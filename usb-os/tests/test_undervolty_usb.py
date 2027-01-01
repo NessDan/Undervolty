@@ -47,6 +47,7 @@ from undervolty_gpu import (
     NVML_CLOCK_MEM,
     NVML_CLOCK_OFFSET_V1_SIZE,
     NVML_CLOCK_OFFSET_V1_VERSION,
+    NVML_ERROR_INVALID_ARGUMENT,
     NVML_ERROR_NOT_SUPPORTED,
     NVML_SUCCESS,
     NvmlClockOffsetV1,
@@ -71,6 +72,9 @@ from undervolty_gpu_orchestrator import (
     arm_gpu_precommit_guard,
     load_gpu_precommit_guard,
     load_gpu_state,
+    reconcile_gpu_state,
+    request_gpu_stop,
+    save_gpu_state,
 )
 from undervolty_net import (
     _is_wpa_supplicant_pid,
@@ -5525,6 +5529,357 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_nvml_vf_commit_reset_rollback_ordering_and_lock_safety(self) -> None:
+        """Verify hardware-safe NVML V/F commit, uncap, reset, and rollback call ordering:
+        - Capping (+660 / Cap 2535): set_locked_clocks(210, 2535) BEFORE set_clock_offset(GRAPHICS, +660)
+        - Uncapping (0 / None / +250): set_clock_offset(GRAPHICS, 0) BEFORE reset_locked_clocks()
+        - reset_to_stock(): zero GRAPHICS & MEM offsets BEFORE reset_locked_clocks()
+        - Failure mid-apply rollback: zero offsets BEFORE reset_locked_clocks()
+        - NVML_ERROR_INVALID_ARGUMENT fallback on min=210 retries min=0 cleanly."""
+        calls: list[tuple] = []
+        fail_mem_once = {"fail": False}
+        reject_min210 = {"reject": False}
+
+        class FakeNvmlLib:
+            def nvmlDeviceGetHandleByIndex_v2(self, _idx, out_ptr):
+                out_ptr._obj.value = 0x1234
+                return NVML_SUCCESS
+
+            def nvmlDeviceSetGpuLockedClocks(self, _h, min_mhz, max_mhz):
+                lo = int(getattr(min_mhz, "value", min_mhz))
+                hi = int(getattr(max_mhz, "value", max_mhz))
+                calls.append(("set_locked_clocks", lo, hi))
+                if reject_min210["reject"] and lo > 0:
+                    return NVML_ERROR_INVALID_ARGUMENT
+                return NVML_SUCCESS
+
+            def nvmlDeviceResetGpuLockedClocks(self, _h):
+                calls.append(("reset_locked_clocks",))
+                return NVML_SUCCESS
+
+            def nvmlDeviceSetClockOffsets(self, _h, info_ptr):
+                info = info_ptr._obj
+                calls.append(("set_clock_offset", int(info.type), int(info.clockOffsetMHz)))
+                if fail_mem_once["fail"] and int(info.type) == NVML_CLOCK_MEM and int(info.clockOffsetMHz) != 0:
+                    fail_mem_once["fail"] = False
+                    return 999
+                return NVML_SUCCESS
+
+            def nvmlDeviceSetPowerManagementLimit(self, _h, mw):
+                calls.append(("set_power_limit", int(getattr(mw, "value", mw))))
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetPowerManagementDefaultLimit(self, _h, out_ptr):
+                out_ptr._obj.value = 360000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetPowerManagementLimitConstraints(self, _h, lo_ptr, hi_ptr):
+                lo_ptr._obj.value = 150000
+                hi_ptr._obj.value = 400000
+                return NVML_SUCCESS
+
+            def nvmlDeviceGetClockOffsets(self, _h, info_ptr):
+                info = info_ptr._obj
+                if int(info.type) == NVML_CLOCK_GRAPHICS:
+                    info.minClockOffsetMHz = -500
+                    info.maxClockOffsetMHz = 1000
+                else:
+                    info.minClockOffsetMHz = -2000
+                    info.maxClockOffsetMHz = 6000
+                return NVML_SUCCESS
+
+        nv = NvmlGpuBackend(device_index=0)
+        nv._lib = FakeNvmlLib()
+        nv._initialized = True
+        nv._handle = ctypes.c_void_p(0x1234)
+        nv._last_caps = {
+            "coreOffsetRangeMhz": [-500, 1000],
+            "memOffsetRangeMhz": [-2000, 6000],
+            "powerLimitDefaultWatts": 360.0,
+            "powerLimitRangeWatts": [150.0, 400.0],
+        }
+
+        # Case A: Capped apply -> lock clocks FIRST before writing +660 core offset
+        calls.clear()
+        ok_a, err_a = nv.apply_settings({
+            "coreClockOffsetMhz": 660,
+            "maxLockedClockMhz": 2535,
+            "memClockOffsetMhz": 6000,
+            "powerLimitWatts": 288.0,
+        })
+        self.assertTrue(ok_a, err_a)
+        idx_lock = calls.index(("set_locked_clocks", 210, 2535))
+        idx_core = calls.index(("set_clock_offset", NVML_CLOCK_GRAPHICS, 660))
+        idx_mem = calls.index(("set_clock_offset", NVML_CLOCK_MEM, 6000))
+        self.assertLess(idx_lock, idx_core, f"set_locked_clocks MUST precede +core offset: {calls}")
+        self.assertLess(idx_lock, idx_mem, f"set_locked_clocks MUST precede +mem offset: {calls}")
+
+        # Case B: Uncapping transition (Phase 2 -> Phase 3) -> zero Core offset FIRST, THEN unlock clocks!
+        calls.clear()
+        ok_b, err_b = nv.apply_settings({
+            "coreClockOffsetMhz": 0,
+            "maxLockedClockMhz": None,
+            "memClockOffsetMhz": 250,
+            "powerLimitWatts": 360.0,
+        })
+        self.assertTrue(ok_b, err_b)
+        idx_core0 = calls.index(("set_clock_offset", NVML_CLOCK_GRAPHICS, 0))
+        idx_unlock = calls.index(("reset_locked_clocks",))
+        self.assertLess(idx_core0, idx_unlock, f"Core offset 0 MUST precede reset_locked_clocks: {calls}")
+
+        # Case C: reset_to_stock() -> zero Core & Mem FIRST, THEN unlock clocks!
+        calls.clear()
+        ok_c, err_c = nv.reset_to_stock()
+        self.assertTrue(ok_c, err_c)
+        idx_rc0 = calls.index(("set_clock_offset", NVML_CLOCK_GRAPHICS, 0))
+        idx_rm0 = calls.index(("set_clock_offset", NVML_CLOCK_MEM, 0))
+        idx_runl = calls.index(("reset_locked_clocks",))
+        self.assertLess(idx_rc0, idx_runl, f"reset_to_stock must zero core before unlock: {calls}")
+        self.assertLess(idx_rm0, idx_runl, f"reset_to_stock must zero mem before unlock: {calls}")
+
+        # Case D: Failure mid-apply triggers rollback that zeroes offsets BEFORE unlocking clocks!
+        calls.clear()
+        fail_mem_once["fail"] = True
+        ok_d, _err_d = nv.apply_settings({
+            "coreClockOffsetMhz": 500,
+            "maxLockedClockMhz": 2800,
+            "memClockOffsetMhz": 3000,
+        })
+        self.assertFalse(ok_d)
+        rb_start = calls.index(("set_clock_offset", NVML_CLOCK_MEM, 3000)) + 1
+        rb_calls = calls[rb_start:]
+        self.assertLess(
+            rb_calls.index(("set_clock_offset", NVML_CLOCK_GRAPHICS, 0)),
+            rb_calls.index(("reset_locked_clocks",)),
+            f"Rollback must zero core before unlocking clocks: {rb_calls}",
+        )
+
+        # Case E: NVML_ERROR_INVALID_ARGUMENT fallback on min=210 retries min=0 cleanly
+        calls.clear()
+        reject_min210["reject"] = True
+        ok_e, err_e = nv.apply_settings({"coreClockOffsetMhz": 300, "maxLockedClockMhz": 2820, "memClockOffsetMhz": 0})
+        self.assertTrue(ok_e, err_e)
+        self.assertIn(("set_locked_clocks", 210, 2820), calls)
+        self.assertIn(("set_locked_clocks", 0, 2820), calls)
+        self.assertLess(calls.index(("set_locked_clocks", 0, 2820)), calls.index(("set_clock_offset", NVML_CLOCK_GRAPHICS, 300)))
+
+    def test_gpu_recovery_order_stop_during_recovery_and_stale_running_reconciliation(self) -> None:
+        """Verify:
+        1. _recover_from_failure kills stress worker FIRST, retries reset_to_stock AFTER wait_for_driver_recovery
+           when initial reset fails during an XID, and clears pre-commit guard only after stock reset succeeds.
+        2. User stop during recovery transitions to STOPPED (not ABORTED).
+        3. Stale gpu_state.json status=RUNNING + ARMED guard reconciles to ABORTED in Web API & TUI (re-enabling controls).
+        4. Web API /api/gpu/start & /api/gpu/stress reject invalid numeric params with HTTP 400 (never 500)."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-gpu-rec-") as td:
+            events: list[str] = []
+
+            class FlakyResetHw(SimulatedGpuBackend):
+                def __init__(self) -> None:
+                    super().__init__(core_steady_fail_offset=90, core_transient_fail_offset=90)
+                    self.fail_next_reset = True
+
+                def reset_to_stock(self):
+                    if self.fail_next_reset:
+                        self.fail_next_reset = False
+                        events.append("reset_fail")
+                        return False, "NVML handle stale during XID"
+                    events.append("reset_ok")
+                    return super().reset_to_stock()
+
+                def wait_for_driver_recovery(self, timeout_sec: float = 15.0):
+                    events.append("wait_recovery")
+                    return super().wait_for_driver_recovery(timeout_sec)
+
+            class TrackingStress(SimulatedGpuStressClient):
+                def reset_contexts_after_fault(self) -> None:
+                    events.append("kill_worker")
+                    super().reset_contexts_after_fault()
+
+                def initialize(self):
+                    events.append("stress_init")
+                    return super().initialize()
+
+            hw1 = FlakyResetHw()
+            st1 = TrackingStress(hw1)
+            orch1 = GpuUndervoltOrchestrator(td, hw1, st1, goal_preset="SweetSpot", tune_profile="SelfTest")
+            orch1._state = {"tdrRecoveryCount": 0}
+            arm_gpu_precommit_guard(td, "phase1_core_sweep", {"gpuName": "RTX 5080"}, {"coreClockOffsetMhz": 90, "memClockOffsetMhz": 0})
+            ok_rec = orch1._recover_from_failure("Phase1_CoreVfSweep", "Simulated Xid 13")
+            self.assertTrue(ok_rec)
+            self.assertEqual(
+                events,
+                ["kill_worker", "reset_fail", "wait_recovery", "reset_ok", "stress_init"],
+                f"Wrong recovery call sequence: {events}",
+            )
+            self.assertEqual(load_gpu_precommit_guard(td)["status"], "CLEAR")
+
+            # Case 2: Stop requested during recovery -> STOPPED (not ABORTED!)
+            class StopDuringRecoveryHw(SimulatedGpuBackend):
+                def __init__(self, root: str) -> None:
+                    super().__init__(core_steady_fail_offset=45, core_transient_fail_offset=45)
+                    self._root = root
+
+                def wait_for_driver_recovery(self, timeout_sec: float = 15.0):
+                    request_gpu_stop(self._root)
+                    return False, "Interrupted by stop"
+
+            hw2 = StopDuringRecoveryHw(td)
+            st2 = SimulatedGpuStressClient(hw2)
+            res_stop = GpuUndervoltOrchestrator(td, hw2, st2, goal_preset="SweetSpot", tune_profile="SelfTest").run()
+            self.assertEqual(res_stop["status"], "STOPPED", f"Expected STOPPED, got {res_stop.get('status')}: {res_stop.get('abortReason')}")
+
+            # Case 3: Stale RUNNING + ARMED guard -> reconciled to ABORTED in both Web API & TUI
+            arm_gpu_precommit_guard(
+                td,
+                "phase1_core_sweep",
+                {"gpuName": "NVIDIA GeForce RTX 5080", "pciDeviceId": "10de:2c02"},
+                {"coreClockOffsetMhz": 330, "maxLockedClockMhz": 2820, "memClockOffsetMhz": 0},
+            )
+            save_gpu_state(td, {
+                "schemaVersion": 1,
+                "status": "RUNNING",
+                "goalPreset": "SweetSpot",
+                "tuneProfile": "Standard",
+                "percentComplete": 35.0,
+                "currentPhase": "Phase1_CoreVfSweep",
+                "stageLabel": "Phase 1/4: Testing Core +330 MHz...",
+            })
+            rec_st = reconcile_gpu_state(td, load_gpu_state(td), gpu_alive=False)
+            self.assertIsNotNone(rec_st)
+            self.assertEqual(rec_st["status"], "ABORTED")
+            self.assertIn("+330 MHz", rec_st["abortReason"])
+
+            sim_cpu = SimHardwareBackend(true_limits=[-30, -30], hard_crash_core=-1)
+            tui_frame = render_dashboard_frame(td, sim_cpu.info(), sim_cpu.telemetry(), None, 8484)
+            self.assertIn("GPU FINDER ABORTED", tui_frame)
+            self.assertNotIn("GPU UNDERVOLT FINDER (SweetSpot", tui_frame)
+
+            srv, ctx = create_server(data_root=td, host="127.0.0.1", port=0, simulate=True)
+            wport = srv.server_address[1]
+            wth = threading.Thread(target=srv.serve_forever, daemon=True)
+            wth.start()
+            try:
+                wbase = f"http://127.0.0.1:{wport}"
+                hdrs = {"Content-Type": "application/json", "X-Undervolty-Csrf": ctx.csrf_token}
+                with urllib.request.urlopen(f"{wbase}/api/gpu/status", timeout=5) as r:
+                    gj = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(gj["gpuRunnerAlive"])
+                self.assertEqual(gj["gpuDiscoveryState"]["status"], "ABORTED")
+                self.assertIn("+330 MHz", gj["gpuDiscoveryState"]["abortReason"])
+
+                # Case 4: Invalid numeric parameters return HTTP 400 INVALID_PARAMETER (never 500)
+                for path_u, bad_body in (
+                    ("/api/gpu/stress", {"op": "combined", "durationMs": "not-a-number"}),
+                    ("/api/gpu/start", {"goalPreset": "SweetSpot", "safetyMarginCoreMhz": "bad"}),
+                ):
+                    req_bad = urllib.request.Request(
+                        f"{wbase}{path_u}",
+                        data=json.dumps(bad_body).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    got_code = 0
+                    got_err = ""
+                    try:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    except urllib.error.HTTPError as he:
+                        got_code = he.code
+                        got_err = json.loads(he.read().decode("utf-8")).get("error", "")
+                    self.assertEqual(got_code, 400, f"{path_u} returned {got_code} instead of 400")
+                    self.assertEqual(got_err, "INVALID_PARAMETER")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_uv_gpustress_vulkan12_contracts_compile_and_lavapipe_live(self) -> None:
+        """Verify critical Vulkan 1.2 & init contracts and live Lavapipe 3D + RT + Compute + VRAM execution when available."""
+        usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        with open(os.path.join(usb_os_root, "tools", "uv-gpustress.c"), encoding="utf-8") as cf:
+            gs_c = cf.read()
+        # Bug #1: BLAS vertexFormat MUST be VK_FORMAT_R32G32B32_SFLOAT (106), NOT R32_SFLOAT (100)!
+        self.assertIn("vertexFormat = 106;", gs_c)
+        self.assertNotIn("vertexFormat = 100;", gs_c)
+        # Bug #2: BLAS & TLAS build-size queries MUST use DEVICE_KHR (1), NOT HOST_KHR (0)!
+        self.assertGreaterEqual(gs_c.count("vk->fnAsSizes(vk->device, 1,"), 2)
+        self.assertNotIn("vk->fnAsSizes(vk->device, 0,", gs_c)
+        # Bug #3: run_vram_vulkan MUST emit COMPUTE->COMPUTE vkCmdPipelineBarrier between ping-pong dispatches!
+        vram_idx = gs_c.index("static void run_vram_vulkan(")
+        vram_end = gs_c.index("static void run_vram_check(", vram_idx)
+        self.assertIn("vk_cmd_compute_barrier", gs_c[vram_idx:vram_end])
+        self.assertIn("vkCmdPipelineBarrier", gs_c)
+        # Bug #4: vk_submit_and_wait MUST unconditionally lock vk->queue_lock around vkQueueSubmit!
+        sub_idx = gs_c.index("static int32_t vk_submit_and_wait(")
+        sub_end = gs_c.index("static void vk_release(", sub_idx)
+        self.assertNotIn("if (vk->shared_queue) pthread_mutex_lock", gs_c[sub_idx:sub_end])
+        self.assertIn("pthread_mutex_lock(&vk->queue_lock);", gs_c[sub_idx:sub_end])
+
+        # Bug #8: init loads nvidia-drm with modeset=0 fbdev=0 to preserve simpledrm tty1!
+        with open(os.path.join(usb_os_root, "init", "init"), encoding="utf-8") as inf:
+            init_sh = inf.read()
+        self.assertIn("nvidia-drm.ko\" modeset=0 fbdev=0", init_sh)
+        self.assertNotIn("nvidia-drm.ko\" modeset=1 fbdev=1", init_sh)
+
+        if sys.platform.startswith("linux") and shutil.which("gcc"):
+            with tempfile.TemporaryDirectory(prefix="uv-test-gpustress-cc-") as td:
+                out_bin = os.path.join(td, "uv-gpustress")
+                cc = subprocess.run(
+                    [
+                        "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+                        "-I", os.path.join(usb_os_root, "tools"),
+                        os.path.join(usb_os_root, "tools", "uv-gpustress.c"),
+                        "-o", out_bin, "-ldl", "-lpthread", "-lm",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(cc.returncode, 0, f"uv-gpustress.c failed -Werror compile:\n{cc.stderr}")
+                st_cp = subprocess.run([out_bin, "--selftest"], capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(st_cp.returncode, 0, st_cp.stderr)
+                st_doc = json.loads(st_cp.stdout)
+                self.assertTrue(st_doc["ok"] and st_doc["spirvMagicOk"] and st_doc["mismatchCaught"])
+
+                # If Mesa Lavapipe software Vulkan 1.2 ICD is installed on host Linux, exercise the REAL Vulkan 3D + RT + Compute + VRAM paths!
+                lvp_icd = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+                if not os.path.isfile(lvp_icd):
+                    lvp_icd = "/usr/share/vulkan/icd.d/lvp_icd.json"
+                if os.path.isfile(lvp_icd):
+                    env = dict(os.environ)
+                    env["VK_ICD_FILENAMES"] = lvp_icd
+                    env["VK_DRIVER_FILES"] = lvp_icd
+                    env["UV_ALLOW_SW_VULKAN"] = "1"
+                    env["UV_DISABLE_CUDA"] = "1"
+                    env["UV_SMALL_WORKLOAD"] = "1"
+                    pr = subprocess.run([out_bin, "--probe"], capture_output=True, text=True, timeout=20, env=env, check=False)
+                    self.assertEqual(pr.returncode, 0, pr.stderr)
+                    pj = json.loads(pr.stdout)
+                    self.assertTrue(pj["vulkan3dSupported"], f"Lavapipe Vulkan 3D failed: {pj}")
+                    self.assertTrue(pj["rtCoresSupported"], f"Lavapipe Vulkan RT failed: {pj}")
+
+                    rpc_in = "\n".join([
+                        json.dumps({"op": "init"}),
+                        json.dumps({"op": "combined", "durationMs": 450, "captureRef": True}),
+                        json.dumps({"op": "combined", "durationMs": 450, "captureRef": False}),
+                        json.dumps({"op": "vram", "passes": 4, "captureRef": True}),
+                        json.dumps({"op": "vram", "passes": 4, "captureRef": False}),
+                        json.dumps({"op": "release"}),
+                        json.dumps({"op": "quit"}),
+                    ]) + "\n"
+                    wrk = subprocess.run(
+                        [out_bin, "--worker"],
+                        input=rpc_in, capture_output=True, text=True, timeout=45, env=env, check=False,
+                    )
+                    self.assertEqual(wrk.returncode, 0, wrk.stderr)
+                    lines = [json.loads(ln) for ln in wrk.stdout.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 7, f"Unexpected worker output: {wrk.stdout}")
+                    self.assertTrue(lines[0]["ok"] and lines[0]["vulkan3dActive"] and lines[0]["rtCoresActive"] and lines[0]["vulkanComputeFallback"])
+                    self.assertTrue(lines[1]["ok"] and lines[1]["result"]["passed"])
+                    self.assertTrue(lines[2]["ok"] and lines[2]["result"]["passed"])
+                    self.assertEqual(lines[1]["rtRefHex"], lines[2]["rtRefHex"])
+                    self.assertNotEqual(lines[1]["rtRefHex"], "0xF52D0FB3CE30B025", "RT shader hit zero triangles (degenerate BVH)!")
+                    self.assertTrue(lines[3]["ok"] and lines[3]["result"]["passed"])
+                    self.assertTrue(lines[4]["ok"] and lines[4]["result"]["passed"])
+                    self.assertEqual(lines[3]["vramRefHex"], lines[4]["vramRefHex"])
+                    self.assertGreater(lines[3]["result"]["metrics"]["vramBandwidthGbs"], 0.0)
 
 
 if __name__ == "__main__":
