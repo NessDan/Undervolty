@@ -49,7 +49,7 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
         EXTRA_PKGS="$EXTRA_PKGS qemu-system-x86 ovmf"
     fi
     if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
-        EXTRA_PKGS="$EXTRA_PKGS squashfs-tools libvulkan1 libx11-6 libxext6"
+        EXTRA_PKGS="$EXTRA_PKGS squashfs-tools libvulkan1 libx11-6 libx11-xcb1 libxext6 libxcb-dri3-0 libxcb-present0"
     fi
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -488,21 +488,51 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
     ln -sfn "libnvidia-ptxjitcompiler.so.${NV_VER}" "$RT_LIB/libnvidia-ptxjitcompiler.so.1"
     ln -sfn "libGLX_nvidia.so.${NV_VER}" "$RT_LIB/libGLX_nvidia.so.0"
 
-    # Stage minimal Vulkan loader + X11/DRM client libs needed for dlopen(libGLX_nvidia.so.0) in headless Vulkan
-    for syslib in libvulkan.so.1 libdrm.so.2 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0 libgcc_s.so.1; do
+    # Stage minimal Vulkan loader + X11/XCB/DRM client libs needed by libGLX_nvidia.so.0 (including dlopen'd XCB libs)
+    GPU_CLIENT_LIBS=(
+        "libvulkan.so.1:libvulkan1"
+        "libdrm.so.2:libdrm2"
+        "libX11.so.6:libx11-6"
+        "libX11-xcb.so.1:libx11-xcb1"
+        "libXext.so.6:libxext6"
+        "libxcb.so.1:libxcb1"
+        "libxcb-dri3.so.0:libxcb-dri3-0"
+        "libxcb-present.so.0:libxcb-present0"
+        "libXau.so.6:libxau6"
+        "libXdmcp.so.6:libxdmcp6"
+        "libbsd.so.0:libbsd0"
+        "libmd.so.0:libmd0"
+    )
+    for cand_gcc in "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1" "/lib/x86_64-linux-gnu/libgcc_s.so.1"; do
+        if [[ -e "$cand_gcc" ]]; then
+            cp -L "$cand_gcc" "$RT_LIB/libgcc_s.so.1" 2>/dev/null || true
+            break
+        fi
+    done
+    MISSING_GPU_PKGS=()
+    for pair in "${GPU_CLIENT_LIBS[@]}"; do
+        syslib="${pair%%:*}"
+        debpkg="${pair#*:}"
         for cand_l in "/usr/lib/x86_64-linux-gnu/$syslib" "/lib/x86_64-linux-gnu/$syslib"; do
             if [[ -e "$cand_l" ]]; then
                 cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
                 break
             fi
         done
+        if [[ ! -f "$RT_LIB/$syslib" ]]; then
+            MISSING_GPU_PKGS+=("$debpkg")
+        fi
     done
-    if [[ ! -f "$RT_LIB/libX11.so.6" || ! -f "$RT_LIB/libXext.so.6" || ! -f "$RT_LIB/libdrm.so.2" ]]; then
-        (cd "$GPU_DL" && apt-get download -qq libx11-6 libxext6 libxcb1 libxau6 libxdmcp6 libbsd0 libmd0 libdrm2 2>/dev/null || true)
-        for xdeb in "$GPU_DL"/libx*.deb "$GPU_DL"/libbsd*.deb "$GPU_DL"/libmd*.deb "$GPU_DL"/libdrm*.deb; do
-            [[ -f "$xdeb" ]] && dpkg-deb -x "$xdeb" "$GPU_EX" || true
+    if [[ "${#MISSING_GPU_PKGS[@]}" -gt 0 ]]; then
+        GPU_CLIENT_DL="$GPU_DL/client-debs"
+        mkdir -p "$GPU_CLIENT_DL"
+        (cd "$GPU_CLIENT_DL" && apt-get download -qq "${MISSING_GPU_PKGS[@]}")
+        for xdeb in "$GPU_CLIENT_DL"/*.deb; do
+            [[ -f "$xdeb" ]] && dpkg-deb -x "$xdeb" "$GPU_EX"
         done
-        for syslib in libdrm.so.2 libX11.so.6 libXext.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 libbsd.so.0 libmd.so.0; do
+        for pair in "${GPU_CLIENT_LIBS[@]}"; do
+            syslib="${pair%%:*}"
+            [[ -f "$RT_LIB/$syslib" ]] && continue
             for cand_l in "$GPU_EX/usr/lib/x86_64-linux-gnu/$syslib" "$GPU_EX/lib/x86_64-linux-gnu/$syslib"; do
                 if [[ -e "$cand_l" ]]; then
                     cp -L "$cand_l" "$RT_LIB/$syslib" 2>/dev/null || true
@@ -511,6 +541,38 @@ if [[ "$INCLUDE_GPU_RUNTIME" == "1" ]]; then
             done
         done
     fi
+
+    # Verify all required NVIDIA/Vulkan/X11/XCB/DRM libs are staged and have ZERO unresolved DT_NEEDED entries
+    for req_so in libnvidia-ml.so.1 libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libGLX_nvidia.so.0 \
+                  libvulkan.so.1 libdrm.so.2 libX11.so.6 libX11-xcb.so.1 libXext.so.6 \
+                  libxcb.so.1 libxcb-dri3.so.0 libxcb-present.so.0; do
+        if [[ ! -e "$RT_LIB/$req_so" ]]; then
+            echo "ERROR: gpu-runtime.sqfs missing required shared library: $req_so" >&2
+            exit 1
+        fi
+    done
+    MISSING_NEEDED=0
+    for elf_so in "$RT_LIB"/*.so*; do
+        [[ -f "$elf_so" && ! -L "$elf_so" ]] || continue
+        while IFS= read -r need_lib; do
+            [[ -z "$need_lib" ]] && continue
+            found_lib=0
+            for search_d in "$RT_LIB" "$ROOT/lib/x86_64-linux-gnu" "$ROOT/usr/lib/x86_64-linux-gnu" "$ROOT/lib64"; do
+                if [[ -e "$search_d/$need_lib" ]]; then
+                    found_lib=1
+                    break
+                fi
+            done
+            if [[ "$found_lib" == "0" ]]; then
+                echo "ERROR: Unresolved DT_NEEDED in gpu-runtime.sqfs: $(basename "$elf_so") -> $need_lib" >&2
+                MISSING_NEEDED=1
+            fi
+        done < <(readelf -d "$elf_so" 2>/dev/null | awk -F'[][]' '/NEEDED/{print $2}')
+    done
+    if [[ "$MISSING_NEEDED" != "0" ]]; then
+        exit 1
+    fi
+    log "  Verified gpu-runtime.sqfs shared libraries (0 unresolved DT_NEEDED entries)"
 
     VK_API_VER="1.4.329"
     if [[ -f "$GPU_EX/usr/share/vulkan/icd.d/nvidia_icd.json" ]]; then

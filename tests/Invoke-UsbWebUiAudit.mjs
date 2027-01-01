@@ -523,7 +523,16 @@ function makeUsbFixtureStatus(mode, csrfToken) {
 }
 
 function startUsbFixtureServer(bundle) {
-  const control = { mode: 'RUNNING', failStatusCount: 0 };
+  const control = {
+    mode: 'RUNNING',
+    failStatusCount: 0,
+    statusPollCount: 0,
+    gpuStressDelayMs: 0,
+    gpuStressInFlight: 0,
+    gpuStressTotalCalls: 0,
+    gpuStressOverlapErrors: 0,
+    gpuStressFailNext: false,
+  };
   const server = http.createServer((req, res) => {
     const urlObj = new URL(req.url, 'http://127.0.0.1');
     const secHeaders = {
@@ -553,6 +562,7 @@ function startUsbFixtureServer(bundle) {
       return;
     }
     if (urlObj.pathname === '/api/status') {
+      control.statusPollCount += 1;
       if (control.failStatusCount > 0) {
         control.failStatusCount -= 1;
         res.writeHead(503, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
@@ -577,6 +587,41 @@ function startUsbFixtureServer(bundle) {
     if (urlObj.pathname === '/api/gpu/export' && req.method === 'POST') {
       res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, filename: 'rtx-5080-quiet.uvgpu.json', savedGpuProfiles: [{ filename: 'rtx-5080-quiet.uvgpu.json' }] }));
+      return;
+    }
+    if (urlObj.pathname === '/api/gpu/stress' && req.method === 'POST') {
+      control.gpuStressTotalCalls += 1;
+      if (control.gpuStressInFlight > 0) {
+        control.gpuStressOverlapErrors += 1;
+        res.writeHead(400, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'GPU_RUN_ACTIVE', message: 'Overlapping GPU stress op rejected.' }));
+        return;
+      }
+      control.gpuStressInFlight += 1;
+      const failNow = control.gpuStressFailNext;
+      control.gpuStressFailNext = false;
+      const finish = () => {
+        control.gpuStressInFlight = Math.max(0, control.gpuStressInFlight - 1);
+        if (failNow) {
+          res.writeHead(500, { ...secHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Simulated non-JSON server failure');
+          return;
+        }
+        res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          ok: true,
+          result: {
+            passed: true,
+            rtMraysPerSec: 420.5,
+            metrics: { computeGflops: 78500.0, renderScoreFps: 192.0, vramBandwidthGbs: 956.9 },
+          },
+        }));
+      };
+      if (control.gpuStressDelayMs > 0) {
+        setTimeout(finish, control.gpuStressDelayMs);
+      } else {
+        finish();
+      }
       return;
     }
     res.writeHead(404, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
@@ -1041,6 +1086,75 @@ async function main() {
             failures.push(`[LAYOUT_SHIFT@412:${lbl}] syncPill/header shifted (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)}, dh=${dh.toFixed(1)})`);
           }
         }
+        checksPassed++;
+
+        // Targeted GPU Stress double-tap guard & poll-refresh audit on 412px mobile
+        control.mode = 'GPU_COMPLETED';
+        control.failStatusCount = 0;
+        control.gpuStressDelayMs = 260;
+        control.gpuStressTotalCalls = 0;
+        control.gpuStressOverlapErrors = 0;
+        control.gpuStressFailNext = false;
+        await navigateAndPoll(cdp, `${baseUrl}/`);
+        await cdp.evalJs(`if (getComputedStyle(document.getElementById('gpuLabBody')).display === 'none') document.getElementById('btnToggleGpuLab').click()`);
+        const pollsBefore = control.statusPollCount;
+        await cdp.evalJs(`document.getElementById('btnGpuStressComb').click()`);
+        await waitMs(40);
+        const midState = await cdp.evalJs(`({
+          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
+          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
+          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
+        })`);
+        if (!midState.combDisabled || !midState.transDisabled || !midState.vramDisabled) {
+          failures.push(`[GPU_STRESS_LOCK@412] Buttons must be disabled while in flight: ${JSON.stringify(midState)}`);
+        }
+        // An overlapping poll() returning gpuRunnerAlive=false MUST NOT re-enable the buttons while in flight!
+        await cdp.evalJs(`poll()`);
+        const afterMidPoll = await cdp.evalJs(`({
+          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
+          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
+          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
+        })`);
+        if (!afterMidPoll.combDisabled || !afterMidPoll.transDisabled || !afterMidPoll.vramDisabled) {
+          failures.push(`[GPU_STRESS_LOCK@412] Overlapping poll() re-enabled buttons mid-flight: ${JSON.stringify(afterMidPoll)}`);
+        }
+        // Attempt double-tap clicks + direct re-entry while in flight
+        await cdp.evalJs(`(() => {
+          document.getElementById('btnGpuStressComb').click();
+          document.getElementById('btnGpuStressTrans').click();
+          document.getElementById('btnGpuStressVram').click();
+          runGpuStressOp('vram');
+        })()`);
+        await waitMs(380);
+        const postState = await cdp.evalJs(`({
+          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
+          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
+          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
+          msg: (document.getElementById('gpuStressMsg')?.textContent || '').trim(),
+        })`);
+        if (
+          postState.combDisabled || postState.transDisabled || postState.vramDisabled ||
+          control.gpuStressTotalCalls !== 1 || control.gpuStressOverlapErrors !== 0 ||
+          !postState.msg.includes('COMBINED PASS') || postState.msg.includes('GPU_RUN_ACTIVE') ||
+          control.statusPollCount <= pollsBefore + 1
+        ) {
+          failures.push(`[GPU_STRESS_LOCK@412] Post-completion state mismatch: post=${JSON.stringify(postState)} calls=${control.gpuStressTotalCalls} overlaps=${control.gpuStressOverlapErrors} polls=${control.statusPollCount - pollsBefore}`);
+        }
+        // Error path: non-JSON failure MUST still re-enable all 3 buttons cleanly via finally
+        control.gpuStressDelayMs = 40;
+        control.gpuStressFailNext = true;
+        await cdp.evalJs(`document.getElementById('btnGpuStressVram').click()`);
+        await waitMs(180);
+        const errPostState = await cdp.evalJs(`({
+          combDisabled: Boolean(document.getElementById('btnGpuStressComb')?.disabled),
+          transDisabled: Boolean(document.getElementById('btnGpuStressTrans')?.disabled),
+          vramDisabled: Boolean(document.getElementById('btnGpuStressVram')?.disabled),
+          msg: (document.getElementById('gpuStressMsg')?.textContent || '').trim(),
+        })`);
+        if (errPostState.combDisabled || errPostState.transDisabled || errPostState.vramDisabled || !errPostState.msg.includes('failed')) {
+          failures.push(`[GPU_STRESS_LOCK@412:ERROR_PATH] Buttons not cleanly re-enabled after fetch error: ${JSON.stringify(errPostState)}`);
+        }
+        control.gpuStressDelayMs = 0;
         checksPassed++;
       }
     }

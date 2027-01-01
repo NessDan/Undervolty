@@ -1058,6 +1058,7 @@ let autoFastPollBusy = false;
 let gpuLabExpanded = false;
 let gpuLabUserToggled = false;
 let gpuLabProbedOnce = false;
+let gpuStressOpInFlight = false;
 let lastPreflightHash = '';
 let lastSeedListHash = '';
 function renderPreflightWizard(d) {{
@@ -1342,9 +1343,10 @@ function renderGpuLab(d) {{
 
   if (btnStart) btnStart.style.display = gpuAlive ? 'none' : '';
   if (btnStop) btnStop.style.display = gpuAlive ? '' : 'none';
-  if (btnComb) btnComb.disabled = gpuAlive;
-  if (btnTrans) btnTrans.disabled = gpuAlive;
-  if (btnVram) btnVram.disabled = gpuAlive;
+  const stressBusy = gpuAlive || gpuStressOpInFlight;
+  if (btnComb) btnComb.disabled = stressBusy;
+  if (btnTrans) btnTrans.disabled = stressBusy;
+  if (btnVram) btnVram.disabled = stressBusy;
 
   if (gst && gst.status) {{
     const gStatus = String(gst.status);
@@ -1510,6 +1512,14 @@ async function resetGpuStock() {{
   }}
 }}
 async function runGpuStressOp(op) {{
+  if (gpuStressOpInFlight) return;
+  const stressBtns = [
+    document.getElementById('btnGpuStressComb'),
+    document.getElementById('btnGpuStressTrans'),
+    document.getElementById('btnGpuStressVram'),
+  ];
+  gpuStressOpInFlight = true;
+  for (const b of stressBtns) {{ if (b) b.disabled = true; }}
   const msgEl = document.getElementById('gpuStressMsg');
   msgEl.style.color = 'var(--acc)';
   msgEl.textContent = 'Running GPU stress op (' + op + ')...';
@@ -1538,6 +1548,10 @@ async function runGpuStressOp(op) {{
   }} catch (e) {{
     msgEl.style.color = 'var(--bad)';
     msgEl.textContent = 'GPU stress request failed: ' + e;
+  }} finally {{
+    gpuStressOpInFlight = false;
+    for (const b of stressBtns) {{ if (b) b.disabled = false; }}
+    await poll();
   }}
 }}
 async function saveGpuLabProfile() {{

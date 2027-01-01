@@ -5343,7 +5343,7 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-        # 5. Verify build-iso.sh explicitly stages undervolty_gpu.py, undervolty_gpu_orchestrator.py, uv-gpustress & gpu-runtime.sqfs
+        # 5. Verify build-iso.sh explicitly stages undervolty_gpu.py, undervolty_gpu_orchestrator.py, uv-gpustress, gpu-runtime.sqfs & XCB client libs + DT_NEEDED audit
         usb_os_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         with open(os.path.join(usb_os_root, "build", "build-iso.sh"), encoding="utf-8") as bf:
             btxt = bf.read()
@@ -5351,6 +5351,8 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
             self.assertIn("undervolty_gpu_orchestrator.py", btxt)
             self.assertIn("uv-gpustress", btxt)
             self.assertIn("gpu-runtime.sqfs", btxt)
+            for req_xcb in ("libX11-xcb.so.1", "libxcb-dri3.so.0", "libxcb-present.so.0", "libx11-xcb1", "libxcb-dri3-0", "libxcb-present0", "readelf -d"):
+                self.assertIn(req_xcb, btxt, f"build-iso.sh missing {req_xcb}")
 
     def test_automated_5phase_gpu_undervolt_finder_dip_recovery_core_only_backoff_and_xid_guard(self) -> None:
         """Verify full USB 5-phase GPU Undervolt Finder parity with Windows (including commits af10724 & 9542def):
