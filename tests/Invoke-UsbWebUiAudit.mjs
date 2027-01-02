@@ -374,27 +374,86 @@ function makeUsbFixtureStatus(mode, csrfToken) {
       ok: true,
       experimental: true,
       gpuCount: 1,
-      gpuRuntimeMounted: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-      gpuRunnerAlive: mode === 'GPU_RUNNING',
+      gpuRuntimeMounted: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+      gpuRunnerAlive: mode === 'GPU_RUNNING' || mode === 'GPU_COLD_INIT',
+      gpuFinderAlive: mode === 'GPU_RUNNING' || mode === 'GPU_COLD_INIT',
+      gpuStressInFlight: false,
+      bootDiag: {
+        kver: '7.0.0-56-generic',
+        simMode: false,
+        hasNvidiaPci: true,
+        gpuRuntimeMounted: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        loadedNvidiaMods: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) ? ['nvidia', 'nvidia_uvm', 'nvidia_modeset', 'nvidia_drm'] : [],
+        kernelLockdown: 'none',
+        mountError: '',
+        kmodError: '',
+      },
       stressCapabilities: {
-        ok: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        cudaAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        tensorCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        vulkan3dSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        rtCoresSupported: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
+        ok: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        cudaAvailable: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        tensorCoresSupported: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        vulkan3dSupported: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        rtCoresSupported: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
       },
       primaryGpu: {
         pciDeviceId: '10de:2c02',
         gpuVendor: 'NVIDIA',
         gpuName: 'NVIDIA GeForce RTX 5080',
-        activeDriver: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') ? 'nvidia' : 'nouveau',
-        method: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') ? 'nvml_clock_offset_v1_locked_cap' : 'probe_only',
-        nvmlAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        liveTuningAvailable: mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED',
-        explanation: (mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED')
+        activeDriver: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) ? 'nvidia' : 'nouveau',
+        method: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) ? 'nvml_clock_offset_v1_locked_cap' : 'probe_only',
+        nvmlAvailable: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        liveTuningAvailable: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode),
+        liveTelemetry: mode === 'GPU_RUNNING' ? {
+          coreClockMhz: 2820,
+          memClockMhz: 16501,
+          powerDrawWatts: 294.6,
+          powerLimitWatts: 360,
+          tempC: 54,
+          fanSpeedPct: 42,
+          pstate: 0,
+          gpuUtilizationPct: 99,
+          coreClockOffsetMhz: 0,
+          memClockOffsetMhz: 3000,
+        } : (mode === 'GPU_COMPLETED' ? {
+          coreClockMhz: 210,
+          memClockMhz: 405,
+          powerDrawWatts: 24.5,
+          powerLimitWatts: 360,
+          tempC: 31,
+          fanSpeedPct: 30,
+          pstate: 8,
+          gpuUtilizationPct: 0,
+          coreClockOffsetMhz: 285,
+          memClockOffsetMhz: 2750,
+          maxLockedClockMhz: 2820,
+        } : {}),
+        explanation: ['GPU_RUNNING', 'GPU_COLD_INIT', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)
           ? 'Live NVIDIA NVML V/F offset & locked-clock API active via libnvidia-ml.so.1 — 5-Phase USB GPU Undervolt Finder ready.'
           : 'Detected NVIDIA GeForce RTX 5080 (10de:2c02, driver: nouveau) on lightweight RAM-boot image. Add gpu-runtime.sqfs for live tuning or export .uvgpu.json for 1-click Windows import.',
       },
+      gpuLive: mode === 'GPU_RUNNING' ? {
+        active: true,
+        mode: 'finder',
+        op: 'vram',
+        phaseIndex: 3,
+        currentPhase: 'Phase3_Gddr7BandwidthKnee',
+        percentComplete: 74.5,
+        stageLabel: 'Phase 3/4: Testing GDDR7 +3000 MHz (peak so far 956.9 GB/s)...',
+        stepElapsedSec: 4.2,
+        stepTargetSec: 6.0,
+        runElapsedSec: 312.0,
+        coreClockMhz: 2820,
+        memClockMhz: 16501,
+        powerWatts: 294.6,
+        powerLimitWatts: 360,
+        tempC: 54,
+        fanPct: 42,
+        pstate: 0,
+        gpuUtilPct: 99,
+        coreOffsetMhz: 0,
+        memOffsetMhz: 3000,
+        maxLockedClockMhz: null,
+      } : null,
       gpuDiscoveryState: mode === 'GPU_RUNNING' ? {
         schemaVersion: 1,
         status: 'RUNNING',
@@ -449,7 +508,7 @@ function makeUsbFixtureStatus(mode, csrfToken) {
     exports: {},
   };
 
-  if (mode === 'IDLE' || mode === 'LOCKDOWN' || mode === 'GPU_RUNNING' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') {
+  if (mode === 'IDLE' || mode === 'LOCKDOWN' || mode === 'GPU_RUNNING' || mode === 'GPU_COLD_INIT' || mode === 'GPU_COMPLETED' || mode === 'GPU_ABORTED') {
     return base;
   }
 
@@ -872,7 +931,7 @@ async function main() {
       { name: '412', w: 412, h: 915 },
       { name: '1280', w: 1280, h: 960 },
     ];
-    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'];
+    const modes = ['IDLE', 'RUNNING', 'PAUSED', 'AUTO_RESUMING', 'LOCKDOWN', 'RO_USB', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'GPU_COLD_INIT', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'];
 
     let checksPassed = 0;
     for (const vp of viewports) {
@@ -931,8 +990,12 @@ async function main() {
             gpuLabBodyShown: shown('gpuLabBody'),
             gpuRunBoxShown: shown('gpuRunBox'),
             gpuAbGridShown: shown('gpuAbGrid'),
+            gpuLiveKpisCount: document.querySelectorAll('#gpuLiveKpis .ab-tile').length,
+            gpuPhaseChipsCount: document.querySelectorAll('#gpuPhaseChips .phase-chip').length,
             gpuRunStatusText: (document.getElementById('gpuRunStatusPill')?.textContent || '').trim(),
+            gpuRunStatusCls: document.getElementById('gpuRunStatusPill')?.className || '',
             gpuStageText: (document.getElementById('gpuStageLabel')?.textContent || '').trim(),
+            gpuTabText: (document.getElementById('tabGpuView')?.textContent || '').trim(),
             lotteryShown: shown('lotteryBanner'),
             lotteryText: (document.getElementById('lotteryBanner')?.textContent || '').trim(),
             heroText: (document.getElementById('completeHeroCard')?.textContent || '').trim(),
@@ -981,8 +1044,12 @@ async function main() {
                 failures.push(`[IDLE@412] Clicking guarded #btnBenchAb did not display clear message: ${JSON.stringify(guardMsg)}`);
               }
             }
+          } else if (mode === 'GPU_COLD_INIT') {
+            if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !vis.gpuRunBoxShown || vis.gpuRunStatusText !== 'RUNNING' || !vis.gpuRunStatusCls.includes('ok') || vis.gpuLiveKpisCount !== 4 || vis.gpuPhaseChipsCount !== 5 || !vis.gpuTabText.includes('GPU')) {
+              failures.push(`[${mode}@${vp.name}] Cold-init GPU Finder immediate RUNNING state failed: ${JSON.stringify(vis)}`);
+            }
           } else if (mode === 'GPU_RUNNING') {
-            if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !vis.gpuRunBoxShown || vis.gpuRunStatusText !== 'RUNNING' || !vis.gpuStageText.includes('GDDR7')) {
+            if (!vis.gpuLabShown || !vis.gpuLabBodyShown || !vis.gpuRunBoxShown || vis.gpuRunStatusText !== 'RUNNING' || !vis.gpuStageText.includes('GDDR7') || vis.gpuLiveKpisCount !== 4 || vis.gpuPhaseChipsCount !== 5 || !vis.gpuTabText.includes('75%')) {
               failures.push(`[${mode}@${vp.name}] Live GPU Finder state check failed: ${JSON.stringify(vis)}`);
             }
           } else if (mode === 'GPU_ABORTED') {
@@ -1015,7 +1082,7 @@ async function main() {
               failures.push(`[${mode}@${vp.name}] #preflightCard MUST be auto-skipped/hidden on non-IDLE state!`);
             }
           }
-          if (!['IDLE', 'COMPLETED', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) && vis.gpuLabShown) {
+          if (!['IDLE', 'COMPLETED', 'GPU_COLD_INIT', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode) && vis.gpuLabShown) {
             failures.push(`[${mode}@${vp.name}] #gpuLabCard MUST be hidden on non-IDLE/non-COMPLETED/non-GPU state!`);
           }
           if (mode === 'PAUSED' && !vis.standaloneAbShown) {
@@ -1045,7 +1112,7 @@ async function main() {
         if (args.screenshotsDir) {
           if (vp.name === '360' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'BENCH_AB_RUNNING', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-360.png`));
-          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)) {
+          } else if (vp.name === '412' && ['IDLE', 'RUNNING', 'COMPLETED', 'BENCH_AB_RUNNING', 'ABORTED_BOOTLOOP', 'ABORTED_THERMAL', 'LOCKDOWN', 'GPU_COLD_INIT', 'GPU_RUNNING', 'GPU_COMPLETED', 'GPU_ABORTED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-412.png`));
           } else if (vp.name === '1280' && ['IDLE', 'ABORTED_BOOTLOOP', 'COMPLETED', 'GPU_COMPLETED'].includes(mode)) {
             await captureScreenshot(cdp, path.join(args.screenshotsDir, `usb-${mode.toLowerCase()}-1280.png`));
@@ -1169,6 +1236,51 @@ async function main() {
         control.failStatusCount = 0;
         control.gpuStressDelayMs = 0;
         checksPassed++;
+
+        // Dedicated Top-Bar GPU Tuning View (/?view=gpu & tab click) audit across 412px mobile
+        control.mode = 'GPU_RUNNING';
+        await navigateAndPoll(cdp, `${baseUrl}/?view=gpu`);
+        const domGpuView412 = await cdp.evalJs(AUDIT_DOM_FN);
+        const gpuViewChk = await cdp.evalJs(`({
+          hasViewGpu: document.getElementById('appWrap')?.classList?.contains('view-gpu') || false,
+          cpuCardHidden: getComputedStyle(document.getElementById('cpuStatusCard')).display === 'none',
+          gpuCardShown: getComputedStyle(document.getElementById('gpuLabCard')).display !== 'none',
+          gpuBodyShown: getComputedStyle(document.getElementById('gpuLabBody')).display !== 'none',
+          liveKpis: document.querySelectorAll('#gpuLiveKpis .ab-tile').length,
+          liveKpiText: (document.getElementById('gpuLiveKpis')?.textContent || '').trim(),
+          phaseChips: document.querySelectorAll('#gpuPhaseChips .phase-chip').length,
+        })`);
+        if (
+          domGpuView412.issueCount > 0 || !gpuViewChk.hasViewGpu || !gpuViewChk.cpuCardHidden ||
+          !gpuViewChk.gpuCardShown || !gpuViewChk.gpuBodyShown || gpuViewChk.liveKpis !== 4 ||
+          !gpuViewChk.liveKpiText.includes('295 W') || gpuViewChk.phaseChips !== 5
+        ) {
+          failures.push(`[GPU_VIEW@412] Issues=${JSON.stringify(domGpuView412.issues)} check=${JSON.stringify(gpuViewChk)}`);
+        } else {
+          checksPassed++;
+        }
+        if (args.screenshotsDir) {
+          await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-gpu-view-running-412.png'));
+        }
+        // Switch back to CPU Tuning via top tab click
+        await cdp.evalJs(`document.getElementById('tabCpuView').click()`);
+        const backCpu = await cdp.evalJs(`!document.getElementById('appWrap').classList.contains('view-gpu') && getComputedStyle(document.getElementById('cpuStatusCard')).display !== 'none'`);
+        if (!backCpu) {
+          failures.push('[GPU_VIEW@412] Clicking #tabCpuView did not return to CPU view');
+        } else {
+          checksPassed++;
+        }
+      }
+      if (vp.name === '1280' && args.screenshotsDir) {
+        control.mode = 'GPU_RUNNING';
+        await navigateAndPoll(cdp, `${baseUrl}/?view=gpu`);
+        const domGpuView1280 = await cdp.evalJs(AUDIT_DOM_FN);
+        if (domGpuView1280.issueCount > 0) {
+          failures.push(`[GPU_VIEW@1280] Layout issues: ${JSON.stringify(domGpuView1280.issues)}`);
+        } else {
+          checksPassed++;
+        }
+        await captureScreenshot(cdp, path.join(args.screenshotsDir, 'usb-gpu-view-running-1280.png'));
       }
     }
 

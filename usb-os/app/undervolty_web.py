@@ -38,6 +38,7 @@ from undervolty_gpu_orchestrator import (
     is_gpu_orchestrator_running,
     load_gpu_precommit_guard,
     load_gpu_state,
+    read_gpu_live_heartbeat,
     reconcile_gpu_state,
     request_gpu_stop,
     resolve_live_gpu_backend,
@@ -140,8 +141,13 @@ class ControlCenterContext:
         stress_inflight = bool(self._gpu_stress_inflight)
         gpu_finder_alive = self.is_gpu_finder_alive()
         gpu_alive = stress_inflight or gpu_finder_alive
-        if (force_refresh and not gpu_alive) or self._gpu_cache is None:
-            want_stress_probe = bool(force_refresh and not gpu_alive)
+        need_post_skip_refresh = bool(
+            not gpu_alive
+            and isinstance(self._gpu_cache, dict)
+            and self._gpu_cache.get("nvmlSkipped")
+        )
+        if (force_refresh and not gpu_alive) or need_post_skip_refresh or self._gpu_cache is None:
+            want_stress_probe = bool((force_refresh or need_post_skip_refresh) and not gpu_alive)
             self._gpu_cache = probe_usb_gpu_status(
                 data_root=self.data_root,
                 pci_root=self.pci_root,
@@ -152,16 +158,47 @@ class ControlCenterContext:
             )
             if want_stress_probe:
                 self._gpu_stress_probed = True
-        else:
-            self._gpu_cache = dict(self._gpu_cache)
-            self._gpu_cache["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
-        self._gpu_cache["gpuRunnerAlive"] = gpu_alive
-        self._gpu_cache["gpuFinderAlive"] = gpu_finder_alive
-        self._gpu_cache["gpuStressInFlight"] = stress_inflight
+        out = dict(self._gpu_cache)
+        out["savedGpuProfiles"] = list_saved_uvgpu_profiles(self.data_root)
+        out["gpuRunnerAlive"] = gpu_alive
+        out["gpuFinderAlive"] = gpu_finder_alive
+        out["gpuStressInFlight"] = stress_inflight
         raw_gst = load_gpu_state(self.data_root)
-        self._gpu_cache["gpuDiscoveryState"] = reconcile_gpu_state(self.data_root, raw_gst, gpu_finder_alive)
-        self._gpu_cache["gpuPreCommitGuard"] = load_gpu_precommit_guard(self.data_root)
-        return self._gpu_cache
+        out["gpuDiscoveryState"] = reconcile_gpu_state(self.data_root, raw_gst, gpu_finder_alive)
+        out["gpuPreCommitGuard"] = load_gpu_precommit_guard(self.data_root)
+
+        gpu_live = read_gpu_live_heartbeat(self.data_root)
+        out["gpuLive"] = gpu_live
+        if isinstance(gpu_live, dict) and isinstance(out.get("primaryGpu"), dict):
+            has_live_metrics = bool(
+                gpu_live.get("active")
+                or gpu_live.get("coreClockMhz") is not None
+                or gpu_live.get("powerWatts") is not None
+                or gpu_live.get("tempC") is not None
+            )
+            if has_live_metrics:
+                pg_copy = dict(out["primaryGpu"])
+                lt_copy = dict(pg_copy.get("liveTelemetry") or {})
+                live_map = (
+                    ("coreClockMhz", "coreClockMhz"),
+                    ("memClockMhz", "memClockMhz"),
+                    ("powerWatts", "powerDrawWatts"),
+                    ("powerLimitWatts", "powerLimitWatts"),
+                    ("tempC", "tempC"),
+                    ("fanPct", "fanSpeedPct"),
+                    ("pstate", "pstate"),
+                    ("gpuUtilPct", "gpuUtilizationPct"),
+                    ("memUtilPct", "memUtilizationPct"),
+                    ("coreOffsetMhz", "coreClockOffsetMhz"),
+                    ("memOffsetMhz", "memClockOffsetMhz"),
+                    ("maxLockedClockMhz", "maxLockedClockMhz"),
+                )
+                for src_k, dst_k in live_map:
+                    if gpu_live.get(src_k) is not None:
+                        lt_copy[dst_k] = gpu_live[src_k]
+                pg_copy["liveTelemetry"] = lt_copy
+                out["primaryGpu"] = pg_copy
+        return out
 
     def _maybe_trigger_wifi_auto_sync(self, st: Optional[Dict[str, Any]], lan_ip: str, consent: Dict[str, Any]) -> None:
         if not st or str(st.get("status") or "") != "COMPLETED":
@@ -467,6 +504,7 @@ class ControlCenterContext:
                     pulses=pulses,
                     passes=passes,
                     simulate=use_sim,
+                    data_root=self.data_root,
                 )
             finally:
                 with self.lock:
@@ -608,7 +646,22 @@ class ControlCenterContext:
                 if use_sim:
                     cmd.append("--simulate")
                 clear_gpu_stop(self.data_root)
-                self.gpu_runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log_fd = -1
+                try:
+                    log_fd = os.open(
+                        "/tmp/undervolty-gpu-orch.log",
+                        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0),
+                        0o644,
+                    )
+                    self.gpu_runner_proc = subprocess.Popen(cmd, stdout=log_fd, stderr=subprocess.STDOUT)
+                except OSError:
+                    self.gpu_runner_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                finally:
+                    if log_fd >= 0:
+                        try:
+                            os.close(log_fd)
+                        except OSError:
+                            pass
                 return {
                     "ok": True,
                     "action": "gpu_start",
@@ -781,10 +834,23 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
 .gpu-field label{{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;}}
 .gpu-field input{{background:#0b1224;color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font-size:13px;width:100%;}}
 .gpu-note{{background:#0b1224;border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:12px;color:#cbd5e1;line-height:1.4;overflow-wrap:anywhere;margin-bottom:8px;}}
+.view-nav{{display:flex;gap:6px;margin-bottom:12px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:5px;}}
+.view-tab{{flex:1 1 0;text-align:center;background:transparent;color:var(--mut);border:1px solid transparent;border-radius:7px;padding:8px 8px;font-weight:700;font-size:13px;cursor:pointer;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}}
+.view-tab.active{{background:#0284c7;border-color:#38bdf8;color:#fff;}}
+.view-tab.gpu-live:not(.active){{color:#4ade80;border-color:#166534;background:#0f2419;}}
+.wrap.view-gpu .cpu-panel{{display:none !important;}}
+.wrap.view-gpu #gpuLabCard{{display:block !important;}}
+.phase-strip{{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px 0;}}
+.phase-chip{{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#090f20;color:var(--mut);border:1px solid var(--line);white-space:nowrap;}}
+.phase-chip.done{{color:var(--ok);border-color:#166534;background:#0f2419;}}
+.phase-chip.active{{color:#7dd3fc;border-color:#38bdf8;background:#0c2640;}}
+.phase-chip.bad{{color:var(--bad);border-color:#991b1b;background:#2a1215;}}
+.gpu-diag-warn{{display:none;background:#2a1215;border:1px solid #ef4444;border-radius:8px;padding:9px 10px;color:#fecaca;font-size:12px;line-height:1.45;overflow-wrap:anywhere;margin-bottom:8px;}}
+.gpu-diag-warn.amber{{background:#2a1f0d;border-color:#f59e0b;color:#fde68a;}}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="wrap" id="appWrap">
   <header>
     <div class="brand">
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#0284c7"/><path d="M13 3L5 14h6l-1 7 9-11h-6l0-7z" fill="#fff"/></svg>
@@ -797,6 +863,12 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     </div>
   </header>
 
+  <nav class="view-nav" id="viewNav" aria-label="Control Center View">
+    <button type="button" class="view-tab active" id="tabCpuView" onclick="setActiveView('cpu')">CPU Tuning</button>
+    <button type="button" class="view-tab" id="tabGpuView" onclick="setActiveView('gpu')">GPU Tuning</button>
+    <a class="view-tab" id="tabBiosView" href="/?view=bios">BIOS Guide</a>
+  </nav>
+
   <div class="card" id="lockdownBanner" style="display:none;border-color:#ef4444;background:#2a1215;">
     <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Secure Boot Kernel Lockdown Active (<span id="lockdownMode">integrity</span>) — Ring-0 SMU Blocked</div>
     <div style="font-size:13px;color:#fecaca;line-height:1.45;">
@@ -806,7 +878,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     </div>
   </div>
 
-  <div class="card" id="autoResumeBanner" style="display:none;border-color:#38bdf8;background:#0f2338;">
+  <div class="card cpu-panel" id="autoResumeBanner" style="display:none;border-color:#38bdf8;background:#0f2338;">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
       <div>
         <div id="autoResumeTitle" style="font-weight:700;color:#7dd3fc;">Auto-resuming interrupted run...</div>
@@ -821,12 +893,12 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     <div style="font-size:13px;color:#fde68a;">The USB filesystem mounted read-only after an unclean shutdown. Reboot once so automatic <code>fsck.fat</code> repairs it, or inspect the drive on Windows.</div>
   </div>
 
-  <div class="card" id="abortBanner" style="display:none;border-color:#ef4444;background:#2a1215;">
+  <div class="card cpu-panel" id="abortBanner" style="display:none;border-color:#ef4444;background:#2a1215;">
     <div id="abortBannerTitle" style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Run Aborted — SMU Reset to Safe CO=0</div>
     <div id="abortBannerReason" style="font-size:13px;color:#fecaca;line-height:1.45;overflow-wrap:anywhere;word-break:break-word;"></div>
   </div>
 
-  <div class="card">
+  <div class="card cpu-panel" id="cpuStatusCard">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
       <div>
         <div id="cpuTitle" style="font-weight:700;font-size:17px;">Detecting AMD AM5 Hardware...</div>
@@ -839,14 +911,14 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     <div id="runTimeLine" style="color:var(--acc);font-size:13px;font-weight:600;margin-top:4px;"></div>
   </div>
 
-  <div class="grid">
+  <div class="grid cpu-panel" id="cpuKpiGrid">
     <div class="card"><div class="kpi-lbl">Tctl / CCD0 / CCD1</div><div class="kpi-val" id="kpiTemp">--</div></div>
     <div class="card"><div class="kpi-lbl">Progress</div><div class="kpi-val" id="kpiPct">0%</div><div id="kpiPctSub" style="color:var(--mut);font-size:12px;margin-top:3px;"></div></div>
     <div class="card"><div class="kpi-lbl">Hard Crashes</div><div class="kpi-val" id="kpiCrash">0</div><div id="kpiCrashSub" style="color:var(--mut);font-size:12px;margin-top:3px;"></div></div>
     <div class="card"><div class="kpi-lbl">SMCA Errors</div><div class="kpi-val" id="kpiSmca">0</div></div>
   </div>
 
-  <div class="card" id="preflightCard" style="display:none;border-color:#0284c7;">
+  <div class="card cpu-panel" id="preflightCard" style="display:none;border-color:#0284c7;">
     <div class="card-hdr">
       <div>
         <div style="font-weight:700;font-size:16px;color:#7dd3fc;">Pre-Flight BIOS &amp; Rig Readiness</div>
@@ -857,7 +929,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     <div class="pf-list" id="preflightList"></div>
   </div>
 
-  <div class="card">
+  <div class="card cpu-panel" id="cpuActionCard">
     <div class="btns">
       <select id="profSel" onchange="userPickedProf=true;updateIdleEstimateLine()">
         <option value="Express">Express</option>
@@ -880,7 +952,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     <div id="msgLine" style="margin-top:8px;color:var(--acc);font-size:13px;"></div>
   </div>
 
-  <div class="card" id="benchAbLiveCard" style="display:none;border-color:#0284c7;background:#0c1e33;">
+  <div class="card cpu-panel" id="benchAbLiveCard" style="display:none;border-color:#0284c7;background:#0c1e33;">
     <div class="card-hdr" style="margin-bottom:6px;">
       <div id="benchAbLiveTitle" style="font-weight:700;color:#7dd3fc;">Running A/B Benchmark...</div>
       <span class="pill" id="benchAbPill">CO=0 vs Tuned</span>
@@ -892,7 +964,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     </div>
   </div>
 
-  <div class="card hero-complete" id="completeHeroCard" style="display:none;">
+  <div class="card hero-complete cpu-panel" id="completeHeroCard" style="display:none;">
     <div class="card-hdr">
       <div>
         <div style="font-weight:700;font-size:18px;color:#4ade80;">&#10003; Tune Complete — Apply Your Values</div>
@@ -943,7 +1015,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     </div>
   </div>
 
-  <div class="card" id="standaloneAbCard" style="display:none;border-color:#0284c7;">
+  <div class="card cpu-panel" id="standaloneAbCard" style="display:none;border-color:#0284c7;">
     <div class="card-hdr" style="margin-bottom:4px;">
       <div id="standaloneAbTitle" style="font-weight:700;font-size:15px;color:#7dd3fc;">Stock (CO=0) vs. Tuned A/B Benchmark</div>
       <button class="mini" id="btnStandaloneBenchAb" onclick="runBenchAbGuarded()">Re-run A/B</button>
@@ -951,7 +1023,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     <div class="ab-grid" id="standaloneAbGrid"></div>
   </div>
 
-  <div class="card" id="engMatrixCard">
+  <div class="card cpu-panel" id="engMatrixCard">
     <div class="card-hdr">
       <h3 style="margin:0;">Per-Core Curve Optimizer &amp; Ring-0 Micro-Stretch Matrix</h3>
       <button id="btnToggleMatrix" style="display:none;" onclick="toggleMatrixDetails()">Show Engineering Details</button>
@@ -964,7 +1036,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
     </div>
   </div>
 
-  <div class="card" id="exportCard" style="display:none;">
+  <div class="card cpu-panel" id="exportCard" style="display:none;">
     <h3 style="margin:0 0 10px 0;">Exports &amp; Windows / BIOS Transfer</h3>
     <div class="btns" style="margin-bottom:10px;">
       <a class="btn" href="/api/export/profile.uvprofile.json" download="undervolty-usb.uvprofile.json">Download .uvprofile.json</a>
@@ -988,18 +1060,22 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
       </div>
       <div class="btns" style="align-items:center;">
         <span class="pill" id="gpuModePill" style="display:none;">Probe Only</span>
+        <button class="mini" id="btnRefreshGpuTel" onclick="refreshGpuTelemetry()">Refresh</button>
         <button class="mini" id="btnToggleGpuLab" onclick="toggleGpuLab()">Open Lab</button>
       </div>
     </div>
     <div id="gpuLabBody" style="display:none;margin-top:10px;">
+      <div class="gpu-diag-warn" id="gpuBootDiagBanner"></div>
       <div class="gpu-note" id="gpuLabExplain">Automated 5-phase GPU Undervolt Finder (CUDA+Tensor, Vulkan 3D, Vulkan RT, GDDR7 bandwidth knee, P8&lt;-&gt;P0 cliff pulses) &amp; .uvgpu.json exporter.</div>
       <div id="gpuEngineBadges" class="btns" style="margin-bottom:8px;"></div>
+      <div class="ab-grid" id="gpuLiveKpis" style="margin-bottom:10px;"></div>
 
       <div style="background:#0b1224;border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;">
         <div class="card-hdr" style="margin-bottom:8px;">
           <div style="font-weight:700;font-size:13px;color:#7dd3fc;">Automated 5-Phase GPU Undervolt Finder</div>
           <span class="pill" id="gpuRunStatusPill">IDLE</span>
         </div>
+        <div class="phase-strip" id="gpuPhaseChips"></div>
         <div class="btns" style="margin-bottom:8px;">
           <select id="gpuPresetSel" aria-label="GPU Goal Preset">
             <option value="SweetSpot" selected>Sweet-Spot Undervolt</option>
@@ -1017,6 +1093,7 @@ select,input[type=text],input[type=number]{{max-width:100%;min-width:0;}}
         </div>
         <div id="gpuRunBox" style="display:none;">
           <div class="bar"><div id="gpuProgBar" style="width:0%"></div></div>
+          <div id="gpuRunMeta" style="font-size:12px;color:#7dd3fc;font-weight:600;margin-bottom:3px;"></div>
           <div id="gpuStageLabel" style="font-size:12px;color:#cbd5e1;overflow-wrap:anywhere;margin-bottom:6px;"></div>
           <div id="gpuAbortBox" style="display:none;background:#2a1215;border:1px solid #ef4444;border-radius:8px;padding:8px;color:#fecaca;font-size:12px;overflow-wrap:anywhere;margin-bottom:6px;"></div>
           <div class="ab-grid" id="gpuAbGrid" style="display:none;"></div>
@@ -1077,8 +1154,192 @@ let gpuLabUserToggled = false;
 let gpuLabProbedOnce = false;
 let gpuStressOpInFlight = false;
 let lastGpuFinderAlive = false;
+let activeView = (new URLSearchParams(window.location.search).get('view') || '').toLowerCase() === 'gpu' ? 'gpu' : 'cpu';
 let lastPreflightHash = '';
 let lastSeedListHash = '';
+function fmtSecsCompact(sec) {{
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return m + 'm ' + (rem < 10 ? '0' : '') + rem + 's';
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return h + 'h ' + (rm < 10 ? '0' : '') + rm + 'm';
+}}
+function setActiveView(viewName, pushUrl=true) {{
+  const v = (String(viewName || 'cpu').toLowerCase() === 'gpu') ? 'gpu' : 'cpu';
+  activeView = v;
+  const wrap = document.getElementById('appWrap');
+  const tabCpu = document.getElementById('tabCpuView');
+  const tabGpu = document.getElementById('tabGpuView');
+  if (wrap) wrap.classList.toggle('view-gpu', v === 'gpu');
+  if (tabCpu) tabCpu.classList.toggle('active', v === 'cpu');
+  if (tabGpu) tabGpu.classList.toggle('active', v === 'gpu');
+  if (v === 'gpu') {{
+    gpuLabExpanded = true;
+    const card = document.getElementById('gpuLabCard');
+    const body = document.getElementById('gpuLabBody');
+    const btn = document.getElementById('btnToggleGpuLab');
+    if (card) card.style.display = 'block';
+    if (body) body.style.display = 'block';
+    if (btn) btn.textContent = 'Hide Lab';
+    if (!gpuLabProbedOnce && !lastGpuFinderAlive && !gpuStressOpInFlight) {{
+      gpuLabProbedOnce = true;
+      fetch('/api/gpu/status?refresh=1', {{cache:'no-store'}}).then(() => poll()).catch(() => {{}});
+    }}
+  }}
+  if (pushUrl && window.history && typeof window.history.replaceState === 'function') {{
+    const nextUrl = v === 'gpu' ? '/?view=gpu' : '/';
+    try {{ window.history.replaceState(null, '', nextUrl); }} catch (_e) {{}}
+  }}
+  window.scrollTo(0, 0);
+}}
+async function refreshGpuTelemetry() {{
+  const btn = document.getElementById('btnRefreshGpuTel');
+  const msgEl = document.getElementById('gpuLabMsg');
+  if (lastGpuFinderAlive || gpuStressOpInFlight) return;
+  if (btn) btn.disabled = true;
+  if (msgEl) {{
+    msgEl.style.color = 'var(--acc)';
+    msgEl.textContent = 'Refreshing live GPU NVML telemetry & stress engines...';
+  }}
+  try {{
+    const r = await fetch('/api/gpu/status?refresh=1', {{cache:'no-store'}});
+    if (r.ok) {{
+      gpuLabProbedOnce = true;
+      if (msgEl) {{
+        msgEl.style.color = 'var(--ok)';
+        msgEl.textContent = 'GPU telemetry refreshed.';
+      }}
+    }}
+    await poll();
+  }} catch (e) {{
+    if (msgEl) {{
+      msgEl.style.color = 'var(--bad)';
+      msgEl.textContent = 'GPU refresh failed: ' + e;
+    }}
+  }} finally {{
+    if (btn) btn.disabled = lastGpuFinderAlive || gpuStressOpInFlight;
+  }}
+}}
+function renderGpuBootDiagBanner(primary, gs) {{
+  const el = document.getElementById('gpuBootDiagBanner');
+  if (!el) return;
+  const bd = (gs && gs.bootDiag && typeof gs.bootDiag === 'object') ? gs.bootDiag : null;
+  const liveReady = Boolean(primary && primary.liveTuningAvailable);
+  if (!primary || liveReady) {{
+    el.style.display = 'none';
+    el.textContent = '';
+    return;
+  }}
+  const ld = String((bd && bd.kernelLockdown) || 'none').toLowerCase();
+  const kmodErr = String((bd && bd.kmodError) || '').trim();
+  const mountErr = String((bd && bd.mountError) || '').trim();
+  const mods = Array.isArray(bd && bd.loadedNvidiaMods) ? bd.loadedNvidiaMods : [];
+  if (ld === 'integrity' || ld === 'confidentiality') {{
+    el.className = 'gpu-diag-warn';
+    el.style.display = 'block';
+    el.textContent = 'Secure Boot Kernel Lockdown (' + ld + ') blocked unsigned nvidia.ko. Reboot to BIOS (ASUS: Boot -> Secure Boot -> OS Type = Other OS) to unlock live GPU tuning.';
+  }} else if (kmodErr && mods.length === 0) {{
+    el.className = 'gpu-diag-warn';
+    el.style.display = 'block';
+    el.textContent = 'Boot diagnostic: nvidia-open module failed to load (' + kmodErr + '). Inspect UVDATA/undervolty/logs/gpu_boot_diag.json.';
+  }} else if (mountErr && !gs.gpuRuntimeMounted) {{
+    el.className = 'gpu-diag-warn amber';
+    el.style.display = 'block';
+    el.textContent = 'Boot diagnostic: gpu-runtime.sqfs mount failed (' + mountErr + ').';
+  }} else if (primary.gpuVendor === 'NVIDIA' && !gs.gpuRuntimeMounted) {{
+    el.className = 'gpu-diag-warn amber';
+    el.style.display = 'block';
+    el.textContent = 'Live NVIDIA tuning needs gpu-runtime.sqfs on UVDATA/undervolty/ (sync via New-UndervoltyUsb.ps1 -UpdateBootOnly -SyncGpuRuntime).';
+  }} else {{
+    el.style.display = 'none';
+    el.textContent = '';
+  }}
+}}
+function renderGpuLiveKpis(primary, glive, finderAlive, stressActive) {{
+  const grid = document.getElementById('gpuLiveKpis');
+  if (!grid) return;
+  const lt = (primary && primary.liveTelemetry) ? primary.liveTelemetry : {{}};
+  const liveActive = Boolean((glive && glive.active) || finderAlive || stressActive);
+  const pick = (kLive, kLt) => {{
+    if (glive && glive[kLive] != null) return glive[kLive];
+    if (lt && lt[kLt] != null) return lt[kLt];
+    return null;
+  }};
+  const cMhz = pick('coreClockMhz', 'coreClockMhz');
+  const mMhz = pick('memClockMhz', 'memClockMhz');
+  const pwrW = pick('powerWatts', 'powerDrawWatts');
+  const pwrLim = pick('powerLimitWatts', 'powerLimitWatts');
+  const tempC = pick('tempC', 'tempC');
+  const fanP = pick('fanPct', 'fanSpeedPct');
+  const pstate = pick('pstate', 'pstate');
+  const gUtil = pick('gpuUtilPct', 'gpuUtilizationPct');
+  const cOff = pick('coreOffsetMhz', 'coreClockOffsetMhz');
+  const mOff = pick('memOffsetMhz', 'memClockOffsetMhz');
+  const maxCap = pick('maxLockedClockMhz', 'maxLockedClockMhz');
+
+  const mk = (lbl, val, sub, tone) => {{
+    const t = document.createElement('div');
+    t.className = 'ab-tile' + (tone ? (' ' + tone) : '');
+    const l = document.createElement('div'); l.className = 'ab-lbl'; l.textContent = lbl;
+    const v = document.createElement('div'); v.className = 'ab-val'; v.textContent = val;
+    const s = document.createElement('div'); s.className = 'ab-sub'; s.textContent = sub;
+    t.appendChild(l); t.appendChild(v); t.appendChild(s);
+    return t;
+  }};
+  const frag = document.createDocumentFragment();
+  const cVal = cMhz != null ? (Math.round(Number(cMhz)).toLocaleString() + ' MHz') : '-- MHz';
+  const cOffN = Number(cOff || 0);
+  const cSub = (cOffN !== 0 ? ((cOffN > 0 ? '+' : '') + cOffN + ' MHz') : 'Offset 0') +
+    (maxCap ? (' • Cap ' + maxCap) : ' • Unlocked');
+  frag.appendChild(mk('Core Clock', cVal, cSub, liveActive ? 'pos' : ''));
+
+  const pVal = (pwrW != null ? (Number(pwrW).toFixed(0) + ' W') : '-- W') +
+    (tempC != null ? (' • ' + Math.round(Number(tempC)) + '°C') : '');
+  const pSub = (pwrLim ? ('Limit ' + Math.round(Number(pwrLim)) + 'W') : 'Limit --') +
+    (fanP != null ? (' • Fan ' + Math.round(Number(fanP)) + '%') : '');
+  frag.appendChild(mk('Power & Temp', pVal, pSub, (tempC != null && Number(tempC) >= 82) ? 'warn' : (liveActive ? 'pos' : '')));
+
+  const mVal = mMhz != null ? (Math.round(Number(mMhz)).toLocaleString() + ' MHz') : '-- MHz';
+  const mOffN = Number(mOff || 0);
+  const mSub = mOffN !== 0 ? ('Offset ' + (mOffN > 0 ? '+' : '') + mOffN + ' MHz') : 'GDDR7 Stock (+0)';
+  frag.appendChild(mk('GDDR7 Memory', mVal, mSub, mOffN > 0 ? 'pos' : ''));
+
+  const psTxt = pstate != null ? ('P' + pstate) : (liveActive ? 'ACTIVE' : 'IDLE');
+  const uTxt = gUtil != null ? (Math.round(Number(gUtil)) + '% GPU') : (liveActive ? 'Under Load' : 'Standby');
+  const stVal = (liveActive ? '● ' : '○ ') + psTxt + ' • ' + uTxt;
+  let stSub = liveActive ? 'Streaming 1s live telemetry' : 'Tap Refresh or Start Finder';
+  if (glive && glive.active && Number(glive.stepTargetSec || 0) > 0) {{
+    stSub = 'Step ' + Number(glive.stepElapsedSec || 0).toFixed(0) + 's / ' + Number(glive.stepTargetSec || 0).toFixed(0) + 's';
+  }} else if (glive && glive.active && Number(glive.runElapsedSec || 0) > 0) {{
+    stSub = 'Elapsed ' + fmtSecsCompact(glive.runElapsedSec);
+  }}
+  frag.appendChild(mk('Status / Load', stVal, stSub, liveActive ? 'pos' : ''));
+  grid.replaceChildren(frag);
+}}
+function renderGpuPhaseChips(phaseIdx, gStatus) {{
+  const wrap = document.getElementById('gpuPhaseChips');
+  if (!wrap) return;
+  const labels = ['P0 Stock', 'P1 V/F', 'P2 Transients', 'P3 GDDR7', 'P4 Soak'];
+  const frag = document.createDocumentFragment();
+  labels.forEach((lbl, idx) => {{
+    const sp = document.createElement('span');
+    let cls = 'phase-chip';
+    if (gStatus === 'COMPLETED' || (gStatus === 'RUNNING' && idx < phaseIdx)) {{
+      cls += ' done';
+    }} else if (gStatus === 'RUNNING' && idx === phaseIdx) {{
+      cls += ' active';
+    }} else if (gStatus === 'ABORTED' && idx === phaseIdx) {{
+      cls += ' bad';
+    }}
+    sp.className = cls;
+    sp.textContent = lbl;
+    frag.appendChild(sp);
+  }});
+  wrap.replaceChildren(frag);
+}}
 function renderPreflightWizard(d) {{
   const card = document.getElementById('preflightCard');
   const listEl = document.getElementById('preflightList');
@@ -1289,17 +1550,39 @@ function renderGpuLab(d) {{
   const bab = d.benchAb || null;
   const gs = d.gpuStatus || {{}};
   const gst = gs.gpuDiscoveryState || null;
+  const glive = gs.gpuLive || null;
   const gpuAlive = Boolean(gs.gpuRunnerAlive);
-  const gpuAborted = Boolean(gst && gst.status === 'ABORTED');
+  const finderAlive = (gs.gpuFinderAlive !== undefined) ? Boolean(gs.gpuFinderAlive) : gpuAlive;
+  const stressActive = Boolean(gs.gpuStressInFlight) || gpuStressOpInFlight;
+  const effRunning = finderAlive || Boolean(glive && glive.active && glive.mode === 'finder');
+  const gpuAborted = Boolean(gst && gst.status === 'ABORTED' && !effRunning);
   const ld = String(d.kernelLockdown || 'none').toLowerCase();
   const ldBlocked = (ld === 'integrity' || ld === 'confidentiality') && !d.smuDevicePresent;
-  const allowedState = (gpuAlive || stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false;
+  const allowedState = (activeView === 'gpu') || ((gpuAlive || stStr === 'IDLE' || stStr === 'COMPLETED') && !d.runnerAlive && !(ar && ar.active) && !(bab && bab.active) && !ldBlocked && d.usbWritable !== false);
+
+  const tabGpu = document.getElementById('tabGpuView');
+  if (tabGpu) {{
+    if (effRunning) {{
+      const tabPct = Math.max(1, Math.round(Number((gst && gst.percentComplete) || (glive && glive.percentComplete) || 1)));
+      const tabW = (glive && glive.powerWatts != null) ? (Math.round(Number(glive.powerWatts)) + 'W') : (tabPct + '%');
+      tabGpu.textContent = 'GPU ⚡ ' + (tabPct > 3 ? (tabPct + '%') : tabW);
+      tabGpu.classList.add('gpu-live');
+    }} else if (stressActive) {{
+      const tabW = (glive && glive.powerWatts != null) ? (Math.round(Number(glive.powerWatts)) + 'W') : 'Stress';
+      tabGpu.textContent = 'GPU ⚡ ' + tabW;
+      tabGpu.classList.add('gpu-live');
+    }} else {{
+      tabGpu.textContent = 'GPU Tuning';
+      tabGpu.classList.remove('gpu-live');
+    }}
+  }}
+
   if (!allowedState) {{
     card.style.display = 'none';
     return;
   }}
   card.style.display = 'block';
-  if ((gpuAlive || gpuAborted) && !gpuLabExpanded && !gpuLabUserToggled) {{
+  if ((activeView === 'gpu' || gpuAlive || gpuAborted) && !gpuLabExpanded && (!gpuLabUserToggled || activeView === 'gpu')) {{
     gpuLabExpanded = true;
     const body = document.getElementById('gpuLabBody');
     const btn = document.getElementById('btnToggleGpuLab');
@@ -1326,6 +1609,9 @@ function renderGpuLab(d) {{
     if (modePill) modePill.style.display = 'none';
   }}
 
+  renderGpuBootDiagBanner(primary, gs);
+  renderGpuLiveKpis(primary, glive, effRunning, stressActive);
+
   const badgesEl = document.getElementById('gpuEngineBadges');
   if (badgesEl) {{
     const sc = gs.stressCapabilities || {{}};
@@ -1348,20 +1634,20 @@ function renderGpuLab(d) {{
   const btnStart = document.getElementById('btnStartGpuFinder');
   const btnStop = document.getElementById('btnStopGpuFinder');
   const btnReset = document.getElementById('btnResetGpuStock');
+  const btnRefresh = document.getElementById('btnRefreshGpuTel');
   const btnComb = document.getElementById('btnGpuStressComb');
   const btnTrans = document.getElementById('btnGpuStressTrans');
   const btnVram = document.getElementById('btnGpuStressVram');
   const runPill = document.getElementById('gpuRunStatusPill');
   const runBox = document.getElementById('gpuRunBox');
   const progBar = document.getElementById('gpuProgBar');
+  const runMetaEl = document.getElementById('gpuRunMeta');
   const stageEl = document.getElementById('gpuStageLabel');
   const abortBox = document.getElementById('gpuAbortBox');
   const abGrid = document.getElementById('gpuAbGrid');
   const stepWrap = document.getElementById('gpuStepWrap');
   const stepRows = document.getElementById('gpuStepRows');
 
-  const finderAlive = (gs.gpuFinderAlive !== undefined) ? Boolean(gs.gpuFinderAlive) : gpuAlive;
-  const stressActive = Boolean(gs.gpuStressInFlight) || gpuStressOpInFlight;
   const stressBusy = finderAlive || stressActive;
   lastGpuFinderAlive = finderAlive;
   if (btnStart) {{
@@ -1370,21 +1656,62 @@ function renderGpuLab(d) {{
   }}
   if (btnStop) btnStop.style.display = finderAlive ? '' : 'none';
   if (btnReset) btnReset.disabled = stressActive;
+  if (btnRefresh) btnRefresh.disabled = stressBusy;
   if (btnComb) btnComb.disabled = stressBusy;
   if (btnTrans) btnTrans.disabled = stressBusy;
   if (btnVram) btnVram.disabled = stressBusy;
 
-  if (gst && gst.status) {{
-    const gStatus = String(gst.status);
+  if (stressActive && glive && glive.active && glive.mode === 'standalone_stress') {{
+    const sMsgEl = document.getElementById('gpuStressMsg');
+    if (sMsgEl) {{
+      const bits = [];
+      if (Number(glive.stepTargetSec || 0) > 0) {{
+        bits.push(Number(glive.stepElapsedSec || 0).toFixed(1) + 's/' + Number(glive.stepTargetSec || 0).toFixed(1) + 's');
+      }}
+      if (glive.powerWatts != null) bits.push(Number(glive.powerWatts).toFixed(0) + ' W');
+      if (glive.coreClockMhz != null) bits.push(Math.round(Number(glive.coreClockMhz)) + ' MHz');
+      if (glive.tempC != null) bits.push(Math.round(Number(glive.tempC)) + '°C');
+      sMsgEl.style.color = 'var(--acc)';
+      sMsgEl.textContent = (glive.stageLabel || ('Running ' + String(glive.op || 'stress'))) + (bits.length ? (' • ' + bits.join(' • ')) : '');
+    }}
+  }}
+
+  if ((gst && gst.status) || effRunning) {{
+    const gStatus = effRunning ? 'RUNNING' : String(gst.status);
+    const phaseIdx = Number((effRunning && glive && glive.mode === 'finder' && glive.phaseIndex != null) ? glive.phaseIndex : ((gst && gst.phaseIndex) || 0));
+    renderGpuPhaseChips(phaseIdx, gStatus);
     if (runPill) {{
       runPill.textContent = gStatus;
       runPill.className = 'pill ' + (gStatus === 'COMPLETED' || gStatus === 'RUNNING' ? 'ok' : (gStatus === 'ABORTED' ? 'bad' : 'warn'));
     }}
     if (runBox) runBox.style.display = 'block';
-    if (progBar) progBar.style.width = Math.max(0, Math.min(100, Number(gst.percentComplete || 0))) + '%';
-    if (stageEl) stageEl.textContent = String(gst.stageLabel || gst.currentPhase || '');
+    const rawPct = Number((gst && gst.percentComplete != null) ? gst.percentComplete : ((glive && glive.percentComplete) || 2));
+    const dispPct = effRunning ? Math.max(2, Math.min(100, rawPct)) : Math.max(0, Math.min(100, rawPct));
+    if (progBar) progBar.style.width = dispPct + '%';
+    if (runMetaEl) {{
+      if (effRunning) {{
+        const mParts = [dispPct.toFixed(0) + '%'];
+        if (glive && Number(glive.runElapsedSec || 0) > 0) mParts.push('Elapsed ' + fmtSecsCompact(glive.runElapsedSec));
+        if (glive && glive.active && Number(glive.stepTargetSec || 0) > 0) {{
+          mParts.push('Step ' + Number(glive.stepElapsedSec || 0).toFixed(0) + 's/' + Number(glive.stepTargetSec || 0).toFixed(0) + 's');
+        }}
+        if (glive && glive.powerWatts != null) mParts.push(Number(glive.powerWatts).toFixed(0) + ' W');
+        if (glive && glive.coreClockMhz != null) mParts.push(Math.round(Number(glive.coreClockMhz)) + ' MHz');
+        runMetaEl.textContent = mParts.join(' • ');
+        runMetaEl.style.display = 'block';
+      }} else {{
+        runMetaEl.textContent = '';
+        runMetaEl.style.display = 'none';
+      }}
+    }}
+    const stageTxt = String(
+      (effRunning && glive && glive.mode === 'finder' && glive.stageLabel)
+        ? glive.stageLabel
+        : ((gst && (gst.stageLabel || gst.currentPhase)) || 'Phase 0/4: Starting GPU Undervolt Finder & initializing CUDA/Vulkan engines...')
+    );
+    if (stageEl) stageEl.textContent = stageTxt;
     if (abortBox) {{
-      if (gStatus === 'ABORTED' && gst.abortReason) {{
+      if (gStatus === 'ABORTED' && gst && gst.abortReason) {{
         abortBox.style.display = 'block';
         abortBox.textContent = 'GPU Finder Aborted: ' + String(gst.abortReason);
       }} else {{
@@ -1392,7 +1719,7 @@ function renderGpuLab(d) {{
       }}
     }}
     if (abGrid) {{
-      if (gStatus === 'COMPLETED' && gst.recommended && gst.delta) {{
+      if (gStatus === 'COMPLETED' && gst && gst.recommended && gst.delta) {{
         abGrid.style.display = 'grid';
         const rec = gst.recommended;
         const del = gst.delta;
@@ -1423,7 +1750,7 @@ function renderGpuLab(d) {{
       }}
     }}
     if (stepWrap && stepRows) {{
-      const steps = Array.isArray(gst.steps) ? gst.steps.slice(-8) : [];
+      const steps = (gst && Array.isArray(gst.steps)) ? gst.steps.slice(-8) : [];
       if (steps.length > 0) {{
         stepWrap.style.display = 'block';
         const sFrag = document.createDocumentFragment();
@@ -1452,8 +1779,10 @@ function renderGpuLab(d) {{
       }}
     }}
   }} else {{
+    renderGpuPhaseChips(0, 'IDLE');
     if (runPill) {{ runPill.textContent = 'IDLE'; runPill.className = 'pill'; }}
     if (runBox) runBox.style.display = 'none';
+    if (runMetaEl) {{ runMetaEl.textContent = ''; runMetaEl.style.display = 'none'; }}
   }}
 
   const saved = Array.isArray(gs.savedGpuProfiles) ? gs.savedGpuProfiles : [];
@@ -1494,6 +1823,16 @@ async function startGpuFinder() {{
     const j = await r.json();
     msgEl.style.color = j.ok ? 'var(--ok)' : 'var(--warn)';
     msgEl.textContent = j.ok ? (j.message || 'GPU Finder started.') : ('Error: ' + (j.message || j.error));
+    if (j.ok) {{
+      const runPill = document.getElementById('gpuRunStatusPill');
+      const runBox = document.getElementById('gpuRunBox');
+      const progBar = document.getElementById('gpuProgBar');
+      const stageEl = document.getElementById('gpuStageLabel');
+      if (runPill) {{ runPill.textContent = 'RUNNING'; runPill.className = 'pill ok'; }}
+      if (runBox) runBox.style.display = 'block';
+      if (progBar) progBar.style.width = '2%';
+      if (stageEl) stageEl.textContent = 'Phase 0/4: Probing GPU driver & initializing CUDA/Vulkan engines...';
+    }}
     poll();
   }} catch (e) {{
     msgEl.style.color = 'var(--bad)';
@@ -2269,10 +2608,11 @@ async function poll() {{
     }}
   }}
 }}
+setActiveView(activeView, false);
 poll();
 setInterval(poll, 2500);
 setInterval(async () => {{
-  if (lastBenchAbActive && !autoFastPollBusy) {{
+  if ((lastBenchAbActive || lastGpuFinderAlive || gpuStressOpInFlight) && !autoFastPollBusy) {{
     autoFastPollBusy = true;
     try {{ await poll(); }} finally {{ autoFastPollBusy = false; }}
   }}

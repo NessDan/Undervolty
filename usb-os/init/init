@@ -194,7 +194,18 @@ fi
 # Stage optional RAM-resident Linux GPU Runtime Pack (gpu-runtime.sqfs from UVDATA)
 # Copies into a dedicated RAM tmpfs (/run/gpu-stage) before loop-mounting so ZERO open FDs
 # ever hold /mnt/usb busy during clean read-only USB quiesce on reboot!
+HAS_NVIDIA_PCI=0
+for vfile in /sys/bus/pci/devices/*/vendor; do
+    [ -r "$vfile" ] || continue
+    vval=$(cat "$vfile" 2>/dev/null || true)
+    if [ "$vval" = "0x10de" ]; then
+        HAS_NVIDIA_PCI=1
+        break
+    fi
+done
 GPU_SQFS_SRC=""
+GPU_RUNTIME_MOUNTED=0
+rm -f /tmp/uv_gpu_mount.err /tmp/uv_nv_mod.err 2>/dev/null || true
 if [ -f "$DATA_ROOT/gpu-runtime.sqfs" ]; then
     GPU_SQFS_SRC="$DATA_ROOT/gpu-runtime.sqfs"
 elif [ -f "/opt/undervolty/gpu-runtime.sqfs" ]; then
@@ -213,6 +224,7 @@ if [ -n "$GPU_SQFS_SRC" ]; then
         if busybox mount -t tmpfs -o "size=${TMPFS_MB}M" tmpfs /run/gpu-stage 2>/dev/null && \
            busybox cp "$GPU_SQFS_SRC" /run/gpu-stage/gpu-runtime.sqfs 2>/dev/null && \
            busybox mount -t squashfs -o loop,ro /run/gpu-stage/gpu-runtime.sqfs /opt/undervolty/gpu-runtime 2>/tmp/uv_gpu_mount.err; then
+            GPU_RUNTIME_MOUNTED=1
             if [ -d /opt/undervolty/gpu-runtime/lib/firmware/nvidia ]; then
                 ln -sfn /opt/undervolty/gpu-runtime/lib/firmware/nvidia /lib/firmware/nvidia
             fi
@@ -231,15 +243,6 @@ if [ -n "$GPU_SQFS_SRC" ]; then
             echo "[init] Mounted RAM GPU Runtime Pack at /opt/undervolty/gpu-runtime"
 
             # Load nvidia-open kernel modules only on real hardware (SIM_MODE=0) when NVIDIA PCI GPU (0x10de) is present
-            HAS_NVIDIA_PCI=0
-            for vfile in /sys/bus/pci/devices/*/vendor; do
-                [ -r "$vfile" ] || continue
-                vval=$(cat "$vfile" 2>/dev/null || true)
-                if [ "$vval" = "0x10de" ]; then
-                    HAS_NVIDIA_PCI=1
-                    break
-                fi
-            done
             NV_MOD_DIR="/opt/undervolty/gpu-runtime/lib/modules/$KVER/nvidia-open"
             if [ "$SIM_MODE" = "0" ] && [ "$HAS_NVIDIA_PCI" = "1" ] && [ -f "$NV_MOD_DIR/nvidia.ko" ]; then
                 echo "[init] Loading NVIDIA open kernel modules (nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm modeset=0 fbdev=0)..."
@@ -278,13 +281,60 @@ if [ -n "$GPU_SQFS_SRC" ]; then
                     [ -c /dev/nvidia-caps/nvidia-cap1 ] || mknod -m 666 /dev/nvidia-caps/nvidia-cap1 c "$CAPS_MAJOR" 1 2>/dev/null || true
                     [ -c /dev/nvidia-caps/nvidia-cap2 ] || mknod -m 666 /dev/nvidia-caps/nvidia-cap2 c "$CAPS_MAJOR" 2 2>/dev/null || true
                 fi
+            elif [ "$SIM_MODE" = "0" ] && [ "$HAS_NVIDIA_PCI" = "1" ] && [ ! -f "$NV_MOD_DIR/nvidia.ko" ]; then
+                echo "Missing nvidia.ko for kernel $KVER in $NV_MOD_DIR" > /tmp/uv_nv_mod.err
             fi
         else
             echo "[init] WARN: Failed to mount gpu-runtime.sqfs: $(cat /tmp/uv_gpu_mount.err 2>/dev/null)"
         fi
     else
+        echo "Insufficient RAM for gpu-runtime.sqfs (${MEM_TOTAL_KB:-0} kB < ${REQ_MEM_KB} kB)" > /tmp/uv_gpu_mount.err
         echo "[init] Skipping gpu-runtime.sqfs (insufficient RAM: ${MEM_TOTAL_KB:-0} kB < ${REQ_MEM_KB} kB)."
     fi
+fi
+
+# Capture one-shot GPU boot diagnostic JSON in RAM (/tmp) and persist a closed copy to UVDATA/logs/ (ZERO open FDs!)
+python3 - "$KVER" "$SIM_MODE" "$HAS_NVIDIA_PCI" "$GPU_SQFS_SRC" "$GPU_RUNTIME_MOUNTED" <<'PYEOF' 2>/dev/null || true
+import json, os, re, sys
+kver, sim_s, nv_pci_s, sqfs_src, rt_m_s = sys.argv[1:6]
+def _read_txt(p, lim=600):
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()[:lim]
+    except OSError:
+        return ""
+mods = []
+for line in _read_txt("/proc/modules", 16384).splitlines():
+    name = line.split()[0] if line.split() else ""
+    if name.startswith("nvidia"):
+        mods.append(name)
+ld_raw = _read_txt("/sys/kernel/security/lockdown", 128)
+m_ld = re.search(r"\[([a-zA-Z0-9_-]+)\]", ld_raw)
+ld_mode = m_ld.group(1) if m_ld else (ld_raw or "none")
+nodes = {
+    p: os.path.exists(p)
+    for p in ("/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm", "/dev/nvidia-modeset", "/dev/dri/renderD128")
+}
+diag = {
+    "kver": kver,
+    "simMode": sim_s == "1",
+    "hasNvidiaPci": nv_pci_s == "1",
+    "gpuSqfsSource": sqfs_src,
+    "gpuRuntimeMounted": rt_m_s == "1",
+    "loadedNvidiaMods": mods,
+    "devNodes": nodes,
+    "kernelLockdown": ld_mode,
+    "mountError": _read_txt("/tmp/uv_gpu_mount.err"),
+    "kmodError": _read_txt("/tmp/uv_nv_mod.err"),
+}
+with open("/tmp/undervolty-gpu-boot-diag.json", "w", encoding="utf-8") as f:
+    json.dump(diag, f, indent=2)
+    f.write("\n")
+PYEOF
+if [ "$USB_MOUNTED" = "1" ] && [ -f /tmp/undervolty-gpu-boot-diag.json ]; then
+    busybox mkdir -p "$DATA_ROOT/logs" 2>/dev/null || true
+    cp /tmp/undervolty-gpu-boot-diag.json "$DATA_ROOT/logs/gpu_boot_diag.json" 2>/dev/null || true
+    sync
 fi
 
 # Stage any optional user-provided NIC/Wi-Fi firmware blobs from UVDATA before loading network drivers

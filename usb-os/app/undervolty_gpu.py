@@ -1399,6 +1399,87 @@ def read_gpu_runtime_manifest(mount_dir: str = GPU_RUNTIME_MOUNT) -> Optional[Di
         return None
 
 
+def read_gpu_boot_diag(data_root: str = "", tmp_dir: str = "/tmp") -> Optional[Dict[str, Any]]:
+    """Read one-shot GPU boot diagnostic JSON from RAM (/tmp) or fallback <data_root>/logs/gpu_boot_diag.json."""
+    cands: List[str] = []
+    if tmp_dir:
+        cands.append(os.path.join(tmp_dir, "undervolty-gpu-boot-diag.json"))
+    if data_root:
+        cands.append(os.path.join(os.path.abspath(data_root), "logs", "gpu_boot_diag.json"))
+    for path in cands:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            if isinstance(doc, dict):
+                return doc
+        except Exception:
+            continue
+    return None
+
+
+def _build_nvidia_unavailable_explanation(
+    gpu_name: str,
+    pci_device_id: str,
+    drv: str,
+    rt_mounted: bool,
+    nvml_err: str,
+    boot_diag: Optional[Dict[str, Any]],
+) -> str:
+    bd = boot_diag if isinstance(boot_diag, dict) else {}
+    ld = str(bd.get("kernelLockdown") or "none").lower()
+    loaded_mods = bd.get("loadedNvidiaMods") if isinstance(bd.get("loadedNvidiaMods"), list) else []
+    kmod_err = sanitize_no_paths(str(bd.get("kmodError") or ""), 200)
+    mount_err = sanitize_no_paths(str(bd.get("mountError") or ""), 200)
+    sqfs_src = str(bd.get("gpuSqfsSource") or "").strip()
+    dev_nodes = bd.get("devNodes") if isinstance(bd.get("devNodes"), dict) else {}
+    nvml_clean = sanitize_no_paths(nvml_err or "", 140)
+
+    if ld in ("integrity", "confidentiality") and not loaded_mods:
+        return (
+            f"Detected {gpu_name} ({pci_device_id}), but UEFI Secure Boot Kernel Lockdown ({ld}) blocked unsigned nvidia.ko! "
+            "Reboot to BIOS (ASUS AM5: Boot -> Secure Boot -> OS Type = Other OS; MSI/Gigabyte/ASRock: Secure Boot = Disabled), "
+            "save (F10), and boot USB again for live 5-Phase GPU tuning."
+        )
+    if kmod_err and not loaded_mods:
+        return (
+            f"Detected {gpu_name} ({pci_device_id}, driver: {drv}), but nvidia-open kernel module failed to load at boot: "
+            f"{kmod_err}. Inspect UVDATA/undervolty/logs/gpu_boot_diag.json or rebuild USB boot payload."
+        )
+    if mount_err and not rt_mounted:
+        return (
+            f"Detected {gpu_name} ({pci_device_id}, driver: {drv}), but gpu-runtime.sqfs failed to mount into RAM: "
+            f"{mount_err}."
+        )
+    if rt_mounted or bd.get("gpuRuntimeMounted"):
+        missing_nodes = [n for n in ("/dev/nvidiactl", "/dev/nvidia0") if dev_nodes and not dev_nodes.get(n)]
+        extra_bits = []
+        if kmod_err:
+            extra_bits.append(f"kmod: {kmod_err}")
+        if missing_nodes:
+            extra_bits.append("missing " + ", ".join(missing_nodes))
+        if nvml_clean:
+            extra_bits.append(f"NVML: {nvml_clean}")
+        detail = "; ".join(extra_bits) if extra_bits else "NVML initialization failed"
+        return (
+            f"Detected {gpu_name} ({pci_device_id}, driver: {drv}) with RAM gpu-runtime mounted, "
+            f"but live NVML is unavailable ({detail}). Check UVDATA/undervolty/logs/gpu_boot_diag.json."
+        )
+    if bd and not sqfs_src:
+        return (
+            f"Detected {gpu_name} ({pci_device_id}, driver: {drv}), but gpu-runtime.sqfs was not found on UVDATA/undervolty/. "
+            "Run New-UndervoltyUsb.ps1 -UpdateBootOnly -SyncGpuRuntime (after Build-UndervoltyUsb.ps1 -IncludeGpuRuntime) "
+            "to enable live 5-Phase USB GPU tuning, or export a .uvgpu.json profile here for Windows import."
+        )
+    return (
+        f"Detected {gpu_name} ({pci_device_id}, driver: {drv}). "
+        "Live NVIDIA Blackwell/Ada 5-Phase USB tuning requires nvidia-open + gpu-runtime.sqfs "
+        "(build with Build-UndervoltyUsb.ps1 -IncludeGpuRuntime and copy gpu-runtime.sqfs to UVDATA/undervolty/); "
+        "you can also craft & save a .uvgpu.json profile here for 1-click Windows Undervolty import."
+    )
+
+
 def probe_gpu_stress_capabilities(
     gpustress_bin: str = DEFAULT_GPUSTRESS_BIN,
     simulate: bool = False,
@@ -1506,12 +1587,15 @@ def probe_usb_gpu_status(
     probe_stress: bool = False,
     simulate: bool = False,
     skip_nvml: bool = False,
+    boot_diag: Optional[Dict[str, Any]] = None,
+    tmp_dir: str = "/tmp",
 ) -> Dict[str, Any]:
-    """Probe PCI GPUs, NVML / amdgpu capabilities, GPU runtime pack, and saved USB .uvgpu.json profiles."""
+    """Probe PCI GPUs, NVML / amdgpu capabilities, GPU runtime pack, boot diagnostics, and saved USB .uvgpu.json profiles."""
     pci_gpus = enumerate_pci_gpus(pci_root=pci_root)
     enriched: List[Dict[str, Any]] = []
     rt_manifest = read_gpu_runtime_manifest()
     rt_mounted = rt_manifest is not None
+    resolved_boot_diag = boot_diag if isinstance(boot_diag, dict) else read_gpu_boot_diag(data_root=data_root, tmp_dir=tmp_dir)
 
     nvml_info: Optional[Dict[str, Any]] = None
     nvml_err = ""
@@ -1559,10 +1643,28 @@ def probe_usb_gpu_status(
                         "powerLimitWatts": nvml_info.get("powerLimitWatts"),
                         "fanSpeedPct": nvml_info.get("fanSpeedPct"),
                         "pstate": nvml_info.get("pstate"),
+                        "gpuUtilizationPct": nvml_info.get("gpuUtilizationPct"),
+                        "memUtilizationPct": nvml_info.get("memUtilizationPct"),
                         "coreClockOffsetMhz": nvml_info.get("coreClockOffsetMhz", 0),
                         "memClockOffsetMhz": nvml_info.get("memClockOffsetMhz", 0),
                     },
                     "explanation": "Live NVIDIA NVML V/F offset & locked-clock API active via libnvidia-ml.so.1 — 5-Phase USB GPU Undervolt Finder ready.",
+                })
+            elif skip_nvml and drv == "nvidia":
+                item.update({
+                    "driverVersion": drv,
+                    "nvmlAvailable": True,
+                    "liveTuningAvailable": True,
+                    "vfUndervoltSupported": True,
+                    "method": "nvml_clock_offset_v1_locked_cap",
+                    "capabilities": {
+                        "nvmlClockOffsetV1Size": NVML_CLOCK_OFFSET_V1_SIZE,
+                        "nvmlClockOffsetV1Version": f"0x{NVML_CLOCK_OFFSET_V1_VERSION:08x}",
+                        "gpuRuntimeMounted": rt_mounted,
+                        "nvmlSkipped": True,
+                    },
+                    "liveTelemetry": {},
+                    "explanation": "Live NVIDIA driver active (direct NVML probe deferred while GPU Finder/Stress is streaming live telemetry).",
                 })
             else:
                 item.update({
@@ -1580,11 +1682,13 @@ def probe_usb_gpu_status(
                         "windowsImportReady": True,
                     },
                     "liveTelemetry": {},
-                    "explanation": (
-                        f"Detected {item['gpuName']} ({item['pciDeviceId']}, driver: {drv}). "
-                        "Live NVIDIA Blackwell/Ada 5-Phase USB tuning requires nvidia-open + gpu-runtime.sqfs "
-                        "(build with Build-UndervoltyUsb.ps1 -IncludeGpuRuntime and copy gpu-runtime.sqfs to UVDATA/undervolty/); "
-                        "you can also craft & save a .uvgpu.json profile here for 1-click Windows Undervolty import."
+                    "explanation": _build_nvidia_unavailable_explanation(
+                        item["gpuName"],
+                        item["pciDeviceId"],
+                        drv,
+                        rt_mounted,
+                        nvml_err,
+                        resolved_boot_diag,
                     ),
                 })
         elif item["gpuVendor"] == "AMD":
@@ -1642,8 +1746,10 @@ def probe_usb_gpu_status(
         "primaryGpu": primary,
         "gpuRuntimeMounted": rt_mounted,
         "gpuRuntimeManifest": rt_manifest,
+        "bootDiag": resolved_boot_diag,
         "stressCapabilities": stress_caps,
         "savedGpuProfiles": saved_list,
+        "nvmlSkipped": bool(skip_nvml),
         "schemaVersion": 1,
     }
 

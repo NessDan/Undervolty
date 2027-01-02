@@ -79,6 +79,193 @@ def get_gpu_lock_path(data_root: str, tmp_dir: str = "/tmp") -> str:
     return os.path.join(abs_root, "state", "gpu_orchestrator.lock")
 
 
+def get_gpu_live_path(data_root: str, tmp_dir: str = "/tmp") -> str:
+    """Return a RAM-backed live GPU telemetry heartbeat path in /tmp keyed by sha1(realpath(data_root))[:12]
+    so 1s telemetry updates NEVER touch FAT32 /mnt/usb."""
+    abs_root = os.path.abspath(data_root)
+    real_root = os.path.realpath(abs_root)
+    if tmp_dir and os.path.isdir(tmp_dir) and os.access(tmp_dir, os.W_OK):
+        digest = hashlib.sha1(real_root.encode("utf-8")).hexdigest()[:12]
+        return os.path.join(tmp_dir, f"undervolty-gpu-live-{digest}.json")
+    return os.path.join(abs_root, "state", "gpu_live.json")
+
+
+def write_gpu_live_heartbeat(
+    data_root: str,
+    payload: Dict[str, Any],
+    tmp_dir: str = "/tmp",
+) -> str:
+    """Atomically write live GPU telemetry snapshot to RAM /tmp (zero FAT32 writes, O_CLOEXEC)."""
+    path = get_gpu_live_path(data_root, tmp_dir=tmp_dir)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    doc = dict(payload)
+    doc["updatedUtc"] = utc_now_iso()
+    doc["updatedEpoch"] = round(time.time(), 3)
+    raw = json.dumps(doc).encode("utf-8")
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = -1
+    try:
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0),
+            0o644,
+        )
+        os.write(fd, raw)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+    return path
+
+
+def read_gpu_live_heartbeat(
+    data_root: str,
+    tmp_dir: str = "/tmp",
+    max_age_sec: float = 15.0,
+) -> Optional[Dict[str, Any]]:
+    """Read live RAM GPU telemetry heartbeat if present and fresh (within max_age_sec)."""
+    if not data_root:
+        return None
+    path = get_gpu_live_path(data_root, tmp_dir=tmp_dir)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict):
+            return None
+        upd = float(doc.get("updatedEpoch") or 0.0)
+        if max_age_sec > 0.0 and upd > 0.0:
+            age = time.time() - upd
+            if age > float(max_age_sec):
+                return None
+            doc["ageSec"] = round(max(0.0, age), 2)
+        return doc
+    except Exception:
+        return None
+
+
+def append_gpu_orchestrator_log(data_root: str, tag: str, message: str) -> None:
+    """Append a concise milestone line to <data_root>/logs/gpu_orchestrator.log via short closed write (0 open FDs)."""
+    if not data_root:
+        return
+    try:
+        log_dir = os.path.join(os.path.abspath(data_root), "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "gpu_orchestrator.log")
+        line = f"[{utc_now_iso()}] [{str(tag or 'INFO').upper()}] {sanitize_no_paths(str(message or ''), 320)}\n"
+        fd = os.open(
+            log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0),
+            0o644,
+        )
+        try:
+            os.write(fd, line.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def write_initial_starting_gpu_state(
+    data_root: str,
+    goal_preset: str = "SweetSpot",
+    tune_profile: str = "Standard",
+    safety_margin_core_mhz: int = -15,
+    safety_margin_mem_mhz: int = -250,
+    is_simulated: bool = False,
+    tmp_dir: str = "/tmp",
+) -> Dict[str, Any]:
+    """Immediately persist initial RUNNING gpu_state.json + RAM live heartbeat (< 50 ms after lock acquire)
+    so Phone Web UI and tty1 TUI display active confirmation during cold NVML / CUDA PTX / Vulkan BVH init."""
+    norm_preset = normalize_gpu_goal_preset(goal_preset)
+    norm_profile = normalize_gpu_tune_profile(tune_profile)
+    now_iso = utc_now_iso()
+    stage = "Phase 0/4: Probing GPU driver & NVML telemetry..."
+    st: Dict[str, Any] = {
+        "schemaVersion": 1,
+        "status": "RUNNING",
+        "isSimulated": bool(is_simulated),
+        "goalPreset": norm_preset,
+        "tuneProfile": norm_profile,
+        "phaseIndex": 0,
+        "totalPhases": 5,
+        "currentPhase": "Phase0_StockBaseline",
+        "percentComplete": 1.0,
+        "stageLabel": stage,
+        "startedUtc": now_iso,
+        "updatedUtc": now_iso,
+        "completedUtc": "",
+        "workerPid": os.getpid(),
+        "abortReason": "",
+        "tdrRecoveryCount": 0,
+        "safetyMarginCoreMhz": -abs(int(safety_margin_core_mhz)),
+        "safetyMarginMemMhz": -abs(int(safety_margin_mem_mhz)),
+        "engines": {"cuda": False, "tensor": False, "vulkan3d": False, "vulkanRt": False},
+        "hardware": {},
+        "baseline": _empty_metrics(),
+        "tuned": _empty_metrics(),
+        "discovered": {},
+        "recommended": {},
+        "delta": compute_gpu_delta_summary(None, None),
+        "activeProfileId": "",
+        "activeProfileName": "",
+        "activeProfileFilename": "",
+        "activeProfilePath": "",
+        "reportPath": "",
+        "priorCrashGuard": None,
+        "steps": [],
+    }
+    save_gpu_state(data_root, st)
+    write_gpu_live_heartbeat(
+        data_root,
+        {
+            "active": True,
+            "mode": "finder",
+            "op": "init",
+            "phaseIndex": 0,
+            "currentPhase": "Phase0_StockBaseline",
+            "percentComplete": 1.0,
+            "stageLabel": stage,
+            "stepElapsedSec": 0.0,
+            "stepTargetSec": 0.0,
+            "runElapsedSec": 0.0,
+            "coreClockMhz": None,
+            "memClockMhz": None,
+            "powerWatts": None,
+            "powerLimitWatts": None,
+            "tempC": None,
+            "fanPct": None,
+            "pstate": None,
+            "gpuUtilPct": None,
+            "memUtilPct": None,
+            "coreOffsetMhz": 0,
+            "memOffsetMhz": 0,
+            "maxLockedClockMhz": None,
+        },
+        tmp_dir=tmp_dir,
+    )
+    append_gpu_orchestrator_log(
+        data_root,
+        "START",
+        f"preset={norm_preset} profile={norm_profile} pid={os.getpid()} sim={bool(is_simulated)}",
+    )
+    return st
+
+
 def request_gpu_stop(data_root: str) -> str:
     p = get_gpu_stop_flag_path(data_root)
     save_atomic_fsync(p, (utc_now_iso() + "\n").encode("utf-8"))
@@ -331,11 +518,14 @@ class OutOfProcessGpuStressClient:
         device_index: int = 0,
         stop_flag_path: str = "",
         simulate: bool = False,
+        live_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.gpustress_bin = gpustress_bin
         self.device_index = max(0, int(device_index))
         self.stop_flag_path = stop_flag_path
         self.simulate = bool(simulate)
+        self._live_cb: Optional[Callable[[Dict[str, Any]], None]] = live_cb
+        self._live_ctx: Dict[str, Any] = {}
 
         self._proc: Optional[subprocess.Popen] = None
         self.current_worker_pid: int = 0
@@ -348,6 +538,12 @@ class OutOfProcessGpuStressClient:
         self.rt_active: bool = False
         self.vulkan3d_active: bool = False
         self.release_contexts_count: int = 0
+
+    def set_live_callback(self, cb: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        self._live_cb = cb
+
+    def set_live_context(self, **kwargs: Any) -> None:
+        self._live_ctx.update(kwargs)
 
     def _kill_worker(self) -> None:
         p = self._proc
@@ -493,17 +689,70 @@ class OutOfProcessGpuStressClient:
         stop_ev: threading.Event,
         warmup_sec: float,
         samples_out: List[Dict[str, Any]],
+        op_name: str = "",
+        step_target_sec: float = 0.0,
+        step_offset_sec: float = 0.0,
     ) -> None:
         t0 = time.monotonic()
+        last_live_emit = -1e9
         while not stop_ev.is_set():
-            if (time.monotonic() - t0) >= warmup_sec:
+            now = time.monotonic()
+            elapsed = now - t0
+            want_metric = elapsed >= warmup_sec
+            want_live = (
+                self._live_cb is not None
+                and (
+                    (last_live_emit < 0.0 and elapsed >= 0.15)
+                    or (last_live_emit >= 0.0 and (now - last_live_emit) >= 0.80)
+                )
+            )
+            if want_metric or want_live:
                 try:
                     snap = hw.probe_capabilities()
                     if isinstance(snap, dict) and snap.get("detected"):
-                        samples_out.append(snap)
+                        if want_metric:
+                            samples_out.append(snap)
+                        if want_live and self._live_cb is not None:
+                            last_live_emit = now
+                            ctx = dict(self._live_ctx)
+                            run_t0 = float(ctx.get("runStartMono") or t0)
+                            core_off = snap.get("coreClockOffsetMhz")
+                            if core_off is None:
+                                core_off = ctx.get("coreOffsetMhz", 0)
+                            mem_off = snap.get("memClockOffsetMhz")
+                            if mem_off is None:
+                                mem_off = ctx.get("memOffsetMhz", 0)
+                            live_payload = {
+                                "active": True,
+                                "mode": str(ctx.get("mode") or "finder"),
+                                "op": str(op_name or ctx.get("op") or "stress"),
+                                "phaseIndex": int(ctx.get("phaseIndex") or 0),
+                                "currentPhase": str(ctx.get("currentPhase") or ""),
+                                "percentComplete": float(ctx.get("percentComplete") or 0.0),
+                                "stageLabel": str(ctx.get("stageLabel") or ""),
+                                "stepElapsedSec": round(max(0.0, float(step_offset_sec) + elapsed), 1),
+                                "stepTargetSec": round(max(0.0, float(step_target_sec)), 1),
+                                "runElapsedSec": round(max(0.0, now - run_t0), 1),
+                                "coreClockMhz": snap.get("currentCoreClockMhz"),
+                                "memClockMhz": snap.get("currentMemClockMhz"),
+                                "powerWatts": snap.get("powerDrawWatts"),
+                                "powerLimitWatts": snap.get("powerLimitWatts") or snap.get("powerLimitDefaultWatts"),
+                                "tempC": snap.get("tempC"),
+                                "fanPct": snap.get("fanSpeedPct"),
+                                "pstate": snap.get("pstate"),
+                                "gpuUtilPct": snap.get("gpuUtilizationPct"),
+                                "memUtilPct": snap.get("memUtilizationPct"),
+                                "coreOffsetMhz": int(core_off or 0),
+                                "memOffsetMhz": int(mem_off or 0),
+                                "maxLockedClockMhz": ctx.get("maxLockedClockMhz"),
+                            }
+                            try:
+                                self._live_cb(live_payload)
+                            except Exception:
+                                pass
                 except Exception:
                     pass
-            stop_ev.wait(0.30)
+            stop_ev.wait(0.25)
 
     def _merge_telemetry(self, metrics: Dict[str, Any], samples: List[Dict[str, Any]]) -> None:
         if not samples:
@@ -546,7 +795,7 @@ class OutOfProcessGpuStressClient:
             return res
 
         total_ms = max(1, int(duration_ms))
-        chunk_ms = 60000
+        chunk_ms = 30000
         start_uptime = get_kernel_uptime_sec()
         is_steady = total_ms >= 2500
 
@@ -569,7 +818,15 @@ class OutOfProcessGpuStressClient:
             seg_tele: List[Dict[str, Any]] = []
             sampler = threading.Thread(
                 target=self._sample_telemetry_during,
-                args=(hw, stop_ev, 0.8 if (is_steady and seg_idx == 0) else 0.0, seg_tele),
+                args=(
+                    hw,
+                    stop_ev,
+                    0.8 if (is_steady and seg_idx == 0) else 0.0,
+                    seg_tele,
+                    "combined",
+                    total_ms / 1000.0,
+                    elapsed_ms / 1000.0,
+                ),
                 daemon=True,
             )
             sampler.start()
@@ -698,7 +955,15 @@ class OutOfProcessGpuStressClient:
             seg_tele: List[Dict[str, Any]] = []
             sampler = threading.Thread(
                 target=self._sample_telemetry_during,
-                args=(hw, stop_ev, 0.0, seg_tele),
+                args=(
+                    hw,
+                    stop_ev,
+                    0.0,
+                    seg_tele,
+                    "transient",
+                    round(total_pulses * 0.9, 1),
+                    round(done_pulses * 0.9, 1),
+                ),
                 daemon=True,
             )
             sampler.start()
@@ -770,14 +1035,29 @@ class OutOfProcessGpuStressClient:
             return res
 
         start_uptime = get_kernel_uptime_sec()
-        ok_rpc, resp, err_rpc = self._rpc(
-            {"op": "vram", "passes": max(4, int(passes)), "captureRef": bool(capture_ref)},
-            timeout_sec=60.0,
+        n_passes = max(4, int(passes))
+        stop_ev = threading.Event()
+        vram_tele: List[Dict[str, Any]] = []
+        sampler = threading.Thread(
+            target=self._sample_telemetry_during,
+            args=(hw, stop_ev, 0.0, vram_tele, "vram", round(n_passes * 0.35, 1), 0.0),
+            daemon=True,
         )
+        sampler.start()
+        try:
+            ok_rpc, resp, err_rpc = self._rpc(
+                {"op": "vram", "passes": n_passes, "captureRef": bool(capture_ref)},
+                timeout_sec=60.0,
+            )
+        finally:
+            stop_ev.set()
+            sampler.join(timeout=2.0)
+
         if not ok_rpc:
             res["passed"] = False
             res["tdrDetected"] = True
             res["failureReason"] = err_rpc or "GDDR7 VRAM check worker fault"
+            self._merge_telemetry(res["metrics"], vram_tele)
             return res
 
         raw = resp.get("result") or {}
@@ -791,12 +1071,15 @@ class OutOfProcessGpuStressClient:
         rm = raw.get("metrics") or {}
         res["metrics"]["vramBandwidthGbs"] = round(float(rm.get("vramBandwidthGbs") or 0.0), 1)
 
-        try:
-            snap = hw.probe_capabilities()
-            if isinstance(snap, dict) and snap.get("detected"):
-                self._merge_telemetry(res["metrics"], [snap])
-        except Exception:
-            pass
+        if vram_tele:
+            self._merge_telemetry(res["metrics"], vram_tele)
+        else:
+            try:
+                snap = hw.probe_capabilities()
+                if isinstance(snap, dict) and snap.get("detected"):
+                    self._merge_telemetry(res["metrics"], [snap])
+            except Exception:
+                pass
 
         if res["passed"]:
             fault_hit, _fatal_bus, fault_detail = hw.check_gpu_fault_since(start_uptime)
@@ -827,6 +1110,48 @@ class SimulatedGpuStressClient:
         self._reset_occurred = False
         self.release_contexts_count = 0
         self.reset_contexts_count = 0
+        self._live_cb: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._live_ctx: Dict[str, Any] = {}
+
+    def set_live_callback(self, cb: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        self._live_cb = cb
+
+    def set_live_context(self, **kwargs: Any) -> None:
+        self._live_ctx.update(kwargs)
+
+    def _emit_sim_live(self, op_name: str, target_sec: float = 0.0) -> None:
+        if self._live_cb is None:
+            return
+        try:
+            m = self.sim.compute_metrics()
+            ctx = dict(self._live_ctx)
+            run_t0 = float(ctx.get("runStartMono") or time.monotonic())
+            self._live_cb({
+                "active": True,
+                "mode": str(ctx.get("mode") or "finder"),
+                "op": op_name,
+                "phaseIndex": int(ctx.get("phaseIndex") or 0),
+                "currentPhase": str(ctx.get("currentPhase") or ""),
+                "percentComplete": float(ctx.get("percentComplete") or 0.0),
+                "stageLabel": str(ctx.get("stageLabel") or ""),
+                "stepElapsedSec": round(target_sec, 1),
+                "stepTargetSec": round(target_sec, 1),
+                "runElapsedSec": round(max(0.0, time.monotonic() - run_t0), 1),
+                "coreClockMhz": m.get("coreClockMhz"),
+                "memClockMhz": m.get("memClockMhz"),
+                "powerWatts": m.get("powerWatts"),
+                "powerLimitWatts": round(float(self.sim.current_power_limit_w), 1),
+                "tempC": m.get("tempC"),
+                "fanPct": m.get("fanPct"),
+                "pstate": m.get("pstate", 0),
+                "gpuUtilPct": 99,
+                "memUtilPct": 85,
+                "coreOffsetMhz": int(self.sim.current_core_offset_mhz),
+                "memOffsetMhz": int(self.sim.current_mem_offset_mhz),
+                "maxLockedClockMhz": self.sim.current_max_locked_mhz,
+            })
+        except Exception:
+            pass
 
     def initialize(self) -> Tuple[bool, str]:
         if self.fail_init_after_reset and self._reset_occurred:
@@ -891,6 +1216,7 @@ class SimulatedGpuStressClient:
         res["passed"] = True
         res["metrics"] = self.sim.compute_metrics()
         res["samplesCollected"] = 4
+        self._emit_sim_live("combined", max(0.1, duration_ms / 1000.0))
         return res
 
     def run_transient_cliff_gate(
@@ -917,6 +1243,7 @@ class SimulatedGpuStressClient:
         res["passed"] = True
         res["metrics"] = self.sim.compute_metrics()
         res["samplesCollected"] = max(4, int(pulse_count))
+        self._emit_sim_live("transient", round(max(4, int(pulse_count)) * 0.9, 1))
         return res
 
     def run_vram_bandwidth_check(
@@ -949,6 +1276,7 @@ class SimulatedGpuStressClient:
         res["passed"] = True
         res["metrics"] = m
         res["samplesCollected"] = max(4, int(passes))
+        self._emit_sim_live("vram", round(max(4, int(passes)) * 0.35, 1))
         return res
 
 
@@ -1030,6 +1358,14 @@ class GpuUndervoltOrchestrator:
         self.max_core_sweep_offset_mhz = max(60, min(1000, int(max_core_sweep_offset_mhz)))
         self.max_mem_sweep_offset_mhz = max(0, min(6000, int(max_mem_sweep_offset_mhz)))
         self._state: Dict[str, Any] = {}
+        self._run_t0: float = time.monotonic()
+        self._last_caps: Dict[str, Any] = {}
+        self._active_settings: Dict[str, Any] = {
+            "coreClockOffsetMhz": 0,
+            "memClockOffsetMhz": 0,
+            "maxLockedClockMhz": None,
+        }
+        self._live_finished: bool = False
 
     def _get_durations(self) -> Dict[str, int]:
         if getattr(self.hw, "is_simulated", False) or self.tune_profile == "SelfTest":
@@ -1093,12 +1429,71 @@ class GpuUndervoltOrchestrator:
     def _persist(self) -> None:
         save_gpu_state(self.data_root, self._state)
 
+    def _sync_live_context(self, op_name: str = "") -> None:
+        if hasattr(self.stress, "set_live_context"):
+            self.stress.set_live_context(
+                mode="finder",
+                op=op_name,
+                phaseIndex=int(self._state.get("phaseIndex") or 0),
+                currentPhase=str(self._state.get("currentPhase") or ""),
+                percentComplete=float(self._state.get("percentComplete") or 0.0),
+                stageLabel=str(self._state.get("stageLabel") or ""),
+                runStartMono=self._run_t0,
+                coreOffsetMhz=int(self._active_settings.get("coreClockOffsetMhz") or 0),
+                memOffsetMhz=int(self._active_settings.get("memClockOffsetMhz") or 0),
+                maxLockedClockMhz=self._active_settings.get("maxLockedClockMhz"),
+            )
+
+    def _emit_live_heartbeat(
+        self,
+        active: bool = True,
+        op_name: str = "",
+        snap: Optional[Dict[str, Any]] = None,
+        last_result: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        s = snap if isinstance(snap, dict) else self._last_caps
+        payload: Dict[str, Any] = {
+            "active": bool(active),
+            "mode": "finder",
+            "op": str(op_name or ("done" if not active else "phase")),
+            "phaseIndex": int(self._state.get("phaseIndex") or 0),
+            "currentPhase": str(self._state.get("currentPhase") or ""),
+            "percentComplete": float(self._state.get("percentComplete") or 0.0),
+            "stageLabel": str(self._state.get("stageLabel") or ""),
+            "stepElapsedSec": 0.0,
+            "stepTargetSec": 0.0,
+            "runElapsedSec": round(max(0.0, time.monotonic() - self._run_t0), 1),
+            "coreClockMhz": s.get("currentCoreClockMhz") if isinstance(s, dict) else None,
+            "memClockMhz": s.get("currentMemClockMhz") if isinstance(s, dict) else None,
+            "powerWatts": s.get("powerDrawWatts") if isinstance(s, dict) else None,
+            "powerLimitWatts": (s.get("powerLimitWatts") or s.get("powerLimitDefaultWatts")) if isinstance(s, dict) else None,
+            "tempC": s.get("tempC") if isinstance(s, dict) else None,
+            "fanPct": s.get("fanSpeedPct") if isinstance(s, dict) else None,
+            "pstate": s.get("pstate") if isinstance(s, dict) else None,
+            "gpuUtilPct": s.get("gpuUtilizationPct") if isinstance(s, dict) else None,
+            "memUtilPct": s.get("memUtilizationPct") if isinstance(s, dict) else None,
+            "coreOffsetMhz": int(self._active_settings.get("coreClockOffsetMhz") or 0),
+            "memOffsetMhz": int(self._active_settings.get("memClockOffsetMhz") or 0),
+            "maxLockedClockMhz": self._active_settings.get("maxLockedClockMhz"),
+        }
+        if last_result is not None:
+            payload["lastResult"] = last_result
+        if not active:
+            self._live_finished = True
+        write_gpu_live_heartbeat(self.data_root, payload)
+
     def _update_progress(self, phase_idx: int, phase_name: str, pct: float, label: str) -> None:
+        prev_phase = str(self._state.get("currentPhase") or "")
         self._state["phaseIndex"] = int(phase_idx)
         self._state["currentPhase"] = phase_name
         self._state["percentComplete"] = round(max(0.0, min(100.0, float(pct))), 1)
         self._state["stageLabel"] = label
         self._persist()
+        self._sync_live_context()
+        if str(self._state.get("status") or "") == "RUNNING":
+            self._emit_live_heartbeat(active=True, op_name=phase_name)
+        if phase_name and phase_name != prev_phase:
+            append_gpu_orchestrator_log(self.data_root, f"PHASE{int(phase_idx)}", f"{phase_name}: {label}")
 
     def _record_step(
         self,
@@ -1132,15 +1527,26 @@ class GpuUndervoltOrchestrator:
         }
         self._state["steps"].append(rec)
         self._log_event("INFO" if outcome == "PASS" else "WARN", phase_name, detail)
+        if outcome in ("BACKOFF", "XID_RECOVERED", "FAIL", "KNEE_DETECTED"):
+            append_gpu_orchestrator_log(self.data_root, outcome, f"{phase_name}: {detail}")
         self._persist()
 
     def _commit_with_guard(self, context: str, caps: Dict[str, Any], settings: Dict[str, Any]) -> Tuple[bool, str]:
+        self._active_settings = {
+            "coreClockOffsetMhz": int(settings.get("coreClockOffsetMhz") or 0),
+            "memClockOffsetMhz": int(settings.get("memClockOffsetMhz") or 0),
+            "maxLockedClockMhz": settings.get("maxLockedClockMhz"),
+        }
+        self._sync_live_context()
         arm_gpu_precommit_guard(self.data_root, context, caps, settings)
         return self.hw.apply_settings(settings)
 
     def _recover_from_failure(self, phase_name: str, reason: str) -> bool:
         self._state["tdrRecoveryCount"] = int(self._state.get("tdrRecoveryCount", 0)) + 1
+        self._active_settings = {"coreClockOffsetMhz": 0, "memClockOffsetMhz": 0, "maxLockedClockMhz": None}
+        self._sync_live_context()
         self._log_event("WARN", phase_name, f"GPU fault/XID caught ({reason}) — killing faulted worker, resetting to stock & recovering driver...")
+        append_gpu_orchestrator_log(self.data_root, "BACKOFF", f"{phase_name}: recovery triggered ({reason})")
         # 1. Kill poisoned CUDA/Vulkan stress worker FIRST so faulted GPU channels tear down cleanly.
         self.stress.reset_contexts_after_fault()
         # 2. Attempt immediate stock reset; if NVML handle is stale during XID, we retry after wait_for_driver_recovery().
@@ -1179,16 +1585,20 @@ class GpuUndervoltOrchestrator:
         return False
 
     def _handle_user_stop(self) -> Dict[str, Any]:
+        self._active_settings = {"coreClockOffsetMhz": 0, "memClockOffsetMhz": 0, "maxLockedClockMhz": None}
         self.hw.reset_to_stock()
         clear_gpu_precommit_guard(self.data_root, "Stopped by user — GPU reset to stock.")
         clear_gpu_stop(self.data_root)
         self._state["status"] = "STOPPED"
         self._state["stageLabel"] = "Stopped by user — GPU safely reset to stock (0 / 0)."
         self._log_event("WARN", self._state.get("currentPhase", ""), self._state["stageLabel"])
+        append_gpu_orchestrator_log(self.data_root, "STOPPED", self._state["stageLabel"])
         self._persist()
+        self._emit_live_heartbeat(active=False, op_name="stopped", last_result={"ok": False, "status": "STOPPED", "message": self._state["stageLabel"]})
         return self._state
 
     def _abort(self, reason: str, phase: str) -> Dict[str, Any]:
+        self._active_settings = {"coreClockOffsetMhz": 0, "memClockOffsetMhz": 0, "maxLockedClockMhz": None}
         try:
             self.hw.reset_to_stock()
         except Exception:
@@ -1198,11 +1608,16 @@ class GpuUndervoltOrchestrator:
         self._state["abortReason"] = reason
         self._state["stageLabel"] = f"Aborted (GPU reset to stock): {reason}"
         self._log_event("ERROR", phase, self._state["stageLabel"])
+        append_gpu_orchestrator_log(self.data_root, "ABORTED", f"{phase}: {reason}")
         self._persist()
+        self._emit_live_heartbeat(active=False, op_name="aborted", last_result={"ok": False, "status": "ABORTED", "failureReason": reason})
         return self._state
 
     def run(self) -> Dict[str, Any]:
         clear_gpu_stop(self.data_root)
+        self._run_t0 = time.monotonic()
+        self._live_finished = False
+        self._active_settings = {"coreClockOffsetMhz": 0, "memClockOffsetMhz": 0, "maxLockedClockMhz": None}
         self._state = {
             "schemaVersion": 1,
             "status": "RUNNING",
@@ -1212,8 +1627,8 @@ class GpuUndervoltOrchestrator:
             "phaseIndex": 0,
             "totalPhases": 5,
             "currentPhase": "Phase0_StockBaseline",
-            "percentComplete": 0.0,
-            "stageLabel": "Initializing GPU hardware & stress worker...",
+            "percentComplete": 1.0,
+            "stageLabel": "Phase 0/4: Probing GPU driver & NVML telemetry...",
             "startedUtc": utc_now_iso(),
             "updatedUtc": utc_now_iso(),
             "completedUtc": "",
@@ -1237,6 +1652,17 @@ class GpuUndervoltOrchestrator:
             "priorCrashGuard": None,
             "steps": [],
         }
+        # Persist immediately so TUI / Phone Web UI show RUNNING within milliseconds (even during cold CUDA/Vulkan JIT!)
+        self._persist()
+        if hasattr(self.stress, "set_live_callback"):
+            self.stress.set_live_callback(lambda payload: write_gpu_live_heartbeat(self.data_root, payload))
+        self._sync_live_context(op_name="init")
+        self._emit_live_heartbeat(active=True, op_name="init")
+        append_gpu_orchestrator_log(
+            self.data_root,
+            "PHASE0",
+            f"Run initialized (preset={self.goal_preset}, profile={self.tune_profile})",
+        )
 
         # Check for an uncommitted pre-commit guard left over from a hard PCIe lockup reboot
         prev_guard = load_gpu_precommit_guard(self.data_root)
@@ -1253,16 +1679,34 @@ class GpuUndervoltOrchestrator:
             trip_gpu_precommit_guard(self.data_root, trip_msg)
             self._state["priorCrashGuard"] = {"context": ctx_lbl, "coreOffsetMhz": c_core, "memOffsetMhz": c_mem}
             self._log_event("WARN", "PreFlight", trip_msg)
+            append_gpu_orchestrator_log(self.data_root, "GUARD_TRIP", trip_msg)
             if c_core > 0:
                 crashed_core_ceiling = max(0, c_core - 15)
             if c_mem > 0:
                 crashed_mem_ceiling = max(0, c_mem - 250)
 
         caps = self.hw.probe_capabilities()
+        self._last_caps = dict(caps) if isinstance(caps, dict) else {}
         self._state["hardware"] = caps
+        append_gpu_orchestrator_log(
+            self.data_root,
+            "HW_PROBED",
+            (
+                f"gpu={caps.get('gpuName', 'unknown')} pci={caps.get('pciDeviceId', '')} "
+                f"driver={caps.get('driverVersion', '')} vfSupported={bool(caps.get('vfUndervoltSupported'))}"
+            ),
+        )
         if not caps.get("detected") or not caps.get("vfUndervoltSupported"):
             reason = str(caps.get("error") or "Live GPU V/F undervolting is unavailable on this GPU/driver.")
             return self._abort(reason, "PreFlight")
+
+        # Persist BEFORE cold CUDA sm_80 Tensor PTX JIT + Vulkan 8,192-triangle BVH build (10-25s on first boot)
+        self._update_progress(
+            0,
+            "Phase0_StockBaseline",
+            2.0,
+            "Phase 0/4: Initializing CUDA PTX Tensor & Vulkan 3D/RT engines...",
+        )
 
         ok_init, err_init = self.stress.initialize()
         if not ok_init:
@@ -1275,6 +1719,20 @@ class GpuUndervoltOrchestrator:
             "vulkanRt": bool(getattr(self.stress, "rt_active", getattr(self.hw, "is_simulated", False))),
             "vulkanComputeFallback": bool(getattr(self.stress, "vulkan_compute_fallback", False)),
         }
+        append_gpu_orchestrator_log(
+            self.data_root,
+            "ENGINES_READY",
+            (
+                f"cuda={self._state['engines']['cuda']} tensor={self._state['engines']['tensor']} "
+                f"vulkan3d={self._state['engines']['vulkan3d']} vulkanRt={self._state['engines']['vulkanRt']}"
+            ),
+        )
+        self._update_progress(
+            0,
+            "Phase0_StockBaseline",
+            3.0,
+            "Phase 0/4: Stress engines ready — resetting to stock for warm baseline...",
+        )
 
         dur = self._get_durations()
         try:
@@ -1929,20 +2387,42 @@ class GpuUndervoltOrchestrator:
             self._state["status"] = "COMPLETED"
             self._state["completedUtc"] = utc_now_iso()
             self._state["reportPath"] = _write_gpu_markdown_report(self.data_root, self._state)
-            self._update_progress(
-                4,
-                "Phase4_CombinedSoakAndAB",
-                100.0,
-                (
-                    f"Complete — Core {final_settings['coreClockOffsetMhz']:+d} MHz · Cap {cap_disp} · "
-                    f"Mem {final_settings['memClockOffsetMhz']:+d} MHz · {delta['powerDeltaWatts']:+.1f} W · "
-                    f"{delta['perfDeltaPct']:+.1f}% Perf · {final_tuned_metrics.get('vramBandwidthGbs', 0):.1f} GB/s"
-                ),
+            done_lbl = (
+                f"Complete — Core {final_settings['coreClockOffsetMhz']:+d} MHz · Cap {cap_disp} · "
+                f"Mem {final_settings['memClockOffsetMhz']:+d} MHz · {delta['powerDeltaWatts']:+.1f} W · "
+                f"{delta['perfDeltaPct']:+.1f}% Perf · {final_tuned_metrics.get('vramBandwidthGbs', 0):.1f} GB/s"
+            )
+            self._update_progress(4, "Phase4_CombinedSoakAndAB", 100.0, done_lbl)
+            append_gpu_orchestrator_log(self.data_root, "COMPLETED", done_lbl)
+            self._emit_live_heartbeat(
+                active=False,
+                op_name="completed",
+                snap={
+                    "currentCoreClockMhz": final_tuned_metrics.get("coreClockMhz"),
+                    "currentMemClockMhz": final_tuned_metrics.get("memClockMhz"),
+                    "powerDrawWatts": final_tuned_metrics.get("powerWatts"),
+                    "powerLimitWatts": final_settings.get("powerLimitWatts"),
+                    "tempC": final_tuned_metrics.get("tempC"),
+                    "fanSpeedPct": final_tuned_metrics.get("fanPct"),
+                    "pstate": final_tuned_metrics.get("pstate", 0),
+                },
+                last_result={
+                    "ok": True,
+                    "status": "COMPLETED",
+                    "profileFilename": exp["filename"],
+                    "recommended": final_settings,
+                    "delta": delta,
+                },
             )
             return self._state
         except Exception as exc:
             return self._abort(str(exc), self._state.get("currentPhase", "Unknown"))
         finally:
+            if not self._live_finished:
+                try:
+                    self._emit_live_heartbeat(active=False, op_name="exited")
+                except Exception:
+                    pass
             try:
                 self.stress.close()
             except Exception:
@@ -1979,19 +2459,78 @@ def run_standalone_gpu_stress(
     pulses: int = 8,
     passes: int = 12,
     simulate: bool = False,
+    data_root: str = "",
+    tmp_dir: str = "/tmp",
 ) -> Dict[str, Any]:
-    """Run a single targeted GPU stress operation (combined / transient / vram / probe) and return JSON summary."""
+    """Run a single targeted GPU stress operation (combined / transient / vram / probe) and return JSON summary.
+    When data_root is provided, streams 0.8s live telemetry snapshots to RAM /tmp so TUI & Phone Web UI tick live."""
+    t_start = time.monotonic()
+    op_clean = str(op or "combined").lower().strip()
+    op_labels = {
+        "combined": "Standalone 3D + CUDA/Tensor + RT Stress",
+        "transient": "Standalone P8 <-> P0 Transient Cliff Gate",
+        "vram": "Standalone GDDR7 Bandwidth & Checksum Check",
+        "probe": "Probing GPU & CUDA/Vulkan Stress Engines",
+    }
+    stage_lbl = op_labels.get(op_clean, f"Running GPU stress ({op_clean})")
+    step_target = (
+        round(max(1, int(duration_ms)) / 1000.0, 1) if op_clean == "combined"
+        else (round(max(4, int(pulses)) * 0.9, 1) if op_clean == "transient"
+              else (round(max(4, int(passes)) * 0.35, 1) if op_clean == "vram" else 2.0))
+    )
+
+    if data_root:
+        write_gpu_live_heartbeat(
+            data_root,
+            {
+                "active": True,
+                "mode": "standalone_stress",
+                "op": op_clean,
+                "phaseIndex": 0,
+                "currentPhase": f"Standalone_{op_clean}",
+                "percentComplete": 5.0,
+                "stageLabel": f"Initializing {stage_lbl}...",
+                "stepElapsedSec": 0.0,
+                "stepTargetSec": step_target,
+                "runElapsedSec": 0.0,
+            },
+            tmp_dir=tmp_dir,
+        )
+
     hw, kind = resolve_live_gpu_backend(device_index=device_index, simulate=simulate)
+    live_cb = (lambda p: write_gpu_live_heartbeat(data_root, p, tmp_dir=tmp_dir)) if data_root else None
     client = (
         SimulatedGpuStressClient(hw)
         if (simulate and not os.path.isfile(gpustress_bin))
-        else OutOfProcessGpuStressClient(gpustress_bin=gpustress_bin, device_index=device_index, simulate=simulate)
+        else OutOfProcessGpuStressClient(
+            gpustress_bin=gpustress_bin,
+            device_index=device_index,
+            simulate=simulate,
+            live_cb=live_cb,
+        )
     )
+    if live_cb is not None and hasattr(client, "set_live_callback"):
+        client.set_live_callback(live_cb)
+    if hasattr(client, "set_live_context"):
+        client.set_live_context(
+            mode="standalone_stress",
+            op=op_clean,
+            phaseIndex=0,
+            currentPhase=f"Standalone_{op_clean}",
+            percentComplete=10.0,
+            stageLabel=stage_lbl,
+            runStartMono=t_start,
+            coreOffsetMhz=0,
+            memOffsetMhz=0,
+            maxLockedClockMhz=None,
+        )
+
+    final_out: Dict[str, Any] = {"ok": False, "op": op_clean, "backend": kind}
     try:
-        if op == "probe":
+        if op_clean == "probe":
             caps = hw.probe_capabilities()
             ok_init, err_init = client.initialize()
-            return {
+            final_out = {
                 "ok": ok_init,
                 "backend": kind,
                 "hardware": caps,
@@ -2000,19 +2539,87 @@ def run_standalone_gpu_stress(
                 "vulkan3dActive": getattr(client, "vulkan3d_active", simulate),
                 "error": err_init,
             }
+            return final_out
+
+        caps_pre = hw.probe_capabilities() if hasattr(hw, "probe_capabilities") else {}
+        if data_root and isinstance(caps_pre, dict) and caps_pre.get("detected"):
+            write_gpu_live_heartbeat(
+                data_root,
+                {
+                    "active": True,
+                    "mode": "standalone_stress",
+                    "op": op_clean,
+                    "phaseIndex": 0,
+                    "currentPhase": f"Standalone_{op_clean}",
+                    "percentComplete": 10.0,
+                    "stageLabel": f"Warming CUDA/Vulkan context for {stage_lbl}...",
+                    "stepElapsedSec": 0.0,
+                    "stepTargetSec": step_target,
+                    "runElapsedSec": round(max(0.0, time.monotonic() - t_start), 1),
+                    "coreClockMhz": caps_pre.get("currentCoreClockMhz"),
+                    "memClockMhz": caps_pre.get("currentMemClockMhz"),
+                    "powerWatts": caps_pre.get("powerDrawWatts"),
+                    "powerLimitWatts": caps_pre.get("powerLimitWatts") or caps_pre.get("powerLimitDefaultWatts"),
+                    "tempC": caps_pre.get("tempC"),
+                    "fanPct": caps_pre.get("fanSpeedPct"),
+                    "pstate": caps_pre.get("pstate"),
+                    "gpuUtilPct": caps_pre.get("gpuUtilizationPct"),
+                    "memUtilPct": caps_pre.get("memUtilizationPct"),
+                    "coreOffsetMhz": int(caps_pre.get("coreClockOffsetMhz") or 0),
+                    "memOffsetMhz": int(caps_pre.get("memClockOffsetMhz") or 0),
+                    "maxLockedClockMhz": None,
+                },
+                tmp_dir=tmp_dir,
+            )
+
         ok_init, err_init = client.initialize()
         if not ok_init:
-            return {"ok": False, "op": op, "error": err_init}
-        if op == "combined":
+            final_out = {"ok": False, "op": op_clean, "backend": kind, "error": err_init}
+            return final_out
+        if op_clean == "combined":
             res = client.run_combined_stress(hw, duration_ms, 0.0, True)
-        elif op == "transient":
+        elif op_clean == "transient":
             res = client.run_transient_cliff_gate(hw, pulses, 0.0)
-        elif op == "vram":
+        elif op_clean == "vram":
             res = client.run_vram_bandwidth_check(hw, passes, True)
         else:
-            return {"ok": False, "error": f"Unknown GPU stress op: {op}"}
-        return {"ok": bool(res.get("passed")), "op": op, "backend": kind, "result": res}
+            final_out = {"ok": False, "op": op_clean, "error": f"Unknown GPU stress op: {op_clean}"}
+            return final_out
+        final_out = {"ok": bool(res.get("passed")), "op": op_clean, "backend": kind, "result": res}
+        return final_out
     finally:
+        if data_root:
+            r_obj = final_out.get("result") if isinstance(final_out.get("result"), dict) else {}
+            r_met = r_obj.get("metrics") if isinstance(r_obj.get("metrics"), dict) else {}
+            write_gpu_live_heartbeat(
+                data_root,
+                {
+                    "active": False,
+                    "mode": "standalone_stress",
+                    "op": op_clean,
+                    "phaseIndex": 0,
+                    "currentPhase": f"Standalone_{op_clean}",
+                    "percentComplete": 100.0 if final_out.get("ok") else 0.0,
+                    "stageLabel": f"{stage_lbl}: {'PASS' if final_out.get('ok') else 'FAILED'}",
+                    "stepElapsedSec": round(max(0.0, time.monotonic() - t_start), 1),
+                    "stepTargetSec": step_target,
+                    "runElapsedSec": round(max(0.0, time.monotonic() - t_start), 1),
+                    "coreClockMhz": r_met.get("coreClockMhz"),
+                    "memClockMhz": r_met.get("memClockMhz"),
+                    "powerWatts": r_met.get("powerWatts"),
+                    "tempC": r_met.get("tempC"),
+                    "fanPct": r_met.get("fanPct"),
+                    "pstate": r_met.get("pstate"),
+                    "lastResult": {
+                        "ok": bool(final_out.get("ok")),
+                        "op": op_clean,
+                        "metrics": r_met,
+                        "rtMraysPerSec": r_obj.get("rtMraysPerSec", 0.0),
+                        "failureReason": r_obj.get("failureReason") or final_out.get("error") or "",
+                    },
+                },
+                tmp_dir=tmp_dir,
+            )
         client.close()
         if hasattr(hw, "shutdown"):
             try:
@@ -2063,6 +2670,7 @@ def main() -> int:
             pulses=args.pulses,
             passes=args.passes,
             simulate=args.simulate,
+            data_root=args.data_root,
         )
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
@@ -2083,6 +2691,16 @@ def main() -> int:
         else:
             print(f"[undervolty-gpu] {msg}", file=sys.stderr)
         return 2
+
+    # Immediately persist initial RUNNING state + RAM live heartbeat BEFORE NVML / CUDA / Vulkan init
+    init_state = write_initial_starting_gpu_state(
+        args.data_root,
+        goal_preset=args.preset,
+        tune_profile=args.profile,
+        safety_margin_core_mhz=args.safety_core_mhz,
+        safety_margin_mem_mhz=args.safety_mem_mhz,
+        is_simulated=args.simulate,
+    )
 
     hw = None
     try:
@@ -2112,6 +2730,31 @@ def main() -> int:
         if args.json:
             print(json.dumps(final_state))
         return 0 if final_state.get("status") == "COMPLETED" else 1
+    except Exception as exc:
+        err_msg = f"Unexpected GPU orchestrator crash during startup: {exc}"
+        init_state["status"] = "ABORTED"
+        init_state["abortReason"] = err_msg
+        init_state["stageLabel"] = err_msg
+        save_gpu_state(args.data_root, init_state)
+        write_gpu_live_heartbeat(
+            args.data_root,
+            {
+                "active": False,
+                "mode": "finder",
+                "op": "aborted",
+                "phaseIndex": 0,
+                "currentPhase": "PreFlight",
+                "percentComplete": 0.0,
+                "stageLabel": err_msg,
+                "lastResult": {"ok": False, "status": "ABORTED", "failureReason": err_msg},
+            },
+        )
+        append_gpu_orchestrator_log(args.data_root, "ABORTED", err_msg)
+        if args.json:
+            print(json.dumps(init_state))
+        else:
+            print(f"[undervolty-gpu] {err_msg}", file=sys.stderr)
+        return 1
     finally:
         if hw is not None and hasattr(hw, "shutdown"):
             try:

@@ -64,21 +64,28 @@ from undervolty_gpu import (
     parse_amdgpu_pp_od_clk_voltage,
     probe_amdgpu_sysfs,
     probe_usb_gpu_status,
+    read_gpu_boot_diag,
 )
 from undervolty_gpu_orchestrator import (
     GpuOrchestratorLock,
     GpuUndervoltOrchestrator,
     OutOfProcessGpuStressClient,
     SimulatedGpuStressClient,
+    append_gpu_orchestrator_log,
     arm_gpu_precommit_guard,
+    get_gpu_live_path,
     get_gpu_lock_path,
     get_gpu_stop_flag_path,
     is_gpu_orchestrator_running,
     load_gpu_precommit_guard,
     load_gpu_state,
+    read_gpu_live_heartbeat,
     reconcile_gpu_state,
     request_gpu_stop,
+    run_standalone_gpu_stress,
     save_gpu_state,
+    write_gpu_live_heartbeat,
+    write_initial_starting_gpu_state,
 )
 from undervolty_net import (
     _is_wpa_supplicant_pid,
@@ -172,8 +179,8 @@ from undervolty_transfer import (
     vf_demand_basis_co,
     write_precommit_slot,
 )
-from undervolty_tui import render_dashboard_frame
-from undervolty_web import create_server, render_spa_html
+from undervolty_tui import render_dashboard_frame, render_gpu_dashboard_frame
+from undervolty_web import ControlCenterContext, create_server, render_spa_html
 
 
 class TestQrAndBiosUrl(unittest.TestCase):
@@ -5962,6 +5969,204 @@ class TestUsbShiftLeftBareMetalGuards(unittest.TestCase):
                     self.assertTrue(lines[4]["ok"] and lines[4]["result"]["passed"])
                     self.assertEqual(lines[3]["vramRefHex"], lines[4]["vramRefHex"])
                     self.assertGreater(lines[3]["result"]["metrics"]["vramBandwidthGbs"], 0.0)
+
+    def test_gpu_live_heartbeat_instant_start_boot_diag_and_tui_view(self) -> None:
+        """Verify instant startup gpu_state.json, RAM /tmp live heartbeat, boot_diag explanations,
+        logs/gpu_orchestrator.log milestones, Web liveTelemetry merge, and live TUI GPU dashboard rendering."""
+        with tempfile.TemporaryDirectory(prefix="uv-test-gpu-live-") as td, \
+             tempfile.TemporaryDirectory(prefix="uv-test-gpu-tmp-") as tmp_dir, \
+             tempfile.TemporaryDirectory(prefix="uv-test-gpu-pci-") as pci_root:
+            # 1. write_initial_starting_gpu_state persists RUNNING gpu_state.json + live heartbeat + log in <50ms
+            init_st = write_initial_starting_gpu_state(
+                td,
+                goal_preset="Quiet",
+                tune_profile="Quick",
+                safety_margin_core_mhz=-15,
+                safety_margin_mem_mhz=-250,
+                is_simulated=True,
+                tmp_dir=tmp_dir,
+            )
+            self.assertEqual(init_st["status"], "RUNNING")
+            self.assertEqual(init_st["percentComplete"], 1.0)
+            loaded_st = load_gpu_state(td)
+            self.assertIsNotNone(loaded_st)
+            self.assertEqual(loaded_st["status"], "RUNNING")
+            self.assertIn("Probing GPU driver", loaded_st["stageLabel"])
+
+            hb0 = read_gpu_live_heartbeat(td, tmp_dir=tmp_dir, max_age_sec=15.0)
+            self.assertIsNotNone(hb0)
+            self.assertTrue(hb0["active"])
+            self.assertEqual(hb0["mode"], "finder")
+            self.assertTrue(get_gpu_live_path(td, tmp_dir=tmp_dir).startswith(tmp_dir))
+
+            log_path = os.path.join(td, "logs", "gpu_orchestrator.log")
+            self.assertTrue(os.path.isfile(log_path))
+            with open(log_path, "r", encoding="utf-8") as lf:
+                self.assertIn("[START]", lf.read())
+
+            # 2. Heartbeat write/read + staleness expiration
+            hb_path = write_gpu_live_heartbeat(
+                td,
+                {
+                    "active": True,
+                    "mode": "finder",
+                    "op": "combined",
+                    "phaseIndex": 1,
+                    "percentComplete": 32.0,
+                    "stageLabel": "Phase 1/4: Testing Core +300 MHz...",
+                    "stepElapsedSec": 4.2,
+                    "stepTargetSec": 8.0,
+                    "runElapsedSec": 45.0,
+                    "coreClockMhz": 2820,
+                    "memClockMhz": 15001,
+                    "powerWatts": 274.5,
+                    "powerLimitWatts": 360.0,
+                    "tempC": 53.0,
+                    "fanPct": 42,
+                    "pstate": 0,
+                    "gpuUtilPct": 99,
+                    "coreOffsetMhz": 300,
+                    "memOffsetMhz": 0,
+                    "maxLockedClockMhz": 2820,
+                },
+                tmp_dir=tmp_dir,
+            )
+            hb1 = read_gpu_live_heartbeat(td, tmp_dir=tmp_dir, max_age_sec=15.0)
+            self.assertIsNotNone(hb1)
+            self.assertEqual(hb1["coreClockMhz"], 2820)
+            self.assertAlmostEqual(hb1["powerWatts"], 274.5, places=1)
+            # Backdate updatedEpoch -> must expire cleanly
+            with open(hb_path, "r", encoding="utf-8") as f:
+                stale_doc = json.load(f)
+            stale_doc["updatedEpoch"] = time.time() - 30.0
+            with open(hb_path, "w", encoding="utf-8") as f:
+                json.dump(stale_doc, f)
+            self.assertIsNone(read_gpu_live_heartbeat(td, tmp_dir=tmp_dir, max_age_sec=15.0))
+
+            # 3. Boot diagnostic Lockdown & kmodError plain-English explanations
+            nv_dev = os.path.join(pci_root, "0000:01:00.0")
+            os.makedirs(nv_dev, exist_ok=True)
+            with open(os.path.join(nv_dev, "class"), "w", encoding="utf-8") as f:
+                f.write("0x030000\n")
+            with open(os.path.join(nv_dev, "vendor"), "w", encoding="utf-8") as f:
+                f.write("0x10de\n")
+            with open(os.path.join(nv_dev, "device"), "w", encoding="utf-8") as f:
+                f.write("0x2c02\n")
+
+            bd_lockdown = {
+                "kver": "7.0.0-56-generic",
+                "simMode": False,
+                "hasNvidiaPci": True,
+                "gpuSqfsSource": "/mnt/usb/undervolty/gpu-runtime.sqfs",
+                "gpuRuntimeMounted": True,
+                "loadedNvidiaMods": [],
+                "devNodes": {"/dev/nvidiactl": False, "/dev/nvidia0": False},
+                "kernelLockdown": "integrity",
+                "mountError": "",
+                "kmodError": "insmod: Key was rejected by service",
+            }
+            with open(os.path.join(tmp_dir, "undervolty-gpu-boot-diag.json"), "w", encoding="utf-8") as f:
+                json.dump(bd_lockdown, f)
+            self.assertEqual(read_gpu_boot_diag(data_root=td, tmp_dir=tmp_dir)["kernelLockdown"], "integrity")
+            gs_ld = probe_usb_gpu_status(
+                data_root=td,
+                pci_root=pci_root,
+                nvml_lib_path="/nonexistent/libnvidia-ml.so.1",
+                tmp_dir=tmp_dir,
+            )
+            self.assertEqual(gs_ld["bootDiag"]["kernelLockdown"], "integrity")
+            self.assertIn("Kernel Lockdown (integrity)", gs_ld["primaryGpu"]["explanation"])
+            self.assertIn("Other OS", gs_ld["primaryGpu"]["explanation"])
+
+            bd_kmod = dict(bd_lockdown, kernelLockdown="none", kmodError="Unknown symbol ecdsa_verify")
+            with open(os.path.join(tmp_dir, "undervolty-gpu-boot-diag.json"), "w", encoding="utf-8") as f:
+                json.dump(bd_kmod, f)
+            gs_km = probe_usb_gpu_status(
+                data_root=td,
+                pci_root=pci_root,
+                nvml_lib_path="/nonexistent/libnvidia-ml.so.1",
+                tmp_dir=tmp_dir,
+            )
+            self.assertIn("Unknown symbol ecdsa_verify", gs_km["primaryGpu"]["explanation"])
+
+            # 4. Full simulated orchestrator run populates gpu_orchestrator.log milestones + final heartbeat
+            sim_hw = SimulatedGpuBackend()
+            sim_st = SimulatedGpuStressClient(sim_hw)
+            orch = GpuUndervoltOrchestrator(data_root=td, hw_backend=sim_hw, stress_client=sim_st, goal_preset="SweetSpot", tune_profile="SelfTest")
+            done_st = orch.run()
+            self.assertEqual(done_st["status"], "COMPLETED")
+            with open(log_path, "r", encoding="utf-8") as lf:
+                log_txt = lf.read()
+            for marker in ("[START]", "[PHASE0]", "[HW_PROBED]", "[ENGINES_READY]", "[COMPLETED]"):
+                self.assertIn(marker, log_txt)
+            hb_done = read_gpu_live_heartbeat(td, max_age_sec=15.0)
+            self.assertIsNotNone(hb_done)
+            self.assertFalse(hb_done["active"])
+            self.assertTrue((hb_done.get("lastResult") or {}).get("ok"))
+
+            # 5. ControlCenterContext.get_gpu_status() merges fresh RAM gpuLive into primaryGpu.liveTelemetry
+            write_gpu_live_heartbeat(td, {
+                "active": True,
+                "mode": "finder",
+                "op": "combined",
+                "phaseIndex": 1,
+                "percentComplete": 42.0,
+                "stageLabel": "Phase 1/4: Testing Core +315 MHz...",
+                "coreClockMhz": 2835,
+                "memClockMhz": 15250,
+                "powerWatts": 288.4,
+                "powerLimitWatts": 360.0,
+                "tempC": 55.0,
+                "fanPct": 44,
+                "pstate": 0,
+                "gpuUtilPct": 98,
+                "coreOffsetMhz": 315,
+                "memOffsetMhz": 0,
+                "maxLockedClockMhz": 2820,
+            })
+            ctx = ControlCenterContext(data_root=td, simulate=True, pci_root=pci_root)
+            gs_ctx = ctx.get_gpu_status(force_refresh=True)
+            self.assertIsNotNone(gs_ctx.get("gpuLive"))
+            lt_ctx = (gs_ctx.get("primaryGpu") or {}).get("liveTelemetry") or {}
+            self.assertEqual(lt_ctx.get("coreClockMhz"), 2835)
+            self.assertAlmostEqual(lt_ctx.get("powerDrawWatts"), 288.4, places=1)
+            self.assertEqual(lt_ctx.get("gpuUtilizationPct"), 98)
+
+            # 6. TUI render_gpu_dashboard_frame covers IDLE, cold-init RUNNING, active RUNNING, COMPLETED, & ABORTED
+            f_idle = render_gpu_dashboard_frame(td, gs_km, None, None, 8484, gpu_alive=False)
+            f_idle_plain = " ".join(strip_ansi_escapes(f_idle).split())
+            self.assertIn("GPU UNDERVOLT FINDER", f_idle_plain)
+            self.assertIn("IDLE", f_idle_plain)
+            self.assertIn("Unknown symbol ecdsa_verify", f_idle_plain)
+
+            f_cold = render_gpu_dashboard_frame(td, gs_ctx, None, None, 8484, gpu_alive=True)
+            self.assertIn("RUNNING", f_cold)
+            self.assertIn("LIVE", f_cold)
+
+            f_run = render_gpu_dashboard_frame(
+                td, gs_ctx, {"status": "RUNNING", "phaseIndex": 1, "percentComplete": 42.0, "goalPreset": "SweetSpot", "tuneProfile": "Standard", "stageLabel": "Phase 1/4: Testing Core +315 MHz..."},
+                gs_ctx["gpuLive"], 8484, gpu_alive=True,
+            )
+            self.assertIn("2835 MHz", f_run)
+            self.assertIn("288.4W", f_run)
+            self.assertIn("P1 V/F", f_run)
+
+            f_done = render_gpu_dashboard_frame(td, gs_ctx, done_st, hb_done, 8484, gpu_alive=False)
+            self.assertIn("GPU TUNE COMPLETE", f_done)
+            self.assertIn("GDDR7 Bandwidth", f_done)
+            self.assertIn(done_st["activeProfileFilename"], f_done)
+
+            f_ab = render_gpu_dashboard_frame(
+                td, gs_ctx, {"status": "ABORTED", "phaseIndex": 1, "percentComplete": 25.0, "abortReason": "NVML recovery timed out"},
+                None, 8484, gpu_alive=False,
+            )
+            self.assertIn("GPU FINDER ABORTED", f_ab)
+            self.assertIn("NVML recovery timed out", f_ab)
+
+            # CPU dashboard surfaces green GPU PROFILE READY banner when completed GPU state exists
+            write_gpu_live_heartbeat(td, {"active": False, "mode": "finder", "op": "completed"})
+            cpu_frame = render_dashboard_frame(td, {"cpu": {"name": "AMD Ryzen 9 9950X3D"}, "platform": {}}, {}, None, 8484, kernel_lockdown="none", smu_present=True)
+            self.assertIn("GPU PROFILE READY", cpu_frame)
 
 
 if __name__ == "__main__":

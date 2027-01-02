@@ -293,6 +293,15 @@ def main() -> int:
         and os.path.isfile(gpu_final.get("reportPath", "")),
         f"5-phase USB GPU Undervolt Finder COMPLETED & exported .uvgpu.json ({gpu_final.get('activeProfileFilename')})",
     )
+    assert_true(
+        os.path.isfile("/tmp/undervolty-gpu-boot-diag.json")
+        and os.path.isfile(os.path.join(args.data_root, "logs", "gpu_boot_diag.json")),
+        "Initramfs wrote RAM & UVDATA one-shot gpu_boot_diag.json cleanly (zero open FDs)",
+    )
+    assert_true(
+        os.path.isfile(os.path.join(args.data_root, "logs", "gpu_orchestrator.log")),
+        "GPU Undervolt Finder wrote milestone log UVDATA/logs/gpu_orchestrator.log",
+    )
 
     # 4. Verify live HTTP Control Center & SSR BIOS view + CSRF guard + /api/gpu/* routes
     srv, ctx = create_server(data_root=args.data_root, host="127.0.0.1", port=18484, hwctl_bin="/usr/local/bin/uv-hwctl")
